@@ -276,8 +276,10 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 // changes a file outside the publication scope, before anything persists.
 func TestExternalRepairCaptureEnforcesScope(t *testing.T) {
 	for name, edit := range map[string]func(*workspacebundle.Bundle){
-		"unchanged":     func(*workspacebundle.Bundle) {},
-		"outside-scope": func(b *workspacebundle.Bundle) { b.Files = append(b.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("x\n")}) },
+		"unchanged": func(*workspacebundle.Bundle) {},
+		"outside-scope": func(b *workspacebundle.Bundle) {
+			b.Files = append(b.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("x\n")})
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := execution.NewRepairFixtureForTest(t, false)
@@ -376,7 +378,7 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 		"attempt out of range": `UPDATE external_repair_executions SET attempt=6`,
 		"second live allowance": `INSERT INTO external_repair_model_budgets(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at)
  SELECT child_allocation_id,work_item_uuid,1,1,1,1,expires_at FROM external_repair_executions`,
-		"allowance over bound": `UPDATE external_repair_model_budgets SET max_calls=33`,
+		"allowance over bound":  `UPDATE external_repair_model_budgets SET max_calls=33`,
 		"output below response": `UPDATE external_repair_model_budgets SET max_output_bytes=1`,
 	} {
 		if _, e := f.Admin.Pool.Exec(statement); e == nil {
