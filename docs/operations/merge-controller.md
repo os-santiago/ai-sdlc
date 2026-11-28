@@ -34,6 +34,34 @@ expected PR/head/base/tree, request digest and merge receipt are still checked,
 as other post-effect stages bind only to their own durable request and receipt.
 The built-in references keep `Refs #N`, so their issues stay open after the merge.
 
+## Selecting a publication
+
+Each poll selects one published publication that has no merge attempt (or
+only bounded `not-sent` ones). The release manager remembers, in memory only,
+which publication the previous poll selected, and selection takes the next
+eligible one after it in publication order (publication time, then ID),
+wrapping around to the oldest. So a publication whose gate stays unready, for
+example one held by a review thread, is observed in turn with the others and
+no longer holds every later merge, however many publications wait. After a
+restart, selection starts again from the oldest. The release manager also
+keeps, for at most 256 publications and for a day, which ones are parked and
+their latest wait; this never changes the order except by parking.
+
+When the gate observes the expected pull request (same number, branch and
+head) closed, the release manager logs `merge reconciliation:
+merge-pull-request-closed` (or `merge-pull-request-merged-outside` when
+something else merged it) instead of stopping with
+`merge-observation-unavailable`, and parks the publication: it is not
+selected for 30 minutes, and each further consecutive closed observation
+doubles that, up to 16 hours, after which it is parked for a week (or until
+the release manager restarts). Any other observation ends the backoff, so a
+reopened pull request resumes. Nothing is written. Parked publications are
+counted in `ai_sdlc_merge_parked{reason}` (`closed`, `merged-outside`; see
+[metrics](metrics.md#merge-waits)). To deliver the issue again, delete the
+branch and re-label the issue (the
+[re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later));
+the new generation's publication replaces the parked one.
+
 ## Waiting for the gate
 
 A publication whose gate is not ready holds no lease and queues no request; the
@@ -62,17 +90,14 @@ outside this set is dropped, and a gate with no known reason logs
 `ai_sdlc_merge_unresolved_review_threads` (see
 [metrics](metrics.md#merge-waits)).
 
+A pull request with more than 100 review threads cannot be fully observed: it
+waits in `merge-waiting-for-review-threads` with `unresolved_threads=unknown`.
+
 ai-sdlc cannot answer or resolve a review thread today. A third-party reviewer,
 for example CodeRabbit, that opens a thread on a published pull request
 therefore holds it in `merge-waiting-for-review-threads` until someone resolves
-the thread on the forge. Selection takes the oldest waiting publication first,
-so such a pull request also delays later merges until the thread is resolved
-or the issue is re-delivered (close the pull request, delete its branch and
-re-label the issue; see the
-[re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later)).
-Closing the pull request alone does not release it: selection follows the
-issue generation, and the gate cannot observe a closed pull request, so each
-poll then stops with `merge-observation-unavailable`.
+the thread on the forge. Thanks to the [selection rotation](#selecting-a-publication),
+it no longer delays other publications' merges.
 
 ## Stopping before the send
 
