@@ -28,13 +28,38 @@ var (
 
 var (
 	htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
-	// details blocks carry machine prompts and committable suggestions;
-	// they are dropped whole, not interpreted.
-	details   = regexp.MustCompile(`(?is)<details\b.*?(?:</details\s*>|$)`)
-	htmlTag   = regexp.MustCompile(`</?[A-Za-z][^<>]{0,512}>`)
-	blankRuns = regexp.MustCompile(`\n{3,}`)
-	spaceRuns = regexp.MustCompile(`[ \t]{2,}`)
+	detailsTag  = regexp.MustCompile(`(?i)<(/?)details\b[^<>]{0,512}>`)
+	htmlTag     = regexp.MustCompile(`</?[A-Za-z][^<>]{0,512}>`)
+	blankRuns   = regexp.MustCompile(`\n{3,}`)
+	spaceRuns   = regexp.MustCompile(`[ \t]{2,}`)
 )
+
+// dropDetails removes every <details> block whole, nested ones included:
+// details blocks carry machine prompts and committable suggestions and are
+// dropped, not interpreted. Text between an inner and the outer closing tag
+// goes with the outer block; an unclosed block runs to the end; a stray
+// closing tag is dropped.
+func dropDetails(body string) string {
+	var out strings.Builder
+	depth, last := 0, 0
+	for _, m := range detailsTag.FindAllStringSubmatchIndex(body, -1) {
+		closing := m[3] > m[2]
+		if depth == 0 {
+			out.WriteString(body[last:m[0]])
+		}
+		switch {
+		case !closing:
+			depth++
+		case depth > 0:
+			depth--
+		}
+		last = m[1]
+	}
+	if depth == 0 {
+		out.WriteString(body[last:])
+	}
+	return out.String()
+}
 
 // Sanitize reduces an untrusted comment body to bounded plain text:
 //   - the raw body must be valid UTF-8 of at most MaxRawCommentBytes;
@@ -53,7 +78,7 @@ func Sanitize(body string) (string, error) {
 	}
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	body = htmlComment.ReplaceAllString(body, "")
-	body = details.ReplaceAllString(body, "")
+	body = dropDetails(body)
 	body = htmlTag.ReplaceAllString(body, "")
 	var b strings.Builder
 	for _, r := range body {

@@ -436,6 +436,17 @@ def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh
     return revision
 
 
+def verify_publication_pull_request_write(kubectl, cluster_uid, repository, installer=None):
+    """Verify the existing publication credential's pull_requests write for
+    external review repair; never import or replace a credential."""
+    api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
+                                       create_owned_secret=create_owned_secret, run=run)
+    if api.owned_secret(kubectl, 'ai-sdlc-publication-client', cluster_uid) is None:
+        raise ValueError('External review repair needs the publication credential; install publication first')
+    return github_client.configure(api, kubectl, cluster_uid, repository, name='ai-sdlc-publication-client',
+                                   pull_request_write=True)['pullRequestWriteVerified']
+
+
 def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
     api = installer or SimpleNamespace(owned_secret=owned_secret)
     current = api.owned_secret(kubectl, 'ai-sdlc-github-client', cluster_uid)
@@ -911,8 +922,10 @@ def _main(argv, stack):
         if (policy is None or policy.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid
                 or json.loads(policy.get('data', {}).get('policy.json', '{}')).get('repository') != args.repository):
             raise ValueError('Install matching repository authority before configuring credentials')
-        print(json.dumps(configure_github_client(kubectl, cluster_uid, args.repository,
-                                                args.refresh_github_credential), indent=2))
+        report = configure_github_client(kubectl, cluster_uid, args.repository, args.refresh_github_credential)
+        if args.external_review_repair:
+            report['publicationPullRequestWriteVerified'] = verify_publication_pull_request_write(kubectl, cluster_uid, args.repository)
+        print(json.dumps(report, indent=2))
         return 0
     if args.command == 'sandbox':
         import offline_runtime

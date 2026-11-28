@@ -282,7 +282,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if a.Repair != nil && (a.Attempt != 2 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
 		return Assignment{}, ErrInvalid
 	}
-	if a.ExternalReview != nil && (a.Repair != nil || !a.ExternalReview.Valid()) {
+	// An external review round is admitted only before its own deadline, not
+	// just before the assignment's expiry.
+	if a.ExternalReview != nil && (a.Repair != nil || !a.ExternalReview.Valid() || now.UnixMilli() >= a.ExternalReview.Lineage.DeadlineAt) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Workspace != "" && a.Workspace != WorkspaceOfflineTests {

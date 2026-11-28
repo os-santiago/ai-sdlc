@@ -24,14 +24,16 @@ var (
 
 type call struct{ Method, Path, Body string }
 
-// fakeForge records every request. head is the branch's current commit;
-// patch is the status the ref update answers.
+// fakeForge records every request. head is the branch's current commit; it
+// applies an updateRefs only when beforeOid is the current head and force is
+// false, like the server. moveBeforeUpdate, when set, moves the branch after
+// the read and before the update (another actor in the window).
 type fakeForge struct {
-	mu       sync.Mutex
-	calls    []call
-	head     string
-	patch    int
-	resolved bool
+	mu               sync.Mutex
+	calls            []call
+	head             string
+	resolved         bool
+	moveBeforeUpdate string
 }
 
 func (f *fakeForge) writer(t *testing.T) *Writer {
@@ -40,34 +42,32 @@ func (f *fakeForge) writer(t *testing.T) *Writer {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.calls = append(f.calls, call{r.Method, r.URL.Path, string(raw)})
-		refJSON := func(sha string) {
-			json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + branch, "object": map[string]string{"sha": sha, "type": "commit"}})
-		}
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/repos/"+repo+"/git/ref/heads/"+branch:
-			refJSON(f.head)
-		case r.Method == "PATCH" && r.URL.Path == "/repos/"+repo+"/git/refs/heads/"+branch:
-			var body struct {
-				SHA   string
-				Force *bool
-			}
-			if json.Unmarshal(raw, &body) != nil || body.Force == nil || *body.Force {
-				t.Error("ref update without force=false", string(raw))
-			}
-			if f.patch != 200 {
-				w.WriteHeader(f.patch)
-				w.Write([]byte(`{"message":"Update is not a fast forward"}`))
-				return
-			}
-			f.head = body.SHA
-			refJSON(body.SHA)
+			json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + branch, "object": map[string]string{"sha": f.head, "type": "commit"}})
 		case r.Method == "POST" && r.URL.Path == "/graphql":
 			var q struct {
 				Query     string
-				Variables map[string]string
+				Variables map[string]any
 			}
 			json.Unmarshal(raw, &q)
 			switch q.Query {
+			case repositoryQuery:
+				json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]string{"id": "R_fixture", "nameWithOwner": repo}}})
+			case updateRefsMutation:
+				if f.moveBeforeUpdate != "" {
+					f.head, f.moveBeforeUpdate = f.moveBeforeUpdate, ""
+				}
+				v := q.Variables
+				if v["repository"] != "R_fixture" || v["name"] != "refs/heads/"+branch || !strings.Contains(q.Query, "force:false") {
+					t.Error("unexpected ref update", string(raw))
+				}
+				if v["before"] != f.head {
+					json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]string{{"message": "ref moved"}}, "data": map[string]any{"updateRefs": nil}})
+					return
+				}
+				f.head = v["after"].(string)
+				json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"updateRefs": map[string]any{"clientMutationId": nil}}})
 			case replyMutation:
 				json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"addPullRequestReviewThreadReply": map[string]any{"comment": map[string]string{"id": "PRRC_x"}}}})
 			case resolveMutation:
@@ -102,28 +102,31 @@ func (f *fakeForge) methods() string {
 
 var allow WriteFence = func(context.Context) error { return nil }
 
-// The branch only ever moves forward from the expected parent; a moved
-// branch, a refused fast-forward or a failed fence writes nothing.
-func TestFastForwardNeverForces(t *testing.T) {
+// The branch only ever moves from the expected parent, checked by the server
+// in the same write; a moved branch (even back to an ancestor in the window
+// between the read and the write), a refused update or a failed fence writes
+// nothing.
+func TestFastForwardIsConditionedOnTheParent(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeForge{head: parent, patch: 200}
-	if e := f.writer(t).FastForward(ctx, allow, branch, parent, commit); e != nil || f.head != commit || f.methods() != "GET,PATCH,GET" {
+	f := &fakeForge{head: parent}
+	if e := f.writer(t).FastForward(ctx, allow, branch, parent, commit); e != nil || f.head != commit || f.methods() != "GET,POST,POST,GET" {
 		t.Fatal("fast-forward", e, f.methods())
 	}
-	moved := &fakeForge{head: strings.Repeat("e", 40), patch: 200}
+	moved := &fakeForge{head: strings.Repeat("e", 40)}
 	if e := moved.writer(t).FastForward(ctx, allow, branch, parent, commit); e != ErrMoved || moved.methods() != "GET" {
 		t.Fatal("moved branch", e, moved.methods())
 	}
-	race := &fakeForge{head: parent, patch: 422}
-	if e := race.writer(t).FastForward(ctx, allow, branch, parent, commit); e != ErrMoved || race.head != parent {
-		t.Fatal("non-fast-forward", e)
+	ancestor := strings.Repeat("a", 40)
+	race := &fakeForge{head: parent, moveBeforeUpdate: ancestor}
+	if e := race.writer(t).FastForward(ctx, allow, branch, parent, commit); e != ErrMoved || race.head != ancestor {
+		t.Fatal("a branch moved back in the window was overwritten", e, race.head)
 	}
-	fenced := &fakeForge{head: parent, patch: 200}
+	fenced := &fakeForge{head: parent}
 	deny := WriteFence(func(context.Context) error { return errors.New("authority lost") })
-	if e := fenced.writer(t).FastForward(ctx, deny, branch, parent, commit); e != ErrForge || fenced.methods() != "GET" {
+	if e := fenced.writer(t).FastForward(ctx, deny, branch, parent, commit); e != ErrForge || fenced.head != parent || strings.Contains(fenced.calls[len(fenced.calls)-1].Body, "updateRefs") {
 		t.Fatal("fence", e, fenced.methods())
 	}
-	refused := &fakeForge{head: parent, patch: 200}
+	refused := &fakeForge{head: parent}
 	w := refused.writer(t)
 	for _, c := range [][3]string{{"main", parent, commit}, {"refs/heads/" + branch, parent, commit}, {branch, parent, parent}, {branch, "HEAD", commit}} {
 		if e := w.FastForward(ctx, allow, c[0], c[1], c[2]); e != ErrForge {
@@ -132,6 +135,9 @@ func TestFastForwardNeverForces(t *testing.T) {
 	}
 	if e := w.FastForward(ctx, nil, branch, parent, commit); e != ErrForge || refused.methods() != "" {
 		t.Fatal("nil fence or invalid input reached the forge", refused.methods())
+	}
+	if !strings.Contains(updateRefsMutation, "beforeOid:$before") || !strings.Contains(updateRefsMutation, "force:false") {
+		t.Fatal("ref update lost its server-side condition")
 	}
 }
 

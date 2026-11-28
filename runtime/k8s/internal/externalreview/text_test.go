@@ -28,6 +28,23 @@ func TestSanitizeKeepsOnlyVisibleProse(t *testing.T) {
 	}
 }
 
+// Contract: nested <details> blocks go whole, including text between the
+// inner and outer closing tags; unclosed blocks run to the end.
+func TestSanitizeDropsNestedDetails(t *testing.T) {
+	for in, want := range map[string]string{
+		"keep <details><details>inner</details>HIDDEN</details> tail":    "keep tail",
+		"a <DETAILS open><summary>s</summary>x</Details> b":              "a b",
+		"a <details>never closed HIDDEN":                                 "a",
+		"a </details> b":                                                 "a b",
+		"a <details><details><details>x</details>y</details>z</details>": "a",
+	} {
+		got, e := Sanitize(in)
+		if e != nil || got != want {
+			t.Errorf("Sanitize(%q) = %q, %v; want %q", in, got, e, want)
+		}
+	}
+}
+
 // Contract: the charset filter drops control, format (bidirectional
 // overrides, zero-width), private-use and unassigned characters.
 func TestSanitizeCharsetFilter(t *testing.T) {

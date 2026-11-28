@@ -365,7 +365,8 @@ def install_prepared(args,state,binaries,provider,execution_values):
     # administrator-supplied Secret present at begin() is an original
     # credential whose custody check_secrets() keeps unchanged throughout.
     candidate_install.apply_source_credential(execution,kubectl,cluster_uid,args.repository,installer=config)
-    execution['publication']['credentialRevision']=install.configure_publication_client(kubectl,cluster_uid,args.repository,args.github_auth,installer=config)
+    execution['publication']['credentialRevision']=install.configure_publication_client(kubectl,cluster_uid,args.repository,args.github_auth,installer=config,
+        external_review=bool(getattr(args,'external_review_repair',None)))
     config.guard()
     execution['merge']['configJSON']=json.dumps(github_merge_install.reconcile(state,args.repository),sort_keys=True)
     config.guard()

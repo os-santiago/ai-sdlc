@@ -68,6 +68,24 @@ class PullRequestWriteTests(unittest.TestCase):
             self.assertTrue(configure.call_args.kwargs['pull_request_write'])
 
 
+    def test_credentials_path_verifies_the_existing_publication_credential(self):
+        missing = SimpleNamespace(owned_secret=Mock(return_value=None))
+        with patch.object(install.github_client, 'configure') as configure:
+            with self.assertRaisesRegex(ValueError, 'install publication first'):
+                install.verify_publication_pull_request_write(['kubectl'], 'uid', REPO, installer=missing)
+            configure.assert_not_called()
+        present = SimpleNamespace(owned_secret=Mock(return_value={'credential.json': '{}'}))
+        with patch.object(install.github_client, 'configure', return_value={'pullRequestWriteVerified': True}) as configure:
+            self.assertTrue(install.verify_publication_pull_request_write(['kubectl'], 'uid', REPO, installer=present))
+            self.assertEqual(configure.call_args.kwargs, {'name': 'ai-sdlc-publication-client', 'pull_request_write': True})
+            # refresh is never requested: no new credential is imported.
+            self.assertEqual(len(configure.call_args.args), 4)
+
+    def test_prepared_path_forwards_the_option(self):
+        source = (install.ROOT / 'tools/prepared_configuration.py').read_text()
+        self.assertIn("external_review=bool(getattr(args,'external_review_repair',None))", source)
+
+
 class ExternalReviewConfigurationTests(unittest.TestCase):
     def load(self, **fields):
         fixture = json.loads((install.ROOT / 'examples/homedir.local-install.json').read_text())

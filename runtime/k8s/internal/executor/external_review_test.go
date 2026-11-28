@@ -51,6 +51,15 @@ func TestExternalReviewAssignmentIsFencedAndExclusive(t *testing.T) {
 	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e == nil {
 		t.Fatal("unbound items accepted")
 	}
+	late := a
+	expired := *a.ExternalReview
+	expired.Lineage.StartedAt = now.Add(-time.Hour).UnixMilli()
+	expired.Lineage.DeadlineAt = now.Add(-time.Second).UnixMilli()
+	late.ExternalReview = &expired
+	raw, _ = json.Marshal(late)
+	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e == nil {
+		t.Fatal("round past its deadline admitted while the assignment is live")
+	}
 	both := a
 	both.Attempt = 2
 	both.Repair = repairAssignment()

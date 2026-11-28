@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -31,10 +32,11 @@ var (
 type WriteFence func(context.Context) error
 
 // Writer has exactly three forge effects, all with the publication identity
-// and fixed endpoints: fast-forward the published pull request branch to a
-// verified, reviewed commit, reply on a thread with a fixed template, and
-// resolve a thread. It never force-updates a ref, edits or deletes comments,
-// approves, merges or touches another branch.
+// and fixed queries: fast-forward the published pull request branch to a
+// verified, reviewed commit (conditioned on its current head), reply on a
+// thread with a fixed template, and resolve a thread. It never force-updates
+// a ref, edits or deletes comments, approves, merges or touches another
+// branch.
 type Writer struct {
 	token, base, repository string
 	http                    *http.Client
@@ -85,10 +87,6 @@ func (w *Writer) do(ctx context.Context, method, path string, body any, want int
 	if e != nil || len(data) > 256*1024 || !utf8.Valid(data) {
 		return ErrForge
 	}
-	if response.StatusCode == http.StatusUnprocessableEntity && method == http.MethodPatch {
-		// GitHub refuses a non-fast-forward update when force is false.
-		return ErrMoved
-	}
 	if response.StatusCode != want || response.Header.Get("Content-Encoding") != "" {
 		return ErrForge
 	}
@@ -112,10 +110,39 @@ func (w *Writer) ref(ctx context.Context, branch string) (string, error) {
 	return r.Object.SHA, nil
 }
 
+const (
+	repositoryQuery = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id nameWithOwner}}`
+	// updateRefsMutation moves one ref only if it still points at beforeOid
+	// (checked by the server in the same write) and only forward.
+	updateRefsMutation = `mutation($repository:ID!,$name:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){updateRefs(input:{repositoryId:$repository,refUpdates:[{name:$name,beforeOid:$before,afterOid:$after,force:false}]}){clientMutationId}}`
+)
+
+func (w *Writer) repositoryID(ctx context.Context) (string, error) {
+	owner, name, _ := strings.Cut(w.repository, "/")
+	var out struct {
+		Errors []json.RawMessage
+		Data   *struct {
+			Repository *struct {
+				ID   string
+				Name string `json:"nameWithOwner"`
+			}
+		}
+	}
+	if w.do(ctx, http.MethodPost, "/graphql", map[string]any{"query": repositoryQuery, "variables": map[string]string{"owner": owner, "name": name}}, 200, &out) != nil ||
+		len(out.Errors) != 0 || out.Data == nil || out.Data.Repository == nil || out.Data.Repository.Name != w.repository || out.Data.Repository.ID == "" || len(out.Data.Repository.ID) > 128 {
+		return "", ErrForge
+	}
+	return out.Data.Repository.ID, nil
+}
+
 // FastForward moves the pull request branch from parent to commit, which
-// must already exist with parent as its only parent. It re-reads the branch
-// before and after and never forces: a branch that moved is ErrMoved and
-// keeps whatever is on it.
+// must already exist with parent as its only parent. The server applies the
+// update only if the branch still points at parent (beforeOid) and only
+// forward (force false), in the same write, so a branch moved by anyone else
+// between the read and the write (even back to an ancestor of parent) is
+// never overwritten. A refused update is ErrMoved when the branch no longer
+// points at parent and ErrForge otherwise; the branch is re-read after a
+// success.
 func (w *Writer) FastForward(ctx context.Context, fence WriteFence, branch, parent, commit string) error {
 	if w == nil || fence == nil || !branchName.MatchString(branch) || !sha1Hex.MatchString(parent) || !sha1Hex.MatchString(commit) || parent == commit {
 		return ErrForge
@@ -127,14 +154,28 @@ func (w *Writer) FastForward(ctx context.Context, fence WriteFence, branch, pare
 	if current != parent {
 		return ErrMoved
 	}
+	repository, e := w.repositoryID(ctx)
+	if e != nil {
+		return e
+	}
 	if fence(ctx) != nil {
 		return ErrForge
 	}
-	var r ref
-	if e := w.do(ctx, http.MethodPatch, "/repos/"+w.repository+"/git/refs/heads/"+branch, map[string]any{"sha": commit, "force": false}, 200, &r); e != nil {
-		return e
+	var out struct {
+		Errors []json.RawMessage
+		Data   *struct {
+			Update *struct {
+				ClientMutationID *string `json:"clientMutationId"`
+			} `json:"updateRefs"`
+		}
 	}
-	if r.Ref != "refs/heads/"+branch || r.Object.SHA != commit {
+	e = w.do(ctx, http.MethodPost, "/graphql", map[string]any{"query": updateRefsMutation, "variables": map[string]string{"repository": repository, "name": "refs/heads/" + branch, "before": parent, "after": commit}}, 200, &out)
+	if e != nil || len(out.Errors) != 0 || out.Data == nil || out.Data.Update == nil {
+		// Refused or unknown: report a moved branch only when the forge shows
+		// one; nothing is retried here.
+		if after, re := w.ref(ctx, branch); re == nil && after != parent && after != commit {
+			return ErrMoved
+		}
 		return ErrForge
 	}
 	if after, e := w.ref(ctx, branch); e != nil || after != commit {
