@@ -406,6 +406,7 @@ func mergeStateLine(state string, wait *mergeflow.Wait) string {
 // stop), so the gauges do not drop while a pull request still waits.
 func sampleMergeWait(w mergeflow.WaitSummary) {
 	metrics.MergeWaiting(w.Reasons, w.UnresolvedThreads)
+	metrics.MergeParked(w.Parked)
 }
 
 // countDelivery counts the outcome of one claimed publication or merge

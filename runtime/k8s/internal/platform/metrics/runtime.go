@@ -96,6 +96,9 @@ var (
 		OneOf("reason", MergeWaitReasons...))
 	mergeUnresolvedThreads = Default.NewGauge("ai_sdlc_merge_unresolved_review_threads",
 		"Known unresolved review threads on the published pull requests counted by ai_sdlc_merge_waiting.")
+	mergeParked = Default.NewGauge("ai_sdlc_merge_parked",
+		"Published pull requests the merge loop has parked (observed closed, or merged outside the controller), by reason.",
+		OneOf("reason", MergeParkReasons...))
 	quarantined = Default.NewGauge("ai_sdlc_quarantined",
 		"1 while an unresolved uncertain effect quarantines a journal of the release manager, 0 when none does.",
 		OneOf("journal", QuarantineJournals...))
@@ -124,6 +127,22 @@ func MergeWaiting(reasons map[string]int, unresolvedThreads int) {
 	mergeUnresolvedThreads.Set(float64(unresolvedThreads))
 }
 
+// MergeParkReasons is the closed label set of merge park reasons
+// (mergeflow.ParkReasons).
+var MergeParkReasons = []string{"closed", "merged-outside"}
+
+// MergeParked records how many published pull requests are parked, per
+// reason; reasons outside the closed set are dropped.
+func MergeParked(parked map[string]int) {
+	for _, r := range MergeParkReasons {
+		v := parked[r]
+		if v < 0 {
+			v = 0
+		}
+		mergeParked.Set(float64(v), r)
+	}
+}
+
 // ForgetMergeWaiting drops the merge wait series when the merge loop cannot
 // run (its credential or runtime is unavailable), rather than leaving their
 // last values.
@@ -132,6 +151,9 @@ func ForgetMergeWaiting() {
 		mergeWaiting.Delete(r)
 	}
 	mergeUnresolvedThreads.Delete()
+	for _, r := range MergeParkReasons {
+		mergeParked.Delete(r)
+	}
 }
 
 // QuarantineJournals are the release manager journals an uncertain effect can

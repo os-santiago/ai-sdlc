@@ -279,7 +279,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		// a gate observation that is not a wait, kept when the gate could
 		// not be observed), so wait metrics do not depend on which
 		// publication or request one poll happened to handle.
-		park := time.Duration(0)
+		park := ""
 		var waited *Wait
 		gateObserved := false
 		defer func() { r.Rotation.observed(publicationID, park, gateObserved, waited) }()
@@ -314,14 +314,14 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		switch {
 		case errors.Is(e, mergegate.ErrClosed):
 			gateObserved = true
-			// An observation, not a fault: the publication is parked so it
-			// does not hold the loop, and is observed again after
-			// ParkClosed in case the pull request is reopened.
+			// An observation, not a fault: the publication is parked (with a
+			// growing backoff) so it is not re-observed every cycle, and is
+			// observed again in case the pull request is reopened.
 			park = ParkClosed
 			return "merge-pull-request-closed", nil
 		case errors.Is(e, mergegate.ErrMergedOutside):
 			gateObserved = true
-			park = ParkClosed
+			park = ParkMergedOutside
 			return "merge-pull-request-merged-outside", nil
 		case e != nil:
 			return "merge-observation-unavailable", ErrMerge

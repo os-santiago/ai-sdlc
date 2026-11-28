@@ -102,7 +102,21 @@ func fixtureAPIForRepository(t *testing.T, mode, repository string) (*Client, *a
 			if mode == "closed-other-head" {
 				head = strings.Repeat("e", 40)
 			}
-			out = map[string]any{"number": 42, "state": state, "draft": false, "merged": merged, "mergeable": true, "mergeable_state": "clean", "head": map[string]any{"ref": expected.Branch, "sha": head, "repo": map[string]any{"full_name": repository}}, "base": map[string]any{"ref": "main", "sha": base, "repo": map[string]any{"full_name": repository, "default_branch": "main"}}}
+			number, headRepo, baseRepo := 42, repository, repository
+			switch mode {
+			case "closed-other-number":
+				state, number = "closed", 43
+			case "closed-other-head-repo":
+				state, headRepo = "closed", "someone/fork"
+			case "closed-other-base-repo":
+				state, baseRepo = "closed", "someone/fork"
+			}
+			pullOut := map[string]any{"number": number, "state": state, "draft": false, "merged": merged, "mergeable": true, "mergeable_state": "clean", "head": map[string]any{"ref": expected.Branch, "sha": head, "repo": map[string]any{"full_name": headRepo}}, "base": map[string]any{"ref": "main", "sha": base, "repo": map[string]any{"full_name": baseRepo, "default_branch": "main"}}}
+			if mode == "closed-merged-unknown" {
+				pullOut["state"] = "closed"
+				delete(pullOut, "merged")
+			}
+			out = pullOut
 		case repoPath("/git/commits/" + expected.HeadSHA):
 			tree := expected.TreeSHA
 			if mode == "wrong-tree" {
@@ -233,12 +247,22 @@ func fixtureAPIForRepository(t *testing.T, mode, repository string) (*Client, *a
 			}
 			out = map[string]any{"data": map[string]any{"repository": map[string]any{"nameWithOwner": repository, "pullRequest": map[string]any{"number": 42, "headRefOid": expected.HeadSHA, "baseRefOid": expected.BaseSHA, "closingIssuesReferences": map[string]any{"totalCount": 0, "pageInfo": map[string]bool{"hasNextPage": false}, "nodes": []map[string]string{}}, "reviewThreads": map[string]any{"totalCount": 1, "pageInfo": map[string]any{"hasNextPage": mode == "truncated-threads"}, "nodes": []map[string]any{{"id": "thread1", "isResolved": mode != "unresolved-thread" && !(mode == "late-thread" && threadReads.Load() > 0)}}}}}}}
 			pull := out.(map[string]any)["data"].(map[string]any)["repository"].(map[string]any)["pullRequest"].(map[string]any)
-			if mode == "many-threads" || mode == "many-threads-short" {
+			if strings.HasPrefix(mode, "many-threads") {
+				// many-threads: 150 threads, a full first page of 100.
+				total, next, count := 150, true, 100
+				switch mode {
+				case "many-threads-short": // claims more pages but holds 1
+					count = 1
+				case "many-threads-no-next": // more than 100 without a next page
+					next = false
+				case "many-threads-next-at-100": // exactly 100 but says more follow
+					total = 100
+				}
 				nodes := []map[string]any{}
-				for i := 0; i < 100 && (mode == "many-threads" || i < 1); i++ {
+				for i := 0; i < count; i++ {
 					nodes = append(nodes, map[string]any{"id": fmt.Sprintf("thread%d", i), "isResolved": true})
 				}
-				pull["reviewThreads"] = map[string]any{"totalCount": 150, "pageInfo": map[string]any{"hasNextPage": true}, "nodes": nodes}
+				pull["reviewThreads"] = map[string]any{"totalCount": total, "pageInfo": map[string]any{"hasNextPage": next}, "nodes": nodes}
 			}
 			if mode == "closing-issue" || mode == "late-closing-issue" && threadReads.Load() > 0 {
 				pull["closingIssuesReferences"] = map[string]any{"totalCount": 1, "pageInfo": map[string]bool{"hasNextPage": false}, "nodes": []map[string]string{{"id": "linked-issue"}}}
@@ -303,16 +327,19 @@ func TestAuthenticatedGateWaitsOnTooManyThreads(t *testing.T) {
 	if e != nil || r.Ready || len(r.Reasons) != 1 || r.Reasons[0] != ReasonThreadsUnresolved || r.UnresolvedThreads != 0 || !r.UnresolvedThreadsUnknown {
 		t.Fatal("truncated threads", r, e)
 	}
-	c, _ = fixtureAPI(t, "many-threads-short")
-	if r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy()); e != ErrGate || r.Ready {
-		t.Fatal("short truncated page accepted", r, e)
+	for _, mode := range []string{"many-threads-short", "many-threads-no-next", "many-threads-next-at-100"} {
+		c, _ = fixtureAPI(t, mode)
+		if r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy()); e != ErrGate || r.Ready {
+			t.Fatal("malformed truncated page accepted", mode, r, e)
+		}
 	}
 }
 
 // A closed pull request is a distinct observation, not an unavailable gate,
 // but only for the expected pull request, branch and head.
 func TestAuthenticatedGateReportsAClosedPullRequest(t *testing.T) {
-	for mode, want := range map[string]error{"closed": ErrClosed, "merged-outside": ErrMergedOutside, "closed-other-head": ErrGate} {
+	for mode, want := range map[string]error{"closed": ErrClosed, "merged-outside": ErrMergedOutside, "closed-other-head": ErrGate,
+		"closed-other-number": ErrGate, "closed-other-head-repo": ErrGate, "closed-other-base-repo": ErrGate, "closed-merged-unknown": ErrGate} {
 		t.Run(mode, func(t *testing.T) {
 			c, calls := fixtureAPI(t, mode)
 			r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy())

@@ -3,6 +3,7 @@ package execution_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -439,7 +440,7 @@ func TestMergeRotationParksAClosedPullRequest(t *testing.T) {
 	if state, e := r.PollOnce(ctx); e != nil || state != "" || observations != 1 {
 		t.Fatal("parked publication selected", state, e, observations)
 	}
-	now = now.Add(mergeflow.ParkClosed + time.Second)
+	now = now.Add(mergeflow.ParkFirst + time.Second)
 	closed = false
 	// Reopened: observed again, and as the only candidate it stays selectable
 	// on every poll even though it was just observed.
@@ -474,7 +475,7 @@ func TestMergeRotationSelectionIsBounded(t *testing.T) {
 	for _, bad := range []store.MergeRotation{
 		{After: "publication-x'); DROP TABLE merge_requests; --"},
 		{Parked: []string{"{" + f.PublicationID + "}"}},
-		{Parked: make([]string, store.MaxMergeRotation+1)},
+		{Parked: manyPublicationIDs(store.MaxMergeRotation + 1)},
 	} {
 		if _, e := f.DB.NextRotatedMergePublication(ctx, selection, bad); e == nil {
 			t.Fatal("unbounded rotation accepted", bad.After, bad.Parked)
@@ -515,5 +516,66 @@ func TestMergeRotationRecordsThePreSendWait(t *testing.T) {
 	w := rotation.Waits()
 	if w.Reasons["review-threads-unresolved"] != 1 || w.UnresolvedThreads != 1 {
 		t.Fatal("pre-send wait not recorded", w)
+	}
+}
+
+func manyPublicationIDs(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("publication-%064x", i+1)
+	}
+	return out
+}
+
+// The rotation's recorded wait follows each gate observation of the selected
+// publication: a wait is recorded, a poll whose gate could not be observed
+// keeps it, and a pull request merged outside the controller clears it and is
+// parked, so the next poll does not observe it.
+func TestMergeRotationKeepsWaitsAndParksMergedOutside(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	rotation := mergeflow.NewRotation(func() time.Time { return now })
+	step, observations := "wait", 0
+	r := mergeflow.Runtime{DB: f.DB, Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }, Review: func() (publicationflow.ReviewPolicy, error) {
+		return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+	}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }, Rotation: rotation}
+	r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		observations++
+		switch step {
+		case "unavailable":
+			return mergegate.Observation{}, mergegate.ErrGate
+		case "merged-outside":
+			return mergegate.Observation{}, mergegate.ErrMergedOutside
+		}
+		return mergegate.Observation{Expected: e, Reasons: []string{"native-merge-not-ready", "review-threads-unresolved"}, UnresolvedThreads: 2, ObservedAt: time.Now()}, nil
+	})
+	r.Writer = mergeWriterFunc(func(context.Context, mergegate.Expected, int, mergewriter.Fence) (mergewriter.Receipt, error) {
+		t.Fatal("no gate here was ready")
+		return mergewriter.Receipt{}, nil
+	})
+	if state, e := r.PollOnce(ctx); e != nil || state != "merge-waiting-for-review-threads" {
+		t.Fatal(state, e)
+	}
+	if w := rotation.Waits(); w.Reasons["review-threads-unresolved"] != 1 || w.UnresolvedThreads != 2 {
+		t.Fatal("wait not recorded", w)
+	}
+	step = "unavailable"
+	if state, e := r.PollOnce(ctx); e == nil || state != "merge-observation-unavailable" {
+		t.Fatal(state, e)
+	}
+	if w := rotation.Waits(); w.UnresolvedThreads != 2 {
+		t.Fatal("an unobserved gate cleared the wait", w)
+	}
+	step = "merged-outside"
+	if state, e := r.PollOnce(ctx); e != nil || state != "merge-pull-request-merged-outside" {
+		t.Fatal(state, e)
+	}
+	if w := rotation.Waits(); w.UnresolvedThreads != 0 || w.Parked[mergeflow.ParkMergedOutside] != 1 {
+		t.Fatal("merged-outside not parked or wait kept", w)
+	}
+	before := observations
+	if state, e := r.PollOnce(ctx); e != nil || state != "" || observations != before {
+		t.Fatal("parked publication observed", state, e, observations)
 	}
 }

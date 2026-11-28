@@ -213,6 +213,7 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	Quarantined("os-santiago/saferus", false)
 	// An unknown reason is dropped, not recorded (and never folded to "other").
 	MergeWaiting(map[string]int{"review-threads-unresolved": 3, "forge said: blocked by @someone": 1}, 2)
+	MergeParked(map[string]int{"closed": 1, "reopened by someone": 4})
 	allowed := map[string]map[string]bool{
 		"component": set(append(Components, Other)...),
 		"loop":      set(append(Loops, Other)...),
@@ -220,7 +221,7 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 		"outcome":   set(append(append(append(append(ModelOutcomes, DeliveryOutcomes...), ReconciliationOutcomes...), MergeReconciliationOutcomes...), Other)...),
 		"effect":    set(append(ReconciliationEffects, Other)...),
 		"journal":   set(append(QuarantineJournals, Other)...),
-		"reason":    set(append(MergeWaitReasons, Other)...),
+		"reason":    set(append(append(MergeWaitReasons, MergeParkReasons...), Other)...),
 		"stage":     nil, // bounded by the diagnostic functions and the charset
 	}
 	queue := set(append(QueueStages, Other)...)

@@ -52,6 +52,7 @@ credentials or error text.
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
+| `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, or `merged-outside` the controller |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 
 ### Queue depth
@@ -202,7 +203,7 @@ increase(ai_sdlc_merge_attempts_exhausted_total[1h]) > 0
 The release manager keeps, for each published pull request it observes, the
 latest [gate wait](merge-controller.md#waiting-for-the-gate). After every merge
 poll, `ai_sdlc_merge_waiting{reason}` counts the pull requests whose latest
-wait, observed within the last 30 minutes, holds each reason
+wait is still current, holds each reason
 (`native-protection-insufficient`, `checks-not-passed`,
 `review-changes-requested`, `review-threads-unresolved` and
 `native-merge-not-ready`; 0 when none does).
@@ -210,8 +211,12 @@ wait, observed within the last 30 minutes, holds each reason
 thread counts. A pull request with more than 100 threads counts under
 `review-threads-unresolved` but adds no thread count.
 
-A pull request's wait ends when the gate next observes it ready, closed or
-merged. A poll that handles a queued request, a reconciliation or a stop, or
+A wait is current for 30 minutes, or for three estimated selection cycles
+(tracked pull requests times the time between polls) when that is longer,
+capped at a day, so a waiting pull request still counts between its turns
+however long the backlog. A pull request's wait ends when the gate next
+observes it ready, closed or merged; `ai_sdlc_merge_parked{reason}` then
+counts it while it is parked (`closed` or `merged-outside`). A poll that handles a queued request, a reconciliation or a stop, or
 observes another pull request, changes nothing, so the gauges do not drop
 while a pull request still waits. Unknown reasons are dropped, not recorded.
 When the merge loop cannot run because its credential or runtime is
@@ -263,6 +268,7 @@ Expected series per component:
 | `ai_sdlc_merge_reconciliations_total` | 6 | Fewer than 3 |
 | `ai_sdlc_merge_waiting` | 5 | 5 (release manager only) |
 | `ai_sdlc_merge_unresolved_review_threads` | 1 | 1 (release manager only) |
+| `ai_sdlc_merge_parked` | 2 | 2 (release manager only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A

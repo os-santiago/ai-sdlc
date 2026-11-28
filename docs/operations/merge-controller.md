@@ -51,10 +51,14 @@ When the gate observes the expected pull request (same number, branch and
 head) closed, the release manager logs `merge reconciliation:
 merge-pull-request-closed` (or `merge-pull-request-merged-outside` when
 something else merged it) instead of stopping with
-`merge-observation-unavailable`, and parks the publication for 30 minutes
-(`mergeflow.ParkClosed`): it is not selected, then observed once more, so a
-reopened pull request resumes. Nothing is written. To deliver the issue again,
-delete the branch and re-label the issue (the
+`merge-observation-unavailable`, and parks the publication: it is not
+selected for 30 minutes, and each further consecutive closed observation
+doubles that, up to 16 hours, after which it is parked for a week (or until
+the release manager restarts). Any other observation ends the backoff, so a
+reopened pull request resumes. Nothing is written. Parked publications are
+counted in `ai_sdlc_merge_parked{reason}` (`closed`, `merged-outside`; see
+[metrics](metrics.md#merge-waits)). To deliver the issue again, delete the
+branch and re-label the issue (the
 [re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later));
 the new generation's publication replaces the parked one.
 

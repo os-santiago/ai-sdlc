@@ -88,7 +88,13 @@ func TestMergeStateLineNamesTheBlockers(t *testing.T) {
 	if got := mergeStateLine(unknown.State, unknown); got != "merge reconciliation: merge-waiting-for-review-threads pull_request=12 reasons=review-threads-unresolved unresolved_threads=unknown" {
 		t.Fatal("unknown thread count", got)
 	}
-	sampleMergeWait(mergeflow.WaitSummary{Reasons: map[string]int{"review-threads-unresolved": 2, "native-merge-not-ready": 1}, UnresolvedThreads: 3})
+	if strings.Join(metrics.MergeParkReasons, ",") != strings.Join(mergeflow.ParkReasons, ",") {
+		t.Fatal("metric park reasons differ from the rotation's", metrics.MergeParkReasons)
+	}
+	sampleMergeWait(mergeflow.WaitSummary{Reasons: map[string]int{"review-threads-unresolved": 2, "native-merge-not-ready": 1}, UnresolvedThreads: 3, Parked: map[string]int{"closed": 2}})
+	if v, _ := metrics.Default.Sample("ai_sdlc_merge_parked", "closed"); v != 2 {
+		t.Fatal("parked pull requests not sampled", v)
+	}
 	if v, _ := metrics.Default.Sample("ai_sdlc_merge_waiting", "review-threads-unresolved"); v != 2 {
 		t.Fatal("thread blocker not sampled", v)
 	}

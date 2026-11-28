@@ -46,6 +46,17 @@ func (r MergeRotation) parked() (string, bool) {
 	return "{" + strings.Join(r.Parked, ",") + "}", true
 }
 
+// mergeRotationOrder is the parked filter and wrap-around order of
+// selection over published_records f, for the cursor and parked-array
+// parameters: publications after the cursor in (published_at, publication_id)
+// order first, then from the oldest; an unknown cursor compares as NULL for
+// every row and leaves publication order.
+func mergeRotationOrder(after, parked string) string {
+	return `NOT (f.publication_id = ANY(` + parked + `::text[]))
+ ORDER BY (f.published_at, f.publication_id) <= ((SELECT c.published_at FROM published_records c WHERE c.publication_id=` + after + `), ` + after + `::text),
+  f.published_at, f.publication_id`
+}
+
 // NextMergePublication selects the oldest eligible publication. It is
 // NextRotatedMergePublication with an empty rotation.
 func (db *DB) NextMergePublication(ctx context.Context, selection MergeSelection) (string, error) {
@@ -90,9 +101,7 @@ func (db *DB) NextRotatedMergePublication(ctx context.Context, selection MergeSe
   AND r.profile_digest=$4 AND r.configuration_digest=$5 AND r.state='passed' AND r.cleanup_state='complete'
   AND w.status='running' AND convert_from(v.payload,'UTF8')::jsonb->>'recipeRevision'=$6
   AND `+mergeAttemptAllowed("f.publication_id")+`
-  AND NOT (f.publication_id = ANY($8::text[]))
- ORDER BY (f.published_at, f.publication_id) <= ((SELECT c.published_at FROM published_records c WHERE c.publication_id=$7), $7::text),
-  f.published_at, f.publication_id LIMIT 1`, selection.AuthorityRevision, selection.IntakeConfiguration, selection.ExecutionProfile, selection.ReviewProfile, selection.ReviewConfiguration, selection.RecipeRevision, rotation.After, parked).Scan(&id)
+  AND `+mergeRotationOrder("$7", "$8")+` LIMIT 1`, selection.AuthorityRevision, selection.IntakeConfiguration, selection.ExecutionProfile, selection.ReviewProfile, selection.ReviewConfiguration, selection.RecipeRevision, rotation.After, parked).Scan(&id)
 	if e == sql.ErrNoRows {
 		return "", nil
 	}
