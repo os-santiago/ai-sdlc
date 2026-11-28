@@ -18,6 +18,9 @@ data:
   AI_SDLC_BUILD: {{ .Values.build.enabled | quote }}
   AI_SDLC_PUBLICATION: {{ .Values.publication.enabled | quote }}
   AI_SDLC_INDEPENDENT_REVIEW: {{ .Values.review.enabled | quote }}
+  {{- if and .Values.merge.externalReviewJSON .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
+  AI_SDLC_EXTERNAL_REVIEW: "true"
+  {{- end }}
   AI_SDLC_RUNTIME_MODE: {{ .Values.runtime.mode | quote }}
   {{- if .Values.openshift.enabled }}
   AI_SDLC_PLATFORM: openshift
@@ -34,6 +37,9 @@ data:
   {{- $_ := set $routes "repair-candidate" (printf "http://%s-orchestrator:%v/internal/repair-candidate" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.orchestrator.port) }}
   {{- $_ := set $routes "stop-rejected-work" (printf "http://%s-orchestrator:%v/internal/stop-rejected-work" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.orchestrator.port) }}
   {{- end }}
+  {{- end }}
+  {{- if and .Values.merge.externalReviewJSON .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
+  {{- $_ := set $routes "repair-external-review" (printf "http://%s-orchestrator:%v/internal/repair-external-review" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.orchestrator.port) }}
   {{- end }}
   {{- if .Values.publication.enabled }}
   {{- $_ := set $routes "publish-candidate" (printf "http://%s-release-manager:%v/internal/publish-candidate" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.releaseManager.port) }}

@@ -168,6 +168,12 @@ func main() {
 			return
 		}
 		planner := externalreviewflow.Planner{DB: c.DB, Policy: externalReviewPolicy, Threads: threads, Forge: writer}
+		// Recording and handing off a round needs the installation to enable
+		// the signed derivation (AI_SDLC_EXTERNAL_REVIEW); otherwise the
+		// planner stops at plan-ready and records nothing.
+		if bootstrap.ExternalReviewEnabled() {
+			planner.Identity = c.Authority
+		}
 		outcome, e := planner.Step(ctx, externalreviewflow.Subject{PublicationID: wait.PublicationID, CandidateID: wait.CandidateID, Expected: wait.Expected, Scope: externalreview.ManifestScope{Manifest: manifest}})
 		if e != nil {
 			metrics.Stop("release-manager", "external-review", metrics.Unclassified)

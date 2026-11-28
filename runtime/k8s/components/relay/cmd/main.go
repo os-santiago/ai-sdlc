@@ -79,6 +79,9 @@ func reviewedRoutes(raw string) (map[string]string, error) {
 	if bootstrap.PublicationEnabled() {
 		required = append(required, "publish-candidate")
 	}
+	if bootstrap.ExternalReviewEnabled() {
+		required = append(required, "repair-external-review")
+	}
 	if bootstrap.BuildEnabled() {
 		required = append(required, "build-merged")
 	}
