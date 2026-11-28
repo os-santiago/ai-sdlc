@@ -3,6 +3,7 @@ package executor
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"strings"
 )
 
@@ -64,6 +65,13 @@ candidate against the original Git source and requires fresh tests and review.
 %s
 </untrusted-repair-feedback>
 `, feedback)
+	}
+	if a.ExternalReview != nil {
+		// The items were sanitized and are JSON-encoded inside a fixed fence;
+		// a round that cannot be fenced adds nothing and is refused upstream.
+		if section, e := externalreview.Fence(a.ExternalReview.Items); e == nil {
+			prompt += section
+		}
 	}
 	return prompt
 }

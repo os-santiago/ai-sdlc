@@ -417,7 +417,8 @@ def configure_github_client(kubectl, cluster_uid, repository, refresh=False, ins
     return github_client.configure(secrets_api, kubectl, cluster_uid, repository, refresh)
 
 
-def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh=False, installer=None, project_manifest=None):
+def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh=False, installer=None, project_manifest=None,
+                                 external_review=False):
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     name = 'ai-sdlc-publication-client'
@@ -425,7 +426,9 @@ def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh
         raise ValueError('Publication supports only reviewed Homedir, Saferus or an installed project manifest')
     if api.owned_secret(kubectl, name, cluster_uid) is None and auth != 'gh-cli':
         raise ValueError('Publication needs an explicitly imported client via --github-auth gh-cli')
-    github_client.configure(api, kubectl, cluster_uid, repository, refresh, name=name)
+    # pull_requests write is verified only when external review repair is
+    # enabled; otherwise the credential's checks are unchanged.
+    github_client.configure(api, kubectl, cluster_uid, repository, refresh, name=name, pull_request_write=external_review)
     resource = api.read_resource(kubectl, 'secret', name)
     revision = (resource or {}).get('metadata', {}).get('resourceVersion', '')
     if not re.fullmatch(r'[0-9]{1,64}', revision):
@@ -502,6 +505,7 @@ def _main(argv, stack):
     parser.add_argument('--publication', action='store_true', default=None, help='Enable signed verified reviewed-repository PR publication; requires independent review')
     parser.add_argument('--independent-review', action='store_true', default=None, help='Enable isolated read-only review after behavior verification')
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
+    parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret')
@@ -623,6 +627,10 @@ def _main(argv, stack):
         raise ValueError('--console-images requires --flow-console')
     if args.flow_console and args.platform == 'konflux':
         raise ValueError('--flow-console is not supported on the Konflux platform yet')
+    if args.external_review_repair and not (args.publication and args.merge and args.independent_review):
+        raise ValueError('External review repair requires publication, merge and independent review')
+    if args.external_review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
+        raise ValueError('--external-review-repair requires an installation scope')
     if args.review_repair and not args.independent_review:
         raise ValueError('Review repair requires independent review')
     if args.review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -989,7 +997,7 @@ def _main(argv, stack):
         if args.profile == 'verification':
             candidate_install.apply_source_credential(execution_values, kubectl, cluster_uid, args.repository)
         if args.publication:
-            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest)
+            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair))
         if not openshift:
             offline_runtime.install(kubectl, provider, kind, args.cluster, cluster_uid, cache,
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])

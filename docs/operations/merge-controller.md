@@ -62,7 +62,7 @@ outside this set is dropped, and a gate with no known reason logs
 `ai_sdlc_merge_unresolved_review_threads` (see
 [metrics](metrics.md#merge-waits)).
 
-ai-sdlc cannot answer or resolve a review thread today. A third-party reviewer,
+ai-sdlc cannot answer or resolve a review thread today ([external review repair](external-review-repair.md) is designed for this and off by default). A third-party reviewer,
 for example CodeRabbit, that opens a thread on a published pull request
 therefore holds it in `merge-waiting-for-review-threads` until someone resolves
 the thread on the forge. Selection takes the oldest waiting publication first,

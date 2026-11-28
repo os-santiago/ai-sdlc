@@ -27,9 +27,9 @@ def load(path):
     fields = {'apiVersion', 'kind', 'cluster', 'provider', 'repository',
               'environment', 'profile', 'images'}
     budget = ('generationSeconds', 'generationSteps', 'generationAnswerTokens')
-    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', *budget} != fields:
+    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'externalReviewRepair', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', *budget} != fields:
         raise ValueError('Installation configuration requires exactly the documented fields')
-    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'publication', 'merge', *budget)):
+    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'externalReviewRepair', 'publication', 'merge', *budget)):
         raise ValueError('Installation configuration fields must be strings')
     if 'projectManifest' in config and (not config['projectManifest'] or '\x00' in config['projectManifest']
             or config['profile'] != 'verification' or config['repository'] in ('os-santiago/homedir', 'os-santiago/saferus')):
@@ -63,6 +63,9 @@ def load(path):
         raise ValueError('Publication requires verification, independent review and a reviewed repository')
     if 'merge' in config and (type(config['merge']) is not bool or (config['merge'] and config.get('publication') is not True)):
         raise ValueError('Merge requires explicit verified publication')
+    if 'externalReviewRepair' in config and (type(config['externalReviewRepair']) is not bool or (config['externalReviewRepair'] and (
+            config.get('publication') is not True or config.get('merge') is not True or config.get('independentReview') is not True))):
+        raise ValueError('External review repair requires a boolean, publication, merge and independent review')
     if 'generationSeconds' in config and (type(config['generationSeconds']) is not int or not 600 <= config['generationSeconds'] <= 900):
         raise ValueError('generationSeconds must be an integer from 600 to 900')
     if 'generationSteps' in config and (type(config['generationSteps']) is not int or not 24 <= config['generationSteps'] <= 32):
@@ -73,7 +76,7 @@ def load(path):
     if any(key in config for key in budget) and config['profile'] not in ('candidate', 'verification'):
         raise ValueError('A generation budget requires the candidate or verification profile')
     digest = 'sha256:' + hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
+    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'externalReviewRepair': 'external_review_repair', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
     values['images'] = (path.parent / config['images']).resolve()
     if 'buildBundle' in config:
         values['build_bundle'] = (path.parent / config['buildBundle']).resolve()

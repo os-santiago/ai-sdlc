@@ -82,6 +82,10 @@
       "type": "boolean",
       "description": "Allow at most one repair from original unused generation capacity; disabled by default."
     },
+    "externalReviewRepair": {
+      "type": "boolean",
+      "description": "Verify the publication credential for external review repair (reply to and resolve third-party review threads); disabled by default. Requires publication, merge and independent review."
+    },
     "generationSeconds": {
       "type": "integer",
       "minimum": 600,
@@ -300,6 +304,36 @@
           },
           "profile": {
             "const": "verification"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "externalReviewRepair"
+        ],
+        "properties": {
+          "externalReviewRepair": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "publication",
+          "merge",
+          "independentReview"
+        ],
+        "properties": {
+          "publication": {
+            "const": true
+          },
+          "merge": {
+            "const": true
+          },
+          "independentReview": {
+            "const": true
           }
         }
       }

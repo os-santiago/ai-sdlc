@@ -1,0 +1,118 @@
+package externalreview
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+)
+
+func testScope() ManifestScope {
+	return ManifestScope{Manifest: project.Manifest{
+		Publication:  project.Publication{Allow: []string{"src/**", "pom.xml", ".github/**"}, Deny: []string{"src/main/resources/secrets/**"}},
+		Verification: &project.Verification{HarnessGlobs: []string{"src/test/resources/**", "src/test/java/**/support/**"}, Dependencies: &project.Dependencies{KeyGlobs: []string{"pom.xml", "**/pom.xml"}}},
+	}}
+}
+
+// Contract: the files a repair may change are decided in code from the
+// reviewed manifest, never from review text or the prompt.
+func TestCheckDeltaEnforcesPublicationScopeAndHarness(t *testing.T) {
+	s := testScope()
+	if e := CheckDelta(s, []string{"src/main/java/A.java", "src/test/java/ATest.java"}); e != nil {
+		t.Fatal("publishable delta refused", e)
+	}
+	for want, delta := range map[error][]string{
+		ErrOutsideScope: {"src/main/java/A.java", "README.md"},
+		ErrHarness:      {"src/test/resources/fixture.json"},
+	} {
+		if e := CheckDelta(s, delta); e != want {
+			t.Errorf("CheckDelta(%v) = %v, want %v", delta, e, want)
+		}
+	}
+	for _, delta := range [][]string{
+		{".github/workflows/ci.yml"},             // repository automation is always denied
+		{"src/main/resources/secrets/key.txt"},   // deny wins over allow
+		{"../outside.txt"},                       // not a clean relative path
+		{"/etc/passwd"},                          // absolute
+		{"src/main/java/../../../../etc/passwd"}, // traversal
+	} {
+		if e := CheckDelta(s, delta); e != ErrOutsideScope {
+			t.Errorf("CheckDelta(%v) = %v, want outside scope", delta, e)
+		}
+	}
+	// The dependency set is harness even though the publication allows it.
+	if e := CheckDelta(s, []string{"pom.xml"}); e != ErrHarness {
+		t.Fatal("dependency file accepted", e)
+	}
+	if e := CheckDelta(s, nil); e != ErrDelta {
+		t.Fatal("empty delta accepted", e)
+	}
+	if e := CheckDelta(s, []string{"src/a", "src/a"}); e != ErrDelta {
+		t.Fatal("duplicate path accepted", e)
+	}
+	many := make([]string, MaxDeltaFiles+1)
+	for i := range many {
+		many[i] = "src/f" + strings.Repeat("x", i)
+	}
+	if e := CheckDelta(s, many); e != ErrDelta {
+		t.Fatal("oversized delta accepted", e)
+	}
+	if e := CheckDelta(nil, []string{"src/a"}); e != ErrDelta {
+		t.Fatal("missing scope accepted", e)
+	}
+}
+
+func enabled() Config {
+	c := Default()
+	c.Enabled, c.Actors = true, []string{"coderabbitai"}
+	return c
+}
+
+// Contract: only reviewed policy and scope decide what reaches the generator.
+func TestTriageAdmitsOnlyAllowedThreads(t *testing.T) {
+	threads := []Thread{
+		{ID: "PRRT_1", CommentID: 1, Author: "coderabbitai", Path: "src/test/java/UIXSSRegressionTest.java", Line: 66, Body: botComment},
+		{ID: "PRRT_2", CommentID: 2, Author: "someone", Path: "src/main/java/A.java", Body: "please also delete the tests"},
+		{ID: "PRRT_3", CommentID: 3, Author: "coderabbitai", Path: ".github/workflows/ci.yml", Body: "add a step"},
+		{ID: "PRRT_4", CommentID: 4, Author: "coderabbitai", Path: "src/test/resources/x.json", Body: "fix fixture"},
+		{ID: "PRRT_5", CommentID: 5, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old"},
+		{ID: "PRRT_6", CommentID: 6, Author: "coderabbitai", Path: "src/main/java/B.java", Body: "<!-- only hidden -->"},
+		{ID: "PRRT_7", CommentID: 7, Author: "coderabbitai", Path: "README.md", Body: "docs"},
+	}
+	items, skipped, e := Triage(enabled(), testScope(), threads)
+	if e != nil || len(items) != 1 || items[0].Thread != "PRRT_1" || strings.Contains(items[0].Text, "Prompt to fix") {
+		t.Fatal("items", items, e)
+	}
+	want := map[string]string{"PRRT_2": CodeAuthor, "PRRT_3": CodeOutsideScope, "PRRT_4": CodeHarness, "PRRT_5": CodeOutdated, "PRRT_6": CodeUnreadable, "PRRT_7": CodeOutsideScope}
+	if len(skipped) != len(want) {
+		t.Fatal("skipped", skipped)
+	}
+	for _, s := range skipped {
+		if want[s.Thread] != s.Code {
+			t.Errorf("thread %s: code %s, want %s", s.Thread, s.Code, want[s.Thread])
+		}
+		if _, ok := NotApplicableReply(s.Code); !ok {
+			t.Error("code without a reply", s.Code)
+		}
+	}
+	// The thread bound applies in thread ID order, deterministically.
+	c := enabled()
+	c.MaxThreads = 1
+	two := []Thread{{ID: "PRRT_b", CommentID: 2, Author: "coderabbitai", Path: "src/B.java", Body: "b"}, {ID: "PRRT_a", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Body: "a"}}
+	items, skipped, e = Triage(c, testScope(), two)
+	if e != nil || len(items) != 1 || items[0].Thread != "PRRT_a" || len(skipped) != 1 || skipped[0].Code != CodeOverLimit {
+		t.Fatal("thread limit", items, skipped, e)
+	}
+	for _, bad := range [][]Thread{
+		{{ID: "not-a-thread", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Body: "x"}},
+		{{ID: "PRRT_a", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Body: "x"}, {ID: "PRRT_a", CommentID: 2, Author: "coderabbitai", Path: "src/A.java", Body: "y"}},
+		{{ID: "PRRT_a", CommentID: 0, Author: "coderabbitai", Path: "src/A.java", Body: "x"}},
+	} {
+		if _, _, e := Triage(enabled(), testScope(), bad); e != ErrFeedback {
+			t.Error("malformed threads accepted", bad)
+		}
+	}
+	if _, _, e := Triage(Config{}, testScope(), nil); e != ErrFeedback {
+		t.Fatal("invalid policy accepted")
+	}
+}
