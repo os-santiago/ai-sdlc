@@ -36,9 +36,12 @@ REVOKE ALL ON external_review_rounds FROM PUBLIC;
 
 -- At most one reply per thread of a published pull request, written before
 -- the forge call (intent) and finished after it (sent, or uncertain when the
--- outcome is unknown). A thread with any row is never replied to again, so a
--- lost response cannot become a duplicate reply. Resolution follows the same
--- intent-first rule.
+-- outcome is unknown, including an intent the release manager swept after a
+-- crash). A thread with any row is never replied to again, so a lost
+-- response cannot become a duplicate reply. Resolution follows the same
+-- intent-first rule. A thread by a reviewer the policy does not list, and an
+-- over-limit thread, are never answered, so they never have a row; only an
+-- addressed thread or an outdated one may be resolved.
 CREATE TABLE external_review_replies (
     publication_id text NOT NULL REFERENCES published_records(publication_id),
     thread_id text NOT NULL CHECK (thread_id ~ '^PRRT_[A-Za-z0-9_-]{1,96}$'),
@@ -51,14 +54,19 @@ CREATE TABLE external_review_replies (
     resolve_state text NOT NULL DEFAULT 'none' CHECK (resolve_state IN ('none','intent','resolved','uncertain')),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     finished_at timestamptz,
+    resolve_started_at timestamptz,
     PRIMARY KEY (publication_id, thread_id),
     CHECK ((state = 'intent') = (finished_at IS NULL)),
     -- An addressed reply names its round and no code; a not-applicable one
     -- names its code.
     CHECK ((kind = 'addressed') = (round_id IS NOT NULL AND code = '')),
     CHECK (kind = 'addressed' OR code <> ''),
-    -- A thread is resolved only after a sent reply, and only when allowed.
-    CHECK (resolve_state = 'none' OR (resolve AND state = 'sent'))
+    CHECK (code NOT IN ('author-not-allowed','over-thread-limit')),
+    -- Resolution is allowed only for an addressed or an outdated thread
+    -- (externalreview.Resolvable), and happens only after a sent reply.
+    CHECK (NOT resolve OR kind = 'addressed' OR code = 'outdated'),
+    CHECK (resolve_state = 'none' OR (resolve AND state = 'sent')),
+    CHECK ((resolve_state = 'none') = (resolve_started_at IS NULL))
 );
 ALTER TABLE external_review_replies ENABLE ROW LEVEL SECURITY;
 ALTER TABLE external_review_replies FORCE ROW LEVEL SECURITY;

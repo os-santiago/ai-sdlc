@@ -233,6 +233,12 @@ func externalReviewFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tab
 		"expired": `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,state,finished_at) VALUES('external-repair-'||repeat('a',64),$1,1,'{}',repeat('b',64),'[]',repeat('c',64),clock_timestamp()+interval '1 hour','expired',clock_timestamp())`,
 		"intent":  `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),false)`,
 		"sent":    `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),false,'sent',clock_timestamp())`,
+		// A sent reply whose resolution is still in intent is in flight.
+		"resolve-intent": `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at,resolve_state,resolve_started_at) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),true,'sent',clock_timestamp(),'intent',clock_timestamp())`,
+		// Swept or finished outcomes are history.
+		"uncertain":     `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),false,'uncertain',clock_timestamp())`,
+		"resolve-swept": `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at,resolve_state,resolve_started_at) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),true,'sent',clock_timestamp(),'uncertain',clock_timestamp())`,
+		"resolved":      `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at,resolve_state,resolve_started_at) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),true,'sent',clock_timestamp(),'resolved',clock_timestamp())`,
 	} {
 		tx, err := db.Pool.BeginTx(ctx, nil)
 		if err != nil {
@@ -249,7 +255,7 @@ func externalReviewFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tab
 		f := &UpgradeFence{tx: tx, source: source, tables: tables, configurationHistory: true}
 		err = f.inspectHistory(ctx)
 		tx.Rollback()
-		admitted := name == "expired" || name == "sent"
+		admitted := name == "expired" || name == "sent" || name == "uncertain" || name == "resolve-swept" || name == "resolved"
 		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
 			t.Fatal("external review row", name, err)
 		}

@@ -1,6 +1,6 @@
 # External review repair
 
-Status: **off by default.** The building blocks, the journal and the planning step are in place. Deriving, verifying and pushing a repaired candidate is the next stage. This page describes the design and what runs today.
+Status: **off by default.** The building blocks, the journal, the planning step and the journal sweep are in place. Deriving, verifying and pushing a repaired candidate is the next stage. This page describes the design and what runs today.
 
 ## Problem
 
@@ -22,15 +22,15 @@ It also refuses any work item that has already published (`NOT EXISTS publicatio
 | Guarantee | How it is enforced (`internal/externalreview`) |
 |---|---|
 | Reviewer text is untrusted | `Sanitize` checks size, encoding and charset. `Fence` emits the text only as JSON inside a fixed `<untrusted-external-review>` fence (see the table below) |
-| Only reviewed actors | `Config.Actors`. A thread by anyone else is answered with `author-not-allowed` and never reaches the generator |
-| Files are limited by code, not by the prompt | `CheckDelta` refuses a repaired delta that changes a path `publication.allow` does not admit (deny rules and `.github/**` win), or that changes the test harness or the dependency set. `Triage` also skips threads on such paths |
+| Only reviewed actors | `Config.Actors`. A thread by anyone else (a maintainer, another person or bot) is classified `author-not-allowed` first, whatever else holds for it. It never reaches the generator, and ai-sdlc never replies to it or resolves it: it is not ai-sdlc's to answer, and it keeps holding the merge gate until a person resolves it |
+| Files are limited by code, not by the prompt | `CheckDelta` refuses a repaired delta that changes a path `publication.allow` does not admit (deny rules and `.github/**` win), or that changes the test harness or the dependency set. `Triage` also skips threads on such paths. The harness is the manifest's `verification.harnessGlobs` plus its dependency files; a manifest without a verification block (such as the built-in reference repositories) uses the default harness below |
 | Budget | `Authorize`: at most `maxRounds` rounds per publication (default 1, at most 3). An open or failed round ends the budget. Each round has a deadline (`deadlineSeconds`, default 45 minutes, at most 2 hours) |
-| Thread bound | `maxThreads` per round (default 5, at most 10). Threads beyond it are answered `over-thread-limit`. A pull request with more than 100 threads is not read |
+| Thread bound | `maxThreads` per round (default 5, at most 10). Threads beyond it are classified `over-thread-limit` and get no reply, so a later round can still address them. A pull request with more than 100 threads is not read. A first comment over 64 KiB is not held: the thread is `unreadable`, and the rest of the read goes on. Comment bodies are read in batches of at most 10 per response (2 MiB each, split in halves when larger) |
 | Lineage | All rounds share one publication, candidate and base. Round 1's parent is the published head, and each later round's parent is the previous round's pushed commit. The same feedback is never retried, and the delta stays cumulative against the original base |
 | Generator context | The executor `Assignment.ExternalReview` binds its items through `Lineage.FeedbackSHA256`. It cannot be combined with a review repair, and it is admitted only before the round's deadline |
 | Push | `Writer.FastForward` moves only the pull request branch, only forward, and only if the branch still points at the expected parent. It uses GraphQL `updateRefs` with `beforeOid` and `force: false`, so the server checks both in the same write. It re-reads the branch before and after. A branch that moved, even back to an ancestor in the window between read and write, writes nothing |
 | Replies | `AddressedReply` and `NotApplicableReply` are fixed templates, and `ValidReply` refuses anything else. No review text, path or model output is ever posted |
-| Resolution | An addressed thread is resolved. A not-applicable thread is resolved only when `resolveNotApplicable` is true; the default is false, so a person resolves it |
+| Resolution | An addressed thread is resolved. A not-applicable thread is resolved only when `resolveNotApplicable` is true (default false) **and** its code is resolvable; today only `outdated` is (see [Resolution](#resolution)). The journal's constraints enforce the same set |
 | Identity | The publication credential. The installer verifies `pull_requests: write` only when the feature is enabled (see below) |
 
 The untrusted-text rules are:
@@ -38,8 +38,8 @@ The untrusted-text rules are:
 | Rule | Bound |
 |---|---|
 | Raw comment size | At most 64 KiB, and valid UTF-8 |
-| Removed content | HTML comments, `<details>` blocks including nested ones (machine prompts, committable suggestions), and HTML tags |
-| Charset | Only printable characters and newlines remain. Control, format (bidirectional overrides, zero-width), private-use and unassigned code points are dropped |
+| Removed content | HTML comments, `<details>` blocks including nested ones (machine prompts, committable suggestions), and HTML tags. Removal repeats until nothing changes, so a split tag such as `<det<b>ails>` cannot reassemble a block; a body still changing after 8 passes is refused. An opening `<details>` tag with any length of attributes, or without a closing `>`, still opens a block, which is dropped |
+| Charset | Only printable characters and newlines remain. Control, format (bidirectional overrides, zero-width), private-use and unassigned code points are dropped, as are variation selectors (U+FE00 to U+FE0F, U+E0100 to U+E01EF) and Hangul fillers (U+115F, U+1160, U+3164, U+FFA0). A run of combining marks is cut to 4 |
 | Size after filtering | At most 4 KiB per comment and 16 KiB per round |
 
 ## Policy
@@ -65,7 +65,24 @@ A credential that reports no scopes, such as a fine-grained token, cannot be ver
 |---|---|---|
 | `--external-review-repair` | `externalReviewRepair` | Enables the feature. Requires publication, merge, independent review and at least one actor |
 | `--external-review-actor LOGIN` (repeatable, 1 to 8) | `externalReviewActors` | Reviewer logins whose threads may be addressed |
-| `--external-review-resolve-not-applicable` | `externalReviewResolveNotApplicable` | Also resolve threads answered as not applicable. Off by default |
+| `--external-review-resolve-not-applicable` | `externalReviewResolveNotApplicable` | Also resolve a listed reviewer's thread answered as `outdated`. No other thread is ever resolved as not applicable. Off by default |
+
+When the feature is enabled, `install.py plan` shows it as `externalReviewRepair` (enabled, actors, `resolveNotApplicable`). Without the option the plan output is unchanged.
+
+## Resolution
+
+Each not-applicable code is answered, resolvable, or neither, for a stated reason (`externalreview.Answered` and `Resolvable`):
+
+| Code | Reply | Resolved with `resolveNotApplicable` | Why |
+|---|---|---|---|
+| `author-not-allowed` | No | No | The thread is by a login not on the actor list, such as a maintainer's "do not merge". It is not ai-sdlc's to answer, and resolving it would satisfy the ruleset's required thread resolution and let the pull request merge |
+| `over-thread-limit` | No | No | The thread is from a listed reviewer and only waits for a later round. A permanent reply would keep it from ever being addressed |
+| `outdated` | Yes | Yes | The forge itself reports that the commented lines changed after the comment, and the thread is by a listed reviewer. Such reviewers resolve outdated threads themselves |
+| `outside-publication-scope`, `test-harness` | Yes | No | The finding may be valid, but only a person may change those files |
+| `unreadable` | Yes | No | Nobody read the comment; resolving it could hide a valid finding |
+| `not-reproduced`, `outside-request` | Yes | No | The reply asks a person to decide |
+
+Turning `resolveNotApplicable` on later resolves the `outdated` threads already answered. A resolution whose intent failed to record is retried by the next step. One whose forge outcome is unknown is `uncertain` and never retried.
 
 ## What runs today: planning
 
@@ -76,7 +93,12 @@ Planning runs only when the policy is enabled. After a merge poll that finds a p
 3. Answers each not-applicable thread once with its fixed template reply. The reply is journaled in `external_review_replies` before the forge call and finished as `sent`, or as `uncertain` when the outcome is unknown. A thread with any row is never answered again. The thread is resolved only when `resolveNotApplicable` allows it, also journaled first.
 4. Checks the round the remaining items would start against the budget and lineage of the recorded rounds (`externalreview.Authorize`).
 
-Planning records no round, so it never spends a publication's budget; rounds are recorded by the stage that runs them. Every forge write re-reads the policy first, and a disabled policy refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing.
+Planning records no round, so it never spends a publication's budget; rounds are recorded by the stage that runs them. At most `maxThreads` threads get a forge write per step. Immediately before every forge write, the write fence re-checks:
+- the policy: still enabled, with the same actors, thread bound and `resolveNotApplicable`;
+- the publication: still published for the same candidate, with no merge attempt queued, claimed, merged, or failed other than provably not sent;
+- the pull request: still open, not a draft, at the expected head, base and branch.
+
+Any change refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing to the forge.
 
 The release manager logs one bounded line per step, for example:
 
@@ -93,6 +115,46 @@ Migration 0043 adds two tables:
 - `external_review_replies`.
 
 Both tables are owned by the release manager under row-level security and granted with the merge capability. A configuration upgrade from a source without 0043 is admitted (`store.ExternalReviewMigrations`). On a source with 0043, a planned round, or a reply or resolution still at `intent`, is in-flight work that the upgrade fence refuses.
+
+The table constraints repeat the reply rules: no row for `author-not-allowed` or `over-thread-limit`, and resolution only for an addressed or `outdated` thread after a sent reply.
+
+### Stranded intents
+
+A reply or resolution is journaled as `intent` before its forge call. If the release manager is killed in that window, or the outcome fails to record, the row stays at `intent`, and the upgrade fence would refuse every later configuration upgrade. Every merge poll (once a minute, whether or not the policy is enabled), the release manager therefore runs `store.SweepExternalReviewIntents`, which:
+- records as `uncertain` every reply, and every resolution, that has been in `intent` for more than 10 minutes (`store.ExternalReviewIntentAge`); a planning step is bounded to one minute, so the sweep never races a live write;
+- expires planned rounds past their deadline.
+
+`uncertain` is final: that reply is never sent again and that resolution is never retried, so the sweep keeps at-most-once. When it changes rows it logs `external review: swept stranded journal rows=N`. A failed sweep logs `external review stopped safely: sweep` and counts `ai_sdlc_stops_total{loop="external-review",stage="sweep"}`.
+
+### Recovery runbook: an upgrade refused for external review rows
+
+1. Confirm the cause. The configuration upgrade fails with the upgrade fence's history refusal, and the release manager is the only writer of these tables. Run this read-only query, which returns counts only, as the administrative role the migrator uses (a superuser or a role with `BYPASSRLS`; both tables force row-level security, so any other role, the table owner included, sees no rows):
+   ```sql
+   SELECT (SELECT count(*) FROM external_review_replies WHERE state='intent') AS reply_intents,
+          (SELECT count(*) FROM external_review_replies WHERE resolve_state='intent') AS resolve_intents,
+          (SELECT count(*) FROM external_review_rounds WHERE state='planned') AS planned_rounds;
+   ```
+2. Make sure the release manager runs with the merge capability, then wait at least 10 minutes and one more merge poll. The sweep moves every stranded intent to `uncertain` and expires rounds past their deadline. Check its log line.
+3. If a planned round remains, it is still before its deadline (at most 2 hours). Wait for the deadline, or for the round to finish.
+4. If rows remain because the release manager cannot run (for example its merge capability was removed), apply the same transition by hand as that administrative role, and only after confirming no release manager pod is running:
+   ```sql
+   UPDATE external_review_replies SET state='uncertain', finished_at=clock_timestamp() WHERE state='intent';
+   UPDATE external_review_replies SET resolve_state='uncertain' WHERE resolve_state='intent';
+   UPDATE external_review_rounds SET state='expired', finished_at=clock_timestamp() WHERE state='planned';
+   ```
+   Never delete rows or set them back to `none`. Doing so would allow a second reply or resolution on the same thread.
+5. Re-run the upgrade. Look at each `uncertain` thread on the pull request: a person decides whether a reply was posted and whether to resolve it.
+
+## Default harness
+
+A manifest without a `verification` block has no harness globs or dependency set, so `ManifestScope.Harness` uses `externalreview.DefaultHarness`. It protects:
+- any path with a directory named `test`, `tests`, `__tests__`, `spec`, `testdata`, `fixtures`, `__mocks__`, `e2e`, `.mvn` or `gradle`;
+- build and dependency files: `package.json`, lockfiles (npm, Yarn, pnpm, Cargo, Go, Bundler, Composer, Poetry, Pipenv, uv), `pom.xml`, Maven and Gradle wrappers and build files, `go.mod`, `go.work`, `Cargo.toml`, `requirements*.txt`, `constraints*.txt`, `pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`, `Gemfile`, `composer.json`, `Makefile`, `CMakeLists.txt`, `Dockerfile`, `Containerfile`, `docker-compose*`, `Jenkinsfile`, `.gitlab-ci.yml`;
+- test configuration: `tsconfig*.json`, Jest, Vitest, Karma, Playwright, Cypress, Mocha, Babel, webpack, Vite, Rollup and ESLint configuration, `tox.ini`, `noxfile.py`, `pytest.ini`, `conftest.py`;
+- test files by name: `*.test.*`, `*.spec.*`, `*_test.*`, `test_*.py`, `*Test.java`, `*Tests.java`, `*IT.java`, `*Test.kt`, `*Tests.kt`;
+- any path that is not clean and relative.
+
+For example, `tests/ttl.test.mjs` in the saferus reference repository is harness, while `web/static/ttl.js` is not. A manifest with a verification block uses only its own harness.
 
 ## Next stage
 

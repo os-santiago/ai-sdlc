@@ -142,7 +142,7 @@ func main() {
 		return loadExternalReviewPolicy("/etc/ai-sdlc/merge/external-review.json")
 	}
 	externalReviewStep := func(ctx context.Context, wait *mergeflow.Wait) {
-		if wait == nil || !hasReason(wait.Reasons, mergegate.ReasonThreadsUnresolved) {
+		if !externalReviewApplies(wait) {
 			return
 		}
 		cfg, e := externalReviewPolicy()
@@ -293,6 +293,10 @@ func main() {
 		// unready cannot hold later ones.
 		rotation := &mergeflow.Rotation{}
 		stopMerge := bootstrap.Periodic(time.Minute, func(ctx context.Context) {
+			// The journal sweep runs whatever the policy says: rows left in
+			// intent while the feature was enabled would otherwise block
+			// every later configuration upgrade. It touches no forge.
+			sweepExternalReview(ctx, c.DB)
 			r, e := mergeRuntime()
 			if e != nil {
 				log.Print("merge credential unavailable")
@@ -462,6 +466,31 @@ func loadExternalReviewPolicy(path string) (externalreview.Config, error) {
 		return externalreview.Config{}, e
 	}
 	return externalreview.ParseConfig(raw)
+}
+
+// externalReviewApplies reports whether a merge wait is one external review
+// planning acts on: a pull request the gate holds on unresolved threads.
+func externalReviewApplies(wait *mergeflow.Wait) bool {
+	return wait != nil && hasReason(wait.Reasons, mergegate.ReasonThreadsUnresolved)
+}
+
+type externalReviewSweeper interface {
+	SweepExternalReviewIntents(context.Context) (int64, error)
+}
+
+// sweepExternalReview records stranded external review intents uncertain
+// (store.SweepExternalReviewIntents) and logs a bounded line when it changed
+// any.
+func sweepExternalReview(ctx context.Context, db externalReviewSweeper) {
+	n, e := db.SweepExternalReviewIntents(ctx)
+	if e != nil {
+		metrics.Stop("release-manager", "external-review", "sweep")
+		log.Print("external review stopped safely: sweep")
+		return
+	}
+	if n > 0 {
+		log.Print("external review: swept stranded journal rows=" + strconv.FormatInt(n, 10))
+	}
 }
 
 func hasReason(reasons []string, want string) bool {

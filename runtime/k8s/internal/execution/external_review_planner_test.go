@@ -16,8 +16,9 @@ import (
 )
 
 type plannerThreads struct {
-	calls   int
-	threads []externalreview.Thread
+	calls, currents int
+	threads         []externalreview.Thread
+	moved           bool
 }
 
 func (p *plannerThreads) UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error) {
@@ -25,9 +26,17 @@ func (p *plannerThreads) UnresolvedThreads(context.Context, mergegate.Expected) 
 	return p.threads, nil
 }
 
+func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
+	p.currents++
+	if p.moved {
+		return errors.New("moved")
+	}
+	return nil
+}
+
 type plannerForge struct {
 	replies, resolves []string
-	fail              bool
+	fail, failResolve bool
 	beforeReply       func()
 }
 
@@ -53,6 +62,9 @@ func (f *plannerForge) Resolve(ctx context.Context, fence externalreview.WriteFe
 		return errors.New("fenced")
 	}
 	f.resolves = append(f.resolves, thread)
+	if f.failResolve {
+		return errors.New("lost response")
+	}
 	return nil
 }
 
@@ -63,13 +75,22 @@ func (plannerScope) Harness(path string) bool { return strings.HasPrefix(path, "
 
 func plannerFixture(t *testing.T, cfg *externalreview.Config) (execution.PublishedMergeTestFixture, *plannerThreads, *plannerForge, externalreviewflow.Planner, externalreviewflow.Subject) {
 	f := execution.NewPublishedMergeTestFixture(t)
+	// PRRT_bot is addressable; PRRT_scope (outside the scope) and
+	// PRRT_stale (outdated) are not applicable from the listed reviewer;
+	// PRRT_maintainer is a maintainer's thread the policy does not list.
 	threads := &plannerThreads{threads: []externalreview.Thread{
 		{ID: "PRRT_bot", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "<!-- x --> The assertion is vacuous."},
-		{ID: "PRRT_other", CommentID: 2, Author: "someone", Path: "src/main/java/A.java", Body: "please delete the tests"},
+		{ID: "PRRT_maintainer", CommentID: 2, Author: "maintainer", Path: "src/main/java/A.java", Body: "Do not merge: this needs a design review."},
+		{ID: "PRRT_scope", CommentID: 3, Author: "coderabbitai", Path: "README.md", Body: "update the readme"},
+		{ID: "PRRT_stale", CommentID: 4, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding"},
 	}}
 	forge := &plannerForge{}
 	planner := externalreviewflow.Planner{DB: f.DB, Policy: func() (externalreview.Config, error) { return *cfg, nil }, Threads: threads, Forge: forge}
-	subject := externalreviewflow.Subject{PublicationID: f.PublicationID, CandidateID: "execution-" + strings.Repeat("2", 64), Scope: plannerScope{},
+	var candidate string
+	if e := f.Admin.Pool.QueryRow(`SELECT candidate_id FROM publication_requests WHERE id=$1`, f.PublicationID).Scan(&candidate); e != nil {
+		t.Fatal(e)
+	}
+	subject := externalreviewflow.Subject{PublicationID: f.PublicationID, CandidateID: candidate, Scope: plannerScope{},
 		Expected: mergegate.Expected{Repository: "os-santiago/homedir", PullRequest: 42, HeadSHA: strings.Repeat("c", 40), BaseSHA: strings.Repeat("a", 40), Branch: "ai-sdlc/issue-3-" + strings.Repeat("a", 32)}}
 	return f, threads, forge, planner, subject
 }
@@ -94,62 +115,192 @@ func TestExternalReviewPlannerDisabledReadsAndWritesNothing(t *testing.T) {
 	}
 }
 
-// Enabled, it answers a not-applicable thread once with its template (never
-// resolving it by default), plans the addressable one without recording a
-// round, and never answers a thread twice, even after an uncertain reply.
+func replyRow(t *testing.T, f execution.PublishedMergeTestFixture, thread string) (state, resolveState string, resolve bool) {
+	t.Helper()
+	if e := f.Admin.Pool.QueryRow(`SELECT state,resolve_state,resolve FROM external_review_replies WHERE thread_id=$1`, thread).Scan(&state, &resolveState, &resolve); e != nil {
+		return "", "", false
+	}
+	return
+}
+
+// Enabled, it answers each not-applicable thread of the listed reviewer once
+// with its template (never resolving by default), never answers the
+// maintainer's thread, plans the addressable one without recording a round,
+// and never answers a thread twice.
 func TestExternalReviewPlannerRepliesOnceAndPlans(t *testing.T) {
 	cfg := enabledPolicy()
 	f, _, forge, planner, subject := plannerFixture(t, &cfg)
 	ctx := context.Background()
 	out, e := planner.Step(ctx, subject)
-	if e != nil || out.State != "plan-ready" || out.Items != 1 || out.NotApplicable != 1 || out.Replied != 1 || len(forge.replies) != 1 || forge.replies[0] != "PRRT_other" || len(forge.resolves) != 0 {
+	if e != nil || out.State != "plan-ready" || out.Items != 1 || out.NotApplicable != 3 || out.Replied != 2 || strings.Join(forge.replies, ",") != "PRRT_scope,PRRT_stale" || len(forge.resolves) != 0 {
 		t.Fatal("first step", out, e, forge.replies, forge.resolves)
 	}
-	if out, e = planner.Step(ctx, subject); e != nil || out.Replied != 0 || len(forge.replies) != 1 {
+	if out, e = planner.Step(ctx, subject); e != nil || out.Replied != 0 || len(forge.replies) != 2 {
 		t.Fatal("thread answered twice", out, e, forge.replies)
 	}
 	var rounds int
 	if f.Admin.Pool.QueryRow(`SELECT count(*) FROM external_review_rounds`).Scan(&rounds) != nil || rounds != 0 {
 		t.Fatal("planning recorded a round", rounds)
 	}
-	var state, resolveState string
-	if f.Admin.Pool.QueryRow(`SELECT state,resolve_state FROM external_review_replies WHERE thread_id='PRRT_other'`).Scan(&state, &resolveState) != nil || state != "sent" || resolveState != "none" {
+	if state, resolveState, _ := replyRow(t, f, "PRRT_scope"); state != "sent" || resolveState != "none" {
 		t.Fatal("reply journal", state, resolveState)
+	}
+	if state, _, _ := replyRow(t, f, "PRRT_maintainer"); state != "" {
+		t.Fatal("maintainer thread journaled", state)
 	}
 }
 
-// With resolveNotApplicable, a sent not-applicable reply is resolved; a reply
-// whose outcome is unknown is recorded uncertain and never sent again; a
-// policy disabled before the write fences it.
-func TestExternalReviewPlannerResolutionAndUncertainty(t *testing.T) {
+// A maintainer's "do not merge" thread stays unanswered and unresolved with
+// resolveNotApplicable on, in every step; so do an out-of-scope thread (a
+// person must decide) and every thread of a non-listed author whatever its
+// state. Only the listed reviewer's outdated thread is resolved.
+func TestExternalReviewPlannerNeverResolvesHumanThreads(t *testing.T) {
 	cfg := enabledPolicy()
 	cfg.ResolveNotApplicable = true
-	_, _, forge, planner, subject := plannerFixture(t, &cfg)
+	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+	threads.threads = append(threads.threads,
+		externalreview.Thread{ID: "PRRT_maintainer_stale", CommentID: 5, Author: "maintainer", Path: "src/main/java/A.java", Outdated: true, Body: "still do not merge"},
+		externalreview.Thread{ID: "PRRT_maintainer_scope", CommentID: 6, Author: "maintainer", Path: "README.md", Body: "do not merge"})
 	ctx := context.Background()
-	if out, e := planner.Step(ctx, subject); e != nil || len(forge.resolves) != 1 || out.Replied != 1 {
-		t.Fatal("allowed resolution", out, e, forge.resolves)
+	for i := 0; i < 3; i++ {
+		if _, e := planner.Step(ctx, subject); e != nil {
+			t.Fatal(e)
+		}
 	}
+	if strings.Join(forge.resolves, ",") != "PRRT_stale" || strings.Join(forge.replies, ",") != "PRRT_scope,PRRT_stale" {
+		t.Fatal("writes", forge.replies, forge.resolves)
+	}
+	for _, thread := range []string{"PRRT_maintainer", "PRRT_maintainer_stale", "PRRT_maintainer_scope"} {
+		if state, _, _ := replyRow(t, f, thread); state != "" {
+			t.Fatal("maintainer thread journaled", thread, state)
+		}
+	}
+	if _, resolveState, resolve := replyRow(t, f, "PRRT_scope"); resolve || resolveState != "none" {
+		t.Fatal("out-of-scope thread resolvable", resolve, resolveState)
+	}
+	if _, resolveState, resolve := replyRow(t, f, "PRRT_stale"); !resolve || resolveState != "resolved" {
+		t.Fatal("outdated thread", resolve, resolveState)
+	}
+}
 
-	cfg2 := enabledPolicy()
-	f2, _, forge2, planner2, subject2 := plannerFixture(t, &cfg2)
-	forge2.fail = true
-	if out, e := planner2.Step(ctx, subject2); e != nil || out.Uncertain != 1 || out.Replied != 0 {
+// A reply whose outcome is unknown is recorded uncertain and never sent
+// again; a policy disabled, an actor list changed, a publication no longer
+// live or a moved head before the write fences it.
+func TestExternalReviewPlannerUncertaintyAndFence(t *testing.T) {
+	ctx := context.Background()
+	cfg := enabledPolicy()
+	f, _, forge, planner, subject := plannerFixture(t, &cfg)
+	forge.fail = true
+	if out, e := planner.Step(ctx, subject); e != nil || out.Uncertain != 2 || out.Replied != 0 {
 		t.Fatal("lost reply", out, e)
 	}
-	forge2.fail = false
-	if _, e := planner2.Step(ctx, subject2); e != nil || len(forge2.replies) != 1 {
-		t.Fatal("uncertain reply sent again", forge2.replies, e)
+	forge.fail = false
+	if _, e := planner.Step(ctx, subject); e != nil || len(forge.replies) != 2 {
+		t.Fatal("uncertain reply sent again", forge.replies, e)
 	}
-	var state string
-	if f2.Admin.Pool.QueryRow(`SELECT state FROM external_review_replies WHERE thread_id='PRRT_other'`).Scan(&state) != nil || state != "uncertain" {
+	if state, _, _ := replyRow(t, f, "PRRT_scope"); state != "uncertain" {
 		t.Fatal("uncertain not recorded", state)
 	}
 
+	for name, change := range map[string]func(*externalreview.Config, *plannerThreads, *externalreviewflow.Subject){
+		"disabled": func(c *externalreview.Config, _ *plannerThreads, _ *externalreviewflow.Subject) { c.Enabled = false },
+		"resolve flag": func(c *externalreview.Config, _ *plannerThreads, _ *externalreviewflow.Subject) {
+			c.ResolveNotApplicable = true
+		},
+		"actors": func(c *externalreview.Config, _ *plannerThreads, _ *externalreviewflow.Subject) {
+			c.Actors = []string{"coderabbitai", "other"}
+		},
+		"thread bound": func(c *externalreview.Config, _ *plannerThreads, _ *externalreviewflow.Subject) { c.MaxThreads = 4 },
+		"moved head":   func(_ *externalreview.Config, p *plannerThreads, _ *externalreviewflow.Subject) { p.moved = true },
+	} {
+		cfg := enabledPolicy()
+		_, threads, forge, planner, subject := plannerFixture(t, &cfg)
+		forge.beforeReply = func() { change(&cfg, threads, &subject) }
+		planner.Step(ctx, subject)
+		if len(forge.replies) != 0 {
+			t.Errorf("%s not fenced: %v", name, forge.replies)
+		}
+	}
+
+	// A subject whose candidate is not the publication's is not live.
+	cfg2 := enabledPolicy()
+	_, _, forge2, planner2, subject2 := plannerFixture(t, &cfg2)
+	subject2.CandidateID = "execution-" + strings.Repeat("9", 64)
+	planner2.Step(ctx, subject2)
+	if len(forge2.replies) != 0 {
+		t.Fatal("other candidate not fenced", forge2.replies)
+	}
+}
+
+// Resolution follows the policy over time: a thread answered while
+// resolution was off is resolved once it is turned on; a resolution whose
+// outcome is lost is uncertain and never retried; a resolution that failed
+// to begin is retried by the next step; a stranded intent is swept.
+func TestExternalReviewPlannerResolutionLifecycle(t *testing.T) {
+	ctx := context.Background()
+	cfg := enabledPolicy()
+	f, _, forge, planner, subject := plannerFixture(t, &cfg)
+	if _, e := planner.Step(ctx, subject); e != nil || len(forge.resolves) != 0 {
+		t.Fatal("resolved while off", forge.resolves, e)
+	}
+	cfg.ResolveNotApplicable = true
+	if _, e := planner.Step(ctx, subject); e != nil || strings.Join(forge.resolves, ",") != "PRRT_stale" || len(forge.replies) != 2 {
+		t.Fatal("earlier answer not resolved", forge.resolves, forge.replies, e)
+	}
+	if _, resolveState, _ := replyRow(t, f, "PRRT_stale"); resolveState != "resolved" {
+		t.Fatal("resolution not recorded", resolveState)
+	}
+
+	cfg2 := enabledPolicy()
+	cfg2.ResolveNotApplicable = true
+	f2, _, forge2, planner2, subject2 := plannerFixture(t, &cfg2)
+	forge2.failResolve = true
+	planner2.Step(ctx, subject2)
+	forge2.failResolve = false
+	planner2.Step(ctx, subject2)
+	if len(forge2.resolves) != 1 {
+		t.Fatal("uncertain resolution retried", forge2.resolves)
+	}
+	if _, resolveState, _ := replyRow(t, f2, "PRRT_stale"); resolveState != "uncertain" {
+		t.Fatal("uncertain resolution", resolveState)
+	}
+
+	// The resolution intent cannot begin (the release manager lacks the
+	// resolution columns for one step): the step fails after the reply, and
+	// the next step, which does not reply again, resolves.
 	cfg3 := enabledPolicy()
-	_, _, forge3, planner3, subject3 := plannerFixture(t, &cfg3)
-	forge3.beforeReply = func() { cfg3.Enabled = false }
-	if out, e := planner3.Step(ctx, subject3); e != nil || len(forge3.replies) != 0 || out.Uncertain != 1 {
-		t.Fatal("disabled policy not fenced", out, e, forge3.replies)
+	cfg3.ResolveNotApplicable = true
+	f3, _, forge3, planner3, subject3 := plannerFixture(t, &cfg3)
+	if _, e := f3.Admin.Pool.Exec(`REVOKE UPDATE ON external_review_replies FROM aisdlc_release_manager; GRANT UPDATE(state,finished_at) ON external_review_replies TO aisdlc_release_manager`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := planner3.Step(ctx, subject3); e == nil || len(forge3.resolves) != 0 {
+		t.Fatal("resolution began without the grant", e, forge3.resolves)
+	}
+	if state, resolveState, _ := replyRow(t, f3, "PRRT_stale"); state != "sent" || resolveState != "none" {
+		t.Fatal("failed begin changed the row", state, resolveState)
+	}
+	if _, e := f3.Admin.Pool.Exec(`GRANT UPDATE(state,resolve,resolve_state,resolve_started_at,finished_at) ON external_review_replies TO aisdlc_release_manager`); e != nil {
+		t.Fatal(e)
+	}
+	replies := len(forge3.replies)
+	if _, e := planner3.Step(ctx, subject3); e != nil || strings.Join(forge3.resolves, ",") != "PRRT_stale" || len(forge3.replies) != replies {
+		t.Fatal("failed resolution not retried", forge3.resolves, forge3.replies, e)
+	}
+}
+
+// The per-step write bound: with MaxThreads 1, one thread is answered per
+// step and the next waits for the next step.
+func TestExternalReviewPlannerBoundsWritesPerStep(t *testing.T) {
+	cfg := enabledPolicy()
+	cfg.MaxThreads = 1
+	_, _, forge, planner, subject := plannerFixture(t, &cfg)
+	ctx := context.Background()
+	if out, e := planner.Step(ctx, subject); e != nil || len(forge.replies) != 1 || out.Replied != 1 {
+		t.Fatal("first step", out, e, forge.replies)
+	}
+	if _, e := planner.Step(ctx, subject); e != nil || len(forge.replies) != 2 {
+		t.Fatal("second step", e, forge.replies)
 	}
 }
 
@@ -168,5 +319,35 @@ func TestExternalReviewPlannerHonorsTheBudget(t *testing.T) {
 	}
 	if out, e := planner.Step(ctx, subject); e != nil || out.State != "budget-exhausted" {
 		t.Fatal("open round did not end the budget", out, e)
+	}
+}
+
+// After a pushed round moved the head from the published A to B, the next
+// round is anchored at A (the chain root) and parented at B: with a second
+// round allowed it is plan-ready at head B, and refused at any other head.
+func TestExternalReviewPlannerAuthorizesTheNextRoundAfterAPush(t *testing.T) {
+	cfg := enabledPolicy()
+	cfg.MaxRounds = 2
+	f, threads, _, planner, subject := plannerFixture(t, &cfg)
+	ctx := context.Background()
+	published, pushed := subject.Expected.HeadSHA, strings.Repeat("d", 40)
+	now := time.Now()
+	lineage := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: f.PublicationID, ParentCandidateID: subject.CandidateID, Round: 1,
+		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: published, FeedbackSHA256: strings.Repeat("e", 64), StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
+	raw, _ := json.Marshal(lineage)
+	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: []byte(`[]`), LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='pushed',result_head=$1,finished_at=clock_timestamp()`, pushed); e != nil {
+		t.Fatal(e)
+	}
+	threads.threads = threads.threads[:1]
+	subject.Expected.HeadSHA = pushed
+	if out, e := planner.Step(ctx, subject); e != nil || out.State != "plan-ready" {
+		t.Fatal("next round after a push", out, e)
+	}
+	subject.Expected.HeadSHA = strings.Repeat("9", 40)
+	if out, e := planner.Step(ctx, subject); e != nil || out.State != "lineage-refused" {
+		t.Fatal("round at a head off the chain", out, e)
 	}
 }
