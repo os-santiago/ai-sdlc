@@ -98,7 +98,7 @@ func (db *DB) CreateModelAllocation(ctx context.Context, a ModelAllocation) erro
 			return err
 		}
 		var reservedChild bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1)`, a.ID).Scan(&reservedChild); err != nil || reservedChild {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1) OR EXISTS(SELECT 1 FROM external_repair_executions WHERE child_allocation_id=$1)`, a.ID).Scan(&reservedChild); err != nil || reservedChild {
 			return errModelPolicy
 		}
 		var now time.Time
@@ -126,7 +126,7 @@ func (db *DB) CreateModelAllocation(ctx context.Context, a ModelAllocation) erro
 type lockedModel struct {
 	workItem, model, state, podUID      string
 	allocationID                        string
-	derived                             bool
+	derived, external                   bool
 	budget, allocation                  ModelLimits
 	budgetUsed, allocationUsed          ModelLimits
 	responseLimit                       int
@@ -168,7 +168,7 @@ func refreshModelTime(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 	// immediately, even if the periodic recovery sweep has not run. The parent
 	// lock serializes all call transitions; this observation needs no call lock.
 	var expired bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND (c.state IN ('reserved','started') OR (c.state='completed' AND c.response_handed_off_at IS NULL)) AND c.expires_at<=$2 AND (($3 AND a.id=$4::uuid) OR (NOT $3 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id))))`, l.workItem, l.now, l.derived, l.allocationID).Scan(&expired); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND (c.state IN ('reserved','started') OR (c.state='completed' AND c.response_handed_off_at IS NULL)) AND c.expires_at<=$2 AND (($3 AND a.id=$4::uuid) OR (NOT $3 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id))))`, l.workItem, l.now, l.derived, l.allocationID).Scan(&expired); err != nil {
 		return err
 	}
 	if expired && l.state == "active" {
@@ -183,7 +183,8 @@ func (l lockedModel) active() bool {
 	return l.state == "active" && l.now.Before(l.budgetExpiry) && l.now.Before(l.allocationExpiry)
 }
 func stopModel(ctx context.Context, tx *sql.Tx, l lockedModel, reason string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET state='stopped',stop_reason=$2 WHERE work_item_uuid=$1 AND state='active'`, l.workItem, reason)
+	column, key := l.budgetKey()
+	_, err := tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET state='stopped',stop_reason=$2 WHERE `+column+`=$1 AND state='active'`, key, reason)
 	return err
 }
 func readModelCall(ctx context.Context, tx *sql.Tx, r ModelCallRef) (ModelCall, error) {
@@ -196,7 +197,7 @@ func readModelCall(ctx context.Context, tx *sql.Tx, r ModelCallRef) (ModelCall, 
 // both before reservation and before claiming a previously reserved call.
 func pendingModelHandoff(ctx context.Context, tx *sql.Tx, l lockedModel) (bool, error) {
 	var pending bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND c.state='completed' AND c.response_handed_off_at IS NULL AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id))))`, l.workItem, l.derived, l.allocationID).Scan(&pending)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND c.state='completed' AND c.response_handed_off_at IS NULL AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id))))`, l.workItem, l.derived, l.allocationID).Scan(&pending)
 	return pending, err
 }
 func validModelRef(r ModelCallRef) bool {
@@ -305,7 +306,8 @@ func (db *DB) ReserveModelCallWithin(ctx context.Context, allocation, podUID str
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET reserved_calls=reserved_calls+1,reserved_input_bytes=reserved_input_bytes+$2,reserved_output_bytes=reserved_output_bytes+$3 WHERE work_item_uuid=$1`, l.workItem, input, output)
+		column, key := l.budgetKey()
+		_, err = tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET reserved_calls=reserved_calls+1,reserved_input_bytes=reserved_input_bytes+$2,reserved_output_bytes=reserved_output_bytes+$3 WHERE `+column+`=$1`, key, input, output)
 		if err != nil {
 			return err
 		}

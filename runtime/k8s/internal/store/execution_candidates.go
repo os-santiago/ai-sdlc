@@ -78,14 +78,15 @@ func (db *DB) CaptureLifecycleCandidate(ctx context.Context, l Lifecycle, alloca
 		var pending int
 		if tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE c.state<>'completed' OR c.response_handed_off_at IS NULL)
  FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1
- AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id)))`, work, ledger.derived, allocationID).Scan(&result.ModelCalls, &pending) != nil || pending != 0 || result.ModelCalls < 1 || result.ModelCalls > 128 {
+ AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id)))`, work, ledger.derived, allocationID).Scan(&result.ModelCalls, &pending) != nil || pending != 0 || result.ModelCalls < 1 || result.ModelCalls > 128 {
 			return ErrExecution
 		}
 		if _, e = tx.ExecContext(ctx, `INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, result.RequestID, result.AllocationID, result.PodUID, result.SourceSHA, result.SourceTreeSHA256, result.CandidateTreeSHA256, result.ExportSHA256, result.ExportBytes, result.DeltaSHA256, delta, result.Changes, result.ModelCalls); e != nil {
 			return ErrExecution
 		}
-		if _, e = tx.ExecContext(ctx, `UPDATE `+ledger.budgetTable()+` SET state='stopped',stop_reason='candidate-captured' WHERE work_item_uuid=$1`, work); e != nil {
+		column, key := ledger.budgetKey()
+		if _, e = tx.ExecContext(ctx, `UPDATE `+ledger.budgetTable()+` SET state='stopped',stop_reason='candidate-captured' WHERE `+column+`=$1`, key); e != nil {
 			return ErrExecution
 		}
 		if _, e = tx.ExecContext(ctx, `UPDATE execution_lifecycles SET phase='candidate-captured',updated_at=clock_timestamp() WHERE request_id=$1`, l.Claim.ID); e != nil {

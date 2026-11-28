@@ -24,7 +24,7 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1)`, l.allocationID).Scan(&bound); err != nil || bound {
 			return errModelPolicy
 		}
-		return nil
+		return lockExternalRepairModel(ctx, tx, l)
 	}
 	if err != nil {
 		return err
@@ -53,8 +53,66 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 
 // Both names are compile-time constants; no external identifier enters SQL.
 func (l lockedModel) budgetTable() string {
+	if l.external {
+		return "external_repair_model_budgets"
+	}
 	if l.derived {
 		return "repair_model_budgets"
 	}
 	return "model_budgets"
+}
+
+// budgetKey names the single budget row of the ledger: the work item's
+// original budget, or the derived allowance of this allocation. A work item
+// can hold several external allowances over time (one per round), so a
+// derived row is always addressed by its allocation, never by work item.
+func (l lockedModel) budgetKey() (string, string) {
+	if l.derived {
+		return "allocation_id", l.allocationID
+	}
+	return "work_item_uuid", l.workItem
+}
+
+// lockExternalRepairModel binds an external review repair child's own
+// allowance (external_repair_model_budgets). The caller already holds the
+// original budget lock, which must be sealed (stopped, candidate-captured);
+// the original counters, limits and expiry are never used or changed: the
+// allowance is a separate, bounded ledger the orchestrator derived for one
+// recorded round. An allocation without such a row is the original's.
+func lockExternalRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
+	var child lockedModel
+	var work string
+	var responseLimit int
+	var expiry time.Time
+	err := tx.QueryRowContext(ctx, `SELECT b.work_item_uuid,b.state,b.max_calls,b.max_input_bytes,b.max_output_bytes,
+ b.reserved_calls,b.reserved_input_bytes,b.reserved_output_bytes,b.expires_at,b.response_limit
+ FROM external_repair_model_budgets b WHERE b.allocation_id=$1 FOR UPDATE`, l.allocationID).Scan(&work, &child.state,
+		&child.budget.Calls, &child.budget.InputBytes, &child.budget.OutputBytes,
+		&child.budgetUsed.Calls, &child.budgetUsed.InputBytes, &child.budgetUsed.OutputBytes, &expiry, &responseLimit)
+	if errors.Is(err, sql.ErrNoRows) {
+		var bound bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions WHERE child_allocation_id=$1)`, l.allocationID).Scan(&bound); err != nil || bound {
+			return errModelPolicy
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var linked bool
+	err = tx.QueryRowContext(ctx, `SELECT x.work_item_uuid=$2::uuid AND a.work_item_uuid=x.work_item_uuid AND a.attempt=x.attempt
+ AND a.response_limit=$3 AND m.request_id=x.child_request_id AND x.expires_at=$4 AND a.expires_at<=x.expires_at
+ AND r.id=x.child_request_id AND r.attempt=x.attempt AND r.work_item_uuid=x.work_item_uuid
+ AND p.state='stopped' AND p.stop_reason='candidate-captured'
+ FROM external_repair_executions x JOIN model_budgets p ON p.work_item_uuid=x.work_item_uuid
+ JOIN model_allocations a ON a.id=x.child_allocation_id
+ JOIN execution_models m ON m.allocation_id=a.id
+ JOIN execution_requests r ON r.id=m.request_id
+ WHERE x.child_allocation_id=$1`, l.allocationID, l.workItem, responseLimit, expiry).Scan(&linked)
+	if err != nil || !linked || work != l.workItem {
+		return errModelPolicy
+	}
+	l.derived, l.external = true, true
+	l.state, l.budget, l.budgetUsed, l.budgetExpiry = child.state, child.budget, child.budgetUsed, expiry
+	return nil
 }
