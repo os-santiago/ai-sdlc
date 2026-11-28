@@ -13,14 +13,20 @@ import (
 // publication is observed once more, so a reopened pull request resumes.
 const ParkClosed = 30 * time.Minute
 
-// Rotation remembers, in the release manager's memory only, when each
-// publication was last observed and which are parked, so selection cannot be
-// held by one publication whose gate stays unready. It holds publication IDs
-// and times only, is bounded by store.MaxMergeRotation and forgets entries a
-// day old. Losing it on restart is safe: selection falls back to publication
-// order and each publication is observed again. The zero value is ready.
+// Rotation remembers, in the release manager's memory only, which
+// publication the last poll selected, so the next selection continues after
+// it in publication order and wraps around (store.MergeRotation): one
+// publication whose gate stays unready cannot hold later ones, and every
+// eligible publication is reached in turn however many there are. It also
+// parks publications whose pull request was observed closed and keeps each
+// publication's latest wait for the metrics. That per-publication state holds
+// IDs, times and bounded waits only, is bounded by store.MaxMergeRotation and
+// forgets entries a day old; it never affects which publication comes next
+// except by parking. Losing it on restart is safe: selection starts again
+// from the oldest. The zero value is ready.
 type Rotation struct {
 	mu      sync.Mutex
+	last    string
 	entries map[string]rotationEntry
 	now     func() time.Time
 }
@@ -49,8 +55,7 @@ func (r *Rotation) clock() time.Time {
 	return time.Now()
 }
 
-// snapshot returns the selection order: observed publications least recently
-// first, and those still parked.
+// snapshot returns the selection cursor and the publications still parked.
 func (r *Rotation) snapshot() store.MergeRotation {
 	if r == nil {
 		return store.MergeRotation{}
@@ -58,12 +63,7 @@ func (r *Rotation) snapshot() store.MergeRotation {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.clock()
-	type item struct {
-		id string
-		at time.Time
-	}
-	var recent []item
-	out := store.MergeRotation{Recent: []string{}, Parked: []string{}}
+	out := store.MergeRotation{After: r.last, Parked: []string{}}
 	for id, e := range r.entries {
 		if now.Sub(e.observed) > rotationMemory {
 			delete(r.entries, id)
@@ -71,18 +71,7 @@ func (r *Rotation) snapshot() store.MergeRotation {
 		}
 		if e.parkedUntil.After(now) {
 			out.Parked = append(out.Parked, id)
-			continue
 		}
-		recent = append(recent, item{id, e.observed})
-	}
-	sort.Slice(recent, func(i, j int) bool {
-		if !recent[i].at.Equal(recent[j].at) {
-			return recent[i].at.Before(recent[j].at)
-		}
-		return recent[i].id < recent[j].id
-	})
-	for _, it := range recent {
-		out.Recent = append(out.Recent, it.id)
 	}
 	sort.Strings(out.Parked)
 	return out
@@ -102,10 +91,12 @@ func (r *Rotation) observed(id string, park time.Duration, gateObserved bool, wa
 		r.entries = map[string]rotationEntry{}
 	}
 	now := r.clock()
+	r.last = id
 	if _, known := r.entries[id]; !known && len(r.entries) >= store.MaxMergeRotation {
-		// Full: forget the least recently observed unparked entry. A full
-		// table of parked entries leaves the new one untracked, so it is
-		// selected in publication order as before.
+		// Full: forget the least recently observed unparked entry (its wait
+		// stops counting; selection order does not depend on it). A full
+		// table of parked entries leaves the new one untracked: it is then
+		// neither parked nor counted, and still selected in turn.
 		oldest, at := "", now
 		for k, e := range r.entries {
 			if !e.parkedUntil.After(now) && e.observed.Before(at) {

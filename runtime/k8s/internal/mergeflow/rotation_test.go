@@ -10,65 +10,62 @@ import (
 
 func pub(c string) string { return "publication-" + strings.Repeat(c, 64) }
 
-// A publication observed goes to the back; a parked one is left out until its
-// park ends; a nil rotation selects in publication order.
-func TestRotationOrdersLeastRecentlyObservedFirst(t *testing.T) {
+// The cursor is the last selected publication; parked ones are listed until
+// their park ends; a nil rotation selects in publication order.
+func TestRotationCursorAndParking(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	r := &Rotation{now: func() time.Time { return now }}
-	if got := (*Rotation)(nil).snapshot(); len(got.Recent) != 0 || len(got.Parked) != 0 {
+	if got := (*Rotation)(nil).snapshot(); got.After != "" || len(got.Parked) != 0 {
 		t.Fatal("nil rotation", got)
 	}
 	r.observed(pub("a"), 0, false, nil)
-	now = now.Add(time.Minute)
-	r.observed(pub("b"), 0, false, nil)
-	now = now.Add(time.Minute)
 	r.observed(pub("c"), ParkClosed, true, nil)
+	r.observed(pub("b"), 0, false, nil)
 	got := r.snapshot()
-	if strings.Join(got.Recent, ",") != pub("a")+","+pub("b") || strings.Join(got.Parked, ",") != pub("c") {
-		t.Fatal("order", got)
-	}
-	now = now.Add(time.Minute)
-	r.observed(pub("a"), 0, false, nil)
-	if got = r.snapshot(); strings.Join(got.Recent, ",") != pub("b")+","+pub("a") {
-		t.Fatal("observed publication not moved to the back", got)
+	if got.After != pub("b") || strings.Join(got.Parked, ",") != pub("c") {
+		t.Fatal("snapshot", got)
 	}
 	now = now.Add(ParkClosed)
-	if got = r.snapshot(); len(got.Parked) != 0 || got.Recent[len(got.Recent)-1] != pub("a") || len(got.Recent) != 3 {
+	if got = r.snapshot(); len(got.Parked) != 0 {
 		t.Fatal("park did not end", got)
 	}
 	now = now.Add(rotationMemory + time.Minute)
-	if got = r.snapshot(); len(got.Recent) != 0 || len(r.entries) != 0 {
-		t.Fatal("old entries kept", got)
+	if got = r.snapshot(); len(r.entries) != 0 || got.After != pub("b") {
+		t.Fatal("old entries kept or cursor lost", got)
 	}
 }
 
-// The rotation never grows past what the store accepts, and every snapshot is
-// a valid store rotation.
+// The per-publication state never grows past what the store accepts, and
+// evicting it never changes the cursor.
 func TestRotationIsBounded(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	r := &Rotation{now: func() time.Time { return now }}
 	hex := "0123456789abcdef"
+	id := func(prefix string, i int) string {
+		return "publication-" + strings.Repeat(prefix, 60) + string(hex[i/256%16]) + string(hex[i/16%16]) + string(hex[i%16]) + "0"
+	}
 	for i := 0; i < store.MaxMergeRotation+40; i++ {
 		now = now.Add(time.Second)
-		id := "publication-" + strings.Repeat("0", 60) + string(hex[i/256%16]) + string(hex[i/16%16]) + string(hex[i%16]) + "0"
-		r.observed(id, 0, false, nil)
+		r.observed(id("0", i), 0, true, &Wait{Reasons: []string{"checks-not-passed"}})
 	}
-	got := r.snapshot()
-	if len(r.entries) != store.MaxMergeRotation || len(got.Recent) != store.MaxMergeRotation {
-		t.Fatal("rotation size", len(r.entries))
+	if len(r.entries) != store.MaxMergeRotation || r.snapshot().After != id("0", store.MaxMergeRotation+39) {
+		t.Fatal("rotation size or cursor", len(r.entries))
 	}
-	// The newest entries survived, the least recently observed were dropped.
-	if !strings.HasSuffix(got.Recent[len(got.Recent)-1], "1270") {
-		t.Fatal("newest entry dropped", got.Recent[len(got.Recent)-1])
+	if _, kept := r.entries[id("0", store.MaxMergeRotation+39)]; !kept {
+		t.Fatal("newest entry dropped")
 	}
-	// A table full of parked entries leaves a new one untracked.
+	if _, kept := r.entries[id("0", 0)]; kept {
+		t.Fatal("oldest entry kept")
+	}
+	// A table full of parked entries leaves a new one untracked but still
+	// moves the cursor.
 	p := &Rotation{now: func() time.Time { return now }}
 	for i := 0; i < store.MaxMergeRotation; i++ {
-		p.observed("publication-"+strings.Repeat("1", 60)+string(hex[i/256%16])+string(hex[i/16%16])+string(hex[i%16])+"0", ParkClosed, true, nil)
+		p.observed(id("1", i), ParkClosed, true, nil)
 	}
 	p.observed(pub("e"), 0, false, nil)
-	if _, tracked := p.entries[pub("e")]; tracked || len(p.entries) != store.MaxMergeRotation {
-		t.Fatal("parked entries evicted")
+	if _, tracked := p.entries[pub("e")]; tracked || len(p.entries) != store.MaxMergeRotation || p.snapshot().After != pub("e") {
+		t.Fatal("parked entries evicted or cursor not moved")
 	}
 }
 

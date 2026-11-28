@@ -460,19 +460,60 @@ func TestMergeRotationSelectionIsBounded(t *testing.T) {
 	f := execution.NewPublishedMergeTestFixture(t)
 	ctx := context.Background()
 	selection := mergeSelection(f)
-	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{Recent: []string{f.PublicationID}}); e != nil || id != f.PublicationID {
-		t.Fatal("observed publication not selectable", id, e)
+	// The cursor wraps around: the publication just selected is selected
+	// again when it is the only one, and an unknown cursor is ignored.
+	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{After: f.PublicationID}); e != nil || id != f.PublicationID {
+		t.Fatal("cursor did not wrap around", id, e)
+	}
+	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{After: "publication-" + strings.Repeat("f", 64)}); e != nil || id != f.PublicationID {
+		t.Fatal("unknown cursor not ignored", id, e)
 	}
 	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{Parked: []string{f.PublicationID}}); e != nil || id != "" {
 		t.Fatal("parked publication selected", id, e)
 	}
 	for _, bad := range []store.MergeRotation{
-		{Recent: []string{"publication-x'); DROP TABLE merge_requests; --"}},
+		{After: "publication-x'); DROP TABLE merge_requests; --"},
 		{Parked: []string{"{" + f.PublicationID + "}"}},
-		{Recent: make([]string, store.MaxMergeRotation+1)},
+		{Parked: make([]string, store.MaxMergeRotation+1)},
 	} {
 		if _, e := f.DB.NextRotatedMergePublication(ctx, selection, bad); e == nil {
-			t.Fatal("unbounded rotation accepted", bad.Recent, bad.Parked)
+			t.Fatal("unbounded rotation accepted", bad.After, bad.Parked)
 		}
+	}
+}
+
+// A pre-send gate re-observation that finds a review thread replaces the
+// publication's recorded wait: the queue-time observation was ready, but the
+// wait metrics count the thread the run stopped on.
+func TestMergeRotationRecordsThePreSendWait(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	rotation := mergeflow.NewRotation(nil)
+	observations := 0
+	r := mergeflow.Runtime{DB: f.DB, Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }, Review: func() (publicationflow.ReviewPolicy, error) {
+		return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+	}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }, Rotation: rotation}
+	r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		observations++
+		o := mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64), Ready: true, Reasons: []string{}, ObservedAt: time.Now()}
+		if observations > 1 {
+			o.Ready, o.Reasons, o.UnresolvedThreads, o.ReviewsSHA256 = false, []string{"native-merge-not-ready", "review-threads-unresolved"}, 1, strings.Repeat("d", 64)
+		}
+		return o, nil
+	})
+	r.Writer = mergeWriterFunc(func(ctx context.Context, e mergegate.Expected, _ int, fence mergewriter.Fence) (mergewriter.Receipt, error) {
+		if fence(ctx, strings.Repeat("f", 64)) != nil {
+			return mergewriter.Receipt{}, errors.New("presend denied")
+		}
+		t.Fatal("a thread that appeared before the send reached the forge")
+		return mergewriter.Receipt{}, nil
+	})
+	state, e := r.PollOnce(ctx)
+	if state != "merge-stopped" || mergeflow.DiagnosticStage(e) != "gate-review-threads-unresolved" || observations != 2 {
+		t.Fatal(state, e, observations)
+	}
+	w := rotation.Waits()
+	if w.Reasons["review-threads-unresolved"] != 1 || w.UnresolvedThreads != 1 {
+		t.Fatal("pre-send wait not recorded", w)
 	}
 }

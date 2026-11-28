@@ -254,6 +254,9 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", ErrMerge
 	}
+	// observedGate receives the run's pre-send gate re-observation; for a
+	// publication selected by this poll it replaces the wait recorded below.
+	var observedGate func(mergegate.Observation)
 	if id == "" {
 		p, intake, profile, e := r.Policy()
 		if e != nil {
@@ -280,6 +283,13 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		var waited *Wait
 		gateObserved := false
 		defer func() { r.Rotation.observed(publicationID, park, gateObserved, waited) }()
+		observedGate = func(o mergegate.Observation) {
+			waited = nil
+			if !o.Ready || len(o.Reasons) != 0 {
+				wait := waitFor(o)
+				waited = &wait
+			}
+		}
 		c, fact, e := publicationflow.CurrentPublishedProof(ctx, r.DB, r.Policy, r.Review, publicationID)
 		if e != nil {
 			return "merge-authority-denied", ErrMerge
@@ -359,7 +369,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		}
 		id = command.ID()
 	}
-	if e = r.run(ctx, j, id); e != nil {
+	if e = r.run(ctx, j, id, observedGate); e != nil {
 		var stop StopError
 		if errors.As(e, &stop) {
 			if exhausted, err := j.MergeAttemptsExhausted(ctx, id); err == nil && exhausted {
@@ -371,7 +381,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	return "merge-complete", nil
 }
-func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string) (err error) {
+func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string, observedGate func(mergegate.Observation)) (err error) {
 	request, e := j.ReadMerge(ctx, id)
 	if e != nil {
 		return stopped("request")
@@ -472,6 +482,9 @@ func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string) (err
 					return deny("gate-deadline")
 				}
 				return deny("gate-unavailable")
+			}
+			if observedGate != nil {
+				observedGate(current)
 			}
 			if change := gateChange(gate, current); change != "" {
 				return deny(change)

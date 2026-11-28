@@ -38,12 +38,14 @@ The built-in references keep `Refs #N`, so their issues stay open after the merg
 
 Each poll selects one published publication that has no merge attempt (or
 only bounded `not-sent` ones). The release manager remembers, in memory only,
-when it last observed each publication, and selection takes one it has never
-observed first, then the least recently observed, in publication order on
-ties. So a publication whose gate stays unready, for example one held by a
-review thread, is observed in turn with the others and no longer holds every
-later merge. The memory holds at most 256 publication IDs and forgets an entry
-after a day; after a restart, selection starts again from the oldest.
+which publication the previous poll selected, and selection takes the next
+eligible one after it in publication order (publication time, then ID),
+wrapping around to the oldest. So a publication whose gate stays unready, for
+example one held by a review thread, is observed in turn with the others and
+no longer holds every later merge, however many publications wait. After a
+restart, selection starts again from the oldest. The release manager also
+keeps, for at most 256 publications and for a day, which ones are parked and
+their latest wait; this never changes the order except by parking.
 
 When the gate observes the expected pull request (same number, branch and
 head) closed, the release manager logs `merge reconciliation:
