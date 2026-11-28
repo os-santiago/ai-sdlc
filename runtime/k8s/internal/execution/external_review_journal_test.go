@@ -122,3 +122,24 @@ func TestExternalReviewReplyJournal(t *testing.T) {
 		t.Fatal("unknown outcome accepted")
 	}
 }
+
+// The table constraints hold even for a writer that bypasses the store
+// functions: no resolution without a sent reply that allows it, no finished
+// state without its time, no pushed round without a result.
+func TestExternalReviewJournalConstraints(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	for name, statement := range map[string]string{
+		"resolution not allowed":   `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at,resolve_state) VALUES($1,'PRRT_a','not-applicable','outdated',repeat('d',64),false,'sent',clock_timestamp(),'intent')`,
+		"resolution before sent":   `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,resolve_state) VALUES($1,'PRRT_a','not-applicable','outdated',repeat('d',64),true,'intent')`,
+		"sent without time":        `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state) VALUES($1,'PRRT_a','not-applicable','outdated',repeat('d',64),false,'sent')`,
+		"intent with time":         `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,finished_at) VALUES($1,'PRRT_a','not-applicable','outdated',repeat('d',64),false,clock_timestamp())`,
+		"addressed without round":  `INSERT INTO external_review_replies(publication_id,thread_id,kind,body_sha256,resolve) VALUES($1,'PRRT_a','addressed',repeat('d',64),true)`,
+		"pushed without result":    `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,state,finished_at) VALUES('external-repair-'||repeat('a',64),$1,1,'{}',repeat('b',64),'[]',repeat('c',64),clock_timestamp()+interval '1 hour','pushed',clock_timestamp())`,
+		"planned with result":      `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,result_head) VALUES('external-repair-'||repeat('a',64),$1,1,'{}',repeat('b',64),'[]',repeat('c',64),clock_timestamp()+interval '1 hour',repeat('e',40))`,
+		"deadline not after start": `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at) VALUES('external-repair-'||repeat('a',64),$1,1,'{}',repeat('b',64),'[]',repeat('c',64),clock_timestamp()-interval '1 second')`,
+	} {
+		if _, e := f.Admin.Pool.Exec(statement, f.PublicationID); e == nil {
+			t.Error("constraint not enforced:", name)
+		}
+	}
+}

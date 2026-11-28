@@ -156,15 +156,12 @@ func (p Planner) authorize(ctx context.Context, cfg externalreview.Config, s Sub
 }
 
 // replyNotApplicable answers each skipped thread once with its template,
-// intent first; a thread with any journal row is never answered again. At
-// most MaxThreads replies are sent per step; the rest wait for the next.
+// intent first: the journal's insert decides, so a thread with any row is
+// never answered again. At most MaxThreads replies are sent per step; the
+// rest wait for the next.
 func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Config, publicationID string, skipped []externalreview.Skipped, out *Outcome) error {
 	if len(skipped) == 0 {
 		return nil
-	}
-	replied, e := p.DB.ExternalReviewReplied(ctx, publicationID)
-	if e != nil {
-		return ErrPlanner
 	}
 	fence := func(ctx context.Context) error {
 		current, e := p.Policy()
@@ -175,8 +172,8 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 	}
 	sent := 0
 	for _, s := range skipped {
-		if replied[s.Thread] || sent >= cfg.MaxThreads {
-			continue
+		if sent >= cfg.MaxThreads {
+			break
 		}
 		body, ok := externalreview.NotApplicableReply(s.Code)
 		if !ok {
