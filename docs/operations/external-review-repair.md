@@ -1,6 +1,6 @@
 # External review repair
 
-Status: **off by default.** The building blocks, the journal and the planning step are in place. Deriving, verifying and pushing a repaired candidate is the next stage. This page describes the design and what runs today.
+Status: **off by default.** With the policy enabled, one bounded round runs end to end: planning, derivation, generation, verification, a fresh independent review, the push to the same pull request branch, and the replies. This page describes the design and what runs.
 
 ## Problem
 
@@ -93,10 +93,46 @@ Every forge write re-reads the policy first, and a disabled policy refuses the w
 The release manager logs one bounded line per step, for example:
 
 ```text
-external review: derived pull_request=11 items=1 not_applicable=0 replied=0 uncertain=0
+external review: derived pull_request=11 items=1 not_applicable=0 replied=0 resolved=0 uncertain=0
 ```
 
-The possible states are `disabled`, `no-threads`, `plan-ready`, `derived`, `repair-in-progress`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
+The possible states are `disabled`, `no-threads`, `addressed`, `plan-ready`, `derived`, `repair-in-progress`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
+
+## Generation, verification and review
+
+The worker runs the child like a review repair child, on its own ledger:
+- The inbox accepts the child only with its committed `external_repair_executions` row (same ID, payload, attempt and expiry), a reserved allowance and a running work item.
+- Preparation re-reads the round's sanitized items (only for a committed child whose round is planned, handed off and before its deadline), checks that the reference binds the round, that the items are the ones the lineage binds, and that the start candidate's trees, delta and signed generation match. The child must be exactly the start command with only the attempt, expiry and reference changed. The workspace starts from the original source plus the start candidate's delta, and the items enter the prompt only as the fenced JSON of Stage A.
+- Capture refuses an export whose tree equals the start tree, and applies `CheckDelta` to the files changed since the start tree. The candidate stays cumulative against the original source.
+- An expired child stops only its own allowance; it never fails the work item, whose pull request is still open. A rejected review of an external child never derives a review repair.
+
+Verification and the independent review then run as for any candidate, with the installed review profile and configuration.
+
+## Republish
+
+The verifier's publication handoff copies the child's round reference into the signed publication command (`publication.Command.ExternalReview`). The release manager checks that it is exactly the reference of the candidate's signed generation, so an external repair candidate can never be published as a new branch and pull request, and no other candidate can republish.
+
+Before the plan and before each effect, the release manager re-reads:
+- the round: planned, handed off, before its deadline, and the round that derived this candidate (`store.ReadExternalRepublishTarget`);
+- the chain: every earlier round of the publication pushed, in order, and the parent head is the published head (round 1) or the previous round's result;
+- no merge request of the publication was sent;
+- the original publication, re-verified with the current issue, policy and review configuration. The repaired candidate must have the same work item, issue, base, authority revision and reviewer profile.
+
+It applies `CheckDelta` to the files the repaired candidate changes relative to its start candidate (`externalreview.ChangedPaths`), under the manifest of the authorizing policy. It then journals three effects with the usual intent, fence and reconciliation: `tree`, `commit` (whose only parent is the pull request head), and `republish`, which calls `Writer.FastForward` on the original branch (GraphQL `updateRefs` with `beforeOid` and `force: false`). If the branch had already moved, the fast-forward is never sent and the effect is sealed not-sent. An uncertain republish is reconciled by reading the branch: at the repaired commit it completes; anywhere else, including back at the parent, it stays quarantined. The republisher re-reads the policy before its write.
+
+`FinishRepublication` records, in one transaction, the publication's proof and the round as `pushed` with its result head, Git tree and republication. A republication never becomes a published record of its own.
+
+## Merge
+
+The merge of the original publication expects the head the pushed chain ends at (`store.ExternalReviewMergeHead`): the published head, or the last pushed round's result when every pushed round fast-forwards from the head before it and the pushed rounds are rounds 1 to k. The tree is that head's tree. Both the merge controller and the merge journal refuse any other head, so neither a push by someone else nor a broken chain can be merged.
+
+## Replies after a push
+
+On the next step after a push, each item of a pushed round whose thread is still unresolved is answered once, through the reply journal:
+- `addressed in <commit> after fresh verification and independent review.`, then resolved, when the repaired candidate changed the item's file;
+- the `not-reproduced` template otherwise, never resolved: a person decides.
+
+Threads that a planned or pushed round owns never go back to triage, so a thread the push made outdated is still answered as addressed. ai-sdlc resolves only threads it addressed with a verified and reviewed repair.
 
 ## Journal and upgrades
 
@@ -106,11 +142,14 @@ Migration 0043 adds two tables:
 
 Both tables are owned by the release manager under row-level security and granted with the merge capability. A configuration upgrade from a source without 0043 is admitted (`store.ExternalReviewMigrations`). On a source with 0043, a planned round, or a reply or resolution still at `intent`, is in-flight work that the upgrade fence refuses.
 
-## Next stage
+Migration 0044 extends the journal:
+- `external_review_rounds` gains `handoff_id`, `republication_id` and `result_tree`. A pushed round must have all three.
+- `external_repair_executions`: one child per round, written by the orchestrator.
+- `external_repair_model_budgets`: the child's allowance. The orchestrator writes it, the worker consumes it, and at most one is live per work item.
+- The publication effect kinds gain `republish`.
 
-The following land in a separate change, because they change the signed execution and publication command contracts:
-1. Recording a planned round, and deriving it into a generation from the published tree with `Assignment.ExternalReview`. The delta stays cumulative against the original base, and `CheckDelta` is applied to the delta from the published head.
-2. Verification and a fresh independent review of the repaired candidate.
-3. A publication journal effect that creates the commit with the published head as its only parent, then calls `FastForward`.
-4. The merge gate accepting the recorded chain as the expected head.
-5. Addressed replies and resolutions.
+0044 is admitted from sources without it by the same argument as 0043. A reserved or active child allowance is in-flight work that the fence refuses.
+
+## Not yet automated
+
+- A round whose child fails, expires or is rejected is not stopped early: it ends at its deadline, and the budget stays spent.
