@@ -65,7 +65,16 @@ When a poll stops, the release manager logs
 controller metadata, never a response body, URL, credential or candidate text:
 `authority`, `source`, `tree-plan`, `claim`, `proof`, `commit-proof`,
 `quarantined`, `configuration`, `unknown` (a store error before any write), or a write stage (`tree`, `commit`, `branch`, `pull-request`)
-with the writer's class appended, for example `tree-status-422`:
+with the writer's class appended, for example `tree-status-422`. Before the
+claim, `authority` names which check refused:
+`authority-current-<step>` (the first proof check),
+`authority-revision` (the authorizing revision after the source fetch),
+`authority-recheck-<step>` (the proof re-read before the claim) or
+`authority-changed` (the re-read proof differs). `<step>` is the proof step
+that refused (`publicationflow.ProofSteps`): `configuration`, `request`,
+`policy`, `receipt`, `command`, `review-policy`, `verification`, `review`,
+`proofs`, `policy-changed`, `review-changed` (also a context that ended) or
+`command-expired`. The writer classes are:
 
 - `status-<code>` (or `status-4xx`, `status-5xx`): the forge answered with that
   HTTP status and created nothing the writer accepted.

@@ -6,6 +6,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
@@ -28,10 +29,11 @@ func TestDiagnosticStagesAreValidLabelValues(t *testing.T) {
 		verificationflow.DiagnosticStage(verificationflow.ControllerError{Stage: "candidate-import-fence"}),
 		modelbroker.SafeFailureStage("publication-helper-exit-255"),
 		modelbroker.SafeFailureStage("authorization-reservation-model-policy"),
+		publicationflow.DiagnosticStage(publicationflow.ControllerError{Stage: "authority", Class: "recheck-command-expired"}),
 	}
 	want := []string{"model-publication-worker-exit-137", "model-authorization-publication-claim-expired", "source-preflight-authority", "unknown", "authority-or-storage",
 		"model-worker-exit-124", "preparation-source-rate-limited", "rejected", "refused-baseline-failing", "candidate-import-fence",
-		"publication-helper-exit-255", "authorization-reservation-model-policy"}
+		"publication-helper-exit-255", "authorization-reservation-model-policy", "authority-recheck-command-expired"}
 	for i, s := range stages {
 		if s != want[i] {
 			t.Fatalf("diagnostic %d = %q, want %q", i, s, want[i])

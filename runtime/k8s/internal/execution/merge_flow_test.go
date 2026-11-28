@@ -3,6 +3,7 @@ package execution_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -407,5 +408,174 @@ func TestMergeClosingItsIssueFinishesOnlyAfterTheSend(t *testing.T) {
 				t.Fatal("the next merge poll was refused or replayed", state, e, writes)
 			}
 		})
+	}
+}
+
+// A closed pull request is parked, not an unavailable gate: it stops nothing,
+// is not selected again until the park ends, and is then observed once more.
+// The rotation still selects the only candidate when it was merely observed.
+func TestMergeRotationParksAClosedPullRequest(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	rotation := mergeflow.NewRotation(func() time.Time { return now })
+	closed, observations := true, 0
+	r := mergeflow.Runtime{DB: f.DB, Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }, Review: func() (publicationflow.ReviewPolicy, error) {
+		return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+	}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }, Rotation: rotation}
+	r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		observations++
+		if closed {
+			return mergegate.Observation{}, mergegate.ErrClosed
+		}
+		return mergegate.Observation{Expected: e, Ready: false, Reasons: []string{"checks-not-passed"}, ObservedAt: time.Now()}, nil
+	})
+	r.Writer = mergeWriterFunc(func(context.Context, mergegate.Expected, int, mergewriter.Fence) (mergewriter.Receipt, error) {
+		t.Fatal("closed pull request reached the writer")
+		return mergewriter.Receipt{}, nil
+	})
+	if state, e := r.PollOnce(ctx); e != nil || state != "merge-pull-request-closed" || observations != 1 {
+		t.Fatal(state, e, observations)
+	}
+	if state, e := r.PollOnce(ctx); e != nil || state != "" || observations != 1 {
+		t.Fatal("parked publication selected", state, e, observations)
+	}
+	now = now.Add(mergeflow.ParkFirst + time.Second)
+	closed = false
+	// Reopened: observed again, and as the only candidate it stays selectable
+	// on every poll even though it was just observed.
+	for i := 2; i <= 3; i++ {
+		if state, e := r.PollOnce(ctx); e != nil || state != "merge-waiting-for-checks" || observations != i {
+			t.Fatal("reopened publication", state, e, observations)
+		}
+	}
+	var n int
+	if f.Admin.Pool.QueryRow(`SELECT count(*) FROM merge_requests`).Scan(&n) != nil || n != 0 {
+		t.Fatal("a closed pull request acquired authority")
+	}
+}
+
+// The store refuses a rotation it cannot bound or that names anything but
+// publication IDs, and excludes parked publications.
+func TestMergeRotationSelectionIsBounded(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	selection := mergeSelection(f)
+	// The cursor wraps around: the publication just selected is selected
+	// again when it is the only one, and an unknown cursor is ignored.
+	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{After: f.PublicationID}); e != nil || id != f.PublicationID {
+		t.Fatal("cursor did not wrap around", id, e)
+	}
+	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{After: "publication-" + strings.Repeat("f", 64)}); e != nil || id != f.PublicationID {
+		t.Fatal("unknown cursor not ignored", id, e)
+	}
+	if id, e := f.DB.NextRotatedMergePublication(ctx, selection, store.MergeRotation{Parked: []string{f.PublicationID}}); e != nil || id != "" {
+		t.Fatal("parked publication selected", id, e)
+	}
+	for _, bad := range []store.MergeRotation{
+		{After: "publication-x'); DROP TABLE merge_requests; --"},
+		{Parked: []string{"{" + f.PublicationID + "}"}},
+		{Parked: manyPublicationIDs(store.MaxMergeRotation + 1)},
+	} {
+		if _, e := f.DB.NextRotatedMergePublication(ctx, selection, bad); e == nil {
+			t.Fatal("unbounded rotation accepted", bad.After, bad.Parked)
+		}
+	}
+}
+
+// A pre-send gate re-observation that finds a review thread replaces the
+// publication's recorded wait: the queue-time observation was ready, but the
+// wait metrics count the thread the run stopped on.
+func TestMergeRotationRecordsThePreSendWait(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	rotation := mergeflow.NewRotation(nil)
+	observations := 0
+	r := mergeflow.Runtime{DB: f.DB, Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }, Review: func() (publicationflow.ReviewPolicy, error) {
+		return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+	}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }, Rotation: rotation}
+	r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		observations++
+		o := mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64), Ready: true, Reasons: []string{}, ObservedAt: time.Now()}
+		if observations > 1 {
+			o.Ready, o.Reasons, o.UnresolvedThreads, o.ReviewsSHA256 = false, []string{"native-merge-not-ready", "review-threads-unresolved"}, 1, strings.Repeat("d", 64)
+		}
+		return o, nil
+	})
+	r.Writer = mergeWriterFunc(func(ctx context.Context, e mergegate.Expected, _ int, fence mergewriter.Fence) (mergewriter.Receipt, error) {
+		if fence(ctx, strings.Repeat("f", 64)) != nil {
+			return mergewriter.Receipt{}, errors.New("presend denied")
+		}
+		t.Fatal("a thread that appeared before the send reached the forge")
+		return mergewriter.Receipt{}, nil
+	})
+	state, e := r.PollOnce(ctx)
+	if state != "merge-stopped" || mergeflow.DiagnosticStage(e) != "gate-review-threads-unresolved" || observations != 2 {
+		t.Fatal(state, e, observations)
+	}
+	w := rotation.Waits()
+	if w.Reasons["review-threads-unresolved"] != 1 || w.UnresolvedThreads != 1 {
+		t.Fatal("pre-send wait not recorded", w)
+	}
+}
+
+func manyPublicationIDs(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("publication-%064x", i+1)
+	}
+	return out
+}
+
+// The rotation's recorded wait follows each gate observation of the selected
+// publication: a wait is recorded, a poll whose gate could not be observed
+// keeps it, and a pull request merged outside the controller clears it and is
+// parked, so the next poll does not observe it.
+func TestMergeRotationKeepsWaitsAndParksMergedOutside(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	rotation := mergeflow.NewRotation(func() time.Time { return now })
+	step, observations := "wait", 0
+	r := mergeflow.Runtime{DB: f.DB, Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }, Review: func() (publicationflow.ReviewPolicy, error) {
+		return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+	}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }, Rotation: rotation}
+	r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		observations++
+		switch step {
+		case "unavailable":
+			return mergegate.Observation{}, mergegate.ErrGate
+		case "merged-outside":
+			return mergegate.Observation{}, mergegate.ErrMergedOutside
+		}
+		return mergegate.Observation{Expected: e, Reasons: []string{"native-merge-not-ready", "review-threads-unresolved"}, UnresolvedThreads: 2, ObservedAt: time.Now()}, nil
+	})
+	r.Writer = mergeWriterFunc(func(context.Context, mergegate.Expected, int, mergewriter.Fence) (mergewriter.Receipt, error) {
+		t.Fatal("no gate here was ready")
+		return mergewriter.Receipt{}, nil
+	})
+	if state, e := r.PollOnce(ctx); e != nil || state != "merge-waiting-for-review-threads" {
+		t.Fatal(state, e)
+	}
+	if w := rotation.Waits(); w.Reasons["review-threads-unresolved"] != 1 || w.UnresolvedThreads != 2 {
+		t.Fatal("wait not recorded", w)
+	}
+	step = "unavailable"
+	if state, e := r.PollOnce(ctx); e == nil || state != "merge-observation-unavailable" {
+		t.Fatal(state, e)
+	}
+	if w := rotation.Waits(); w.UnresolvedThreads != 2 {
+		t.Fatal("an unobserved gate cleared the wait", w)
+	}
+	step = "merged-outside"
+	if state, e := r.PollOnce(ctx); e != nil || state != "merge-pull-request-merged-outside" {
+		t.Fatal(state, e)
+	}
+	if w := rotation.Waits(); w.UnresolvedThreads != 0 || w.Parked[mergeflow.ParkMergedOutside] != 1 {
+		t.Fatal("merged-outside not parked or wait kept", w)
+	}
+	before := observations
+	if state, e := r.PollOnce(ctx); e != nil || state != "" || observations != before {
+		t.Fatal("parked publication observed", state, e, observations)
 	}
 }

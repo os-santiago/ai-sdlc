@@ -4,6 +4,7 @@ package publicationflow
 
 import (
 	"context"
+	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -60,53 +61,89 @@ func matchProofsAt(v verification.Command, r store.PassedReview, expected Review
 // CurrentProof is repeated immediately before and after every external effect.
 // It reads immutable generation/review evidence using release-manager identity,
 // then verifies the latest issue observation and the current installed policies.
+// ProofError names the bounded step at which CurrentProof refused the
+// publication: one of ProofSteps. It unwraps to publication.ErrPublication.
+type ProofError struct{ Step string }
+
+func (e ProofError) Error() string { return "publication proof refused at " + e.Step }
+func (e ProofError) Unwrap() error { return publication.ErrPublication }
+
+// ProofSteps is the closed set of CurrentProof refusal steps. "review-changed"
+// also covers a context that ended during the proof; "command-expired" is the
+// signed command no longer verifying at the end (for example it expired).
+var ProofSteps = []string{"configuration", "request", "policy", "receipt", "command", "review-policy", "verification", "review", "proofs", "policy-changed", "review-changed", "command-expired"}
+
+func proofStep(e error) string {
+	var p ProofError
+	if errors.As(e, &p) {
+		for _, s := range ProofSteps {
+			if s == p.Step {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
 func CurrentProof(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string) (publication.Command, store.VerificationCandidate, error) {
+	step := "configuration"
 	reject := func() (publication.Command, store.VerificationCandidate, error) {
-		return publication.Command{}, store.VerificationCandidate{}, publication.ErrPublication
+		return publication.Command{}, store.VerificationCandidate{}, ProofError{Step: step}
 	}
 	if db == nil || policy == nil || review == nil {
 		return reject()
 	}
+	step = "request"
 	r, e := db.ReadPublication(ctx, id)
 	if e != nil {
 		return reject()
 	}
+	step = "policy"
 	p, _, _, e := policy()
 	if e != nil {
 		return reject()
 	}
+	step = "receipt"
 	var receipt authority.Receipt
 	if authority.DecodeStrict(r.Receipt, &receipt) != nil || authority.Digest(r.Payload) != r.PayloadDigest {
 		return reject()
 	}
+	step = "command"
 	c, e := publication.Verify(p, receipt, r.Payload, time.Now())
 	if e != nil || c.ID() != id || c.VerificationID != r.VerificationID || c.CandidateID != r.CandidateID || c.Repository != r.Repository || !time.UnixMilli(c.ExpiresAt).Equal(r.ExpiresAt) {
 		return reject()
 	}
+	step = "review-policy"
 	expected, e := review()
 	if e != nil {
 		return reject()
 	}
+	step = "verification"
 	v, candidate, _, e := verificationflow.CurrentPublicationProof(ctx, db, policy, c.VerificationID)
 	if e != nil || publication.MatchVerification(c, v) != nil {
 		return reject()
 	}
+	step = "review"
 	passed, e := db.ReadPublicationReview(ctx, c.VerificationID)
 	if e != nil || passed.Run.ID != r.ReviewID {
 		return reject()
 	}
+	step = "proofs"
 	matched, e := matchProofs(v, passed, expected)
 	if e != nil || matched != c {
 		return reject()
 	}
+	step = "policy-changed"
 	latest, _, _, e := policy()
 	if e != nil || latest.Revision() != p.Revision() {
 		return reject()
 	}
+	step = "review-changed"
 	latestReview, e := review()
 	if e != nil || latestReview != expected || ctx.Err() != nil {
 		return reject()
 	}
+	step = "command-expired"
 	if _, e = publication.Verify(latest, receipt, r.Payload, time.Now()); e != nil {
 		return reject()
 	}
