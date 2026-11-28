@@ -93,6 +93,21 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load(externalReviewRepair='yes', **full)
 
+    def test_schema_agrees_with_the_parser(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
+        fixture = json.loads((install.ROOT / 'examples/homedir.local-install.json').read_text())
+        full = dict(fixture, profile='verification', independentReview=True, publication=True, merge=True)
+        validator = jsonschema.Draft202012Validator(schema)
+        self.assertTrue(validator.is_valid(dict(full, externalReviewRepair=True)))
+        self.assertTrue(validator.is_valid(dict(fixture, externalReviewRepair=False)))
+        for invalid in (dict(full, externalReviewRepair=True, merge=False), dict(full, externalReviewRepair='yes'),
+                        dict(fixture, externalReviewRepair=True)):
+            self.assertFalse(validator.is_valid(invalid))
+
     def test_cli_requires_the_same_scope(self):
         with self.assertRaisesRegex(ValueError, 'External review repair requires'):
             install.main(['plan', '--profile', 'verification', '--repository', 'os-santiago/homedir', '--external-review-repair'])
