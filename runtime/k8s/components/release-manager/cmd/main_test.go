@@ -135,7 +135,7 @@ func TestExternalReviewPolicyLoadAndLine(t *testing.T) {
 		}
 	}
 	got := externalReviewLine(11, externalreviewflow.Outcome{State: "plan-ready", Items: 1, NotApplicable: 2, Replied: 1})
-	if got != "external review: plan-ready pull_request=11 items=1 not_applicable=2 replied=1 uncertain=0" {
+	if got != "external review: plan-ready pull_request=11 items=1 not_applicable=2 replied=1 resolved=0 uncertain=0" {
 		t.Fatal(got)
 	}
 	if got := externalReviewLine(11, externalreviewflow.Outcome{State: "free text from somewhere"}); !strings.HasPrefix(got, "external review: unknown ") {

@@ -14,6 +14,7 @@ package externalreviewflow
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -52,10 +53,12 @@ type Outcome struct {
 	State                         string
 	Items, NotApplicable, Replied int
 	Uncertain                     int
+	// Resolved counts threads resolved after an addressed reply.
+	Resolved int
 }
 
 // States is the closed set of Outcome states.
-var States = []string{"disabled", "no-threads", "plan-ready", "budget-exhausted", "lineage-refused", "not-applicable-only"}
+var States = []string{"disabled", "no-threads", "addressed", "plan-ready", "budget-exhausted", "lineage-refused", "not-applicable-only"}
 
 // Planner is the step. Policy is re-read before every forge write.
 type Planner struct {
@@ -64,6 +67,9 @@ type Planner struct {
 	Threads Threads
 	Forge   Forge
 	Now     func() time.Time
+	// Changes, when set, replaces how the files a pushed round changed are
+	// read (default: the round's start and repaired candidates' deltas).
+	Changes func(context.Context, string) ([]string, error)
 }
 
 func (p Planner) now() time.Time {
@@ -98,11 +104,27 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 	if len(threads) == 0 {
 		return Outcome{State: "no-threads"}, nil
 	}
+	// Threads of a pushed round are answered first (addressed or
+	// not-reproduced); threads any live round owns never reach triage.
+	var out Outcome
+	owned, e := p.replyAddressed(ctx, cfg, s, threads, &out)
+	if e != nil {
+		return out, e
+	}
+	// A new slice: the reader's slice is never modified.
+	threads = slices.DeleteFunc(slices.Clone(threads), func(t externalreview.Thread) bool { return owned[t.ID] })
+	if len(threads) == 0 {
+		out.State = "no-threads"
+		if out.Replied+out.Uncertain > 0 {
+			out.State = "addressed"
+		}
+		return out, nil
+	}
 	items, skipped, e := externalreview.Triage(cfg, s.Scope, threads)
 	if e != nil {
-		return Outcome{}, ErrPlanner
+		return out, ErrPlanner
 	}
-	out := Outcome{Items: len(items), NotApplicable: len(skipped)}
+	out.Items, out.NotApplicable = len(items), len(skipped)
 	if e = p.replyNotApplicable(ctx, cfg, s.PublicationID, skipped, &out); e != nil {
 		return out, e
 	}

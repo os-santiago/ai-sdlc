@@ -1,9 +1,13 @@
 package externalreview
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // ManifestScope adapts a reviewed project manifest to Scope. A manifest
@@ -49,4 +53,48 @@ func CheckDelta(s Scope, changed []string) error {
 		}
 	}
 	return nil
+}
+
+// ChangedPaths lists the files whose content differs between two cumulative
+// candidate deltas of the same original source: the paths a repaired
+// candidate changes relative to the candidate it started from. A path one
+// delta changes and the other leaves at its original content counts, as does
+// a different mode, content or presence. The order is sorted.
+func ChangedPaths(start, result candidate.Delta) ([]string, error) {
+	if start.SourceSHA != result.SourceSHA || start.SourceTreeSHA256 != result.SourceTreeSHA256 {
+		return nil, ErrDelta
+	}
+	type side struct {
+		changed bool
+		file    *workspacebundle.File
+	}
+	sides := map[string][2]side{}
+	for i, d := range []candidate.Delta{start, result} {
+		for _, c := range d.Changes {
+			s := sides[c.Path]
+			if s[i].changed {
+				return nil, ErrDelta
+			}
+			s[i] = side{true, c.After}
+			sides[c.Path] = s
+		}
+	}
+	paths := []string{}
+	for path, s := range sides {
+		a, b := s[0], s[1]
+		same := a.changed == b.changed
+		if same && a.changed {
+			switch {
+			case a.file == nil || b.file == nil:
+				same = a.file == nil && b.file == nil
+			default:
+				same = a.file.Mode == b.file.Mode && bytes.Equal(a.file.Data, b.file.Data)
+			}
+		}
+		if !same {
+			paths = append(paths, path)
+		}
+	}
+	slices.Sort(paths)
+	return paths, nil
 }

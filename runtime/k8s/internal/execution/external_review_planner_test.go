@@ -160,10 +160,15 @@ func TestExternalReviewPlannerHonorsTheBudget(t *testing.T) {
 	f, _, _, planner, subject := plannerFixture(t, &cfg)
 	ctx := context.Background()
 	now := time.Now()
+	// The open round owns another thread, so the bot's thread still asks
+	// for a round, which the budget refuses.
+	items := []externalreview.Item{{Thread: "PRRT_old", Path: "src/main/java/A.java", Text: "an earlier finding"}}
+	itemsRaw, _ := json.Marshal(items)
+	digest, _ := externalreview.FeedbackDigest(items)
 	lineage := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: f.PublicationID, ParentCandidateID: subject.CandidateID, Round: 1,
-		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: subject.Expected.HeadSHA, FeedbackSHA256: strings.Repeat("e", 64), StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
+		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: subject.Expected.HeadSHA, FeedbackSHA256: digest, StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
 	raw, _ := json.Marshal(lineage)
-	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: []byte(`[]`), LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
+	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: itemsRaw, LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
 		t.Fatal(e)
 	}
 	if out, e := planner.Step(ctx, subject); e != nil || out.State != "budget-exhausted" {

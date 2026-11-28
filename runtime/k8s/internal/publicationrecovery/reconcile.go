@@ -220,8 +220,19 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 	switch seen.State {
 	case publication.ObservedExact:
 		receipt := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: c.Kind, SHA: x.SHA, Observed: true}
-		if c.Kind == publication.EffectBranch || c.Kind == publication.EffectPullRequest {
+		if c.Kind == publication.EffectBranch || c.Kind == publication.EffectPullRequest || c.Kind == publication.EffectRepublish {
 			receipt.Branch = x.Branch
+		}
+		if c.Kind == publication.EffectRepublish {
+			var cmd publication.Command
+			if authority.DecodeStrict(c.Payload, &cmd) != nil || cmd.ExternalReview == nil {
+				return Unplanned
+			}
+			_, number, err := r.target(ctx, cmd.ExternalReview.PublicationID)
+			if err != nil {
+				return Unavailable
+			}
+			receipt.PullRequest = number
 		}
 		if c.Kind == publication.EffectPullRequest {
 			if seen.PullRequest < 1 {
@@ -237,8 +248,9 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 		// Only an object that cannot be deleted once written proves a no-send by
 		// its absence: a content-addressed tree or commit that nothing yet
 		// references, or a pull request (the reader checks its head branch).
-		// A branch may have been created and then deleted by someone else.
-		if c.Kind == publication.EffectBranch {
+		// A branch may have been created and then deleted by someone else, and
+		// a republished branch may have been moved back.
+		if c.Kind == publication.EffectBranch || c.Kind == publication.EffectRepublish {
 			return Unproven
 		}
 		if r.DB.ResolvePublicationEffect(ctx, c, nil) != nil {
@@ -303,7 +315,23 @@ func (r *Reconciler) expect(ctx context.Context, c store.PublicationReconciliati
 		if receipt(0).SHA != p.ExpectedTreeSHA {
 			return x, Unplanned
 		}
-		x, e = publication.ExpectCommit(p, cmd.SourceSHA, c.CommitTime)
+		// A republished commit's only parent is the head it fast-forwarded.
+		parent := cmd.SourceSHA
+		if cmd.ExternalReview != nil {
+			parent = cmd.ExternalReview.ParentHeadSHA
+		}
+		x, e = publication.ExpectCommit(p, parent, c.CommitTime)
+	case publication.EffectRepublish:
+		// The original publication's branch, from the parent head to the
+		// acknowledged commit; never for a command without a round.
+		if cmd.ExternalReview == nil {
+			return x, Unplanned
+		}
+		branch, _, err := r.target(ctx, cmd.ExternalReview.PublicationID)
+		if err != nil {
+			return x, Unavailable
+		}
+		x, e = publication.ExpectRepublish(cmd.Repository, branch, cmd.ExternalReview.ParentHeadSHA, receipt(1).SHA)
 	case publication.EffectBranch:
 		x, e = publication.ExpectBranch(cmd.Repository, publication.BranchName(cmd), receipt(1).SHA, cmd.SourceSHA)
 	case publication.EffectPullRequest:
@@ -319,4 +347,18 @@ func (r *Reconciler) expect(ctx context.Context, c store.PublicationReconciliati
 		return publication.Expectation{}, Unplanned
 	}
 	return x, ""
+}
+
+// target is the branch and pull request of the publication a republish
+// fast-forwarded: the immutable published record's proof.
+func (r *Reconciler) target(ctx context.Context, publicationID string) (string, int, error) {
+	fact, e := r.DB.ReadPublishedRecord(ctx, publicationID)
+	if e != nil {
+		return "", 0, ErrRecovery
+	}
+	var proof store.PublicationProof
+	if authority.DecodeStrict(fact.Proof, &proof) != nil || proof.PullRequest < 1 {
+		return "", 0, ErrRecovery
+	}
+	return proof.Branch, proof.PullRequest, nil
 }

@@ -200,13 +200,13 @@ func validPublicationReceipt(r PublicationReceipt) bool {
 		return r.Branch == "" && r.PullRequest == 0
 	case "branch":
 		return regexp.MustCompile(`^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$`).MatchString(r.Branch) && r.PullRequest == 0
-	case "pull-request":
+	case "pull-request", "republish":
 		return regexp.MustCompile(`^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$`).MatchString(r.Branch) && r.PullRequest > 0 && r.PullRequest <= 2147483647
 	}
 	return false
 }
 func (db *DB) BeginPublicationEffect(ctx context.Context, c PublicationClaim, kind, digest string) (PublicationEffect, error) {
-	order := map[string]int{"tree": 0, "commit": 1, "branch": 2, "pull-request": 3}
+	order := map[string]int{"tree": 0, "commit": 1, "branch": 2, "pull-request": 3, "republish": 2}
 	previous, ok := order[kind]
 	if !ok || !modelDigest.MatchString(digest) {
 		return PublicationEffect{}, ErrExecution
@@ -216,6 +216,15 @@ func (db *DB) BeginPublicationEffect(ctx context.Context, c PublicationClaim, ki
 	defer cancel()
 	e := db.WithTx(ctx, func(tx *sql.Tx) error {
 		if lockPublication(ctx, tx, c) != nil {
+			return ErrExecution
+		}
+		// An external review repair republishes (tree, commit, republish);
+		// every other publication creates a branch and a pull request.
+		var payload []byte
+		if tx.QueryRowContext(ctx, `SELECT payload FROM publication_requests WHERE id=$1`, c.ID).Scan(&payload) != nil {
+			return ErrExecution
+		}
+		if _, _, _, external := republishBinding(payload); external != (kind == "republish") && (kind == "republish" || kind == "branch" || kind == "pull-request") {
 			return ErrExecution
 		}
 		var total, done int
@@ -284,7 +293,7 @@ type PublicationEvidence struct {
 }
 
 func readPublicationEffects(ctx context.Context, tx *sql.Tx, id string) ([]PublicationEvidence, error) {
-	rows, e := tx.QueryContext(ctx, `SELECT kind,request_digest,receipt_digest,receipt FROM publication_effects WHERE request_id=$1 AND completed_at IS NOT NULL AND not_sent_at IS NULL ORDER BY CASE kind WHEN 'tree' THEN 1 WHEN 'commit' THEN 2 WHEN 'branch' THEN 3 ELSE 4 END`, id)
+	rows, e := tx.QueryContext(ctx, `SELECT kind,request_digest,receipt_digest,receipt FROM publication_effects WHERE request_id=$1 AND completed_at IS NOT NULL AND not_sent_at IS NULL ORDER BY CASE kind WHEN 'tree' THEN 1 WHEN 'commit' THEN 2 WHEN 'branch' THEN 3 WHEN 'republish' THEN 3 ELSE 4 END`, id)
 	if e != nil {
 		return nil, ErrExecution
 	}

@@ -87,7 +87,11 @@ func publishedProof(ctx context.Context, db *store.DB, load verificationflow.Pol
 		return deny()
 	}
 	matched, e := matchProofsAt(v, passed, expected, fact.PublishedAt)
-	if e != nil || matched != c {
+	if e != nil {
+		return deny()
+	}
+	matched.ExternalReview = generated.ExternalReview
+	if matched.ID() != c.ID() {
 		return deny()
 	}
 	if currentIssue {

@@ -15,6 +15,9 @@ const (
 	EffectCommit      = "commit"
 	EffectBranch      = "branch"
 	EffectPullRequest = "pull-request"
+	// EffectRepublish fast-forwards an existing pull request branch to the
+	// commit of an external review repair (tree, commit, republish).
+	EffectRepublish = "republish"
 )
 
 // Expectation is one planned write effect, re-derived only from journaled
@@ -93,5 +96,42 @@ func ExpectPullRequest(repository string, issue int, branch, commit, planDigest,
 	}
 	x, e := expectation(EffectPullRequest, repository, source, pullRequestBody(repository, issue, CommitMessage(issue), branch, planDigest))
 	x.SHA, x.Branch, x.PlanDigest = commit, branch, planDigest
+	return x, e
+}
+
+// RepublishRequest is the journaled body of a republish: the branch moves
+// from Before to After only if it still points at Before, and only forward
+// (externalreview.Writer.FastForward sends it as GraphQL updateRefs with
+// beforeOid and force false).
+type RepublishRequest struct {
+	Ref    string `json:"ref"`
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
+// RepublishBody is the single builder of the republish request.
+func RepublishBody(branch, parent, commit string) RepublishRequest {
+	return RepublishRequest{"refs/heads/" + branch, parent, commit}
+}
+
+// RepublishDigest is the request digest the journal records before the
+// fast-forward; it is empty for an invalid request.
+func RepublishDigest(branch, parent, commit string) string {
+	if !pilotBranch.MatchString(branch) || !workspacebundle.ValidSourceSHA(parent) || !workspacebundle.ValidSourceSHA(commit) || parent == commit {
+		return ""
+	}
+	raw, _ := json.Marshal(RepublishBody(branch, parent, commit))
+	return authority.Digest(raw)
+}
+
+// ExpectRepublish describes the fast-forward of branch from parent to commit.
+// Its Source is the parent: the forge must show it before an observation is
+// trusted.
+func ExpectRepublish(repository, branch, parent, commit string) (Expectation, error) {
+	if RepublishDigest(branch, parent, commit) == "" {
+		return Expectation{}, ErrPublication
+	}
+	x, e := expectation(EffectRepublish, repository, parent, RepublishBody(branch, parent, commit))
+	x.SHA, x.Branch = commit, branch
 	return x, e
 }

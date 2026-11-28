@@ -88,6 +88,9 @@ func (db *DB) PublicationReconciliations(ctx context.Context, limit int) ([]Publ
 }
 
 func publicationPredecessors(kind string, completed []PublicationEvidence) bool {
+	if kind == "republish" {
+		return len(completed) == 2 && completed[0].Kind == "tree" && completed[1].Kind == "commit"
+	}
 	for i, k := range publicationKinds {
 		if k == kind {
 			if len(completed) != i {
@@ -117,7 +120,8 @@ func (db *DB) ResolvePublicationEffect(ctx context.Context, r PublicationReconci
 	}
 	// A ref can be created and deleted, so no observation proves that a branch
 	// was not created: the journal never records a branch no-send here.
-	if receipt == nil && r.Kind == "branch" {
+	// The same holds for a republish: a branch can be moved back.
+	if receipt == nil && (r.Kind == "branch" || r.Kind == "republish") {
 		return ErrExecution
 	}
 	var raw []byte
@@ -163,6 +167,13 @@ func (db *DB) ResolvePublicationEffect(ctx context.Context, r PublicationReconci
 				}
 			case "pull-request":
 				if receipt.SHA != completed[1].Receipt.SHA || receipt.SHA != completed[2].Receipt.SHA || branch == "" || receipt.Branch != branch || completed[2].Receipt.Branch != branch {
+					return ErrExecution
+				}
+			case "republish":
+				// The original publication's branch and pull request, at the
+				// acknowledged commit.
+				target, number, _, ok := republishTarget(ctx, tx, payload)
+				if !ok || receipt.SHA != completed[1].Receipt.SHA || receipt.Branch != target || receipt.PullRequest != number {
 					return ErrExecution
 				}
 			}
