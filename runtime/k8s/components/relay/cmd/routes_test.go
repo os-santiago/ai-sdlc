@@ -72,3 +72,31 @@ func TestReleaseRelayRequiresCompleteRouteCatalog(t *testing.T) {
 		}
 	}
 }
+
+// The external review derivation route is required exactly when the
+// installation enables it, and never without merge.
+func TestExternalReviewRelayRouteFollowsTheInstallation(t *testing.T) {
+	for k, v := range map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true", "AI_SDLC_MERGE": "true"} {
+		t.Setenv(k, v)
+	}
+	routes := map[string]string{}
+	for _, op := range []string{"admit-issue", "plan-admission", "execute-work", "verify-artifact", "repair-candidate", "stop-rejected-work", "publish-candidate"} {
+		routes[op] = "http://component/internal/" + op
+	}
+	encode := func() string { raw, _ := json.Marshal(routes); return string(raw) }
+	for _, flag := range []string{"", "false", "true"} {
+		t.Setenv("AI_SDLC_EXTERNAL_REVIEW", flag)
+		delete(routes, "repair-external-review")
+		if _, e := reviewedRoutes(encode()); (e == nil) != (flag != "true") {
+			t.Fatal("base routes", flag, e)
+		}
+		routes["repair-external-review"] = "http://orchestrator/internal/repair-external-review"
+		if _, e := reviewedRoutes(encode()); (e == nil) != (flag == "true") {
+			t.Fatal("external review route", flag, e)
+		}
+	}
+	t.Setenv("AI_SDLC_MERGE", "false")
+	if _, e := reviewedRoutes(encode()); e == nil {
+		t.Fatal("external review route without merge")
+	}
+}

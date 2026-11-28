@@ -67,24 +67,36 @@ A credential that reports no scopes, such as a fine-grained token, cannot be ver
 | `--external-review-actor LOGIN` (repeatable, 1 to 8) | `externalReviewActors` | Reviewer logins whose threads may be addressed |
 | `--external-review-resolve-not-applicable` | `externalReviewResolveNotApplicable` | Also resolve threads answered as not applicable. Off by default |
 
-## What runs today: planning
+## Planning and derivation
 
 Planning runs only when the policy is enabled. After a merge poll that finds a published pull request waiting on `review-threads-unresolved`, the release manager does the following:
 
 1. Reads the pull request's unresolved threads (`mergegate.Client.UnresolvedThreads`).
 2. Triages them (`externalreview.Triage`).
 3. Answers each not-applicable thread once with its fixed template reply. The reply is journaled in `external_review_replies` before the forge call and finished as `sent`, or as `uncertain` when the outcome is unknown. A thread with any row is never answered again. The thread is resolved only when `resolveNotApplicable` allows it, also journaled first.
-4. Checks the round the remaining items would start against the budget and lineage of the recorded rounds (`externalreview.Authorize`).
+4. Checks the round the remaining items would start against the budget and lineage of the recorded rounds (`externalreview.Authorize`). Round 1's parent is the published head; after a pushed round, the parent is that round's result, and a pull request whose head is not that chain head is refused (`lineage-refused`).
+5. Records a round that passes (`plan-ready`) in `external_review_rounds`, which spends it from the budget, and hands it to the orchestrator: the signed `repair-external-review` command (`externalreview.Command`) is appended to the outbox in the transaction that sets the round's `handoff_id`. A round is handed off at most once. A round recorded just before a failed hand-off is handed off on the next step with its recorded lineage. While a round is open, the step reports `repair-in-progress`.
 
-Planning records no round, so it never spends a publication's budget; rounds are recorded by the stage that runs them. Every forge write re-reads the policy first, and a disabled policy refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing.
+Only a round that passes the budget and lineage is recorded; every other outcome records nothing. Recording and hand-off need the installation to enable the signed operation (`AI_SDLC_EXTERNAL_REVIEW`, rendered only with an enabled policy); without it the step stops at `plan-ready`.
+
+The orchestrator derives a handed-off round in its signed inbox transaction (`externalreviewflow.DeriveEffect`):
+- it re-reads the round (planned, before its deadline, with the command's `handoff_id`), checks that the command's reference binds the round's lineage, and that the journaled items are the ones the lineage binds;
+- it reads the start candidate (round 1: the published candidate; later rounds: the previous pushed round's own child) and verifies its signed generation as it was issued, under the current policy, with the current generation profile and model configuration;
+- it takes the work item's ledger locks, checks the issue snapshot, and inserts one `external_repair_executions` row (the unique round refuses a second child) and a new `external_repair_model_budgets` allowance;
+- it appends the child `execute-work` command: the start candidate's command with the next attempt, the round reference (`externalReview`), and an expiry no later than the round's deadline;
+- after every wait, it rechecks the reservation, the round, the issue, its inputs and the clock.
+
+The child's allowance is the reviewed per-attempt model limits: a new, bounded allowance per round, never a transfer or refund of the original budget's capacity. The operator's `maxRounds` bounds how many exist.
+
+Every forge write re-reads the policy first, and a disabled policy refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing.
 
 The release manager logs one bounded line per step, for example:
 
 ```text
-external review: plan-ready pull_request=11 items=1 not_applicable=0 replied=0 uncertain=0
+external review: derived pull_request=11 items=1 not_applicable=0 replied=0 uncertain=0
 ```
 
-The possible states are `disabled`, `no-threads`, `plan-ready`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
+The possible states are `disabled`, `no-threads`, `plan-ready`, `derived`, `repair-in-progress`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
 
 ## Journal and upgrades
 

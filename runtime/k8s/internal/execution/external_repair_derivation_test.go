@@ -2,6 +2,7 @@ package execution_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
 type derivationFixture struct {
@@ -147,6 +149,11 @@ func TestExternalRepairUnhandedRoundIsHandedOffWithItsLineage(t *testing.T) {
 func TestExternalRepairDerivesOneChildAndRefusesStaleDerivations(t *testing.T) {
 	f := newDerivationFixture(t)
 	ctx := context.Background()
+	// The shortest round deadline is shorter than a command lifetime, so the
+	// child expires with its round.
+	cfg := enabledPolicy()
+	cfg.DeadlineSeconds = externalreview.MinDeadlineSeconds
+	f.planner.Policy = func() (externalreview.Config, error) { return cfg, nil }
 	if out, e := f.planner.Step(ctx, f.subject); e != nil || out.State != "derived" {
 		t.Fatal("hand-off", out, e)
 	}
@@ -171,7 +178,9 @@ func TestExternalRepairDerivesOneChildAndRefusesStaleDerivations(t *testing.T) {
 			t.Fatal("changed inputs derived", name)
 		}
 	}
-	// Tampered commands, even signed by the release manager.
+	// Tampered commands, even signed by the release manager and journaled as
+	// the round's hand-off (fixture-only: the round is pointed at the
+	// tampered command, so the checks behind the hand-off binding refuse it).
 	for name, mutate := range map[string]func(*externalreview.Command){
 		"feedback": func(c *externalreview.Command) { c.Reference.FeedbackSHA256 = strings.Repeat("f", 64) },
 		"start":    func(c *externalreview.Command) { c.Reference.StartCandidateID = "execution-" + strings.Repeat("9", 64) },
@@ -182,7 +191,16 @@ func TestExternalRepairDerivesOneChildAndRefusesStaleDerivations(t *testing.T) {
 		changed := c
 		mutate(&changed)
 		raw, signed := f.resign(t, changed)
-		if _, e := f.relay(t, f.inputs, raw, signed); e == nil {
+		if name != "reissued" {
+			if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET handoff_id=$1`, changed.ID()); e != nil {
+				t.Fatal(e)
+			}
+		}
+		_, e := f.relay(t, f.inputs, raw, signed)
+		if _, err := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET handoff_id=$1`, c.ID()); err != nil {
+			t.Fatal(err)
+		}
+		if e == nil {
 			t.Fatal("tampered derivation accepted", name)
 		}
 	}
@@ -203,7 +221,7 @@ func TestExternalRepairDerivesOneChildAndRefusesStaleDerivations(t *testing.T) {
 	}
 	var command execution.Command
 	if json.Unmarshal(child, &command) != nil || command.Attempt != f.Command.Attempt+1 || attempt != command.Attempt || command.Repair != nil || command.ExternalReview == nil ||
-		*command.ExternalReview != c.Reference || command.ExpiresAt > c.Reference.DeadlineAt || calls != f.Runtime.Model.Limits.Calls || command.SourceSHA != f.Command.SourceSHA {
+		*command.ExternalReview != c.Reference || command.ExpiresAt != c.Reference.DeadlineAt || calls != f.Runtime.Model.Limits.Calls || command.SourceSHA != f.Command.SourceSHA {
 		t.Fatal("child command", command)
 	}
 	var sent []byte
@@ -278,5 +296,40 @@ func TestExternalRepairNextRoundFollowsThePushedChain(t *testing.T) {
 	}
 	if _, e := f.relay(t, f.inputs, payload, receipt); e == nil || f.count(t, `SELECT count(*) FROM external_repair_executions`) != 1 {
 		t.Fatal("round 2 derived from a candidate other than round 1's child", e)
+	}
+}
+
+// The journal hands a round off once, only while it is planned and live.
+func TestExternalRepairHandOffJournal(t *testing.T) {
+	f := newDerivationFixture(t)
+	ctx := context.Background()
+	if out, e := f.planner.Step(ctx, f.subject); e != nil || out.State != "derived" {
+		t.Fatal("hand-off", out, e)
+	}
+	var id string
+	if f.Admin.Pool.QueryRow(`SELECT id FROM external_review_rounds`).Scan(&id) != nil {
+		t.Fatal("round")
+	}
+	other := "external-repair-command-" + strings.Repeat("9", 64)
+	handOff := func() error {
+		return f.ReleaseManager.WithTx(ctx, func(tx *sql.Tx) error { return store.HandOffExternalRepairRound(ctx, tx, id, other) })
+	}
+	if handOff() == nil {
+		t.Fatal("round handed off twice")
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET handoff_id=NULL`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='expired',finished_at=clock_timestamp()`); e != nil {
+		t.Fatal(e)
+	}
+	if handOff() == nil {
+		t.Fatal("ended round handed off")
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='planned',finished_at=NULL,deadline_at=created_at+interval '1 millisecond'`); e != nil {
+		t.Fatal(e)
+	}
+	if handOff() == nil {
+		t.Fatal("round past its deadline handed off")
 	}
 }
