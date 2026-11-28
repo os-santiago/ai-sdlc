@@ -23,8 +23,9 @@ import (
 //
 // It returns the threads that belong to a planned or pushed round: triage
 // skips them, so a thread a round owns never gets a second, different answer
-// (a thread a push made outdated is still answered as addressed).
-func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, s Subject, threads []externalreview.Thread, out *Outcome) (map[string]bool, error) {
+// (a thread a push made outdated is still answered as addressed). open
+// reports a planned round.
+func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, s Subject, threads []externalreview.Thread, out *Outcome, open *bool) (map[string]bool, error) {
 	records, e := p.DB.ExternalReviewRounds(ctx, s.PublicationID)
 	if e != nil {
 		return nil, ErrPlanner
@@ -56,6 +57,12 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			owned[it.Thread] = true
 		}
 		if r.State != "pushed" {
+			*open = true
+			continue
+		}
+		// The repair's changes are read only when one of its threads is
+		// still unresolved.
+		if !slices.ContainsFunc(items, func(it externalreview.Item) bool { return unresolved[it.Thread] }) {
 			continue
 		}
 		changes := p.roundChanges

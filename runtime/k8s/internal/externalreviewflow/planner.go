@@ -113,12 +113,19 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 	// Threads of a pushed round are answered first (addressed or
 	// not-reproduced); threads any live round owns never reach triage.
 	var out Outcome
-	owned, e := p.replyAddressed(ctx, cfg, s, threads, &out)
+	open := false
+	owned, e := p.replyAddressed(ctx, cfg, s, threads, &out, &open)
 	if e != nil {
 		return out, e
 	}
 	// A new slice: the reader's slice is never modified.
 	threads = slices.DeleteFunc(slices.Clone(threads), func(t externalreview.Thread) bool { return owned[t.ID] })
+	if len(threads) == 0 && open {
+		// Only the open round's threads remain: hand it off if it was not
+		// yet, or report it in progress.
+		out.State, e = p.authorize(ctx, cfg, s, nil)
+		return out, e
+	}
 	if len(threads) == 0 {
 		out.State = "no-threads"
 		if out.Replied+out.Uncertain > 0 {
