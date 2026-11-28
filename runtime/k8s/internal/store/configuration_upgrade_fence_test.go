@@ -15,9 +15,9 @@ import (
 // only in-flight model-dependent work.
 func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t *testing.T) {
 	// The current catalog, and the current catalog without its relaxation
-	// migrations and the additive tool journal (which the configuration
-	// upgrade's migrator job applies).
-	for _, count := range []int{42, 41, 40, 39, 38, 37} {
+	// migrations and the additive tool journal and external review journal
+	// (which the configuration upgrade's migrator job applies).
+	for _, count := range []int{43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -28,14 +28,18 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 30; n <= len(catalog); n++ {
-		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)) {
+		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)) {
 			t.Fatal("configuration source", n)
 		}
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-1].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-2].Filename}) {
 		t.Fatal("tool journal migration misclassified")
+	}
+	// 0043 adds tables too: admitted only by its own reviewed list.
+	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") || !slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-1].Filename}) {
+		t.Fatal("external review migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)
@@ -98,6 +102,13 @@ func configurationFenceAt(t *testing.T, count int) {
 				t.Fatal("tool call", state, err)
 			}
 		}
+	}
+	// The external review journal is fenced only by a source that has it (43).
+	if slices.Contains(tables, "external_review_rounds") != (count >= 43) || slices.Contains(tables, "external_review_replies") != (count >= 43) {
+		t.Fatal("external review journal fenced by a source without it", count)
+	}
+	if count >= 43 {
+		externalReviewFenceAt(t, db, source, tables)
 	}
 	history := append(append(slices.Clone(browserUpgradeTables), "review_feedback"), slices.DeleteFunc(slices.Clone(repairUpgradeTables), func(s string) bool { return s == "repair_model_budgets" })...)
 	for _, table := range history {
@@ -204,5 +215,43 @@ func configurationFenceAt(t *testing.T, count int) {
 	}
 	if err = db.WithConfigurationUpgradeFence(ctx, name, source[:36], func(context.Context, *UpgradeFence) error { return nil }); err == nil || errors.Is(err, ErrUpgradeFenceHistory) {
 		t.Fatal("configuration fence crossed a migration", err)
+	}
+}
+
+// externalReviewFenceAt checks that finished external review rows are
+// history and open ones (a planned round, a reply or resolution intent) are
+// in flight.
+func externalReviewFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tables []string) {
+	t.Helper()
+	ctx := context.Background()
+	// The fixture has no signed published record; inside each rolled-back
+	// transaction the foreign key trigger is skipped (superuser test admin)
+	// so the fence predicate is checked against real rows.
+	publication := "publication-" + strings.Repeat("e", 64)
+	for name, insert := range map[string]string{
+		"planned": `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at) VALUES('external-repair-'||repeat('a',64),$1,1,'{}',repeat('b',64),'[]',repeat('c',64),clock_timestamp()+interval '1 hour')`,
+		"expired": `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,state,finished_at) VALUES('external-repair-'||repeat('a',64),$1,1,'{}',repeat('b',64),'[]',repeat('c',64),clock_timestamp()+interval '1 hour','expired',clock_timestamp())`,
+		"intent":  `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),false)`,
+		"sent":    `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,resolve,state,finished_at) VALUES($1,'PRRT_x','not-applicable','outdated',repeat('d',64),false,'sent',clock_timestamp())`,
+	} {
+		tx, err := db.Pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(`SET LOCAL session_replication_role = replica`); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(insert, publication); err != nil {
+			tx.Rollback()
+			t.Fatal(name, err)
+		}
+		f := &UpgradeFence{tx: tx, source: source, tables: tables, configurationHistory: true}
+		err = f.inspectHistory(ctx)
+		tx.Rollback()
+		admitted := name == "expired" || name == "sent"
+		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
+			t.Fatal("external review row", name, err)
+		}
 	}
 }
