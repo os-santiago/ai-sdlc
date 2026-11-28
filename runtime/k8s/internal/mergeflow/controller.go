@@ -45,6 +45,9 @@ type Runtime struct {
 	// unready cannot hold later ones, and parks one whose pull request was
 	// closed. It must outlive a single poll.
 	Rotation *Rotation
+	// Selector, when set, replaces store selection (DB.NextRotatedMergePublication)
+	// with the same contract; tests use it to observe the rotation passed.
+	Selector func(context.Context, store.MergeSelection, store.MergeRotation) (string, error)
 	// Waiting, when set, receives the bounded blockers of a publication whose
 	// gate is not ready, so the caller can log and count them. It never
 	// carries forge text.
@@ -266,7 +269,11 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		if e != nil {
 			return "", ErrMerge
 		}
-		publicationID, e := r.DB.NextRotatedMergePublication(ctx, store.MergeSelection{AuthorityRevision: p.Revision(), IntakeConfiguration: intake.Digest(), ExecutionProfile: profile, ReviewProfile: review.Profile, ReviewConfiguration: review.Configuration, RecipeRevision: verification.CurrentRecipeRevision(p.Repository)}, r.Rotation.snapshot())
+		selectNext := r.DB.NextRotatedMergePublication
+		if r.Selector != nil {
+			selectNext = r.Selector
+		}
+		publicationID, e := selectNext(ctx, store.MergeSelection{AuthorityRevision: p.Revision(), IntakeConfiguration: intake.Digest(), ExecutionProfile: profile, ReviewProfile: review.Profile, ReviewConfiguration: review.Configuration, RecipeRevision: verification.CurrentRecipeRevision(p.Repository)}, r.Rotation.snapshot())
 		if e != nil {
 			return "", ErrMerge
 		}
