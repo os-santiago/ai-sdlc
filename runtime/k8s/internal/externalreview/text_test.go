@@ -118,3 +118,52 @@ func TestFenceIsBoundedAndCannotBeEscaped(t *testing.T) {
 		t.Fatal("too many items accepted", e)
 	}
 }
+
+// Contract: removing markup cannot assemble new markup. Tags, comments and
+// details blocks are removed until nothing changes, so a split tag never
+// rebuilds a <details> block (or a comment) that would survive; a body that
+// keeps changing past the pass bound is refused.
+func TestSanitizeMarkupRemovalIsStable(t *testing.T) {
+	for in, want := range map[string]string{
+		"keep <det<b>ails>HIDDEN</details> tail":                               "keep tail",
+		"keep <det<b>ails>HIDDEN</det<i>ails> tail":                            "keep tail",
+		"keep <<b>details>HIDDEN tail":                                         "keep",
+		"keep <!<b>-- HIDDEN --> tail":                                         "keep tail",
+		"keep <<b>!-- HIDDEN tail":                                             "keep",
+		"keep <d<b>et<i>ai<u>ls>HIDDEN</details> tail":                         "keep tail",
+		"keep <details " + strings.Repeat("a", 600) + ">HIDDEN</details> tail": "keep tail",
+		"keep <details " + strings.Repeat("a", 600) + " HIDDEN":                "keep",
+		"keep <details<b>> HIDDEN":                                             "keep",
+		// Only the exact element name opens a block.
+		"keep <details-panel>fix the comparison.</details-panel> tail": "keep fix the comparison. tail",
+		"keep <detailsx>shown</detailsx> tail":                         "keep shown tail",
+		"keep <details/>HIDDEN":                                        "keep",
+		"keep <details\nopen>HIDDEN</details> tail":                    "keep tail",
+	} {
+		got, e := Sanitize(in)
+		if e != nil || got != want {
+			t.Errorf("Sanitize(%q) = %q, %v; want %q", in, got, e, want)
+		}
+	}
+	deep := strings.Repeat("<", maxMarkupPasses+1) + "b" + strings.Repeat(">b", maxMarkupPasses+1)
+	if got, e := Sanitize("x " + deep); e != ErrText {
+		t.Fatalf("unstable markup accepted: %q %v", got, e)
+	}
+}
+
+// Contract: invisible printable code points (variation selectors, Hangul
+// fillers) are dropped and combining mark runs are bounded.
+func TestSanitizeDropsInvisibleAndBoundsMarks(t *testing.T) {
+	in := "a\uFE00b\uFE0Fc\U000E0100d\U000E01EFe\u3164f\u115Fg\u1160h\uFFA0i"
+	if got, e := Sanitize(in); e != nil || got != "abcdefghi" {
+		t.Fatalf("got %q, %v", got, e)
+	}
+	if _, e := Sanitize("\u3164\uFE0F\u115F"); e != ErrEmpty {
+		t.Fatal("invisible-only text accepted", e)
+	}
+	zalgo := "z" + strings.Repeat("\u0301", 50) + "y" + strings.Repeat("\u20DD", 3)
+	got, e := Sanitize(zalgo)
+	if e != nil || got != "z"+strings.Repeat("\u0301", maxMarkRun)+"y"+strings.Repeat("\u20DD", 3) {
+		t.Fatalf("mark run not bounded: %q %v", got, e)
+	}
+}

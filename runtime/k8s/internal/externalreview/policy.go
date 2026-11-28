@@ -40,8 +40,8 @@ type Config struct {
 	// Enabled turns the repair on. The zero value and Default are off.
 	Enabled bool `json:"enabled"`
 	// Actors are the reviewer logins whose threads may become feedback. A
-	// thread by anyone else is answered "not applicable" (never fed to the
-	// generator). Empty admits nobody.
+	// thread by anyone else is never fed to the generator, answered or
+	// resolved. Empty admits nobody.
 	Actors []string `json:"actors"`
 	// MaxThreads bounds the threads one round considers (1 to 10). A pull
 	// request with more unresolved threads is not repaired automatically.
@@ -50,9 +50,11 @@ type Config struct {
 	MaxRounds int `json:"maxRounds"`
 	// DeadlineSeconds bounds one round from derivation to reply.
 	DeadlineSeconds int `json:"deadlineSeconds"`
-	// ResolveNotApplicable lets a thread judged not applicable be resolved
-	// after its bounded reply. Off (conservative): such a thread is answered
-	// and left for a person to resolve.
+	// ResolveNotApplicable lets a listed reviewer's thread answered as not
+	// applicable be resolved after its bounded reply, only when its code is
+	// Resolvable (outdated). A thread by anyone not in Actors is never
+	// answered or resolved. Off (conservative): every not-applicable thread
+	// is left for a person to resolve.
 	ResolveNotApplicable bool `json:"resolveNotApplicable"`
 }
 

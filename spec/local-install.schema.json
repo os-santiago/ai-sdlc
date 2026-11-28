@@ -95,7 +95,7 @@
     },
     "externalReviewResolveNotApplicable": {
       "type": "boolean",
-      "description": "Also resolve a thread answered as not applicable; default false (a person resolves it). Requires externalReviewRepair."
+      "description": "Also resolve a listed reviewer's thread answered as outdated; no other thread, and no thread by a login outside externalReviewActors, is ever resolved as not applicable. Default false. Requires externalReviewRepair."
     },
     "externalReviewRepair": {
       "type": "boolean",
@@ -349,6 +349,32 @@
             "const": true
           },
           "independentReview": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "externalReviewActors"
+            ]
+          },
+          {
+            "required": [
+              "externalReviewResolveNotApplicable"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "externalReviewRepair"
+        ],
+        "properties": {
+          "externalReviewRepair": {
             "const": true
           }
         }

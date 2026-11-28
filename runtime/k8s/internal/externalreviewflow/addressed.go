@@ -35,13 +35,9 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 		unresolved[t.ID] = true
 	}
 	owned := map[string]bool{}
-	fence := func(ctx context.Context) error {
-		current, e := p.Policy()
-		if e != nil || !current.Valid() || !current.Enabled || ctx.Err() != nil {
-			return errStopped
-		}
-		return nil
-	}
+	// The step's fence: the same policy, a live unmerged publication, and
+	// the pull request open at the expected (chain) head.
+	fence := p.fence(cfg, s)
 	for _, r := range records {
 		if r.State != "planned" && r.State != "pushed" {
 			continue
@@ -82,7 +78,7 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			var ok bool
 			if slices.Contains(changed, it.Path) {
 				body, ok = externalreview.AddressedReply(r.ResultHead)
-				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true)
+				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true, "")
 			} else {
 				body, ok = externalreview.NotApplicableReply(externalreview.CodeNotReproduced)
 				reply.Kind, reply.Code, reply.Resolve = "not-applicable", externalreview.CodeNotReproduced, false

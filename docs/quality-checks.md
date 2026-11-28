@@ -46,6 +46,14 @@ stable IDs and are not designed for concurrent package execution or reuse.
 CI provisions a fresh service for every run. Without the variable, database
 tests skip; a green local unit run alone is not persistence evidence.
 
+`Migrate` records migration file names only. When a database is reused anyway
+(for example across SQL mutation checks), the shared fixture
+(`internal/testsupport`) keeps the embedded migration catalog digest as the
+database comment and recreates the `public` schema when the catalog differs,
+so a changed migration is applied. Tests that open the database without that
+fixture do not do this: for them, use a new database after changing a
+migration.
+
 CodeQL and SBOM evidence are produced by the SHA-pinned actions. Download the
 SBOM from the run's artifacts and review the Code scanning results before
 merging. Security-log signing publishes only log attestations and does not

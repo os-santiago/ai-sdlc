@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -165,8 +166,13 @@ func (db *DB) FinishExternalReviewReply(ctx context.Context, publicationID, thre
 }
 
 // BeginExternalReviewResolve records the intent to resolve a thread whose
-// reply was sent and whose resolution the reply row allows. It returns false
-// when the thread is not resolvable or already has a resolution row.
+// reply was sent and that may be resolved: an addressed thread, or a
+// not-applicable one whose code is outdated (externalreview.Resolvable; the
+// table's constraint enforces the same set). It marks the row resolvable, so
+// a thread answered while resolution was off is resolved once the policy
+// allows it. It returns false when the thread is not resolvable, its reply
+// was not sent, or it already has a resolution row; a failed attempt leaves
+// no row change and is retried by the next step.
 func (db *DB) BeginExternalReviewResolve(ctx context.Context, publicationID, threadID string) (bool, error) {
 	if !publicationIDPattern.MatchString(publicationID) || !externalThreadID.MatchString(threadID) {
 		return false, ErrExternalReview
@@ -176,8 +182,8 @@ func (db *DB) BeginExternalReviewResolve(ctx context.Context, publicationID, thr
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
 		return false, ErrExternalReview
 	}
-	result, e := db.Pool.ExecContext(ctx, `UPDATE external_review_replies SET resolve_state='intent'
- WHERE publication_id=$1 AND thread_id=$2 AND resolve AND state='sent' AND resolve_state='none'`, publicationID, threadID)
+	result, e := db.Pool.ExecContext(ctx, `UPDATE external_review_replies SET resolve=true,resolve_state='intent',resolve_started_at=clock_timestamp()
+ WHERE publication_id=$1 AND thread_id=$2 AND state='sent' AND resolve_state='none' AND (kind='addressed' OR code='outdated')`, publicationID, threadID)
 	if e != nil {
 		return false, ErrExternalReview
 	}
@@ -193,6 +199,73 @@ func (db *DB) BeginExternalReviewResolve(ctx context.Context, publicationID, thr
 func (db *DB) FinishExternalReviewResolve(ctx context.Context, publicationID, threadID, state string) error {
 	return db.externalReplyStep(ctx, `UPDATE external_review_replies SET resolve_state=$3
  WHERE publication_id=$1 AND thread_id=$2 AND resolve_state='intent'`, publicationID, threadID, state, "resolved", "uncertain")
+}
+
+// ExternalReviewIntentAge is how long a reply or resolution may stay in
+// intent before SweepExternalReviewIntents records it uncertain. It is far
+// longer than one planning step (bounded to a minute, each write to
+// seconds), so the sweep never races a live write.
+const ExternalReviewIntentAge = 10 * time.Minute
+
+// SweepExternalReviewIntents records every reply or resolution left in
+// intent for longer than ExternalReviewIntentAge (a release manager killed
+// between the intent and its outcome, or a failed finish) as uncertain, and
+// expires planned rounds past their deadline. Uncertain is final: such a
+// reply is never sent again and such a resolution never retried, so the
+// sweep keeps at-most-once. It returns the rows it changed. Without it a
+// stranded intent would block every later configuration upgrade (the
+// upgrade fence refuses in-flight journal rows).
+func (db *DB) SweepExternalReviewIntents(ctx context.Context) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return 0, ErrExternalReview
+	}
+	age := strconv.Itoa(int(ExternalReviewIntentAge / time.Second))
+	var total int64
+	for _, query := range []string{
+		`UPDATE external_review_replies SET state='uncertain',finished_at=clock_timestamp()
+ WHERE state='intent' AND created_at<=clock_timestamp()-interval '` + age + ` seconds'`,
+		`UPDATE external_review_replies SET resolve_state='uncertain'
+ WHERE resolve_state='intent' AND resolve_started_at<=clock_timestamp()-interval '` + age + ` seconds'`,
+		`UPDATE external_review_rounds SET state='expired',finished_at=clock_timestamp()
+ WHERE state='planned' AND deadline_at<=clock_timestamp()`,
+	} {
+		result, e := db.Pool.ExecContext(ctx, query)
+		if e != nil {
+			return total, ErrExternalReview
+		}
+		n, e := result.RowsAffected()
+		if e != nil {
+			return total, ErrExternalReview
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// ExternalReviewPublicationLive reports whether the publication is still
+// the one an external review write may act for: published for the given
+// candidate, with no merge attempt queued, claimed, merged, or failed with
+// an outcome other than provably not sent. The write fence re-checks it
+// before every forge write.
+func (db *DB) ExternalReviewPublicationLive(ctx context.Context, publicationID, candidateID string) (bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) || candidateID == "" || len(candidateID) > 128 {
+		return false, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrExternalReview
+	}
+	var live bool
+	if e := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM published_records f JOIN publication_requests p ON p.id=f.publication_id
+ WHERE f.publication_id=$1 AND p.candidate_id=$2 AND p.state='published'
+  AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=f.publication_id
+   AND (m.state IN ('queued','claimed','merged') OR (m.state='failed' AND m.reason<>'`+MergeNotSent+`'))))`, publicationID, candidateID).Scan(&live); e != nil {
+		return false, observationError(e)
+	}
+	return live, nil
 }
 
 func (db *DB) externalReplyStep(ctx context.Context, query, publicationID, threadID, state string, allowed ...string) error {

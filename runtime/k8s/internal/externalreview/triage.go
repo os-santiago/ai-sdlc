@@ -23,6 +23,9 @@ type Thread struct {
 	Line      int
 	Outdated  bool
 	Body      string
+	// Oversized: the first comment is larger than MaxRawCommentBytes, so
+	// the reader dropped it (Body is empty) and the thread is unreadable.
+	Oversized bool
 }
 
 var threadID = regexp.MustCompile(`^PRRT_[A-Za-z0-9_-]{1,96}$`)
@@ -53,10 +56,13 @@ type Skipped struct {
 // may address and the threads answered as not applicable. Only the reviewed
 // policy and scope decide; thread text never does:
 //   - a thread whose ID is malformed is refused outright (ErrFeedback);
-//   - an outdated thread, one by an actor the policy does not list, one on
-//     a path the publication may not change or on the test harness, and one
-//     whose text is empty or unreadable after Sanitize, is not applicable;
-//   - threads beyond MaxThreads (in thread ID order) are not applicable.
+//   - a thread by an actor the policy does not list is CodeAuthor, decided
+//     first, so no other code (and no reply: see Answered) ever applies to
+//     a maintainer's or another person's thread;
+//   - an outdated thread, one on a path the publication may not change or
+//     on the test harness, and one whose text is oversized, empty or
+//     unreadable after Sanitize, is not applicable;
+//   - threads beyond MaxThreads (in thread ID order) are CodeOverLimit.
 //
 // The repair round needs at least one item; the caller must not derive one
 // otherwise.
@@ -76,14 +82,16 @@ func Triage(c Config, s Scope, threads []Thread) ([]Item, []Skipped, error) {
 		code := ""
 		text, e := "", error(nil)
 		switch {
-		case t.Outdated:
-			code = CodeOutdated
 		case !c.actor(t.Author):
 			code = CodeAuthor
+		case t.Outdated:
+			code = CodeOutdated
 		case !s.Allows(t.Path):
 			code = CodeOutsideScope
 		case s.Harness(t.Path):
 			code = CodeHarness
+		case t.Oversized:
+			code = CodeUnreadable
 		default:
 			if text, e = Sanitize(t.Body); e != nil {
 				code = CodeUnreadable

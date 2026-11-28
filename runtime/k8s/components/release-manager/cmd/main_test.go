@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -143,5 +144,47 @@ func TestExternalReviewPolicyLoadAndLine(t *testing.T) {
 	}
 	if !hasReason([]string{"native-merge-not-ready", "review-threads-unresolved"}, "review-threads-unresolved") || hasReason(nil, "x") {
 		t.Fatal("hasReason")
+	}
+}
+
+// External review planning acts only on a wait the gate holds on unresolved
+// threads: never on a missing wait or one that waits for anything else.
+func TestExternalReviewAppliesOnlyToThreadWaits(t *testing.T) {
+	if externalReviewApplies(nil) {
+		t.Fatal("nil wait")
+	}
+	for _, reasons := range [][]string{nil, {}, {"checks-not-passed"}, {"native-merge-not-ready", "review-changes-requested"}} {
+		if externalReviewApplies(&mergeflow.Wait{Reasons: reasons}) || hasReason(reasons, "review-threads-unresolved") {
+			t.Error("wait without threads applies", reasons)
+		}
+	}
+	if !externalReviewApplies(&mergeflow.Wait{Reasons: []string{"checks-not-passed", "review-threads-unresolved"}}) {
+		t.Fatal("thread wait skipped")
+	}
+}
+
+type fakeSweeper struct {
+	n     int64
+	err   error
+	calls int
+}
+
+func (f *fakeSweeper) SweepExternalReviewIntents(context.Context) (int64, error) {
+	f.calls++
+	return f.n, f.err
+}
+
+// The sweep runs each merge tick; a failure is counted as a stop of the
+// external-review loop and never panics or blocks the merge loop.
+func TestSweepExternalReviewCountsFailures(t *testing.T) {
+	ok := &fakeSweeper{n: 2}
+	sweepExternalReview(context.Background(), ok)
+	if ok.calls != 1 {
+		t.Fatal("sweep not called")
+	}
+	before, _ := metrics.Default.Sample("ai_sdlc_stops_total", "release-manager", "external-review", "sweep")
+	sweepExternalReview(context.Background(), &fakeSweeper{err: errors.New("down")})
+	if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "release-manager", "external-review", "sweep"); after != before+1 {
+		t.Fatal("sweep failure not counted", before, after)
 	}
 }

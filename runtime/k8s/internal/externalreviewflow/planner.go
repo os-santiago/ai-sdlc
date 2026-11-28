@@ -11,7 +11,11 @@
 // publication's budget, and handed to the orchestrator as a signed
 // derivation command (handoff.go); every other outcome records no round. A
 // planner without a signing identity stops at plan-ready and records
-// nothing.
+// nothing. A thread by a reviewer the policy does not list, and an
+// over-limit thread, are never answered or resolved
+// (externalreview.Answered). After a push, the items of the pushed round
+// are answered first (addressed.go); only addressed threads are resolved
+// for a repair.
 package externalreviewflow
 
 import (
@@ -31,10 +35,12 @@ var (
 	errStopped = errors.New("external review authority changed")
 )
 
-// Threads reads the unresolved threads of the expected pull request
-// (mergegate.Client.UnresolvedThreads).
+// Threads reads the unresolved threads of the expected pull request and
+// re-checks that it is still open at the expected head
+// (mergegate.Client.UnresolvedThreads and Current).
 type Threads interface {
 	UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error)
+	Current(context.Context, mergegate.Expected) error
 }
 
 // Forge writes template replies and resolutions (externalreview.Writer).
@@ -138,7 +144,7 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 		return out, ErrPlanner
 	}
 	out.Items, out.NotApplicable = len(items), len(skipped)
-	if e = p.replyNotApplicable(ctx, cfg, s.PublicationID, skipped, &out); e != nil {
+	if e = p.replyNotApplicable(ctx, cfg, s, skipped, &out); e != nil {
 		return out, e
 	}
 	if len(items) == 0 {
@@ -221,70 +227,115 @@ func (p Planner) authorize(ctx context.Context, cfg externalreview.Config, s Sub
 	return "derived", nil
 }
 
-// replyNotApplicable answers each skipped thread once with its template,
-// intent first: the journal's insert decides, so a thread with any row is
-// never answered again. At most MaxThreads replies are sent per step; the
-// rest wait for the next.
-func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Config, publicationID string, skipped []externalreview.Skipped, out *Outcome) error {
-	if len(skipped) == 0 {
-		return nil
-	}
-	fence := func(ctx context.Context) error {
+// fence is the write fence of one step: immediately before each forge write
+// it re-reads the policy (still enabled, with the same actors, thread bound
+// and resolution setting), re-checks that the publication is still live
+// (published for the candidate, no merge attempt in flight or done), and
+// that the pull request is still open at the expected head and base.
+func (p Planner) fence(cfg externalreview.Config, s Subject) externalreview.WriteFence {
+	actors := sortedActors(cfg.Actors)
+	return func(ctx context.Context) error {
+		if ctx.Err() != nil {
+			return errStopped
+		}
 		current, e := p.Policy()
-		if e != nil || !current.Enabled || current.ResolveNotApplicable != cfg.ResolveNotApplicable || ctx.Err() != nil {
+		if e != nil || !current.Valid() || !current.Enabled || current.ResolveNotApplicable != cfg.ResolveNotApplicable ||
+			current.MaxThreads != cfg.MaxThreads || !slices.Equal(sortedActors(current.Actors), actors) {
+			return errStopped
+		}
+		if live, e := p.DB.ExternalReviewPublicationLive(ctx, s.PublicationID, s.CandidateID); e != nil || !live {
+			return errStopped
+		}
+		if p.Threads.Current(ctx, s.Expected) != nil {
 			return errStopped
 		}
 		return nil
 	}
-	sent := 0
-	for _, s := range skipped {
-		if sent >= cfg.MaxThreads {
+}
+
+func sortedActors(actors []string) []string {
+	out := slices.Clone(actors)
+	slices.Sort(out)
+	return out
+}
+
+// replyNotApplicable answers each skipped thread whose code is answered once
+// with its template, intent first: the journal's insert decides, so a thread
+// with any row is never answered again. With resolution allowed, it then
+// resolves each sent reply whose code is resolvable and that has no
+// resolution yet, so a thread answered while resolution was off, or whose
+// earlier resolution intent failed to record, is resolved by a later step.
+// At most MaxThreads threads get a forge write per step; the rest wait for
+// the next.
+func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Config, s Subject, skipped []externalreview.Skipped, out *Outcome) error {
+	fence := p.fence(cfg, s)
+	written := 0
+	for _, t := range skipped {
+		if written >= cfg.MaxThreads {
 			break
 		}
-		body, ok := externalreview.NotApplicableReply(s.Code)
+		if !externalreview.Answered(t.Code) {
+			continue
+		}
+		body, ok := externalreview.NotApplicableReply(t.Code)
 		if !ok {
 			return ErrPlanner
 		}
-		resolve := externalreview.ShouldResolve(cfg, false)
-		created, e := p.DB.BeginExternalReviewReply(ctx, store.ExternalReviewReply{PublicationID: publicationID, ThreadID: s.Thread, Kind: "not-applicable", Code: s.Code, BodySHA256: authority.Digest([]byte(body)), Resolve: resolve})
+		resolve := externalreview.ShouldResolve(cfg, false, t.Code)
+		created, e := p.DB.BeginExternalReviewReply(ctx, store.ExternalReviewReply{PublicationID: s.PublicationID, ThreadID: t.Thread, Kind: "not-applicable", Code: t.Code, BodySHA256: authority.Digest([]byte(body)), Resolve: resolve})
 		if e != nil {
 			return ErrPlanner
 		}
-		if !created {
-			continue
+		wrote := false
+		if created {
+			wrote = true
+			state := "sent"
+			if p.Forge.Reply(ctx, fence, t.Thread, body) != nil {
+				state = "uncertain"
+			}
+			if p.finish(func(c context.Context) error {
+				return p.DB.FinishExternalReviewReply(c, s.PublicationID, t.Thread, state)
+			}) != nil {
+				return ErrPlanner
+			}
+			if state != "sent" {
+				out.Uncertain++
+				written++
+				continue
+			}
+			out.Replied++
 		}
-		sent++
-		state := "sent"
-		if p.Forge.Reply(ctx, fence, s.Thread, body) != nil {
-			state = "uncertain"
+		if resolve {
+			// False: the reply was not sent (uncertain or still in intent)
+			// or the thread already has a resolution row.
+			begun, e := p.DB.BeginExternalReviewResolve(ctx, s.PublicationID, t.Thread)
+			if e != nil {
+				return ErrPlanner
+			}
+			if begun {
+				wrote = true
+				resolved := "resolved"
+				if p.Forge.Resolve(ctx, fence, t.Thread) != nil {
+					resolved = "uncertain"
+				}
+				if p.finish(func(c context.Context) error {
+					return p.DB.FinishExternalReviewResolve(c, s.PublicationID, t.Thread, resolved)
+				}) != nil {
+					return ErrPlanner
+				}
+			}
 		}
-		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		e = p.DB.FinishExternalReviewReply(cleanup, publicationID, s.Thread, state)
-		stop()
-		if e != nil {
-			return ErrPlanner
-		}
-		if state != "sent" {
-			out.Uncertain++
-			continue
-		}
-		out.Replied++
-		if !resolve {
-			continue
-		}
-		if ok, e := p.DB.BeginExternalReviewResolve(ctx, publicationID, s.Thread); e != nil || !ok {
-			return ErrPlanner
-		}
-		resolved := "resolved"
-		if p.Forge.Resolve(ctx, fence, s.Thread) != nil {
-			resolved = "uncertain"
-		}
-		cleanup, stop = context.WithTimeout(context.Background(), 3*time.Second)
-		e = p.DB.FinishExternalReviewResolve(cleanup, publicationID, s.Thread, resolved)
-		stop()
-		if e != nil {
-			return ErrPlanner
+		if wrote {
+			written++
 		}
 	}
 	return nil
+}
+
+// finish records an outcome with its own short deadline, so a cancelled step
+// still records what it sent.
+func (p Planner) finish(record func(context.Context) error) error {
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	return record(ctx)
 }

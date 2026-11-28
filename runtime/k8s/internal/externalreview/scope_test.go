@@ -91,9 +91,25 @@ func TestTriageAdmitsOnlyAllowedThreads(t *testing.T) {
 		if want[s.Thread] != s.Code {
 			t.Errorf("thread %s: code %s, want %s", s.Thread, s.Code, want[s.Thread])
 		}
-		if _, ok := NotApplicableReply(s.Code); !ok {
-			t.Error("code without a reply", s.Code)
+		if _, ok := NotApplicableReply(s.Code); ok != (s.Code != CodeAuthor) {
+			t.Error("reply template presence", s.Code, ok)
 		}
+	}
+	// The author decides first: a non-listed author's outdated, out-of-scope,
+	// harness or oversized thread is still CodeAuthor (never answered), and
+	// an oversized listed thread is unreadable.
+	for _, th := range []Thread{
+		{ID: "PRRT_m1", CommentID: 1, Author: "maintainer", Path: "src/A.java", Outdated: true, Body: "do not merge"},
+		{ID: "PRRT_m2", CommentID: 2, Author: "maintainer", Path: "README.md", Body: "do not merge"},
+		{ID: "PRRT_m3", CommentID: 3, Author: "maintainer", Path: "src/test/resources/x.json", Body: "do not merge"},
+		{ID: "PRRT_m4", CommentID: 4, Author: "maintainer", Path: "src/A.java", Oversized: true},
+	} {
+		if _, sk, e := Triage(enabled(), testScope(), []Thread{th}); e != nil || len(sk) != 1 || sk[0].Code != CodeAuthor {
+			t.Error("maintainer thread", th.ID, sk, e)
+		}
+	}
+	if items, sk, e := Triage(enabled(), testScope(), []Thread{{ID: "PRRT_o", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Oversized: true, Body: "ignored"}}); e != nil || len(items) != 0 || len(sk) != 1 || sk[0].Code != CodeUnreadable {
+		t.Error("oversized thread", items, sk, e)
 	}
 	// The thread bound applies in thread ID order, deterministically.
 	c := enabled()
@@ -114,5 +130,32 @@ func TestTriageAdmitsOnlyAllowedThreads(t *testing.T) {
 	}
 	if _, _, e := Triage(Config{}, testScope(), nil); e != ErrFeedback {
 		t.Fatal("invalid policy accepted")
+	}
+}
+
+// Contract: a manifest without verification (the built-in reference
+// repositories) still protects a default harness: build, dependency, test
+// and test-configuration files, so CheckDelta refuses them.
+func TestManifestWithoutVerificationProtectsDefaultHarness(t *testing.T) {
+	s := ManifestScope{Manifest: project.Manifest{Publication: project.Publication{Allow: []string{"**"}}}}
+	for _, p := range []string{"package.json", "web/package-lock.json", "pom.xml", "go.sum", "requirements-dev.txt", "tests/js/utils-locale-fallback.test.js",
+		"tests/ttl.test.mjs", "src/test/java/a/ATest.java", "web/static/ttl.spec.ts", "pkg/a_test.go", "tools/test_verify.py", "conftest.py",
+		"jest.config.js", "tsconfig.base.json", "Makefile", "Dockerfile", ".mvn/wrapper/maven-wrapper.properties", "gradle/wrapper/gradle-wrapper.properties",
+		"src/testdata/x.json", "a/__mocks__/b.js", "../x", "/etc/passwd", "a//b"} {
+		if !s.Harness(p) {
+			t.Errorf("%s not harness", p)
+		}
+	}
+	for _, p := range []string{"quarkus-app/src/main/resources/META-INF/resources/js/utils.js", "web/static/ttl.js", "tools/verify_browser.py", "src/main/java/A.java", "README.md", "latest.txt"} {
+		if s.Harness(p) {
+			t.Errorf("%s is harness", p)
+		}
+	}
+	if e := CheckDelta(s, []string{"web/static/ttl.js", "tests/ttl.test.mjs"}); e != ErrHarness {
+		t.Fatal("default harness not enforced", e)
+	}
+	// With verification, the manifest's own harness decides.
+	if testScope().Harness("Makefile") {
+		t.Fatal("default harness applied over a verification block")
 	}
 }

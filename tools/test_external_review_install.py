@@ -1,6 +1,7 @@
 """External review repair installation: off by default, scoped, and the
 publication credential's pull_requests write is verified only when enabled."""
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -132,8 +133,17 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
         for invalid in (dict(full, externalReviewRepair=True, externalReviewActors=['coderabbitai'], merge=False), dict(full, externalReviewRepair='yes'),
                         dict(fixture, externalReviewRepair=True), dict(full, externalReviewRepair=True),
                         dict(full, externalReviewRepair=True, externalReviewActors=['bad login!']),
-                        dict(full, externalReviewRepair=True, externalReviewActors=[])):
+                        dict(full, externalReviewRepair=True, externalReviewActors=[]),
+                        # The associated options require the feature, as the parser does.
+                        dict(full, externalReviewActors=['coderabbitai']),
+                        dict(full, externalReviewResolveNotApplicable=False),
+                        dict(full, externalReviewRepair=False, externalReviewActors=['coderabbitai'])):
             self.assertFalse(validator.is_valid(invalid))
+        enabled = dict(profile='verification', independentReview=True, publication=True, merge=True)
+        for options in ({'externalReviewActors': ['coderabbitai']}, {'externalReviewResolveNotApplicable': False},
+                        {'externalReviewRepair': False, 'externalReviewActors': ['coderabbitai']}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.load(**enabled, **options)
 
     def test_policy_rendering(self):
         policy = install.external_review_policy(['coderabbitai'])
@@ -187,6 +197,29 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
         self.assertEqual(data['AI_SDLC_EXTERNAL_REVIEW'], 'true')
         self.assertEqual(json.loads(data['AI_SDLC_RELAY_ROUTES'])['repair-external-review'],
                          'http://ai-sdlc-orchestrator:8082/internal/repair-external-review')
+
+    def test_plan_shows_the_feature_only_when_enabled(self):
+        printed = []
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, '')
+        base = ['plan', '--profile', 'verification', '--repository', 'os-santiago/homedir', '--publication', '--merge', '--independent-review']
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+             patch('builtins.print', side_effect=lambda *a, **k: printed.append(a[0])):
+            self.assertEqual(install.main(base), 0)
+            default = json.loads(printed[-1])
+            self.assertEqual(install.main(base + ['--external-review-repair', '--external-review-actor', 'coderabbitai',
+                                                  '--external-review-actor', 'reviewbot[bot]']), 0)
+            enabled = json.loads(printed[-1])
+            self.assertEqual(install.main(base + ['--external-review-repair', '--external-review-actor', 'coderabbitai',
+                                                  '--external-review-resolve-not-applicable']), 0)
+            resolving = json.loads(printed[-1])
+        # The default plan is unchanged: no feature field at all.
+        self.assertNotIn('externalReviewRepair', default)
+        self.assertEqual(enabled.pop('externalReviewRepair'),
+                         {'enabled': True, 'actors': ['coderabbitai', 'reviewbot[bot]'], 'resolveNotApplicable': False})
+        self.assertEqual(resolving['externalReviewRepair']['resolveNotApplicable'], True)
+        enabled.pop('configurationDigest'), default.pop('configurationDigest')
+        self.assertEqual(enabled, default)
 
     def test_cli_requires_the_same_scope(self):
         with self.assertRaisesRegex(ValueError, 'require --external-review-repair'):
