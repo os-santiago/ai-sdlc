@@ -2,13 +2,16 @@
 // repair. It runs only when the installation policy enables the feature;
 // disabled, it reads nothing beyond the merge gate and writes nothing.
 //
-// This stage plans: it reads the unresolved threads of a published pull
-// request the merge gate holds on review threads, triages them against the
-// reviewed policy and manifest scope, checks the repair budget and lineage,
-// and answers each thread judged not applicable with its fixed template
-// reply, at most once per thread (store journal, intent first). It records
-// no repair round: rounds are recorded by the stage that derives and runs
-// them, so planning never spends a publication's budget.
+// It plans and hands off: it reads the unresolved threads of a published
+// pull request the merge gate holds on review threads, triages them against
+// the reviewed policy and manifest scope, and answers each thread judged not
+// applicable with its fixed template reply, at most once per thread (store
+// journal, intent first). It then checks the repair budget and lineage. Only
+// a round that passes them (plan-ready) is recorded, which spends it from the
+// publication's budget, and handed to the orchestrator as a signed
+// derivation command (handoff.go); every other outcome records no round. A
+// planner without a signing identity stops at plan-ready and records
+// nothing.
 package externalreviewflow
 
 import (
@@ -58,7 +61,7 @@ type Outcome struct {
 }
 
 // States is the closed set of Outcome states.
-var States = []string{"disabled", "no-threads", "addressed", "plan-ready", "budget-exhausted", "lineage-refused", "not-applicable-only"}
+var States = []string{"disabled", "no-threads", "addressed", "plan-ready", "derived", "repair-in-progress", "budget-exhausted", "lineage-refused", "not-applicable-only"}
 
 // Planner is the step. Policy is re-read before every forge write.
 type Planner struct {
@@ -70,6 +73,9 @@ type Planner struct {
 	// Changes, when set, replaces how the files a pushed round changed are
 	// read (default: the round's start and repaired candidates' deltas).
 	Changes func(context.Context, string) ([]string, error)
+	// Identity signs the derivation command. Without it the planner stops at
+	// plan-ready and records no round.
+	Identity IdentityLoader
 }
 
 func (p Planner) now() time.Time {
@@ -136,25 +142,41 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 	return out, e
 }
 
-// authorize checks the round the items would start against the budget and
-// lineage of the publication's recorded rounds, without recording it.
+// authorize decides the publication's next round from its recorded rounds.
+// An open round is handed off if it was not yet (repair-in-progress
+// otherwise); a new round that passes the budget and lineage is recorded and
+// handed off (derived), or only reported (plan-ready) without an identity.
 func (p Planner) authorize(ctx context.Context, cfg externalreview.Config, s Subject, items []externalreview.Item) (string, error) {
 	if p.DB.ExpireExternalReviewRounds(ctx) != nil {
 		return "", ErrPlanner
 	}
-	records, e := p.DB.ExternalReviewRounds(ctx, s.PublicationID)
+	records, e := p.DB.ExternalRepairRounds(ctx, s.PublicationID)
 	if e != nil {
 		return "", ErrPlanner
 	}
+	if n := len(records); n > 0 && records[n-1].State == "planned" {
+		if records[n-1].HandoffID != "" || p.Identity == nil {
+			return "repair-in-progress", nil
+		}
+		if e = p.handoff(ctx, s, records, records[n-1]); e != nil {
+			return "", e
+		}
+		return "derived", nil
+	}
 	prior := []externalreview.Lineage{}
-	parent := s.Expected.HeadSHA
-	for _, r := range records {
+	// The original published head is round 1's parent; once a round pushed,
+	// the pull request head is the chain head, never the published one.
+	published, parent := s.Expected.HeadSHA, s.Expected.HeadSHA
+	for i, r := range records {
 		var l externalreview.Lineage
 		if authority.DecodeStrict(r.Lineage, &l) != nil {
 			return "", ErrPlanner
 		}
 		l.ResultHeadSHA = r.ResultHead
 		prior = append(prior, l)
+		if i == 0 {
+			published, parent = l.ParentHeadSHA, l.ParentHeadSHA
+		}
 		if r.ResultHead != "" {
 			parent = r.ResultHead
 		}
@@ -167,14 +189,29 @@ func (p Planner) authorize(ctx context.Context, cfg externalreview.Config, s Sub
 	next := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: s.PublicationID, ParentCandidateID: s.CandidateID,
 		Round: len(prior) + 1, BaseSHA: s.Expected.BaseSHA, ParentHeadSHA: parent, FeedbackSHA256: digest,
 		StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Duration(cfg.DeadlineSeconds) * time.Second).UnixMilli()}
-	switch e = externalreview.Authorize(cfg, s.Expected.HeadSHA, prior, next, now); {
-	case e == nil:
-		return "plan-ready", nil
+	switch e = externalreview.Authorize(cfg, published, prior, next, now); {
 	case errors.Is(e, externalreview.ErrBudget):
 		return "budget-exhausted", nil
-	default:
+	case e != nil:
 		return "lineage-refused", nil
 	}
+	// The observed pull request head must be the chain head.
+	if s.Expected.HeadSHA != parent {
+		return "lineage-refused", nil
+	}
+	if p.Identity == nil {
+		return "plan-ready", nil
+	}
+	if e = p.record(ctx, next, items); e != nil {
+		return "", e
+	}
+	if records, e = p.DB.ExternalRepairRounds(ctx, s.PublicationID); e != nil || len(records) != next.Round || records[next.Round-1].ID != next.ID() {
+		return "", ErrPlanner
+	}
+	if e = p.handoff(ctx, s, records, records[next.Round-1]); e != nil {
+		return "", e
+	}
+	return "derived", nil
 }
 
 // replyNotApplicable answers each skipped thread once with its template,

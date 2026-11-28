@@ -153,8 +153,9 @@ func TestExternalReviewPlannerResolutionAndUncertainty(t *testing.T) {
 	}
 }
 
-// The budget comes from the recorded rounds: with the default single round
-// spent (even expired), the plan is refused.
+// The budget comes from the recorded rounds: an open round is in progress,
+// and with the default single round spent (even expired), the plan is
+// refused.
 func TestExternalReviewPlannerHonorsTheBudget(t *testing.T) {
 	cfg := enabledPolicy()
 	f, _, _, planner, subject := plannerFixture(t, &cfg)
@@ -171,7 +172,15 @@ func TestExternalReviewPlannerHonorsTheBudget(t *testing.T) {
 	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: itemsRaw, LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
 		t.Fatal(e)
 	}
+	// An open round is in progress (this planner cannot hand it off); once it
+	// ended, expired or not, the default single round is spent.
+	if out, e := planner.Step(ctx, subject); e != nil || out.State != "repair-in-progress" {
+		t.Fatal("open round not reported in progress", out, e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='expired',finished_at=clock_timestamp()`); e != nil {
+		t.Fatal(e)
+	}
 	if out, e := planner.Step(ctx, subject); e != nil || out.State != "budget-exhausted" {
-		t.Fatal("open round did not end the budget", out, e)
+		t.Fatal("ended round did not end the budget", out, e)
 	}
 }

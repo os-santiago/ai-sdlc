@@ -24,6 +24,13 @@ type PublishedMergeTestFixture struct {
 
 func NewPublishedMergeTestFixture(t *testing.T, lifetime ...time.Duration) PublishedMergeTestFixture {
 	t.Helper()
+	return newPublishedMergeFixture(t, nil, lifetime...)
+}
+
+// newPublishedMergeFixture also hands the underlying lifecycle fixture to
+// observe, when set.
+func newPublishedMergeFixture(t *testing.T, observe func(*lifecycleFixture), lifetime ...time.Duration) PublishedMergeTestFixture {
+	t.Helper()
 	f, db, r := publicationJournalFixture(t, func(f *fixture) {
 		f.Material.Policy.Autonomy = "auto-merge-low"
 		if len(lifetime) == 1 {
@@ -59,6 +66,9 @@ func NewPublishedMergeTestFixture(t *testing.T, lifetime ...time.Duration) Publi
 		t.Fatal(e)
 	}
 
+	if observe != nil {
+		observe(f)
+	}
 	return PublishedMergeTestFixture{f.Admin, db, f.Material.Policy, f.Material.Identities["release-manager"], f.Config, f.command.ProfileSHA256, strings.Repeat("b", 64), strings.Repeat("c", 64), r.ID}
 }
 

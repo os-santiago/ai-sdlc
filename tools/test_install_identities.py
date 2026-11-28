@@ -285,6 +285,26 @@ class IdentityInstallationTests(unittest.TestCase):
         result = self.configure(material, secrets, resource, freeze=False, candidate=True)
         self.assertEqual(len(json.loads(result['authority']['policyJSON'])['grants']), 3)
 
+    def test_external_review_grant_follows_only_the_enabled_feature(self):
+        names = ('admit-issue', 'plan-admission', 'execute-work', 'verify-artifact', 'repair-candidate', 'stop-rejected-work',
+                 'publish-candidate', 'merge-publication', 'repair-external-review')
+        scope = dict(freeze=False, candidate=True, verification=True, publication=True, merge=True, review=True)
+        with patch.object(installer.project_install, 'reviewed', return_value=True):
+            for enabled in (False, True):
+                material, secrets, resource = fixture()
+                material['policy']['grants'] = [{'operation': name} for name in names]
+                result = self.configure(material, secrets, resource, external_review=enabled, **scope)
+                granted = {g['operation'] for g in json.loads(result['authority']['policyJSON'])['grants']}
+                self.assertEqual('repair-external-review' in granted, enabled)
+                self.assertEqual(granted - {'repair-external-review'}, set(names) - {'repair-external-review'})
+            material, secrets, resource = fixture()
+            material['policy']['grants'] = [{'operation': name} for name in names[:-1]]
+            with self.assertRaisesRegex(ValueError, 'does not support external review'):
+                self.configure(material, secrets, resource, external_review=True, **scope)
+        material, secrets, resource = fixture()
+        with self.assertRaisesRegex(ValueError, 'External review repair requires'):
+            self.configure(material, secrets, resource, external_review=True, freeze=False, candidate=True, verification=True)
+
     def test_shadow_has_no_ambient_credential_fallback(self):
         with patch.object(installer, 'owned_secret', return_value=None), patch.object(installer, 'configure_github_client') as configure:
             with self.assertRaisesRegex(ValueError, 'explicitly imported'):
