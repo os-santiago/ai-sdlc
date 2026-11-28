@@ -57,11 +57,11 @@ func TestExecutionCommandExternalReviewBounds(t *testing.T) {
 	}
 	reference := *c.ExternalReview
 	for name, mutate := range map[string]func(*Command){
-		"attempt-1":      func(c *Command) { c.Attempt = 1 },
-		"attempt-6":      func(c *Command) { c.Attempt = MaxExternalReviewAttempt + 1 },
-		"with-repair":    func(c *Command) { c.Repair = &repair.Reference{} },
-		"invalid-ref":    func(c *Command) { r := reference; r.Round = 0; c.ExternalReview = &r },
-		"past-deadline":  func(c *Command) { r := reference; r.DeadlineAt = c.ExpiresAt - 1; c.ExternalReview = &r },
+		"attempt-1":     func(c *Command) { c.Attempt = 1 },
+		"attempt-6":     func(c *Command) { c.Attempt = MaxExternalReviewAttempt + 1 },
+		"with-repair":   func(c *Command) { c.Repair = &repair.Reference{} },
+		"invalid-ref":   func(c *Command) { r := reference; r.Round = 0; c.ExternalReview = &r },
+		"past-deadline": func(c *Command) { r := reference; r.DeadlineAt = c.ExpiresAt - 1; c.ExternalReview = &r },
 	} {
 		changed := c
 		mutate(&changed)

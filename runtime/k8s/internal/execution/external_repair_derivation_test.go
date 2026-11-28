@@ -31,7 +31,9 @@ func newDerivationFixture(t *testing.T) *derivationFixture {
 	cfg := enabledPolicy()
 	threads := &plannerThreads{threads: []externalreview.Thread{{ID: "PRRT_bot", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous."}}}
 	f.planner = externalreviewflow.Planner{DB: f.ReleaseManager, Policy: func() (externalreview.Config, error) { return cfg, nil }, Threads: threads, Forge: f.forge,
-		Identity: func() (authority.Policy, authority.Identity, error) { return f.Policy, f.Identities["release-manager"], nil }}
+		Identity: func() (authority.Policy, authority.Identity, error) {
+			return f.Policy, f.Identities["release-manager"], nil
+		}}
 	f.subject = externalreviewflow.Subject{PublicationID: f.PublicationID, CandidateID: f.CandidateID, Scope: plannerScope{},
 		Expected: mergegate.Expected{Repository: f.Policy.Repository, PullRequest: 42, HeadSHA: strings.Repeat("c", 40), BaseSHA: f.Command.SourceSHA, Branch: "ai-sdlc/issue-3-" + strings.Repeat("a", 32)}}
 	f.inputs = func(context.Context) (externalreviewflow.DeriveInputs, error) {
@@ -119,7 +121,9 @@ func TestExternalRepairUnhandedRoundIsHandedOffWithItsLineage(t *testing.T) {
 	f := newDerivationFixture(t)
 	ctx := context.Background()
 	identity := f.planner.Identity
-	f.planner.Identity = func() (authority.Policy, authority.Identity, error) { return authority.Policy{}, authority.Identity{}, errors.New("unavailable") }
+	f.planner.Identity = func() (authority.Policy, authority.Identity, error) {
+		return authority.Policy{}, authority.Identity{}, errors.New("unavailable")
+	}
 	if _, e := f.planner.Step(ctx, f.subject); e == nil {
 		t.Fatal("hand-off without identity succeeded")
 	}
