@@ -338,7 +338,6 @@ func TestExternalRepublishTargetRefusesStaleRounds(t *testing.T) {
 	}
 }
 
-
 // After a push, each item of the round whose thread is still unresolved is
 // answered once: addressed and resolved when the repair changed its file,
 // not-reproduced (never resolved) otherwise. Triage never answers a thread a

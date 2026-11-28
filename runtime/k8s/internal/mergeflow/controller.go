@@ -128,6 +128,7 @@ func waitFor(o mergegate.Observation) Wait {
 func (r Runtime) journal() *store.MergeJournal {
 	return store.NewMergeJournal(r.DB, func() (authority.Policy, error) { p, _, _, e := r.Policy(); return p, e })
 }
+
 // expected is the pull request state a merge must observe. Its head is the
 // published commit or, once external review repair pushed rounds, the last
 // pushed round's result, whose recorded parent chain leads back to the
