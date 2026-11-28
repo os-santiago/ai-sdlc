@@ -33,8 +33,13 @@ var ErrRepublishNotSent = errors.New("republish not sent")
 // installed external review policy; a disabled (or unreadable) policy stops
 // the republish before the write.
 type ForgeRepublisher struct {
-	Writer  *externalreview.Writer
+	Writer  FastForwarder
 	Enabled func() bool
+}
+
+// FastForwarder is externalreview.Writer's conditional ref update.
+type FastForwarder interface {
+	FastForward(ctx context.Context, fence externalreview.WriteFence, branch, parent, commit string) error
 }
 
 func (f ForgeRepublisher) FastForward(ctx context.Context, fence publication.WriteFence, branch, parent, commit string) error {

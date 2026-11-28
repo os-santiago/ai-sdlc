@@ -2,9 +2,16 @@ package execution
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/merging"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
 func TestOrdinaryPublicationCannotRepublish(t *testing.T) {
@@ -20,4 +27,62 @@ func TestOrdinaryPublicationCannotRepublish(t *testing.T) {
 	if _, e := db.BeginPublicationEffect(ctx, c, "republish", authority.Digest([]byte("republish"))); e == nil {
 		t.Fatal("an ordinary publication fast-forwarded a branch")
 	}
+}
+
+// The merge journal accepts a merge request only for the head the pushed
+// external review chain ends at: once a round is pushed, the published head
+// is refused, and the pushed head (with its tree) is accepted.
+func TestMergeJournalAcceptsOnlyThePushedChainHead(t *testing.T) {
+	f, db, r, cmd := mergeJournalFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	l := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: cmd.PublicationID, ParentCandidateID: "execution-" + strings.Repeat("2", 64),
+		Round: 1, BaseSHA: cmd.BaseSHA, ParentHeadSHA: cmd.HeadSHA, FeedbackSHA256: strings.Repeat("e", 64), StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
+	lineage, _ := json.Marshal(l)
+	tx, e := f.Admin.Pool.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`SET LOCAL session_replication_role = replica`); e != nil {
+		t.Fatal(e)
+	}
+	head, tree := strings.Repeat("d", 40), strings.Repeat("e", 40)
+	if _, e = tx.Exec(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,state,result_head,result_tree,handoff_id,republication_id,finished_at)
+ VALUES($1,$2,1,$3,$4,'[]',$5,$6,'pushed',$7,$8,'external-repair-command-'||repeat('1',64),'publication-'||repeat('9',64),clock_timestamp())`, l.ID(), cmd.PublicationID, lineage, authority.Digest(lineage), l.FeedbackSHA256, time.UnixMilli(l.DeadlineAt), head, tree); e != nil {
+		t.Fatal(e)
+	}
+	if e = tx.Commit(); e != nil {
+		t.Fatal(e)
+	}
+	if db.QueueMerge(ctx, r) == nil {
+		t.Fatal("the published head was merged after a pushed round")
+	}
+	for _, change := range []func(*merging.Command){
+		func(c *merging.Command) { c.HeadSHA = head },                                     // the published tree with the pushed head
+		func(c *merging.Command) { c.TreeSHA = tree },                                     // the pushed tree with the published head
+		func(c *merging.Command) { c.HeadSHA, c.TreeSHA = strings.Repeat("7", 40), tree }, // another head
+	} {
+		changed := cmd
+		change(&changed)
+		if db.QueueMerge(ctx, chainMergeRequest(t, f, r, changed)) == nil {
+			t.Fatal("a head outside the chain was accepted", changed.HeadSHA, changed.TreeSHA)
+		}
+	}
+	chained := cmd
+	chained.HeadSHA, chained.TreeSHA = head, tree
+	if e = db.QueueMerge(ctx, chainMergeRequest(t, f, r, chained)); e != nil {
+		t.Fatal("the pushed chain head was refused", e)
+	}
+}
+
+func chainMergeRequest(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+	t.Helper()
+	var gate mergegate.Observation
+	if json.Unmarshal(r.Gate, &gate) != nil {
+		t.Fatal("gate fixture")
+	}
+	gate.Expected = mergegate.Expected{Repository: c.Repository, PullRequest: c.PullRequest, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA, TreeSHA: c.TreeSHA, Branch: c.Branch}
+	raw, _ := json.Marshal(gate)
+	c.GateSHA256 = authority.Digest(raw)
+	return signedMergeRequest(t, f, r, c, raw)
 }
