@@ -532,7 +532,7 @@ def _main(argv, stack):
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
-    parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a thread external review repair answers as not applicable (default: answer only, a person resolves it)')
+    parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret')
@@ -777,6 +777,9 @@ def _main(argv, stack):
                           'buildEnabled': build_bundle is not None,
                           # Only with the option: default output is unchanged.
                           **({'flowConsoleEnabled': True} if args.flow_console else {}),
+                          **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
+                                                       'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
+                             if args.external_review_repair else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
@@ -1098,6 +1101,9 @@ def _main(argv, stack):
                           'buildEnabled': build_bundle is not None,
                           # Only with the option: default output is unchanged.
                           **({'flowConsoleEnabled': True} if args.flow_console else {}),
+                          **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
+                                                       'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
+                             if args.external_review_repair else {}),
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
