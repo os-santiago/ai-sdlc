@@ -212,6 +212,27 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 		t.Fatal(e)
 	}
 	child := deriveExternalChild(t, f, 15*time.Minute, nil)
+	// An earlier round's stopped allowance of the same work item: every
+	// write must address only the live child's own row.
+	history := store.NewID()
+	tx, e := f.Admin.Pool.BeginTx(ctx, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`SET LOCAL session_replication_role = replica`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at)
+ VALUES('execution-'||repeat('7',64),'external-repair-'||repeat('7',64),$1,$2,$3,5,repeat('a',64),'{}',clock_timestamp()+interval '1 hour')`, f.Command.WorkItemID, f.Command.ID(), history); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`INSERT INTO external_repair_model_budgets(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at,state,stop_reason)
+ VALUES($1,$2,2,1024,1024,1,clock_timestamp()+interval '1 hour','stopped','execution-expired')`, history, f.Command.WorkItemID); e != nil {
+		t.Fatal(e)
+	}
+	if e = tx.Commit(); e != nil {
+		t.Fatal(e)
+	}
 	if e := deliverExecution(t, f, child.command); e != nil {
 		t.Fatal("external child inbox", e)
 	}
@@ -231,8 +252,24 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 		t.Fatal("external capture", captured, e)
 	}
 	var state, reason string
-	if e = f.Admin.Pool.QueryRow(`SELECT state,stop_reason FROM external_repair_model_budgets`).Scan(&state, &reason); e != nil || state != "stopped" || reason != "candidate-captured" {
+	if e = f.Admin.Pool.QueryRow(`SELECT state,stop_reason FROM external_repair_model_budgets WHERE allocation_id=$1`, scope.AllocationID).Scan(&state, &reason); e != nil || state != "stopped" || reason != "candidate-captured" {
 		t.Fatal("external allowance not sealed", state, reason, e)
+	}
+	var used int
+	if e = f.Admin.Pool.QueryRow(`SELECT reserved_calls,stop_reason FROM external_repair_model_budgets WHERE allocation_id=$1`, history).Scan(&used, &reason); e != nil || used != 0 || reason != "execution-expired" {
+		t.Fatal("another round's allowance changed", used, reason, e)
+	}
+	if s, e := f.Admin.ReadModelScope(ctx, scope.AllocationID); e != nil || s.Attempt != 2 || s.ExpiresAt.After(child.expires) {
+		t.Fatal("external model scope", s, e)
+	}
+	if _, e = f.Admin.Pool.Exec(`UPDATE model_allocations SET attempt=4 WHERE id=$1`, scope.AllocationID); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.ReadModelScope(ctx, scope.AllocationID); e == nil {
+		t.Fatal("external model scope ignored the attempt")
+	}
+	if _, e = f.Admin.Pool.Exec(`UPDATE model_allocations SET attempt=2 WHERE id=$1`, scope.AllocationID); e != nil {
+		t.Fatal(e)
 	}
 	var after string
 	if e = f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&after); e != nil || after != original {
@@ -391,5 +428,26 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 	}
 	if _, e := f.Worker.Pool.Exec(`UPDATE external_review_rounds SET state='stopped',finished_at=clock_timestamp()`); e == nil {
 		t.Fatal("the worker changed a round")
+	}
+}
+
+// Preparation refuses a child whose reference does not bind its recorded
+// round (a different parent head) or whose start tree is not the start
+// candidate's, even when the orchestrator committed that exact payload.
+func TestExternalRepairPreparationRequiresBoundRound(t *testing.T) {
+	for name, mutate := range map[string]func(*execution.Command){
+		"parent-head": func(c *execution.Command) { c.ExternalReview.ParentHeadSHA = strings.Repeat("9", 40) },
+		"start-tree":  func(c *execution.Command) { c.ExternalReview.StartTreeSHA256 = strings.Repeat("8", 64) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := execution.NewRepairFixtureForTest(t, false)
+			child := deriveExternalChild(t, f, 15*time.Minute, mutate)
+			if e := deliverExecution(t, f, child.command); e != nil {
+				t.Fatal(e)
+			}
+			if e := f.TryPrepare(child.command.ID()); e == nil {
+				t.Fatal("an unbound external child was prepared", name)
+			}
+		})
 	}
 }
