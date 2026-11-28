@@ -24,3 +24,14 @@ var repairVerifierPrivileges = []string{
 	`GRANT SELECT ON review_repair_handoffs TO aisdlc_verifier`,
 	`GRANT INSERT(review_id,work_item_uuid,outcome,payload,payload_digest) ON review_repair_handoffs TO aisdlc_verifier`,
 }
+
+// externalRepairOrchestratorPrivileges let the orchestrator derive a recorded
+// external review round into one child generation: it reads the round and
+// inserts the child lineage and allowance once. It is granted only to an
+// installation with independent review and merge (external review repair
+// requires both); it cannot write a round or a reply.
+var externalRepairOrchestratorPrivileges = []string{
+	`GRANT SELECT ON external_review_rounds,external_repair_executions,external_repair_model_budgets TO aisdlc_orchestrator`,
+	`GRANT INSERT(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at) ON external_repair_executions TO aisdlc_orchestrator`,
+	`GRANT INSERT(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at) ON external_repair_model_budgets TO aisdlc_orchestrator`,
+}

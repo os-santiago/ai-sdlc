@@ -210,6 +210,9 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 				if component == "orchestrator" && review {
 					statements = append(statements, repairOrchestratorPrivileges...)
 				}
+				if component == "orchestrator" && review && merge {
+					statements = append(statements, externalRepairOrchestratorPrivileges...)
+				}
 				if component == "worker" {
 					statements = append(statements, `GRANT SELECT,INSERT ON verification_handoffs TO `+role)
 				}

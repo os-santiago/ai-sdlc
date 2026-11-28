@@ -5,6 +5,10 @@ package store
 var executionPrivileges = []string{
 	`GRANT SELECT ON execution_repairs,repair_model_budgets,review_repair_handoffs,review_feedback TO aisdlc_worker`,
 	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON repair_model_budgets TO aisdlc_worker`,
+	// External review repair: the worker reads the round its claimed child
+	// names (sanitized items) and consumes only that child's allowance.
+	`GRANT SELECT ON external_review_rounds,external_repair_executions,external_repair_model_budgets TO aisdlc_worker`,
+	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT SELECT ON execution_failures TO aisdlc_worker`,
 	`GRANT INSERT(request_id,pod_uid,container_id,exit_code) ON execution_failures TO aisdlc_worker`,
 	`GRANT SELECT ON execution_requests TO aisdlc_worker`,
