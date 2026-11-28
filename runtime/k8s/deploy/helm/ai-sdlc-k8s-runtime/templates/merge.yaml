@@ -11,4 +11,8 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
 data:
   policy.json: {{ .Values.merge.configJSON | quote }}
+  {{- with .Values.merge.externalReviewJSON }}
+  {{- /* External review repair policy (off unless set); see docs/operations/external-review-repair.md. */}}
+  external-review.json: {{ . | quote }}
+  {{- end }}
 {{- end }}

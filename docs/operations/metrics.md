@@ -102,6 +102,11 @@ line names:
   `merge-stopped stage=gate-changed-checks` (`mergeflow.DiagnosticStage`; see
   the [merge controller](merge-controller.md#stopping-before-the-send)).
 
+- release manager `external-review` (only when external review repair is
+  enabled): `policy` (the installed policy file is invalid), `configuration`
+  (the credential, manifest scope or clients are unavailable), or
+  `unclassified` (see [external review repair](external-review-repair.md)).
+
 Model stages embed `modelbroker.SafeFailureStage`. The other loops log no
 diagnostic and use `stage="unclassified"`. They are: verifier
 `publication-handoff` and `repair-handoff`; provenance verifier `provenance`

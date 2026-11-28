@@ -65,6 +65,10 @@ type Wait struct {
 	// UnresolvedThreadsUnknown: the pull request has more review threads
 	// than the gate can see, so UnresolvedThreads is 0 and the count unknown.
 	UnresolvedThreadsUnknown bool
+	// The waiting publication, for follow-up steps such as external review
+	// planning; never logged.
+	PublicationID, CandidateID, ProjectSHA256 string
+	Expected                                  mergegate.Expected
 }
 
 // waitStates maps each gate reason to the wait state that names it, in the
@@ -336,6 +340,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		gateObserved = true
 		if !observed.Ready {
 			wait := waitFor(observed)
+			wait.PublicationID, wait.CandidateID, wait.ProjectSHA256, wait.Expected = publicationID, c.CandidateID, p.ProjectSHA256, want
 			waited = &wait
 			if r.Waiting != nil {
 				r.Waiting(wait)

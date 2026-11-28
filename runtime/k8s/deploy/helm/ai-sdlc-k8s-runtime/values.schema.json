@@ -1225,6 +1225,10 @@
         "configJSON": {
           "type": "string",
           "maxLength": 16384
+        },
+        "externalReviewJSON": {
+          "type": "string",
+          "maxLength": 4096
         }
       }
     },

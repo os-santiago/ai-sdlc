@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 
@@ -107,5 +109,39 @@ func TestMergeStateLineNamesTheBlockers(t *testing.T) {
 	sampleMergeWait(mergeflow.WaitSummary{Reasons: map[string]int{}})
 	if v, _ := metrics.Default.Sample("ai_sdlc_merge_waiting", "review-threads-unresolved"); v != 0 {
 		t.Fatal("a finished wait kept its blocker", v)
+	}
+}
+
+// The external review policy file is optional: absent means the disabled
+// default; anything unreadable or invalid refuses rather than enabling.
+func TestExternalReviewPolicyLoadAndLine(t *testing.T) {
+	dir := t.TempDir()
+	if c, e := loadExternalReviewPolicy(dir + "/absent.json"); e != nil || c.Enabled {
+		t.Fatal("absent policy", c, e)
+	}
+	path := dir + "/policy.json"
+	if e := os.WriteFile(path, []byte(`{"version":"ai-sdlc.external-review/v1","enabled":true,"actors":["coderabbitai"],"maxThreads":5,"maxRounds":1,"deadlineSeconds":2700,"resolveNotApplicable":false}`), 0o600); e != nil {
+		t.Fatal(e)
+	}
+	if c, e := loadExternalReviewPolicy(path); e != nil || !c.Enabled {
+		t.Fatal("installed policy", c, e)
+	}
+	for _, bad := range []string{`{"enabled":true}`, strings.Repeat(" ", 5000), "not json"} {
+		if e := os.WriteFile(path, []byte(bad), 0o600); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := loadExternalReviewPolicy(path); e == nil {
+			t.Fatal("invalid policy accepted", bad)
+		}
+	}
+	got := externalReviewLine(11, externalreviewflow.Outcome{State: "plan-ready", Items: 1, NotApplicable: 2, Replied: 1})
+	if got != "external review: plan-ready pull_request=11 items=1 not_applicable=2 replied=1 uncertain=0" {
+		t.Fatal(got)
+	}
+	if got := externalReviewLine(11, externalreviewflow.Outcome{State: "free text from somewhere"}); !strings.HasPrefix(got, "external review: unknown ") {
+		t.Fatal("unbounded state echoed", got)
+	}
+	if !hasReason([]string{"native-merge-not-ready", "review-threads-unresolved"}, "review-threads-unresolved") || hasReason(nil, "x") {
+		t.Fatal("hasReason")
 	}
 }

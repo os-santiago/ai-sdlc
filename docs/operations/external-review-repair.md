@@ -1,6 +1,6 @@
 # External review repair
 
-Status: **off by default. The building blocks are in place, but the runtime loop is not wired yet.** This page describes the design and what exists today.
+Status: **off by default.** The building blocks, the journal and the planning step are in place. Deriving, verifying and pushing a repaired candidate is the next stage. This page describes the design and what runs today.
 
 ## Problem
 
@@ -47,10 +47,10 @@ The untrusted-text rules are:
 The installation policy document (`ai-sdlc.external-review/v1`, parsed by `ParseConfig`):
 
 ```json
-{"version":"ai-sdlc.external-review/v1","enabled":false,"actors":[],"maxThreads":5,"maxRounds":1,"deadlineSeconds":2700,"resolveNotApplicable":false}
+{"version":"ai-sdlc.external-review/v1","enabled":true,"actors":["coderabbitai"],"maxThreads":5,"maxRounds":1,"deadlineSeconds":2700,"resolveNotApplicable":false}
 ```
 
-Enabling it requires at least one actor, for example `coderabbitai`.
+The installer renders this document into the merge ConfigMap as `external-review.json` (chart value `merge.externalReviewJSON`). The release manager reads it at `/etc/ai-sdlc/merge/external-review.json`. When the file is absent (the default), the feature is off. An invalid file stops the step rather than enabling it.
 
 ## Installer
 
@@ -61,13 +61,44 @@ Enabling it requires at least one actor, for example `coderabbitai`.
 
 A credential that reports no scopes, such as a fine-grained token, cannot be verified and is refused. When the flag is not set, nothing about the credential checks changes.
 
-## Not wired yet
+| Option | Configuration key | Effect |
+|---|---|---|
+| `--external-review-repair` | `externalReviewRepair` | Enables the feature. Requires publication, merge, independent review and at least one actor |
+| `--external-review-actor LOGIN` (repeatable, 1 to 8) | `externalReviewActors` | Reviewer logins whose threads may be addressed |
+| `--external-review-resolve-not-applicable` | `externalReviewResolveNotApplicable` | Also resolve threads answered as not applicable. Off by default |
 
-The following land in a follow-up:
-- the release manager loop that reads threads (`mergegate.Client.UnresolvedThreads`) for a publication waiting on review threads;
-- the store tables for rounds (a migration, which needs its own upgrade bridge);
-- the derivation that queues the round as a generation, then runs verification and independent review of the repaired candidate;
-- the publication journal effect that creates the fast-forward commit and pushes it;
-- the replies and resolutions.
+## What runs today: planning
 
-Until then, enabling the flag only verifies the credential, and the runtime never writes to a review thread.
+Planning runs only when the policy is enabled. After a merge poll that finds a published pull request waiting on `review-threads-unresolved`, the release manager does the following:
+
+1. Reads the pull request's unresolved threads (`mergegate.Client.UnresolvedThreads`).
+2. Triages them (`externalreview.Triage`).
+3. Answers each not-applicable thread once with its fixed template reply. The reply is journaled in `external_review_replies` before the forge call and finished as `sent`, or as `uncertain` when the outcome is unknown. A thread with any row is never answered again. The thread is resolved only when `resolveNotApplicable` allows it, also journaled first.
+4. Checks the round the remaining items would start against the budget and lineage of the recorded rounds (`externalreview.Authorize`).
+
+Planning records no round, so it never spends a publication's budget; rounds are recorded by the stage that runs them. Every forge write re-reads the policy first, and a disabled policy refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing.
+
+The release manager logs one bounded line per step, for example:
+
+```text
+external review: plan-ready pull_request=11 items=1 not_applicable=0 replied=0 uncertain=0
+```
+
+The possible states are `disabled`, `no-threads`, `plan-ready`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
+
+## Journal and upgrades
+
+Migration 0043 adds two tables:
+- `external_review_rounds`: one planned round per publication at a time, chained round numbers, sanitized items and a deadline. A planned round past its deadline expires and still counts against the budget.
+- `external_review_replies`.
+
+Both tables are owned by the release manager under row-level security and granted with the merge capability. A configuration upgrade from a source without 0043 is admitted (`store.ExternalReviewMigrations`). On a source with 0043, a planned round, or a reply or resolution still at `intent`, is in-flight work that the upgrade fence refuses.
+
+## Next stage
+
+The following land in a separate change, because they change the signed execution and publication command contracts:
+1. Recording a planned round, and deriving it into a generation from the published tree with `Assignment.ExternalReview`. The delta stays cumulative against the original base, and `CheckDelta` is applied to the delta from the published head.
+2. Verification and a fresh independent review of the repaired candidate.
+3. A publication journal effect that creates the commit with the published head as its only parent, then calls `FastForward`.
+4. The merge gate accepting the recorded chain as the expected head.
+5. Addressed replies and resolutions.

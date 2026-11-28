@@ -276,6 +276,9 @@ publication:
 merge:
   enabled: false
   configJSON: ""
+  # External review repair policy JSON (ai-sdlc.external-review/v1); empty
+  # (the default) renders nothing and leaves the feature off.
+  externalReviewJSON: ""
 
 build:
   enabled: false

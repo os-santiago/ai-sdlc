@@ -97,8 +97,15 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
 
     def test_requires_publication_merge_and_independent_review(self):
         full = dict(profile='verification', independentReview=True, publication=True, merge=True)
-        values, _ = self.load(externalReviewRepair=True, **full)
+        values, _ = self.load(externalReviewRepair=True, externalReviewActors=['coderabbitai'], **full)
         self.assertIs(values['external_review_repair'], True)
+        self.assertEqual(values['external_review_actor'], ['coderabbitai'])
+        with self.assertRaises(ValueError):
+            self.load(externalReviewRepair=True, **full)  # no actors
+        with self.assertRaises(ValueError):
+            self.load(externalReviewActors=['coderabbitai'], **full)  # actors without the feature
+        with self.assertRaises(ValueError):
+            self.load(externalReviewRepair=True, externalReviewActors=['coderabbitai'], externalReviewResolveNotApplicable='yes', **full)
         values, _ = self.load(**full)
         self.assertNotIn('external_review_repair', values)
         for missing in ('publication', 'merge', 'independentReview'):
@@ -107,7 +114,7 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
             if missing == 'publication':
                 fields['merge'] = False
             with self.assertRaises(ValueError):
-                self.load(externalReviewRepair=True, **fields)
+                self.load(externalReviewRepair=True, externalReviewActors=['coderabbitai'], **fields)
         with self.assertRaises(ValueError):
             self.load(externalReviewRepair='yes', **full)
 
@@ -120,13 +127,49 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
         fixture = json.loads((install.ROOT / 'examples/homedir.local-install.json').read_text())
         full = dict(fixture, profile='verification', independentReview=True, publication=True, merge=True)
         validator = jsonschema.Draft202012Validator(schema)
-        self.assertTrue(validator.is_valid(dict(full, externalReviewRepair=True)))
+        self.assertTrue(validator.is_valid(dict(full, externalReviewRepair=True, externalReviewActors=['coderabbitai'])))
         self.assertTrue(validator.is_valid(dict(fixture, externalReviewRepair=False)))
-        for invalid in (dict(full, externalReviewRepair=True, merge=False), dict(full, externalReviewRepair='yes'),
-                        dict(fixture, externalReviewRepair=True)):
+        for invalid in (dict(full, externalReviewRepair=True, externalReviewActors=['coderabbitai'], merge=False), dict(full, externalReviewRepair='yes'),
+                        dict(fixture, externalReviewRepair=True), dict(full, externalReviewRepair=True),
+                        dict(full, externalReviewRepair=True, externalReviewActors=['bad login!']),
+                        dict(full, externalReviewRepair=True, externalReviewActors=[])):
             self.assertFalse(validator.is_valid(invalid))
 
+    def test_policy_rendering(self):
+        policy = install.external_review_policy(['coderabbitai'])
+        self.assertEqual(policy, {'version': 'ai-sdlc.external-review/v1', 'enabled': True, 'actors': ['coderabbitai'], 'maxThreads': 5,
+                                  'maxRounds': 1, 'deadlineSeconds': 2700, 'resolveNotApplicable': False})
+        self.assertTrue(install.external_review_policy(['coderabbitai'], True)['resolveNotApplicable'])
+        for bad in ([], None, ['a', 'a'], ['bad login!'], ['x'] * 9):
+            with self.assertRaises(ValueError):
+                install.external_review_policy(bad)
+
+    def test_chart_renders_the_policy_only_when_set(self):
+        import os
+        import yaml
+        import test_publication_install
+        if not os.environ.get('AI_SDLC_TEST_HELM') and __import__('shutil').which('helm') is None:
+            self.skipTest('helm required')
+        renderer = test_publication_install.PublicationInstallTests()
+        def merge_config(**merge):
+            result = renderer.render(True, merge=dict({'enabled': True, 'configJSON': '{}'}, **merge))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            docs = [d for d in yaml.safe_load_all(result.stdout) if d]
+            cm = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'].endswith('-merge-policy'))
+            rm = next(d for d in docs if d['kind'] == 'Deployment' and 'release-manager' in d['metadata']['name'])
+            return cm['data'], rm['spec']['template']['metadata']['annotations']['checksum/merge-policy']
+        import hashlib
+        data, checksum = merge_config()
+        self.assertEqual(set(data), {'policy.json'})
+        self.assertEqual(checksum, hashlib.sha256(b'{}').hexdigest())
+        policy = json.dumps(install.external_review_policy(['coderabbitai']), sort_keys=True)
+        data, changed = merge_config(externalReviewJSON=policy)
+        self.assertEqual(data['external-review.json'], policy)
+        self.assertNotEqual(changed, checksum)
+
     def test_cli_requires_the_same_scope(self):
+        with self.assertRaisesRegex(ValueError, 'require --external-review-repair'):
+            install.main(['plan', '--external-review-actor', 'coderabbitai'])
         with self.assertRaisesRegex(ValueError, 'External review repair requires'):
             install.main(['plan', '--profile', 'verification', '--repository', 'os-santiago/homedir', '--external-review-repair'])
 

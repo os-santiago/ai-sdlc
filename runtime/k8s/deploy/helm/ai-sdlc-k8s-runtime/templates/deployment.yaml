@@ -29,7 +29,7 @@ spec:
         ai-sdlc.io/publication-credential-revision: {{ $.Values.publication.credentialRevision | quote }}
         {{- end }}
         {{- if and (eq $key "releaseManager") $.Values.merge.enabled }}
-        checksum/merge-policy: {{ $.Values.merge.configJSON | sha256sum }}
+        checksum/merge-policy: {{ print $.Values.merge.configJSON ($.Values.merge.externalReviewJSON | default "") | sha256sum }}
         {{- end }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
         {{- if and (eq $key "releaseManager") $.Values.release.enabled }}

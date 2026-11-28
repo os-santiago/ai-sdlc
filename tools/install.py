@@ -436,6 +436,20 @@ def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh
     return revision
 
 
+EXTERNAL_REVIEW_LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
+
+
+def external_review_policy(actors, resolve_not_applicable=None):
+    """The enabled ai-sdlc.external-review/v1 policy with the conservative
+    defaults (one round, five threads, 45 minutes) and the reviewed actors."""
+    actors = list(actors or [])
+    if not 1 <= len(actors) <= 8 or len(set(actors)) != len(actors) or not all(
+            isinstance(a, str) and EXTERNAL_REVIEW_LOGIN.fullmatch(a) for a in actors):
+        raise ValueError('External review repair requires 1 to 8 distinct reviewer logins (--external-review-actor)')
+    return {'version': 'ai-sdlc.external-review/v1', 'enabled': True, 'actors': actors, 'maxThreads': 5,
+            'maxRounds': 1, 'deadlineSeconds': 2700, 'resolveNotApplicable': bool(resolve_not_applicable)}
+
+
 def verify_publication_pull_request_write(kubectl, cluster_uid, repository, installer=None):
     """Verify the existing publication credential's pull_requests write for
     external review repair; never import or replace a credential."""
@@ -517,6 +531,8 @@ def _main(argv, stack):
     parser.add_argument('--independent-review', action='store_true', default=None, help='Enable isolated read-only review after behavior verification')
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
+    parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
+    parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a thread external review repair answers as not applicable (default: answer only, a person resolves it)')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret')
@@ -642,6 +658,10 @@ def _main(argv, stack):
         raise ValueError('External review repair requires publication, merge and independent review')
     if args.external_review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
         raise ValueError('--external-review-repair requires an installation scope')
+    if (args.external_review_actor or args.external_review_resolve_not_applicable) and not args.external_review_repair:
+        raise ValueError('External review actors and resolution require --external-review-repair')
+    if args.external_review_repair and args.command in ('plan', 'local'):
+        external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
     if args.review_repair and not args.independent_review:
         raise ValueError('Review repair requires independent review')
     if args.review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -704,6 +724,11 @@ def _main(argv, stack):
                                                           generation_answer_tokens=args.generation_answer_tokens)
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(execution_values, args.model_upstream)
+        if args.external_review_repair:
+            # Rendered into the merge ConfigMap; absent (the default) keeps
+            # the release manager's external review step off.
+            execution_values['merge']['externalReviewJSON'] = json.dumps(
+                external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable), sort_keys=True)
     elif args.model_upstream is not None:
         raise ValueError('A model upstream requires the candidate or verification profile')
     # A local install needs the reviewed console pin before any effect; a plan
