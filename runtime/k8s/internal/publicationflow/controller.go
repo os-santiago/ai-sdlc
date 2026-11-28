@@ -26,10 +26,36 @@ type Transport interface {
 type Proof = store.PublicationProof
 
 // ControllerError names the stage that stopped a publication. Class is the
-// bounded writer class (publication.StopClass) when the stage is a forge write.
+// bounded writer class (publication.StopClass) when the stage is a forge
+// write, and for the "authority" stage before the claim it says which check
+// refused: "current-<step>" (the first proof), "revision" (the authorizing
+// revision after the source fetch), "recheck-<step>" (the proof re-read
+// before the claim) or "changed" (the re-read proof differs), where <step>
+// is one of ProofSteps.
 type ControllerError struct{ Stage, Class string }
 
-func (e ControllerError) Error() string { return "publication stopped at " + e.Stage }
+func (e ControllerError) Error() string {
+	if e.Stage == "authority" && knownAuthorityClass(e.Class) {
+		return "publication stopped at authority-" + e.Class
+	}
+	return "publication stopped at " + e.Stage
+}
+
+func knownAuthorityClass(class string) bool {
+	if class == "revision" || class == "changed" {
+		return true
+	}
+	for _, prefix := range []string{"current-", "recheck-"} {
+		if strings.HasPrefix(class, prefix) {
+			for _, s := range ProofSteps {
+				if class == prefix+s {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // DiagnosticStage is bounded controller metadata for the stop log, for example
 // "tree-status-422" or "commit-transport". It never carries a response body,
@@ -40,7 +66,12 @@ func DiagnosticStage(err error) string {
 		return "unknown"
 	}
 	switch stopped.Stage {
-	case "configuration", "authority", "source", "tree-plan", "claim", "proof", "commit-proof":
+	case "authority":
+		if knownAuthorityClass(stopped.Class) {
+			return "authority-" + stopped.Class
+		}
+		return stopped.Stage
+	case "configuration", "source", "tree-plan", "claim", "proof", "commit-proof":
 		return stopped.Stage
 	case "tree", "commit", "branch", "pull-request":
 		if knownClass(stopped.Class) {
@@ -90,7 +121,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	defer cancel()
 	c, record, e := CurrentProof(ctx, db, policy, review, id)
 	if e != nil {
-		return proof, ControllerError{Stage: "authority"}
+		return proof, ControllerError{Stage: "authority", Class: "current-" + proofStep(e)}
 	}
 	prepareCtx, stop := context.WithTimeout(ctx, 40*time.Second)
 	source, e := fetch(prepareCtx, c.Repository, c.SourceSHA)
@@ -103,7 +134,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	// process holds after a concurrent reload.
 	authorizing, _, _, e := policy()
 	if e != nil || authorizing.Revision() != c.AuthorityRevision {
-		return proof, ControllerError{Stage: "authority"}
+		return proof, ControllerError{Stage: "authority", Class: "revision"}
 	}
 	plan, e := publication.PrepareTree(c, authorizing.ProjectSHA256, source, record.Delta)
 	if e != nil {
@@ -112,8 +143,11 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	planDigest := publication.PlanDigest(c, plan)
 	var raw []byte
 	current, _, e := CurrentProof(ctx, db, policy, review, id)
-	if e != nil || current != c {
-		return proof, ControllerError{Stage: "authority"}
+	if e != nil {
+		return proof, ControllerError{Stage: "authority", Class: "recheck-" + proofStep(e)}
+	}
+	if current != c {
+		return proof, ControllerError{Stage: "authority", Class: "changed"}
 	}
 	claim, e := db.ClaimPublication(ctx, id, planDigest)
 	if e != nil {

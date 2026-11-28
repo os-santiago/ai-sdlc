@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 )
 
 func TestDiagnosticStageIsBounded(t *testing.T) {
@@ -17,6 +19,15 @@ func TestDiagnosticStageIsBounded(t *testing.T) {
 		{ControllerError{Stage: "pull-request", Class: "status-5xx"}, "pull-request-status-5xx"},
 		{ControllerError{Stage: "tree"}, "tree"},
 		{ControllerError{Stage: "tree-plan"}, "tree-plan"},
+		// The authority stop names which check refused, from closed sets.
+		{ControllerError{Stage: "authority", Class: "current-verification"}, "authority-current-verification"},
+		{ControllerError{Stage: "authority", Class: "recheck-command-expired"}, "authority-recheck-command-expired"},
+		{ControllerError{Stage: "authority", Class: "revision"}, "authority-revision"},
+		{ControllerError{Stage: "authority", Class: "changed"}, "authority-changed"},
+		{ControllerError{Stage: "authority"}, "authority"},
+		{ControllerError{Stage: "authority", Class: "current-"}, "authority"},
+		{ControllerError{Stage: "authority", Class: "current-free text"}, "authority"},
+		{ControllerError{Stage: "authority", Class: "status-422"}, "authority"},
 		{fmt.Errorf("wrapped: %w", ControllerError{Stage: "branch", Class: "fence"}), "branch-fence"},
 		// Anything outside the closed sets is never echoed.
 		{ControllerError{Stage: "tree", Class: "status-<html>"}, "tree"},
@@ -27,5 +38,29 @@ func TestDiagnosticStageIsBounded(t *testing.T) {
 		if got := DiagnosticStage(c.err); got != c.want {
 			t.Errorf("DiagnosticStage(%v) = %q, want %q", c.err, got, c.want)
 		}
+	}
+}
+
+// The stop's error text carries the same bounded authority detail, so a
+// failing test that prints it names the check; a proof refusal names its
+// step and still is a publication error.
+func TestAuthorityStopNamesTheCheck(t *testing.T) {
+	if got := (ControllerError{Stage: "authority", Class: "current-verification"}).Error(); got != "publication stopped at authority-current-verification" {
+		t.Fatal(got)
+	}
+	if got := (ControllerError{Stage: "authority", Class: "secret"}).Error(); got != "publication stopped at authority" {
+		t.Fatal(got)
+	}
+	for _, step := range ProofSteps {
+		e := ProofError{Step: step}
+		if proofStep(e) != step || !errors.Is(e, publication.ErrPublication) {
+			t.Fatal("proof step", step)
+		}
+		if DiagnosticStage(ControllerError{Stage: "authority", Class: "recheck-" + step}) != "authority-recheck-"+step {
+			t.Fatal("unlisted step", step)
+		}
+	}
+	if proofStep(ProofError{Step: "elsewhere"}) != "" || proofStep(errors.New("x")) != "" {
+		t.Fatal("unbounded step")
 	}
 }
