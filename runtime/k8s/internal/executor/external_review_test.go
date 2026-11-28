@@ -34,7 +34,15 @@ func TestExternalReviewAssignmentIsFencedAndExclusive(t *testing.T) {
 		t.Fatal("an assignment without a round changed its bytes")
 	}
 	a.ExternalReview = externalRound(t, now)
-	raw, _ := json.Marshal(a)
+	first := a
+	first.Attempt = 1
+	raw, _ := json.Marshal(first)
+	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e == nil {
+		t.Fatal("external round accepted on a first attempt")
+	}
+	// An external repair child is always a derived attempt.
+	a.Attempt = 2
+	raw, _ = json.Marshal(a)
 	parsed, e := ParseAssignment(raw, workspacebundle.Digest(raw), now)
 	if e != nil {
 		t.Fatal(e)

@@ -39,6 +39,9 @@ type PreparationLoader func(context.Context) (PreparationInputs, error)
 type Prepared struct {
 	assignment, source, originalSource, profile, adev []byte
 	claim                                             store.ExecutionClaim
+	// projectSHA256 is the manifest binding of the authorizing policy; the
+	// external review repair capture checks its delta against that manifest.
+	projectSHA256 string
 }
 
 func (p Prepared) Assignment() []byte          { return append([]byte(nil), p.assignment...) }
@@ -134,6 +137,12 @@ func preparationProofStatus(ctx context.Context, db *store.DB, load PreparationL
 		}
 		status = "running"
 	}
+	if c.ExternalReview != nil {
+		if _, _, err := externalRepairPreparation(ctx, db, in.Policy, c); err != nil {
+			return fail("external-review")
+		}
+		status = "running"
+	}
 	snapshot, err := verifiedSnapshotStatus(ctx, db, in.Policy, in.Intake, c, status)
 	// Stale but otherwise unchanged evidence does not stop the remaining
 	// checks: any of them that refuses names its own step at once, and stale
@@ -220,6 +229,15 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 		assignment.TreeSHA256 = a.Reference.ParentTreeSHA256
 		parent = p
 	}
+	if c.ExternalReview != nil {
+		a, p, e := externalRepairPreparation(ctx, db, in.Policy, c)
+		if e != nil {
+			return Prepared{}, ErrAuthority
+		}
+		assignment.ExternalReview = &a
+		assignment.TreeSHA256 = c.ExternalReview.StartTreeSHA256
+		parent = p
+	}
 	// Reject unsupported issue shape before any network acquisition. The temporary
 	// tree placeholder is replaced by the verified source identity below.
 	initial, _ := json.Marshal(assignment)
@@ -234,9 +252,15 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	if err != nil {
 		return Prepared{}, ErrAuthority
 	}
-	if c.Repair != nil {
+	if c.Repair != nil || c.ExternalReview != nil {
+		want := ""
+		if c.Repair != nil {
+			want = c.Repair.OriginalTreeSHA256
+		} else {
+			want = c.ExternalReview.OriginalTreeSHA256
+		}
 		originalTree, e := bundle.TreeDigest()
-		if e != nil || originalTree != c.Repair.OriginalTreeSHA256 {
+		if e != nil || originalTree != want {
 			return Prepared{}, ErrAuthority
 		}
 		delta, e := candidate.Decode(parent.Delta)
@@ -251,13 +275,14 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	// Without a repair the workspace source is the original source: share the
 	// immutable encoding instead of holding the same bytes twice.
 	source := originalSource
-	if c.Repair != nil {
+	if c.Repair != nil || c.ExternalReview != nil {
 		if source, err = workspacebundle.Encode(bundle); err != nil {
 			return Prepared{}, ErrAuthority
 		}
 	}
 	assignment.TreeSHA256, err = bundle.TreeDigest()
-	if err != nil || (c.Repair != nil && assignment.TreeSHA256 != c.Repair.ParentTreeSHA256) {
+	if err != nil || (c.Repair != nil && assignment.TreeSHA256 != c.Repair.ParentTreeSHA256) ||
+		(c.ExternalReview != nil && assignment.TreeSHA256 != c.ExternalReview.StartTreeSHA256) {
 		return Prepared{}, ErrAuthority
 	}
 	raw, err := json.Marshal(assignment)
@@ -271,7 +296,7 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	if _, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), time.Now()); err != nil || ctx.Err() != nil {
 		return Prepared{}, ErrAuthority
 	}
-	return Prepared{assignment: raw, source: source, originalSource: originalSource, profile: in.Profile, adev: in.ADev, claim: claim}, nil
+	return Prepared{assignment: raw, source: source, originalSource: originalSource, profile: in.Profile, adev: in.ADev, claim: claim, projectSHA256: in.Policy.ProjectSHA256}, nil
 }
 
 // addRepositoryContext adds the reviewed manifest's workspace context to a

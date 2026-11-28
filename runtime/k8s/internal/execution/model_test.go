@@ -19,7 +19,7 @@ func modelLifecycleFixture(t *testing.T, configure ...func(*fixture)) (*lifecycl
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.Admin.Pool.Exec(`GRANT SELECT ON execution_repairs,repair_model_budgets TO aisdlc_worker; GRANT UPDATE(state) ON repair_model_budgets TO aisdlc_worker`); err != nil {
+	if _, err = f.Admin.Pool.Exec(`GRANT SELECT ON execution_repairs,repair_model_budgets TO aisdlc_worker; GRANT UPDATE(state) ON repair_model_budgets TO aisdlc_worker; GRANT SELECT ON external_repair_executions,external_repair_model_budgets,external_review_rounds TO aisdlc_worker; GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`); err != nil {
 		t.Fatal(err)
 	}
 	l := f.open(t)
