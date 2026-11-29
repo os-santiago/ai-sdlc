@@ -61,6 +61,29 @@ func TestForgeRepublisherFenceProtocol(t *testing.T) {
 			}
 		})
 	}
+	// The fence passes call 1 (the journal records the intent) and refuses
+	// call 2: the write is never sent, so it must be reported not sent.
+	t.Run("second-fence-refused", func(t *testing.T) {
+		w := &fakeFastForward{}
+		calls := 0
+		fence := func(_ context.Context, d string) error {
+			calls++
+			if d != digest {
+				t.Fatal("fence digest", d)
+			}
+			if calls == 2 {
+				return errors.New("round no longer live")
+			}
+			return nil
+		}
+		e := (ForgeRepublisher{Writer: w, Enabled: func() bool { return true }}).FastForward(context.Background(), fence, branch, parent, commit)
+		if e == nil || !errors.Is(e, ErrRepublishNotSent) || calls != 2 || w.calls != 1 {
+			t.Fatal("a refused second fence was not reported not sent", e, calls)
+		}
+		if !republishNotSent(e, calls, true) {
+			t.Fatal("the controller would not seal a refused second fence")
+		}
+	})
 	// A refused intent stops before the writer; invalid requests never reach it.
 	w := &fakeFastForward{}
 	if (ForgeRepublisher{Writer: w, Enabled: func() bool { return true }}).FastForward(context.Background(), func(context.Context, string) error { return errors.New("refused") }, branch, parent, commit) == nil || w.calls != 0 {
@@ -107,5 +130,31 @@ func TestGeneratedReferenceComesFromTheBoundGeneration(t *testing.T) {
 	other.Record.RequestID = plain.ID()
 	if _, e := generatedReference(other); e == nil {
 		t.Fatal("a payload of another candidate was read")
+	}
+}
+
+// The controller seals an intent not sent only when the republisher says so
+// after the intent was journaled, at call 1 or 2; every other failure stays
+// uncertain for reconciliation.
+func TestRepublishNotSentSealsOnlyKnownNoSends(t *testing.T) {
+	notSent := errors.Join(ErrRepublishNotSent, externalreview.ErrForge)
+	for name, c := range map[string]struct {
+		e      error
+		calls  int
+		intent bool
+		want   bool
+	}{
+		"moved before the fence": {notSent, 1, true, true},
+		"second fence refused":   {notSent, 2, true, true},
+		"sent and lost":          {externalreview.ErrForge, 2, true, false},
+		"moved after the send":   {externalreview.ErrMoved, 2, true, false},
+		"no intent recorded":     {notSent, 1, false, false},
+		"no fence call":          {notSent, 0, true, false},
+		"third call":             {notSent, 3, true, false},
+		"success":                {nil, 2, true, false},
+	} {
+		if got := republishNotSent(c.e, c.calls, c.intent); got != c.want {
+			t.Error(name, got)
+		}
 	}
 }

@@ -33,7 +33,8 @@ func (db *DB) ExternalRepairRounds(ctx context.Context, publicationID string) ([
 	}
 	rows, e := db.Pool.QueryContext(ctx, `SELECT r.id,r.publication_id,r.round,r.lineage,r.lineage_sha256,r.items,r.feedback_sha256,r.deadline_at,r.state,r.result_head,
  COALESCE(r.handoff_id,''),COALESCE(r.republication_id,''),COALESCE(p.candidate_id,'')
- FROM external_review_rounds r LEFT JOIN publication_requests p ON p.id=r.republication_id
+ FROM external_review_rounds r LEFT JOIN external_repair_executions x ON x.round_id=r.id
+ LEFT JOIN publication_requests p ON p.id=r.republication_id AND p.candidate_id=x.child_request_id AND p.state='published'
  WHERE r.publication_id=$1 ORDER BY r.round LIMIT 4`, publicationID)
 	if e != nil {
 		return nil, observationError(e)
@@ -46,7 +47,8 @@ func (db *DB) ExternalRepairRounds(ctx context.Context, publicationID string) ([
 			&r.HandoffID, &r.RepublicationID, &r.RepublishedCandidateID) != nil {
 			return nil, ErrExternalReview
 		}
-		// A pushed round names its repaired publication and candidate.
+		// A pushed round names its published republication of the round's
+		// own child.
 		if r.State == "pushed" && (r.RepublicationID == "" || r.RepublishedCandidateID == "") {
 			return nil, ErrExternalReview
 		}

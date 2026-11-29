@@ -362,9 +362,10 @@ func TestExternalReviewPlannerAuthorizesTheNextRoundAfterAPush(t *testing.T) {
 	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: itemsRaw, LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
 		t.Fatal(e)
 	}
-	// Fixture-only: the republish stage records the push; the original
-	// publication stands in for the republication.
-	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='pushed',result_head=$1,result_tree=repeat('e',40),handoff_id='external-repair-command-'||repeat('1',64),republication_id=$2,finished_at=clock_timestamp()`, pushed, f.PublicationID); e != nil {
+	// Fixture-only: the rows the republish stage leaves for a push (the
+	// round's child and its published republication).
+	republication := execution.InsertRepublicationForTest(t, f.Admin, lineage.ID(), "execution-"+strings.Repeat("9", 64), subject.CandidateID, "published", '9')
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='pushed',result_head=$1,result_tree=repeat('e',40),handoff_id='external-repair-command-'||repeat('1',64),republication_id=$2,finished_at=clock_timestamp()`, pushed, republication); e != nil {
 		t.Fatal(e)
 	}
 	threads.threads = threads.threads[:1]

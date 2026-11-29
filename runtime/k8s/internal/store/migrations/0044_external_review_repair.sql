@@ -18,10 +18,11 @@ ALTER TABLE external_review_rounds
     ADD CONSTRAINT external_review_rounds_pushed_result CHECK ((state = 'pushed') = (result_tree <> '')),
     ADD CONSTRAINT external_review_rounds_pushed_lineage CHECK (state <> 'pushed' OR (handoff_id IS NOT NULL AND republication_id IS NOT NULL));
 
--- The orchestrator reads a round to derive it; the worker reads the sanitized
--- items of the round its claimed child names. Neither can write a round.
-CREATE POLICY external_review_round_reader ON external_review_rounds FOR SELECT
-    USING (current_user IN ('aisdlc_orchestrator','aisdlc_worker'));
+-- The orchestrator reads a round to derive it; the worker reads only the
+-- round a live child generation names (its sanitized items): the child's
+-- execution request is queued (checked before its claim) or claimed, and
+-- unexpired. Neither can write a round (policy below, after
+-- external_repair_executions).
 
 -- One child generation per round, derived by the orchestrator in the signed
 -- inbox transaction. The child starts from the start candidate's tree; its
@@ -72,6 +73,10 @@ CREATE POLICY external_repair_lineage_writer ON external_repair_executions FOR I
     WITH CHECK (current_user = 'aisdlc_orchestrator');
 ALTER TABLE external_repair_model_budgets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE external_repair_model_budgets FORCE ROW LEVEL SECURITY;
+CREATE POLICY external_review_round_reader ON external_review_rounds FOR SELECT
+    USING (current_user = 'aisdlc_orchestrator' OR (current_user = 'aisdlc_worker' AND EXISTS (
+        SELECT 1 FROM external_repair_executions x JOIN execution_requests q ON q.id = x.child_request_id
+        WHERE x.round_id = external_review_rounds.id AND q.state IN ('queued','claimed') AND q.expires_at > clock_timestamp())));
 CREATE POLICY external_repair_budget_reader ON external_repair_model_budgets FOR SELECT
     USING (current_user IN ('aisdlc_orchestrator','aisdlc_worker','aisdlc_verifier','aisdlc_release_manager'));
 CREATE POLICY external_repair_budget_writer ON external_repair_model_budgets FOR INSERT

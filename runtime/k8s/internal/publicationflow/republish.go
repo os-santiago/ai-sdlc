@@ -18,13 +18,15 @@ import (
 // commit. It must call the fence exactly as publication.Writer does: once
 // with the request digest before the write is attempted (the journal records
 // the intent) and once more immediately before the write is sent. It returns
-// ErrRepublishNotSent, wrapped or not, only when no write was sent.
+// ErrRepublishNotSent, wrapped or not, only when no write was sent: before
+// the second fence call, or because that call refused.
 type Republisher interface {
 	FastForward(ctx context.Context, fence publication.WriteFence, branch, parent, commit string) error
 }
 
-// ErrRepublishNotSent: the republisher returned before its pre-send fence,
-// so the fast-forward was never sent (for example the branch had moved).
+// ErrRepublishNotSent: the republisher returned before its pre-send fence
+// passed (the branch had moved, the policy was disabled, or the second fence
+// call refused), so the fast-forward was never sent.
 var ErrRepublishNotSent = errors.New("republish not sent")
 
 // ForgeRepublisher adapts externalreview.Writer to the publication journal's
@@ -51,14 +53,19 @@ func (f ForgeRepublisher) FastForward(ctx context.Context, fence publication.Wri
 	if fence(ctx, digest) != nil {
 		return publication.ErrPublication
 	}
+	// sent becomes true only once the second fence call has passed: a
+	// refusal there means the write was never sent.
 	sent := false
 	e := f.Writer.FastForward(ctx, func(ctx context.Context) error {
 		if !f.Enabled() {
 			return publication.ErrPublication
 		}
 		// Second call: immediately before the write.
+		if e := fence(ctx, digest); e != nil {
+			return e
+		}
 		sent = true
-		return fence(ctx, digest)
+		return nil
 	}, branch, parent, commit)
 	if e != nil && !sent {
 		return errors.Join(ErrRepublishNotSent, e)

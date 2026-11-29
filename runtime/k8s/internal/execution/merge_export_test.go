@@ -62,7 +62,7 @@ func newPublishedMergeFixture(t *testing.T, observe func(*lifecycleFixture), lif
 	for role := range f.Material.Identities {
 		passwords[role] = strings.ReplaceAll(role, "-", "_") + strings.Repeat("q", 40)
 	}
-	if e := f.Admin.ProvisionRolesForMerge(ctx, passwords, "verification", true, true, true); e != nil {
+	if e := f.Admin.ProvisionRolesForExternalReview(ctx, passwords, "verification", true, true, true, false, false, false, false, true); e != nil {
 		t.Fatal(e)
 	}
 

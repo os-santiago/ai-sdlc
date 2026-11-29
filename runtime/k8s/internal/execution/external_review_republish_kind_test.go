@@ -54,6 +54,7 @@ func TestMergeJournalAcceptsOnlyThePushedChainHead(t *testing.T) {
 	if e = tx.Commit(); e != nil {
 		t.Fatal(e)
 	}
+	InsertRepublicationForTest(t, f.Admin, l.ID(), "execution-"+strings.Repeat("9", 64), "execution-"+strings.Repeat("2", 64), "published", '9')
 	if db.QueueMerge(ctx, r) == nil {
 		t.Fatal("the published head was merged after a pushed round")
 	}

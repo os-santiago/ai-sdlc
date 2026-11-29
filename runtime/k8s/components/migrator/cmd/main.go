@@ -204,7 +204,14 @@ func run() error {
 		if release != "" && release != "false" && release != "true" {
 			return errors.New("invalid release option")
 		}
-		if err := db.ProvisionRolesForDeployment(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true"); err != nil {
+		// AI_SDLC_EXTERNAL_REVIEW is set only when the installer renders an
+		// enabled external review policy (with verification, review,
+		// publication and merge); otherwise its grants stay revoked.
+		externalReview := os.Getenv("AI_SDLC_EXTERNAL_REVIEW")
+		if externalReview != "" && externalReview != "false" && externalReview != "true" {
+			return errors.New("invalid external review option")
+		}
+		if err := db.ProvisionRolesForExternalReview(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true", externalReview == "true"); err != nil {
 			return err
 		}
 		log.Print("schema and component database roles ready")

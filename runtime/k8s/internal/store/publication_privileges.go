@@ -3,6 +3,8 @@ package store
 // Installed only through the explicit publication capability.
 var publicationPrivileges = []string{
 	`GRANT SELECT ON execution_repairs,repair_model_budgets TO aisdlc_release_manager`,
+	// Read only and empty unless external review repair is enabled: the
+	// merge chain and the round reader policy name the child lineage.
 	`GRANT SELECT ON external_repair_executions,external_repair_model_budgets TO aisdlc_release_manager`,
 	`GRANT SELECT ON published_records TO aisdlc_release_manager`,
 	`GRANT INSERT(publication_id,payload_digest,payload,receipt,proof_digest,proof,effects_digest,effects,authority_expires_at) ON published_records TO aisdlc_release_manager`,
@@ -20,4 +22,11 @@ var publicationPrivileges = []string{
 	`GRANT UPDATE(state,claim_token,claim_until,plan_digest,commit_time,reason,proof) ON publication_requests TO aisdlc_release_manager`,
 	`GRANT INSERT(request_id,kind,token,request_digest) ON publication_effects TO aisdlc_release_manager`,
 	`GRANT UPDATE(receipt,receipt_digest,completed_at,not_sent_at) ON publication_effects TO aisdlc_release_manager`,
+}
+
+// externalRepairReleaseManagerPrivileges are granted only to an installation
+// that enables external review repair: the release manager records a
+// round's hand-off and push.
+var externalRepairReleaseManagerPrivileges = []string{
+	`GRANT UPDATE(handoff_id,republication_id,result_tree) ON external_review_rounds TO aisdlc_release_manager`,
 }

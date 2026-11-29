@@ -276,10 +276,24 @@ func TestExternalRepairNextRoundFollowsThePushedChain(t *testing.T) {
 		t.Fatal("derive round 1", e)
 	}
 	pushed := strings.Repeat("d", 40)
-	// Fixture-only: the republish stage records the push; the repaired
-	// publication here is the original one, so its candidate is not round 1's
-	// child.
+	// A push recorded with the original publication as its republication is
+	// not a push of round 1's child: the planner refuses the journal.
 	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='pushed',result_head=$1,result_tree=repeat('e',40),republication_id=$2,finished_at=clock_timestamp()`, pushed, f.PublicationID); e != nil {
+		t.Fatal(e)
+	}
+	f.subject.Expected.HeadSHA = pushed
+	if _, e := f.planner.Step(ctx, f.subject); e == nil {
+		t.Fatal("a push of another candidate was accepted as round 1's")
+	}
+	f.subject.Expected.HeadSHA = strings.Repeat("c", 40)
+	// Fixture-only: the republish stage's rows for round 1's own child (the
+	// child itself never ran here).
+	var round1, child1 string
+	if e := f.Admin.Pool.QueryRow(`SELECT round_id,child_request_id FROM external_repair_executions`).Scan(&round1, &child1); e != nil {
+		t.Fatal(e)
+	}
+	republication := execution.InsertRepublicationForTest(t, f.Admin, round1, child1, f.CandidateID, "published", '9')
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET republication_id=$1`, republication); e != nil {
 		t.Fatal(e)
 	}
 	f.planner.Threads = &plannerThreads{threads: []externalreview.Thread{{ID: "PRRT_next", CommentID: 2, Author: "coderabbitai", Path: "src/main/java/B.java", Body: "Another finding."}}}
@@ -287,13 +301,42 @@ func TestExternalRepairNextRoundFollowsThePushedChain(t *testing.T) {
 		t.Fatal("published head accepted after a push", out, e)
 	}
 	f.subject.Expected.HeadSHA = pushed
-	if out, e := f.planner.Step(ctx, f.subject); e != nil || out.State != "derived" {
-		t.Fatal("round 2", out, e)
+	// Round 2 is recorded; its hand-off starts from round 1's own child,
+	// which never captured a candidate in this fixture, so the release
+	// manager signs nothing yet.
+	outbox := f.count(t, `SELECT count(*) FROM authorized_outbox WHERE operation=$1`, externalreview.Operation)
+	if _, e := f.planner.Step(ctx, f.subject); e == nil || f.count(t, `SELECT count(*) FROM authorized_outbox WHERE operation=$1`, externalreview.Operation) != outbox {
+		t.Fatal("round 2 handed off from an uncaptured child", e)
 	}
-	payload, receipt, c := f.handoff(t)
-	if c.Reference.Round != 2 || c.Reference.ParentHeadSHA != pushed || c.Reference.StartCandidateID != f.CandidateID {
-		t.Fatal("round 2 reference", c.Reference)
+	// A round 2 command starting from the published candidate instead (as
+	// a forged or stale release manager would sign it) is refused by the
+	// orchestrator: it derives the next round only from the previous
+	// round's own child.
+	_, _, first := f.handoff(t)
+	var round2 string
+	var deadline time.Time
+	if e := f.Admin.Pool.QueryRow(`SELECT id,deadline_at FROM external_review_rounds WHERE round=2`).Scan(&round2, &deadline); e != nil {
+		t.Fatal(e)
 	}
+	forged := first
+	forged.Reference.RoundID, forged.Reference.Round, forged.Reference.ParentHeadSHA, forged.Reference.DeadlineAt = round2, 2, pushed, deadline.UnixMilli()
+	var lineageRaw []byte
+	if e := f.Admin.Pool.QueryRow(`SELECT lineage FROM external_review_rounds WHERE id=$1`, round2).Scan(&lineageRaw); e != nil {
+		t.Fatal(e)
+	}
+	var l2 externalreview.Lineage
+	if e := json.Unmarshal(lineageRaw, &l2); e != nil {
+		t.Fatal(e)
+	}
+	forged.Reference.FeedbackSHA256 = l2.FeedbackSHA256
+	forged.ExpiresAt = min(l2.DeadlineAt, time.Now().Add(externalreviewflow.MaxHandoffLifetime).UnixMilli())
+	if !forged.Reference.Binds(l2) || forged.Reference.StartCandidateID != f.CandidateID {
+		t.Fatal("forged round 2 reference", forged.Reference)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET handoff_id=$2 WHERE id=$1`, round2, forged.ID()); e != nil {
+		t.Fatal(e)
+	}
+	payload, receipt = f.resign(t, forged)
 	if _, e := f.relay(t, f.inputs, payload, receipt); e == nil || f.count(t, `SELECT count(*) FROM external_repair_executions`) != 1 {
 		t.Fatal("round 2 derived from a candidate other than round 1's child", e)
 	}

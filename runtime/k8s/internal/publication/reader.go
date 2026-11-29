@@ -212,8 +212,9 @@ func (r *Reader) Observe(ctx context.Context, x Expectation) (Observation, error
 		return exact(ref.at(x.Branch, x.SHA))
 	case EffectRepublish:
 		// The branch at the repaired commit is the fast-forward; still at its
-		// parent, it is absent (which a reconciler must not take as a
-		// no-send: a ref can be moved back); anywhere else it is different.
+		// parent, it is absent; anywhere else (or gone) it is different. The
+		// update applies only from the parent, so after the attempt settled
+		// both mean it is not applied (publicationrecovery).
 		var ref gitRef
 		found, e := r.get(ctx, "/git/ref/heads/"+x.Branch, nil, &ref)
 		if e != nil {

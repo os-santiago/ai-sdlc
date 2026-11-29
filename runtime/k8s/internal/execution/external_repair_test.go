@@ -34,9 +34,24 @@ type externalChild struct {
 // lineage and allowance exactly as the derivation contract describes. The
 // round's publication is synthetic, so the admin fixture skips that foreign
 // key; every other row is real.
+// enableExternalReviewGrants provisions the component roles as an
+// installation that enables external review repair (the fixture's roles are
+// provisioned without it).
+func enableExternalReviewGrants(t *testing.T, f execution.RepairFixtureForTest) {
+	t.Helper()
+	passwords := map[string]string{}
+	for role := range f.Identities {
+		passwords[role] = strings.ReplaceAll(role, "-", "_") + strings.Repeat("q", 40)
+	}
+	if e := f.Admin.ProvisionRolesForExternalReview(context.Background(), passwords, "verification", true, true, true, false, false, false, false, true); e != nil {
+		t.Fatal(e)
+	}
+}
+
 func deriveExternalChild(t *testing.T, f execution.RepairFixtureForTest, ttl time.Duration, mutate func(*execution.Command)) externalChild {
 	t.Helper()
 	ctx := context.Background()
+	enableExternalReviewGrants(t, f)
 	var sourceTree, startTree string
 	if e := f.Admin.Pool.QueryRow(`SELECT source_tree_sha256,candidate_tree_sha256 FROM execution_candidates WHERE request_id=$1`, f.Command.ID()).Scan(&sourceTree, &startTree); e != nil {
 		t.Fatal(e)

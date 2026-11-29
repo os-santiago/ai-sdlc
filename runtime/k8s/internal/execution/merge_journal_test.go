@@ -47,7 +47,7 @@ func mergeJournalFixture(t *testing.T, configure ...func(*fixture)) (*lifecycleF
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = f.Admin.Pool.Exec(`GRANT SELECT,INSERT,UPDATE ON merge_requests,merge_effects TO aisdlc_release_manager; GRANT SELECT ON merged_records TO aisdlc_release_manager; GRANT SELECT ON external_review_rounds TO aisdlc_release_manager; GRANT INSERT(merge_id,payload_digest,payload,receipt,gate,policy,proof_digest,proof,effect_digest,effect,authority_expires_at) ON merged_records TO aisdlc_release_manager`); e != nil {
+	if _, e = f.Admin.Pool.Exec(`GRANT SELECT,INSERT,UPDATE ON merge_requests,merge_effects TO aisdlc_release_manager; GRANT SELECT ON merged_records TO aisdlc_release_manager; GRANT SELECT ON external_review_rounds,external_repair_executions,execution_requests TO aisdlc_release_manager; GRANT INSERT(merge_id,payload_digest,payload,receipt,gate,policy,proof_digest,proof,effect_digest,effect,authority_expires_at) ON merged_records TO aisdlc_release_manager`); e != nil {
 		t.Fatal(e)
 	}
 	var original publication.Command

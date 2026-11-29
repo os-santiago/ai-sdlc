@@ -110,6 +110,10 @@ func publicationPredecessors(kind string, completed []PublicationEvidence) bool 
 // ResolvePublicationEffect records an observed outcome for one uncertain
 // effect: a receipt (the effect exists exactly as planned) or, with a nil
 // receipt, a known no-send (the forge proves it absent; never for a branch).
+// For a republish, a nil receipt records that the conditional fast-forward
+// is not applied and can no longer apply: once the attempt has settled, the
+// branch was read at its parent or at a third commit, and the forge applies
+// the update only from the parent (beforeOid), only forward.
 // It re-checks, under the publication claim lock, that no publication is
 // claimed, the request is still failed and settled, and the effect is the same
 // uncertain intent with
@@ -120,8 +124,7 @@ func (db *DB) ResolvePublicationEffect(ctx context.Context, r PublicationReconci
 	}
 	// A ref can be created and deleted, so no observation proves that a branch
 	// was not created: the journal never records a branch no-send here.
-	// The same holds for a republish: a branch can be moved back.
-	if receipt == nil && (r.Kind == "branch" || r.Kind == "republish") {
+	if receipt == nil && r.Kind == "branch" {
 		return ErrExecution
 	}
 	var raw []byte

@@ -244,9 +244,10 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 			return fence(ctx)
 		}
 		receipt, e := invoke(transportFence)
-		if e != nil && calls == 1 && intent.Token != "" && errors.Is(e, ErrRepublishNotSent) {
-			// The republisher returned before its pre-send fence: no write
-			// was sent (for example the branch had already moved).
+		if republishNotSent(e, calls, intent.Token != "") {
+			// The republisher returned before its pre-send fence passed (the
+			// branch had already moved, or the fence refused call 2): no write
+			// was sent, so the intent is sealed and nothing is quarantined.
 			cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
 			defer stop()
 			_ = db.SealPublicationNotSent(cleanup, intent)
@@ -351,6 +352,15 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	return proof, nil
 }
 
+// republishNotSent reports whether a failed effect is known never to have
+// been sent: the journal recorded its intent (fence call 1) and the
+// republisher reports ErrRepublishNotSent, which it returns only when its
+// pre-send fence (call 2) was not reached or refused. Any other failure
+// after call 1 stays uncertain for reconciliation.
+func republishNotSent(e error, calls int, intent bool) bool {
+	return e != nil && intent && (calls == 1 || calls == 2) && errors.Is(e, ErrRepublishNotSent)
+}
+
 type Runtime struct {
 	DB     *store.DB
 	Policy verificationflow.PolicyLoader
@@ -359,6 +369,11 @@ type Runtime struct {
 	// Republisher fast-forwards a pull request branch for an external review
 	// repair candidate. Nil refuses such candidates ("configuration").
 	Republisher Republisher
+	// ExternalReview is set when the installation enables external review
+	// repair (and so grants its journal): each poll then expires queued
+	// republications of rounds that are no longer live and recovers pushes
+	// whose round was never recorded as pushed.
+	ExternalReview bool
 	// Reconciler and Observer, when both set, resolve an uncertain effect
 	// that quarantines publication by a read-only forge observation.
 	Reconciler *publicationrecovery.Reconciler
@@ -371,6 +386,19 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	if e := r.DB.ExpirePublications(ctx); e != nil {
 		return "", e
+	}
+	if r.ExternalReview {
+		// A queued republication whose round is no longer live can never be
+		// claimed: it is expired at once instead of blocking the queue.
+		if e := r.DB.ExpireDeadRepublications(ctx); e != nil {
+			return "", e
+		}
+		if r.Reconciler != nil && r.Observer != nil {
+			// A republication whose push landed but whose round was never
+			// recorded as pushed is finished from a fresh branch read. Its
+			// failure never stops the poll: it is paced and retried.
+			_, _, _ = r.Reconciler.RecoverRepublications(ctx, r.Observer)
+		}
 	}
 	blocked, e := r.DB.PublicationBlocked(ctx)
 	if e != nil {

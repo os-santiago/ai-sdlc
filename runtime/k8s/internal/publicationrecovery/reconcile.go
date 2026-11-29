@@ -2,8 +2,10 @@
 // read-only observation of the forge. It never writes to the forge, never
 // resumes or retries the original publication, and never weakens the journal:
 // an effect changes only to a receipt (it exists exactly as planned) or to a
-// known no-send (the forge proves it absent, which a missing branch cannot). Every other observation keeps
-// the publication quarantined.
+// known no-send (the forge proves it absent, which a missing branch cannot;
+// for a republish, the branch is read away from the repaired commit, so the
+// conditional update is not applied). Every other observation keeps the
+// publication quarantined.
 package publicationrecovery
 
 import (
@@ -217,8 +219,8 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 	if e != nil {
 		return Unavailable
 	}
-	switch seen.State {
-	case publication.ObservedExact:
+	switch outcome := Classify(c.Kind, seen.State); outcome {
+	case Completed:
 		receipt := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: c.Kind, SHA: x.SHA, Observed: true}
 		if c.Kind == publication.EffectBranch || c.Kind == publication.EffectPullRequest || c.Kind == publication.EffectRepublish {
 			receipt.Branch = x.Branch
@@ -244,20 +246,46 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 			return Unavailable
 		}
 		return Completed
-	case publication.ObservedAbsent:
-		// Only an object that cannot be deleted once written proves a no-send by
-		// its absence: a content-addressed tree or commit that nothing yet
-		// references, or a pull request (the reader checks its head branch).
-		// A branch may have been created and then deleted by someone else, and
-		// a republished branch may have been moved back.
-		if c.Kind == publication.EffectBranch || c.Kind == publication.EffectRepublish {
-			return Unproven
-		}
+	case NotSent:
 		if r.DB.ResolvePublicationEffect(ctx, c, nil) != nil {
 			return Unavailable
 		}
 		return NotSent
+	case Unproven, Mismatch:
+		return outcome
+	}
+	return Unavailable
+}
+
+// Classify maps one settled observation of an effect to its outcome:
+//   - exact: Completed (the receipt is recorded);
+//   - absent: NotSent, because only an object that cannot be deleted once
+//     written proves a no-send by its absence (a content-addressed tree or
+//     commit that nothing yet references, or a pull request, whose reader
+//     checks its head branch). A branch may have been created and then
+//     deleted by someone else: Unproven. A republish read at its parent was
+//     not applied, and nothing still in flight can apply it: NotSent;
+//   - different: Mismatch, except for a republish: the update applies only
+//     from the parent (beforeOid), so a branch at a third commit (or gone)
+//     does not hold the repaired commit and can no longer take it. It is
+//     not applied (NotSent): the round stays unpushed, and the merge and
+//     replies keep expecting the chain head, which the branch no longer is.
+//     Quarantining every publication on it would never end.
+//
+// Any other state is Unavailable.
+func Classify(kind, state string) string {
+	switch state {
+	case publication.ObservedExact:
+		return Completed
+	case publication.ObservedAbsent:
+		if kind == publication.EffectBranch {
+			return Unproven
+		}
+		return NotSent
 	case publication.ObservedDifferent:
+		if kind == publication.EffectRepublish {
+			return NotSent
+		}
 		return Mismatch
 	}
 	return Unavailable
@@ -361,4 +389,82 @@ func (r *Reconciler) target(ctx context.Context, publicationID string) (string, 
 		return "", 0, ErrRecovery
 	}
 	return proof.Branch, proof.PullRequest, nil
+}
+
+// Recovered is the outcome of a republication recovered as pushed.
+const Recovered = "recovered"
+
+// RecoverRepublications finishes, as pushed, at most one settled
+// republication whose fast-forward the journal shows applied but whose round
+// was never recorded as pushed (store.ExternalRepublishRecoveries), and only
+// when a fresh read-only observation shows the branch exactly at the
+// journaled commit. Any other observation records nothing: the round stays
+// unpushed and the merge keeps expecting the chain head. It is paced like
+// reconciliation and reports false when nothing was attempted.
+func (r *Reconciler) RecoverRepublications(ctx context.Context, observer Observer) (Step, bool, error) {
+	if r == nil || r.DB == nil || observer == nil {
+		return Step{}, false, ErrRecovery
+	}
+	candidates, e := r.DB.ExternalRepublishRecoveries(ctx, 16)
+	if e != nil {
+		return Step{}, false, ErrRecovery
+	}
+	key := func(c store.ExternalRepublishRecovery) string { return "recover:" + c.RequestID }
+	r.mu.Lock()
+	if r.failures == nil {
+		r.failures, r.next = map[string]int{}, map[string]time.Time{}
+	}
+	now := r.now()
+	var selected *store.ExternalRepublishRecovery
+	for i := range candidates {
+		if !now.Before(r.next[key(candidates[i])]) {
+			selected = &candidates[i]
+			break
+		}
+	}
+	r.mu.Unlock()
+	if selected == nil {
+		return Step{}, false, nil
+	}
+	step := Step{publication.EffectRepublish, r.recover(ctx, observer, *selected)}
+	r.mu.Lock()
+	if step.Outcome == Recovered {
+		delete(r.failures, key(*selected))
+		delete(r.next, key(*selected))
+	} else {
+		r.failures[key(*selected)]++
+		wait := maxRetry
+		if n := r.failures[key(*selected)]; n < 6 {
+			wait = min(firstRetry<<(n-1), maxRetry)
+		}
+		r.next[key(*selected)] = r.now().Add(wait)
+	}
+	r.mu.Unlock()
+	logf := r.Log
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("publication recovery: effect=%s outcome=%s", step.Kind, step.Outcome)
+	return step, true, nil
+}
+
+func (r *Reconciler) recover(ctx context.Context, observer Observer, c store.ExternalRepublishRecovery) string {
+	ctx, cancel := context.WithTimeout(ctx, stepBudget)
+	defer cancel()
+	x, e := publication.ExpectRepublish(c.Repository, c.Branch, c.ParentHeadSHA, c.CommitSHA)
+	if e != nil {
+		return Unplanned
+	}
+	seen, e := observer.Observe(ctx, x)
+	if e != nil {
+		return Unavailable
+	}
+	if seen.State != publication.ObservedExact {
+		return Mismatch
+	}
+	receipt := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: publication.EffectRepublish, SHA: c.CommitSHA, Branch: c.Branch, PullRequest: c.PullRequest, Observed: true}
+	if r.DB.RecoverRepublication(ctx, c, receipt) != nil {
+		return Unavailable
+	}
+	return Recovered
 }

@@ -29,7 +29,9 @@ var (
 
 // externalRound inserts one round as the database administrator. Foreign
 // keys are skipped (session_replication_role) because the fixture has no
-// derived child or republication; CHECK and UNIQUE constraints still apply.
+// signed child generation; CHECK and UNIQUE constraints still apply. A
+// pushed round with a republication gets its child lineage and published
+// republication rows (InsertRepublicationForTest).
 type externalRoundRow struct {
 	round                   int
 	parent, state           string
@@ -37,6 +39,9 @@ type externalRoundRow struct {
 	handoff, republication  string
 	deadline                time.Duration
 	childCandidate, startID string
+	// unboundRepublication leaves a pushed round's republication_id
+	// pointing at no published request of the round's child.
+	unboundRepublication bool
 }
 
 func insertExternalRound(t *testing.T, f execution.PublishedMergeTestFixture, r externalRoundRow) externalreview.Lineage {
@@ -83,13 +88,28 @@ func insertExternalRound(t *testing.T, f execution.PublishedMergeTestFixture, r 
 	if e = tx.Commit(); e != nil {
 		t.Fatal(e)
 	}
+	// A pushed round's republication is a real published request for the
+	// round's own child, as FinishRepublication leaves it.
+	if r.state == "pushed" && r.republication != "" && !r.unboundRepublication {
+		n := r.republication[len(r.republication)-1]
+		child, start := r.childCandidate, r.startID
+		if child == "" {
+			child = "execution-" + strings.Repeat(string(n), 64)
+		}
+		if start == "" {
+			start = "execution-" + strings.Repeat("2", 64)
+		}
+		if id := execution.InsertRepublicationForTest(t, f.Admin, l.ID(), child, start, "published", n); id != r.republication {
+			t.Fatal("republication fixture", id)
+		}
+	}
 	return l
 }
 
 func handoffID(n byte) string { return "external-repair-command-" + strings.Repeat(string(n), 64) }
 
 func TestExternalReviewMergeHeadFollowsOnlyThePushedChain(t *testing.T) {
-	for _, scenario := range []string{"none", "planned", "pushed", "two-pushed", "wrong-parent", "pushed-after-open", "same-head"} {
+	for _, scenario := range []string{"none", "planned", "pushed", "two-pushed", "wrong-parent", "pushed-after-open", "same-head", "unbound-republication", "unpublished-republication"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := execution.NewPublishedMergeTestFixture(t)
 			d, e1 := strings.Repeat("d", 40), strings.Repeat("e", 40)
@@ -112,6 +132,15 @@ func TestExternalReviewMergeHeadFollowsOnlyThePushedChain(t *testing.T) {
 			case "pushed-after-open":
 				insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "expired"})
 				insertExternalRound(t, f, externalRoundRow{round: 2, parent: publishedHead, state: "pushed", resultHead: d, resultTree: e1, handoff: handoffID('2'), republication: "publication-" + strings.Repeat("9", 64)})
+				refused = true
+			case "unbound-republication":
+				// A pushed round whose republication is not a published
+				// request for its own child is not part of the chain.
+				insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "pushed", resultHead: d, resultTree: e1, handoff: handoffID('1'), republication: f.PublicationID, unboundRepublication: true})
+				refused = true
+			case "unpublished-republication":
+				l := insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "pushed", resultHead: d, resultTree: e1, handoff: handoffID('1'), republication: "publication-" + strings.Repeat("9", 64), unboundRepublication: true})
+				execution.InsertRepublicationForTest(t, f.Admin, l.ID(), "execution-"+strings.Repeat("9", 64), "execution-"+strings.Repeat("2", 64), "failed", '9')
 				refused = true
 			case "same-head":
 				insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "pushed", resultHead: publishedHead, resultTree: e1, handoff: handoffID('1'), republication: "publication-" + strings.Repeat("9", 64)})
