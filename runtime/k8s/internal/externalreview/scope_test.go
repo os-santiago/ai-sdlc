@@ -210,7 +210,10 @@ func TestTriageTreatsThreadsWithHumanRepliesAsHumans(t *testing.T) {
 		"too many comments":    {MaxThreadComments + 1, []string{"coderabbitai"}, nil, nil, CodeAuthor},
 		"count mismatch":       {2, []string{"coderabbitai"}, nil, nil, CodeAuthor},
 		"no participants read": {0, nil, nil, nil, CodeAuthor},
-		"reviewer edited":      {2, []string{"coderabbitai", "coderabbitai"}, nil, []int{0}, CodeOutdated},
+		// An edited comment may carry anyone's words (an admin's "don't
+		// merge" in a bot comment): the thread is a person's.
+		"reviewer edited":       {2, []string{"coderabbitai", "coderabbitai"}, nil, []int{0}, CodeAuthor},
+		"reviewer reply edited": {2, []string{"coderabbitai", "coderabbitai"}, nil, []int{1}, CodeAuthor},
 		// The publication login is a person's account (gh-cli mode): a
 		// comment by it is ai-sdlc's only when its ID is a journaled sent
 		// reply and the forge does not report it edited.

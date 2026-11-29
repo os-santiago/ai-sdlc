@@ -57,7 +57,8 @@ const MaxThreadComments = 20
 // ai-sdlc's only when it is one of the journaled replies (its comment ID is
 // in t.SelfReplies) and was never edited; self is never trusted by login
 // alone, because in gh-cli mode it is the installing maintainer's own
-// account. A thread where a person (a maintainer writing "still wrong,
+// account. Any comment the forge reports edited (lastEditedAt), by anyone,
+// is a person's. A thread where a person (a maintainer writing "still wrong,
 // don't merge", say) has replied is not ai-sdlc's to answer or resolve.
 func (c Config) participantsListed(self string, t Thread) bool {
 	if t.Comments < 1 || t.Comments > MaxThreadComments || len(t.Authors) != t.Comments || len(t.CommentIDs) != t.Comments || len(t.Edited) != t.Comments {
@@ -65,11 +66,13 @@ func (c Config) participantsListed(self string, t Thread) bool {
 	}
 	for i, a := range t.Authors {
 		switch {
-		case a == "":
+		case a == "" || t.Edited[i]:
+			// An edited comment, even a listed actor's, may now say anything
+			// a person with edit rights wrote ("don't merge"): a person's.
 			return false
 		case c.actor(a):
 		case a == self:
-			if t.Edited[i] || t.CommentIDs[i] == "" || !slices.Contains(t.SelfReplies, t.CommentIDs[i]) {
+			if t.CommentIDs[i] == "" || !slices.Contains(t.SelfReplies, t.CommentIDs[i]) {
 				return false
 			}
 		default:

@@ -532,3 +532,36 @@ func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
 		})
 	}
 }
+
+// Until items are declared and reviewed one by one, a changed file does not
+// tell which of several items on it the repair fixed: two bot items on one
+// file both get the addressed reply, and neither is resolved.
+func TestExternalReviewAddressedLeavesSharedFileItemsUnresolved(t *testing.T) {
+	cfg := enabledPolicy()
+	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+	path := "src/main/java/A.java"
+	pushedRound(t, f, &planner, subject, []externalreview.Item{
+		{Thread: "PRRT_one", Path: path, Line: 3, Text: "The assertion is vacuous."},
+		{Thread: "PRRT_two", Path: path, Line: 9, Text: "This branch is never taken."},
+	})
+	threads.threads = []externalreview.Thread{
+		{ID: "PRRT_one", CommentID: 1, Author: "coderabbitai", Path: path, Line: 3, Body: "The assertion is vacuous."},
+		{ID: "PRRT_two", CommentID: 2, Author: "coderabbitai", Path: path, Line: 9, Body: "This branch is never taken."},
+	}
+	out, e := planner.Step(context.Background(), subject)
+	if e != nil || out.Replied != 2 || out.Resolved != 0 || len(forge.replies) != 2 || len(forge.resolves) != 0 {
+		t.Fatal("shared-file items", out, e, forge.replies, forge.resolves)
+	}
+	for _, thread := range []string{"PRRT_one", "PRRT_two"} {
+		var kind, state, resolveState string
+		var resolve bool
+		if e = f.Admin.Pool.QueryRow(`SELECT kind,state,resolve,resolve_state FROM external_review_replies WHERE thread_id=$1`, thread).Scan(&kind, &state, &resolve, &resolveState); e != nil ||
+			kind != "addressed" || state != "sent" || resolve || resolveState != "none" {
+			t.Fatal("journal", thread, kind, state, resolve, resolveState, e)
+		}
+	}
+	// A later step does not resolve them either.
+	if _, e = planner.Step(context.Background(), subject); e != nil || len(forge.resolves) != 0 {
+		t.Fatal("resolved later", e, forge.resolves)
+	}
+}

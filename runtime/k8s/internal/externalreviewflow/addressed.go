@@ -18,7 +18,9 @@ import (
 // first):
 //   - addressed, then resolved, when the pushed repair changed the item's
 //     file (the repaired candidate passed fresh verification and an
-//     independent review before the push);
+//     independent review before the push), and only when the item is the
+//     round's only one on that file: items sharing a file are answered as
+//     addressed but left unresolved;
 //   - not-reproduced otherwise, never resolved: a person decides.
 //
 // A thread a person replied in gets neither (Triage's participant rule,
@@ -75,6 +77,15 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 		if e != nil {
 			return nil, ErrPlanner
 		}
+		// Until items are declared and reviewed one by one (a follow-up),
+		// "addressed" only means the repair changed the item's file. When
+		// several items of the round share a path, that does not tell which
+		// of them was fixed, so their threads get the addressed reply but are
+		// left unresolved for a person.
+		perPath := map[string]int{}
+		for _, it := range items {
+			perPath[it.Path]++
+		}
 		for _, it := range items {
 			if !unresolved[it.Thread] {
 				continue
@@ -90,7 +101,7 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			var ok bool
 			if slices.Contains(changed, it.Path) {
 				body, ok = externalreview.AddressedReply(r.ResultHead)
-				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true, "")
+				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true, "") && perPath[it.Path] == 1
 			} else {
 				body, ok = externalreview.NotApplicableReply(externalreview.CodeNotReproduced)
 				reply.Kind, reply.Code, reply.Resolve = "not-applicable", externalreview.CodeNotReproduced, false
