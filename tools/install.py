@@ -417,7 +417,8 @@ def configure_github_client(kubectl, cluster_uid, repository, refresh=False, ins
     return github_client.configure(secrets_api, kubectl, cluster_uid, repository, refresh)
 
 
-def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh=False, installer=None, project_manifest=None):
+def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh=False, installer=None, project_manifest=None,
+                                 external_review=False):
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     name = 'ai-sdlc-publication-client'
@@ -425,12 +426,39 @@ def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh
         raise ValueError('Publication supports only reviewed Homedir, Saferus or an installed project manifest')
     if api.owned_secret(kubectl, name, cluster_uid) is None and auth != 'gh-cli':
         raise ValueError('Publication needs an explicitly imported client via --github-auth gh-cli')
-    github_client.configure(api, kubectl, cluster_uid, repository, refresh, name=name)
+    # pull_requests write is verified only when external review repair is
+    # enabled; otherwise the credential's checks are unchanged.
+    github_client.configure(api, kubectl, cluster_uid, repository, refresh, name=name, pull_request_write=external_review)
     resource = api.read_resource(kubectl, 'secret', name)
     revision = (resource or {}).get('metadata', {}).get('resourceVersion', '')
     if not re.fullmatch(r'[0-9]{1,64}', revision):
         raise ValueError('Invalid publication credential resource version')
     return revision
+
+
+EXTERNAL_REVIEW_LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
+
+
+def external_review_policy(actors, resolve_not_applicable=None):
+    """The enabled ai-sdlc.external-review/v1 policy with the conservative
+    defaults (one round, five threads, 45 minutes) and the reviewed actors."""
+    actors = list(actors or [])
+    if not 1 <= len(actors) <= 8 or len(set(actors)) != len(actors) or not all(
+            isinstance(a, str) and EXTERNAL_REVIEW_LOGIN.fullmatch(a) for a in actors):
+        raise ValueError('External review repair requires 1 to 8 distinct reviewer logins (--external-review-actor)')
+    return {'version': 'ai-sdlc.external-review/v1', 'enabled': True, 'actors': actors, 'maxThreads': 5,
+            'maxRounds': 1, 'deadlineSeconds': 2700, 'resolveNotApplicable': bool(resolve_not_applicable)}
+
+
+def verify_publication_pull_request_write(kubectl, cluster_uid, repository, installer=None):
+    """Verify the existing publication credential's pull_requests write for
+    external review repair; never import or replace a credential."""
+    api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
+                                       create_owned_secret=create_owned_secret, run=run)
+    if api.owned_secret(kubectl, 'ai-sdlc-publication-client', cluster_uid) is None:
+        raise ValueError('External review repair needs the publication credential; install publication first')
+    return github_client.configure(api, kubectl, cluster_uid, repository, name='ai-sdlc-publication-client',
+                                   pull_request_write=True)['pullRequestWriteVerified']
 
 
 def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
@@ -502,6 +530,9 @@ def _main(argv, stack):
     parser.add_argument('--publication', action='store_true', default=None, help='Enable signed verified reviewed-repository PR publication; requires independent review')
     parser.add_argument('--independent-review', action='store_true', default=None, help='Enable isolated read-only review after behavior verification')
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
+    parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
+    parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
+    parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret')
@@ -623,6 +654,14 @@ def _main(argv, stack):
         raise ValueError('--console-images requires --flow-console')
     if args.flow_console and args.platform == 'konflux':
         raise ValueError('--flow-console is not supported on the Konflux platform yet')
+    if args.external_review_repair and not (args.publication and args.merge and args.independent_review):
+        raise ValueError('External review repair requires publication, merge and independent review')
+    if args.external_review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
+        raise ValueError('--external-review-repair requires an installation scope')
+    if (args.external_review_actor or args.external_review_resolve_not_applicable) and not args.external_review_repair:
+        raise ValueError('External review actors and resolution require --external-review-repair')
+    if args.external_review_repair and args.command in ('plan', 'local'):
+        external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
     if args.review_repair and not args.independent_review:
         raise ValueError('Review repair requires independent review')
     if args.review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -685,6 +724,11 @@ def _main(argv, stack):
                                                           generation_answer_tokens=args.generation_answer_tokens)
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(execution_values, args.model_upstream)
+        if args.external_review_repair:
+            # Rendered into the merge ConfigMap; absent (the default) keeps
+            # the release manager's external review step off.
+            execution_values['merge']['externalReviewJSON'] = json.dumps(
+                external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable), sort_keys=True)
     elif args.model_upstream is not None:
         raise ValueError('A model upstream requires the candidate or verification profile')
     # A local install needs the reviewed console pin before any effect; a plan
@@ -733,6 +777,9 @@ def _main(argv, stack):
                           'buildEnabled': build_bundle is not None,
                           # Only with the option: default output is unchanged.
                           **({'flowConsoleEnabled': True} if args.flow_console else {}),
+                          **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
+                                                       'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
+                             if args.external_review_repair else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
@@ -903,8 +950,10 @@ def _main(argv, stack):
         if (policy is None or policy.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid
                 or json.loads(policy.get('data', {}).get('policy.json', '{}')).get('repository') != args.repository):
             raise ValueError('Install matching repository authority before configuring credentials')
-        print(json.dumps(configure_github_client(kubectl, cluster_uid, args.repository,
-                                                args.refresh_github_credential), indent=2))
+        report = configure_github_client(kubectl, cluster_uid, args.repository, args.refresh_github_credential)
+        if args.external_review_repair:
+            report['publicationPullRequestWriteVerified'] = verify_publication_pull_request_write(kubectl, cluster_uid, args.repository)
+        print(json.dumps(report, indent=2))
         return 0
     if args.command == 'sandbox':
         import offline_runtime
@@ -989,7 +1038,7 @@ def _main(argv, stack):
         if args.profile == 'verification':
             candidate_install.apply_source_credential(execution_values, kubectl, cluster_uid, args.repository)
         if args.publication:
-            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest)
+            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair))
         if not openshift:
             offline_runtime.install(kubectl, provider, kind, args.cluster, cluster_uid, cache,
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
@@ -1052,6 +1101,9 @@ def _main(argv, stack):
                           'buildEnabled': build_bundle is not None,
                           # Only with the option: default output is unchanged.
                           **({'flowConsoleEnabled': True} if args.flow_console else {}),
+                          **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
+                                                       'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
+                             if args.external_review_repair else {}),
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),

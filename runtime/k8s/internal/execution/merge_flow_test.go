@@ -579,3 +579,33 @@ func TestMergeRotationKeepsWaitsAndParksMergedOutside(t *testing.T) {
 		t.Fatal("parked publication observed", state, e, observations)
 	}
 }
+
+// The controller passes the rotation's cursor to selection: the first poll
+// has none, the next names the publication the first selected.
+func TestMergeControllerPassesTheCursor(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	var seen []store.MergeRotation
+	r := mergeflow.Runtime{DB: f.DB, Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }, Review: func() (publicationflow.ReviewPolicy, error) {
+		return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+	}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }, Rotation: mergeflow.NewRotation(nil)}
+	r.Selector = func(ctx context.Context, s store.MergeSelection, rotation store.MergeRotation) (string, error) {
+		seen = append(seen, rotation)
+		return f.DB.NextRotatedMergePublication(ctx, s, rotation)
+	}
+	r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		return mergegate.Observation{Expected: e, Reasons: []string{"checks-not-passed"}, ObservedAt: time.Now()}, nil
+	})
+	r.Writer = mergeWriterFunc(func(context.Context, mergegate.Expected, int, mergewriter.Fence) (mergewriter.Receipt, error) {
+		t.Fatal("no gate here was ready")
+		return mergewriter.Receipt{}, nil
+	})
+	for range 2 {
+		if state, e := r.PollOnce(ctx); e != nil || state != "merge-waiting-for-checks" {
+			t.Fatal(state, e)
+		}
+	}
+	if len(seen) != 2 || seen[0].After != "" || seen[1].After != f.PublicationID {
+		t.Fatal("cursor not passed", seen)
+	}
+}

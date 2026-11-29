@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"regexp"
 	"strings"
 	"time"
@@ -63,6 +64,10 @@ type Assignment struct {
 	// tekton.tools with their targets). They are offered only when the
 	// profile also enables tools. Omitted keeps the original assignment bytes.
 	Tools *generatortools.Spec `json:"tools,omitempty"`
+	// ExternalReview is one bounded repair round of third-party review
+	// threads on the published pull request (externalreview). It excludes
+	// Repair. Omitted keeps the original assignment bytes.
+	ExternalReview *externalreview.Assignment `json:"externalReview,omitempty"`
 }
 
 // Verification is installation-controlled assignment context, never issue or
@@ -268,10 +273,18 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["tools"] != nil {
 		keys = append(keys, "tools")
 	}
+	if fields["externalReview"] != nil {
+		keys = append(keys, "externalReview")
+	}
 	if strictBound(raw, expected, MaxAssignmentBytes, keys, &a) != nil || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Repair != nil && (a.Attempt != 2 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
+		return Assignment{}, ErrInvalid
+	}
+	// An external review round is admitted only before its own deadline, not
+	// just before the assignment's expiry.
+	if a.ExternalReview != nil && (a.Repair != nil || !a.ExternalReview.Valid() || now.UnixMilli() >= a.ExternalReview.Lineage.DeadlineAt) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Workspace != "" && a.Workspace != WorkspaceOfflineTests {

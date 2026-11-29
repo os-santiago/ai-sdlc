@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/deploymentflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/memlimit"
@@ -29,6 +32,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalwriter"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -131,6 +135,39 @@ func main() {
 				return mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, projectSHA256)
 			},
 			Gates: gates, Writer: writer}, nil
+	}
+	// External review planning runs only when the installed policy enables
+	// it (the file is absent by default: disabled, nothing read or written).
+	externalReviewPolicy := func() (externalreview.Config, error) {
+		return loadExternalReviewPolicy("/etc/ai-sdlc/merge/external-review.json")
+	}
+	// externalReviewRun is the enabled step: credential, manifest scope and
+	// planner.
+	externalReviewRun := func(ctx context.Context, wait *mergeflow.Wait) {
+		value, e := credential()
+		if e != nil {
+			log.Print("external review stopped safely: credential")
+			return
+		}
+		manifest, ok := project.Bound(value.Repository, wait.ProjectSHA256)
+		threads, e1 := mergegate.New(value)
+		writer, e2 := externalreview.NewWriter(value)
+		if !ok || e1 != nil || e2 != nil {
+			metrics.Stop("release-manager", "external-review", "configuration")
+			log.Print("external review stopped safely: configuration")
+			return
+		}
+		planner := externalReviewPlanner(c.DB, externalReviewPolicy, threads, writer, value)
+		outcome, e := planner.Step(ctx, externalreviewflow.Subject{PublicationID: wait.PublicationID, CandidateID: wait.CandidateID, Expected: wait.Expected, Scope: externalreview.ManifestScope{Manifest: manifest}})
+		if e != nil {
+			metrics.Stop("release-manager", "external-review", metrics.Unclassified)
+			log.Print("external review stopped safely")
+			return
+		}
+		log.Print(externalReviewLine(wait.PullRequest, outcome))
+	}
+	externalReviewStep := func(ctx context.Context, wait *mergeflow.Wait) {
+		externalReviewGate(ctx, wait, externalReviewPolicy, externalReviewRun)
 	}
 	releaseMounts := releaseflow.InstalledMounts(os.Getenv("AI_SDLC_PROVENANCE_VERIFIER_IMAGE"))
 	releaseMounts.Inner, releaseMounts.Identity = c.PolicyPath, c.IdentityPath
@@ -248,13 +285,13 @@ func main() {
 		// The rotation outlives each poll, so a publication whose gate stays
 		// unready cannot hold later ones.
 		rotation := &mergeflow.Rotation{}
-		stopMerge := bootstrap.Periodic(time.Minute, func(ctx context.Context) {
+		poll := func(ctx context.Context) *mergeflow.Wait {
 			r, e := mergeRuntime()
 			if e != nil {
 				log.Print("merge credential unavailable")
 				metrics.ForgetQuarantined("merge")
 				metrics.ForgetMergeWaiting()
-				return
+				return nil
 			}
 			r.Rotation = rotation
 			var wait *mergeflow.Wait
@@ -277,6 +314,10 @@ func main() {
 			} else if state != "" {
 				log.Print(mergeStateLine(state, wait))
 			}
+			return wait
+		}
+		stopMerge := bootstrap.Periodic(time.Minute, func(ctx context.Context) {
+			mergeTick(ctx, c.DB, poll, externalReviewStep)
 		})
 		defer stopMerge()
 	}
@@ -399,6 +440,106 @@ func mergeStateLine(state string, wait *mergeflow.Wait) string {
 		line += " unresolved_threads=" + strconv.Itoa(wait.UnresolvedThreads)
 	}
 	return line
+}
+
+// loadExternalReviewPolicy reads the installed external review policy. An
+// absent file is the default policy (disabled); any other problem refuses.
+func loadExternalReviewPolicy(path string) (externalreview.Config, error) {
+	f, e := os.Open(path)
+	if errors.Is(e, os.ErrNotExist) {
+		return externalreview.Default(), nil
+	}
+	if e != nil {
+		return externalreview.Config{}, e
+	}
+	defer f.Close()
+	raw, e := io.ReadAll(io.LimitReader(f, 4097))
+	if e != nil {
+		return externalreview.Config{}, e
+	}
+	return externalreview.ParseConfig(raw)
+}
+
+// mergeTick is one merge loop poll: the journal sweep first, whatever the
+// policy says (rows left in intent while the feature was enabled would
+// otherwise block every later configuration upgrade; it touches no forge),
+// then the merge poll, then external review on the wait it reports.
+func mergeTick(ctx context.Context, db externalReviewSweeper, poll func(context.Context) *mergeflow.Wait, review func(context.Context, *mergeflow.Wait)) {
+	sweepExternalReview(ctx, db)
+	review(ctx, poll(ctx))
+}
+
+// externalReviewGate runs the enabled step only for a wait on unresolved
+// threads and an installed, enabled policy. A wait on anything else reads
+// no policy; an invalid policy stops safely.
+func externalReviewGate(ctx context.Context, wait *mergeflow.Wait, policy func() (externalreview.Config, error), run func(context.Context, *mergeflow.Wait)) {
+	if !externalReviewApplies(wait) {
+		return
+	}
+	cfg, e := policy()
+	if e != nil {
+		metrics.Stop("release-manager", "external-review", "policy")
+		log.Print("external review stopped safely: policy")
+		return
+	}
+	if !cfg.Enabled {
+		return
+	}
+	run(ctx, wait)
+}
+
+// externalReviewPlanner builds the planner for one step. Self is the
+// publication credential's login: without it, ai-sdlc's own replies would
+// make every thread it answered look human (safe, but nothing resolves).
+func externalReviewPlanner(db *store.DB, policy func() (externalreview.Config, error), threads externalreviewflow.Threads, writer externalreviewflow.Forge, credential forge.Credential) externalreviewflow.Planner {
+	return externalreviewflow.Planner{DB: db, Policy: policy, Threads: threads, Forge: writer, Self: credential.ActorLogin}
+}
+
+// externalReviewApplies reports whether a merge wait is one external review
+// planning acts on: a pull request the gate holds on unresolved threads.
+func externalReviewApplies(wait *mergeflow.Wait) bool {
+	return wait != nil && hasReason(wait.Reasons, mergegate.ReasonThreadsUnresolved)
+}
+
+type externalReviewSweeper interface {
+	SweepExternalReviewIntents(context.Context) (int64, error)
+}
+
+// sweepExternalReview records stranded external review intents uncertain
+// (store.SweepExternalReviewIntents) and logs a bounded line when it changed
+// any.
+func sweepExternalReview(ctx context.Context, db externalReviewSweeper) {
+	n, e := db.SweepExternalReviewIntents(ctx)
+	if e != nil {
+		metrics.Stop("release-manager", "external-review", "sweep")
+		log.Print("external review stopped safely: sweep")
+		return
+	}
+	if n > 0 {
+		log.Print("external review: swept stranded journal rows=" + strconv.FormatInt(n, 10))
+	}
+}
+
+func hasReason(reasons []string, want string) bool {
+	for _, r := range reasons {
+		if r == want {
+			return true
+		}
+	}
+	return false
+}
+
+// externalReviewLine is the bounded log line of one planning step: a fixed
+// state and counts only, never thread text.
+func externalReviewLine(pullRequest int, o externalreviewflow.Outcome) string {
+	state := "unknown"
+	for _, s := range externalreviewflow.States {
+		if s == o.State {
+			state = s
+		}
+	}
+	return "external review: " + state + " pull_request=" + strconv.Itoa(pullRequest) + " items=" + strconv.Itoa(o.Items) +
+		" not_applicable=" + strconv.Itoa(o.NotApplicable) + " replied=" + strconv.Itoa(o.Replied) + " uncertain=" + strconv.Itoa(o.Uncertain)
 }
 
 // sampleMergeWait records the latest waits the rotation holds. It does not

@@ -1,0 +1,355 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strconv"
+	"time"
+)
+
+// ErrExternalReview refuses an external review journal operation.
+var ErrExternalReview = errors.New("external review journal refused")
+
+var (
+	externalRoundID   = regexp.MustCompile(`^external-repair-[a-f0-9]{64}$`)
+	externalThreadID  = regexp.MustCompile(`^PRRT_[A-Za-z0-9_-]{1,96}$`)
+	externalReplyCode = regexp.MustCompile(`^[a-z][a-z-]{0,39}$`)
+)
+
+// ExternalReviewRound is one planned repair round (externalreview.Lineage
+// and its sanitized items, as JSON).
+type ExternalReviewRound struct {
+	ID, PublicationID             string
+	Round                         int
+	Lineage, Items                []byte
+	LineageSHA256, FeedbackSHA256 string
+	DeadlineAt                    time.Time
+}
+
+// ExternalReviewRoundRecord is a stored round with its state.
+type ExternalReviewRoundRecord struct {
+	ExternalReviewRound
+	State, ResultHead string
+}
+
+func (r ExternalReviewRound) valid() bool {
+	return externalRoundID.MatchString(r.ID) && publicationIDPattern.MatchString(r.PublicationID) && r.Round >= 1 && r.Round <= 3 &&
+		len(r.Lineage) >= 2 && len(r.Lineage) <= 4096 && len(r.Items) >= 2 && len(r.Items) <= 16384 &&
+		modelDigest.MatchString(r.LineageSHA256) && modelDigest.MatchString(r.FeedbackSHA256) && !r.DeadlineAt.IsZero()
+}
+
+// PlanExternalReviewRound records a planned round. The store refuses a second
+// open round of the publication, a repeated round number, and a deadline not
+// in the future (the database clock decides).
+func (db *DB) PlanExternalReviewRound(ctx context.Context, r ExternalReviewRound) error {
+	if !r.valid() {
+		return ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExternalReview
+	}
+	result, e := db.Pool.ExecContext(ctx, `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE $8::timestamptz > clock_timestamp()`, r.ID, r.PublicationID, r.Round, r.Lineage, r.LineageSHA256, r.Items, r.FeedbackSHA256, r.DeadlineAt)
+	if e != nil {
+		return ErrExternalReview
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return ErrExternalReview
+	}
+	return nil
+}
+
+// ExternalReviewRounds returns a publication's rounds in round order.
+func (db *DB) ExternalReviewRounds(ctx context.Context, publicationID string) ([]ExternalReviewRoundRecord, error) {
+	if !publicationIDPattern.MatchString(publicationID) {
+		return nil, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return nil, ErrExternalReview
+	}
+	rows, e := db.Pool.QueryContext(ctx, `SELECT id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,state,result_head
+ FROM external_review_rounds WHERE publication_id=$1 ORDER BY round LIMIT 4`, publicationID)
+	if e != nil {
+		return nil, observationError(e)
+	}
+	defer rows.Close()
+	out := []ExternalReviewRoundRecord{}
+	for rows.Next() {
+		var r ExternalReviewRoundRecord
+		if rows.Scan(&r.ID, &r.PublicationID, &r.Round, &r.Lineage, &r.LineageSHA256, &r.Items, &r.FeedbackSHA256, &r.DeadlineAt, &r.State, &r.ResultHead) != nil {
+			return nil, ErrExternalReview
+		}
+		out = append(out, r)
+	}
+	if rows.Err() != nil || len(out) > 3 {
+		return nil, ErrExternalReview
+	}
+	return out, nil
+}
+
+// ExpireExternalReviewRounds ends every planned round past its deadline. An
+// expired round still counts against the publication's budget.
+func (db *DB) ExpireExternalReviewRounds(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExternalReview
+	}
+	if _, e := db.Pool.ExecContext(ctx, `UPDATE external_review_rounds SET state='expired',finished_at=clock_timestamp()
+ WHERE state='planned' AND deadline_at<=clock_timestamp()`); e != nil {
+		return ErrExternalReview
+	}
+	return nil
+}
+
+// ExternalReviewReply is the journal key and content digest of one reply.
+type ExternalReviewReply struct {
+	PublicationID, ThreadID string
+	// Kind is "addressed" (with RoundID) or "not-applicable" (with Code).
+	Kind, Code, RoundID string
+	BodySHA256          string
+	Resolve             bool
+}
+
+func (r ExternalReviewReply) valid() bool {
+	if !publicationIDPattern.MatchString(r.PublicationID) || !externalThreadID.MatchString(r.ThreadID) || !modelDigest.MatchString(r.BodySHA256) {
+		return false
+	}
+	switch r.Kind {
+	case "addressed":
+		return externalRoundID.MatchString(r.RoundID) && r.Code == ""
+	case "not-applicable":
+		return r.RoundID == "" && externalReplyCode.MatchString(r.Code)
+	}
+	return false
+}
+
+// BeginExternalReviewReply records the intent to reply on a thread before the
+// forge call. It returns false, without error, when the thread already has a
+// reply row in any state: a thread is replied to at most once, and a reply
+// whose outcome is unknown is never sent again.
+func (db *DB) BeginExternalReviewReply(ctx context.Context, r ExternalReviewReply) (bool, error) {
+	if !r.valid() {
+		return false, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrExternalReview
+	}
+	var round any
+	if r.RoundID != "" {
+		round = r.RoundID
+	}
+	result, e := db.Pool.ExecContext(ctx, `INSERT INTO external_review_replies(publication_id,thread_id,kind,code,round_id,body_sha256,resolve)
+ VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (publication_id,thread_id) DO NOTHING`, r.PublicationID, r.ThreadID, r.Kind, r.Code, round, r.BodySHA256, r.Resolve)
+	if e != nil {
+		return false, ErrExternalReview
+	}
+	n, e := result.RowsAffected()
+	if e != nil {
+		return false, ErrExternalReview
+	}
+	return n == 1, nil
+}
+
+// FinishExternalReviewReply records a reply's outcome exactly once from
+// intent: "sent" after a confirmed forge reply, "uncertain" otherwise.
+func (db *DB) FinishExternalReviewReply(ctx context.Context, publicationID, threadID, state string) error {
+	return db.externalReplyStep(ctx, `UPDATE external_review_replies SET state=$3,finished_at=clock_timestamp()
+ WHERE publication_id=$1 AND thread_id=$2 AND state='intent'`, publicationID, threadID, state, "sent", "uncertain")
+}
+
+// BeginExternalReviewResolve records the intent to resolve a thread whose
+// reply was sent and that may be resolved: an addressed thread, or a
+// not-applicable one whose code is outdated (externalreview.Resolvable; the
+// table's constraint enforces the same set). It marks the row resolvable, so
+// a thread answered while resolution was off is resolved once the policy
+// allows it. It returns false when the thread is not resolvable, its reply
+// was not sent, or it already has a resolution row; a failed attempt leaves
+// no row change and is retried by the next step.
+func (db *DB) BeginExternalReviewResolve(ctx context.Context, publicationID, threadID string) (bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) || !externalThreadID.MatchString(threadID) {
+		return false, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrExternalReview
+	}
+	result, e := db.Pool.ExecContext(ctx, `UPDATE external_review_replies SET resolve=true,resolve_state='intent',resolve_started_at=clock_timestamp()
+ WHERE publication_id=$1 AND thread_id=$2 AND state='sent' AND resolve_state='none' AND (kind='addressed' OR code='outdated')`, publicationID, threadID)
+	if e != nil {
+		return false, ErrExternalReview
+	}
+	n, e := result.RowsAffected()
+	if e != nil {
+		return false, ErrExternalReview
+	}
+	return n == 1, nil
+}
+
+// FinishExternalReviewResolve records a resolution's outcome exactly once
+// from intent: "resolved" or "uncertain".
+func (db *DB) FinishExternalReviewResolve(ctx context.Context, publicationID, threadID, state string) error {
+	return db.externalReplyStep(ctx, `UPDATE external_review_replies SET resolve_state=$3
+ WHERE publication_id=$1 AND thread_id=$2 AND resolve_state='intent'`, publicationID, threadID, state, "resolved", "uncertain")
+}
+
+// ExternalReviewIntentAge is how long a reply or resolution may stay in
+// intent before SweepExternalReviewIntents records it uncertain. It is far
+// longer than one planning step (bounded to a minute, each write to
+// seconds), so the sweep never races a live write.
+const ExternalReviewIntentAge = 10 * time.Minute
+
+// SweepExternalReviewIntents records every reply or resolution left in
+// intent for longer than ExternalReviewIntentAge (a release manager killed
+// between the intent and its outcome, or a failed finish) as uncertain, and
+// expires planned rounds past their deadline. Uncertain is final: such a
+// reply is never sent again and such a resolution never retried, so the
+// sweep keeps at-most-once. It returns the rows it changed. Without it a
+// stranded intent would block every later configuration upgrade (the
+// upgrade fence refuses in-flight journal rows).
+func (db *DB) SweepExternalReviewIntents(ctx context.Context) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return 0, ErrExternalReview
+	}
+	age := strconv.Itoa(int(ExternalReviewIntentAge / time.Second))
+	var total int64
+	for _, query := range []string{
+		`UPDATE external_review_replies SET state='uncertain',finished_at=clock_timestamp()
+ WHERE state='intent' AND created_at<=clock_timestamp()-interval '` + age + ` seconds'`,
+		`UPDATE external_review_replies SET resolve_state='uncertain'
+ WHERE resolve_state='intent' AND resolve_started_at<=clock_timestamp()-interval '` + age + ` seconds'`,
+		`UPDATE external_review_rounds SET state='expired',finished_at=clock_timestamp()
+ WHERE state='planned' AND deadline_at<=clock_timestamp()`,
+	} {
+		result, e := db.Pool.ExecContext(ctx, query)
+		if e != nil {
+			return total, ErrExternalReview
+		}
+		n, e := result.RowsAffected()
+		if e != nil {
+			return total, ErrExternalReview
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// ExternalReviewPublicationLive reports whether the publication is still
+// the one an external review write may act for: published for the given
+// candidate, with no merge attempt queued, claimed, merged, or failed with
+// an outcome other than provably not sent. The write fence re-checks it
+// before every forge write.
+func (db *DB) ExternalReviewPublicationLive(ctx context.Context, publicationID, candidateID string) (bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) || candidateID == "" || len(candidateID) > 128 {
+		return false, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrExternalReview
+	}
+	var live bool
+	if e := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM published_records f JOIN publication_requests p ON p.id=f.publication_id
+ WHERE f.publication_id=$1 AND p.candidate_id=$2 AND p.state='published'
+  AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=f.publication_id
+   AND (m.state IN ('queued','claimed','merged') OR (m.state='failed' AND m.reason<>'`+MergeNotSent+`'))))`, publicationID, candidateID).Scan(&live); e != nil {
+		return false, observationError(e)
+	}
+	return live, nil
+}
+
+func (db *DB) externalReplyStep(ctx context.Context, query, publicationID, threadID, state string, allowed ...string) error {
+	ok := false
+	for _, a := range allowed {
+		ok = ok || state == a
+	}
+	if !ok || !publicationIDPattern.MatchString(publicationID) || !externalThreadID.MatchString(threadID) {
+		return ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExternalReview
+	}
+	result, e := db.Pool.ExecContext(ctx, query, publicationID, threadID, state)
+	if e != nil {
+		return ErrExternalReview
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return ErrExternalReview
+	}
+	return nil
+}
+
+// ExternalReviewSentReplies returns, per thread of a publication, the
+// replies ai-sdlc journaled as sent (state sent; an uncertain reply is not
+// counted, so an unconfirmed reply never vouches for a comment). Triage
+// accepts at most that many comments by ai-sdlc's own login on a thread.
+func (db *DB) ExternalReviewSentReplies(ctx context.Context, publicationID string) (map[string]int, error) {
+	if !publicationIDPattern.MatchString(publicationID) {
+		return nil, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return nil, ErrExternalReview
+	}
+	rows, e := db.Pool.QueryContext(ctx, `SELECT thread_id,count(*) FROM external_review_replies WHERE publication_id=$1 AND state='sent' GROUP BY thread_id LIMIT 101`, publicationID)
+	if e != nil {
+		return nil, observationError(e)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if rows.Scan(&id, &n) != nil {
+			return nil, ErrExternalReview
+		}
+		out[id] = n
+	}
+	if rows.Err() != nil || len(out) > 100 {
+		return nil, ErrExternalReview
+	}
+	return out, nil
+}
+
+// ExternalReviewReplied returns the threads of a publication that already have
+// a reply row (in any state).
+func (db *DB) ExternalReviewReplied(ctx context.Context, publicationID string) (map[string]bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) {
+		return nil, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return nil, ErrExternalReview
+	}
+	rows, e := db.Pool.QueryContext(ctx, `SELECT thread_id FROM external_review_replies WHERE publication_id=$1 LIMIT 101`, publicationID)
+	if e != nil {
+		return nil, observationError(e)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			return nil, ErrExternalReview
+		}
+		out[id] = true
+	}
+	if rows.Err() != nil || len(out) > 100 {
+		return nil, ErrExternalReview
+	}
+	return out, nil
+}

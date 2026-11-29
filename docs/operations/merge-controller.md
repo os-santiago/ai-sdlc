@@ -93,7 +93,7 @@ outside this set is dropped, and a gate with no known reason logs
 A pull request with more than 100 review threads cannot be fully observed: it
 waits in `merge-waiting-for-review-threads` with `unresolved_threads=unknown`.
 
-ai-sdlc cannot answer or resolve a review thread today. A third-party reviewer,
+ai-sdlc cannot answer or resolve a review thread today ([external review repair](external-review-repair.md) is designed for this and off by default). A third-party reviewer,
 for example CodeRabbit, that opens a thread on a published pull request
 therefore holds it in `merge-waiting-for-review-threads` until someone resolves
 the thread on the forge. Thanks to the [selection rotation](#selecting-a-publication),

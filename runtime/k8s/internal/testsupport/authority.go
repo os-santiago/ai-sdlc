@@ -4,7 +4,9 @@ package testsupport
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,8 +42,19 @@ func New(t *testing.T) Fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { admin.Close() })
+	managed, err := resetChangedMigrations(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := admin.Migrate(ctx); err != nil {
 		t.Fatal(err)
+	}
+	// Roles are cluster objects and survive the reset; their registry rows
+	// are restored so role provisioning still recognizes them as managed.
+	for component, role := range managed {
+		if _, err := admin.Pool.ExecContext(ctx, `INSERT INTO managed_component_roles(component,role_name) VALUES($1,$2) ON CONFLICT DO NOTHING`, component, role); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := admin.Pool.ExecContext(ctx, `TRUNCATE authorized_outbox,authorized_inbox,authorized_nonces,admissions,admission_heads,planning_heads,plans,work_items,attempts CASCADE`); err != nil {
 		t.Fatal(err)
@@ -119,3 +132,62 @@ func (f Fixture) Count(t *testing.T, query string) int {
 	}
 	return n
 }
+
+// resetChangedMigrations recreates the disposable database's public schema
+// when the embedded migration catalog differs from the one that built it.
+// Migrate records only file names, so without this a test run against a
+// reused database would keep the old schema after a migration file changed
+// (for example in a SQL mutation check) and test the wrong constraints. The
+// catalog digest is kept as the database comment; a database without it,
+// or with another one, is rebuilt from scratch. It returns the managed role
+// registry (component to role) it dropped, for the caller to restore after
+// migrating.
+func resetChangedMigrations(ctx context.Context, admin *store.DB) (map[string]string, error) {
+	catalog, err := store.MigrationCatalog()
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(catalog)
+	digest := "ai-sdlc-test-migrations:" + authority.Digest(raw)
+	var name string
+	var current, applied, registry sql.NullString
+	if err := admin.Pool.QueryRowContext(ctx, `SELECT datname,shobj_description(oid,'pg_database'),to_regclass('public.schema_migrations')::text,to_regclass('public.managed_component_roles')::text FROM pg_database WHERE datname=current_database()`).Scan(&name, &current, &applied, &registry); err != nil {
+		return nil, err
+	}
+	if current.String == digest {
+		return nil, nil
+	}
+	if !disposableDatabase(name) {
+		return nil, errors.New("refusing to reset a database whose name does not mark it disposable (it must contain \"test\")")
+	}
+	managed := map[string]string{}
+	if registry.Valid {
+		rows, err := admin.Pool.QueryContext(ctx, `SELECT component,role_name FROM public.managed_component_roles`)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var component, role string
+			if err := rows.Scan(&component, &role); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			managed[component] = role
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if applied.Valid {
+		if _, err := admin.Pool.ExecContext(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT USAGE ON SCHEMA public TO PUBLIC`); err != nil {
+			return nil, err
+		}
+	}
+	_, err = admin.Pool.ExecContext(ctx, `DO $$BEGIN EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), '`+digest+`'); END$$`)
+	return managed, err
+}
+
+// disposableDatabase reports whether a database name marks it as a test
+// fixture the schema reset may drop: it must contain "test".
+func disposableDatabase(name string) bool { return strings.Contains(strings.ToLower(name), "test") }

@@ -68,6 +68,15 @@ func verifyCapturedFixture(t *testing.T, f *fixture, component *bootstrap.Compon
 	if os.WriteFile(path, raw, 0600) != nil {
 		t.Fatal("fixture control")
 	}
+	// The intake poller keeps observing the issue in production (every
+	// PollSeconds); the fixture refreshes its observation and cursor before
+	// the verifier and publication stages, as the poller would, so a slow
+	// runner cannot age the evidence past its bound (2 x PollSeconds) in the
+	// middle of the fixture, which stopped publication at its verification
+	// re-check.
+	if _, err := f.Admin.Pool.Exec(`UPDATE intake_observations SET observed_at=clock_timestamp(); UPDATE intake_cursors SET watermark=clock_timestamp()`); err != nil {
+		t.Fatal("refresh intake observation", err)
+	}
 	runCtx, cancel := context.WithTimeout(ctx, 210*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, driver, "-test.run", "^TestRealVerificationFlowFixture$", "-test.v")

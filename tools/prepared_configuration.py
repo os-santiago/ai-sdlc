@@ -365,9 +365,13 @@ def install_prepared(args,state,binaries,provider,execution_values):
     # administrator-supplied Secret present at begin() is an original
     # credential whose custody check_secrets() keeps unchanged throughout.
     candidate_install.apply_source_credential(execution,kubectl,cluster_uid,args.repository,installer=config)
-    execution['publication']['credentialRevision']=install.configure_publication_client(kubectl,cluster_uid,args.repository,args.github_auth,installer=config)
+    execution['publication']['credentialRevision']=install.configure_publication_client(kubectl,cluster_uid,args.repository,args.github_auth,installer=config,
+        external_review=bool(getattr(args,'external_review_repair',None)))
     config.guard()
     execution['merge']['configJSON']=json.dumps(github_merge_install.reconcile(state,args.repository),sort_keys=True)
+    if getattr(args,'external_review_repair',None):
+        execution['merge']['externalReviewJSON']=json.dumps(install.external_review_policy(args.external_review_actor,
+            args.external_review_resolve_not_applicable),sort_keys=True)
     config.guard()
     offline_runtime.install(kubectl,provider,binaries['kind'],args.cluster,cluster_uid,
         Path.home()/'.cache/ai-sdlc/tools',lock['image']['repository']+'@'+lock['components']['worker']['digest'])

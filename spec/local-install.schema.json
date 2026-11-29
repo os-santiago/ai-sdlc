@@ -82,6 +82,25 @@
       "type": "boolean",
       "description": "Allow at most one repair from original unused generation capacity; disabled by default."
     },
+    "externalReviewActors": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\\[bot\\])?$"
+      },
+      "description": "Reviewer logins whose review threads external review repair may address; requires externalReviewRepair."
+    },
+    "externalReviewResolveNotApplicable": {
+      "type": "boolean",
+      "description": "Also resolve a listed reviewer's thread answered as outdated; no other thread, and no thread by a login outside externalReviewActors, is ever resolved as not applicable. Default false. Requires externalReviewRepair."
+    },
+    "externalReviewRepair": {
+      "type": "boolean",
+      "description": "Verify the publication credential for external review repair (reply to and resolve third-party review threads); disabled by default. Requires publication, merge and independent review."
+    },
     "generationSeconds": {
       "type": "integer",
       "minimum": 600,
@@ -300,6 +319,63 @@
           },
           "profile": {
             "const": "verification"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "externalReviewRepair"
+        ],
+        "properties": {
+          "externalReviewRepair": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "publication",
+          "merge",
+          "independentReview",
+          "externalReviewActors"
+        ],
+        "properties": {
+          "publication": {
+            "const": true
+          },
+          "merge": {
+            "const": true
+          },
+          "independentReview": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "externalReviewActors"
+            ]
+          },
+          {
+            "required": [
+              "externalReviewResolveNotApplicable"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "externalReviewRepair"
+        ],
+        "properties": {
+          "externalReviewRepair": {
+            "const": true
           }
         }
       }

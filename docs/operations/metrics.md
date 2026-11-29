@@ -102,6 +102,15 @@ line names:
   `merge-stopped stage=gate-changed-checks` (`mergeflow.DiagnosticStage`; see
   the [merge controller](merge-controller.md#stopping-before-the-send)).
 
+- release manager `external-review`, with merge enabled: `sweep` (the
+  journal sweep of stranded intents failed; it runs whatever the policy says)
+  and `policy` (an installed policy file is invalid, so whether the feature
+  is enabled is unknown; counted for a pull request waiting on review
+  threads; an absent file is the disabled default and counts nothing). Only
+  when external review repair is enabled: `configuration` (the credential,
+  manifest scope or clients are unavailable) or `unclassified` (see
+  [external review repair](external-review-repair.md)).
+
 Model stages embed `modelbroker.SafeFailureStage`. The other loops log no
 diagnostic and use `stage="unclassified"`. They are: verifier
 `publication-handoff` and `repair-handoff`; provenance verifier `provenance`

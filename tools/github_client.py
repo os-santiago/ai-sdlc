@@ -31,7 +31,8 @@ def from_gh():
     return token
 
 
-def request(token, path):
+def request(token, path, headers=False):
+    """GET path; with headers=True also return the response headers."""
     opener = urllib.request.build_opener(NoRedirect())
     req = urllib.request.Request('https://api.github.com' + path, headers={
         'Authorization': 'Bearer ' + token,
@@ -41,12 +42,13 @@ def request(token, path):
     try:
         with opener.open(req, timeout=20) as response:
             raw = response.read(1024 * 1024 + 1)
+            received = {key.lower(): value for key, value in response.headers.items()}
         if len(raw) > 1024 * 1024:
             raise ValueError('response size')
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError('response shape')
-        return value
+        return (value, received) if headers else value
     except (OSError, ValueError):
         # API bodies, redirects and credentials never enter diagnostic output.
         raise ValueError('GitHub client validation failed; check authentication and repository access') from None
@@ -70,7 +72,47 @@ def inspect(token, repository):
             'actorLogin': account['login'], 'token': token}
 
 
-def configure(installer, kubectl, cluster_uid, repository, refresh=False, name='ai-sdlc-github-client'):
+PULL_REQUEST_WRITE_REFUSED = ('External review repair needs a publication credential verified to write pull request '
+                              'comments and resolve review threads: a gh OAuth or classic token with the repo scope '
+                              '(public_repo for a public repository) and write access to the repository')
+
+
+def verify_pull_request_write(token, repository):
+    """Verify pull_requests write (reply to and resolve review threads).
+
+    GitHub reports the granted OAuth scopes of gh and classic tokens in
+    X-OAuth-Scopes. A credential that reports none (for example a
+    fine-grained token) cannot be verified and is refused rather than
+    assumed to have the permission.
+    """
+    validate_token(token)
+    repo, headers = request(token, '/repos/' + repository, headers=True)
+    scopes = headers.get('x-oauth-scopes')
+    if not isinstance(scopes, str):
+        raise ValueError(PULL_REQUEST_WRITE_REFUSED)
+    granted = {scope.strip() for scope in scopes.split(',') if scope.strip()}
+    scoped = 'repo' in granted or (repo.get('private') is False and 'public_repo' in granted)
+    if (not scoped or repo.get('full_name', '').lower() != repository.lower()
+            or repo.get('permissions', {}).get('push') is not True or repo.get('archived') is not False):
+        raise ValueError(PULL_REQUEST_WRITE_REFUSED)
+    return True
+
+
+def configure(installer, kubectl, cluster_uid, repository, refresh=False, name='ai-sdlc-github-client',
+              pull_request_write=False):
+    """Import or revalidate the credential. pull_request_write, set only when
+    external review repair is enabled, also verifies pull_requests write."""
+    status = _configure(installer, kubectl, cluster_uid, repository, refresh, name)
+    if pull_request_write:
+        if name != 'ai-sdlc-publication-client':
+            raise ValueError('Only the publication credential replies to review threads')
+        stored = json.loads(installer.owned_secret(kubectl, name, cluster_uid)['credential.json'])
+        verify_pull_request_write(stored['token'], repository)
+        status['pullRequestWriteVerified'] = True
+    return status
+
+
+def _configure(installer, kubectl, cluster_uid, repository, refresh=False, name='ai-sdlc-github-client'):
     if name not in ('ai-sdlc-github-client', 'ai-sdlc-publication-client'):
         raise ValueError('Unsupported GitHub credential destination')
     current = installer.owned_secret(kubectl, name, cluster_uid)

@@ -128,6 +128,15 @@ func TestRotationParkBackoff(t *testing.T) {
 	if got := r.entries[pub("a")].parkedUntil.Sub(now); got != ParkFirst {
 		t.Fatal("backoff survived a reopen", got)
 	}
+	// The backoff count does not carry across park reasons.
+	for range 3 {
+		r.observed(pub("c"), ParkClosed, true, nil)
+	}
+	r.observed(pub("c"), ParkMergedOutside, true, nil)
+	if got := r.entries[pub("c")].parkedUntil.Sub(now); got != ParkFirst {
+		t.Fatal("backoff carried across park reasons", got)
+	}
+	r.observed(pub("c"), "", true, nil)
 	r.observed(pub("b"), ParkMergedOutside, true, nil)
 	if w := r.Waits(); w.Parked[ParkClosed] != 1 || w.Parked[ParkMergedOutside] != 1 {
 		t.Fatal("parked counts", w.Parked)

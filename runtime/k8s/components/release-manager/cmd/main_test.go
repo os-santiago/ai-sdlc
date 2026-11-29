@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 
@@ -107,5 +112,145 @@ func TestMergeStateLineNamesTheBlockers(t *testing.T) {
 	sampleMergeWait(mergeflow.WaitSummary{Reasons: map[string]int{}})
 	if v, _ := metrics.Default.Sample("ai_sdlc_merge_waiting", "review-threads-unresolved"); v != 0 {
 		t.Fatal("a finished wait kept its blocker", v)
+	}
+}
+
+// The external review policy file is optional: absent means the disabled
+// default; anything unreadable or invalid refuses rather than enabling.
+func TestExternalReviewPolicyLoadAndLine(t *testing.T) {
+	dir := t.TempDir()
+	if c, e := loadExternalReviewPolicy(dir + "/absent.json"); e != nil || c.Enabled {
+		t.Fatal("absent policy", c, e)
+	}
+	path := dir + "/policy.json"
+	if e := os.WriteFile(path, []byte(`{"version":"ai-sdlc.external-review/v1","enabled":true,"actors":["coderabbitai"],"maxThreads":5,"maxRounds":1,"deadlineSeconds":2700,"resolveNotApplicable":false}`), 0o600); e != nil {
+		t.Fatal(e)
+	}
+	if c, e := loadExternalReviewPolicy(path); e != nil || !c.Enabled {
+		t.Fatal("installed policy", c, e)
+	}
+	for _, bad := range []string{`{"enabled":true}`, strings.Repeat(" ", 5000), "not json"} {
+		if e := os.WriteFile(path, []byte(bad), 0o600); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := loadExternalReviewPolicy(path); e == nil {
+			t.Fatal("invalid policy accepted", bad)
+		}
+	}
+	got := externalReviewLine(11, externalreviewflow.Outcome{State: "plan-ready", Items: 1, NotApplicable: 2, Replied: 1})
+	if got != "external review: plan-ready pull_request=11 items=1 not_applicable=2 replied=1 uncertain=0" {
+		t.Fatal(got)
+	}
+	if got := externalReviewLine(11, externalreviewflow.Outcome{State: "free text from somewhere"}); !strings.HasPrefix(got, "external review: unknown ") {
+		t.Fatal("unbounded state echoed", got)
+	}
+	if !hasReason([]string{"native-merge-not-ready", "review-threads-unresolved"}, "review-threads-unresolved") || hasReason(nil, "x") {
+		t.Fatal("hasReason")
+	}
+}
+
+// External review planning acts only on a wait the gate holds on unresolved
+// threads: never on a missing wait or one that waits for anything else.
+func TestExternalReviewAppliesOnlyToThreadWaits(t *testing.T) {
+	if externalReviewApplies(nil) {
+		t.Fatal("nil wait")
+	}
+	for _, reasons := range [][]string{nil, {}, {"checks-not-passed"}, {"native-merge-not-ready", "review-changes-requested"}} {
+		if externalReviewApplies(&mergeflow.Wait{Reasons: reasons}) || hasReason(reasons, "review-threads-unresolved") {
+			t.Error("wait without threads applies", reasons)
+		}
+	}
+	if !externalReviewApplies(&mergeflow.Wait{Reasons: []string{"checks-not-passed", "review-threads-unresolved"}}) {
+		t.Fatal("thread wait skipped")
+	}
+}
+
+type fakeSweeper struct {
+	n     int64
+	err   error
+	calls int
+}
+
+func (f *fakeSweeper) SweepExternalReviewIntents(context.Context) (int64, error) {
+	f.calls++
+	return f.n, f.err
+}
+
+// The sweep runs each merge tick; a failure is counted as a stop of the
+// external-review loop and never panics or blocks the merge loop.
+func TestSweepExternalReviewCountsFailures(t *testing.T) {
+	ok := &fakeSweeper{n: 2}
+	sweepExternalReview(context.Background(), ok)
+	if ok.calls != 1 {
+		t.Fatal("sweep not called")
+	}
+	before, _ := metrics.Default.Sample("ai_sdlc_stops_total", "release-manager", "external-review", "sweep")
+	sweepExternalReview(context.Background(), &fakeSweeper{err: errors.New("down")})
+	if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "release-manager", "external-review", "sweep"); after != before+1 {
+		t.Fatal("sweep failure not counted", before, after)
+	}
+}
+
+// Wiring: every merge tick sweeps the journal before polling, and passes the
+// polled wait to external review, also when the poll reports none.
+func TestMergeTickSweepsThenReviewsThePolledWait(t *testing.T) {
+	sweeper := &fakeSweeper{}
+	order := []string{}
+	want := &mergeflow.Wait{Reasons: []string{"review-threads-unresolved"}}
+	var got *mergeflow.Wait
+	mergeTick(context.Background(), sweeper, func(context.Context) *mergeflow.Wait {
+		if sweeper.calls != 1 {
+			t.Fatal("polled before the sweep")
+		}
+		order = append(order, "poll")
+		return want
+	}, func(_ context.Context, w *mergeflow.Wait) { order = append(order, "review"); got = w })
+	if sweeper.calls != 1 || strings.Join(order, ",") != "poll,review" || got != want {
+		t.Fatal("tick", sweeper.calls, order)
+	}
+	mergeTick(context.Background(), sweeper, func(context.Context) *mergeflow.Wait { return nil }, func(context.Context, *mergeflow.Wait) {})
+	if sweeper.calls != 2 {
+		t.Fatal("sweep skipped without a wait")
+	}
+}
+
+// Wiring: the external review gate reads the policy only for a wait on
+// unresolved threads, runs the step only when the policy is enabled, and
+// stops safely on an invalid policy.
+func TestExternalReviewGateRunsOnlyForEnabledThreadWaits(t *testing.T) {
+	enabled := externalreview.Default()
+	enabled.Enabled, enabled.Actors = true, []string{"coderabbitai"}
+	thread := &mergeflow.Wait{Reasons: []string{"checks-not-passed", "review-threads-unresolved"}}
+	for name, c := range map[string]struct {
+		wait        *mergeflow.Wait
+		cfg         externalreview.Config
+		err         error
+		reads, runs int
+	}{
+		"nil wait":    {nil, enabled, nil, 0, 0},
+		"checks wait": {&mergeflow.Wait{Reasons: []string{"checks-not-passed"}}, enabled, nil, 0, 0},
+		"thread wait": {thread, enabled, nil, 1, 1},
+		"disabled":    {thread, externalreview.Default(), nil, 1, 0},
+		"invalid":     {thread, externalreview.Config{}, errors.New("invalid"), 1, 0},
+	} {
+		reads, runs := 0, 0
+		externalReviewGate(context.Background(), c.wait, func() (externalreview.Config, error) { reads++; return c.cfg, c.err },
+			func(_ context.Context, w *mergeflow.Wait) {
+				runs++
+				if w != c.wait {
+					t.Error(name, "other wait")
+				}
+			})
+		if reads != c.reads || runs != c.runs {
+			t.Errorf("%s: reads=%d runs=%d", name, reads, runs)
+		}
+	}
+}
+
+// Wiring: the planner's self login is the publication credential's.
+func TestExternalReviewPlannerUsesTheCredentialLogin(t *testing.T) {
+	p := externalReviewPlanner(nil, nil, nil, nil, forge.Credential{ActorLogin: "publisher-bot"})
+	if p.Self != "publisher-bot" {
+		t.Fatal("self", p.Self)
 	}
 }
