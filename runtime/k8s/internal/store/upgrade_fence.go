@@ -110,6 +110,9 @@ var ToolJournalMigrations = []string{"0042_generator_tool_calls.sql"}
 //   - the columns 0044 adds to external_review_rounds default to "not handed
 //     off, no result", which every existing round is: no earlier release
 //     derives or pushes a round;
+//   - the comment ID 0044 adds to external_review_replies defaults to none,
+//     so an existing reply vouches for no comment (a thread with ai-sdlc's
+//     earlier reply is then treated as a person's, the safe direction);
 //   - the publication effect kind check is widened by "republish", a kind no
 //     earlier release writes;
 //   - on a source that has them, a child allowance still reserved or active

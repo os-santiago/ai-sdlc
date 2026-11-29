@@ -148,18 +148,18 @@ func TestReplyAndResolveAreBounded(t *testing.T) {
 	f := &fakeForge{resolved: true}
 	w := f.writer(t)
 	body, _ := AddressedReply(commit)
-	if e := w.Reply(ctx, allow, "PRRT_x", body); e != nil {
-		t.Fatal("reply", e)
+	if id, e := w.Reply(ctx, allow, "PRRT_x", body); e != nil || id != "PRRC_x" {
+		t.Fatal("reply", id, e)
 	}
 	if e := w.Resolve(ctx, allow, "PRRT_x"); e != nil {
 		t.Fatal("resolve", e)
 	}
 	for _, bad := range []string{"anything the model wrote", "ai-sdlc: not applied automatically: ok."} {
-		if e := w.Reply(ctx, allow, "PRRT_x", bad); e != ErrForge {
+		if _, e := w.Reply(ctx, allow, "PRRT_x", bad); e != ErrForge {
 			t.Error("free reply accepted", bad)
 		}
 	}
-	if e := w.Reply(ctx, allow, "PRRT_x\"){x}", body); e != ErrForge {
+	if _, e := w.Reply(ctx, allow, "PRRT_x\"){x}", body); e != ErrForge {
 		t.Fatal("malformed thread accepted")
 	}
 	if got := f.methods(); got != "POST,POST" {
@@ -177,5 +177,14 @@ func TestReplyAndResolveAreBounded(t *testing.T) {
 	}
 	if strings.Contains(replyMutation+resolveMutation, "delete") || strings.Contains(replyMutation+resolveMutation, "update") {
 		t.Fatal("mutation scope widened")
+	}
+}
+
+// Only a well-formed comment node ID is journaled for a sent reply.
+func TestValidCommentID(t *testing.T) {
+	for id, want := range map[string]bool{"PRRC_kwDOAbc123": true, "MDI0OlB1bGxSZXF1ZXN0UmV2aWV3Q29tbWVudDE=": true, "": false, "PRRC x": false, strings.Repeat("a", 201): false, "PRRC_\"}": false} {
+		if ValidCommentID(id) != want {
+			t.Error(id, want)
+		}
 	}
 }

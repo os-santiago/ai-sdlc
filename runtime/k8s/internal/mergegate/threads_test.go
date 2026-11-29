@@ -86,7 +86,8 @@ func TestUnresolvedThreadsReadsBoundedThreadContent(t *testing.T) {
 	if e != nil || len(got) != 1 {
 		t.Fatal(got, e)
 	}
-	want := externalreview.Thread{ID: "PRRT_open", CommentID: 11, Author: "coderabbitai", Path: "src/A.java", Line: 66, Body: "<!-- x --> vacuous assertion", Comments: 1, Authors: []string{"coderabbitai"}}
+	want := externalreview.Thread{ID: "PRRT_open", CommentID: 11, Author: "coderabbitai", Path: "src/A.java", Line: 66, Body: "<!-- x --> vacuous assertion", Comments: 1, Authors: []string{"coderabbitai"},
+		CommentIDs: []string{"PRRC_11"}, Edited: []bool{false}}
 	if !reflect.DeepEqual(got[0], want) {
 		t.Fatal("thread", got[0])
 	}
@@ -130,12 +131,13 @@ func TestUnresolvedThreadsReadsEveryCommentAuthor(t *testing.T) {
 	c, _ := threadsAPI(t, func(p, _ map[string]any) {
 		threadNodes(p)[0]["comments"] = map[string]any{"totalCount": 3, "nodes": []map[string]any{
 			{"id": "PRRC_11", "databaseId": 11, "author": map[string]string{"login": "coderabbitai"}},
-			{"id": "PRRC_21", "databaseId": 21, "author": map[string]string{"login": "maintainer"}},
-			{"id": "PRRC_22", "databaseId": 22, "author": nil},
+			{"id": "PRRC_21", "databaseId": 21, "author": map[string]string{"login": "maintainer"}, "lastEditedAt": "2026-11-28T10:00:00Z"},
+			{"id": "PRRC_22", "databaseId": 22, "author": nil, "lastEditedAt": nil},
 		}}
 	})
 	got, e := c.UnresolvedThreads(context.Background(), fixtureExpected())
-	if e != nil || len(got) != 1 || got[0].Comments != 3 || !reflect.DeepEqual(got[0].Authors, []string{"coderabbitai", "maintainer", ""}) || got[0].Author != "coderabbitai" {
+	if e != nil || len(got) != 1 || got[0].Comments != 3 || !reflect.DeepEqual(got[0].Authors, []string{"coderabbitai", "maintainer", ""}) || got[0].Author != "coderabbitai" ||
+		!reflect.DeepEqual(got[0].CommentIDs, []string{"PRRC_11", "PRRC_21", "PRRC_22"}) || !reflect.DeepEqual(got[0].Edited, []bool{false, true, false}) {
 		t.Fatal("authors", got, e)
 	}
 	// More comments than the bound: the first MaxThreadComments are read and
@@ -269,10 +271,12 @@ func TestThreadParticipantsRereadsOneThread(t *testing.T) {
 	base := func() map[string]any {
 		return map[string]any{"id": "PRRT_open", "isResolved": false,
 			"pullRequest": map[string]any{"number": 42, "headRefOid": expected.HeadSHA, "repository": map[string]any{"nameWithOwner": repository}},
-			"comments":    map[string]any{"totalCount": 3, "nodes": []any{map[string]any{"author": map[string]any{"login": "coderabbitai"}}, map[string]any{"author": map[string]any{"login": "maintainer"}}, map[string]any{"author": nil}}}}
+			"comments": map[string]any{"totalCount": 3, "nodes": []any{map[string]any{"id": "PRRC_1", "author": map[string]any{"login": "coderabbitai"}},
+				map[string]any{"id": "PRRC_2", "author": map[string]any{"login": "maintainer"}, "lastEditedAt": "2026-11-28T10:00:00Z"}, map[string]any{"id": "PRRC_3", "author": nil}}}}
 	}
 	th, resolved, e := participantsAPI(t, base).ThreadParticipants(context.Background(), expected, "PRRT_open")
-	if e != nil || resolved || th.ID != "PRRT_open" || th.Author != "coderabbitai" || th.Comments != 3 || !reflect.DeepEqual(th.Authors, []string{"coderabbitai", "maintainer", ""}) {
+	if e != nil || resolved || th.ID != "PRRT_open" || th.Author != "coderabbitai" || th.Comments != 3 || !reflect.DeepEqual(th.Authors, []string{"coderabbitai", "maintainer", ""}) ||
+		!reflect.DeepEqual(th.CommentIDs, []string{"PRRC_1", "PRRC_2", "PRRC_3"}) || !reflect.DeepEqual(th.Edited, []bool{false, true, false}) {
 		t.Fatal("participants", th, resolved, e)
 	}
 	if _, resolved, e = participantsAPI(t, func() map[string]any { n := base(); n["isResolved"] = true; return n }).ThreadParticipants(context.Background(), expected, "PRRT_open"); e != nil || !resolved {

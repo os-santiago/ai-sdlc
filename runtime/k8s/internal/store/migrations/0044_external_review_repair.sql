@@ -90,3 +90,11 @@ REVOKE ALL ON external_repair_executions, external_repair_model_budgets FROM PUB
 ALTER TABLE publication_effects DROP CONSTRAINT publication_effects_kind_check;
 ALTER TABLE publication_effects ADD CONSTRAINT publication_effects_kind_check
     CHECK (kind IN ('tree','commit','branch','pull-request','republish'));
+
+-- A sent reply records the node ID of the comment it posted. Only that
+-- comment, unedited, is ever taken as ai-sdlc's own: the publication login
+-- can be a person's account, who could post, edit or replace comments under
+-- it. Existing rows keep no ID, so they vouch for no comment.
+ALTER TABLE external_review_replies
+    ADD COLUMN comment_id text CHECK (comment_id ~ '^[A-Za-z0-9_=-]{1,200}$'),
+    ADD CONSTRAINT external_review_replies_comment_sent CHECK (comment_id IS NULL OR state = 'sent');

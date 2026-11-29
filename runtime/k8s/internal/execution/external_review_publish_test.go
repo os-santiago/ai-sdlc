@@ -467,8 +467,8 @@ func pushedRound(t *testing.T, f execution.PublishedMergeTestFixture, planner *e
 // The participant rule is applied on the step's read and again right before
 // the reply and right before the resolution, so a reply that arrives during
 // the round, or between ai-sdlc's reply and its resolution, is honored too.
-// ai-sdlc's own login counts only up to its journaled sent replies (in
-// gh-cli mode it is the maintainer's account).
+// ai-sdlc's own login counts only for its journaled sent replies, by comment
+// ID and unedited (in gh-cli mode it is the maintainer's account).
 func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
 	bot := externalreview.Thread{ID: "PRRT_bot", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous."}
 	for name, c := range map[string]struct {
@@ -476,18 +476,20 @@ func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
 		joined          []string // the per-write re-read, when it differs
 		joinAfterReply  bool     // the re-read changes only once ai-sdlc replied
 		joinBeforeFence bool     // the change lands between the pre-check and the write fence
+		editOwnReply    bool     // the account owner edits ai-sdlc's reply after it was sent
 		replies         int
 		resolves        int
 		state, resolve  string // journal, "" for no row
 	}{
-		"bot only":                       {[]string{"coderabbitai"}, nil, false, false, 1, 1, "sent", "resolved"},
-		"maintainer replied before":      {[]string{"coderabbitai", "maintainer"}, nil, false, false, 0, 0, "", ""},
-		"maintainer replied mid-round":   {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, false, 0, 0, "", ""},
-		"maintainer replied in the race": {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, true, 0, 0, "uncertain", "none"},
-		"maintainer replied after reply": {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, true, false, 1, 0, "sent", "none"},
-		"own login without a journal":    {[]string{"coderabbitai", "ai-sdlc-bot"}, nil, false, false, 0, 0, "", ""},
-		"own login after its reply":      {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot"}, true, false, 1, 1, "sent", "resolved"},
-		"own login twice after reply":    {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, true, false, 1, 0, "sent", "none"},
+		"bot only":                       {[]string{"coderabbitai"}, nil, false, false, false, 1, 1, "sent", "resolved"},
+		"maintainer replied before":      {[]string{"coderabbitai", "maintainer"}, nil, false, false, false, 0, 0, "", ""},
+		"maintainer replied mid-round":   {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, false, false, 0, 0, "", ""},
+		"maintainer replied in the race": {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, true, false, 0, 0, "uncertain", "none"},
+		"maintainer replied after reply": {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, true, false, false, 1, 0, "sent", "none"},
+		"own login without a journal":    {[]string{"coderabbitai", "ai-sdlc-bot"}, nil, false, false, false, 0, 0, "", ""},
+		"own login after its reply":      {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot"}, true, false, false, 1, 1, "sent", "resolved"},
+		"own login twice after reply":    {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, true, false, false, 1, 0, "sent", "none"},
+		"own reply edited after reply":   {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot"}, true, false, true, 1, 0, "sent", "none"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := enabledPolicy()
@@ -496,7 +498,12 @@ func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
 			th := bot
 			th.Comments, th.Authors = len(c.authors), c.authors
 			threads.threads = []externalreview.Thread{th}
-			join := func() { threads.joined = map[string][]string{bot.ID: c.joined} }
+			join := func() {
+				threads.joined = map[string][]string{bot.ID: c.joined}
+				if c.editOwnReply {
+					threads.edited = map[string]bool{bot.ID: true}
+				}
+			}
 			switch {
 			case c.joined != nil && c.joinAfterReply:
 				forge.afterReply = join

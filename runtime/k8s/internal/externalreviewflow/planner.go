@@ -47,8 +47,9 @@ type Threads interface {
 }
 
 // Forge writes template replies and resolutions (externalreview.Writer).
+// Reply returns the posted comment's node ID.
 type Forge interface {
-	Reply(context.Context, externalreview.WriteFence, string, string) error
+	Reply(context.Context, externalreview.WriteFence, string, string) (string, error)
 	Resolve(context.Context, externalreview.WriteFence, string) error
 }
 
@@ -340,12 +341,9 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 		wrote := false
 		if created {
 			wrote = true
-			state := "sent"
-			if p.Forge.Reply(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread, body) != nil {
-				state = "uncertain"
-			}
+			state, comment := sentReply(p.Forge.Reply(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread, body))
 			if p.finish(func(c context.Context) error {
-				return p.DB.FinishExternalReviewReply(c, s.PublicationID, t.Thread, state)
+				return p.DB.FinishExternalReviewReply(c, s.PublicationID, t.Thread, state, comment)
 			}) != nil {
 				return ErrPlanner
 			}
@@ -381,6 +379,16 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 		}
 	}
 	return nil
+}
+
+// sentReply maps a forge reply's result to its journal outcome: "sent" with
+// the posted comment's ID, or "uncertain" with none (a failed reply, or one
+// whose answer named no well-formed comment).
+func sentReply(comment string, e error) (string, string) {
+	if e != nil || !externalreview.ValidCommentID(comment) {
+		return "uncertain", ""
+	}
+	return "sent", comment
 }
 
 // finish records an outcome with its own short deadline, so a cancelled step

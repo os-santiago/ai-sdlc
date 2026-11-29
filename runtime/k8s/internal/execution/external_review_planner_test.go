@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ type plannerThreads struct {
 	joined map[string][]string
 	// participantReads counts ThreadParticipants calls.
 	participantReads int
+	// edited marks ai-sdlc's own comments on a thread edited.
+	edited map[string]bool
 }
 
 // ThreadParticipants re-reads one thread as the forge would right before a
@@ -32,14 +35,11 @@ type plannerThreads struct {
 func (p *plannerThreads) ThreadParticipants(_ context.Context, _ mergegate.Expected, id string) (externalreview.Thread, bool, error) {
 	p.participantReads++
 	if authors, ok := p.joined[id]; ok {
-		return externalreview.Thread{ID: id, Author: authors[0], Comments: len(authors), Authors: authors}, false, nil
+		return p.comments(externalreview.Thread{ID: id, Author: authors[0], Comments: len(authors), Authors: authors}), false, nil
 	}
 	for _, t := range p.threads {
 		if t.ID == id {
-			if t.Authors == nil {
-				t.Comments, t.Authors = 1, []string{t.Author}
-			}
-			return t, false, nil
+			return p.comments(t), false, nil
 		}
 	}
 	return externalreview.Thread{}, true, nil
@@ -49,12 +49,35 @@ func (p *plannerThreads) UnresolvedThreads(context.Context, mergegate.Expected) 
 	p.calls++
 	out := append([]externalreview.Thread{}, p.threads...)
 	for i := range out {
-		if out[i].Authors == nil {
-			out[i].Comments, out[i].Authors = 1, []string{out[i].Author}
-		}
+		out[i] = p.comments(out[i])
 	}
 	return out, nil
 }
+
+// comments fills a fake thread's comments as the forge reports them: one by
+// its author unless Authors is set; the first comment by ai-sdlc's own login
+// (ai-sdlc-bot) has the ID plannerForge.Reply returns for the thread, any
+// other a fixed one of its own; edited marks that first own comment edited.
+func (p *plannerThreads) comments(t externalreview.Thread) externalreview.Thread {
+	if t.Authors == nil {
+		t.Comments, t.Authors = 1, []string{t.Author}
+	}
+	t.CommentIDs, t.Edited = make([]string, len(t.Authors)), make([]bool, len(t.Authors))
+	own := false
+	for i, a := range t.Authors {
+		t.CommentIDs[i] = fmt.Sprintf("PRRC_%s_%d", t.ID, i)
+		if a == "ai-sdlc-bot" && !own {
+			// Only the first comment by the login can be ai-sdlc's reply;
+			// any later one is another comment, with its own ID.
+			own = true
+			t.CommentIDs[i], t.Edited[i] = replyComment(t.ID), p.edited[t.ID]
+		}
+	}
+	return t
+}
+
+// replyComment is the comment ID plannerForge.Reply returns for a thread.
+func replyComment(thread string) string { return "PRRC_reply_" + thread }
 
 func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
 	p.currents++
@@ -72,24 +95,24 @@ type plannerForge struct {
 	afterReply func()
 }
 
-func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFence, thread, body string) error {
+func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFence, thread, body string) (string, error) {
 	if f.beforeReply != nil {
 		f.beforeReply()
 	}
 	if fence(ctx) != nil {
-		return errors.New("fenced")
+		return "", errors.New("fenced")
 	}
 	if !externalreview.ValidReply(body) {
-		return errors.New("not a template")
+		return "", errors.New("not a template")
 	}
 	f.replies = append(f.replies, thread)
 	if f.fail {
-		return errors.New("lost response")
+		return "", errors.New("lost response")
 	}
 	if f.afterReply != nil {
 		f.afterReply()
 	}
-	return nil
+	return replyComment(thread), nil
 }
 
 func (f *plannerForge) Resolve(ctx context.Context, fence externalreview.WriteFence, thread string) error {
@@ -306,7 +329,7 @@ func TestExternalReviewPlannerResolutionLifecycle(t *testing.T) {
 	cfg3 := enabledPolicy()
 	cfg3.ResolveNotApplicable = true
 	f3, _, forge3, planner3, subject3 := plannerFixture(t, &cfg3)
-	if _, e := f3.Admin.Pool.Exec(`REVOKE UPDATE ON external_review_replies FROM aisdlc_release_manager; GRANT UPDATE(state,finished_at) ON external_review_replies TO aisdlc_release_manager`); e != nil {
+	if _, e := f3.Admin.Pool.Exec(`REVOKE UPDATE ON external_review_replies FROM aisdlc_release_manager; GRANT UPDATE(state,comment_id,finished_at) ON external_review_replies TO aisdlc_release_manager`); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := planner3.Step(ctx, subject3); e == nil || len(forge3.resolves) != 0 {

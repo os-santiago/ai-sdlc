@@ -146,12 +146,9 @@ func (p Planner) replyOnce(ctx context.Context, cfg externalreview.Config, s Sub
 	if !created {
 		return nil
 	}
-	state := "sent"
-	if p.Forge.Reply(ctx, fence, reply.ThreadID, body) != nil {
-		state = "uncertain"
-	}
+	state, comment := sentReply(p.Forge.Reply(ctx, fence, reply.ThreadID, body))
 	cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
-	e = p.DB.FinishExternalReviewReply(cleanup, reply.PublicationID, reply.ThreadID, state)
+	e = p.DB.FinishExternalReviewReply(cleanup, reply.PublicationID, reply.ThreadID, state, comment)
 	stop()
 	if e != nil {
 		return ErrPlanner

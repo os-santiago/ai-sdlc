@@ -14,6 +14,7 @@ var ErrExternalReview = errors.New("external review journal refused")
 var (
 	externalRoundID   = regexp.MustCompile(`^external-repair-[a-f0-9]{64}$`)
 	externalThreadID  = regexp.MustCompile(`^PRRT_[A-Za-z0-9_-]{1,96}$`)
+	externalCommentID = regexp.MustCompile(`^[A-Za-z0-9_=-]{1,200}$`)
 	externalReplyCode = regexp.MustCompile(`^[a-z][a-z-]{0,39}$`)
 )
 
@@ -159,10 +160,15 @@ func (db *DB) BeginExternalReviewReply(ctx context.Context, r ExternalReviewRepl
 }
 
 // FinishExternalReviewReply records a reply's outcome exactly once from
-// intent: "sent" after a confirmed forge reply, "uncertain" otherwise.
-func (db *DB) FinishExternalReviewReply(ctx context.Context, publicationID, threadID, state string) error {
-	return db.externalReplyStep(ctx, `UPDATE external_review_replies SET state=$3,finished_at=clock_timestamp()
- WHERE publication_id=$1 AND thread_id=$2 AND state='intent'`, publicationID, threadID, state, "sent", "uncertain")
+// intent: "sent" after a confirmed forge reply, with the node ID of the
+// comment it posted, or "uncertain" (with no comment ID) otherwise. Only a
+// journaled comment ID ever vouches for a comment by ai-sdlc's own login.
+func (db *DB) FinishExternalReviewReply(ctx context.Context, publicationID, threadID, state, commentID string) error {
+	if (state == "sent") != (commentID != "") || (commentID != "" && !externalCommentID.MatchString(commentID)) {
+		return ErrExternalReview
+	}
+	return db.externalReplyStepWith(ctx, `UPDATE external_review_replies SET state=$3,comment_id=NULLIF($4,''),finished_at=clock_timestamp()
+ WHERE publication_id=$1 AND thread_id=$2 AND state='intent'`, publicationID, threadID, state, []any{commentID}, "sent", "uncertain")
 }
 
 // BeginExternalReviewResolve records the intent to resolve a thread whose
@@ -269,6 +275,12 @@ func (db *DB) ExternalReviewPublicationLive(ctx context.Context, publicationID, 
 }
 
 func (db *DB) externalReplyStep(ctx context.Context, query, publicationID, threadID, state string, allowed ...string) error {
+	return db.externalReplyStepWith(ctx, query, publicationID, threadID, state, nil, allowed...)
+}
+
+// externalReplyStepWith is externalReplyStep with extra query arguments
+// after the state ($4 on).
+func (db *DB) externalReplyStepWith(ctx context.Context, query, publicationID, threadID, state string, extra []any, allowed ...string) error {
 	ok := false
 	for _, a := range allowed {
 		ok = ok || state == a
@@ -281,7 +293,7 @@ func (db *DB) externalReplyStep(ctx context.Context, query, publicationID, threa
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
 		return ErrExternalReview
 	}
-	result, e := db.Pool.ExecContext(ctx, query, publicationID, threadID, state)
+	result, e := db.Pool.ExecContext(ctx, query, append([]any{publicationID, threadID, state}, extra...)...)
 	if e != nil {
 		return ErrExternalReview
 	}
@@ -291,11 +303,12 @@ func (db *DB) externalReplyStep(ctx context.Context, query, publicationID, threa
 	return nil
 }
 
-// ExternalReviewSentReplies returns, per thread of a publication, the
-// replies ai-sdlc journaled as sent (state sent; an uncertain reply is not
-// counted, so an unconfirmed reply never vouches for a comment). Triage
-// accepts at most that many comments by ai-sdlc's own login on a thread.
-func (db *DB) ExternalReviewSentReplies(ctx context.Context, publicationID string) (map[string]int, error) {
+// ExternalReviewSentReplies returns, per thread of a publication, the node
+// IDs of the comments ai-sdlc journaled as sent replies (state sent with a
+// comment ID; an uncertain reply has none, so an unconfirmed reply never
+// vouches for a comment). Triage takes a comment by ai-sdlc's own login as
+// ai-sdlc's only when its ID is one of these.
+func (db *DB) ExternalReviewSentReplies(ctx context.Context, publicationID string) (map[string][]string, error) {
 	if !publicationIDPattern.MatchString(publicationID) {
 		return nil, ErrExternalReview
 	}
@@ -304,21 +317,22 @@ func (db *DB) ExternalReviewSentReplies(ctx context.Context, publicationID strin
 	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
 		return nil, ErrExternalReview
 	}
-	rows, e := db.Pool.QueryContext(ctx, `SELECT thread_id,count(*) FROM external_review_replies WHERE publication_id=$1 AND state='sent' GROUP BY thread_id LIMIT 101`, publicationID)
+	rows, e := db.Pool.QueryContext(ctx, `SELECT thread_id,comment_id FROM external_review_replies WHERE publication_id=$1 AND state='sent' AND comment_id IS NOT NULL ORDER BY thread_id LIMIT 101`, publicationID)
 	if e != nil {
 		return nil, observationError(e)
 	}
 	defer rows.Close()
-	out := map[string]int{}
+	out := map[string][]string{}
+	n := 0
 	for rows.Next() {
-		var id string
-		var n int
-		if rows.Scan(&id, &n) != nil {
+		var id, comment string
+		if rows.Scan(&id, &comment) != nil {
 			return nil, ErrExternalReview
 		}
-		out[id] = n
+		out[id] = append(out[id], comment)
+		n++
 	}
-	if rows.Err() != nil || len(out) > 100 {
+	if rows.Err() != nil || n > 100 {
 		return nil, ErrExternalReview
 	}
 	return out, nil

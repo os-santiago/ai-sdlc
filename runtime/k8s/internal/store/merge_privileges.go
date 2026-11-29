@@ -15,5 +15,5 @@ var mergePrivileges = []string{
 	`GRANT INSERT(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at) ON external_review_rounds TO aisdlc_release_manager`,
 	`GRANT UPDATE(state,result_head,finished_at) ON external_review_rounds TO aisdlc_release_manager`,
 	`GRANT INSERT(publication_id,thread_id,kind,code,round_id,body_sha256,resolve) ON external_review_replies TO aisdlc_release_manager`,
-	`GRANT UPDATE(state,resolve,resolve_state,resolve_started_at,finished_at) ON external_review_replies TO aisdlc_release_manager`,
+	`GRANT UPDATE(state,comment_id,resolve,resolve_state,resolve_started_at,finished_at) ON external_review_replies TO aisdlc_release_manager`,
 }
