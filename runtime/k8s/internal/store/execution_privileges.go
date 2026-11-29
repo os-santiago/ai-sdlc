@@ -6,9 +6,12 @@ var executionPrivileges = []string{
 	`GRANT SELECT ON execution_repairs,repair_model_budgets,review_repair_handoffs,review_feedback TO aisdlc_worker`,
 	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON repair_model_budgets TO aisdlc_worker`,
 	// The ledger queries exclude external review repair children, so they
-	// name these tables: read only, and empty unless the feature is enabled
-	// (only externalRepair*Privileges can write them).
+	// name these tables, and every model reservation locks the allowance row
+	// of its allocation (FOR UPDATE, which needs the UPDATE privilege). They
+	// stay empty unless the feature is enabled: only the orchestrator's
+	// externalRepairOrchestratorPrivileges can insert into them.
 	`GRANT SELECT ON external_repair_executions,external_repair_model_budgets TO aisdlc_worker`,
+	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT SELECT ON execution_failures TO aisdlc_worker`,
 	`GRANT INSERT(request_id,pod_uid,container_id,exit_code) ON execution_failures TO aisdlc_worker`,
 	`GRANT SELECT ON execution_requests TO aisdlc_worker`,
@@ -37,10 +40,8 @@ var executionPrivileges = []string{
 }
 
 // externalRepairWorkerPrivileges are granted only to an installation that
-// enables external review repair: the worker reads the round its claimed
-// child names (sanitized items; row-level security limits it to that round)
-// and consumes only that child's allowance.
+// enables external review repair: the worker reads the round its live child
+// names (sanitized items; row-level security limits it to that round).
 var externalRepairWorkerPrivileges = []string{
 	`GRANT SELECT ON external_review_rounds TO aisdlc_worker`,
-	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 }

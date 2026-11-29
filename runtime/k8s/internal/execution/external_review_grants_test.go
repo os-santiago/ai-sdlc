@@ -39,9 +39,6 @@ func TestExternalReviewGrantsFollowTheFeature(t *testing.T) {
 		"worker reads rounds": func() bool {
 			return has(`SELECT has_table_privilege('aisdlc_worker','external_review_rounds','SELECT')`)
 		},
-		"worker consumes the allowance": func() bool {
-			return has(`SELECT has_column_privilege('aisdlc_worker','external_repair_model_budgets','reserved_calls','UPDATE')`)
-		},
 		"orchestrator reads rounds": func() bool {
 			return has(`SELECT has_table_privilege('aisdlc_orchestrator','external_review_rounds','SELECT')`)
 		},
@@ -61,6 +58,11 @@ func TestExternalReviewGrantsFollowTheFeature(t *testing.T) {
 	kept := map[string]func() bool{
 		"worker ledger reads": func() bool {
 			return has(`SELECT has_table_privilege('aisdlc_worker','external_repair_executions','SELECT')`)
+		},
+		// Every reservation locks its allowance row (FOR UPDATE); nothing can
+		// insert one without the orchestrator's gated grant.
+		"worker allowance lock": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_worker','external_repair_model_budgets','reserved_calls','UPDATE')`)
 		},
 		"stage A round writes": func() bool {
 			return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','state','UPDATE')`)

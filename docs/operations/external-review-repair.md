@@ -182,7 +182,7 @@ Migration 0044 extends the journal:
 - The publication effect kinds gain `republish`.
 - `external_review_replies` gains `comment_id`: the ID of the comment a sent reply posted. Earlier rows have none, so they vouch for no comment.
 
-Only an installation that enables the feature (`AI_SDLC_EXTERNAL_REVIEW` on the migrator) grants its writes: the release manager's round hand-off and push columns, the orchestrator's child derivation, and the worker's round read and allowance consumption. The worker reads only a round whose child generation is live (queued or claimed). Every component keeps a read of the two child tables, because its ledger queries name them; with the feature off they are empty and nothing can write them.
+Only an installation that enables the feature (`AI_SDLC_EXTERNAL_REVIEW` on the migrator) grants the release manager's round hand-off and push columns, the orchestrator's child derivation (the only inserts into the two child tables) and the worker's round read. The worker reads only a round whose child generation is live (queued or claimed). Every component keeps a read of the two child tables, because its ledger queries name them, and the worker keeps its update of the allowance columns, because every model reservation locks the allocation's allowance row (`FOR UPDATE`). With the feature off those tables are empty and nothing can insert into them.
 
 The table constraints repeat the reply rules: no row for `author-not-allowed` or `over-thread-limit`, and resolution only for an addressed or `outdated` thread after a sent reply. The participant rule cannot be enforced in SQL, because the database never sees forge comments. It is enforced from each step's fresh read, before any reply or resolution intent is recorded.
 

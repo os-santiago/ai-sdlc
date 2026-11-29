@@ -70,8 +70,9 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		t.Fatal("fixture catalog changed")
 	}
 	if count < 44 {
-		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.external_repair_model_budgets; DROP TABLE public.external_repair_executions;
- DROP POLICY external_review_round_reader ON public.external_review_rounds;
+		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY external_review_round_reader ON public.external_review_rounds;
+ DROP TABLE public.external_repair_model_budgets; DROP TABLE public.external_repair_executions;
+ ALTER TABLE public.external_review_replies DROP CONSTRAINT external_review_replies_comment_sent, DROP COLUMN comment_id;
  ALTER TABLE public.external_review_rounds DROP CONSTRAINT external_review_rounds_pushed_lineage, DROP CONSTRAINT external_review_rounds_pushed_result, DROP COLUMN result_tree, DROP COLUMN republication_id, DROP COLUMN handoff_id;
  ALTER TABLE public.publication_effects DROP CONSTRAINT publication_effects_kind_check;
  ALTER TABLE public.publication_effects ADD CONSTRAINT publication_effects_kind_check CHECK (kind IN ('tree','commit','branch','pull-request'));
