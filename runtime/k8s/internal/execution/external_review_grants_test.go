@@ -36,17 +36,35 @@ func TestExternalReviewGrantsFollowTheFeature(t *testing.T) {
 		return ok
 	}
 	gated := map[string]func() bool{
-		"worker reads rounds":             func() bool { return has(`SELECT has_table_privilege('aisdlc_worker','external_review_rounds','SELECT')`) },
-		"worker consumes the allowance":   func() bool { return has(`SELECT has_column_privilege('aisdlc_worker','external_repair_model_budgets','reserved_calls','UPDATE')`) },
-		"orchestrator reads rounds":       func() bool { return has(`SELECT has_table_privilege('aisdlc_orchestrator','external_review_rounds','SELECT')`) },
-		"orchestrator inserts a child":    func() bool { return has(`SELECT has_column_privilege('aisdlc_orchestrator','external_repair_executions','round_id','INSERT')`) },
-		"orchestrator inserts allowances": func() bool { return has(`SELECT has_column_privilege('aisdlc_orchestrator','external_repair_model_budgets','max_calls','INSERT')`) },
-		"release manager hands off":       func() bool { return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','handoff_id','UPDATE')`) },
-		"release manager pushes":          func() bool { return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','republication_id','UPDATE')`) },
+		"worker reads rounds": func() bool {
+			return has(`SELECT has_table_privilege('aisdlc_worker','external_review_rounds','SELECT')`)
+		},
+		"worker consumes the allowance": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_worker','external_repair_model_budgets','reserved_calls','UPDATE')`)
+		},
+		"orchestrator reads rounds": func() bool {
+			return has(`SELECT has_table_privilege('aisdlc_orchestrator','external_review_rounds','SELECT')`)
+		},
+		"orchestrator inserts a child": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_orchestrator','external_repair_executions','round_id','INSERT')`)
+		},
+		"orchestrator inserts allowances": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_orchestrator','external_repair_model_budgets','max_calls','INSERT')`)
+		},
+		"release manager hands off": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','handoff_id','UPDATE')`)
+		},
+		"release manager pushes": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','republication_id','UPDATE')`)
+		},
 	}
 	kept := map[string]func() bool{
-		"worker ledger reads":  func() bool { return has(`SELECT has_table_privilege('aisdlc_worker','external_repair_executions','SELECT')`) },
-		"stage A round writes": func() bool { return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','state','UPDATE')`) },
+		"worker ledger reads": func() bool {
+			return has(`SELECT has_table_privilege('aisdlc_worker','external_repair_executions','SELECT')`)
+		},
+		"stage A round writes": func() bool {
+			return has(`SELECT has_column_privilege('aisdlc_release_manager','external_review_rounds','state','UPDATE')`)
+		},
 	}
 	for _, enabled := range []bool{false, true, false} {
 		if e := f.Admin.ProvisionRolesForExternalReview(ctx, passwords, "verification", true, true, true, false, false, false, false, enabled); e != nil {
