@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -40,6 +41,12 @@ type Command struct {
 	ReviewerProfileSHA256   string `json:"reviewerProfileSHA256"`
 	AuthorityRevision       string `json:"authorityRevision"`
 	ExpiresAt               int64  `json:"expiresAt"`
+	// ExternalReview is the round reference of an external review repair
+	// candidate, copied from its signed generation. Such a candidate is never
+	// published as a new branch and pull request: the release manager
+	// fast-forwards the round's pull request branch instead ("republish").
+	// Omitted when nil, so every other command keeps its bytes and ID.
+	ExternalReview *externalreview.Reference `json:"externalReview,omitempty"`
 }
 
 func (c Command) ID() string {
@@ -59,6 +66,9 @@ func Verify(p authority.Policy, receipt authority.Receipt, raw []byte, now time.
 		if !workspacebundle.ValidDigest(digest) {
 			return Command{}, ErrPublication
 		}
+	}
+	if c.ExternalReview != nil && (!c.ExternalReview.Valid() || c.ExternalReview.StartCandidateID == c.CandidateID || c.ExternalReview.BaseSHA != c.SourceSHA || c.ExpiresAt > c.ExternalReview.DeadlineAt) {
+		return Command{}, ErrPublication
 	}
 	if p.VerifyReceipt(receipt, "release-manager", "publish-candidate", raw) != nil {
 		return Command{}, ErrPublication

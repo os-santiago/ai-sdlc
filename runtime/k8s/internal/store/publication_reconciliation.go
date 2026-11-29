@@ -88,6 +88,9 @@ func (db *DB) PublicationReconciliations(ctx context.Context, limit int) ([]Publ
 }
 
 func publicationPredecessors(kind string, completed []PublicationEvidence) bool {
+	if kind == "republish" {
+		return len(completed) == 2 && completed[0].Kind == "tree" && completed[1].Kind == "commit"
+	}
 	for i, k := range publicationKinds {
 		if k == kind {
 			if len(completed) != i {
@@ -107,6 +110,10 @@ func publicationPredecessors(kind string, completed []PublicationEvidence) bool 
 // ResolvePublicationEffect records an observed outcome for one uncertain
 // effect: a receipt (the effect exists exactly as planned) or, with a nil
 // receipt, a known no-send (the forge proves it absent; never for a branch).
+// For a republish, a nil receipt records that the conditional fast-forward
+// is not applied and can no longer apply: once the attempt has settled, the
+// branch was read at its parent or at a third commit, and the forge applies
+// the update only from the parent (beforeOid), only forward.
 // It re-checks, under the publication claim lock, that no publication is
 // claimed, the request is still failed and settled, and the effect is the same
 // uncertain intent with
@@ -163,6 +170,13 @@ func (db *DB) ResolvePublicationEffect(ctx context.Context, r PublicationReconci
 				}
 			case "pull-request":
 				if receipt.SHA != completed[1].Receipt.SHA || receipt.SHA != completed[2].Receipt.SHA || branch == "" || receipt.Branch != branch || completed[2].Receipt.Branch != branch {
+					return ErrExecution
+				}
+			case "republish":
+				// The original publication's branch and pull request, at the
+				// acknowledged commit.
+				target, number, _, ok := republishTarget(ctx, tx, payload)
+				if !ok || receipt.SHA != completed[1].Receipt.SHA || receipt.Branch != target || receipt.PullRequest != number {
 					return ErrExecution
 				}
 			}

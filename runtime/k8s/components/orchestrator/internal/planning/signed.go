@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 	"net/http"
@@ -30,6 +32,10 @@ func SignedRoutes(component *bootstrap.Component, config intake.Config) service.
 			load := repairflow.InstalledLoader(component.Authority, os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"), os.Getenv("AI_SDLC_INTAKE_CONFIG_PATH"), "/etc/ai-sdlc/review/config.json")
 			mux.Handle("POST /internal/repair-candidate", in.Handler(component.Authority, "repair-candidate", "/internal/repair-candidate", repairflow.Effect(load)))
 			mux.Handle("POST /internal/stop-rejected-work", in.Handler(component.Authority, "stop-rejected-work", "/internal/stop-rejected-work", repairflow.StopEffect(func() (authority.Policy, error) { p, _, e := component.Authority(); return p, e })))
+		}
+		if bootstrap.ExternalReviewEnabled() {
+			load := externalreviewflow.InstalledDeriveLoader(component.Authority, os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"), os.Getenv("AI_SDLC_INTAKE_CONFIG_PATH"))
+			mux.Handle("POST /internal/"+externalreview.Operation, in.Handler(component.Authority, externalreview.Operation, "/internal/"+externalreview.Operation, externalreviewflow.DeriveEffect(load)))
 		}
 	}
 }

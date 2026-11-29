@@ -1,6 +1,7 @@
 package externalreview
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -164,9 +165,23 @@ func TestManifestWithoutVerificationProtectsDefaultHarness(t *testing.T) {
 func solo(threads []Thread) []Thread {
 	out := append([]Thread{}, threads...)
 	for i := range out {
-		out[i].Comments, out[i].Authors = 1, []string{out[i].Author}
+		out[i].Comments, out[i].Authors, out[i].CommentIDs, out[i].Edited = 1, []string{out[i].Author}, []string{"PRRC_0"}, []bool{false}
 	}
 	return out
+}
+
+// withComments gives th the comment authors, node IDs PRRC_<i> and edit
+// flags (edited: the indexes the forge reports edited).
+func withComments(th Thread, comments int, authors []string, edited ...int) Thread {
+	th.Comments, th.Authors = comments, authors
+	th.CommentIDs, th.Edited = make([]string, len(authors)), make([]bool, len(authors))
+	for i := range authors {
+		th.CommentIDs[i] = "PRRC_" + strconv.Itoa(i)
+	}
+	for _, i := range edited {
+		th.Edited[i] = true
+	}
+	return th
 }
 
 // Contract: a thread a person joined is not ai-sdlc's. A listed reviewer's
@@ -179,31 +194,43 @@ func solo(threads []Thread) []Thread {
 func TestTriageTreatsThreadsWithHumanRepliesAsHumans(t *testing.T) {
 	base := Thread{ID: "PRRT_t", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "vacuous assertion"}
 	for name, c := range map[string]struct {
-		comments, selfReplies int
-		authors               []string
-		code                  string
+		comments int
+		authors  []string
+		// journaled are the comment IDs of ai-sdlc's sent replies; edited
+		// the comment indexes the forge reports edited.
+		journaled []string
+		edited    []int
+		code      string
 	}{
-		"bot only":             {1, 0, []string{"coderabbitai"}, CodeOutdated},
-		"bot and ai-sdlc":      {3, 1, []string{"coderabbitai", "ai-sdlc-bot", "coderabbitai"}, CodeOutdated},
-		"maintainer replied":   {2, 0, []string{"coderabbitai", "maintainer"}, CodeAuthor},
-		"maintainer later":     {3, 1, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, CodeAuthor},
-		"deleted account":      {2, 0, []string{"coderabbitai", ""}, CodeAuthor},
-		"too many comments":    {MaxThreadComments + 1, 0, []string{"coderabbitai"}, CodeAuthor},
-		"count mismatch":       {2, 0, []string{"coderabbitai"}, CodeAuthor},
-		"no participants read": {0, 0, nil, CodeAuthor},
-		// The publication login is a person's account (gh-cli mode): its
-		// comments are ai-sdlc's only up to the journaled sent replies.
-		"self before any reply":      {2, 0, []string{"coderabbitai", "ai-sdlc-bot"}, CodeAuthor},
-		"operator reply after ours":  {3, 1, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, CodeAuthor},
-		"two journaled self replies": {3, 2, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, CodeOutdated},
+		"bot only":             {1, []string{"coderabbitai"}, nil, nil, CodeOutdated},
+		"bot and ai-sdlc":      {3, []string{"coderabbitai", "ai-sdlc-bot", "coderabbitai"}, []string{"PRRC_1"}, nil, CodeOutdated},
+		"maintainer replied":   {2, []string{"coderabbitai", "maintainer"}, nil, nil, CodeAuthor},
+		"maintainer later":     {3, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, []string{"PRRC_1"}, nil, CodeAuthor},
+		"deleted account":      {2, []string{"coderabbitai", ""}, nil, nil, CodeAuthor},
+		"too many comments":    {MaxThreadComments + 1, []string{"coderabbitai"}, nil, nil, CodeAuthor},
+		"count mismatch":       {2, []string{"coderabbitai"}, nil, nil, CodeAuthor},
+		"no participants read": {0, nil, nil, nil, CodeAuthor},
+		// An edited comment may carry anyone's words (an admin's "don't
+		// merge" in a bot comment): the thread is a person's.
+		"reviewer edited":       {2, []string{"coderabbitai", "coderabbitai"}, nil, []int{0}, CodeAuthor},
+		"reviewer reply edited": {2, []string{"coderabbitai", "coderabbitai"}, nil, []int{1}, CodeAuthor},
+		// The publication login is a person's account (gh-cli mode): a
+		// comment by it is ai-sdlc's only when its ID is a journaled sent
+		// reply and the forge does not report it edited.
+		"self before any reply":       {2, []string{"coderabbitai", "ai-sdlc-bot"}, nil, nil, CodeAuthor},
+		"operator reply after ours":   {3, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, []string{"PRRC_1"}, nil, CodeAuthor},
+		"two journaled self replies":  {3, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, []string{"PRRC_1", "PRRC_2"}, nil, CodeOutdated},
+		"our reply deleted, replaced": {2, []string{"coderabbitai", "ai-sdlc-bot"}, []string{"PRRC_9"}, nil, CodeAuthor},
+		"our reply edited":            {2, []string{"coderabbitai", "ai-sdlc-bot"}, []string{"PRRC_1"}, []int{1}, CodeAuthor},
 	} {
-		th := base
-		th.Comments, th.Authors, th.SelfReplies = c.comments, c.authors, c.selfReplies
+		th := withComments(base, c.comments, c.authors, c.edited...)
+		th.SelfReplies = c.journaled
 		if c.comments == MaxThreadComments+1 {
-			th.Authors = make([]string, MaxThreadComments+1)
-			for i := range th.Authors {
-				th.Authors[i] = "coderabbitai"
+			authors := make([]string, MaxThreadComments+1)
+			for i := range authors {
+				authors[i] = "coderabbitai"
 			}
+			th = withComments(base, c.comments, authors)
 		}
 		_, sk, e := Triage(enabled(), testScope(), "ai-sdlc-bot", []Thread{th})
 		if e != nil || len(sk) != 1 || sk[0].Code != c.code {
@@ -211,15 +238,27 @@ func TestTriageTreatsThreadsWithHumanRepliesAsHumans(t *testing.T) {
 		}
 	}
 	// Without self, ai-sdlc's own replies count as a person's.
-	th := base
-	th.Comments, th.Authors, th.SelfReplies = 2, []string{"coderabbitai", "ai-sdlc-bot"}, 1
+	th := withComments(base, 2, []string{"coderabbitai", "ai-sdlc-bot"})
+	th.SelfReplies = []string{"PRRC_1"}
 	if _, sk, _ := Triage(enabled(), testScope(), "", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
 		t.Error("unknown self", sk)
 	}
 	// Without self, an unnamed account is still nobody's.
-	th.Authors = []string{"coderabbitai", ""}
+	th = withComments(base, 2, []string{"coderabbitai", ""})
 	if _, sk, _ := Triage(enabled(), testScope(), "", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
 		t.Error("unnamed account with unknown self", sk)
+	}
+	// Comment IDs and edit flags that do not cover every comment are
+	// unreadable participants.
+	th = withComments(base, 1, []string{"coderabbitai"})
+	th.CommentIDs = nil
+	if _, sk, _ := Triage(enabled(), testScope(), "ai-sdlc-bot", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
+		t.Error("missing comment IDs", sk)
+	}
+	th = withComments(base, 1, []string{"coderabbitai"})
+	th.Edited = nil
+	if _, sk, _ := Triage(enabled(), testScope(), "ai-sdlc-bot", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
+		t.Error("missing edit flags", sk)
 	}
 	if _, _, e := Triage(enabled(), testScope(), "bad login!", []Thread{th}); e != ErrFeedback {
 		t.Error("malformed self accepted", e)

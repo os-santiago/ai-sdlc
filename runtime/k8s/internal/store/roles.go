@@ -91,6 +91,17 @@ func (db *DB) ProvisionRolesForPromotion(ctx context.Context, passwords map[stri
 
 // Deployment grants require their own explicit reviewed installation option.
 func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment bool) error {
+	return db.ProvisionRolesForExternalReview(ctx, passwords, mode, review, publication, merge, build, provenance, promotion, deployment, false)
+}
+
+// ProvisionRolesForExternalReview also grants the external review repair
+// privileges (round hand-off and push, child derivation, the child's round
+// read and allowance) only when the installation enables the feature, which
+// requires verification, independent review, publication and merge.
+func (db *DB) ProvisionRolesForExternalReview(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview bool) error {
+	if externalReview && (mode != "verification" || !review || !publication || !merge) {
+		return errors.New("external review repair requires verification, independent review, publication and merge")
+	}
 	if deployment && !promotion {
 		return errors.New("deployment requires verified promotion capability")
 	}
@@ -210,6 +221,12 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 				if component == "orchestrator" && review {
 					statements = append(statements, repairOrchestratorPrivileges...)
 				}
+				if component == "orchestrator" && externalReview {
+					statements = append(statements, externalRepairOrchestratorPrivileges...)
+				}
+				if component == "worker" && externalReview {
+					statements = append(statements, externalRepairWorkerPrivileges...)
+				}
 				if component == "worker" {
 					statements = append(statements, `GRANT SELECT,INSERT ON verification_handoffs TO `+role)
 				}
@@ -231,6 +248,9 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 			}
 			if merge && component == "release-manager" {
 				statements = append(statements, mergePrivileges...)
+			}
+			if externalReview && component == "release-manager" {
+				statements = append(statements, externalRepairReleaseManagerPrivileges...)
 			}
 			if build && component == "release-manager" {
 				statements = append(statements, `GRANT SELECT ON build_handoffs TO aisdlc_release_manager`, `GRANT INSERT(merge_id,command_id,payload_digest) ON build_handoffs TO aisdlc_release_manager`)

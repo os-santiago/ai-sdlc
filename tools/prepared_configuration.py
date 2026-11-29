@@ -356,7 +356,8 @@ def install_prepared(args,state,binaries,provider,execution_values):
     install.configure_github_client(kubectl,cluster_uid,args.repository,installer=config)
     intake=install.shadow_intake_config(kubectl,cluster_uid,args.repository,installer=config)
     public=install.configure_identities(kubectl,provider,lock,cluster_uid,args.repository,args.environment,
-        freeze=True,candidate=True,verification=True,publication=True,merge=True,build=True,installer=config)
+        freeze=True,candidate=True,verification=True,publication=True,merge=True,build=True,installer=config,
+        external_review=bool(getattr(args,'external_review_repair',None)))
     public['intake']=intake
     execution=copy.deepcopy(execution_values)
     execution['candidate']['credentialRevision']=candidate_install.model_credentials(kubectl,cluster_uid,args.codex_auth_file,installer=config)

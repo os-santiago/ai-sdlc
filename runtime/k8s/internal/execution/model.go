@@ -123,6 +123,19 @@ func (l *Lifecycle) ActivateModel(ctx context.Context, load ModelPolicyLoader) (
 		}
 		allocation.PodUID, allocation.ExpiresAt = pod, b.ExpiresAt
 		scope, err = l.db.ActivateRepairLifecycleModel(ctx, l.durable, b, allocation, digest)
+	} else if a.ExternalReview != nil {
+		// The round's own bounded allowance: at most the reviewed per-attempt
+		// limits, with the same response limit and model settings.
+		b, allocation, err = l.db.ExternalRepairModelReservation(ctx, l.durable.Claim.ID, digest)
+		if err != nil || b.WorkItem != a.WorkItemID || b.Repository != a.Repository || b.SourceSHA != a.SourceSHA || b.PolicyDigest != a.ProfileSHA256 || b.Model != p.Model ||
+			allocation.Attempt != a.Attempt || b.Limits.Calls > policy.Limits.Calls || b.Limits.InputBytes > policy.Limits.InputBytes || b.Limits.OutputBytes > policy.Limits.OutputBytes || allocation.ResponseLimit != policy.ResponseLimit {
+			return store.ModelScope{}, ErrAuthority
+		}
+		if l.durable.Claim.Until.Before(b.ExpiresAt) {
+			b.ExpiresAt = l.durable.Claim.Until
+		}
+		allocation.PodUID, allocation.ExpiresAt = pod, b.ExpiresAt
+		scope, err = l.db.ActivateExternalRepairLifecycleModel(ctx, l.durable, b, allocation, digest)
 	} else {
 		scope, err = l.db.ActivateLifecycleModel(ctx, l.durable, b, allocation, digest)
 	}

@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -33,6 +35,21 @@ type reviewProof struct {
 	Verdict               string `json:"verdict"`
 	SourceUnchanged       bool   `json:"sourceUnchanged"`
 	PublicationAuthorized bool   `json:"publicationAuthorized"`
+}
+
+// generatedReference returns the external review reference of a candidate's
+// signed generation, nil for any other candidate. The caller has verified the
+// generation's receipt (verificationflow.CurrentProof and its publication
+// variant do); this only decodes the bound payload.
+func generatedReference(candidate store.VerificationCandidate) (*externalreview.Reference, error) {
+	var generated execution.Command
+	if authority.DecodeStrict(candidate.Payload, &generated) != nil || generated.ID() != candidate.Record.RequestID {
+		return nil, publication.ErrPublication
+	}
+	if generated.ExternalReview != nil && !generated.ExternalReview.Valid() {
+		return nil, publication.ErrPublication
+	}
+	return generated.ExternalReview, nil
 }
 
 func matchProofs(v verification.Command, r store.PassedReview, expected ReviewPolicy) (publication.Command, error) {
@@ -130,7 +147,13 @@ func CurrentProof(ctx context.Context, db *store.DB, policy verificationflow.Pol
 	}
 	step = "proofs"
 	matched, e := matchProofs(v, passed, expected)
-	if e != nil || matched != c {
+	if e != nil {
+		return reject()
+	}
+	// The command's external review reference is exactly the one of the
+	// candidate's signed generation: present for an external review repair
+	// candidate, absent for every other.
+	if matched.ExternalReview, e = generatedReference(candidate); e != nil || matched.ID() != c.ID() {
 		return reject()
 	}
 	step = "policy-changed"

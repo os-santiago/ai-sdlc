@@ -2,6 +2,7 @@ package externalreview
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 )
 
@@ -28,15 +29,21 @@ type Thread struct {
 	Oversized bool
 	// Comments is the thread's comment count and Authors the author of each
 	// of its first MaxThreadComments comments, in order ("" for an account
-	// the forge no longer names).
-	Comments int
-	Authors  []string
-	// SelfReplies is the number of replies ai-sdlc journaled as sent on the
-	// thread (store.ExternalReviewSentReplies). Comments by ai-sdlc's own
-	// login are accepted only up to that number: the publication login can
-	// be a person's account (gh-cli mode uses the installing maintainer's),
-	// so any further comment by it is that person's.
-	SelfReplies int
+	// the forge no longer names). CommentIDs are those comments' node IDs
+	// and Edited whether the forge reports each as edited (lastEditedAt),
+	// index for index with Authors.
+	Comments   int
+	Authors    []string
+	CommentIDs []string
+	Edited     []bool
+	// SelfReplies are the comment IDs of the replies ai-sdlc journaled as
+	// sent on the thread (store.ExternalReviewSentReplies). A comment by
+	// ai-sdlc's own login is ai-sdlc's only when its ID is one of them and
+	// it was never edited: the publication login can be a person's account
+	// (gh-cli mode uses the installing maintainer's), who could post, edit
+	// or replace a comment under it, so any other comment by it is that
+	// person's.
+	SelfReplies []string
 }
 
 // MaxThreadComments bounds the comment authors read per thread. A thread
@@ -47,22 +54,25 @@ const MaxThreadComments = 20
 // actor or is one of ai-sdlc's own journaled replies: the comment count is
 // known and within MaxThreadComments, every author is read, and none is
 // anyone else. A comment by self (the publication credential's login) is
-// ai-sdlc's only up to t.SelfReplies; self is never trusted by login alone,
-// because in gh-cli mode it is the installing maintainer's own account. A thread where a person (a maintainer
-// writing "still wrong, don't merge", say) has replied is not ai-sdlc's to
-// answer or resolve.
+// ai-sdlc's only when it is one of the journaled replies (its comment ID is
+// in t.SelfReplies) and was never edited; self is never trusted by login
+// alone, because in gh-cli mode it is the installing maintainer's own
+// account. Any comment the forge reports edited (lastEditedAt), by anyone,
+// is a person's. A thread where a person (a maintainer writing "still wrong,
+// don't merge", say) has replied is not ai-sdlc's to answer or resolve.
 func (c Config) participantsListed(self string, t Thread) bool {
-	if t.Comments < 1 || t.Comments > MaxThreadComments || len(t.Authors) != t.Comments {
+	if t.Comments < 1 || t.Comments > MaxThreadComments || len(t.Authors) != t.Comments || len(t.CommentIDs) != t.Comments || len(t.Edited) != t.Comments {
 		return false
 	}
-	own := 0
-	for _, a := range t.Authors {
+	for i, a := range t.Authors {
 		switch {
-		case a == "":
+		case a == "" || t.Edited[i]:
+			// An edited comment, even a listed actor's, may now say anything
+			// a person with edit rights wrote ("don't merge"): a person's.
 			return false
 		case c.actor(a):
 		case a == self:
-			if own++; own > t.SelfReplies {
+			if t.CommentIDs[i] == "" || !slices.Contains(t.SelfReplies, t.CommentIDs[i]) {
 				return false
 			}
 		default:
@@ -70,6 +80,15 @@ func (c Config) participantsListed(self string, t Thread) bool {
 		}
 	}
 	return true
+}
+
+// OwnThread reports whether Triage's participant rule leaves t to ai-sdlc:
+// its first comment is by a listed actor, and every comment is by a listed
+// actor or is one of ai-sdlc's own journaled, unedited replies
+// (t.SelfReplies, by self). A thread anyone else opened or joined, or whose participants
+// cannot all be read, is a person's, and is never answered or resolved.
+func (c Config) OwnThread(self string, t Thread) bool {
+	return c.actor(t.Author) && c.participantsListed(self, t)
 }
 
 var threadID = regexp.MustCompile(`^PRRT_[A-Za-z0-9_-]{1,96}$`)
@@ -128,7 +147,7 @@ func Triage(c Config, s Scope, self string, threads []Thread) ([]Item, []Skipped
 		code := ""
 		text, e := "", error(nil)
 		switch {
-		case !c.actor(t.Author) || !c.participantsListed(self, t):
+		case !c.OwnThread(self, t):
 			code = CodeAuthor
 		case t.Outdated:
 			code = CodeOutdated

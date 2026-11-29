@@ -80,10 +80,10 @@ func TestExternalReviewReplyJournal(t *testing.T) {
 	if ok, e := f.DB.BeginExternalReviewResolve(ctx, f.PublicationID, "PRRT_one"); e != nil || ok {
 		t.Fatal("resolution before a sent reply, or without permission", ok, e)
 	}
-	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_one", "sent"); e != nil {
+	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_one", "sent", "PRRC_c"); e != nil {
 		t.Fatal(e)
 	}
-	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_one", "uncertain"); e == nil {
+	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_one", "uncertain", ""); e == nil {
 		t.Fatal("reply outcome recorded twice")
 	}
 	// An outdated thread answered without resolution becomes resolvable
@@ -93,7 +93,7 @@ func TestExternalReviewReplyJournal(t *testing.T) {
 	if created, e := f.DB.BeginExternalReviewReply(ctx, scope); e != nil || !created {
 		t.Fatal(created, e)
 	}
-	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_scope", "sent"); e != nil {
+	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_scope", "sent", "PRRC_c"); e != nil {
 		t.Fatal(e)
 	}
 	if ok, e := f.DB.BeginExternalReviewResolve(ctx, f.PublicationID, "PRRT_scope"); e != nil || ok {
@@ -113,7 +113,7 @@ func TestExternalReviewReplyJournal(t *testing.T) {
 	if created, e := f.DB.BeginExternalReviewReply(ctx, allowed); e != nil || !created {
 		t.Fatal(created, e)
 	}
-	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_two", "sent"); e != nil {
+	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_two", "sent", "PRRC_c"); e != nil {
 		t.Fatal(e)
 	}
 	if ok, e := f.DB.BeginExternalReviewResolve(ctx, f.PublicationID, "PRRT_two"); e != nil || !ok {
@@ -142,7 +142,7 @@ func TestExternalReviewReplyJournal(t *testing.T) {
 			t.Error("reply accepted:", name)
 		}
 	}
-	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_one", "deleted"); e == nil {
+	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_one", "deleted", ""); e == nil {
 		t.Fatal("unknown outcome accepted")
 	}
 }
@@ -188,7 +188,7 @@ func TestExternalReviewResolvableCodesMatchTheStore(t *testing.T) {
 		if created, e := f.DB.BeginExternalReviewReply(ctx, store.ExternalReviewReply{PublicationID: f.PublicationID, ThreadID: thread, Kind: "not-applicable", Code: code, BodySHA256: strings.Repeat("d", 64)}); e != nil || !created {
 			t.Fatal(code, created, e)
 		}
-		if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, thread, "sent"); e != nil {
+		if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, thread, "sent", "PRRC_c"); e != nil {
 			t.Fatal(e)
 		}
 		if ok, e := f.DB.BeginExternalReviewResolve(ctx, f.PublicationID, thread); e != nil || ok != externalreview.Resolvable(code) {
@@ -213,7 +213,7 @@ func TestExternalReviewSweepStrandedIntents(t *testing.T) {
 	if created, e := f.DB.BeginExternalReviewReply(ctx, resolving); e != nil || !created {
 		t.Fatal(created, e)
 	}
-	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_resolving", "sent"); e != nil {
+	if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_resolving", "sent", "PRRC_c"); e != nil {
 		t.Fatal(e)
 	}
 	if ok, e := f.DB.BeginExternalReviewResolve(ctx, f.PublicationID, "PRRT_resolving"); e != nil || !ok {
@@ -306,13 +306,30 @@ func TestExternalReviewSentRepliesCountsOnlySent(t *testing.T) {
 			t.Fatal(thread, created, e)
 		}
 		if state != "" {
-			if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, thread, state); e != nil {
+			comment := ""
+			if state == "sent" {
+				comment = "PRRC_sent1"
+			}
+			if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, thread, state, comment); e != nil {
 				t.Fatal(e)
 			}
 		}
 	}
 	sent, e := f.DB.ExternalReviewSentReplies(ctx, f.PublicationID)
-	if e != nil || len(sent) != 1 || sent["PRRT_sent"] != 1 {
+	if e != nil || len(sent) != 1 || len(sent["PRRT_sent"]) != 1 || sent["PRRT_sent"][0] != "PRRC_sent1" {
 		t.Fatal("sent replies", sent, e)
+	}
+	// A sent reply must record its comment, and only a sent one may.
+	if created, e := f.DB.BeginExternalReviewReply(ctx, store.ExternalReviewReply{PublicationID: f.PublicationID, ThreadID: "PRRT_more", Kind: "not-applicable", Code: "outdated", BodySHA256: strings.Repeat("d", 64)}); e != nil || !created {
+		t.Fatal(created, e)
+	}
+	for _, c := range []struct{ state, comment string }{{"sent", ""}, {"uncertain", "PRRC_x"}, {"sent", "bad id!"}} {
+		if f.DB.FinishExternalReviewReply(ctx, f.PublicationID, "PRRT_more", c.state, c.comment) == nil {
+			t.Fatal("outcome accepted", c)
+		}
+	}
+	// The table refuses a comment on a reply that is not sent.
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_replies SET comment_id='PRRC_y' WHERE thread_id='PRRT_lost'`); e == nil {
+		t.Fatal("a comment ID on an uncertain reply was stored")
 	}
 }

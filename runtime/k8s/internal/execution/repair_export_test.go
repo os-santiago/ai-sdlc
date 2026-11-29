@@ -31,7 +31,9 @@ type RepairFixtureForTest struct {
 	Review                                store.ReviewRun
 	Prepare                               func(*testing.T, string) (Prepared, *Lifecycle)
 	PrepareOnly                           func(*testing.T, string) Prepared
-	LoadLifecycle                         LifecycleLoader
+	// TryPrepare claims and prepares without failing the test.
+	TryPrepare    func(string) error
+	LoadLifecycle LifecycleLoader
 }
 
 func NewRepairFixtureForTest(t *testing.T, enabled bool, ttl ...time.Duration) RepairFixtureForTest {
@@ -114,6 +116,14 @@ func exportRepairFixture(t *testing.T, f *lifecycleFixture, verifier *store.DB, 
 				t.Fatal(e)
 			}
 			return p
+		},
+		TryPrepare: func(id string) error {
+			claim, e := Claim(context.Background(), f.db, f.readyPolicy, id)
+			if e != nil {
+				return e
+			}
+			_, e = prepare(context.Background(), f.db, f.load, claim, f.source)
+			return e
 		},
 		LoadLifecycle: f.loadLifecycle,
 		Profile:       append([]byte(nil), f.inputs.Profile...), OriginalSource: append([]byte(nil), f.prepared.originalSource...), Review: r,

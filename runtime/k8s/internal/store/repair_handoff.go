@@ -19,6 +19,7 @@ func (db *DB) NextRepairFeedback(ctx context.Context) (string, error) {
 	err := db.Pool.QueryRowContext(ctx, `SELECT f.review_id FROM review_feedback f JOIN review_runs r ON r.id=f.review_id
  WHERE r.state='failed' AND r.reason='request-changes' AND r.cleanup_state='complete'
  AND NOT EXISTS(SELECT 1 FROM review_repair_handoffs h WHERE h.review_id=f.review_id)
+ AND NOT EXISTS(SELECT 1 FROM external_repair_executions x WHERE x.child_request_id=r.candidate_id)
  ORDER BY f.recorded_at,f.review_id LIMIT 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil

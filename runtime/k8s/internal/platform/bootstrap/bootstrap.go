@@ -87,6 +87,15 @@ func candidateAutonomy(p authority.Policy, supported bool) bool {
 
 // PublicationEnabled is a trusted capability ceiling, not a route or grant.
 // No installed component activates a writer merely by setting this option.
+// ExternalReviewEnabled reports whether the installation enables external
+// review repair (AI_SDLC_EXTERNAL_REVIEW, set only when the installer renders
+// an enabled external review policy). It requires verification, independent
+// review, publication and merge.
+func ExternalReviewEnabled() bool {
+	return MergeEnabled() && PublicationEnabled() && os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" &&
+		os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" && os.Getenv("AI_SDLC_EXTERNAL_REVIEW") == "true"
+}
+
 func PublicationEnabled() bool {
 	return ValidateMode() == nil && os.Getenv("AI_SDLC_PUBLICATION") == "true"
 }
@@ -189,7 +198,7 @@ func (c *Component) Authority() (authority.Policy, authority.Identity, error) {
 			return authority.Policy{}, authority.Identity{}, errors.New("candidate authority ceiling does not match installed capabilities")
 		}
 		for _, grant := range p.Grants {
-			if grant.Operation != "admit-issue" && grant.Operation != "plan-admission" && grant.Operation != "execute-work" && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && grant.Operation == "verify-artifact") && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" && (grant.Operation == "repair-candidate" || grant.Operation == "stop-rejected-work")) && !(PublicationEnabled() && grant.Operation == "publish-candidate") && !(MergeEnabled() && grant.Operation == "merge-publication") {
+			if grant.Operation != "admit-issue" && grant.Operation != "plan-admission" && grant.Operation != "execute-work" && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && grant.Operation == "verify-artifact") && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" && (grant.Operation == "repair-candidate" || grant.Operation == "stop-rejected-work")) && !(PublicationEnabled() && grant.Operation == "publish-candidate") && !(MergeEnabled() && grant.Operation == "merge-publication") && !(ExternalReviewEnabled() && grant.Operation == "repair-external-review") {
 				return authority.Policy{}, authority.Identity{}, errors.New("candidate mode denies downstream authority")
 			}
 		}

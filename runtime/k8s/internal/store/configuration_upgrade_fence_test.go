@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -34,11 +34,13 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-2].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-3].Filename}) {
 		t.Fatal("tool journal migration misclassified")
 	}
-	// 0043 adds tables too: admitted only by its own reviewed list.
-	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") || !slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-1].Filename}) {
+	// 0043 and 0044 add tables too: admitted only by their own reviewed list.
+	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") ||
+		slices.Contains(RelaxationMigrations, "0044_external_review_repair.sql") || slices.Contains(ToolJournalMigrations, "0044_external_review_repair.sql") ||
+		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-2].Filename, catalog[len(catalog)-1].Filename}) {
 		t.Fatal("external review migration misclassified")
 	}
 	changed := slices.Clone(catalog)
@@ -109,6 +111,13 @@ func configurationFenceAt(t *testing.T, count int) {
 	}
 	if count >= 43 {
 		externalReviewFenceAt(t, db, source, tables)
+	}
+	// The external repair child ledger is fenced only by a source that has it (44).
+	if slices.Contains(tables, "external_repair_executions") != (count >= 44) || slices.Contains(tables, "external_repair_model_budgets") != (count >= 44) {
+		t.Fatal("external repair ledger fenced by a source without it", count)
+	}
+	if count >= 44 {
+		externalRepairFenceAt(t, db, source, tables)
 	}
 	history := append(append(slices.Clone(browserUpgradeTables), "review_feedback"), slices.DeleteFunc(slices.Clone(repairUpgradeTables), func(s string) bool { return s == "repair_model_budgets" })...)
 	for _, table := range history {
@@ -258,6 +267,34 @@ func externalReviewFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tab
 		admitted := name == "expired" || name == "sent" || name == "uncertain" || name == "resolve-swept" || name == "resolved"
 		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
 			t.Fatal("external review row", name, err)
+		}
+	}
+}
+
+// externalRepairFenceAt checks that a reserved or active external repair
+// allowance is in flight and a stopped one is history.
+func externalRepairFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tables []string) {
+	t.Helper()
+	ctx := context.Background()
+	for state, admitted := range map[string]bool{"stopped": true, "reserved": false, "active": false} {
+		tx, err := db.Pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(`SET LOCAL session_replication_role = replica`); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(`INSERT INTO external_repair_model_budgets(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at,state)
+ VALUES(gen_random_uuid(),gen_random_uuid(),1,1,1,1,clock_timestamp()+interval '1 hour',$1)`, state); err != nil {
+			tx.Rollback()
+			t.Fatal(state, err)
+		}
+		f := &UpgradeFence{tx: tx, source: source, tables: tables, configurationHistory: true}
+		err = f.inspectHistory(ctx)
+		tx.Rollback()
+		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
+			t.Fatal("external repair allowance", state, err)
 		}
 	}
 }

@@ -2,17 +2,20 @@
 // repair. It runs only when the installation policy enables the feature;
 // disabled, it reads nothing beyond the merge gate and writes nothing.
 //
-// This stage plans: it reads the unresolved threads of a published pull
-// request the merge gate holds on review threads, triages them against the
-// reviewed policy and manifest scope, checks the repair budget and lineage,
-// and answers each thread judged not applicable with its fixed template
-// reply, at most once per thread (store journal, intent first). A thread by
-// a reviewer the policy does not list, and an over-limit thread, are never
-// answered or resolved (externalreview.Answered). With resolveNotApplicable,
-// only a thread whose code is externalreview.Resolvable (outdated) is
-// resolved, including one answered earlier while resolution was off. It
-// records no repair round: rounds are recorded by the stage that derives and
-// runs them, so planning never spends a publication's budget.
+// It plans and hands off: it reads the unresolved threads of a published
+// pull request the merge gate holds on review threads, triages them against
+// the reviewed policy and manifest scope, and answers each thread judged not
+// applicable with its fixed template reply, at most once per thread (store
+// journal, intent first). It then checks the repair budget and lineage. Only
+// a round that passes them (plan-ready) is recorded, which spends it from the
+// publication's budget, and handed to the orchestrator as a signed
+// derivation command (handoff.go); every other outcome records no round. A
+// planner without a signing identity stops at plan-ready and records
+// nothing. A thread by a reviewer the policy does not list, and an
+// over-limit thread, are never answered or resolved
+// (externalreview.Answered). After a push, the items of the pushed round
+// are answered first (addressed.go); only addressed threads are resolved
+// for a repair.
 package externalreviewflow
 
 import (
@@ -32,17 +35,21 @@ var (
 	errStopped = errors.New("external review authority changed")
 )
 
-// Threads reads the unresolved threads of the expected pull request and
-// re-checks that it is still open at the expected head
-// (mergegate.Client.UnresolvedThreads and Current).
+// Threads reads the unresolved threads of the expected pull request,
+// re-checks that it is still open at the expected head, and re-reads one
+// thread's resolution and comment authors immediately before a reply or a
+// resolution (mergegate.Client.UnresolvedThreads, Current and
+// ThreadParticipants).
 type Threads interface {
 	UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error)
 	Current(context.Context, mergegate.Expected) error
+	ThreadParticipants(context.Context, mergegate.Expected, string) (externalreview.Thread, bool, error)
 }
 
 // Forge writes template replies and resolutions (externalreview.Writer).
+// Reply returns the posted comment's node ID.
 type Forge interface {
-	Reply(context.Context, externalreview.WriteFence, string, string) error
+	Reply(context.Context, externalreview.WriteFence, string, string) (string, error)
 	Resolve(context.Context, externalreview.WriteFence, string) error
 }
 
@@ -59,10 +66,15 @@ type Outcome struct {
 	State                         string
 	Items, NotApplicable, Replied int
 	Uncertain                     int
+	// Resolved counts threads resolved after an addressed reply.
+	Resolved int
+	// PersonJoined counts a pushed round's threads left unanswered and
+	// unresolved because a person replied in them.
+	PersonJoined int
 }
 
 // States is the closed set of Outcome states.
-var States = []string{"disabled", "no-threads", "plan-ready", "budget-exhausted", "lineage-refused", "not-applicable-only"}
+var States = []string{"disabled", "no-threads", "addressed", "plan-ready", "derived", "repair-in-progress", "budget-exhausted", "lineage-refused", "not-applicable-only"}
 
 // Planner is the step. Policy is re-read before every forge write.
 type Planner struct {
@@ -71,6 +83,12 @@ type Planner struct {
 	Threads Threads
 	Forge   Forge
 	Now     func() time.Time
+	// Changes, when set, replaces how the files a pushed round changed are
+	// read (default: the round's start and repaired candidates' deltas).
+	Changes func(context.Context, string) ([]string, error)
+	// Identity signs the derivation command. Without it the planner stops at
+	// plan-ready and records no round.
+	Identity IdentityLoader
 	// Self is ai-sdlc's own forge login (the publication credential's).
 	// Its comments count as ai-sdlc's only up to the replies the journal
 	// recorded as sent on that thread.
@@ -117,11 +135,34 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 	for i := range threads {
 		threads[i].SelfReplies = sent[threads[i].ID]
 	}
+	// Threads of a pushed round are answered first (addressed or
+	// not-reproduced); threads any live round owns never reach triage.
+	var out Outcome
+	open := false
+	owned, e := p.replyAddressed(ctx, cfg, s, threads, &out, &open)
+	if e != nil {
+		return out, e
+	}
+	// A new slice: the reader's slice is never modified.
+	threads = slices.DeleteFunc(slices.Clone(threads), func(t externalreview.Thread) bool { return owned[t.ID] })
+	if len(threads) == 0 && open {
+		// Only the open round's threads remain: hand it off if it was not
+		// yet, or report it in progress.
+		out.State, e = p.authorize(ctx, cfg, s, nil)
+		return out, e
+	}
+	if len(threads) == 0 {
+		out.State = "no-threads"
+		if out.Replied+out.Uncertain > 0 {
+			out.State = "addressed"
+		}
+		return out, nil
+	}
 	items, skipped, e := externalreview.Triage(cfg, s.Scope, p.Self, threads)
 	if e != nil {
-		return Outcome{}, ErrPlanner
+		return out, ErrPlanner
 	}
-	out := Outcome{Items: len(items), NotApplicable: len(skipped)}
+	out.Items, out.NotApplicable = len(items), len(skipped)
 	if e = p.replyNotApplicable(ctx, cfg, s, skipped, &out); e != nil {
 		return out, e
 	}
@@ -133,25 +174,41 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 	return out, e
 }
 
-// authorize checks the round the items would start against the budget and
-// lineage of the publication's recorded rounds, without recording it.
+// authorize decides the publication's next round from its recorded rounds.
+// An open round is handed off if it was not yet (repair-in-progress
+// otherwise); a new round that passes the budget and lineage is recorded and
+// handed off (derived), or only reported (plan-ready) without an identity.
 func (p Planner) authorize(ctx context.Context, cfg externalreview.Config, s Subject, items []externalreview.Item) (string, error) {
 	if p.DB.ExpireExternalReviewRounds(ctx) != nil {
 		return "", ErrPlanner
 	}
-	records, e := p.DB.ExternalReviewRounds(ctx, s.PublicationID)
+	records, e := p.DB.ExternalRepairRounds(ctx, s.PublicationID)
 	if e != nil {
 		return "", ErrPlanner
 	}
+	if n := len(records); n > 0 && records[n-1].State == "planned" {
+		if records[n-1].HandoffID != "" || p.Identity == nil {
+			return "repair-in-progress", nil
+		}
+		if e = p.handoff(ctx, s, records, records[n-1]); e != nil {
+			return "", e
+		}
+		return "derived", nil
+	}
 	prior := []externalreview.Lineage{}
-	parent := s.Expected.HeadSHA
-	for _, r := range records {
+	// The original published head is round 1's parent; once a round pushed,
+	// the pull request head is the chain head, never the published one.
+	published, parent := s.Expected.HeadSHA, s.Expected.HeadSHA
+	for i, r := range records {
 		var l externalreview.Lineage
 		if authority.DecodeStrict(r.Lineage, &l) != nil {
 			return "", ErrPlanner
 		}
 		l.ResultHeadSHA = r.ResultHead
 		prior = append(prior, l)
+		if i == 0 {
+			published, parent = l.ParentHeadSHA, l.ParentHeadSHA
+		}
 		if r.ResultHead != "" {
 			parent = r.ResultHead
 		}
@@ -164,23 +221,29 @@ func (p Planner) authorize(ctx context.Context, cfg externalreview.Config, s Sub
 	next := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: s.PublicationID, ParentCandidateID: s.CandidateID,
 		Round: len(prior) + 1, BaseSHA: s.Expected.BaseSHA, ParentHeadSHA: parent, FeedbackSHA256: digest,
 		StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Duration(cfg.DeadlineSeconds) * time.Second).UnixMilli()}
-	// The chain is anchored at the originally published head: the parent of
-	// round 1, or the expected head when no round was recorded. The pull
-	// request must be at the chain's tip.
-	anchor := s.Expected.HeadSHA
-	if len(prior) > 0 {
-		anchor = prior[0].ParentHeadSHA
-	}
-	switch e = externalreview.Authorize(cfg, anchor, prior, next, now); {
-	case e == nil && parent != s.Expected.HeadSHA:
-		return "lineage-refused", nil
-	case e == nil:
-		return "plan-ready", nil
+	switch e = externalreview.Authorize(cfg, published, prior, next, now); {
 	case errors.Is(e, externalreview.ErrBudget):
 		return "budget-exhausted", nil
-	default:
+	case e != nil:
 		return "lineage-refused", nil
 	}
+	// The observed pull request head must be the chain head.
+	if s.Expected.HeadSHA != parent {
+		return "lineage-refused", nil
+	}
+	if p.Identity == nil {
+		return "plan-ready", nil
+	}
+	if e = p.record(ctx, next, items); e != nil {
+		return "", e
+	}
+	if records, e = p.DB.ExternalRepairRounds(ctx, s.PublicationID); e != nil || len(records) != next.Round || records[next.Round-1].ID != next.ID() {
+		return "", ErrPlanner
+	}
+	if e = p.handoff(ctx, s, records, records[next.Round-1]); e != nil {
+		return "", e
+	}
+	return "derived", nil
 }
 
 // fence is the write fence of one step: immediately before each forge write
@@ -203,6 +266,39 @@ func (p Planner) fence(cfg externalreview.Config, s Subject) externalreview.Writ
 			return errStopped
 		}
 		if p.Threads.Current(ctx, s.Expected) != nil {
+			return errStopped
+		}
+		return nil
+	}
+}
+
+// ownThread re-reads one thread and the reply journal and applies Triage's
+// participant rule (externalreview.Config.OwnThread): the thread is still
+// unresolved and every comment is by a listed actor or is one of ai-sdlc's
+// own replies the journal recorded as sent. A thread a person joined (a
+// maintainer writing "don't merge until Y", even during the round) is never
+// answered or resolved.
+func (p Planner) ownThread(ctx context.Context, cfg externalreview.Config, s Subject, thread string) bool {
+	t, resolved, e := p.Threads.ThreadParticipants(ctx, s.Expected, thread)
+	if e != nil || resolved || t.ID != thread {
+		return false
+	}
+	sent, e := p.DB.ExternalReviewSentReplies(ctx, s.PublicationID)
+	if e != nil {
+		return false
+	}
+	t.SelfReplies = sent[thread]
+	return cfg.OwnThread(p.Self, t)
+}
+
+// threadFence is the step's fence for a write on one thread: immediately
+// before the write it also re-checks ownThread.
+func (p Planner) threadFence(fence externalreview.WriteFence, cfg externalreview.Config, s Subject, thread string) externalreview.WriteFence {
+	return func(ctx context.Context) error {
+		if e := fence(ctx); e != nil {
+			return e
+		}
+		if !p.ownThread(ctx, cfg, s, thread) {
 			return errStopped
 		}
 		return nil
@@ -245,12 +341,9 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 		wrote := false
 		if created {
 			wrote = true
-			state := "sent"
-			if p.Forge.Reply(ctx, fence, t.Thread, body) != nil {
-				state = "uncertain"
-			}
+			state, comment := sentReply(p.Forge.Reply(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread, body))
 			if p.finish(func(c context.Context) error {
-				return p.DB.FinishExternalReviewReply(c, s.PublicationID, t.Thread, state)
+				return p.DB.FinishExternalReviewReply(c, s.PublicationID, t.Thread, state, comment)
 			}) != nil {
 				return ErrPlanner
 			}
@@ -271,7 +364,7 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 			if begun {
 				wrote = true
 				resolved := "resolved"
-				if p.Forge.Resolve(ctx, fence, t.Thread) != nil {
+				if p.Forge.Resolve(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread) != nil {
 					resolved = "uncertain"
 				}
 				if p.finish(func(c context.Context) error {
@@ -286,6 +379,16 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 		}
 	}
 	return nil
+}
+
+// sentReply maps a forge reply's result to its journal outcome: "sent" with
+// the posted comment's ID, or "uncertain" with none (a failed reply, or one
+// whose answer named no well-formed comment).
+func sentReply(comment string, e error) (string, string) {
+	if e != nil || !externalreview.ValidCommentID(comment) {
+		return "uncertain", ""
+	}
+	return "sent", comment
 }
 
 // finish records an outcome with its own short deadline, so a cancelled step

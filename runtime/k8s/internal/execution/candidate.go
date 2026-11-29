@@ -64,6 +64,20 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 			return record, ErrAuthority
 		}
 	}
+	if assignment.ExternalReview != nil {
+		// An external review repair must change the tree it started from,
+		// and only files the publication allows outside the test harness
+		// (externalreview.CheckDelta, enforced here independent of the
+		// prompt and again before the push).
+		start, e := workspacebundle.Decode(l.prepared.source)
+		if e != nil {
+			return record, ErrAuthority
+		}
+		tree, e := result.TreeDigest()
+		if e != nil || tree == assignment.TreeSHA256 || externalRepairDelta(assignment.Repository, l.prepared.projectSHA256, start, result) != nil {
+			return record, ErrAuthority
+		}
+	}
 	delta, err := candidate.Build(source, result)
 	if err != nil {
 		return record, ErrAuthority

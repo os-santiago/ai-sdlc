@@ -71,7 +71,7 @@ func DiagnosticStage(err error) string {
 			return "authority-" + stopped.Class
 		}
 		return stopped.Stage
-	case "configuration", "source", "tree-plan", "claim", "proof", "commit-proof":
+	case "configuration", "source", "tree-plan", "claim", "proof", "commit-proof", "round", "scope", "republish":
 		return stopped.Stage
 	case "tree", "commit", "branch", "pull-request":
 		if knownClass(stopped.Class) {
@@ -111,9 +111,17 @@ func fetchSource(ctx context.Context, repo, sha string) (workspacebundle.Bundle,
 // Run takes only an identifier from the signed durable queue. No branch, patch,
 // model answer, target URL or permission can be supplied by an external caller.
 func Run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport) (Proof, error) {
-	return run(ctx, db, policy, review, id, writer, fetchSource)
+	return run(ctx, db, policy, review, id, writer, nil, fetchSource)
 }
-func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport, fetch SourceLoader) (proof Proof, err error) {
+
+// RunRepublishing is Run with a republisher, which an external review repair
+// candidate requires (its command carries ExternalReview). Without one such a
+// candidate stops at "configuration"; no other candidate uses it.
+func RunRepublishing(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport, republisher Republisher) (Proof, error) {
+	return run(ctx, db, policy, review, id, writer, republisher, fetchSource)
+}
+
+func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport, republisher Republisher, fetch SourceLoader) (proof Proof, err error) {
 	if db == nil || policy == nil || review == nil || writer == nil || fetch == nil {
 		return proof, ControllerError{Stage: "configuration"}
 	}
@@ -122,6 +130,20 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	c, record, e := CurrentProof(ctx, db, policy, review, id)
 	if e != nil {
 		return proof, ControllerError{Stage: "authority", Class: "current-" + proofStep(e)}
+	}
+	// An external review repair candidate fast-forwards its round's pull
+	// request branch; the round, the original publication and the chain
+	// head are re-read before the plan and before every effect.
+	var target *store.ExternalRepublishTarget
+	if c.ExternalReview != nil {
+		if republisher == nil {
+			return proof, ControllerError{Stage: "configuration"}
+		}
+		t, e := republishAuthority(ctx, db, policy, review, c)
+		if e != nil {
+			return proof, ControllerError{Stage: "round"}
+		}
+		target = &t
 	}
 	prepareCtx, stop := context.WithTimeout(ctx, 40*time.Second)
 	source, e := fetch(prepareCtx, c.Repository, c.SourceSHA)
@@ -140,13 +162,20 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	if e != nil {
 		return proof, ControllerError{Stage: "tree-plan"}
 	}
+	if target != nil {
+		// Code, not the prompt, decides which files the repair may change
+		// relative to the commit it fast-forwards from.
+		if republishScope(ctx, db, authorizing.ProjectSHA256, c, record) != nil {
+			return proof, ControllerError{Stage: "scope"}
+		}
+	}
 	planDigest := publication.PlanDigest(c, plan)
 	var raw []byte
 	current, _, e := CurrentProof(ctx, db, policy, review, id)
 	if e != nil {
 		return proof, ControllerError{Stage: "authority", Class: "recheck-" + proofStep(e)}
 	}
-	if current != c {
+	if current.ID() != c.ID() {
 		return proof, ControllerError{Stage: "authority", Class: "changed"}
 	}
 	claim, e := db.ClaimPublication(ctx, id, planDigest)
@@ -169,8 +198,16 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}()
 	fence := func(ctx context.Context) error {
 		current, _, e := CurrentProof(ctx, db, policy, review, id)
-		if e != nil || current != c {
+		if e != nil || current.ID() != c.ID() {
 			return publication.ErrPublication
+		}
+		if target != nil {
+			// The round is still live, unmerged and at the same chain head.
+			if roundUnchanged(ctx, func(ctx context.Context) (store.ExternalRepublishTarget, error) {
+				return republishAuthority(ctx, db, policy, review, c)
+			}, *target) != nil {
+				return publication.ErrPublication
+			}
 		}
 		return db.CheckPublication(ctx, claim)
 	}
@@ -208,6 +245,15 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 			return fence(ctx)
 		}
 		receipt, e := invoke(transportFence)
+		if republishNotSent(e, calls, intent.Token != "") {
+			// The republisher returned before its pre-send fence passed (the
+			// branch had already moved, or the fence refused call 2): no write
+			// was sent, so the intent is sealed and nothing is quarantined.
+			cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			_ = db.SealPublicationNotSent(cleanup, intent)
+			return publication.ErrPublication
+		}
 		if e != nil || calls != 2 || intent.Token == "" || receipt.Kind != kind {
 			return publication.ErrPublication
 		}
@@ -231,7 +277,9 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	commit := ""
 	if effect("commit", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 		var e error
-		commit, e = writer.CreateCommit(ctx, f, plan, c.SourceSHA, claim.CommitTime)
+		// A republished commit's only parent is the head it fast-forwards
+		// (republishAuthority checked that the target's is the command's).
+		commit, e = writer.CreateCommit(ctx, f, plan, publication.CommitParent(c), claim.CommitTime)
 		class = publication.StopClass(e)
 		if e != nil || !workspacebundle.ValidSourceSHA(commit) {
 			return store.PublicationReceipt{}, publication.ErrPublication
@@ -239,6 +287,30 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "commit", SHA: commit}, nil
 	}) != nil {
 		return proof, ControllerError{Stage: stage, Class: class}
+	}
+	if target != nil {
+		stage = "republish"
+		if effect("republish", func(f publication.WriteFence) (store.PublicationReceipt, error) {
+			e := republisher.FastForward(ctx, f, target.Branch, target.ParentHeadSHA, commit)
+			if e != nil {
+				return store.PublicationReceipt{}, e
+			}
+			return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "republish", SHA: commit, Branch: target.Branch, PullRequest: target.PullRequest}, nil
+		}) != nil {
+			return proof, ControllerError{Stage: stage}
+		}
+		stage = "proof"
+		evidence, e := db.ReadPublicationEffects(ctx, claim)
+		if e != nil || fence(ctx) != nil {
+			return proof, ControllerError{Stage: stage}
+		}
+		raw, _ = json.Marshal(evidence)
+		proof = Proof{Version: "ai-sdlc.publication-proof/v1", PublicationID: id, PlanSHA256: planDigest, EffectsSHA256: authority.Digest(raw), CommitSHA: commit, Branch: target.Branch, PullRequest: target.PullRequest}
+		raw, _ = json.Marshal(proof)
+		if db.FinishRepublication(ctx, claim, raw, c.ExternalReview.RoundID) != nil {
+			return Proof{}, ControllerError{Stage: "commit-proof"}
+		}
+		return proof, nil
 	}
 	stage = "branch"
 	if effect("branch", func(f publication.WriteFence) (store.PublicationReceipt, error) {
@@ -278,11 +350,28 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	return proof, nil
 }
 
+// republishNotSent reports whether a failed effect is known never to have
+// been sent: the journal recorded its intent (fence call 1) and the
+// republisher reports ErrRepublishNotSent, which it returns only when its
+// pre-send fence (call 2) was not reached or refused. Any other failure
+// after call 1 stays uncertain for reconciliation.
+func republishNotSent(e error, calls int, intent bool) bool {
+	return e != nil && intent && (calls == 1 || calls == 2) && errors.Is(e, ErrRepublishNotSent)
+}
+
 type Runtime struct {
 	DB     *store.DB
 	Policy verificationflow.PolicyLoader
 	Review ReviewLoader
 	Writer Transport
+	// Republisher fast-forwards a pull request branch for an external review
+	// repair candidate. Nil refuses such candidates ("configuration").
+	Republisher Republisher
+	// ExternalReview is set when the installation enables external review
+	// repair (and so grants its journal): each poll then expires queued
+	// republications of rounds that are no longer live and recovers pushes
+	// whose round was never recorded as pushed.
+	ExternalReview bool
 	// Reconciler and Observer, when both set, resolve an uncertain effect
 	// that quarantines publication by a read-only forge observation.
 	Reconciler *publicationrecovery.Reconciler
@@ -295,6 +384,19 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	if e := r.DB.ExpirePublications(ctx); e != nil {
 		return "", e
+	}
+	if r.ExternalReview {
+		// A queued republication whose round is no longer live can never be
+		// claimed: it is expired at once instead of blocking the queue.
+		if e := r.DB.ExpireDeadRepublications(ctx); e != nil {
+			return "", e
+		}
+		if r.Reconciler != nil && r.Observer != nil {
+			// A republication whose push landed but whose round was never
+			// recorded as pushed is finished from a fresh branch read. Its
+			// failure never stops the poll: it is paced and retried.
+			_, _, _ = r.Reconciler.RecoverRepublications(ctx, r.Observer)
+		}
 	}
 	blocked, e := r.DB.PublicationBlocked(ctx)
 	if e != nil {
@@ -319,7 +421,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if e != nil || id == "" {
 		return "publication-idle", e
 	}
-	if _, e = Run(ctx, r.DB, r.Policy, r.Review, id, r.Writer); e != nil {
+	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetchSource); e != nil {
 		return "publication-stopped", e
 	}
 	return "pull-request-published", nil

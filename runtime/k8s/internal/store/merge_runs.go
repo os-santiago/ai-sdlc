@@ -115,7 +115,14 @@ func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
 			IssueNumber int    `json:"issueNumber"`
 			SourceSHA   string `json:"sourceSHA"`
 		}
-		if authority.DecodeStrict(fact.Proof, &proof) != nil || authority.DecodeStrict(fact.Effects, &effects) != nil || len(effects) != 4 || json.Unmarshal(fact.Payload, &original) != nil || command.Repository != original.Repository || command.IssueNumber != original.IssueNumber || command.BaseSHA != original.SourceSHA || command.HeadSHA != proof.CommitSHA || command.TreeSHA != effects[0].Receipt.SHA || command.Branch != proof.Branch || command.PullRequest != proof.PullRequest {
+		if authority.DecodeStrict(fact.Proof, &proof) != nil || authority.DecodeStrict(fact.Effects, &effects) != nil || len(effects) != 4 || json.Unmarshal(fact.Payload, &original) != nil || command.Repository != original.Repository || command.IssueNumber != original.IssueNumber || command.BaseSHA != original.SourceSHA || command.Branch != proof.Branch || command.PullRequest != proof.PullRequest {
+			return ErrExecution
+		}
+		// The head is the published commit, or the result of the last pushed
+		// external review round whose parent chain leads back to it; the
+		// tree is that commit's tree. No other head is accepted.
+		chain, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
+		if e != nil || command.HeadSHA != chain.head || command.TreeSHA != chain.tree {
 			return ErrExecution
 		}
 

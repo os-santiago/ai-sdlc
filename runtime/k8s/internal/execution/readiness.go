@@ -33,6 +33,12 @@ func verifiedSnapshot(ctx context.Context, db *store.DB, p authority.Policy, con
 		}
 		return verifiedSnapshotStatus(ctx, db, p, config, c, "running")
 	}
+	if c.ExternalReview != nil {
+		if _, _, err := externalRepairPreparation(ctx, db, p, c); err != nil {
+			return intake.Snapshot{}, ErrAuthority
+		}
+		return verifiedSnapshotStatus(ctx, db, p, config, c, "running")
+	}
 	return verifiedSnapshotStatus(ctx, db, p, config, c, "ready")
 }
 func verifiedSnapshotStatus(ctx context.Context, db *store.DB, p authority.Policy, config intake.Config, c Command, expectedStatus string) (intake.Snapshot, error) {

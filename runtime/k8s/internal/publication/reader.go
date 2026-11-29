@@ -109,6 +109,8 @@ func (r *Reader) valid(x Expectation) bool {
 		return pilotBranch.MatchString(x.Branch)
 	case EffectPullRequest:
 		return pilotBranch.MatchString(x.Branch) && workspacebundle.ValidDigest(x.PlanDigest)
+	case EffectRepublish:
+		return pilotBranch.MatchString(x.Branch) && x.SHA != x.Source
 	}
 	return false
 }
@@ -208,6 +210,20 @@ func (r *Reader) Observe(ctx context.Context, x Expectation) (Observation, error
 			return absent()
 		}
 		return exact(ref.at(x.Branch, x.SHA))
+	case EffectRepublish:
+		// The branch at the repaired commit is the fast-forward; still at its
+		// parent, it is absent; anywhere else (or gone) it is different. The
+		// update applies only from the parent, so after the attempt settled
+		// both mean it is not applied (publicationrecovery).
+		var ref gitRef
+		found, e := r.get(ctx, "/git/ref/heads/"+x.Branch, nil, &ref)
+		if e != nil {
+			return Observation{}, e
+		}
+		if found && ref.at(x.Branch, x.Source) {
+			return absent()
+		}
+		return exact(found && ref.at(x.Branch, x.SHA))
 	case EffectPullRequest:
 		owner, _, _ := strings.Cut(r.repository, "/")
 		type end struct {

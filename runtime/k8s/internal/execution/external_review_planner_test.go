@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -19,18 +20,64 @@ type plannerThreads struct {
 	calls, currents int
 	threads         []externalreview.Thread
 	moved           bool
+	// joined replaces a thread's comment authors on the per-write re-read
+	// (ThreadParticipants) only: a person replying after the step's read.
+	joined map[string][]string
+	// participantReads counts ThreadParticipants calls.
+	participantReads int
+	// edited marks ai-sdlc's own comments on a thread edited.
+	edited map[string]bool
+}
+
+// ThreadParticipants re-reads one thread as the forge would right before a
+// write: joined authors when set, otherwise the thread as listed; a thread
+// no longer listed reads as resolved.
+func (p *plannerThreads) ThreadParticipants(_ context.Context, _ mergegate.Expected, id string) (externalreview.Thread, bool, error) {
+	p.participantReads++
+	if authors, ok := p.joined[id]; ok {
+		return p.comments(externalreview.Thread{ID: id, Author: authors[0], Comments: len(authors), Authors: authors}), false, nil
+	}
+	for _, t := range p.threads {
+		if t.ID == id {
+			return p.comments(t), false, nil
+		}
+	}
+	return externalreview.Thread{}, true, nil
 }
 
 func (p *plannerThreads) UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error) {
 	p.calls++
 	out := append([]externalreview.Thread{}, p.threads...)
 	for i := range out {
-		if out[i].Authors == nil {
-			out[i].Comments, out[i].Authors = 1, []string{out[i].Author}
-		}
+		out[i] = p.comments(out[i])
 	}
 	return out, nil
 }
+
+// comments fills a fake thread's comments as the forge reports them: one by
+// its author unless Authors is set; the first comment by ai-sdlc's own login
+// (ai-sdlc-bot) has the ID plannerForge.Reply returns for the thread, any
+// other a fixed one of its own; edited marks that first own comment edited.
+func (p *plannerThreads) comments(t externalreview.Thread) externalreview.Thread {
+	if t.Authors == nil {
+		t.Comments, t.Authors = 1, []string{t.Author}
+	}
+	t.CommentIDs, t.Edited = make([]string, len(t.Authors)), make([]bool, len(t.Authors))
+	own := false
+	for i, a := range t.Authors {
+		t.CommentIDs[i] = fmt.Sprintf("PRRC_%s_%d", t.ID, i)
+		if a == "ai-sdlc-bot" && !own {
+			// Only the first comment by the login can be ai-sdlc's reply;
+			// any later one is another comment, with its own ID.
+			own = true
+			t.CommentIDs[i], t.Edited[i] = replyComment(t.ID), p.edited[t.ID]
+		}
+	}
+	return t
+}
+
+// replyComment is the comment ID plannerForge.Reply returns for a thread.
+func replyComment(thread string) string { return "PRRC_reply_" + thread }
 
 func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
 	p.currents++
@@ -43,24 +90,34 @@ func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
 type plannerForge struct {
 	replies, resolves []string
 	fail, failResolve bool
-	beforeReply       func()
+	// comment, when set, replaces the comment ID a reply returns.
+	comment     string
+	beforeReply func()
+	// afterReply runs once a reply was sent, before any resolution.
+	afterReply func()
 }
 
-func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFence, thread, body string) error {
+func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFence, thread, body string) (string, error) {
 	if f.beforeReply != nil {
 		f.beforeReply()
 	}
 	if fence(ctx) != nil {
-		return errors.New("fenced")
+		return "", errors.New("fenced")
 	}
 	if !externalreview.ValidReply(body) {
-		return errors.New("not a template")
+		return "", errors.New("not a template")
 	}
 	f.replies = append(f.replies, thread)
 	if f.fail {
-		return errors.New("lost response")
+		return "", errors.New("lost response")
 	}
-	return nil
+	if f.afterReply != nil {
+		f.afterReply()
+	}
+	if f.comment != "" {
+		return f.comment, nil
+	}
+	return replyComment(thread), nil
 }
 
 func (f *plannerForge) Resolve(ctx context.Context, fence externalreview.WriteFence, thread string) error {
@@ -277,7 +334,7 @@ func TestExternalReviewPlannerResolutionLifecycle(t *testing.T) {
 	cfg3 := enabledPolicy()
 	cfg3.ResolveNotApplicable = true
 	f3, _, forge3, planner3, subject3 := plannerFixture(t, &cfg3)
-	if _, e := f3.Admin.Pool.Exec(`REVOKE UPDATE ON external_review_replies FROM aisdlc_release_manager; GRANT UPDATE(state,finished_at) ON external_review_replies TO aisdlc_release_manager`); e != nil {
+	if _, e := f3.Admin.Pool.Exec(`REVOKE UPDATE ON external_review_replies FROM aisdlc_release_manager; GRANT UPDATE(state,comment_id,finished_at) ON external_review_replies TO aisdlc_release_manager`); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := planner3.Step(ctx, subject3); e == nil || len(forge3.resolves) != 0 {
@@ -310,21 +367,35 @@ func TestExternalReviewPlannerBoundsWritesPerStep(t *testing.T) {
 	}
 }
 
-// The budget comes from the recorded rounds: with the default single round
-// spent (even expired), the plan is refused.
+// The budget comes from the recorded rounds: an open round is in progress,
+// and with the default single round spent (even expired), the plan is
+// refused.
 func TestExternalReviewPlannerHonorsTheBudget(t *testing.T) {
 	cfg := enabledPolicy()
 	f, _, _, planner, subject := plannerFixture(t, &cfg)
 	ctx := context.Background()
 	now := time.Now()
+	// The open round owns another thread, so the bot's thread still asks
+	// for a round, which the budget refuses.
+	items := []externalreview.Item{{Thread: "PRRT_old", Path: "src/main/java/A.java", Text: "an earlier finding"}}
+	itemsRaw, _ := json.Marshal(items)
+	digest, _ := externalreview.FeedbackDigest(items)
 	lineage := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: f.PublicationID, ParentCandidateID: subject.CandidateID, Round: 1,
-		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: subject.Expected.HeadSHA, FeedbackSHA256: strings.Repeat("e", 64), StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
+		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: subject.Expected.HeadSHA, FeedbackSHA256: digest, StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
 	raw, _ := json.Marshal(lineage)
-	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: []byte(`[]`), LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
+	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: itemsRaw, LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
+		t.Fatal(e)
+	}
+	// An open round is in progress (this planner cannot hand it off); once it
+	// ended, expired or not, the default single round is spent.
+	if out, e := planner.Step(ctx, subject); e != nil || out.State != "repair-in-progress" {
+		t.Fatal("open round not reported in progress", out, e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='expired',finished_at=clock_timestamp()`); e != nil {
 		t.Fatal(e)
 	}
 	if out, e := planner.Step(ctx, subject); e != nil || out.State != "budget-exhausted" {
-		t.Fatal("open round did not end the budget", out, e)
+		t.Fatal("ended round did not end the budget", out, e)
 	}
 }
 
@@ -338,13 +409,20 @@ func TestExternalReviewPlannerAuthorizesTheNextRoundAfterAPush(t *testing.T) {
 	ctx := context.Background()
 	published, pushed := subject.Expected.HeadSHA, strings.Repeat("d", 40)
 	now := time.Now()
+	// Round 1 addressed an earlier thread, which is resolved now.
+	items := []externalreview.Item{{Thread: "PRRT_old", Path: "src/main/java/A.java", Text: "an earlier finding"}}
+	itemsRaw, _ := json.Marshal(items)
+	digest, _ := externalreview.FeedbackDigest(items)
 	lineage := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: f.PublicationID, ParentCandidateID: subject.CandidateID, Round: 1,
-		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: published, FeedbackSHA256: strings.Repeat("e", 64), StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
+		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: published, FeedbackSHA256: digest, StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
 	raw, _ := json.Marshal(lineage)
-	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: []byte(`[]`), LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
+	if e := f.DB.PlanExternalReviewRound(ctx, store.ExternalReviewRound{ID: lineage.ID(), PublicationID: f.PublicationID, Round: 1, Lineage: raw, Items: itemsRaw, LineageSHA256: strings.Repeat("b", 64), FeedbackSHA256: lineage.FeedbackSHA256, DeadlineAt: now.Add(time.Hour)}); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='pushed',result_head=$1,finished_at=clock_timestamp()`, pushed); e != nil {
+	// Fixture-only: the rows the republish stage leaves for a push (the
+	// round's child and its published republication).
+	republication := execution.InsertRepublicationForTest(t, f.Admin, lineage.ID(), "execution-"+strings.Repeat("9", 64), subject.CandidateID, "published", '9')
+	if _, e := f.Admin.Pool.Exec(`UPDATE external_review_rounds SET state='pushed',result_head=$1,result_tree=repeat('e',40),handoff_id='external-repair-command-'||repeat('1',64),republication_id=$2,finished_at=clock_timestamp()`, pushed, republication); e != nil {
 		t.Fatal(e)
 	}
 	threads.threads = threads.threads[:1]
@@ -460,5 +538,45 @@ func TestExternalReviewPlannerDoesNotTrustThePublicationLogin(t *testing.T) {
 	threads3.threads = []externalreview.Thread{early}
 	if _, e := planner3.Step(ctx, subject3); e != nil || len(forge3.replies) != 0 || len(forge3.resolves) != 0 {
 		t.Fatal("publication login comment before any reply trusted", forge3.replies, forge3.resolves, e)
+	}
+}
+
+// A person who replies between the step's read and a not-applicable reply,
+// or between that reply and its resolution, prevents the write: the write
+// fence re-reads the thread. A reply whose answer names no well-formed
+// comment is uncertain, so it vouches for nothing and is never resolved.
+func TestExternalReviewPlannerRereadsTheThreadBeforeEachWrite(t *testing.T) {
+	ctx := context.Background()
+	stale := externalreview.Thread{ID: "PRRT_stale", CommentID: 4, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding"}
+	joined := map[string][]string{"PRRT_stale": {"coderabbitai", "maintainer"}}
+	for name, c := range map[string]struct {
+		before, after   bool
+		comment         string
+		replies         int
+		state, resolved string
+	}{
+		"joined before the reply": {true, false, "", 0, "uncertain", "none"},
+		"joined after the reply":  {false, true, "", 1, "sent", "uncertain"},
+		"malformed comment ID":    {false, false, "bad id!", 1, "uncertain", "none"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := enabledPolicy()
+			cfg.ResolveNotApplicable = true
+			f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+			threads.threads = []externalreview.Thread{stale}
+			forge.comment = c.comment
+			if c.before {
+				forge.beforeReply = func() { threads.joined = joined }
+			}
+			if c.after {
+				forge.afterReply = func() { threads.joined = joined }
+			}
+			if _, e := planner.Step(ctx, subject); e != nil || len(forge.replies) != c.replies || len(forge.resolves) != 0 {
+				t.Fatal("writes", e, forge.replies, forge.resolves)
+			}
+			if state, resolveState, _ := replyRow(t, f, "PRRT_stale"); state != c.state || resolveState != c.resolved {
+				t.Fatal("journal", state, resolveState)
+			}
+		})
 	}
 }

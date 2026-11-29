@@ -10,6 +10,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -35,7 +36,17 @@ type Command struct {
 	AuthorityRevision string            `json:"authorityRevision"`
 	ExpiresAt         int64             `json:"expiresAt"`
 	Repair            *repair.Reference `json:"repair,omitempty"`
+	// ExternalReview binds a generation to one recorded external review
+	// repair round (docs/operations/external-review-repair.md). It is
+	// omitted when nil, so the bytes and ID of every other command are
+	// unchanged.
+	ExternalReview *externalreview.Reference `json:"externalReview,omitempty"`
 }
+
+// MaxExternalReviewAttempt is the highest attempt an external review repair
+// child can have: one past an original (1) or review-repaired (2) candidate,
+// plus at most externalreview.MaxRoundsLimit chained rounds.
+const MaxExternalReviewAttempt = 2 + externalreview.MaxRoundsLimit
 
 // BaseGenerationSeconds is the generation budget the original 20-minute
 // command lifetime was sized for: 600 s of generation inside the 720 s
@@ -89,6 +100,15 @@ func Verify(p authority.Policy, receipt authority.Receipt, raw []byte, now time.
 		time.UnixMilli(c.ExpiresAt).After(now.Add(time.Hour)) ||
 		p.VerifyReceipt(receipt, "worker", "execute-work", raw) != nil {
 		return Command{}, ErrAuthority
+	}
+	if c.ExternalReview != nil {
+		// An external repair child is never a review repair, starts from an
+		// earlier attempt's candidate and never outlives its round.
+		r := c.ExternalReview
+		if c.Repair != nil || c.Attempt < 2 || c.Attempt > MaxExternalReviewAttempt || !r.Valid() || r.StartCandidateID == c.ID() || c.ExpiresAt > r.DeadlineAt {
+			return Command{}, ErrAuthority
+		}
+		return c, nil
 	}
 	if (c.Repair == nil && c.Attempt != 1) || (c.Repair != nil && (c.Attempt != 2 || !c.Repair.Valid() || c.Repair.ParentCandidateID == c.ID())) {
 		return Command{}, ErrAuthority

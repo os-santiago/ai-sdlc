@@ -1,6 +1,6 @@
 # External review repair
 
-Status: **off by default.** The building blocks, the journal, the planning step and the journal sweep are in place. Deriving, verifying and pushing a repaired candidate is the next stage. This page describes the design and what runs today.
+Status: **off by default.** With the policy enabled, one bounded round runs end to end: planning, derivation, generation, verification, a fresh independent review, the push to the same pull request branch, and the replies. This page describes the design and what runs.
 
 ## Problem
 
@@ -22,7 +22,7 @@ It also refuses any work item that has already published (`NOT EXISTS publicatio
 | Guarantee | How it is enforced (`internal/externalreview`) |
 |---|---|
 | Reviewer text is untrusted | `Sanitize` checks size, encoding and charset. `Fence` emits the text only as JSON inside a fixed `<untrusted-external-review>` fence (see the table below) |
-| Only reviewed actors | `Config.Actors`. A thread is ai-sdlc's only while every comment in it is by a listed actor or is one of ai-sdlc's own replies. Comments by the publication credential's login are never trusted by login alone. On a thread, they count as ai-sdlc's only up to the number of replies the journal recorded as `sent` on it, which is zero before ai-sdlc answers. Any further comment by that login is a person's. In gh-cli mode the publication login is the installing maintainer's own account, so that maintainer's "still wrong, don't merge" counts as a human reply. The reader collects the comment count and the author of the first 20 comments. A thread anyone else opened or joined is classified `author-not-allowed` first, whatever else holds for it, for example a reviewer's thread where a maintainer replied "still wrong, don't merge". So is a thread with more than 20 comments, or with a comment from an account the forge no longer names. Such a thread never reaches the generator, and ai-sdlc never replies to it or resolves it. It is not ai-sdlc's to answer, so it keeps holding the merge gate until a person resolves it. The rule is applied again from a fresh read on every step, so a person who joins after ai-sdlc's reply also prevents the resolution |
+| Only reviewed actors | `Config.Actors`. A thread is ai-sdlc's only while every comment in it is by a listed actor or is one of ai-sdlc's own replies. Comments by the publication credential's login are never trusted by login alone. On a thread, such a comment counts as ai-sdlc's only when its comment ID is one the journal recorded for a `sent` reply on that thread and the forge does not report it edited (`lastEditedAt`). Before ai-sdlc answers there is no such ID. Any comment the forge reports edited, by anyone, including a listed reviewer's, counts as a person's: someone with edit rights may have changed it (an admin writing "don't merge" into a bot comment). Any other comment by that login, including one that replaces a deleted reply or an edited reply, is a person's. In gh-cli mode the publication login is the installing maintainer's own account, so that maintainer's "still wrong, don't merge" counts as a human reply. The reader collects the comment count and the author, ID and edit flag of the first 20 comments. A thread anyone else opened or joined is classified `author-not-allowed` first, whatever else holds for it, for example a reviewer's thread where a maintainer replied "still wrong, don't merge". So is a thread with more than 20 comments, or with a comment from an account the forge no longer names. Such a thread never reaches the generator, and ai-sdlc never replies to it or resolves it. It is not ai-sdlc's to answer, so it keeps holding the merge gate until a person resolves it. The rule is applied again from a fresh read on every step, and once more from a re-read of the thread right before each addressed reply and each resolution (and inside the write fence), so a person who joins during the round, or after ai-sdlc's reply, also prevents the reply or the resolution |
 | Files are limited by code, not by the prompt | `CheckDelta` refuses a repaired delta that changes a path `publication.allow` does not admit (deny rules and `.github/**` win), or that changes the test harness or the dependency set. `Triage` also skips threads on such paths. The harness is the manifest's `verification.harnessGlobs` plus its dependency files; a manifest without a verification block (such as the built-in reference repositories) uses the default harness below |
 | Budget | `Authorize`: at most `maxRounds` rounds per publication (default 1, at most 3). An open or failed round ends the budget. Each round has a deadline (`deadlineSeconds`, default 45 minutes, at most 2 hours) |
 | Thread bound | `maxThreads` per round (default 5, at most 10). Threads beyond it are classified `over-thread-limit` and get no reply, so a later round can still address them. A pull request with more than 100 threads is not read. A first comment over 64 KiB is not held: the thread is `unreadable`, and the rest of the read goes on. Comment bodies are read in batches of at most 10 per response (2 MiB each, split in halves when larger) |
@@ -86,16 +86,29 @@ Each not-applicable code is answered, resolvable, or neither, for a stated reaso
 
 Turning `resolveNotApplicable` on later resolves the `outdated` threads already answered. A resolution whose intent failed to record is retried by the next step. One whose forge outcome is unknown is `uncertain` and never retried.
 
-## What runs today: planning
+## Planning and derivation
 
 Planning runs only when the policy is enabled. After a merge poll that finds a published pull request waiting on `review-threads-unresolved`, the release manager does the following:
 
 1. Reads the pull request's unresolved threads (`mergegate.Client.UnresolvedThreads`).
 2. Triages them (`externalreview.Triage`).
 3. Answers each not-applicable thread once with its fixed template reply. The reply is journaled in `external_review_replies` before the forge call and finished as `sent`, or as `uncertain` when the outcome is unknown. A thread with any row is never answered again. The thread is resolved only when `resolveNotApplicable` allows it, also journaled first.
-4. Checks the round the remaining items would start against the budget and lineage of the recorded rounds (`externalreview.Authorize`).
+4. Checks the round the remaining items would start against the budget and lineage of the recorded rounds (`externalreview.Authorize`). Round 1's parent is the published head; after a pushed round, the parent is that round's result, and a pull request whose head is not that chain head is refused (`lineage-refused`).
+5. Records a round that passes (`plan-ready`) in `external_review_rounds`, which spends it from the budget, and hands it to the orchestrator: the signed `repair-external-review` command (`externalreview.Command`) is appended to the outbox in the transaction that sets the round's `handoff_id`. A round is handed off at most once. A round recorded just before a failed hand-off is handed off on the next step with its recorded lineage. While a round is open, the step reports `repair-in-progress`.
 
-Planning records no round, so it never spends a publication's budget; rounds are recorded by the stage that runs them. At most `maxThreads` threads get a forge write per step. Immediately before every forge write, the write fence re-checks:
+Only a round that passes the budget and lineage is recorded; every other outcome records nothing. Recording and hand-off need the installation to enable the signed operation (`AI_SDLC_EXTERNAL_REVIEW`, rendered only with an enabled policy); without it the step stops at `plan-ready`.
+
+The orchestrator derives a handed-off round in its signed inbox transaction (`externalreviewflow.DeriveEffect`):
+- it re-reads the round (planned, before its deadline, with the command's `handoff_id`), checks that the command's reference binds the round's lineage, and that the journaled items are the ones the lineage binds;
+- it reads the start candidate (round 1: the published candidate; later rounds: the previous pushed round's own child) and verifies its signed generation as it was issued, under the current policy, with the current generation profile and model configuration;
+- it takes the work item's ledger locks, checks the issue snapshot, and inserts one `external_repair_executions` row (the unique round refuses a second child) and a new `external_repair_model_budgets` allowance;
+- it appends the child `execute-work` command: the start candidate's command with the next attempt, the round reference (`externalReview`), and an expiry no later than the round's deadline;
+- after every wait, it rechecks the reservation, the round, the issue, its inputs and the clock.
+
+The child's allowance is the reviewed per-attempt model limits: a new, bounded allowance per round, never a transfer or refund of the original budget's capacity. The operator's `maxRounds` bounds how many exist.
+
+Every forge write re-reads the policy first, and a disabled policy refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing.
+At most `maxThreads` threads get a forge write per step. Immediately before every forge write, the write fence re-checks:
 - the policy: still enabled, with the same actors, thread bound and `resolveNotApplicable`;
 - the publication: still published for the same candidate, with no merge attempt queued, claimed, merged, or failed other than provably not sent;
 - the pull request: still open, not a draft, at the expected head, base and branch.
@@ -105,10 +118,54 @@ Any change refuses the write. When the policy is disabled, the step reads nothin
 The release manager logs one bounded line per step, for example:
 
 ```text
-external review: plan-ready pull_request=11 items=1 not_applicable=0 replied=0 uncertain=0
+external review: derived pull_request=11 items=1 not_applicable=0 replied=0 resolved=0 uncertain=0
 ```
 
-The possible states are `disabled`, `no-threads`, `plan-ready`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
+The possible states are `disabled`, `no-threads`, `addressed`, `plan-ready`, `derived`, `repair-in-progress`, `budget-exhausted`, `lineage-refused` and `not-applicable-only`. A failed step logs `external review stopped safely`, and it is counted in `ai_sdlc_stops_total{loop="external-review"}`.
+
+## Generation, verification and review
+
+The worker runs the child like a review repair child, on its own ledger:
+- The inbox accepts the child only with its committed `external_repair_executions` row (same ID, payload, attempt and expiry), a reserved allowance and a running work item.
+- Preparation re-reads the round's sanitized items (only for a committed child whose round is planned, handed off and before its deadline), checks that the reference binds the round, that the items are the ones the lineage binds, and that the start candidate's trees, delta and signed generation match. The child must be exactly the start command with only the attempt, expiry and reference changed. The workspace starts from the original source plus the start candidate's delta, and the items enter the prompt only as the fenced JSON of Stage A.
+- Capture refuses an export whose tree equals the start tree, and applies `CheckDelta` to the files changed since the start tree. The candidate stays cumulative against the original source.
+- An expired child stops only its own allowance; it never fails the work item, whose pull request is still open. A rejected review of an external child never derives a review repair.
+
+Verification and the independent review then run as for any candidate, with the installed review profile and configuration.
+
+## Republish
+
+The verifier's publication handoff copies the child's round reference into the signed publication command (`publication.Command.ExternalReview`). The release manager checks that it is exactly the reference of the candidate's signed generation, so an external repair candidate can never be published as a new branch and pull request, and no other candidate can republish.
+
+Before the plan and before each effect, the release manager re-reads:
+- the round: planned, handed off, before its deadline, and the round that derived this candidate (`store.ReadExternalRepublishTarget`);
+- the chain: every earlier round of the publication pushed, in order, and the parent head is the published head (round 1) or the previous round's result;
+- no merge request of the publication was sent;
+- the original publication, re-verified with the current issue, policy and review configuration. The repaired candidate must have the same work item, issue, base, authority revision and reviewer profile.
+
+It applies `CheckDelta` to the files the repaired candidate changes relative to its start candidate (`externalreview.ChangedPaths`), under the manifest of the authorizing policy. It then journals three effects with the usual intent, fence and reconciliation: `tree`, `commit` (whose only parent is the pull request head), and `republish`, which calls `Writer.FastForward` on the original branch (GraphQL `updateRefs` with `beforeOid` and `force: false`). If the branch had already moved, or the second fence call refuses, the fast-forward is never sent and the effect is sealed not-sent: the republisher reports a write as sent only after that call passes. An uncertain republish is reconciled by reading the branch once the attempt has settled. At the repaired commit it completes. At the parent, or at any other commit, it is recorded not applied: the update applies only from the parent and only forward, so it can no longer land, and the round stays unpushed. Either way the quarantine on every publication lifts. The republisher re-reads the policy before its write.
+
+`FinishRepublication` records, in one transaction, the publication's proof and the round as `pushed` with its result head, Git tree and republication. A republication never becomes a published record of its own.
+
+If the push landed but the round was never recorded as pushed (`FinishRepublication` failed after a crash, an expired claim or the deadline, or an uncertain republish was reconciled as applied), each publication poll recovers it: once the attempt has settled, and only when a fresh read shows the branch exactly at the recorded commit, `store.RecoverRepublication` records the round as pushed (even past its deadline) and the republication as published, with an observed receipt. It requires the round to be the publication's latest, handed off and not pushed, and no merge request sent.
+
+A queued republication whose round is no longer live (not planned, past its deadline, or with a merge sent) can never be claimed. Each poll expires it (`store.ExpireDeadRepublications`) so that it does not block later publications until its own expiry.
+
+## Merge
+
+The merge of the original publication expects the head the pushed chain ends at (`store.ExternalReviewMergeHead`): the published head, or the last pushed round's result when every pushed round fast-forwards from the head before it, records a published republication of its own child generation, and the pushed rounds are rounds 1 to k. The tree is that head's tree. Both the merge controller and the merge journal refuse any other head, so neither a push by someone else nor a broken chain can be merged.
+
+## Replies after a push
+
+On the next step after a push, each item of a pushed round whose thread is still unresolved is answered once, through the reply journal:
+- `addressed in <commit> after fresh verification and independent review.`, then resolved, when the repaired candidate changed the item's file;
+- the `not-reproduced` template otherwise, never resolved: a person decides.
+
+Threads that a planned or pushed round owns never go back to triage, so a thread the push made outdated is still answered as addressed. ai-sdlc resolves only threads it addressed with a verified and reviewed repair.
+
+A round's thread that a person replied in is never answered or resolved, whether the reply came before the round, during it, or between ai-sdlc's reply and its resolution: right before the reply and right before the resolution, the release manager re-reads the thread's comment authors and the reply journal and applies the participant rule above. The thread keeps holding the merge gate until a person resolves it.
+
+Today "addressed" means that the repaired candidate changed the item's file and passed verification and review as a whole. Per-item addressing (the generator declaring which items it addressed, and the independent review judging each) is a follow-up. Until then a guard applies: an addressed thread is resolved only when it is the round's only item on that file. When several items share a file, each gets the addressed reply, but the threads stay unresolved for a person, because a changed file does not show which of them was fixed.
 
 ## Journal and upgrades
 
@@ -117,6 +174,15 @@ Migration 0043 adds two tables:
 - `external_review_replies`.
 
 Both tables are owned by the release manager under row-level security and granted with the merge capability. A configuration upgrade from a source without 0043 is admitted (`store.ExternalReviewMigrations`). On a source with 0043, a planned round, or a reply or resolution still at `intent`, is in-flight work that the upgrade fence refuses.
+
+Migration 0044 extends the journal:
+- `external_review_rounds` gains `handoff_id`, `republication_id` and `result_tree`. A pushed round must have all three.
+- `external_repair_executions`: one child per round, written by the orchestrator.
+- `external_repair_model_budgets`: the child's allowance. The orchestrator writes it, the worker consumes it, and at most one is live per work item.
+- The publication effect kinds gain `republish`.
+- `external_review_replies` gains `comment_id`: the ID of the comment a sent reply posted. Earlier rows have none, so they vouch for no comment.
+
+Only an installation that enables the feature (`AI_SDLC_EXTERNAL_REVIEW` on the migrator) grants the release manager's round hand-off and push columns, the orchestrator's child derivation (the only inserts into the two child tables) and the worker's round read. The worker reads only a round whose child generation is live (queued or claimed). Every component keeps a read of the two child tables, because its ledger queries name them, and the worker keeps its update of the allowance columns, because every model reservation locks the allocation's allowance row (`FOR UPDATE`). With the feature off those tables are empty and nothing can insert into them.
 
 The table constraints repeat the reply rules: no row for `author-not-allowed` or `over-thread-limit`, and resolution only for an addressed or `outdated` thread after a sent reply. The participant rule cannot be enforced in SQL, because the database never sees forge comments. It is enforced from each step's fresh read, before any reply or resolution intent is recorded.
 
@@ -158,11 +224,9 @@ A manifest without a `verification` block has no harness globs or dependency set
 
 For example, `tests/ttl.test.mjs` in the saferus reference repository is harness, while `web/static/ttl.js` is not. A manifest with a verification block uses only its own harness.
 
-## Next stage
 
-The following land in a separate change, because they change the signed execution and publication command contracts:
-1. Recording a planned round, and deriving it into a generation from the published tree with `Assignment.ExternalReview`. The delta stays cumulative against the original base, and `CheckDelta` is applied to the delta from the published head.
-2. Verification and a fresh independent review of the repaired candidate.
-3. A publication journal effect that creates the commit with the published head as its only parent, then calls `FastForward`.
-4. The merge gate accepting the recorded chain as the expected head.
-5. Addressed replies and resolutions.
+0044 is admitted from sources without it by the same argument as 0043. A reserved or active child allowance is in-flight work that the fence refuses.
+
+## Not yet automated
+
+- A round whose child fails, expires or is rejected is not stopped early: it ends at its deadline, and the budget stays spent.

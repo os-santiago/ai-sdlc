@@ -46,7 +46,7 @@ func verificationClaimFixture(t *testing.T, configure ...func(*fixture)) (*lifec
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.Admin.Pool.Exec(`GRANT SELECT,INSERT ON verification_handoffs TO aisdlc_worker; GRANT UPDATE(cleanup_state) ON execution_lifecycles TO aisdlc_worker; GRANT SELECT ON verification_handoffs,execution_candidates TO aisdlc_verifier; GRANT SELECT,INSERT,UPDATE ON verification_requests,verification_effects TO aisdlc_verifier`); err != nil {
+	if _, err = f.Admin.Pool.Exec(`GRANT SELECT,INSERT ON verification_handoffs TO aisdlc_worker; GRANT UPDATE(cleanup_state) ON execution_lifecycles TO aisdlc_worker; GRANT SELECT ON verification_handoffs,execution_candidates,external_repair_executions,external_repair_model_budgets TO aisdlc_verifier; GRANT SELECT,INSERT,UPDATE ON verification_requests,verification_effects TO aisdlc_verifier`); err != nil {
 		t.Fatal(err)
 	}
 	var config, pod string

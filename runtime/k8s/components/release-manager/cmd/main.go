@@ -158,6 +158,12 @@ func main() {
 			return
 		}
 		planner := externalReviewPlanner(c.DB, externalReviewPolicy, threads, writer, value)
+		// Recording and handing off a round needs the installation to enable
+		// the signed derivation (AI_SDLC_EXTERNAL_REVIEW); otherwise the
+		// planner stops at plan-ready and records nothing.
+		if bootstrap.ExternalReviewEnabled() {
+			planner.Identity = c.Authority
+		}
 		outcome, e := planner.Step(ctx, externalreviewflow.Subject{PublicationID: wait.PublicationID, CandidateID: wait.CandidateID, Expected: wait.Expected, Scope: externalreview.ManifestScope{Manifest: manifest}})
 		if e != nil {
 			metrics.Stop("release-manager", "external-review", metrics.Unclassified)
@@ -241,7 +247,18 @@ func main() {
 			metrics.ForgetQuarantined("publication")
 			return
 		}
-		r := publicationflow.Runtime{DB: c.DB, Policy: policy, Review: review, Writer: w, Reconciler: reconciler, Observer: observer}
+		r := publicationflow.Runtime{DB: c.DB, Policy: policy, Review: review, Writer: w, Reconciler: reconciler, Observer: observer, ExternalReview: bootstrap.ExternalReviewEnabled()}
+		// External review repair candidates are republished only while the
+		// installed policy enables the feature; the republisher re-reads it
+		// before its write.
+		if cfg, e := externalReviewPolicy(); e == nil && cfg.Enabled {
+			if forge, e := externalreview.NewWriter(value); e == nil {
+				r.Republisher = publicationflow.ForgeRepublisher{Writer: forge, Enabled: func() bool {
+					current, e := externalReviewPolicy()
+					return e == nil && current.Enabled
+				}}
+			}
+		}
 		state, e := r.PollOnce(ctx)
 		countDelivery(state)
 		if blocked, err := c.DB.PublicationBlocked(ctx); err != nil {
@@ -539,7 +556,7 @@ func externalReviewLine(pullRequest int, o externalreviewflow.Outcome) string {
 		}
 	}
 	return "external review: " + state + " pull_request=" + strconv.Itoa(pullRequest) + " items=" + strconv.Itoa(o.Items) +
-		" not_applicable=" + strconv.Itoa(o.NotApplicable) + " replied=" + strconv.Itoa(o.Replied) + " uncertain=" + strconv.Itoa(o.Uncertain)
+		" not_applicable=" + strconv.Itoa(o.NotApplicable) + " replied=" + strconv.Itoa(o.Replied) + " resolved=" + strconv.Itoa(o.Resolved) + " uncertain=" + strconv.Itoa(o.Uncertain) + " person_joined=" + strconv.Itoa(o.PersonJoined)
 }
 
 // sampleMergeWait records the latest waits the rotation holds. It does not

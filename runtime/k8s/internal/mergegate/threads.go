@@ -12,10 +12,10 @@ import (
 )
 
 // threadContentQuery is fixed: it reads the review threads of one pull
-// request and the identity and author of each thread's first
+// request and the identity, author and edit time of each thread's first
 // externalreview.MaxThreadComments comments, without bodies
 // (commentBodyQuery reads the first comment's). It is never a mutation.
-const threadContentQuery = `query($number:Int!,$owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number headRefOid reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{id isResolved isOutdated path line comments(first:20){totalCount nodes{id databaseId author{login}}}}}}}}`
+const threadContentQuery = `query($number:Int!,$owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number headRefOid reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{id isResolved isOutdated path line comments(first:20){totalCount nodes{id databaseId author{login} lastEditedAt}}}}}}}`
 
 // commentBodyQuery is fixed: it reads the bodies of the given review
 // comments and nothing else. It is never a mutation.
@@ -71,6 +71,7 @@ func (c *Client) UnresolvedThreads(ctx context.Context, e Expected) ([]externalr
 									ID         string
 									DatabaseID int64 `json:"databaseId"`
 									Author     *struct{ Login string }
+									Edited     *string `json:"lastEditedAt"`
 								}
 							}
 						}
@@ -108,16 +109,20 @@ func (c *Client) UnresolvedThreads(ctx context.Context, e Expected) ([]externalr
 		if n.Line != nil && *n.Line > 0 {
 			line = *n.Line
 		}
-		authors := make([]string, 0, len(n.Comments.Nodes))
+		authors, ids, edited := make([]string, 0, len(n.Comments.Nodes)), make([]string, 0, len(n.Comments.Nodes)), make([]bool, 0, len(n.Comments.Nodes))
 		for _, c := range n.Comments.Nodes {
 			login := ""
 			if c.Author != nil && len(c.Author.Login) <= 64 {
 				login = c.Author.Login
 			}
-			authors = append(authors, login)
+			id := ""
+			if len(c.ID) <= 256 {
+				id = c.ID
+			}
+			authors, ids, edited = append(authors, login), append(ids, id), append(edited, c.Edited != nil)
 		}
 		out = append(out, externalreview.Thread{ID: n.ID, CommentID: first.DatabaseID, Author: first.Author.Login, Path: n.Path, Line: line, Outdated: *n.Outdated,
-			Comments: *n.Comments.Total, Authors: authors})
+			Comments: *n.Comments.Total, Authors: authors, CommentIDs: ids, Edited: edited})
 		comments = append(comments, first.ID)
 	}
 	for i := 0; i < len(out); i += bodyBatch {
@@ -170,6 +175,74 @@ func (c *Client) commentBodies(ctx context.Context, ids []string, threads []exte
 		threads[i].Body = *n.Body
 	}
 	return nil
+}
+
+// threadParticipantsQuery is fixed: it reads one review thread's resolution,
+// its pull request and the node ID, author and edit time of each of its first
+// externalreview.MaxThreadComments comments, without bodies. It is never a
+// mutation.
+const threadParticipantsQuery = `query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved pullRequest{number headRefOid repository{nameWithOwner}} comments(first:20){totalCount nodes{id author{login} lastEditedAt}}}}}}`
+
+// ThreadParticipants re-reads one review thread of the expected pull request
+// immediately before an external review reply or resolution: whether it is
+// resolved, its comment count and the author, node ID and edit flag of each
+// of its first MaxThreadComments comments ("" for an account the forge no
+// longer names), as UnresolvedThreads reads them. The thread must belong to
+// the expected pull request, still at the expected head. The returned Thread
+// carries only ID, Author (the first comment's), Comments, Authors,
+// CommentIDs and Edited.
+func (c *Client) ThreadParticipants(ctx context.Context, e Expected, id string) (externalreview.Thread, bool, error) {
+	if c == nil || c.http == nil || e.Repository != c.repository || e.PullRequest < 1 || !workspacebundle.ValidSourceSHA(e.HeadSHA) || id == "" || len(id) > 256 {
+		return externalreview.Thread{}, false, ErrGate
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(map[string]any{"query": threadParticipantsQuery, "variables": map[string]any{"id": id}})
+	var response struct {
+		Errors []json.RawMessage
+		Data   *struct {
+			Node *struct {
+				ID       string
+				Resolved *bool `json:"isResolved"`
+				Pull     *struct {
+					Number     int
+					Head       string `json:"headRefOid"`
+					Repository *struct {
+						Name string `json:"nameWithOwner"`
+					}
+				} `json:"pullRequest"`
+				Comments *struct {
+					Total *int `json:"totalCount"`
+					Nodes []struct {
+						ID     string
+						Author *struct{ Login string }
+						Edited *string `json:"lastEditedAt"`
+					}
+				}
+			}
+		}
+	}
+	if c.read(ctx, "/graphql", raw, &response) != nil || len(response.Errors) != 0 || response.Data == nil || response.Data.Node == nil {
+		return externalreview.Thread{}, false, ErrGate
+	}
+	n := response.Data.Node
+	if n.ID != id || n.Resolved == nil || n.Pull == nil || n.Pull.Repository == nil || n.Pull.Repository.Name != c.repository || n.Pull.Number != e.PullRequest || n.Pull.Head != e.HeadSHA ||
+		n.Comments == nil || n.Comments.Total == nil || *n.Comments.Total < 1 || len(n.Comments.Nodes) != min(*n.Comments.Total, externalreview.MaxThreadComments) {
+		return externalreview.Thread{}, false, ErrGate
+	}
+	authors, ids, edited := make([]string, 0, len(n.Comments.Nodes)), make([]string, 0, len(n.Comments.Nodes)), make([]bool, 0, len(n.Comments.Nodes))
+	for _, comment := range n.Comments.Nodes {
+		login := ""
+		if comment.Author != nil && len(comment.Author.Login) <= 64 {
+			login = comment.Author.Login
+		}
+		commentID := ""
+		if len(comment.ID) <= 256 {
+			commentID = comment.ID
+		}
+		authors, ids, edited = append(authors, login), append(ids, commentID), append(edited, comment.Edited != nil)
+	}
+	return externalreview.Thread{ID: id, Author: authors[0], Comments: *n.Comments.Total, Authors: authors, CommentIDs: ids, Edited: edited}, *n.Resolved, nil
 }
 
 // Current reports whether the expected pull request is still open, not a

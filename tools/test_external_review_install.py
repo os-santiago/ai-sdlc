@@ -177,6 +177,45 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
         self.assertEqual(data['external-review.json'], policy)
         self.assertNotEqual(changed, checksum)
 
+    def test_chart_enables_the_derivation_route_only_with_the_policy(self):
+        import os
+        import yaml
+        import test_publication_install
+        if not os.environ.get('AI_SDLC_TEST_HELM') and __import__('shutil').which('helm') is None:
+            self.skipTest('helm required')
+        renderer = test_publication_install.PublicationInstallTests()
+        def shared_config(**merge):
+            result = renderer.render(True, merge=dict({'enabled': True, 'configJSON': '{}'}, **merge))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            docs = [d for d in yaml.safe_load_all(result.stdout) if d]
+            return next(d['data'] for d in docs if d['kind'] == 'ConfigMap' and 'AI_SDLC_RELAY_ROUTES' in d.get('data', {}))
+        data = shared_config()
+        self.assertNotIn('AI_SDLC_EXTERNAL_REVIEW', data)
+        self.assertNotIn('repair-external-review', json.loads(data['AI_SDLC_RELAY_ROUTES']))
+        policy = json.dumps(install.external_review_policy(['coderabbitai']), sort_keys=True)
+        data = shared_config(externalReviewJSON=policy)
+        self.assertEqual(data['AI_SDLC_EXTERNAL_REVIEW'], 'true')
+        self.assertEqual(json.loads(data['AI_SDLC_RELAY_ROUTES'])['repair-external-review'],
+                         'http://ai-sdlc-orchestrator:8082/internal/repair-external-review')
+
+    def test_migrator_grants_the_feature_only_with_the_policy(self):
+        import os
+        import yaml
+        import test_publication_install
+        if not os.environ.get('AI_SDLC_TEST_HELM') and __import__('shutil').which('helm') is None:
+            self.skipTest('helm required')
+        renderer = test_publication_install.PublicationInstallTests()
+        def migrator_env(**merge):
+            result = renderer.render(True, merge=dict({'enabled': True, 'configJSON': '{}'}, **merge))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            docs = [d for d in yaml.safe_load_all(result.stdout) if d]
+            job = next(d for d in docs if d['kind'] == 'Job' and any(c['name'] == 'migrator' for c in d['spec']['template']['spec']['containers']))
+            container = next(c for c in job['spec']['template']['spec']['containers'] if c['name'] == 'migrator')
+            return {e['name']: e.get('value') for e in container['env']}
+        self.assertNotIn('AI_SDLC_EXTERNAL_REVIEW', migrator_env())
+        policy = json.dumps(install.external_review_policy(['coderabbitai']), sort_keys=True)
+        self.assertEqual(migrator_env(externalReviewJSON=policy)['AI_SDLC_EXTERNAL_REVIEW'], 'true')
+
     def test_plan_shows_the_feature_only_when_enabled(self):
         printed = []
         def run(command, **kwargs):

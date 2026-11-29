@@ -128,13 +128,23 @@ func waitFor(o mergegate.Observation) Wait {
 func (r Runtime) journal() *store.MergeJournal {
 	return store.NewMergeJournal(r.DB, func() (authority.Policy, error) { p, _, _, e := r.Policy(); return p, e })
 }
-func expected(c publication.Command, f store.PublishedRecord) (mergegate.Expected, error) {
+
+// expected is the pull request state a merge must observe. Its head is the
+// published commit or, once external review repair pushed rounds, the last
+// pushed round's result, whose recorded parent chain leads back to the
+// published commit (store.ExternalReviewMergeHead); the tree is that head's.
+// The base, branch and pull request never change.
+func (r Runtime) expected(ctx context.Context, c publication.Command, f store.PublishedRecord) (mergegate.Expected, error) {
 	var proof store.PublicationProof
 	var effects []store.PublicationEvidence
 	if authority.DecodeStrict(f.Proof, &proof) != nil || authority.DecodeStrict(f.Effects, &effects) != nil || len(effects) != 4 || proof.PublicationID != c.ID() {
 		return mergegate.Expected{}, ErrMerge
 	}
-	return mergegate.Expected{Repository: c.Repository, PullRequest: proof.PullRequest, HeadSHA: proof.CommitSHA, BaseSHA: c.SourceSHA, TreeSHA: effects[0].Receipt.SHA, Branch: proof.Branch}, nil
+	head, tree, e := r.DB.ExternalReviewMergeHead(ctx, c.ID(), proof.CommitSHA, effects[0].Receipt.SHA)
+	if e != nil {
+		return mergegate.Expected{}, ErrMerge
+	}
+	return mergegate.Expected{Repository: c.Repository, PullRequest: proof.PullRequest, HeadSHA: head, BaseSHA: c.SourceSHA, TreeSHA: tree, Branch: proof.Branch}, nil
 }
 
 // gateChange names the first difference between the queued gate and its
@@ -305,7 +315,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		if e != nil {
 			return "merge-authority-denied", ErrMerge
 		}
-		want, e := expected(c, fact)
+		want, e := r.expected(ctx, c, fact)
 		if e != nil {
 			return "", ErrMerge
 		}
@@ -437,7 +447,7 @@ func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string, obse
 		if e != nil || fact.Digest() != command.PublicationRecordSHA256 || c.AuthorityRevision != command.AuthorityRevision {
 			return ErrMerge
 		}
-		want, e := expected(c, fact)
+		want, e := r.expected(ctx, c, fact)
 		if e != nil || want != gate.Expected || c.IssueNumber != command.IssueNumber {
 			return ErrMerge
 		}

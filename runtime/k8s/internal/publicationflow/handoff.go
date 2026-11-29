@@ -39,7 +39,7 @@ func Handoff(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if e != nil || id == "" {
 		return false, e
 	}
-	v, _, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
+	v, candidate, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
 	if e != nil {
 		return false, e
 	}
@@ -49,6 +49,12 @@ func Handoff(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	c, e := matchProofs(v, passed, expected)
 	if e != nil {
+		return false, e
+	}
+	// An external review repair candidate carries its round reference into
+	// the publication command, so the release manager republishes it to the
+	// round's pull request instead of opening a new one.
+	if c.ExternalReview, e = generatedReference(candidate); e != nil {
 		return false, e
 	}
 	raw, _ := json.Marshal(c)

@@ -189,13 +189,22 @@ const (
 	resolveMutation = `mutation($thread:ID!){resolveReviewThread(input:{threadId:$thread}){thread{id isResolved}}}`
 )
 
-// Reply posts one fixed-template reply (ValidReply) on a thread.
-func (w *Writer) Reply(ctx context.Context, fence WriteFence, thread, body string) error {
+// commentNodeID is the shape of a review comment node ID the forge returns.
+var commentNodeID = regexp.MustCompile(`^[A-Za-z0-9_=-]{1,200}$`)
+
+// ValidCommentID reports whether id has the shape of a review comment node
+// ID (as Reply returns and the reply journal records).
+func ValidCommentID(id string) bool { return commentNodeID.MatchString(id) }
+
+// Reply posts one fixed-template reply (ValidReply) on a thread and returns
+// the posted comment's node ID, which the reply journal records: only that
+// comment, unedited, is ever taken as ai-sdlc's own (Config.OwnThread).
+func (w *Writer) Reply(ctx context.Context, fence WriteFence, thread, body string) (string, error) {
 	if w == nil || fence == nil || !threadID.MatchString(thread) || !ValidReply(body) {
-		return ErrForge
+		return "", ErrForge
 	}
 	if fence(ctx) != nil {
-		return ErrForge
+		return "", ErrForge
 	}
 	var out struct {
 		Errors []json.RawMessage
@@ -206,10 +215,10 @@ func (w *Writer) Reply(ctx context.Context, fence WriteFence, thread, body strin
 		}
 	}
 	if w.do(ctx, http.MethodPost, "/graphql", map[string]any{"query": replyMutation, "variables": map[string]string{"thread": thread, "body": body}}, 200, &out) != nil ||
-		len(out.Errors) != 0 || out.Data == nil || out.Data.Reply == nil || out.Data.Reply.Comment == nil || out.Data.Reply.Comment.ID == "" {
-		return ErrForge
+		len(out.Errors) != 0 || out.Data == nil || out.Data.Reply == nil || out.Data.Reply.Comment == nil || !commentNodeID.MatchString(out.Data.Reply.Comment.ID) {
+		return "", ErrForge
 	}
-	return nil
+	return out.Data.Reply.Comment.ID, nil
 }
 
 // Resolve resolves one thread and checks the forge reports it resolved.

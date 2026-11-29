@@ -251,7 +251,7 @@ def identity_material(provider, image, repository, environment):
     return json.loads(result.stdout)
 
 
-def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False):
+def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False):
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     if build and (not merge or repository != 'os-santiago/saferus' or environment != 'ai-sdlc-production'):
@@ -273,6 +273,10 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
     reviewed_grants = material['policy']['grants']
     if merge and not any(g.get('operation') == 'merge-publication' for g in reviewed_grants):
         raise ValueError('Pinned migrator image does not support the merge capability')
+    if external_review and not (merge and publication and review and verification):
+        raise ValueError('External review repair requires verification, independent review, publication and merge')
+    if external_review and not any(g.get('operation') == 'repair-external-review' for g in reviewed_grants):
+        raise ValueError('Pinned migrator image does not support external review repair')
     pending, passwords = [], {}
     password_upgrade = None
     preserved_inner_policy = None
@@ -351,7 +355,7 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
         # Candidate authority is restricted to intake, planning and execution.
         if candidate:
             material['policy']['grants'] = [g for g in reviewed_grants
-                if g['operation'] in ('admit-issue', 'plan-admission', 'execute-work') or (verification and g['operation'] == 'verify-artifact') or (review and g['operation'] in ('repair-candidate', 'stop-rejected-work')) or (publication and g['operation'] == 'publish-candidate') or (merge and g['operation'] == 'merge-publication')]
+                if g['operation'] in ('admit-issue', 'plan-admission', 'execute-work') or (verification and g['operation'] == 'verify-artifact') or (review and g['operation'] in ('repair-candidate', 'stop-rejected-work')) or (publication and g['operation'] == 'publish-candidate') or (merge and g['operation'] == 'merge-publication') or (external_review and g['operation'] == 'repair-external-review')]
     current_passwords = api.owned_secret(kubectl, 'ai-sdlc-database-roles', cluster_uid)
     if current_passwords is not None:
         if set(current_passwords) != {'passwords.json'}:
@@ -1017,7 +1021,7 @@ def _main(argv, stack):
     public_values = configure_identities(kubectl, provider, image_lock(args.images),
                                          cluster_uid, args.repository, args.environment,
                                          freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
-                                         project_manifest=project_manifest, flow_console=bool(args.flow_console))
+                                         project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair))
     if dependency_proxy is not None:
         public_values['dependencyProxy'] = dependency_proxy
     if args.flow_console:
