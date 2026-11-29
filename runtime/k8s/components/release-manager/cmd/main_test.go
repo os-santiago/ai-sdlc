@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
@@ -186,5 +187,61 @@ func TestSweepExternalReviewCountsFailures(t *testing.T) {
 	sweepExternalReview(context.Background(), &fakeSweeper{err: errors.New("down")})
 	if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "release-manager", "external-review", "sweep"); after != before+1 {
 		t.Fatal("sweep failure not counted", before, after)
+	}
+}
+
+// Wiring: every merge tick sweeps the journal before polling, and passes the
+// polled wait to external review, also when the poll reports none.
+func TestMergeTickSweepsThenReviewsThePolledWait(t *testing.T) {
+	sweeper := &fakeSweeper{}
+	order := []string{}
+	want := &mergeflow.Wait{Reasons: []string{"review-threads-unresolved"}}
+	var got *mergeflow.Wait
+	mergeTick(context.Background(), sweeper, func(context.Context) *mergeflow.Wait {
+		if sweeper.calls != 1 {
+			t.Fatal("polled before the sweep")
+		}
+		order = append(order, "poll")
+		return want
+	}, func(_ context.Context, w *mergeflow.Wait) { order = append(order, "review"); got = w })
+	if sweeper.calls != 1 || strings.Join(order, ",") != "poll,review" || got != want {
+		t.Fatal("tick", sweeper.calls, order)
+	}
+	mergeTick(context.Background(), sweeper, func(context.Context) *mergeflow.Wait { return nil }, func(context.Context, *mergeflow.Wait) {})
+	if sweeper.calls != 2 {
+		t.Fatal("sweep skipped without a wait")
+	}
+}
+
+// Wiring: the external review gate reads the policy only for a wait on
+// unresolved threads, runs the step only when the policy is enabled, and
+// stops safely on an invalid policy.
+func TestExternalReviewGateRunsOnlyForEnabledThreadWaits(t *testing.T) {
+	enabled := externalreview.Default()
+	enabled.Enabled, enabled.Actors = true, []string{"coderabbitai"}
+	thread := &mergeflow.Wait{Reasons: []string{"checks-not-passed", "review-threads-unresolved"}}
+	for name, c := range map[string]struct {
+		wait        *mergeflow.Wait
+		cfg         externalreview.Config
+		err         error
+		reads, runs int
+	}{
+		"nil wait":    {nil, enabled, nil, 0, 0},
+		"checks wait": {&mergeflow.Wait{Reasons: []string{"checks-not-passed"}}, enabled, nil, 0, 0},
+		"thread wait": {thread, enabled, nil, 1, 1},
+		"disabled":    {thread, externalreview.Default(), nil, 1, 0},
+		"invalid":     {thread, externalreview.Config{}, errors.New("invalid"), 1, 0},
+	} {
+		reads, runs := 0, 0
+		externalReviewGate(context.Background(), c.wait, func() (externalreview.Config, error) { reads++; return c.cfg, c.err },
+			func(_ context.Context, w *mergeflow.Wait) {
+				runs++
+				if w != c.wait {
+					t.Error(name, "other wait")
+				}
+			})
+		if reads != c.reads || runs != c.runs {
+			t.Errorf("%s: reads=%d runs=%d", name, reads, runs)
+		}
 	}
 }

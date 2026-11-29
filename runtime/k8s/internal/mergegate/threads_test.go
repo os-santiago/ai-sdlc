@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -85,8 +86,8 @@ func TestUnresolvedThreadsReadsBoundedThreadContent(t *testing.T) {
 	if e != nil || len(got) != 1 {
 		t.Fatal(got, e)
 	}
-	want := externalreview.Thread{ID: "PRRT_open", CommentID: 11, Author: "coderabbitai", Path: "src/A.java", Line: 66, Body: "<!-- x --> vacuous assertion"}
-	if got[0] != want {
+	want := externalreview.Thread{ID: "PRRT_open", CommentID: 11, Author: "coderabbitai", Path: "src/A.java", Line: 66, Body: "<!-- x --> vacuous assertion", Comments: 1, Authors: []string{"coderabbitai"}}
+	if !reflect.DeepEqual(got[0], want) {
 		t.Fatal("thread", got[0])
 	}
 	for name, mutate := range map[string]func(map[string]any, map[string]any){
@@ -119,6 +120,42 @@ func TestUnresolvedThreadsReadsBoundedThreadContent(t *testing.T) {
 		if _, e := c.UnresolvedThreads(context.Background(), fixtureExpected()); e != ErrGate {
 			t.Errorf("%s accepted: %v", name, e)
 		}
+	}
+}
+
+// Every comment's author is read (bounded), with the comment count: a
+// maintainer's reply in a listed reviewer's thread is visible to Triage, and
+// an account the forge no longer names reads as "".
+func TestUnresolvedThreadsReadsEveryCommentAuthor(t *testing.T) {
+	c, _ := threadsAPI(t, func(p, _ map[string]any) {
+		threadNodes(p)[0]["comments"] = map[string]any{"totalCount": 3, "nodes": []map[string]any{
+			{"id": "PRRC_11", "databaseId": 11, "author": map[string]string{"login": "coderabbitai"}},
+			{"id": "PRRC_21", "databaseId": 21, "author": map[string]string{"login": "maintainer"}},
+			{"id": "PRRC_22", "databaseId": 22, "author": nil},
+		}}
+	})
+	got, e := c.UnresolvedThreads(context.Background(), fixtureExpected())
+	if e != nil || len(got) != 1 || got[0].Comments != 3 || !reflect.DeepEqual(got[0].Authors, []string{"coderabbitai", "maintainer", ""}) || got[0].Author != "coderabbitai" {
+		t.Fatal("authors", got, e)
+	}
+	// More comments than the bound: the first MaxThreadComments are read and
+	// the count says more exist; a page that does not match the count fails.
+	nodes := []map[string]any{}
+	for i := 0; i < externalreview.MaxThreadComments; i++ {
+		nodes = append(nodes, map[string]any{"id": "PRRC_" + strconv.Itoa(100+i), "databaseId": 100 + i, "author": map[string]string{"login": "coderabbitai"}})
+	}
+	nodes[0]["id"], nodes[0]["databaseId"] = "PRRC_11", 11
+	c, _ = threadsAPI(t, func(p, _ map[string]any) {
+		threadNodes(p)[0]["comments"] = map[string]any{"totalCount": 50, "nodes": nodes}
+	})
+	if got, e = c.UnresolvedThreads(context.Background(), fixtureExpected()); e != nil || got[0].Comments != 50 || len(got[0].Authors) != externalreview.MaxThreadComments {
+		t.Fatal("bounded authors", e)
+	}
+	c, _ = threadsAPI(t, func(p, _ map[string]any) {
+		threadNodes(p)[0]["comments"].(map[string]any)["totalCount"] = 2
+	})
+	if _, e = c.UnresolvedThreads(context.Background(), fixtureExpected()); e != ErrGate {
+		t.Fatal("comment page shorter than the count accepted", e)
 	}
 }
 

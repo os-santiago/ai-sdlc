@@ -82,6 +82,9 @@ type Planner struct {
 	// Identity signs the derivation command. Without it the planner stops at
 	// plan-ready and records no round.
 	Identity IdentityLoader
+	// Self is ai-sdlc's own forge login (the publication credential's):
+	// its replies do not make a thread a human conversation.
+	Self string
 }
 
 func (p Planner) now() time.Time {
@@ -139,7 +142,7 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 		}
 		return out, nil
 	}
-	items, skipped, e := externalreview.Triage(cfg, s.Scope, threads)
+	items, skipped, e := externalreview.Triage(cfg, s.Scope, p.Self, threads)
 	if e != nil {
 		return out, ErrPlanner
 	}

@@ -22,7 +22,7 @@ It also refuses any work item that has already published (`NOT EXISTS publicatio
 | Guarantee | How it is enforced (`internal/externalreview`) |
 |---|---|
 | Reviewer text is untrusted | `Sanitize` checks size, encoding and charset. `Fence` emits the text only as JSON inside a fixed `<untrusted-external-review>` fence (see the table below) |
-| Only reviewed actors | `Config.Actors`. A thread by anyone else (a maintainer, another person or bot) is classified `author-not-allowed` first, whatever else holds for it. It never reaches the generator, and ai-sdlc never replies to it or resolves it: it is not ai-sdlc's to answer, and it keeps holding the merge gate until a person resolves it |
+| Only reviewed actors | `Config.Actors`. A thread is ai-sdlc's only while every comment in it is by a listed actor or by ai-sdlc itself (the publication credential's login). The reader collects the comment count and the author of the first 20 comments. A thread anyone else opened or joined is classified `author-not-allowed` first, whatever else holds for it, for example a reviewer's thread where a maintainer replied "still wrong, don't merge". So is a thread with more than 20 comments, or with a comment from an account the forge no longer names. Such a thread never reaches the generator, and ai-sdlc never replies to it or resolves it. It is not ai-sdlc's to answer, so it keeps holding the merge gate until a person resolves it. The rule is applied again from a fresh read on every step, so a person who joins after ai-sdlc's reply also prevents the resolution |
 | Files are limited by code, not by the prompt | `CheckDelta` refuses a repaired delta that changes a path `publication.allow` does not admit (deny rules and `.github/**` win), or that changes the test harness or the dependency set. `Triage` also skips threads on such paths. The harness is the manifest's `verification.harnessGlobs` plus its dependency files; a manifest without a verification block (such as the built-in reference repositories) uses the default harness below |
 | Budget | `Authorize`: at most `maxRounds` rounds per publication (default 1, at most 3). An open or failed round ends the budget. Each round has a deadline (`deadlineSeconds`, default 45 minutes, at most 2 hours) |
 | Thread bound | `maxThreads` per round (default 5, at most 10). Threads beyond it are classified `over-thread-limit` and get no reply, so a later round can still address them. A pull request with more than 100 threads is not read. A first comment over 64 KiB is not held: the thread is `unreadable`, and the rest of the read goes on. Comment bodies are read in batches of at most 10 per response (2 MiB each, split in halves when larger) |
@@ -75,7 +75,7 @@ Each not-applicable code is answered, resolvable, or neither, for a stated reaso
 
 | Code | Reply | Resolved with `resolveNotApplicable` | Why |
 |---|---|---|---|
-| `author-not-allowed` | No | No | The thread is by a login not on the actor list, such as a maintainer's "do not merge". It is not ai-sdlc's to answer, and resolving it would satisfy the ruleset's required thread resolution and let the pull request merge |
+| `author-not-allowed` | No | No | A login not on the actor list, other than ai-sdlc's own, opened the thread or commented in it, for example a maintainer's "do not merge". The same applies when its participants cannot all be read. The thread is not ai-sdlc's to answer, and resolving it would satisfy the ruleset's required thread resolution and let the pull request merge |
 | `over-thread-limit` | No | No | The thread is from a listed reviewer and only waits for a later round. A permanent reply would keep it from ever being addressed |
 | `outdated` | Yes | Yes | The forge itself reports that the commented lines changed after the comment, and the thread is by a listed reviewer. Such reviewers resolve outdated threads themselves |
 | `outside-publication-scope`, `test-harness` | Yes | No | The finding may be valid, but only a person may change those files |
@@ -170,7 +170,7 @@ Migration 0044 extends the journal:
 - `external_repair_executions`: one child per round, written by the orchestrator.
 - `external_repair_model_budgets`: the child's allowance. The orchestrator writes it, the worker consumes it, and at most one is live per work item.
 - The publication effect kinds gain `republish`.
-The table constraints repeat the reply rules: no row for `author-not-allowed` or `over-thread-limit`, and resolution only for an addressed or `outdated` thread after a sent reply.
+The table constraints repeat the reply rules: no row for `author-not-allowed` or `over-thread-limit`, and resolution only for an addressed or `outdated` thread after a sent reply. The participant rule cannot be enforced in SQL, because the database never sees forge comments. It is enforced from each step's fresh read, before any reply or resolution intent is recorded.
 
 ### Stranded intents
 
