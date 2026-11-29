@@ -198,6 +198,27 @@ class ExternalReviewConfigurationTests(unittest.TestCase):
         self.assertEqual(json.loads(data['AI_SDLC_RELAY_ROUTES'])['repair-external-review'],
                          'http://ai-sdlc-orchestrator:8082/internal/repair-external-review')
 
+    def test_feature_on_runtime_config_matches_the_go_boundary_fixture(self):
+        # The Go contract tests replay this exact rendered configuration: every
+        # relay route must pass its receiver's runtime boundary and reach the
+        # signed inbox (runtime/k8s/internal/platform/service/testdata).
+        # Regenerate the fixture from this render when the chart changes it.
+        import os
+        import yaml
+        import test_publication_install
+        if not os.environ.get('AI_SDLC_TEST_HELM') and __import__('shutil').which('helm') is None:
+            self.skipTest('helm required')
+        renderer = test_publication_install.PublicationInstallTests()
+        policy = json.dumps(install.external_review_policy(['coderabbitai']), sort_keys=True)
+        result = renderer.render(True, merge={'enabled': True, 'configJSON': '{}', 'externalReviewJSON': policy})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docs = [d for d in yaml.safe_load_all(result.stdout) if d]
+        data = next(d['data'] for d in docs if d['kind'] == 'ConfigMap' and 'AI_SDLC_RELAY_ROUTES' in d.get('data', {}))
+        fixture = install.ROOT / 'runtime/k8s/internal/platform/service/testdata/external-review-install-config.json'
+        self.assertEqual(data, json.loads(fixture.read_text()))
+        for operation, route in json.loads(data['AI_SDLC_RELAY_ROUTES']).items():
+            self.assertTrue(route.endswith('/internal/' + operation), operation)
+
     def test_migrator_grants_the_feature_only_with_the_policy(self):
         import os
         import yaml

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -66,7 +67,7 @@ func RunWithReadiness(metadata Metadata, ready func(context.Context) error, regi
 
 	server := &http.Server{
 		Addr:              address,
-		Handler:           requestLog(logger, RuntimeBoundary(mux)),
+		Handler:           requestLog(logger, runtimeBoundary(mux, boundaryRefusals(logger, metadata.Name))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      writeTimeout,
@@ -148,9 +149,14 @@ func metricsOnly() http.Handler {
 
 // Maintenance installations expose observation only. This is not component
 // authentication: live authority enforcement is tracked separately.
-func maintenanceBoundary(next http.Handler) http.Handler {
+func maintenanceBoundary(next http.Handler) http.Handler { return observationBoundary(next, nil) }
+
+func observationBoundary(next http.Handler, refused func(*http.Request, string)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || (r.URL.Path != "/healthz" && r.URL.Path != "/readyz" && r.URL.Path != "/metadata" && r.URL.Path != "/metrics") {
+			if refused != nil {
+				refused(r, metrics.RejectMaintenance)
+			}
 			WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime_in_maintenance", "delivery": "disabled"})
 			return
 		}
@@ -159,19 +165,56 @@ func maintenanceBoundary(next http.Handler) http.Handler {
 }
 
 // RuntimeBoundary limits reachable paths; registered inboxes still authenticate every message.
-func RuntimeBoundary(next http.Handler) http.Handler {
+func RuntimeBoundary(next http.Handler) http.Handler { return runtimeBoundary(next, nil) }
+
+// runtimeBoundary admits POST /internal/<operation> for exactly the signed
+// operations the installed flags enable (bootstrap.SignedOperations, the
+// relay's route catalog) and observation paths otherwise. refused, when set,
+// is told of each refusal with a closed reason.
+func runtimeBoundary(next http.Handler, refused func(*http.Request, string)) http.Handler {
 	mode := os.Getenv("AI_SDLC_RUNTIME_MODE")
+	observation := observationBoundary(next, refused)
 	if mode != "shadow" && mode != "candidate" && mode != "verification" {
-		return maintenanceBoundary(next)
+		return observation
 	}
-	observation := maintenanceBoundary(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.RawQuery == "" && (r.URL.Path == "/internal/admit-issue" || r.URL.Path == "/internal/plan-admission" || ((mode == "candidate" || mode == "verification") && r.URL.Path == "/internal/execute-work") || (mode == "verification" && r.URL.Path == "/internal/verify-artifact") || (bootstrap.PublicationEnabled() && r.URL.Path == "/internal/publish-candidate") || (bootstrap.BuildEnabled() && r.URL.Path == "/internal/build-merged") || (bootstrap.ProvenanceEnabled() && r.URL.Path == "/internal/verify-built") || (bootstrap.ReleaseEnabled() && (r.URL.Path == "/internal/promote-artifact" || r.URL.Path == "/internal/deploy-release" || r.URL.Path == "/internal/record-deployment" || r.URL.Path == "/internal/record-production"))) {
-			next.ServeHTTP(w, r)
-			return
+		operation, internal := strings.CutPrefix(r.URL.Path, "/internal/")
+		if r.Method == http.MethodPost && r.URL.RawQuery == "" && internal {
+			for _, enabled := range bootstrap.SignedOperations() {
+				if operation == enabled {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			if authority.KnownOperation(operation) {
+				if refused != nil {
+					refused(r, metrics.RejectOperationNotEnabled)
+				}
+				WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime_in_maintenance", "delivery": "disabled"})
+				return
+			}
 		}
 		observation.ServeHTTP(w, r)
 	})
+}
+
+// boundaryRefusals logs and counts each boundary refusal. Only a catalog
+// operation name, the method and a closed reason are written; any other
+// path is reported as "other".
+func boundaryRefusals(logger *slog.Logger, component string) func(*http.Request, string) {
+	return func(r *http.Request, reason string) {
+		operation := metrics.Other
+		if name, ok := strings.CutPrefix(r.URL.Path, "/internal/"); ok && r.URL.RawQuery == "" && authority.KnownOperation(name) {
+			operation = name
+		}
+		method := metrics.Other
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+			method = r.Method
+		}
+		metrics.ReceiverRejection(component, operation, reason)
+		logger.Warn("delivery rejected", "method", method, "operation", operation, "reason", reason)
+	}
 }
 
 func readiness(ready func(context.Context) error) http.Handler {

@@ -213,3 +213,41 @@ func Quarantined(journal string, blocked bool) {
 // ForgetQuarantined drops a journal whose quarantine could not be read, rather
 // than leaving its last value.
 func ForgetQuarantined(journal string) { quarantined.Delete(journal) }
+
+// ReceiverOperations is the closed label set of signed component operations
+// (the authority operation catalog; delivery tests keep the two equal).
+var ReceiverOperations = []string{
+	"admit-issue", "plan-admission", "execute-work", "record-attempt", "verify-artifact",
+	"repair-candidate", "stop-rejected-work", "repair-external-review", "publish-candidate",
+	"merge-publication", "build-merged", "verify-built", "promote-artifact", "record-release",
+	"deploy-release", "record-deployment", "record-production",
+}
+
+// Receiver rejection reasons: why a component refused one signed delivery.
+// The first two come from the runtime boundary before any inbox runs; the
+// rest are the inbox's own error codes.
+const (
+	RejectOperationNotEnabled = "operation-not-enabled"  // a known operation the installed flags do not open here
+	RejectMaintenance         = "runtime-in-maintenance" // any other path or method
+	RejectUnknownOperation    = "unknown-operation"
+	RejectPolicyUnavailable   = "policy-unavailable"
+	RejectIdentityUnavailable = "identity-unavailable"
+	RejectInvalidEnvelope     = "invalid-envelope"
+	RejectAuthorityDenied     = "authority-denied"
+	RejectEventConflict       = "event-conflict"
+	RejectDeliveryUnavailable = "delivery-unavailable"
+)
+
+// ReceiverRejectionReasons lists every receiver rejection reason.
+var ReceiverRejectionReasons = []string{RejectOperationNotEnabled, RejectMaintenance, RejectUnknownOperation, RejectPolicyUnavailable,
+	RejectIdentityUnavailable, RejectInvalidEnvelope, RejectAuthorityDenied, RejectEventConflict, RejectDeliveryUnavailable}
+
+var receiverRejections = Default.NewCounter("ai_sdlc_receiver_rejections_total",
+	"Signed deliveries a component refused, by receiving component, operation and reason.",
+	OneOf("component", Components...), OneOf("operation", ReceiverOperations...), OneOf("reason", ReceiverRejectionReasons...))
+
+// ReceiverRejection counts one refused delivery. Values outside the closed
+// sets are recorded as "other"; never pass request text.
+func ReceiverRejection(component, operation, reason string) {
+	receiverRejections.Inc(component, operation, reason)
+}

@@ -54,6 +54,7 @@ credentials or error text.
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, or `merged-outside` the controller |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
+| `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 
 ### Queue depth
 
@@ -251,12 +252,38 @@ signal:
 max_over_time(ai_sdlc_quarantined{journal="merge"}[15m]) == 1
 ```
 
+### Receiver rejections
+
+`ai_sdlc_receiver_rejections_total{component,operation,reason}` counts each
+signed delivery the receiving component refused, and the component logs one
+`delivery rejected` line with the same fields. `operation` is a name from the
+authority operation catalog, or `other` for any other path; request, envelope
+and error text are never recorded. `reason` is one of:
+
+- `operation-not-enabled`: the runtime boundary refused a catalog operation
+  the component's installed capability flags do not enable. The boundary
+  admits exactly `POST /internal/<operation>` for the operations the relay
+  delivers, so under a consistent installation this means the relay and the
+  receiver run with different flags.
+- `runtime-in-maintenance`: the boundary refused any other path or method.
+- `unknown-operation`, `policy-unavailable`, `identity-unavailable`,
+  `invalid-envelope`, `authority-denied`, `event-conflict`,
+  `delivery-unavailable`: the signed inbox's own error codes.
+
+The relay records the receiver's code in the outbox row's `last_error` as
+`receiver_rejected:<code>` when the answer carries one of these codes, and as
+`receiver_rejected` otherwise.
+
+```promql
+increase(ai_sdlc_receiver_rejections_total[15m]) > 0
+```
+
 ## Cardinality
 
 Every label value is bounded twice:
 
 1. **Allowlists.** `component`, `loop`, `role`, `effect`, `outcome`, `journal`,
-   `reason` and the queue `stage` accept only fixed values. The stop `stage` accepts only the output
+   `reason`, `operation` and the queue `stage` accept only fixed values. The stop `stage` accepts only the output
    of the diagnostic functions above, each of which returns a fixed constant
    or `unknown`.
 2. **Registry.** Any value outside its allowlist, or outside
@@ -279,6 +306,7 @@ Expected series per component:
 | `ai_sdlc_merge_unresolved_review_threads` | 1 | 1 (release manager only) |
 | `ai_sdlc_merge_parked` | 2 | 2 (release manager only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
+| `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A
 labelled series appears only at its first increment, with no earlier zero

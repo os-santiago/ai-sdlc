@@ -76,6 +76,22 @@ var operations = map[string][2]string{
 	"record-production":      {"release-manager", "orchestrator"},
 }
 
+// KnownOperation reports whether name is in the finite operation catalog, so
+// diagnostics can name an operation without echoing request text.
+func KnownOperation(name string) bool {
+	_, ok := operations[name]
+	return ok
+}
+
+// OperationNames returns the operation catalog in no particular order.
+func OperationNames() []string {
+	names := make([]string, 0, len(operations))
+	for name := range operations {
+		names = append(names, name)
+	}
+	return names
+}
+
 // A reviewed policy may tighten these floors, never lower them. Risk, checks
 // and rollback evidence are additional gates; a level alone never proves them.
 var floors = map[string]string{

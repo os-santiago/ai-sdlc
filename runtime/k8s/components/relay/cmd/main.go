@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net/url"
 	"os"
 	"time"
 
@@ -66,31 +67,9 @@ func reviewedRoutes(raw string) (map[string]string, error) {
 	if bootstrap.ValidateMode() != nil || !bootstrap.IntakeEnabled() || len(raw) > 32768 {
 		return nil, errors.New("invalid relay capability")
 	}
-	required := []string{"admit-issue", "plan-admission"}
-	if bootstrap.CandidateEnabled() {
-		required = append(required, "execute-work")
-	}
-	if os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" {
-		required = append(required, "verify-artifact")
-		if os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" {
-			required = append(required, "repair-candidate", "stop-rejected-work")
-		}
-	}
-	if bootstrap.PublicationEnabled() {
-		required = append(required, "publish-candidate")
-	}
-	if bootstrap.ExternalReviewEnabled() {
-		required = append(required, "repair-external-review")
-	}
-	if bootstrap.BuildEnabled() {
-		required = append(required, "build-merged")
-	}
-	if bootstrap.ProvenanceEnabled() {
-		required = append(required, "verify-built")
-	}
-	if bootstrap.ReleaseEnabled() {
-		required = append(required, "promote-artifact", "deploy-release", "record-deployment", "record-production")
-	}
+	// The same catalog opens each receiver's runtime boundary, which admits
+	// only POST /internal/<operation>.
+	required := bootstrap.SignedOperations()
 	var routes map[string]string
 	if authority.DecodeStrict([]byte(raw), &routes) != nil || len(routes) != len(required) {
 		return nil, errors.New("relay requires exactly its reviewed routes")
@@ -98,6 +77,9 @@ func reviewedRoutes(raw string) (map[string]string, error) {
 	for _, operation := range required {
 		if routes[operation] == "" {
 			return nil, errors.New("relay route missing")
+		}
+		if u, e := url.Parse(routes[operation]); e != nil || u.Path != "/internal/"+operation {
+			return nil, errors.New("relay route path differs from its receiver boundary")
 		}
 	}
 	return routes, nil
