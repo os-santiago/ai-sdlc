@@ -26,6 +26,33 @@ type Thread struct {
 	// Oversized: the first comment is larger than MaxRawCommentBytes, so
 	// the reader dropped it (Body is empty) and the thread is unreadable.
 	Oversized bool
+	// Comments is the thread's comment count and Authors the author of each
+	// of its first MaxThreadComments comments, in order ("" for an account
+	// the forge no longer names).
+	Comments int
+	Authors  []string
+}
+
+// MaxThreadComments bounds the comment authors read per thread. A thread
+// with more comments has participants nobody checked.
+const MaxThreadComments = 20
+
+// participantsListed reports whether every comment of t is by a listed
+// actor or by ai-sdlc itself (self, the publication credential's login):
+// the comment count is known and within MaxThreadComments, every author is
+// read, and none is anyone else. A thread where a person (a maintainer
+// writing "still wrong, don't merge", say) has replied is not ai-sdlc's to
+// answer or resolve.
+func (c Config) participantsListed(self string, t Thread) bool {
+	if t.Comments < 1 || t.Comments > MaxThreadComments || len(t.Authors) != t.Comments {
+		return false
+	}
+	for _, a := range t.Authors {
+		if a == "" || (a != self && !c.actor(a)) {
+			return false
+		}
+	}
+	return true
 }
 
 var threadID = regexp.MustCompile(`^PRRT_[A-Za-z0-9_-]{1,96}$`)
@@ -56,9 +83,11 @@ type Skipped struct {
 // may address and the threads answered as not applicable. Only the reviewed
 // policy and scope decide; thread text never does:
 //   - a thread whose ID is malformed is refused outright (ErrFeedback);
-//   - a thread by an actor the policy does not list is CodeAuthor, decided
-//     first, so no other code (and no reply: see Answered) ever applies to
-//     a maintainer's or another person's thread;
+//   - a thread with any comment by someone who is neither an actor the
+//     policy lists nor self (ai-sdlc's own login), or whose participants
+//     cannot all be read, is CodeAuthor, decided first, so no other code
+//     (and no reply or resolution: see Answered) ever applies to a thread a
+//     maintainer or another person opened or joined;
 //   - an outdated thread, one on a path the publication may not change or
 //     on the test harness, and one whose text is oversized, empty or
 //     unreadable after Sanitize, is not applicable;
@@ -66,8 +95,8 @@ type Skipped struct {
 //
 // The repair round needs at least one item; the caller must not derive one
 // otherwise.
-func Triage(c Config, s Scope, threads []Thread) ([]Item, []Skipped, error) {
-	if !c.Valid() || s == nil || len(threads) > 100 {
+func Triage(c Config, s Scope, self string, threads []Thread) ([]Item, []Skipped, error) {
+	if !c.Valid() || s == nil || len(threads) > 100 || (self != "" && !login.MatchString(self)) {
 		return nil, nil, ErrFeedback
 	}
 	sorted := append([]Thread{}, threads...)
@@ -82,7 +111,7 @@ func Triage(c Config, s Scope, threads []Thread) ([]Item, []Skipped, error) {
 		code := ""
 		text, e := "", error(nil)
 		switch {
-		case !c.actor(t.Author):
+		case !c.actor(t.Author) || !c.participantsListed(self, t):
 			code = CodeAuthor
 		case t.Outdated:
 			code = CodeOutdated

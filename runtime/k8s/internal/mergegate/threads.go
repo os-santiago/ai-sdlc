@@ -12,9 +12,10 @@ import (
 )
 
 // threadContentQuery is fixed: it reads the review threads of one pull
-// request and the identity of each thread's first comment, without bodies
-// (commentBodyQuery reads those). It is never a mutation.
-const threadContentQuery = `query($number:Int!,$owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number headRefOid reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{id isResolved isOutdated path line comments(first:1){totalCount nodes{id databaseId author{login}}}}}}}}`
+// request and the identity and author of each thread's first
+// externalreview.MaxThreadComments comments, without bodies
+// (commentBodyQuery reads the first comment's). It is never a mutation.
+const threadContentQuery = `query($number:Int!,$owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner pullRequest(number:$number){number headRefOid reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{id isResolved isOutdated path line comments(first:20){totalCount nodes{id databaseId author{login}}}}}}}}`
 
 // commentBodyQuery is fixed: it reads the bodies of the given review
 // comments and nothing else. It is never a mutation.
@@ -27,7 +28,9 @@ const bodyBatch = 10
 
 // UnresolvedThreads reads the unresolved review threads of the expected pull
 // request for external review repair: each thread's ID, path, line, outdated
-// flag and its first comment's ID, author and raw (untrusted) body. Every
+// flag, its first comment's ID, author and raw (untrusted) body, its comment
+// count and the author of each of its first MaxThreadComments comments (an
+// account the forge no longer names reads as ""). Every
 // answer field is checked; the head must still be the expected one; a pull
 // request with more than 100 threads (more than one page) is refused. The
 // bodies are read in bounded batches: a comment larger than
@@ -88,7 +91,8 @@ func (c *Client) UnresolvedThreads(ctx context.Context, e Expected) ([]externalr
 	comments := []string{}
 	seen := map[string]bool{}
 	for _, n := range t.Nodes {
-		if n.ID == "" || len(n.ID) > 256 || seen[n.ID] || n.Resolved == nil || n.Outdated == nil || n.Comments == nil || n.Comments.Total == nil || *n.Comments.Total < 1 || len(n.Comments.Nodes) != 1 {
+		if n.ID == "" || len(n.ID) > 256 || seen[n.ID] || n.Resolved == nil || n.Outdated == nil || n.Comments == nil || n.Comments.Total == nil || *n.Comments.Total < 1 ||
+			len(n.Comments.Nodes) != min(*n.Comments.Total, externalreview.MaxThreadComments) {
 			return nil, ErrGate
 		}
 		seen[n.ID] = true
@@ -104,7 +108,16 @@ func (c *Client) UnresolvedThreads(ctx context.Context, e Expected) ([]externalr
 		if n.Line != nil && *n.Line > 0 {
 			line = *n.Line
 		}
-		out = append(out, externalreview.Thread{ID: n.ID, CommentID: first.DatabaseID, Author: first.Author.Login, Path: n.Path, Line: line, Outdated: *n.Outdated})
+		authors := make([]string, 0, len(n.Comments.Nodes))
+		for _, c := range n.Comments.Nodes {
+			login := ""
+			if c.Author != nil && len(c.Author.Login) <= 64 {
+				login = c.Author.Login
+			}
+			authors = append(authors, login)
+		}
+		out = append(out, externalreview.Thread{ID: n.ID, CommentID: first.DatabaseID, Author: first.Author.Login, Path: n.Path, Line: line, Outdated: *n.Outdated,
+			Comments: *n.Comments.Total, Authors: authors})
 		comments = append(comments, first.ID)
 	}
 	for i := 0; i < len(out); i += bodyBatch {

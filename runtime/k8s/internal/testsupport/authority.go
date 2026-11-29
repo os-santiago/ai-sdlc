@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -148,12 +149,16 @@ func resetChangedMigrations(ctx context.Context, admin *store.DB) (map[string]st
 	}
 	raw, _ := json.Marshal(catalog)
 	digest := "ai-sdlc-test-migrations:" + authority.Digest(raw)
+	var name string
 	var current, applied, registry sql.NullString
-	if err := admin.Pool.QueryRowContext(ctx, `SELECT shobj_description(oid,'pg_database'),to_regclass('public.schema_migrations')::text,to_regclass('public.managed_component_roles')::text FROM pg_database WHERE datname=current_database()`).Scan(&current, &applied, &registry); err != nil {
+	if err := admin.Pool.QueryRowContext(ctx, `SELECT datname,shobj_description(oid,'pg_database'),to_regclass('public.schema_migrations')::text,to_regclass('public.managed_component_roles')::text FROM pg_database WHERE datname=current_database()`).Scan(&name, &current, &applied, &registry); err != nil {
 		return nil, err
 	}
 	if current.String == digest {
 		return nil, nil
+	}
+	if !disposableDatabase(name) {
+		return nil, errors.New("refusing to reset a database whose name does not mark it disposable (it must contain \"test\")")
 	}
 	managed := map[string]string{}
 	if registry.Valid {
@@ -182,3 +187,7 @@ func resetChangedMigrations(ctx context.Context, admin *store.DB) (map[string]st
 	_, err = admin.Pool.ExecContext(ctx, `DO $$BEGIN EXECUTE format('COMMENT ON DATABASE %I IS %L', current_database(), '`+digest+`'); END$$`)
 	return managed, err
 }
+
+// disposableDatabase reports whether a database name marks it as a test
+// fixture the schema reset may drop: it must contain "test".
+func disposableDatabase(name string) bool { return strings.Contains(strings.ToLower(name), "test") }

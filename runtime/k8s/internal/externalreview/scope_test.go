@@ -79,7 +79,7 @@ func TestTriageAdmitsOnlyAllowedThreads(t *testing.T) {
 		{ID: "PRRT_6", CommentID: 6, Author: "coderabbitai", Path: "src/main/java/B.java", Body: "<!-- only hidden -->"},
 		{ID: "PRRT_7", CommentID: 7, Author: "coderabbitai", Path: "README.md", Body: "docs"},
 	}
-	items, skipped, e := Triage(enabled(), testScope(), threads)
+	items, skipped, e := Triage(enabled(), testScope(), "ai-sdlc-bot", solo(threads))
 	if e != nil || len(items) != 1 || items[0].Thread != "PRRT_1" || strings.Contains(items[0].Text, "Prompt to fix") {
 		t.Fatal("items", items, e)
 	}
@@ -104,18 +104,18 @@ func TestTriageAdmitsOnlyAllowedThreads(t *testing.T) {
 		{ID: "PRRT_m3", CommentID: 3, Author: "maintainer", Path: "src/test/resources/x.json", Body: "do not merge"},
 		{ID: "PRRT_m4", CommentID: 4, Author: "maintainer", Path: "src/A.java", Oversized: true},
 	} {
-		if _, sk, e := Triage(enabled(), testScope(), []Thread{th}); e != nil || len(sk) != 1 || sk[0].Code != CodeAuthor {
+		if _, sk, e := Triage(enabled(), testScope(), "ai-sdlc-bot", solo([]Thread{th})); e != nil || len(sk) != 1 || sk[0].Code != CodeAuthor {
 			t.Error("maintainer thread", th.ID, sk, e)
 		}
 	}
-	if items, sk, e := Triage(enabled(), testScope(), []Thread{{ID: "PRRT_o", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Oversized: true, Body: "ignored"}}); e != nil || len(items) != 0 || len(sk) != 1 || sk[0].Code != CodeUnreadable {
+	if items, sk, e := Triage(enabled(), testScope(), "ai-sdlc-bot", solo([]Thread{{ID: "PRRT_o", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Oversized: true, Body: "ignored"}})); e != nil || len(items) != 0 || len(sk) != 1 || sk[0].Code != CodeUnreadable {
 		t.Error("oversized thread", items, sk, e)
 	}
 	// The thread bound applies in thread ID order, deterministically.
 	c := enabled()
 	c.MaxThreads = 1
 	two := []Thread{{ID: "PRRT_b", CommentID: 2, Author: "coderabbitai", Path: "src/B.java", Body: "b"}, {ID: "PRRT_a", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Body: "a"}}
-	items, skipped, e = Triage(c, testScope(), two)
+	items, skipped, e = Triage(c, testScope(), "ai-sdlc-bot", solo(two))
 	if e != nil || len(items) != 1 || items[0].Thread != "PRRT_a" || len(skipped) != 1 || skipped[0].Code != CodeOverLimit {
 		t.Fatal("thread limit", items, skipped, e)
 	}
@@ -124,11 +124,11 @@ func TestTriageAdmitsOnlyAllowedThreads(t *testing.T) {
 		{{ID: "PRRT_a", CommentID: 1, Author: "coderabbitai", Path: "src/A.java", Body: "x"}, {ID: "PRRT_a", CommentID: 2, Author: "coderabbitai", Path: "src/A.java", Body: "y"}},
 		{{ID: "PRRT_a", CommentID: 0, Author: "coderabbitai", Path: "src/A.java", Body: "x"}},
 	} {
-		if _, _, e := Triage(enabled(), testScope(), bad); e != ErrFeedback {
+		if _, _, e := Triage(enabled(), testScope(), "ai-sdlc-bot", solo(bad)); e != ErrFeedback {
 			t.Error("malformed threads accepted", bad)
 		}
 	}
-	if _, _, e := Triage(Config{}, testScope(), nil); e != ErrFeedback {
+	if _, _, e := Triage(Config{}, testScope(), "ai-sdlc-bot", nil); e != ErrFeedback {
 		t.Fatal("invalid policy accepted")
 	}
 }
@@ -157,5 +157,66 @@ func TestManifestWithoutVerificationProtectsDefaultHarness(t *testing.T) {
 	// With verification, the manifest's own harness decides.
 	if testScope().Harness("Makefile") {
 		t.Fatal("default harness applied over a verification block")
+	}
+}
+
+// solo gives each thread a single comment by its first author.
+func solo(threads []Thread) []Thread {
+	out := append([]Thread{}, threads...)
+	for i := range out {
+		out[i].Comments, out[i].Authors = 1, []string{out[i].Author}
+	}
+	return out
+}
+
+// Contract: a thread a person joined is not ai-sdlc's. A listed reviewer's
+// thread with a maintainer's reply ("still wrong, don't merge") is
+// CodeAuthor, so it is never answered or resolved, outdated or not; replies
+// by listed actors and by ai-sdlc itself keep it ai-sdlc's; a thread whose
+// participants cannot all be read (more than MaxThreadComments comments, a
+// count that does not match, an account the forge no longer names) is a
+// person's too.
+func TestTriageTreatsThreadsWithHumanRepliesAsHumans(t *testing.T) {
+	base := Thread{ID: "PRRT_t", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "vacuous assertion"}
+	for name, c := range map[string]struct {
+		comments int
+		authors  []string
+		code     string
+	}{
+		"bot only":             {1, []string{"coderabbitai"}, CodeOutdated},
+		"bot and ai-sdlc":      {3, []string{"coderabbitai", "ai-sdlc-bot", "coderabbitai"}, CodeOutdated},
+		"maintainer replied":   {2, []string{"coderabbitai", "maintainer"}, CodeAuthor},
+		"maintainer later":     {3, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, CodeAuthor},
+		"deleted account":      {2, []string{"coderabbitai", ""}, CodeAuthor},
+		"too many comments":    {MaxThreadComments + 1, []string{"coderabbitai"}, CodeAuthor},
+		"count mismatch":       {2, []string{"coderabbitai"}, CodeAuthor},
+		"no participants read": {0, nil, CodeAuthor},
+	} {
+		th := base
+		th.Comments, th.Authors = c.comments, c.authors
+		if c.comments == MaxThreadComments+1 {
+			th.Authors = make([]string, MaxThreadComments+1)
+			for i := range th.Authors {
+				th.Authors[i] = "coderabbitai"
+			}
+		}
+		_, sk, e := Triage(enabled(), testScope(), "ai-sdlc-bot", []Thread{th})
+		if e != nil || len(sk) != 1 || sk[0].Code != c.code {
+			t.Errorf("%s: %v %v", name, sk, e)
+		}
+	}
+	// Without self, ai-sdlc's own replies count as a person's.
+	th := base
+	th.Comments, th.Authors = 2, []string{"coderabbitai", "ai-sdlc-bot"}
+	if _, sk, _ := Triage(enabled(), testScope(), "", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
+		t.Error("unknown self", sk)
+	}
+	// Without self, an unnamed account is still nobody's.
+	th.Authors = []string{"coderabbitai", ""}
+	if _, sk, _ := Triage(enabled(), testScope(), "", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
+		t.Error("unnamed account with unknown self", sk)
+	}
+	if _, _, e := Triage(enabled(), testScope(), "bad login!", []Thread{th}); e != ErrFeedback {
+		t.Error("malformed self accepted", e)
 	}
 }

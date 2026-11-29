@@ -23,7 +23,13 @@ type plannerThreads struct {
 
 func (p *plannerThreads) UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error) {
 	p.calls++
-	return p.threads, nil
+	out := append([]externalreview.Thread{}, p.threads...)
+	for i := range out {
+		if out[i].Authors == nil {
+			out[i].Comments, out[i].Authors = 1, []string{out[i].Author}
+		}
+	}
+	return out, nil
 }
 
 func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
@@ -85,7 +91,7 @@ func plannerFixture(t *testing.T, cfg *externalreview.Config) (execution.Publish
 		{ID: "PRRT_stale", CommentID: 4, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding"},
 	}}
 	forge := &plannerForge{}
-	planner := externalreviewflow.Planner{DB: f.DB, Policy: func() (externalreview.Config, error) { return *cfg, nil }, Threads: threads, Forge: forge}
+	planner := externalreviewflow.Planner{DB: f.DB, Policy: func() (externalreview.Config, error) { return *cfg, nil }, Threads: threads, Forge: forge, Self: "ai-sdlc-bot"}
 	var candidate string
 	if e := f.Admin.Pool.QueryRow(`SELECT candidate_id FROM publication_requests WHERE id=$1`, f.PublicationID).Scan(&candidate); e != nil {
 		t.Fatal(e)
@@ -349,5 +355,55 @@ func TestExternalReviewPlannerAuthorizesTheNextRoundAfterAPush(t *testing.T) {
 	subject.Expected.HeadSHA = strings.Repeat("9", 40)
 	if out, e := planner.Step(ctx, subject); e != nil || out.State != "lineage-refused" {
 		t.Fatal("round at a head off the chain", out, e)
+	}
+}
+
+// The re-audit scenario: a listed reviewer's thread in which a maintainer
+// replied ("still wrong, don't merge") and that then became outdated is
+// never answered or resolved, with resolveNotApplicable on. A thread
+// answered while it was the reviewer's alone, which a maintainer joins
+// before resolution is turned on, is not resolved either. Replies by
+// ai-sdlc itself do not make a thread a person's.
+func TestExternalReviewPlannerNeverResolvesAThreadAPersonJoined(t *testing.T) {
+	cfg := enabledPolicy()
+	cfg.ResolveNotApplicable = true
+	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+	ctx := context.Background()
+	threads.threads = []externalreview.Thread{
+		{ID: "PRRT_joined", CommentID: 10, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "vacuous assertion",
+			Comments: 2, Authors: []string{"coderabbitai", "maintainer"}},
+		{ID: "PRRT_ours", CommentID: 11, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding",
+			Comments: 2, Authors: []string{"coderabbitai", "ai-sdlc-bot"}},
+	}
+	for i := 0; i < 2; i++ {
+		if _, e := planner.Step(ctx, subject); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if strings.Join(forge.replies, ",") != "PRRT_ours" || strings.Join(forge.resolves, ",") != "PRRT_ours" {
+		t.Fatal("writes", forge.replies, forge.resolves)
+	}
+	if state, _, _ := replyRow(t, f, "PRRT_joined"); state != "" {
+		t.Fatal("joined thread journaled", state)
+	}
+
+	cfg2 := enabledPolicy()
+	f2, threads2, forge2, planner2, subject2 := plannerFixture(t, &cfg2)
+	threads2.threads = []externalreview.Thread{{ID: "PRRT_stale", CommentID: 4, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding"}}
+	if _, e := planner2.Step(ctx, subject2); e != nil || strings.Join(forge2.replies, ",") != "PRRT_stale" {
+		t.Fatal("first answer", forge2.replies, e)
+	}
+	threads2.threads[0].Comments, threads2.threads[0].Authors = 3, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}
+	cfg2.ResolveNotApplicable = true
+	for i := 0; i < 2; i++ {
+		if _, e := planner2.Step(ctx, subject2); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if len(forge2.resolves) != 0 || len(forge2.replies) != 1 {
+		t.Fatal("thread a maintainer joined was resolved", forge2.resolves, forge2.replies)
+	}
+	if _, resolveState, resolve := replyRow(t, f2, "PRRT_stale"); resolve || resolveState != "none" {
+		t.Fatal("resolution intent recorded", resolve, resolveState)
 	}
 }
