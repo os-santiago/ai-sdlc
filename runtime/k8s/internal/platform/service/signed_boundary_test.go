@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -103,12 +104,90 @@ func TestRuntimeBoundaryAdmitsExactlyTheSignedOperations(t *testing.T) {
 			}
 		}
 	}
-	t.Setenv("AI_SDLC_RUNTIME_MODE", "verification")
-	t.Setenv("AI_SDLC_EXTERNAL_REVIEW", "true")
-	t.Setenv("AI_SDLC_MERGE", "false")
-	if slices.Contains(bootstrap.SignedOperations(), "repair-external-review") {
-		t.Fatal("external review route opened without merge")
+	// Reset every flag so the closing check runs under a valid mode: only
+	// merge is missing, and the rest of the catalog must still open.
+	for flag, value := range map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true",
+		"AI_SDLC_MERGE": "false", "AI_SDLC_EXTERNAL_REVIEW": "true", "AI_SDLC_BUILD": "false", "AI_SDLC_PROVENANCE": "false", "AI_SDLC_RELEASE": "false"} {
+		t.Setenv(flag, value)
 	}
+	enabled := bootstrap.SignedOperations()
+	if !slices.Contains(enabled, "publish-candidate") || slices.Contains(enabled, "repair-external-review") {
+		t.Fatal("external review route opened without merge", enabled)
+	}
+}
+
+// Expected catalogs for representative installations, written out rather
+// than derived from bootstrap.SignedOperations, so a capability gate dropped
+// from the shared list (for example review repair opened without independent
+// review) fails here and at the boundary.
+func TestSignedOperationsMatchTheReviewedInstallations(t *testing.T) {
+	base := []string{"admit-issue", "plan-admission"}
+	verification := append(slices.Clone(base), "execute-work", "verify-artifact")
+	review := append(slices.Clone(verification), "repair-candidate", "stop-rejected-work")
+	publication := append(slices.Clone(review), "publish-candidate")
+	external := append(slices.Clone(publication), "repair-external-review")
+	build := append(slices.Clone(publication), "build-merged")
+	release := append(slices.Clone(build), "verify-built", "promote-artifact", "deploy-release", "record-deployment", "record-production")
+	for _, c := range []struct {
+		name  string
+		flags map[string]string
+		want  []string
+	}{
+		{"maintenance", map[string]string{"AI_SDLC_RUNTIME_MODE": "maintenance"}, nil},
+		{"unset", map[string]string{}, nil},
+		{"invalid mode", map[string]string{"AI_SDLC_RUNTIME_MODE": "active"}, nil},
+		{"shadow", map[string]string{"AI_SDLC_RUNTIME_MODE": "shadow"}, base},
+		{"candidate", map[string]string{"AI_SDLC_RUNTIME_MODE": "candidate"}, append(slices.Clone(base), "execute-work")},
+		{"candidate ignores review", map[string]string{"AI_SDLC_RUNTIME_MODE": "candidate", "AI_SDLC_INDEPENDENT_REVIEW": "true"}, append(slices.Clone(base), "execute-work")},
+		{"verification", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification"}, verification},
+		{"verification review not true", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "false"}, verification},
+		{"independent review", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true"}, review},
+		{"publication", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true"}, publication},
+		{"publication without review is an invalid mode", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_PUBLICATION": "true"}, nil},
+		{"merge", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true", "AI_SDLC_MERGE": "true"}, publication},
+		{"external review", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true", "AI_SDLC_MERGE": "true", "AI_SDLC_EXTERNAL_REVIEW": "true"}, external},
+		{"external review without merge", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true", "AI_SDLC_EXTERNAL_REVIEW": "true"}, publication},
+		{"build", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true", "AI_SDLC_MERGE": "true", "AI_SDLC_BUILD": "true"}, build},
+		{"release", map[string]string{"AI_SDLC_RUNTIME_MODE": "verification", "AI_SDLC_INDEPENDENT_REVIEW": "true", "AI_SDLC_PUBLICATION": "true", "AI_SDLC_MERGE": "true", "AI_SDLC_BUILD": "true", "AI_SDLC_PROVENANCE": "true", "AI_SDLC_RELEASE": "true"}, release},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, flag := range []string{"AI_SDLC_RUNTIME_MODE", "AI_SDLC_INDEPENDENT_REVIEW", "AI_SDLC_PUBLICATION", "AI_SDLC_MERGE", "AI_SDLC_EXTERNAL_REVIEW", "AI_SDLC_BUILD", "AI_SDLC_PROVENANCE", "AI_SDLC_RELEASE"} {
+				t.Setenv(flag, c.flags[flag])
+			}
+			got, want := slices.Clone(bootstrap.SignedOperations()), slices.Clone(c.want)
+			slices.Sort(got)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			for _, operation := range authority.OperationNames() {
+				called := false
+				RuntimeBoundary(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).
+					ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/internal/"+operation, nil))
+				if called != slices.Contains(want, operation) {
+					t.Fatalf("boundary admitted=%v for %s", called, operation)
+				}
+			}
+		})
+	}
+}
+
+// counterValue reads one series from the shared registry (0 when absent), so
+// assertions count increments and survive -count=N.
+func counterValue(t *testing.T, series string) float64 {
+	t.Helper()
+	var scrape strings.Builder
+	metrics.Default.Write(&scrape)
+	for _, line := range strings.Split(scrape.String(), "\n") {
+		if value, ok := strings.CutPrefix(line, series+" "); ok {
+			v, err := strconv.ParseFloat(value, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+	}
+	return 0
 }
 
 // A refusal is logged and counted with a closed reason and a catalog
@@ -116,6 +195,8 @@ func TestRuntimeBoundaryAdmitsExactlyTheSignedOperations(t *testing.T) {
 func TestBoundaryRefusalIsDiagnosableWithoutRequestText(t *testing.T) {
 	featureOnInstall(t)
 	t.Setenv("AI_SDLC_EXTERNAL_REVIEW", "false")
+	const series = `ai_sdlc_receiver_rejections_total{component="orchestrator",operation="repair-external-review",reason="operation-not-enabled"}`
+	before := counterValue(t, series)
 	var out bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&out, nil)).With("component", "orchestrator")
 	handler := runtimeBoundary(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("refused route reached") }), boundaryRefusals(logger, "orchestrator"))
@@ -138,9 +219,7 @@ func TestBoundaryRefusalIsDiagnosableWithoutRequestText(t *testing.T) {
 			t.Fatalf("refusal line %d: %s", i, line)
 		}
 	}
-	var scrape strings.Builder
-	metrics.Default.Write(&scrape)
-	if !strings.Contains(scrape.String(), `ai_sdlc_receiver_rejections_total{component="orchestrator",operation="repair-external-review",reason="operation-not-enabled"} 1`) {
-		t.Fatal("refusal not counted")
+	if counterValue(t, series) != before+1 {
+		t.Fatal("refusal not counted once")
 	}
 }

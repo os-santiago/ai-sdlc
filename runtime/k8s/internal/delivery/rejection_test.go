@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,6 +45,8 @@ func TestRelayRecordsOnlyClosedReceiverCodes(t *testing.T) {
 // Every inbox refusal is logged and counted with the registered operation and
 // a closed reason; the envelope never reaches the line.
 func TestInboxRejectionIsDiagnosableWithoutRequestText(t *testing.T) {
+	const series = `ai_sdlc_receiver_rejections_total{component="orchestrator",operation="repair-external-review",reason="policy-unavailable"}`
+	before := counterValue(t, series)
 	var out bytes.Buffer
 	previous := rejectionLog
 	rejectionLog = slog.New(slog.NewJSONHandler(&out, nil))
@@ -77,9 +80,25 @@ func TestInboxRejectionIsDiagnosableWithoutRequestText(t *testing.T) {
 			t.Fatal("inbox code outside the closed reasons", code)
 		}
 	}
+	if counterValue(t, series) != before+1 {
+		t.Fatal("inbox refusal not counted once")
+	}
+}
+
+// counterValue reads one series from the shared registry (0 when absent), so
+// assertions count increments and survive -count=N.
+func counterValue(t *testing.T, series string) float64 {
+	t.Helper()
 	var scrape strings.Builder
 	metrics.Default.Write(&scrape)
-	if !strings.Contains(scrape.String(), `ai_sdlc_receiver_rejections_total{component="orchestrator",operation="repair-external-review",reason="policy-unavailable"} 1`) {
-		t.Fatal("inbox refusal not counted")
+	for _, line := range strings.Split(scrape.String(), "\n") {
+		if value, ok := strings.CutPrefix(line, series+" "); ok {
+			v, err := strconv.ParseFloat(value, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
 	}
+	return 0
 }

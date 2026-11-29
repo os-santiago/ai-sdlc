@@ -78,8 +78,13 @@ func reviewedRoutes(raw string) (map[string]string, error) {
 		if routes[operation] == "" {
 			return nil, errors.New("relay route missing")
 		}
-		if u, e := url.Parse(routes[operation]); e != nil || u.Path != "/internal/"+operation {
-			return nil, errors.New("relay route path differs from its receiver boundary")
+		// The same endpoint predicate as delivery, applied once at startup,
+		// and the exact (escaped) path the receiver's boundary admits. The
+		// destination host is bound by the receiver's signed acknowledgement.
+		u, e := url.Parse(routes[operation])
+		if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
+			u.Fragment != "" || u.RawFragment != "" || u.Opaque != "" || u.EscapedPath() != "/internal/"+operation {
+			return nil, errors.New("relay route differs from its receiver boundary")
 		}
 	}
 	return routes, nil

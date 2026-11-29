@@ -121,11 +121,23 @@ func TestRelayRoutesMatchTheReceiverBoundary(t *testing.T) {
 	if err != nil || routes["repair-external-review"] == "" {
 		t.Fatal("installed feature-on routes refused", err)
 	}
-	for _, path := range []string{"/internal/repair-external-review/", "/repair-external-review", "/internal/derive-external-review", ""} {
-		routes["repair-external-review"] = "http://ai-sdlc-orchestrator:8082" + path
+	const host = "http://ai-sdlc-orchestrator:8082"
+	for _, endpoint := range []string{
+		host + "/internal/repair-external-review/", host + "/repair-external-review", host + "/internal/derive-external-review", host,
+		host + "/internal%2Frepair-external-review", host + "/internal/repair%2Dexternal-review",
+		host + "/internal/repair-external-review?x=1", host + "/internal/repair-external-review?", host + "/internal/repair-external-review#f",
+		"http://user@ai-sdlc-orchestrator:8082/internal/repair-external-review", "ftp://ai-sdlc-orchestrator/internal/repair-external-review",
+		"http:///internal/repair-external-review", "/internal/repair-external-review", "http:opaque/internal/repair-external-review",
+	} {
+		routes["repair-external-review"] = endpoint
 		encoded, _ := json.Marshal(routes)
 		if _, e := reviewedRoutes(string(encoded)); e == nil {
-			t.Fatal("route outside the receiver boundary accepted", path)
+			t.Fatal("route outside the receiver boundary accepted", endpoint)
 		}
+	}
+	routes["repair-external-review"] = "https://ai-sdlc-orchestrator.ai-sdlc-runtime.svc:8082/internal/repair-external-review"
+	encoded, _ := json.Marshal(routes)
+	if _, e := reviewedRoutes(string(encoded)); e != nil {
+		t.Fatal("qualified https route refused", e)
 	}
 }
