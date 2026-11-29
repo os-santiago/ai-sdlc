@@ -9,6 +9,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 
@@ -243,5 +244,13 @@ func TestExternalReviewGateRunsOnlyForEnabledThreadWaits(t *testing.T) {
 		if reads != c.reads || runs != c.runs {
 			t.Errorf("%s: reads=%d runs=%d", name, reads, runs)
 		}
+	}
+}
+
+// Wiring: the planner's self login is the publication credential's.
+func TestExternalReviewPlannerUsesTheCredentialLogin(t *testing.T) {
+	p := externalReviewPlanner(nil, nil, nil, nil, forge.Credential{ActorLogin: "publisher-bot"})
+	if p.Self != "publisher-bot" {
+		t.Fatal("self", p.Self)
 	}
 }

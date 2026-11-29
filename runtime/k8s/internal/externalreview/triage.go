@@ -31,6 +31,12 @@ type Thread struct {
 	// the forge no longer names).
 	Comments int
 	Authors  []string
+	// SelfReplies is the number of replies ai-sdlc journaled as sent on the
+	// thread (store.ExternalReviewSentReplies). Comments by ai-sdlc's own
+	// login are accepted only up to that number: the publication login can
+	// be a person's account (gh-cli mode uses the installing maintainer's),
+	// so any further comment by it is that person's.
+	SelfReplies int
 }
 
 // MaxThreadComments bounds the comment authors read per thread. A thread
@@ -38,17 +44,28 @@ type Thread struct {
 const MaxThreadComments = 20
 
 // participantsListed reports whether every comment of t is by a listed
-// actor or by ai-sdlc itself (self, the publication credential's login):
-// the comment count is known and within MaxThreadComments, every author is
-// read, and none is anyone else. A thread where a person (a maintainer
+// actor or is one of ai-sdlc's own journaled replies: the comment count is
+// known and within MaxThreadComments, every author is read, and none is
+// anyone else. A comment by self (the publication credential's login) is
+// ai-sdlc's only up to t.SelfReplies; self is never trusted by login alone,
+// because in gh-cli mode it is the installing maintainer's own account. A thread where a person (a maintainer
 // writing "still wrong, don't merge", say) has replied is not ai-sdlc's to
 // answer or resolve.
 func (c Config) participantsListed(self string, t Thread) bool {
 	if t.Comments < 1 || t.Comments > MaxThreadComments || len(t.Authors) != t.Comments {
 		return false
 	}
+	own := 0
 	for _, a := range t.Authors {
-		if a == "" || (a != self && !c.actor(a)) {
+		switch {
+		case a == "":
+			return false
+		case c.actor(a):
+		case a == self:
+			if own++; own > t.SelfReplies {
+				return false
+			}
+		default:
 			return false
 		}
 	}

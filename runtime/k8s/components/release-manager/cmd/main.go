@@ -157,7 +157,7 @@ func main() {
 			log.Print("external review stopped safely: configuration")
 			return
 		}
-		planner := externalreviewflow.Planner{DB: c.DB, Policy: externalReviewPolicy, Threads: threads, Forge: writer, Self: value.ActorLogin}
+		planner := externalReviewPlanner(c.DB, externalReviewPolicy, threads, writer, value)
 		// Recording and handing off a round needs the installation to enable
 		// the signed derivation (AI_SDLC_EXTERNAL_REVIEW); otherwise the
 		// planner stops at plan-ready and records nothing.
@@ -503,6 +503,13 @@ func externalReviewGate(ctx context.Context, wait *mergeflow.Wait, policy func()
 		return
 	}
 	run(ctx, wait)
+}
+
+// externalReviewPlanner builds the planner for one step. Self is the
+// publication credential's login: without it, ai-sdlc's own replies would
+// make every thread it answered look human (safe, but nothing resolves).
+func externalReviewPlanner(db *store.DB, policy func() (externalreview.Config, error), threads externalreviewflow.Threads, writer externalreviewflow.Forge, credential forge.Credential) externalreviewflow.Planner {
+	return externalreviewflow.Planner{DB: db, Policy: policy, Threads: threads, Forge: writer, Self: credential.ActorLogin}
 }
 
 // externalReviewApplies reports whether a merge wait is one external review

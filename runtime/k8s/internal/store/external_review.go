@@ -291,6 +291,39 @@ func (db *DB) externalReplyStep(ctx context.Context, query, publicationID, threa
 	return nil
 }
 
+// ExternalReviewSentReplies returns, per thread of a publication, the
+// replies ai-sdlc journaled as sent (state sent; an uncertain reply is not
+// counted, so an unconfirmed reply never vouches for a comment). Triage
+// accepts at most that many comments by ai-sdlc's own login on a thread.
+func (db *DB) ExternalReviewSentReplies(ctx context.Context, publicationID string) (map[string]int, error) {
+	if !publicationIDPattern.MatchString(publicationID) {
+		return nil, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return nil, ErrExternalReview
+	}
+	rows, e := db.Pool.QueryContext(ctx, `SELECT thread_id,count(*) FROM external_review_replies WHERE publication_id=$1 AND state='sent' GROUP BY thread_id LIMIT 101`, publicationID)
+	if e != nil {
+		return nil, observationError(e)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if rows.Scan(&id, &n) != nil {
+			return nil, ErrExternalReview
+		}
+		out[id] = n
+	}
+	if rows.Err() != nil || len(out) > 100 {
+		return nil, ErrExternalReview
+	}
+	return out, nil
+}
+
 // ExternalReviewReplied returns the threads of a publication that already have
 // a reply row (in any state).
 func (db *DB) ExternalReviewReplied(ctx context.Context, publicationID string) (map[string]bool, error) {

@@ -82,8 +82,9 @@ type Planner struct {
 	// Identity signs the derivation command. Without it the planner stops at
 	// plan-ready and records no round.
 	Identity IdentityLoader
-	// Self is ai-sdlc's own forge login (the publication credential's):
-	// its replies do not make a thread a human conversation.
+	// Self is ai-sdlc's own forge login (the publication credential's).
+	// Its comments count as ai-sdlc's only up to the replies the journal
+	// recorded as sent on that thread.
 	Self string
 }
 
@@ -118,6 +119,14 @@ func (p Planner) Step(ctx context.Context, s Subject) (Outcome, error) {
 	}
 	if len(threads) == 0 {
 		return Outcome{State: "no-threads"}, nil
+	}
+	// ai-sdlc's own comments are vouched for only by its journal.
+	sent, e := p.DB.ExternalReviewSentReplies(ctx, s.PublicationID)
+	if e != nil {
+		return Outcome{}, ErrPlanner
+	}
+	for i := range threads {
+		threads[i].SelfReplies = sent[threads[i].ID]
 	}
 	// Threads of a pushed round are answered first (addressed or
 	// not-reproduced); threads any live round owns never reach triage.
