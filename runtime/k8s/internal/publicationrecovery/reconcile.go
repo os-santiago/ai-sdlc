@@ -344,11 +344,7 @@ func (r *Reconciler) expect(ctx context.Context, c store.PublicationReconciliati
 			return x, Unplanned
 		}
 		// A republished commit's only parent is the head it fast-forwarded.
-		parent := cmd.SourceSHA
-		if cmd.ExternalReview != nil {
-			parent = cmd.ExternalReview.ParentHeadSHA
-		}
-		x, e = publication.ExpectCommit(p, parent, c.CommitTime)
+		x, e = publication.ExpectCommit(p, publication.CommitParent(cmd), c.CommitTime)
 	case publication.EffectRepublish:
 		// The original publication's branch, from the parent head to the
 		// acknowledged commit; never for a command without a round.

@@ -483,6 +483,7 @@ func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
 	}{
 		"bot only":                       {[]string{"coderabbitai"}, nil, false, false, false, 1, 1, "sent", "resolved"},
 		"maintainer replied before":      {[]string{"coderabbitai", "maintainer"}, nil, false, false, false, 0, 0, "", ""},
+		"step read had a person":         {[]string{"coderabbitai", "maintainer"}, []string{"coderabbitai"}, false, false, false, 0, 0, "", ""},
 		"maintainer replied mid-round":   {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, false, false, 0, 0, "", ""},
 		"maintainer replied in the race": {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, true, false, 0, 0, "uncertain", "none"},
 		"maintainer replied after reply": {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, true, false, false, 1, 0, "sent", "none"},

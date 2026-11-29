@@ -135,3 +135,14 @@ func ExpectRepublish(repository, branch, parent, commit string) (Expectation, er
 	x.SHA, x.Branch = commit, branch
 	return x, e
 }
+
+// CommitParent is the only parent of the commit a publication command
+// creates: the source for a new pull request, or, for an external review
+// repair, the pull request head the repaired commit fast-forwards (the
+// round's parent head). The controller and the reconciler both use it.
+func CommitParent(c Command) string {
+	if c.ExternalReview != nil {
+		return c.ExternalReview.ParentHeadSHA
+	}
+	return c.SourceSHA
+}

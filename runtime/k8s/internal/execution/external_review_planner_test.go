@@ -90,6 +90,8 @@ func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
 type plannerForge struct {
 	replies, resolves []string
 	fail, failResolve bool
+	// comment, when set, replaces the comment ID a reply returns.
+	comment string
 	beforeReply       func()
 	// afterReply runs once a reply was sent, before any resolution.
 	afterReply func()
@@ -111,6 +113,9 @@ func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFenc
 	}
 	if f.afterReply != nil {
 		f.afterReply()
+	}
+	if f.comment != "" {
+		return f.comment, nil
 	}
 	return replyComment(thread), nil
 }
@@ -533,5 +538,45 @@ func TestExternalReviewPlannerDoesNotTrustThePublicationLogin(t *testing.T) {
 	threads3.threads = []externalreview.Thread{early}
 	if _, e := planner3.Step(ctx, subject3); e != nil || len(forge3.replies) != 0 || len(forge3.resolves) != 0 {
 		t.Fatal("publication login comment before any reply trusted", forge3.replies, forge3.resolves, e)
+	}
+}
+
+// A person who replies between the step's read and a not-applicable reply,
+// or between that reply and its resolution, prevents the write: the write
+// fence re-reads the thread. A reply whose answer names no well-formed
+// comment is uncertain, so it vouches for nothing and is never resolved.
+func TestExternalReviewPlannerRereadsTheThreadBeforeEachWrite(t *testing.T) {
+	ctx := context.Background()
+	stale := externalreview.Thread{ID: "PRRT_stale", CommentID: 4, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding"}
+	joined := map[string][]string{"PRRT_stale": {"coderabbitai", "maintainer"}}
+	for name, c := range map[string]struct {
+		before, after   bool
+		comment         string
+		replies         int
+		state, resolved string
+	}{
+		"joined before the reply": {true, false, "", 0, "uncertain", "none"},
+		"joined after the reply":  {false, true, "", 1, "sent", "uncertain"},
+		"malformed comment ID":    {false, false, "bad id!", 1, "uncertain", "none"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := enabledPolicy()
+			cfg.ResolveNotApplicable = true
+			f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+			threads.threads = []externalreview.Thread{stale}
+			forge.comment = c.comment
+			if c.before {
+				forge.beforeReply = func() { threads.joined = joined }
+			}
+			if c.after {
+				forge.afterReply = func() { threads.joined = joined }
+			}
+			if _, e := planner.Step(ctx, subject); e != nil || len(forge.replies) != c.replies || len(forge.resolves) != 0 {
+				t.Fatal("writes", e, forge.replies, forge.resolves)
+			}
+			if state, resolveState, _ := replyRow(t, f, "PRRT_stale"); state != c.state || resolveState != c.resolved {
+				t.Fatal("journal", state, resolveState)
+			}
+		})
 	}
 }

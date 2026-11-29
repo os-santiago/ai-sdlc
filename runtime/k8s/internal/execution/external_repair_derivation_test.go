@@ -282,8 +282,9 @@ func TestExternalRepairNextRoundFollowsThePushedChain(t *testing.T) {
 		t.Fatal(e)
 	}
 	f.subject.Expected.HeadSHA = pushed
-	if _, e := f.planner.Step(ctx, f.subject); e == nil {
-		t.Fatal("a push of another candidate was accepted as round 1's")
+	f.planner.Threads = &plannerThreads{threads: []externalreview.Thread{{ID: "PRRT_next", CommentID: 2, Author: "coderabbitai", Path: "src/main/java/B.java", Body: "Another finding."}}}
+	if _, e := f.planner.Step(ctx, f.subject); e == nil || f.count(t, `SELECT count(*) FROM external_review_rounds`) != 1 {
+		t.Fatal("a push of another candidate was accepted as round 1's", e)
 	}
 	f.subject.Expected.HeadSHA = strings.Repeat("c", 40)
 	// Fixture-only: the republish stage's rows for round 1's own child (the

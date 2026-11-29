@@ -106,6 +106,17 @@ func republishAuthority(ctx context.Context, db *store.DB, policy verificationfl
 	return t, nil
 }
 
+// roundUnchanged re-reads the republish target (read) and refuses unless it
+// is still exactly target: the same live round, publication, start, branch,
+// pull request, parent head and deadline.
+func roundUnchanged(ctx context.Context, read func(context.Context) (store.ExternalRepublishTarget, error), target store.ExternalRepublishTarget) error {
+	latest, e := read(ctx)
+	if e != nil || !sameTarget(latest, target) {
+		return publication.ErrPublication
+	}
+	return nil
+}
+
 func sameTarget(a, b store.ExternalRepublishTarget) bool {
 	return a.RoundID == b.RoundID && a.PublicationID == b.PublicationID && a.Round == b.Round && a.StartCandidateID == b.StartCandidateID &&
 		a.Branch == b.Branch && a.PullRequest == b.PullRequest && a.ParentHeadSHA == b.ParentHeadSHA && a.DeadlineAt.Equal(b.DeadlineAt)
@@ -135,9 +146,15 @@ func republishScope(ctx context.Context, db *store.DB, projectSHA256 string, c p
 	if e != nil {
 		return publication.ErrPublication
 	}
+	return republishDelta(externalreview.ManifestScope{Manifest: manifest}, before, after)
+}
+
+// republishDelta applies externalreview.CheckDelta to the files after
+// changes relative to before (both cumulative against the original source).
+func republishDelta(scope externalreview.Scope, before, after candidate.Delta) error {
 	changed, e := externalreview.ChangedPaths(before, after)
 	if e != nil {
 		return publication.ErrPublication
 	}
-	return externalreview.CheckDelta(externalreview.ManifestScope{Manifest: manifest}, changed)
+	return externalreview.CheckDelta(scope, changed)
 }

@@ -203,8 +203,9 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		}
 		if target != nil {
 			// The round is still live, unmerged and at the same chain head.
-			latest, e := republishAuthority(ctx, db, policy, review, c)
-			if e != nil || !sameTarget(latest, *target) {
+			if roundUnchanged(ctx, func(ctx context.Context) (store.ExternalRepublishTarget, error) {
+				return republishAuthority(ctx, db, policy, review, c)
+			}, *target) != nil {
 				return publication.ErrPublication
 			}
 		}
@@ -276,12 +277,9 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	commit := ""
 	if effect("commit", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 		var e error
-		// A republished commit's only parent is the head it fast-forwards.
-		parent := c.SourceSHA
-		if target != nil {
-			parent = target.ParentHeadSHA
-		}
-		commit, e = writer.CreateCommit(ctx, f, plan, parent, claim.CommitTime)
+		// A republished commit's only parent is the head it fast-forwards
+		// (republishAuthority checked that the target's is the command's).
+		commit, e = writer.CreateCommit(ctx, f, plan, publication.CommitParent(c), claim.CommitTime)
 		class = publication.StopClass(e)
 		if e != nil || !workspacebundle.ValidSourceSHA(commit) {
 			return store.PublicationReceipt{}, publication.ErrPublication
