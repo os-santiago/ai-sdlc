@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -98,5 +99,45 @@ func TestExternalReviewRelayRouteFollowsTheInstallation(t *testing.T) {
 	t.Setenv("AI_SDLC_MERGE", "false")
 	if _, e := reviewedRoutes(encode()); e == nil {
 		t.Fatal("external review route without merge")
+	}
+}
+
+// The relay accepts the installer's feature-on routes and refuses a route
+// whose path differs from POST /internal/<operation>, the only path the
+// receiver's runtime boundary admits.
+func TestRelayRoutesMatchTheReceiverBoundary(t *testing.T) {
+	raw, err := os.ReadFile("../../../internal/platform/service/testdata/external-review-install-config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]string
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range config {
+		t.Setenv(key, value)
+	}
+	routes, err := reviewedRoutes(config["AI_SDLC_RELAY_ROUTES"])
+	if err != nil || routes["repair-external-review"] == "" {
+		t.Fatal("installed feature-on routes refused", err)
+	}
+	const host = "http://ai-sdlc-orchestrator:8082"
+	for _, endpoint := range []string{
+		host + "/internal/repair-external-review/", host + "/repair-external-review", host + "/internal/derive-external-review", host,
+		host + "/internal%2Frepair-external-review", host + "/internal/repair%2Dexternal-review",
+		host + "/internal/repair-external-review?x=1", host + "/internal/repair-external-review?", host + "/internal/repair-external-review#f",
+		"http://user@ai-sdlc-orchestrator:8082/internal/repair-external-review", "ftp://ai-sdlc-orchestrator/internal/repair-external-review",
+		"http:///internal/repair-external-review", "/internal/repair-external-review", "http:opaque/internal/repair-external-review",
+	} {
+		routes["repair-external-review"] = endpoint
+		encoded, _ := json.Marshal(routes)
+		if _, e := reviewedRoutes(string(encoded)); e == nil {
+			t.Fatal("route outside the receiver boundary accepted", endpoint)
+		}
+	}
+	routes["repair-external-review"] = "https://ai-sdlc-orchestrator.ai-sdlc-runtime.svc:8082/internal/repair-external-review"
+	encoded, _ := json.Marshal(routes)
+	if _, e := reviewedRoutes(string(encoded)); e != nil {
+		t.Fatal("qualified https route refused", e)
 	}
 }

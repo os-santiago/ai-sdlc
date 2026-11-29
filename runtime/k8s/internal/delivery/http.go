@@ -5,11 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 )
+
+// rejectionLog writes one line per refused delivery in the shared service
+// format. Fields are fixed: the registered operation and a closed error code,
+// never request, envelope or error text.
+var rejectionLog = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+// rejected records why this inbox refused a delivery.
+func (in Inbox) rejected(operation, code string) {
+	if !authority.KnownOperation(operation) {
+		operation = metrics.Other
+	}
+	reason := strings.ReplaceAll(code, "_", "-")
+	metrics.ReceiverRejection(in.Target, operation, reason)
+	rejectionLog.Warn("delivery rejected", "component", in.Target, "operation", operation, "reason", reason)
+}
 
 // Handler exposes one fixed operation. Policy must be resolved from trusted
 // configuration on every call; requests cannot select the target or operation.
@@ -17,6 +36,7 @@ func (in Inbox) Handler(policy func() (authority.Policy, authority.Identity, err
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fail := func(status int, code string) {
+			in.rejected(operation, code)
 			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 		}

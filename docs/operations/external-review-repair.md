@@ -98,6 +98,8 @@ Planning runs only when the policy is enabled. After a merge poll that finds a p
 
 Only a round that passes the budget and lineage is recorded; every other outcome records nothing. Recording and hand-off need the installation to enable the signed operation (`AI_SDLC_EXTERNAL_REVIEW`, rendered only with an enabled policy); without it the step stops at `plan-ready`.
 
+The relay delivers the command to `POST /internal/repair-external-review` on the orchestrator. The orchestrator's runtime boundary admits exactly the signed operations the relay delivers (`bootstrap.SignedOperations`), so the route is open whenever the installation enables it. A refused hand-off is visible on both sides: the outbox row's `last_error` carries the receiver's code (for example `receiver_rejected:authority_denied`), and the orchestrator logs `delivery rejected` with the operation and a closed reason, counted in `ai_sdlc_receiver_rejections_total` ([metrics](metrics.md#receiver-rejections)).
+
 The orchestrator derives a handed-off round in its signed inbox transaction (`externalreviewflow.DeriveEffect`):
 - it re-reads the round (planned, before its deadline, with the command's `handoff_id`), checks that the command's reference binds the round's lineage, and that the journaled items are the ones the lineage binds;
 - it reads the start candidate (round 1: the published candidate; later rounds: the previous pushed round's own child) and verifies its signed generation as it was issued, under the current policy, with the current generation profile and model configuration;

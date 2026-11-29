@@ -239,6 +239,44 @@ func IntakeEnabled() bool {
 	return m == "shadow" || m == "candidate" || m == "verification"
 }
 
+// SignedOperations lists, once, the signed component operations the installed
+// capability flags enable. The relay requires exactly one route for each and
+// the runtime boundary admits exactly POST /internal/<operation> for each, so
+// an operation enabled for delivery can never stay closed at its receiver's
+// boundary. It is empty when the mode is invalid or delivers nothing; every
+// inbox still authenticates each message.
+func SignedOperations() []string {
+	if ValidateMode() != nil || !IntakeEnabled() {
+		return nil
+	}
+	operations := []string{"admit-issue", "plan-admission"}
+	if CandidateEnabled() {
+		operations = append(operations, "execute-work")
+	}
+	if os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" {
+		operations = append(operations, "verify-artifact")
+		if os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" {
+			operations = append(operations, "repair-candidate", "stop-rejected-work")
+		}
+	}
+	if PublicationEnabled() {
+		operations = append(operations, "publish-candidate")
+	}
+	if ExternalReviewEnabled() {
+		operations = append(operations, "repair-external-review")
+	}
+	if BuildEnabled() {
+		operations = append(operations, "build-merged")
+	}
+	if ProvenanceEnabled() {
+		operations = append(operations, "verify-built")
+	}
+	if ReleaseEnabled() {
+		operations = append(operations, "promote-artifact", "deploy-release", "record-deployment", "record-production")
+	}
+	return operations
+}
+
 // CandidateEnabled includes the explicitly enabled independent verification stage.
 func CandidateEnabled() bool {
 	m := os.Getenv("AI_SDLC_RUNTIME_MODE")
