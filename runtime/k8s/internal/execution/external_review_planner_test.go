@@ -91,8 +91,8 @@ type plannerForge struct {
 	replies, resolves []string
 	fail, failResolve bool
 	// comment, when set, replaces the comment ID a reply returns.
-	comment string
-	beforeReply       func()
+	comment     string
+	beforeReply func()
 	// afterReply runs once a reply was sent, before any resolution.
 	afterReply func()
 }
