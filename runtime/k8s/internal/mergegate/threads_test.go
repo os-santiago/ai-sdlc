@@ -279,10 +279,12 @@ func TestThreadParticipantsRereadsOneThread(t *testing.T) {
 		t.Fatal("resolved thread", resolved, e)
 	}
 	for name, change := range map[string]func(map[string]any){
-		"other thread":   func(n map[string]any) { n["id"] = "PRRT_other" },
-		"other pull":     func(n map[string]any) { n["pullRequest"].(map[string]any)["number"] = 43 },
-		"other head":     func(n map[string]any) { n["pullRequest"].(map[string]any)["headRefOid"] = strings.Repeat("9", 40) },
-		"other repo":     func(n map[string]any) { n["pullRequest"].(map[string]any)["repository"] = map[string]any{"nameWithOwner": "someone/else"} },
+		"other thread": func(n map[string]any) { n["id"] = "PRRT_other" },
+		"other pull":   func(n map[string]any) { n["pullRequest"].(map[string]any)["number"] = 43 },
+		"other head":   func(n map[string]any) { n["pullRequest"].(map[string]any)["headRefOid"] = strings.Repeat("9", 40) },
+		"other repo": func(n map[string]any) {
+			n["pullRequest"].(map[string]any)["repository"] = map[string]any{"nameWithOwner": "someone/else"}
+		},
 		"count mismatch": func(n map[string]any) { n["comments"].(map[string]any)["totalCount"] = 4 },
 		"no comments":    func(n map[string]any) { n["comments"] = map[string]any{"totalCount": 0, "nodes": []any{}} },
 		"no resolution":  func(n map[string]any) { delete(n, "isResolved") },
