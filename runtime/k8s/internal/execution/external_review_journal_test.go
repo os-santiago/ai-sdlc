@@ -295,3 +295,24 @@ func TestExternalReviewPublicationLiveness(t *testing.T) {
 		t.Fatal("merged publication still live")
 	}
 }
+
+// Only a reply journaled as sent vouches for a comment by the publication
+// login: an uncertain or still-intent reply does not.
+func TestExternalReviewSentRepliesCountsOnlySent(t *testing.T) {
+	f := execution.NewPublishedMergeTestFixture(t)
+	ctx := context.Background()
+	for thread, state := range map[string]string{"PRRT_sent": "sent", "PRRT_lost": "uncertain", "PRRT_open": ""} {
+		if created, e := f.DB.BeginExternalReviewReply(ctx, store.ExternalReviewReply{PublicationID: f.PublicationID, ThreadID: thread, Kind: "not-applicable", Code: "outdated", BodySHA256: strings.Repeat("d", 64)}); e != nil || !created {
+			t.Fatal(thread, created, e)
+		}
+		if state != "" {
+			if e := f.DB.FinishExternalReviewReply(ctx, f.PublicationID, thread, state); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+	sent, e := f.DB.ExternalReviewSentReplies(ctx, f.PublicationID)
+	if e != nil || len(sent) != 1 || sent["PRRT_sent"] != 1 {
+		t.Fatal("sent replies", sent, e)
+	}
+}

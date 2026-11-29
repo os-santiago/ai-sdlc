@@ -179,21 +179,26 @@ func solo(threads []Thread) []Thread {
 func TestTriageTreatsThreadsWithHumanRepliesAsHumans(t *testing.T) {
 	base := Thread{ID: "PRRT_t", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "vacuous assertion"}
 	for name, c := range map[string]struct {
-		comments int
-		authors  []string
-		code     string
+		comments, selfReplies int
+		authors               []string
+		code                  string
 	}{
-		"bot only":             {1, []string{"coderabbitai"}, CodeOutdated},
-		"bot and ai-sdlc":      {3, []string{"coderabbitai", "ai-sdlc-bot", "coderabbitai"}, CodeOutdated},
-		"maintainer replied":   {2, []string{"coderabbitai", "maintainer"}, CodeAuthor},
-		"maintainer later":     {3, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, CodeAuthor},
-		"deleted account":      {2, []string{"coderabbitai", ""}, CodeAuthor},
-		"too many comments":    {MaxThreadComments + 1, []string{"coderabbitai"}, CodeAuthor},
-		"count mismatch":       {2, []string{"coderabbitai"}, CodeAuthor},
-		"no participants read": {0, nil, CodeAuthor},
+		"bot only":             {1, 0, []string{"coderabbitai"}, CodeOutdated},
+		"bot and ai-sdlc":      {3, 1, []string{"coderabbitai", "ai-sdlc-bot", "coderabbitai"}, CodeOutdated},
+		"maintainer replied":   {2, 0, []string{"coderabbitai", "maintainer"}, CodeAuthor},
+		"maintainer later":     {3, 1, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, CodeAuthor},
+		"deleted account":      {2, 0, []string{"coderabbitai", ""}, CodeAuthor},
+		"too many comments":    {MaxThreadComments + 1, 0, []string{"coderabbitai"}, CodeAuthor},
+		"count mismatch":       {2, 0, []string{"coderabbitai"}, CodeAuthor},
+		"no participants read": {0, 0, nil, CodeAuthor},
+		// The publication login is a person's account (gh-cli mode): its
+		// comments are ai-sdlc's only up to the journaled sent replies.
+		"self before any reply":      {2, 0, []string{"coderabbitai", "ai-sdlc-bot"}, CodeAuthor},
+		"operator reply after ours":  {3, 1, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, CodeAuthor},
+		"two journaled self replies": {3, 2, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, CodeOutdated},
 	} {
 		th := base
-		th.Comments, th.Authors = c.comments, c.authors
+		th.Comments, th.Authors, th.SelfReplies = c.comments, c.authors, c.selfReplies
 		if c.comments == MaxThreadComments+1 {
 			th.Authors = make([]string, MaxThreadComments+1)
 			for i := range th.Authors {
@@ -207,7 +212,7 @@ func TestTriageTreatsThreadsWithHumanRepliesAsHumans(t *testing.T) {
 	}
 	// Without self, ai-sdlc's own replies count as a person's.
 	th := base
-	th.Comments, th.Authors = 2, []string{"coderabbitai", "ai-sdlc-bot"}
+	th.Comments, th.Authors, th.SelfReplies = 2, []string{"coderabbitai", "ai-sdlc-bot"}, 1
 	if _, sk, _ := Triage(enabled(), testScope(), "", []Thread{th}); len(sk) != 1 || sk[0].Code != CodeAuthor {
 		t.Error("unknown self", sk)
 	}

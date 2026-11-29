@@ -373,7 +373,7 @@ func TestExternalReviewPlannerNeverResolvesAThreadAPersonJoined(t *testing.T) {
 		{ID: "PRRT_joined", CommentID: 10, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "vacuous assertion",
 			Comments: 2, Authors: []string{"coderabbitai", "maintainer"}},
 		{ID: "PRRT_ours", CommentID: 11, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding",
-			Comments: 2, Authors: []string{"coderabbitai", "ai-sdlc-bot"}},
+			Comments: 2, Authors: []string{"coderabbitai", "coderabbitai"}},
 	}
 	for i := 0; i < 2; i++ {
 		if _, e := planner.Step(ctx, subject); e != nil {
@@ -405,5 +405,60 @@ func TestExternalReviewPlannerNeverResolvesAThreadAPersonJoined(t *testing.T) {
 	}
 	if _, resolveState, resolve := replyRow(t, f2, "PRRT_stale"); resolve || resolveState != "none" {
 		t.Fatal("resolution intent recorded", resolve, resolveState)
+	}
+}
+
+// The final re-verification scenario: the publication login is the
+// installing maintainer's own account (gh-cli mode). ai-sdlc answers an
+// outdated reviewer thread while resolution is off; the maintainer then
+// replies "still wrong, don't merge" from that same account, and resolution
+// is turned on. The thread now has two comments by the publication login
+// but only one journaled reply, so it is a person's: never resolved. With
+// only ai-sdlc's own journaled reply, it is resolved; a comment by the
+// publication login before ai-sdlc ever replied also makes it a person's.
+func TestExternalReviewPlannerDoesNotTrustThePublicationLogin(t *testing.T) {
+	ctx := context.Background()
+	stale := externalreview.Thread{ID: "PRRT_stale", CommentID: 4, Author: "coderabbitai", Path: "src/main/java/A.java", Outdated: true, Body: "old finding"}
+
+	cfg := enabledPolicy()
+	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+	threads.threads = []externalreview.Thread{stale}
+	if _, e := planner.Step(ctx, subject); e != nil || strings.Join(forge.replies, ",") != "PRRT_stale" {
+		t.Fatal("first answer", forge.replies, e)
+	}
+	threads.threads[0].Comments, threads.threads[0].Authors = 3, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}
+	cfg.ResolveNotApplicable = true
+	for i := 0; i < 2; i++ {
+		if _, e := planner.Step(ctx, subject); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if len(forge.resolves) != 0 || len(forge.replies) != 1 {
+		t.Fatal("operator's own reply trusted as ai-sdlc's", forge.resolves, forge.replies)
+	}
+	if _, resolveState, resolve := replyRow(t, f, "PRRT_stale"); resolve || resolveState != "none" {
+		t.Fatal("resolution intent recorded", resolve, resolveState)
+	}
+
+	cfg2 := enabledPolicy()
+	_, threads2, forge2, planner2, subject2 := plannerFixture(t, &cfg2)
+	threads2.threads = []externalreview.Thread{stale}
+	if _, e := planner2.Step(ctx, subject2); e != nil {
+		t.Fatal(e)
+	}
+	threads2.threads[0].Comments, threads2.threads[0].Authors = 2, []string{"coderabbitai", "ai-sdlc-bot"}
+	cfg2.ResolveNotApplicable = true
+	if _, e := planner2.Step(ctx, subject2); e != nil || strings.Join(forge2.resolves, ",") != "PRRT_stale" {
+		t.Fatal("ai-sdlc's own journaled reply not accepted", forge2.resolves, e)
+	}
+
+	cfg3 := enabledPolicy()
+	cfg3.ResolveNotApplicable = true
+	_, threads3, forge3, planner3, subject3 := plannerFixture(t, &cfg3)
+	early := stale
+	early.Comments, early.Authors = 2, []string{"coderabbitai", "ai-sdlc-bot"}
+	threads3.threads = []externalreview.Thread{early}
+	if _, e := planner3.Step(ctx, subject3); e != nil || len(forge3.replies) != 0 || len(forge3.resolves) != 0 {
+		t.Fatal("publication login comment before any reply trusted", forge3.replies, forge3.resolves, e)
 	}
 }
