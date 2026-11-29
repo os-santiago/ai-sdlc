@@ -556,7 +556,7 @@ func externalReviewLine(pullRequest int, o externalreviewflow.Outcome) string {
 		}
 	}
 	return "external review: " + state + " pull_request=" + strconv.Itoa(pullRequest) + " items=" + strconv.Itoa(o.Items) +
-		" not_applicable=" + strconv.Itoa(o.NotApplicable) + " replied=" + strconv.Itoa(o.Replied) + " resolved=" + strconv.Itoa(o.Resolved) + " uncertain=" + strconv.Itoa(o.Uncertain)
+		" not_applicable=" + strconv.Itoa(o.NotApplicable) + " replied=" + strconv.Itoa(o.Replied) + " resolved=" + strconv.Itoa(o.Resolved) + " uncertain=" + strconv.Itoa(o.Uncertain) + " person_joined=" + strconv.Itoa(o.PersonJoined)
 }
 
 // sampleMergeWait records the latest waits the rotation holds. It does not

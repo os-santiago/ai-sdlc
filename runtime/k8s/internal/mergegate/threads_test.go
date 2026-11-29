@@ -237,3 +237,61 @@ func TestCurrentRechecksTheHead(t *testing.T) {
 		t.Fatal("moved head accepted", e)
 	}
 }
+
+// participantsAPI serves threadParticipantsQuery with node (nil: a null node).
+func participantsAPI(t *testing.T, node func() map[string]any) *Client {
+	t.Helper()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Query     string
+			Variables struct{ ID string }
+		}
+		if r.Method != "POST" || r.URL.Path != "/graphql" || json.NewDecoder(r.Body).Decode(&q) != nil || q.Query != threadParticipantsQuery || q.Variables.ID != "PRRT_open" {
+			t.Error("unexpected request", r.Method, r.URL.Path, q.Query)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"node": node()}})
+	}))
+	t.Cleanup(server.Close)
+	c, e := New(fixtureCredential())
+	if e != nil {
+		t.Fatal(e)
+	}
+	c.base = server.URL
+	c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	return c
+}
+
+// The per-write re-read returns one thread's resolution and every comment
+// author, and refuses an answer for another thread, pull request, head or
+// repository, or with unreadable participants.
+func TestThreadParticipantsRereadsOneThread(t *testing.T) {
+	expected := fixtureExpected()
+	base := func() map[string]any {
+		return map[string]any{"id": "PRRT_open", "isResolved": false,
+			"pullRequest": map[string]any{"number": 42, "headRefOid": expected.HeadSHA, "repository": map[string]any{"nameWithOwner": repository}},
+			"comments":    map[string]any{"totalCount": 3, "nodes": []any{map[string]any{"author": map[string]any{"login": "coderabbitai"}}, map[string]any{"author": map[string]any{"login": "maintainer"}}, map[string]any{"author": nil}}}}
+	}
+	th, resolved, e := participantsAPI(t, base).ThreadParticipants(context.Background(), expected, "PRRT_open")
+	if e != nil || resolved || th.ID != "PRRT_open" || th.Author != "coderabbitai" || th.Comments != 3 || !reflect.DeepEqual(th.Authors, []string{"coderabbitai", "maintainer", ""}) {
+		t.Fatal("participants", th, resolved, e)
+	}
+	if _, resolved, e = participantsAPI(t, func() map[string]any { n := base(); n["isResolved"] = true; return n }).ThreadParticipants(context.Background(), expected, "PRRT_open"); e != nil || !resolved {
+		t.Fatal("resolved thread", resolved, e)
+	}
+	for name, change := range map[string]func(map[string]any){
+		"other thread":   func(n map[string]any) { n["id"] = "PRRT_other" },
+		"other pull":     func(n map[string]any) { n["pullRequest"].(map[string]any)["number"] = 43 },
+		"other head":     func(n map[string]any) { n["pullRequest"].(map[string]any)["headRefOid"] = strings.Repeat("9", 40) },
+		"other repo":     func(n map[string]any) { n["pullRequest"].(map[string]any)["repository"] = map[string]any{"nameWithOwner": "someone/else"} },
+		"count mismatch": func(n map[string]any) { n["comments"].(map[string]any)["totalCount"] = 4 },
+		"no comments":    func(n map[string]any) { n["comments"] = map[string]any{"totalCount": 0, "nodes": []any{}} },
+		"no resolution":  func(n map[string]any) { delete(n, "isResolved") },
+	} {
+		if _, _, e := participantsAPI(t, func() map[string]any { n := base(); change(n); return n }).ThreadParticipants(context.Background(), expected, "PRRT_open"); e == nil {
+			t.Error("accepted", name)
+		}
+	}
+	if _, _, e := participantsAPI(t, func() map[string]any { return nil }).ThreadParticipants(context.Background(), expected, "PRRT_open"); e == nil {
+		t.Error("accepted a null node")
+	}
+}

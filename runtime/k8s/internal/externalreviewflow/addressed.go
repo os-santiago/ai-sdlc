@@ -21,6 +21,10 @@ import (
 //     independent review before the push);
 //   - not-reproduced otherwise, never resolved: a person decides.
 //
+// A thread a person replied in gets neither (Triage's participant rule,
+// checked on the step's read and again right before each reply and each
+// resolution).
+//
 // It returns the threads that belong to a planned or pushed round: triage
 // skips them, so a thread a round owns never gets a second, different answer
 // (a thread a push made outdated is still answered as addressed). open
@@ -31,8 +35,10 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 		return nil, ErrPlanner
 	}
 	unresolved := map[string]bool{}
+	read := map[string]externalreview.Thread{}
 	for _, t := range threads {
 		unresolved[t.ID] = true
+		read[t.ID] = t
 	}
 	owned := map[string]bool{}
 	// The step's fence: the same policy, a live unmerged publication, and
@@ -73,6 +79,12 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			if !unresolved[it.Thread] {
 				continue
 			}
+			// A thread a person replied in (on the step's read, before the
+			// round or during it) is left to people: no reply, no resolution.
+			if !cfg.OwnThread(p.Self, read[it.Thread]) {
+				out.PersonJoined++
+				continue
+			}
 			reply := store.ExternalReviewReply{PublicationID: s.PublicationID, ThreadID: it.Thread}
 			var body string
 			var ok bool
@@ -87,7 +99,7 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 				return nil, ErrPlanner
 			}
 			reply.BodySHA256 = authority.Digest([]byte(body))
-			if e := p.replyOnce(ctx, fence, reply, body, out); e != nil {
+			if e := p.replyOnce(ctx, cfg, s, fence, reply, body, out); e != nil {
 				return nil, e
 			}
 		}
@@ -118,8 +130,15 @@ func (p Planner) roundChanges(ctx context.Context, roundID string) ([]string, er
 // replyOnce posts one template reply, and the resolution it allows, through
 // the journal: the insert decides (a thread with any row is never answered
 // again), the outcome is recorded once, and an uncertain reply is never sent
-// again or resolved.
-func (p Planner) replyOnce(ctx context.Context, fence externalreview.WriteFence, reply store.ExternalReviewReply, body string, out *Outcome) error {
+// again or resolved. Right before the reply and before the resolution, the
+// thread is re-read (ownThread): one a person joined meanwhile gets neither,
+// and the re-check repeats inside the write fence.
+func (p Planner) replyOnce(ctx context.Context, cfg externalreview.Config, s Subject, fence externalreview.WriteFence, reply store.ExternalReviewReply, body string, out *Outcome) error {
+	fence = p.threadFence(fence, cfg, s, reply.ThreadID)
+	if !p.ownThread(ctx, cfg, s, reply.ThreadID) {
+		out.PersonJoined++
+		return nil
+	}
 	created, e := p.DB.BeginExternalReviewReply(ctx, reply)
 	if e != nil {
 		return ErrPlanner
@@ -143,6 +162,10 @@ func (p Planner) replyOnce(ctx context.Context, fence externalreview.WriteFence,
 	}
 	out.Replied++
 	if !reply.Resolve {
+		return nil
+	}
+	if !p.ownThread(ctx, cfg, s, reply.ThreadID) {
+		out.PersonJoined++
 		return nil
 	}
 	if ok, e := p.DB.BeginExternalReviewResolve(ctx, reply.PublicationID, reply.ThreadID); e != nil || !ok {

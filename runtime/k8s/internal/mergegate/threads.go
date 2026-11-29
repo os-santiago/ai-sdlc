@@ -172,6 +172,67 @@ func (c *Client) commentBodies(ctx context.Context, ids []string, threads []exte
 	return nil
 }
 
+// threadParticipantsQuery is fixed: it reads one review thread's resolution,
+// its pull request and the author of each of its first
+// externalreview.MaxThreadComments comments, without bodies. It is never a
+// mutation.
+const threadParticipantsQuery = `query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved pullRequest{number headRefOid repository{nameWithOwner}} comments(first:20){totalCount nodes{author{login}}}}}}`
+
+// ThreadParticipants re-reads one review thread of the expected pull request
+// immediately before an external review reply or resolution: whether it is
+// resolved, its comment count and the author of each of its first
+// MaxThreadComments comments ("" for an account the forge no longer names),
+// as UnresolvedThreads reads them. The thread must belong to the expected
+// pull request, still at the expected head. The returned Thread carries only
+// ID, Author (the first comment's), Comments and Authors.
+func (c *Client) ThreadParticipants(ctx context.Context, e Expected, id string) (externalreview.Thread, bool, error) {
+	if c == nil || c.http == nil || e.Repository != c.repository || e.PullRequest < 1 || !workspacebundle.ValidSourceSHA(e.HeadSHA) || id == "" || len(id) > 256 {
+		return externalreview.Thread{}, false, ErrGate
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(map[string]any{"query": threadParticipantsQuery, "variables": map[string]any{"id": id}})
+	var response struct {
+		Errors []json.RawMessage
+		Data   *struct {
+			Node *struct {
+				ID       string
+				Resolved *bool `json:"isResolved"`
+				Pull     *struct {
+					Number     int
+					Head       string `json:"headRefOid"`
+					Repository *struct {
+						Name string `json:"nameWithOwner"`
+					}
+				} `json:"pullRequest"`
+				Comments *struct {
+					Total *int `json:"totalCount"`
+					Nodes []struct {
+						Author *struct{ Login string }
+					}
+				}
+			}
+		}
+	}
+	if c.read(ctx, "/graphql", raw, &response) != nil || len(response.Errors) != 0 || response.Data == nil || response.Data.Node == nil {
+		return externalreview.Thread{}, false, ErrGate
+	}
+	n := response.Data.Node
+	if n.ID != id || n.Resolved == nil || n.Pull == nil || n.Pull.Repository == nil || n.Pull.Repository.Name != c.repository || n.Pull.Number != e.PullRequest || n.Pull.Head != e.HeadSHA ||
+		n.Comments == nil || n.Comments.Total == nil || *n.Comments.Total < 1 || len(n.Comments.Nodes) != min(*n.Comments.Total, externalreview.MaxThreadComments) {
+		return externalreview.Thread{}, false, ErrGate
+	}
+	authors := make([]string, 0, len(n.Comments.Nodes))
+	for _, comment := range n.Comments.Nodes {
+		login := ""
+		if comment.Author != nil && len(comment.Author.Login) <= 64 {
+			login = comment.Author.Login
+		}
+		authors = append(authors, login)
+	}
+	return externalreview.Thread{ID: id, Author: authors[0], Comments: *n.Comments.Total, Authors: authors}, *n.Resolved, nil
+}
+
 // Current reports whether the expected pull request is still open, not a
 // draft, unmerged and at the expected head and base: the head re-check an
 // external review write fence makes immediately before each forge write.

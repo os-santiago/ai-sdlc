@@ -19,6 +19,30 @@ type plannerThreads struct {
 	calls, currents int
 	threads         []externalreview.Thread
 	moved           bool
+	// joined replaces a thread's comment authors on the per-write re-read
+	// (ThreadParticipants) only: a person replying after the step's read.
+	joined map[string][]string
+	// participantReads counts ThreadParticipants calls.
+	participantReads int
+}
+
+// ThreadParticipants re-reads one thread as the forge would right before a
+// write: joined authors when set, otherwise the thread as listed; a thread
+// no longer listed reads as resolved.
+func (p *plannerThreads) ThreadParticipants(_ context.Context, _ mergegate.Expected, id string) (externalreview.Thread, bool, error) {
+	p.participantReads++
+	if authors, ok := p.joined[id]; ok {
+		return externalreview.Thread{ID: id, Author: authors[0], Comments: len(authors), Authors: authors}, false, nil
+	}
+	for _, t := range p.threads {
+		if t.ID == id {
+			if t.Authors == nil {
+				t.Comments, t.Authors = 1, []string{t.Author}
+			}
+			return t, false, nil
+		}
+	}
+	return externalreview.Thread{}, true, nil
 }
 
 func (p *plannerThreads) UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error) {
@@ -44,6 +68,8 @@ type plannerForge struct {
 	replies, resolves []string
 	fail, failResolve bool
 	beforeReply       func()
+	// afterReply runs once a reply was sent, before any resolution.
+	afterReply func()
 }
 
 func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFence, thread, body string) error {
@@ -59,6 +85,9 @@ func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFenc
 	f.replies = append(f.replies, thread)
 	if f.fail {
 		return errors.New("lost response")
+	}
+	if f.afterReply != nil {
+		f.afterReply()
 	}
 	return nil
 }

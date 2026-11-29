@@ -35,12 +35,15 @@ var (
 	errStopped = errors.New("external review authority changed")
 )
 
-// Threads reads the unresolved threads of the expected pull request and
-// re-checks that it is still open at the expected head
-// (mergegate.Client.UnresolvedThreads and Current).
+// Threads reads the unresolved threads of the expected pull request,
+// re-checks that it is still open at the expected head, and re-reads one
+// thread's resolution and comment authors immediately before a reply or a
+// resolution (mergegate.Client.UnresolvedThreads, Current and
+// ThreadParticipants).
 type Threads interface {
 	UnresolvedThreads(context.Context, mergegate.Expected) ([]externalreview.Thread, error)
 	Current(context.Context, mergegate.Expected) error
+	ThreadParticipants(context.Context, mergegate.Expected, string) (externalreview.Thread, bool, error)
 }
 
 // Forge writes template replies and resolutions (externalreview.Writer).
@@ -64,6 +67,9 @@ type Outcome struct {
 	Uncertain                     int
 	// Resolved counts threads resolved after an addressed reply.
 	Resolved int
+	// PersonJoined counts a pushed round's threads left unanswered and
+	// unresolved because a person replied in them.
+	PersonJoined int
 }
 
 // States is the closed set of Outcome states.
@@ -265,6 +271,39 @@ func (p Planner) fence(cfg externalreview.Config, s Subject) externalreview.Writ
 	}
 }
 
+// ownThread re-reads one thread and the reply journal and applies Triage's
+// participant rule (externalreview.Config.OwnThread): the thread is still
+// unresolved and every comment is by a listed actor or is one of ai-sdlc's
+// own replies the journal recorded as sent. A thread a person joined (a
+// maintainer writing "don't merge until Y", even during the round) is never
+// answered or resolved.
+func (p Planner) ownThread(ctx context.Context, cfg externalreview.Config, s Subject, thread string) bool {
+	t, resolved, e := p.Threads.ThreadParticipants(ctx, s.Expected, thread)
+	if e != nil || resolved || t.ID != thread {
+		return false
+	}
+	sent, e := p.DB.ExternalReviewSentReplies(ctx, s.PublicationID)
+	if e != nil {
+		return false
+	}
+	t.SelfReplies = sent[thread]
+	return cfg.OwnThread(p.Self, t)
+}
+
+// threadFence is the step's fence for a write on one thread: immediately
+// before the write it also re-checks ownThread.
+func (p Planner) threadFence(fence externalreview.WriteFence, cfg externalreview.Config, s Subject, thread string) externalreview.WriteFence {
+	return func(ctx context.Context) error {
+		if e := fence(ctx); e != nil {
+			return e
+		}
+		if !p.ownThread(ctx, cfg, s, thread) {
+			return errStopped
+		}
+		return nil
+	}
+}
+
 func sortedActors(actors []string) []string {
 	out := slices.Clone(actors)
 	slices.Sort(out)
@@ -302,7 +341,7 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 		if created {
 			wrote = true
 			state := "sent"
-			if p.Forge.Reply(ctx, fence, t.Thread, body) != nil {
+			if p.Forge.Reply(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread, body) != nil {
 				state = "uncertain"
 			}
 			if p.finish(func(c context.Context) error {
@@ -327,7 +366,7 @@ func (p Planner) replyNotApplicable(ctx context.Context, cfg externalreview.Conf
 			if begun {
 				wrote = true
 				resolved := "resolved"
-				if p.Forge.Resolve(ctx, fence, t.Thread) != nil {
+				if p.Forge.Resolve(ctx, p.threadFence(fence, cfg, s, t.Thread), t.Thread) != nil {
 					resolved = "uncertain"
 				}
 				if p.finish(func(c context.Context) error {

@@ -11,6 +11,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
@@ -426,5 +427,100 @@ func TestExternalReviewAddressedRepliesAfterThePush(t *testing.T) {
 	out, e = planner.Step(ctx, subject)
 	if e != nil || len(forge.replies) != 2 || len(forge.resolves) != 1 || out.Replied != 0 {
 		t.Fatal("second step wrote again", out, e, forge.replies)
+	}
+}
+
+// pushedRound records round 1 of the planner fixture's publication as pushed
+// with items, and makes the planner see items[0].Path as the file the repair
+// changed.
+func pushedRound(t *testing.T, f execution.PublishedMergeTestFixture, planner *externalreviewflow.Planner, subject externalreviewflow.Subject, items []externalreview.Item) externalreview.Lineage {
+	t.Helper()
+	itemsRaw, _ := json.Marshal(items)
+	digest, _ := externalreview.FeedbackDigest(items)
+	now := time.Now()
+	l := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: f.PublicationID, ParentCandidateID: subject.CandidateID, Round: 1,
+		BaseSHA: subject.Expected.BaseSHA, ParentHeadSHA: subject.Expected.HeadSHA, FeedbackSHA256: digest, StartedAt: now.UnixMilli(), DeadlineAt: now.Add(time.Hour).UnixMilli()}
+	lineage, _ := json.Marshal(l)
+	tx, e := f.Admin.Pool.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback()
+	if _, e = tx.Exec(`SET LOCAL session_replication_role = replica`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at,state,result_head,result_tree,handoff_id,republication_id,finished_at)
+ VALUES($1,$2,1,$3,$4,$5,$6,$7,'pushed',repeat('d',40),repeat('e',40),$8,'publication-'||repeat('9',64),clock_timestamp())`, l.ID(), f.PublicationID, lineage, authority.Digest(lineage), itemsRaw, digest, time.UnixMilli(l.DeadlineAt), handoffID('1')); e != nil {
+		t.Fatal(e)
+	}
+	if e = tx.Commit(); e != nil {
+		t.Fatal(e)
+	}
+	execution.InsertRepublicationForTest(t, f.Admin, l.ID(), "execution-"+strings.Repeat("9", 64), subject.CandidateID, "published", '9')
+	planner.Changes = func(context.Context, string) ([]string, error) { return []string{items[0].Path}, nil }
+	return l
+}
+
+// The audit scenario: a CodeRabbit thread the pushed repair addressed, in
+// which a maintainer replied ("don't merge until Y"), is never answered as
+// addressed nor resolved, so the merge gate keeps holding the pull request.
+// The participant rule is applied on the step's read and again right before
+// the reply and right before the resolution, so a reply that arrives during
+// the round, or between ai-sdlc's reply and its resolution, is honored too.
+// ai-sdlc's own login counts only up to its journaled sent replies (in
+// gh-cli mode it is the maintainer's account).
+func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
+	bot := externalreview.Thread{ID: "PRRT_bot", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous."}
+	for name, c := range map[string]struct {
+		authors         []string // the step's read
+		joined          []string // the per-write re-read, when it differs
+		joinAfterReply  bool     // the re-read changes only once ai-sdlc replied
+		joinBeforeFence bool     // the change lands between the pre-check and the write fence
+		replies         int
+		resolves        int
+		state, resolve  string // journal, "" for no row
+	}{
+		"bot only":                       {[]string{"coderabbitai"}, nil, false, false, 1, 1, "sent", "resolved"},
+		"maintainer replied before":      {[]string{"coderabbitai", "maintainer"}, nil, false, false, 0, 0, "", ""},
+		"maintainer replied mid-round":   {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, false, 0, 0, "", ""},
+		"maintainer replied in the race": {[]string{"coderabbitai"}, []string{"coderabbitai", "maintainer"}, false, true, 0, 0, "uncertain", "none"},
+		"maintainer replied after reply": {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "maintainer"}, true, false, 1, 0, "sent", "none"},
+		"own login without a journal":    {[]string{"coderabbitai", "ai-sdlc-bot"}, nil, false, false, 0, 0, "", ""},
+		"own login after its reply":      {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot"}, true, false, 1, 1, "sent", "resolved"},
+		"own login twice after reply":    {[]string{"coderabbitai"}, []string{"coderabbitai", "ai-sdlc-bot", "ai-sdlc-bot"}, true, false, 1, 0, "sent", "none"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := enabledPolicy()
+			f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+			pushedRound(t, f, &planner, subject, []externalreview.Item{{Thread: bot.ID, Path: bot.Path, Line: 3, Text: "The assertion is vacuous."}})
+			th := bot
+			th.Comments, th.Authors = len(c.authors), c.authors
+			threads.threads = []externalreview.Thread{th}
+			join := func() { threads.joined = map[string][]string{bot.ID: c.joined} }
+			switch {
+			case c.joined != nil && c.joinAfterReply:
+				forge.afterReply = join
+			case c.joined != nil && c.joinBeforeFence:
+				forge.beforeReply = join
+			case c.joined != nil:
+				join()
+			}
+			out, e := planner.Step(context.Background(), subject)
+			if e != nil || len(forge.replies) != c.replies || len(forge.resolves) != c.resolves {
+				t.Fatal("forge writes", out, e, forge.replies, forge.resolves)
+			}
+			var state, resolve string
+			_ = f.Admin.Pool.QueryRow(`SELECT state,resolve_state FROM external_review_replies WHERE thread_id=$1`, bot.ID).Scan(&state, &resolve)
+			if state != c.state || resolve != c.resolve {
+				t.Fatal("journal", state, resolve)
+			}
+			if threads.participantReads == 0 && c.authors[len(c.authors)-1] == "coderabbitai" {
+				t.Fatal("no per-write re-read")
+			}
+			// Nothing more is written on a later step.
+			if _, e = planner.Step(context.Background(), subject); e != nil || len(forge.replies) != c.replies || len(forge.resolves) != c.resolves {
+				t.Fatal("a later step wrote", e, forge.replies, forge.resolves)
+			}
+		})
 	}
 }

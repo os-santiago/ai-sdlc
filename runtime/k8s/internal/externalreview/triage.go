@@ -72,6 +72,15 @@ func (c Config) participantsListed(self string, t Thread) bool {
 	return true
 }
 
+// OwnThread reports whether Triage's participant rule leaves t to ai-sdlc:
+// its first comment is by a listed actor, and every comment is by a listed
+// actor or is one of ai-sdlc's own journaled replies (t.SelfReplies, by
+// self). A thread anyone else opened or joined, or whose participants
+// cannot all be read, is a person's, and is never answered or resolved.
+func (c Config) OwnThread(self string, t Thread) bool {
+	return c.actor(t.Author) && c.participantsListed(self, t)
+}
+
 var threadID = regexp.MustCompile(`^PRRT_[A-Za-z0-9_-]{1,96}$`)
 
 // Not-applicable codes: the closed set of reasons a thread is answered
@@ -128,7 +137,7 @@ func Triage(c Config, s Scope, self string, threads []Thread) ([]Item, []Skipped
 		code := ""
 		text, e := "", error(nil)
 		switch {
-		case !c.actor(t.Author) || !c.participantsListed(self, t):
+		case !c.OwnThread(self, t):
 			code = CodeAuthor
 		case t.Outdated:
 			code = CodeOutdated
