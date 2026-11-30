@@ -1,0 +1,142 @@
+---
+- name: Validate the cluster action
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_cluster_action in ['install', 'recreate']
+      - ai_sdlc_install_flags is mapping
+    fail_msg: ai_sdlc_cluster_action must be install or recreate, and ai_sdlc_install_flags a mapping.
+    quiet: true
+
+- name: Build the installer arguments
+  ansible.builtin.set_fact:
+    ai_sdlc_install_argv: >-
+      {{ ['./install.sh', 'local', '--cluster', ai_sdlc_cluster, '--provider', ai_sdlc_provider]
+         + (ai_sdlc_install_flags | ai_sdlc_install_argv) }}
+    ai_sdlc_install_log_file: "{{ ai_sdlc_install_log }}"
+    ai_sdlc_install_pid_file: "{{ ai_sdlc_work_dir }}/install.pid"
+
+- name: Check ownership of an existing cluster
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+  vars:
+    ai_sdlc_require_cluster: false
+
+- name: Recreate the cluster
+  ansible.builtin.include_tasks: recreate.yml
+  when: ai_sdlc_cluster_action == 'recreate'
+
+- name: Show the installer command (check mode)
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_install_argv | join(' ') }}"
+  when: ansible_check_mode
+
+# One installer per cluster: flock on a file in the cluster state directory
+# (created with the installer's own mode) refuses a second run while one is
+# still going, for example after an interrupted playbook.
+- name: Install, upgrade or create the cluster
+  when: not ansible_check_mode
+  block:
+    - name: Create the cluster state directory
+      ansible.builtin.file:
+        path: "{{ ai_sdlc_state_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Start ./install.sh local under the cluster lock
+      ansible.builtin.shell:
+        # The PID file is written only once the lock is held, so a refused
+        # run never replaces the running installer's PID, and it is removed
+        # when the installer exits. It is only ever reported, never acted on.
+        cmd: >-
+          exec flock --nonblock --conflict-exit-code 75 {{ (ai_sdlc_state_dir + '/ansible-install.lock') | quote }}
+          sh -c 'echo $$ > "$1"; pidfile=$1; shift; trap "rm -f \"\$pidfile\"; exit 143" HUP INT TERM; "$@"; rc=$?; rm -f "$pidfile"; exit $rc'
+          sh {{ ai_sdlc_install_pid_file | quote }}
+          {{ ai_sdlc_install_argv | map('quote') | join(' ') }} > {{ ai_sdlc_install_log_file | quote }} 2>&1
+        chdir: "{{ ai_sdlc_run_dir }}"
+      environment:
+        KIND_EXPERIMENTAL_PROVIDER: "{{ ai_sdlc_provider }}"
+        PATH: "{{ ai_sdlc_environment.PATH }}"
+        XDG_STATE_HOME: "{{ ai_sdlc_environment.XDG_STATE_HOME }}"
+      async: "{{ ai_sdlc_install_timeout_minutes | int * 60 }}"
+      poll: 0
+      register: ai_sdlc_install_job
+      changed_when: true
+
+    - name: Allowlist the new nodes while the installer runs
+      ansible.builtin.include_role:
+        name: allowlist
+      vars:
+        ai_sdlc_allowlist_wait_nodes: "{{ (ai_sdlc_install_flags.workers | default(0) | int) + 1 }}"
+        # Ownership was checked before the installer started; a new
+        # cluster's marker appears only once it exists.
+        ai_sdlc_allowlist_check_ownership: false
+      when: ai_sdlc_allowlist_during_install | bool
+
+    - name: Wait for the installer
+      ansible.builtin.async_status:
+        jid: "{{ ai_sdlc_install_job.ansible_job_id }}"
+      register: ai_sdlc_install_result
+      until: ai_sdlc_install_result.finished
+      retries: "{{ ai_sdlc_install_timeout_minutes | int * 6 }}"
+      delay: 10
+      failed_when: false
+
+    - name: Refuse a second installer
+      ansible.builtin.fail:
+        msg: Another installer holds {{ ai_sdlc_state_dir }}/ansible-install.lock; wait for it or stop it, then rerun.
+      when: ai_sdlc_install_result.rc | default(1) == 75
+
+    - name: Fail on an installer error
+      ansible.builtin.fail:
+        msg: "./install.sh local exited {{ ai_sdlc_install_result.rc | default('without finishing') }}"
+      when: ai_sdlc_install_result.rc | default(1) != 0
+
+  # Report only: the PID file is never used to signal anything. Its PID is
+  # named only when that process is still the installer wrapper of this
+  # cluster (its command line holds this PID file and install.sh).
+  rescue:
+    - name: Read the installer holding the lock
+      ansible.builtin.shell:
+        cmd: >-
+          pid=$(cat {{ ai_sdlc_install_pid_file | quote }} 2>/dev/null) &&
+          grep -qaF -e {{ ai_sdlc_install_pid_file | quote }} "/proc/$pid/cmdline" 2>/dev/null &&
+          grep -qaF -e install.sh "/proc/$pid/cmdline" &&
+          echo "$pid $(ps -o pgid= -p "$pid")" || true
+      register: ai_sdlc_install_process
+      changed_when: false
+
+    - name: Read the end of the installer log
+      ansible.builtin.command:
+        argv: [tail, -n, "15", "{{ ai_sdlc_install_log_file }}"]
+      register: ai_sdlc_install_tail
+      changed_when: false
+      failed_when: false
+      when: ai_sdlc_install_result.rc | default(0) != 75
+
+    - name: Report the failure
+      ansible.builtin.fail:
+        msg:
+          - "{{ ansible_failed_result.msg | default('installation failed') }}"
+          - >-
+            {{ ('another install holds the lock' if ai_sdlc_install_result.rc | default(0) == 75 else 'the installer is still running')
+               + ((' as PID ' + ai_sdlc_install_process.stdout.split()[0] + ', process group '
+                   + ai_sdlc_install_process.stdout.split()[1])
+                  if ai_sdlc_install_process.stdout.split() | length == 2 else '')
+               if ai_sdlc_install_result.rc | default(0) == 75 or ai_sdlc_install_process.stdout.split() | length == 2
+               else 'the installer is not running' }}
+          - "log {{ ai_sdlc_install_log_file }}:"
+          - "{{ ai_sdlc_install_tail.stdout_lines | default([]) }}"
+
+  always:
+    - name: Remove the installer job record
+      ansible.builtin.async_status:
+        jid: "{{ ai_sdlc_install_job.ansible_job_id }}"
+        mode: cleanup
+      when: ai_sdlc_install_job.ansible_job_id is defined
+      changed_when: false
+
+- name: Report the installation
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_cluster }} reconciled; log {{ ai_sdlc_install_log_file }}"
+  when: not ansible_check_mode

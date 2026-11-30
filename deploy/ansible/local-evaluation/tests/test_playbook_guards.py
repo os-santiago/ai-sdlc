@@ -1,0 +1,458 @@
+"""Playbook guard tests against stub host tools.
+
+The real playbooks run with fake podman, kind, kubectl, systemctl, gh and
+dependency_cache_install.py (tests/stub_tool.py), a temporary
+XDG_STATE_HOME and a fake installer, so every guard is exercised without a
+cluster, a systemd unit or GitHub.
+
+Run from the repository root:
+    python3 -m unittest discover -s deploy/ansible/local-evaluation/tests -v
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3')
+CLUSTER = 'stub-test'
+REPOSITORY = 'Example/App'
+TEKTON_CLAIM = 'ai-sdlc-ci-maven-cache-' + hashlib.sha256(REPOSITORY.lower().encode()).hexdigest()[:16]
+DEPS_CLAIM = 'deps-' + 'a' * 64
+SHARED_PATH = '/var/local/ai-sdlc-shared'
+
+
+def node(name, cluster, address, shared=None, running=True):
+    mounts = [{'Source': shared, 'Destination': SHARED_PATH}] if shared else []
+    return {'Name': name, 'State': {'Running': running},
+            'Config': {'Labels': {'io.x-k8s.kind.cluster': cluster, 'io.x-k8s.kind.role': 'worker'}},
+            'NetworkSettings': {'Networks': {'kind': {'IPAddress': address if running else ''}}}, 'Mounts': mounts}
+
+
+@unittest.skipUnless(shutil.which('ansible-playbook') and shutil.which('flock'), 'ansible-playbook or flock missing')
+class PlaybookGuards(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix='ai-sdlc-guards-')))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        body = (ROOT / 'tests/stub_tool.py').read_text()
+        for tool in TOOLS:
+            path = self.bin / tool
+            path.write_text('#!' + sys.executable + '\n' + body)
+            path.chmod(0o755)
+        self.state_root = self.tmp / 'state/ai-sdlc'
+        self.state = self.state_root / CLUSTER
+        self.shared = self.state / 'shared'
+        self.shared.mkdir(parents=True, mode=0o700)
+        (self.state / 'kubeconfig').write_text('stub\n')
+        self.write_marker()
+        self.source = self.tmp / 'src'
+        self.source.mkdir()
+        installer = self.source / 'install.sh'
+        installer.write_text('#!/bin/sh\necho "$@" >> "$STUB_INSTALL_LOG"\necho installer-output\n'
+                             'if [ -n "$STUB_INSTALL_SLEEP" ]; then sleep "$STUB_INSTALL_SLEEP"; fi\n')
+        installer.chmod(0o755)
+        self.maas = self.tmp / 'maas.json'
+        self.maas.write_text(json.dumps({'port': 1, 'environmentValues': {'X': 'path-only'},
+                                         'allowedClients': ['10.89.0.1', '10.89.0.9']}))
+        self.maas.chmod(0o640)
+        self.calls_file = self.tmp / 'calls.jsonl'
+        self.install_log = self.tmp / 'install-calls.log'
+        self.scenario = {
+            'clusters': [CLUSTER], 'uid': 'uid-1',
+            'containers': {'n1': node(CLUSTER + '-control-plane', CLUSTER, '10.89.0.50', str(self.shared)),
+                           'n2': node(CLUSTER + '-worker', CLUSTER, '10.89.0.51', str(self.shared)),
+                           'o1': node('other-control-plane', 'other', '10.89.0.60'),
+                           's1': node('stopped-control-plane', 'stopped', '', running=False)},
+            'network': [{'subnets': [{'subnet': '10.89.0.0/24', 'gateway': '10.89.0.1'}]}],
+            'pvcs': {}, 'pvs': {}, 'handed': [], 'dependencyClaim': DEPS_CLAIM,
+        }
+
+    # -- helpers -----------------------------------------------------------
+
+    def write_marker(self, **change):
+        marker = {'cluster': CLUSTER, 'provider': 'podman', 'clusterUID': 'uid-1'}
+        marker.update(change)
+        (self.state / 'ownership.json').write_text(json.dumps(marker))
+
+    def claim(self, namespace, name, volume, bound_to=None, directory=True):
+        self.scenario['pvcs']['%s/%s' % (namespace, name)] = {'spec': {'volumeName': volume},
+                                                              'status': {'phase': 'Bound'}}
+        ref_namespace, ref_name = bound_to or (namespace, name)
+        child = '%s_%s_%s' % (volume, namespace, name)
+        self.scenario['pvs'][volume] = {'metadata': {'name': volume},
+                                        'spec': {'hostPath': {'path': SHARED_PATH + '/' + child},
+                                                 'claimRef': {'namespace': ref_namespace, 'name': ref_name}}}
+        path = self.shared / child
+        if directory:
+            path.mkdir()
+        return path
+
+    def run_playbook(self, playbook, check=False, verbose=False, **variables):
+        values = {'ai_sdlc_cluster': CLUSTER, 'ai_sdlc_provider': 'podman', 'ai_sdlc_source_dir': str(self.source),
+                  'ai_sdlc_work_dir': str(self.tmp / 'work'), 'ai_sdlc_maas_config': str(self.maas),
+                  'ai_sdlc_tool_paths': {'kind': str(self.bin / 'kind'), 'kubectl': str(self.bin / 'kubectl')},
+                  'ai_sdlc_tekton_cache_owner': str(os.getuid()), 'ai_sdlc_tekton_cache_group': str(os.getgid()),
+                  'ai_sdlc_dependency_cache_owner': str(os.getuid()),
+                  'ai_sdlc_dependency_cache_group': str(os.getgid()),
+                  'ai_sdlc_install_flags': {'repository': REPOSITORY}}
+        values.update(variables)
+        (self.tmp / 'vars.json').write_text(json.dumps(values))
+        (self.tmp / 'scenario.json').write_text(json.dumps(self.scenario))
+        environment = dict(os.environ, ANSIBLE_CONFIG=str(ROOT / 'ansible.cfg'), ANSIBLE_NOCOLOR='1',
+                           PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+                           XDG_STATE_HOME=str(self.tmp / 'state'), STUB_SCENARIO=str(self.tmp / 'scenario.json'),
+                           STUB_CALLS=str(self.calls_file), STUB_INSTALL_LOG=str(self.install_log),
+                           STUB_INSTALL_SLEEP=getattr(self, 'install_sleep', ''))
+        self.calls_file.write_text('')
+        command = ['ansible-playbook', str(ROOT / playbook), '-e', '@' + str(self.tmp / 'vars.json')]
+        result = subprocess.run(command + (['--check'] if check else []) + (['-vv'] if verbose else []), cwd=ROOT, env=environment,
+                                capture_output=True, text=True, timeout=600)
+        self.output = result.stdout + result.stderr
+        self.calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+        return result.returncode
+
+    def called(self, tool, *prefix):
+        return [c for c in self.calls if c['tool'] == tool and c['argv'][:len(prefix)] == list(prefix)]
+
+    def assert_failed(self, playbook, message, **variables):
+        self.assertNotEqual(self.run_playbook(playbook, **variables), 0, self.output[-3000:])
+        self.assertIn(message, self.output)
+
+    # -- shared inputs -----------------------------------------------------
+
+    def test_cluster_name_must_be_a_kind_name(self):
+        self.assert_failed('measure.yml', 'Set ai_sdlc_cluster (kind name)', ai_sdlc_cluster='Bad_Name')
+
+    def test_state_paths_cannot_be_overridden(self):
+        self.assert_failed('cluster.yml', 'derive from ai_sdlc_state_root', ai_sdlc_shared_dir='/etc')
+
+    # -- recreate ------------------------------------------------------------
+
+    def recreate(self, **variables):
+        values = {'ai_sdlc_cluster_action': 'recreate', 'ai_sdlc_confirm_destroy': CLUSTER}
+        values.update(variables)
+        return values
+
+    def assert_nothing_deleted(self):
+        self.assertEqual(self.called('kind', 'delete'), [])
+        self.assertEqual([c for c in self.called('rm') if str(self.shared) in c['argv']], [])
+        self.assertTrue(self.shared.is_dir())
+        self.assertFalse(self.install_log.exists())
+
+    def test_recreate_requires_the_confirmation(self):
+        self.assert_failed('cluster.yml', 'Confirm with -e ai_sdlc_confirm_destroy=' + CLUSTER,
+                           **self.recreate(ai_sdlc_confirm_destroy='yes'))
+        self.assert_nothing_deleted()
+
+    def test_recreate_requires_the_ownership_marker(self):
+        (self.state / 'ownership.json').unlink()
+        self.assert_failed('cluster.yml', 'no matching installer ownership record', **self.recreate())
+        self.assert_nothing_deleted()
+
+    def test_recreate_requires_the_recorded_cluster_identity(self):
+        self.scenario['uid'] = 'uid-2'
+        self.assert_failed('cluster.yml', 'is not the cluster its ownership record names', **self.recreate())
+        self.assert_nothing_deleted()
+
+    def test_recreate_refuses_a_foreign_shared_mount(self):
+        for key in ('n1', 'n2'):
+            self.scenario['containers'][key]['Mounts'][0]['Source'] = str(self.tmp / 'elsewhere')
+        self.assert_failed('cluster.yml', 'refusing to delete it', **self.recreate())
+        self.assert_nothing_deleted()
+
+    def test_recreate_refuses_a_symlinked_shared_directory(self):
+        victim = self.tmp / 'victim'
+        victim.mkdir()
+        (victim / 'keep').write_text('x')
+        self.shared.rmdir()
+        self.shared.symlink_to(victim)
+        self.scenario['clusters'] = []
+        self.assert_failed('cluster.yml', 'a component is a symbolic link', **self.recreate())
+        self.assertTrue((victim / 'keep').exists())
+        self.assertEqual(self.called('rm', '-rf'), [])
+
+    def test_recreate_refuses_a_symlinked_state_root(self):
+        real_root = self.tmp / 'real-root'
+        shutil.move(str(self.state_root), str(real_root))
+        self.state_root.symlink_to(real_root)
+        self.scenario['clusters'] = []
+        self.assert_failed('cluster.yml', 'a component is a symbolic link', **self.recreate())
+        self.assertTrue((real_root / CLUSTER / 'shared').is_dir())
+
+    def test_recreate_refuses_before_deleting_anything(self):
+        for key in ('n1', 'n2'):
+            self.scenario['containers'][key]['Mounts'] = []
+        self.shared.rmdir()
+        self.shared.write_text('not a directory')
+        self.assert_failed('cluster.yml', 'is not an installer-owned directory', **self.recreate())
+        self.assertEqual(self.called('kind', 'delete'), [])
+        self.assertTrue(self.shared.is_file())
+
+    def test_recreate_deletes_on_one_file_system_and_reinstalls(self):
+        (self.shared / 'old-volume').mkdir()
+        self.assertEqual(self.run_playbook('cluster.yml', **self.recreate()), 0, self.output[-3000:])
+        self.assertEqual(len(self.called('kind', 'delete', 'cluster')), 1)
+        removals = [c['argv'] for c in self.called('rm') if str(self.shared) in c['argv']]
+        self.assertEqual(removals, [['-rf', '--one-file-system', '--', str(self.shared)]])
+        self.assertFalse(self.shared.exists())
+        self.assertEqual(self.install_log.read_text().split(),
+                         ['local', '--cluster', CLUSTER, '--provider', 'podman', '--repository', REPOSITORY])
+
+    def test_check_mode_changes_nothing(self):
+        self.assertEqual(self.run_playbook('cluster.yml', check=True, **self.recreate()), 0, self.output[-3000:])
+        self.assert_nothing_deleted()
+
+    def test_second_installer_is_refused_by_the_lock(self):
+        # Held by this process (flock(1) and fcntl.flock share the lock).
+        with open(self.state / 'ansible-install.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_failed('cluster.yml', 'Another installer holds')
+        self.assertFalse(self.install_log.exists())
+        # A refused run never writes the PID file the running installer owns.
+        self.assertFalse((self.tmp / 'work/install.pid').exists())
+
+    def test_rescue_reports_a_running_installer_and_never_signals_it(self):
+        # The allowlist wait fails (no node ever appears) while the installer runs.
+        self.scenario['containers'] = {}
+        self.install_sleep = '30'
+        self.assert_failed('cluster.yml', 'the installer is still running as PID', ai_sdlc_allowlist_during_install=True,
+                           ai_sdlc_allowlist_wait_retries=1)
+        self.assertIn('installer-output', self.output)
+        pid_file = self.tmp / 'work/install.pid'
+        pid = int(pid_file.read_text())
+        os.kill(pid, 0)  # still alive: the playbook did not stop it
+        # End the installer (the wrapper's child); the wrapper then removes the PID file.
+        children = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
+        self.assertTrue(children)
+        for child in children:
+            os.kill(int(child), 15)
+        for _ in range(100):
+            if not pid_file.exists():
+                break
+            subprocess.run(['sleep', '0.1'])
+        self.assertFalse(pid_file.exists(), 'the PID file outlived the installer')
+
+    def test_refused_run_never_signals_the_pid_file_process(self):
+        # Its command line even mentions install.sh, but not this PID file.
+        bystander = subprocess.Popen(['sh', '-c', 'sleep 60; :', 'install.sh'])
+        self.addCleanup(bystander.kill)
+        (self.tmp / 'work').mkdir()
+        (self.tmp / 'work/install.pid').write_text('%d\n' % bystander.pid)
+        with open(self.state / 'ansible-install.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_failed('cluster.yml', 'another install holds the lock')
+        self.assertIsNone(bystander.poll())
+        self.assertNotIn('PID %d' % bystander.pid, self.output)
+
+    # -- allowlist -----------------------------------------------------------
+
+    def test_allowlist_restarts_only_when_needed_and_keeps_the_mode(self):
+        self.assertEqual(self.run_playbook('allowlist.yml'), 0, self.output[-3000:])
+        self.assertEqual(len(self.called('systemctl', 'restart')), 1)
+        self.assertEqual(json.loads(self.maas.read_text())['allowedClients'],
+                         ['10.89.0.1', '10.89.0.9', '10.89.0.50', '10.89.0.51'])
+        self.assertEqual(stat.S_IMODE(self.maas.stat().st_mode), 0o640)
+        self.assertNotIn('path-only', self.output)
+        self.assertEqual(self.run_playbook('allowlist.yml'), 0, self.output[-3000:])
+        self.assertEqual(self.called('systemctl', 'restart'), [])
+        self.scenario['unit'] = ['ActiveState=failed', 'ActiveEnterTimestamp=@4102444800']
+        self.assertEqual(self.run_playbook('allowlist.yml'), 0, self.output[-3000:])
+        self.assertEqual(len(self.called('systemctl', 'restart')), 1)
+        self.scenario['unit'] = ['ActiveState=active', 'ActiveEnterTimestamp=@1000']
+        self.assertEqual(self.run_playbook('allowlist.yml'), 0, self.output[-3000:])
+        self.assertEqual(len(self.called('systemctl', 'restart')), 1)
+
+    def test_prune_keeps_live_nodes_and_the_gateway(self):
+        self.maas.write_text(json.dumps({'allowedClients': ['10.89.0.1', '10.89.0.9', '10.89.0.60', '192.168.1.9']}))
+        self.assertEqual(self.run_playbook('allowlist.yml', ai_sdlc_allowlist_prune=True,
+                                           ai_sdlc_allowlist_prune_network='10.89.0.0/24'), 0, self.output[-3000:])
+        self.assertEqual(json.loads(self.maas.read_text())['allowedClients'],
+                         ['10.89.0.1', '10.89.0.60', '192.168.1.9', '10.89.0.50', '10.89.0.51'])
+        self.assertIn('stopped-control-plane', self.output)
+
+    def test_prune_requires_discovery(self):
+        self.assert_failed('allowlist.yml', 'needs ai_sdlc_allowlist_discover=true', ai_sdlc_allowlist_prune=True,
+                           ai_sdlc_allowlist_prune_network='10.89.0.0/24', ai_sdlc_allowlist_discover=False)
+
+    # -- caches ----------------------------------------------------------------
+
+    def backup(self, files):
+        backup = self.tmp / 'backup'
+        for name, content in files.items():
+            (backup / name).parent.mkdir(parents=True, exist_ok=True)
+            (backup / name).write_text(content)
+        return backup
+
+    def test_caches_require_shared_storage(self):
+        for key in ('n1', 'n2'):
+            self.scenario['containers'][key]['Mounts'] = []
+        self.assert_failed('caches.yml', 'created without --shared-storage')
+
+    def test_cache_claim_bound_elsewhere_is_refused(self):
+        self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t', bound_to=('ai-sdlc-ci', 'another-claim'))
+        self.assert_failed('caches.yml', 'is not bound to ai-sdlc-ci/' + TEKTON_CLAIM)
+
+    def test_cache_directory_symlink_is_refused(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t', directory=False)
+        (self.tmp / 'victim').mkdir()
+        path.symlink_to(self.tmp / 'victim')
+        self.assert_failed('caches.yml', 'missing or not a directory', ai_sdlc_tekton_cache_backup=str(self.backup({'repository/a': 'x'})))
+        self.assertEqual(list((self.tmp / 'victim').iterdir()), [])
+
+    def test_restore_fills_an_empty_cache_once(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        backup = self.backup({'repository/org/a.jar': 'jar'})
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup)), 0, self.output[-3000:])
+        self.assertEqual((path / 'repository/org/a.jar').read_text(), 'jar')
+        (backup / 'repository/org/a.jar').write_text('changed')
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup)), 0, self.output[-3000:])
+        self.assertEqual((path / 'repository/org/a.jar').read_text(), 'jar')
+
+    def test_forced_restore_never_writes_through_planted_links(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        victim = self.tmp / 'victim'
+        (victim / 'dir').mkdir(parents=True)
+        (victim / 'file').write_text('original')
+        (path / 'file').symlink_to(victim / 'file')
+        (path / 'dir').symlink_to(victim / 'dir')
+        backup = self.backup({'file': 'cache', 'dir/inner': 'cache'})
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                           ai_sdlc_cache_restore_force=True), 0, self.output[-3000:])
+        self.assertEqual((victim / 'file').read_text(), 'original')
+        self.assertEqual(list((victim / 'dir').iterdir()), [])
+        self.assertFalse((path / 'file').is_symlink())
+        self.assertEqual((path / 'dir/inner').read_text(), 'cache')
+
+    def test_chown_changes_links_not_their_targets(self):
+        groups = [g for g in ([4242] if os.getuid() == 0 else os.getgroups()) if g != os.getgid()]
+        if not groups:
+            self.skipTest('no second group to hand the cache to')
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        victim = self.tmp / 'victim-file'
+        victim.write_text('outside')
+        backup = self.backup({'repository/a.jar': 'jar'})
+        (backup / 'repository/link').symlink_to(victim)
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                           ai_sdlc_tekton_cache_group=str(groups[0])), 0, self.output[-3000:])
+        self.assertEqual(victim.stat().st_gid, os.getgid())
+        self.assertEqual(os.lstat(path / 'repository/link').st_gid, groups[0])
+        self.assertEqual((path / 'repository/a.jar').stat().st_gid, groups[0])
+
+    def test_forced_restore_refuses_a_mount_below_the_cache(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        (path / 'mounted').mkdir()
+        (path / 'mounted/keep').write_text('x')
+        mountinfo = self.tmp / 'mountinfo'
+        mountinfo.write_text('22 1 0:21 / / rw - ext4 /dev/x rw\n'
+                             '90 22 0:21 /elsewhere %s rw - ext4 /dev/x rw\n' % (path / 'mounted'))
+        self.assert_failed('caches.yml', 'has mount points at or below it',
+                           ai_sdlc_tekton_cache_backup=str(self.backup({'a': 'b'})),
+                           ai_sdlc_cache_restore_force=True, ai_sdlc_mountinfo=str(mountinfo))
+        self.assertTrue((path / 'mounted/keep').exists())
+
+    def test_an_interrupted_restore_is_redone(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        (path / 'partial').write_text('half')
+        (path / '.ai-sdlc-restore-incomplete').write_text('restore in progress\n')
+        backup = self.backup({'repository/org/a.jar': 'jar'})
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup)), 0, self.output[-3000:])
+        self.assertEqual(sorted(p.name for p in path.iterdir()), ['repository'])
+
+    def test_a_partly_restored_dependency_cache_is_never_sealed(self):
+        path = self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')
+        (path / 'org').mkdir()
+        (path / '.ai-sdlc-restore-incomplete').write_text('restore in progress\n')
+        self.assert_failed('caches.yml', 'holds a restore that did not finish', ai_sdlc_tekton_cache=False,
+                           ai_sdlc_dependency_cache=True, ai_sdlc_dependency_cache_manifest='m.json',
+                           ai_sdlc_dependency_cache_source=str(self.tmp), ai_sdlc_dependency_cache_revision='b' * 40)
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'seal'), [])
+
+    def test_an_empty_dependency_cache_is_never_sealed(self):
+        self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')
+        self.assert_failed('caches.yml', DEPS_CLAIM + ' is empty', ai_sdlc_tekton_cache=False, ai_sdlc_dependency_cache=True,
+                           ai_sdlc_dependency_cache_manifest='m.json', ai_sdlc_dependency_cache_source=str(self.tmp),
+                           ai_sdlc_dependency_cache_revision='b' * 40)
+        self.assertEqual(len(self.called('python3', 'tools/dependency_cache_install.py', 'prepare')), 1)
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'seal'), [])
+
+    def test_a_sealed_dependency_cache_is_left_alone(self):
+        self.scenario['pvcs']['ai-sdlc-verifiers/' + DEPS_CLAIM] = {'spec': {'volumeName': 'pvc-d'}, 'status': {'phase': 'Bound'}}
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache=False, ai_sdlc_dependency_cache=True,
+                                           ai_sdlc_dependency_cache_manifest='m.json',
+                                           ai_sdlc_dependency_cache_source=str(self.tmp),
+                                           ai_sdlc_dependency_cache_revision='b' * 40), 0, self.output[-3000:])
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'prepare'), [])
+        # seal still runs: it finishes an interrupted hand-over of the sealed claim.
+        self.assertEqual(len(self.called('python3', 'tools/dependency_cache_install.py', 'seal')), 1)
+
+    # -- rearm and site ----------------------------------------------------
+
+    def test_rearm_requires_the_opt_in(self):
+        self.assert_failed('rearm.yml', 'run with -e ai_sdlc_rearm=true to opt in',
+                           ai_sdlc_rearm_repository='example/app', ai_sdlc_rearm_issues=[1])
+        self.assertEqual(self.called('gh'), [])
+
+    def test_rearm_skips_removal_where_the_label_is_absent(self):
+        self.scenario['issueLabels'] = {'2': ['bug']}
+        self.assertEqual(self.run_playbook('rearm.yml', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                                           ai_sdlc_rearm_issues=[14, 2], ai_sdlc_rearm_pause_seconds=0), 0,
+                         self.output[-3000:])
+        edits = [(c['argv'][2], c['argv'][5]) for c in self.called('gh', 'issue', 'edit')]
+        self.assertEqual(edits, [('14', '--remove-label'), ('14', '--add-label'), ('2', '--add-label')])
+
+    def test_rearm_stops_when_a_removal_fails(self):
+        self.scenario['failRemove'] = ['14']
+        self.assertNotEqual(self.run_playbook('rearm.yml', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                                              ai_sdlc_rearm_issues=[14], ai_sdlc_rearm_pause_seconds=0), 0)
+        self.assertEqual([c for c in self.called('gh', 'issue', 'edit') if '--add-label' in c['argv']], [])
+
+    def test_rearm_refuses_issues_given_as_a_string(self):
+        self.assert_failed('rearm.yml', 'as a list of numbers', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                           ai_sdlc_rearm_issues='14')
+        self.assertEqual(self.called('gh', 'issue'), [])
+
+    def test_rearm_hides_the_session_and_relabels_in_order(self):
+        # Verbose output prints command output unless no_log hides it.
+        self.assertEqual(self.run_playbook('rearm.yml', verbose=True, ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                                           ai_sdlc_rearm_issues=[14, 2], ai_sdlc_rearm_pause_seconds=0), 0,
+                         self.output[-3000:])
+        self.assertNotIn('gh-session-details-marker', self.output)
+        edits = [(c['argv'][2], c['argv'][5]) for c in self.called('gh', 'issue', 'edit')]
+        self.assertEqual(edits, [('14', '--remove-label'), ('2', '--remove-label'), ('14', '--add-label'), ('2', '--add-label')])
+
+    def test_site_runs_no_outward_or_cluster_step_unless_enabled(self):
+        self.assertEqual(self.run_playbook('site.yml', ai_sdlc_site_images=False, ai_sdlc_site_cluster=False,
+                                           ai_sdlc_site_allowlist=False, ai_sdlc_site_caches=False,
+                                           ai_sdlc_rearm_repository='example/app', ai_sdlc_rearm_issues=[1]), 0,
+                         self.output[-3000:])
+        self.assertEqual(self.called('gh'), [])
+        self.assertFalse(self.install_log.exists())
+
+    # -- measure -------------------------------------------------------------
+
+    def test_measure_reads_in_a_read_only_transaction(self):
+        self.scenario['tables'] = ['verification_requests', 'execution_requests']
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('measure.yml'), 0, self.output[-3000:])
+        queries = [c['stdin'] for c in self.calls if c['tool'] == 'kubectl' and c['stdin']]
+        self.assertEqual(len(queries), 1)
+        self.assertTrue(queries[0].lstrip().split('\n', 2)[2].startswith('BEGIN TRANSACTION READ ONLY;'))
+        self.assertTrue(queries[0].rstrip().endswith('ROLLBACK;'))
+        self.assertNotIn('FROM tool_calls', queries[0])
+        reports = sorted((self.tmp / 'work/measurements').glob('report-*.md'))
+        self.assertEqual(len(reports), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

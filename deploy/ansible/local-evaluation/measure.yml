@@ -1,0 +1,9 @@
+---
+# Read the run's outcomes from the runtime database (read only) and write a
+# JSON and a Markdown report.
+- name: Measure the evaluation run
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - measure

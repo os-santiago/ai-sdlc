@@ -1,0 +1,16 @@
+---
+# Renders the measurement report template from a JSON fixture
+# (-e measurement=<file> -e output=<directory>).
+- name: Measurement report rendering
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Load the fixture
+      ansible.builtin.set_fact:
+        ai_sdlc_measurement: "{{ lookup('ansible.builtin.file', measurement) | from_json | combine({'cluster': 'fixture'}) }}"
+
+    - name: Render the Markdown report
+      ansible.builtin.template:
+        src: ../roles/measure/templates/report.md.j2
+        dest: "{{ output }}/report.md"
+        mode: "0600"

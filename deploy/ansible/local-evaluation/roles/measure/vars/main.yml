@@ -1,0 +1,12 @@
+---
+# Tables the report reads; fixed here (role vars), not an input.
+ai_sdlc_measure_tables:
+  - verification_requests
+  - tool_calls
+  - execution_requests
+  - execution_candidates
+  - review_runs
+  - publication_requests
+  - merge_requests
+  - published_records
+  - merged_records

@@ -1,0 +1,108 @@
+---
+- name: Validate the shared inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_cluster is match('^[a-z0-9]([-a-z0-9]{0,48}[a-z0-9])?$')
+      - ai_sdlc_provider in ['podman', 'docker']
+      - ai_sdlc_revision == '' or ai_sdlc_revision is match('^[0-9a-f]{40}$')
+      - ai_sdlc_state_root is abs
+      - ai_sdlc_state_root | basename == 'ai-sdlc'
+    fail_msg: >-
+      Set ai_sdlc_cluster (kind name), ai_sdlc_provider (podman or docker), an absolute ai_sdlc_state_root ending
+      in /ai-sdlc (the installer's layout: XDG_STATE_HOME/ai-sdlc) and, if used, a full ai_sdlc_revision.
+    quiet: true
+
+# Derived, never inputs: destructive steps act on these paths.
+- name: Derive the cluster state paths
+  ansible.builtin.set_fact:
+    ai_sdlc_state_dir: "{{ ai_sdlc_state_root }}/{{ ai_sdlc_cluster }}"
+    ai_sdlc_kubeconfig: "{{ ai_sdlc_state_root }}/{{ ai_sdlc_cluster }}/kubeconfig"
+    ai_sdlc_shared_dir: "{{ ai_sdlc_state_root }}/{{ ai_sdlc_cluster }}/shared"
+
+- name: Refuse overridden state paths
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_state_dir == ai_sdlc_state_root + '/' + ai_sdlc_cluster
+      - ai_sdlc_kubeconfig == ai_sdlc_state_root + '/' + ai_sdlc_cluster + '/kubeconfig'
+      - ai_sdlc_shared_dir == ai_sdlc_state_root + '/' + ai_sdlc_cluster + '/shared'
+    fail_msg: The cluster state paths derive from ai_sdlc_state_root and ai_sdlc_cluster; do not set them.
+    quiet: true
+
+- name: Check the ai-sdlc checkout
+  ansible.builtin.include_tasks: source.yml
+
+- name: Resolve the installer's verified client tools
+  ansible.builtin.command:
+    argv: [./install.sh, tools]
+    chdir: "{{ ai_sdlc_run_dir }}"
+  register: ai_sdlc_tools_result
+  changed_when: false
+  when: ai_sdlc_tool_paths | length == 0 and not ansible_check_mode
+
+# Check mode downloads nothing: it uses the pinned versions already in the
+# installer's tool cache. A worktree that check mode did not create yet is
+# read from the repository at the revision instead.
+- name: Check the pinned tool lock (check mode)
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_run_dir }}/tools/install-tools.lock.json"
+  register: ai_sdlc_tool_lock_stat
+  when: ai_sdlc_tool_paths | length == 0 and ansible_check_mode
+
+- name: Read the pinned tool lock at the revision (check mode)
+  ansible.builtin.command:
+    argv: [git, -C, "{{ ai_sdlc_source_dir }}", show, "{{ ai_sdlc_revision }}:tools/install-tools.lock.json"]
+  register: ai_sdlc_tool_lock_git
+  changed_when: false
+  check_mode: false
+  when:
+    - ai_sdlc_tool_paths | length == 0 and ansible_check_mode
+    - not ai_sdlc_tool_lock_stat.stat.exists
+    - ai_sdlc_revision != ''
+
+- name: Record the tool paths
+  ansible.builtin.set_fact:
+    ai_sdlc_tools: >-
+      {{ ai_sdlc_tool_paths if ai_sdlc_tool_paths | length > 0
+         else (ai_sdlc_tools_result.stdout | from_json) if not ansible_check_mode
+         else ((lookup('ansible.builtin.file', ai_sdlc_run_dir + '/tools/install-tools.lock.json')
+                if ai_sdlc_tool_lock_stat.stat.exists else ai_sdlc_tool_lock_git.stdout | default('{}'))
+               | from_json | ai_sdlc_cached_tools(ai_sdlc_tool_cache)) }}
+    ai_sdlc_bin_dir: "{{ ai_sdlc_work_dir }}/bin"
+  vars:
+    ai_sdlc_tool_cache: "{{ lookup('ansible.builtin.env', 'XDG_CACHE_HOME') | default(lookup('ansible.builtin.env', 'HOME') + '/.cache', true) }}/ai-sdlc/tools"
+
+- name: Check the tool paths
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_tools[item] | default('/nonexistent') }}"
+  loop: [kind, kubectl]
+  register: ai_sdlc_tool_stat
+
+- name: Require kind and kubectl
+  ansible.builtin.assert:
+    that: ai_sdlc_tool_stat.results | selectattr('stat.executable', 'defined') | selectattr('stat.executable') | list | length == 2
+    fail_msg: No kind or kubectl path; run once without --check so ./install.sh tools fills its cache, or set ai_sdlc_tool_paths.
+    quiet: true
+
+- name: Create the playbook work directory
+  ansible.builtin.file:
+    path: "{{ ai_sdlc_bin_dir }}"
+    state: directory
+    mode: "0700"
+
+# Some tools call plain `kubectl`; link the verified binary onto their PATH.
+- name: Link the verified kubectl
+  ansible.builtin.file:
+    src: "{{ ai_sdlc_tools.kubectl }}"
+    dest: "{{ ai_sdlc_bin_dir }}/kubectl"
+    state: link
+    force: true
+
+- name: Set the tool environment
+  ansible.builtin.set_fact:
+    ai_sdlc_environment:
+      KIND_EXPERIMENTAL_PROVIDER: "{{ ai_sdlc_provider }}"
+      KUBECONFIG: "{{ ai_sdlc_kubeconfig }}"
+      # The installer and the tools resolve the same state root.
+      XDG_STATE_HOME: "{{ ai_sdlc_state_root | dirname }}"
+      PATH: "{{ ai_sdlc_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+    ai_sdlc_kubectl: "{{ [ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_kube_context, '--request-timeout=30s'] }}"

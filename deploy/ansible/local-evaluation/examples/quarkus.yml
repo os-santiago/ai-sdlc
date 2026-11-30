@@ -1,0 +1,52 @@
+---
+# The quarkus-super-heroes evaluation environment, as recorded from the
+# hand-driven redeploy. Use with:
+#   ansible-playbook site.yml -e @examples/quarkus.yml -e ai_sdlc_revision=<main SHA>
+# Every value is a name or a path; credential files are referenced by path
+# and read only by the installer.
+ai_sdlc_cluster: ai-sdlc-quarkus
+ai_sdlc_provider: podman
+
+ai_sdlc_install_flags:
+  repository: os-santiago/quarkus-super-heroes
+  environment: ai-sdlc-production
+  profile: verification
+  independent-review: true
+  publication: true
+  merge: true
+  review-repair: true
+  github-auth: gh-cli
+  codex-auth-file: "{{ lookup('ansible.builtin.env', 'HOME') }}/.codex/auth.json"
+  model-upstream: "{{ ai_sdlc_data_dir }}/model-upstream-claude-sonnet-300.json"
+  project-manifest: "{{ ai_sdlc_data_dir }}/quarkus.project.json"
+  images: "{{ ai_sdlc_images_lock }}"
+  flow-console: true
+  tekton-ci: true
+  dependency-proxy: maven
+  generation-seconds: 900
+  generation-steps: 32
+  generation-answer-tokens: 8192
+  timeout: 25m
+  workers: 2
+  shared-storage: true
+  external-review-repair: true
+  external-review-actor: coderabbitai
+  generation-tool-calls: 4
+  generation-tool-seconds: 240
+
+# Allow the node addresses while the installer runs; keep the bridge gateway.
+ai_sdlc_allowlist_keep: [10.89.0.1]
+ai_sdlc_allowlist_prune_network: 10.89.0.0/24
+
+# Caches: restore copies taken from an earlier cluster (override the paths
+# with -e to point at your copies).
+ai_sdlc_tekton_cache_backup: "{{ ai_sdlc_data_dir }}/backups/quarkus-tekton-cache"
+ai_sdlc_tekton_project: runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json
+ai_sdlc_dependency_cache: true
+ai_sdlc_dependency_cache_manifest: "{{ ai_sdlc_data_dir }}/quarkus.project.json"
+ai_sdlc_dependency_cache_source: "{{ ai_sdlc_data_dir }}/sources/quarkus-super-heroes"
+ai_sdlc_dependency_cache_backup: "{{ ai_sdlc_data_dir }}/backups/quarkus-dependency-cache"
+
+# Re-arm (only with -e ai_sdlc_rearm=true).
+ai_sdlc_rearm_repository: os-santiago/quarkus-super-heroes
+ai_sdlc_rearm_issues: [14, 2]

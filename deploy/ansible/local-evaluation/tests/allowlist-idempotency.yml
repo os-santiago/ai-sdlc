@@ -1,0 +1,57 @@
+---
+# Exercises the allowlist role against a temporary configuration file
+# (-e config=<path>): add, rerun without change, prune inside one network.
+# Never point it at the real host service configuration.
+- name: Allowlist idempotency
+  hosts: localhost
+  gather_facts: false
+  vars:
+    ai_sdlc_maas_config: "{{ config }}"
+    ai_sdlc_maas_restart: false
+    ai_sdlc_allowlist_discover: false
+    ai_sdlc_allowlist_backup: true
+    ai_sdlc_allowlist_backup_keep: 1
+    ai_sdlc_allowlist_keep: [10.89.0.1]
+    ai_sdlc_allowlist_addresses: [10.89.0.40, 10.89.0.41]
+  tasks:
+    - name: Add the addresses
+      ansible.builtin.include_role:
+        name: allowlist
+
+    - name: Expect a change
+      ansible.builtin.assert:
+        that:
+          - ai_sdlc_allowlist_result.changed == (not ansible_check_mode) or ansible_check_mode
+          - ai_sdlc_allowlist_result.added == ['10.89.0.40', '10.89.0.41']
+
+    - name: Add the same addresses again
+      ansible.builtin.include_role:
+        name: allowlist
+      when: not ansible_check_mode
+
+    - name: Expect no change
+      ansible.builtin.assert:
+        that:
+          - not ai_sdlc_allowlist_result.changed
+          - ai_sdlc_allowlist_result.added == []
+      when: not ansible_check_mode
+
+    # Pruning needs discovery (covered with stub tools in
+    # test_playbook_guards.py); with explicit addresses it is refused.
+    - name: Try to prune without discovery
+      when: not ansible_check_mode
+      block:
+        - name: Prune with explicit addresses only
+          ansible.builtin.include_role:
+            name: allowlist
+          vars:
+            ai_sdlc_allowlist_prune: true
+            ai_sdlc_allowlist_prune_network: 10.89.0.0/24
+
+        - name: Expect the refusal
+          ansible.builtin.fail:
+            msg: pruning without discovery was not refused
+      rescue:
+        - name: Check the refusal
+          ansible.builtin.assert:
+            that: "'needs ai_sdlc_allowlist_discover=true' in ansible_failed_result.msg | default('')"

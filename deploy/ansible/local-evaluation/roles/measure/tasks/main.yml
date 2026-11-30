@@ -1,0 +1,73 @@
+---
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+
+- name: Validate the measurement inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_measure_tables | select('match', '^[a-z_]+$') | list | length == ai_sdlc_measure_tables | length
+      - ai_sdlc_measure_since == '' or ai_sdlc_measure_since is match('^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9:.]+)?(Z|[+-][0-9:]+)?$')
+    fail_msg: ai_sdlc_measure_since must be an ISO 8601 time.
+    quiet: true
+
+# Older installations lack some tables (for example tool_calls before the
+# generator tools); their sections read null instead of failing.
+- name: Find the measured tables in this schema
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['exec', '-n', ai_sdlc_measure_namespace, ai_sdlc_measure_pod, '--',
+          'psql', '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-U', ai_sdlc_measure_user, '-d', ai_sdlc_measure_database,
+          '-c', "SELECT t FROM unnest(ARRAY['" + ai_sdlc_measure_tables | join("','")
+                + "']) AS t WHERE to_regclass(t) IS NOT NULL"] }}
+  register: ai_sdlc_measure_tables_query
+  changed_when: false
+  check_mode: false
+
+- name: Record the present tables
+  ansible.builtin.set_fact:
+    ai_sdlc_measure_present: "{{ ai_sdlc_measure_tables_query.stdout_lines | map('trim') | list }}"
+    ai_sdlc_measure_missing: "{{ ai_sdlc_measure_tables | difference(ai_sdlc_measure_tables_query.stdout_lines | map('trim') | list) }}"
+
+- name: Query the runtime database read-only
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['exec', '-i', '-n', ai_sdlc_measure_namespace, ai_sdlc_measure_pod, '--',
+          'psql', '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1',
+          '-v', 'since=' + (ai_sdlc_measure_since or '1970-01-01T00:00:00Z'),
+          '-U', ai_sdlc_measure_user, '-d', ai_sdlc_measure_database, '-f', '-'] }}
+    stdin: "{{ lookup('ansible.builtin.template', 'measure.sql.j2') }}"
+  register: ai_sdlc_measure_query
+  changed_when: false
+  check_mode: false
+
+- name: Record the measurement
+  ansible.builtin.set_fact:
+    ai_sdlc_measurement: "{{ ai_sdlc_measure_query.stdout | trim | from_json | combine({'cluster': ai_sdlc_cluster}) }}"
+    ai_sdlc_measure_stamp: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+
+- name: Create the report directory
+  ansible.builtin.file:
+    path: "{{ ai_sdlc_measure_output_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Write the JSON report
+  ansible.builtin.copy:
+    content: "{{ ai_sdlc_measurement | to_nice_json }}\n"
+    dest: "{{ ai_sdlc_measure_output_dir }}/report-{{ ai_sdlc_measure_stamp }}.json"
+    mode: "0600"
+
+- name: Write the Markdown report
+  ansible.builtin.template:
+    src: report.md.j2
+    dest: "{{ ai_sdlc_measure_output_dir }}/report-{{ ai_sdlc_measure_stamp }}.md"
+    mode: "0600"
+
+- name: Report the measurement
+  ansible.builtin.debug:
+    msg:
+      - "Reports: {{ ai_sdlc_measure_output_dir }}/report-{{ ai_sdlc_measure_stamp }}.{json,md}"
+      - "executions {{ ai_sdlc_measurement.executionList | default([], true) | length }}"
+      - "pull requests created {{ ai_sdlc_measurement.pullRequestsCreated }}, merged {{ ai_sdlc_measurement.pullRequestsMerged }}"

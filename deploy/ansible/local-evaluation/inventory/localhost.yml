@@ -1,0 +1,8 @@
+---
+# The evaluation environment is host-side: podman, kind, a systemd service
+# and host directories. Every playbook runs against this host only.
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"

@@ -1,0 +1,29 @@
+---
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+
+- name: Read the cluster nodes
+  ai_sdlc_kind_nodes:
+    provider: "{{ ai_sdlc_provider }}"
+    cluster: "{{ ai_sdlc_cluster }}"
+    network: "{{ ai_sdlc_kind_network }}"
+    shared_path: "{{ ai_sdlc_shared_path }}"
+  register: ai_sdlc_cache_nodes
+
+# The host directory comes from the node mounts, as the installer reads it,
+# not from this run's state path.
+- name: Require shared storage
+  ansible.builtin.assert:
+    that: ai_sdlc_cache_nodes.shared_source not in [None, '']
+    fail_msg: "{{ ai_sdlc_cluster }} was created without --shared-storage; the caches need it."
+    quiet: true
+
+- name: Restore or fill the Tekton Maven cache
+  ansible.builtin.include_tasks: tekton.yml
+  when: ai_sdlc_tekton_cache | bool
+
+- name: Restore and seal the dependency cache
+  ansible.builtin.include_tasks: dependencies.yml
+  when: ai_sdlc_dependency_cache | bool

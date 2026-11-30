@@ -1,0 +1,10 @@
+---
+# Re-arming edits issues on GitHub (an outward action): it runs only with
+# ai_sdlc_rearm=true.
+ai_sdlc_rearm: false
+# Repository and issues to re-arm, and the intake label.
+ai_sdlc_rearm_repository: ""
+ai_sdlc_rearm_issues: []
+ai_sdlc_rearm_label: ai-sdlc:shadow
+# Pause between removing and re-adding the label, so intake sees a new event.
+ai_sdlc_rearm_pause_seconds: 45

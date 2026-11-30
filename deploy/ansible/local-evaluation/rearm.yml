@@ -1,0 +1,8 @@
+---
+# Remove and re-add the intake label on the fork issues (outward; opt-in
+# with ai_sdlc_rearm=true).
+- name: Re-arm the evaluation issues
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - rearm

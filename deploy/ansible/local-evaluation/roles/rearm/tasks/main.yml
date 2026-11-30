@@ -1,0 +1,63 @@
+---
+- name: Require the explicit opt-in
+  ansible.builtin.assert:
+    that: ai_sdlc_rearm | bool
+    fail_msg: Re-arming edits GitHub issues; run with -e ai_sdlc_rearm=true to opt in.
+    quiet: true
+
+- name: Validate the re-arm inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_rearm_repository is match('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+      - ai_sdlc_rearm_issues is sequence and ai_sdlc_rearm_issues is not string and ai_sdlc_rearm_issues is not mapping
+      - ai_sdlc_rearm_issues | length > 0
+      - ai_sdlc_rearm_issues | map('string') | select('match', '^[0-9]+$') | list | length == ai_sdlc_rearm_issues | length
+      - ai_sdlc_rearm_label | length > 0
+    fail_msg: >-
+      Set ai_sdlc_rearm_repository (owner/name), ai_sdlc_rearm_issues as a list of numbers
+      (-e '{"ai_sdlc_rearm_issues": [14]}', not ai_sdlc_rearm_issues=14) and ai_sdlc_rearm_label.
+    quiet: true
+
+# The existing gh session is the credential; its output is never shown.
+- name: Require a gh CLI session
+  ansible.builtin.command:
+    argv: [gh, auth, status, --hostname, github.com]
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Show the planned re-arm (check mode)
+  ansible.builtin.debug:
+    msg: >-
+      Would remove and re-add {{ ai_sdlc_rearm_label }} on {{ ai_sdlc_rearm_repository }}
+      issues {{ ai_sdlc_rearm_issues | join(', ') }}
+  when: ansible_check_mode
+
+- name: Read the issue labels
+  ansible.builtin.command:
+    argv: [gh, issue, view, "{{ item }}", -R, "{{ ai_sdlc_rearm_repository }}", --json, labels, --jq, ".labels[].name"]
+  loop: "{{ ai_sdlc_rearm_issues | map('string') | list }}"
+  register: ai_sdlc_rearm_labels
+  changed_when: false
+  check_mode: false
+
+# Only where the label is present; any error removing it stops the play.
+- name: Remove the intake label
+  ansible.builtin.command:
+    argv: [gh, issue, edit, "{{ item.item }}", -R, "{{ ai_sdlc_rearm_repository }}", --remove-label, "{{ ai_sdlc_rearm_label }}"]
+  loop: "{{ ai_sdlc_rearm_labels.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: ai_sdlc_rearm_label in item.stdout_lines
+  changed_when: true
+
+- name: Let intake observe the removal
+  ansible.builtin.pause:
+    seconds: "{{ ai_sdlc_rearm_pause_seconds | int }}"
+  when: not ansible_check_mode and ai_sdlc_rearm_pause_seconds | int > 0
+
+- name: Add the intake label
+  ansible.builtin.command:
+    argv: [gh, issue, edit, "{{ item }}", -R, "{{ ai_sdlc_rearm_repository }}", --add-label, "{{ ai_sdlc_rearm_label }}"]
+  loop: "{{ ai_sdlc_rearm_issues | map('string') | list }}"
+  changed_when: true

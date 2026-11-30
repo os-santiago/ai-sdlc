@@ -1,0 +1,42 @@
+---
+# The full lifecycle: image lock, cluster (with the allowlist while it
+# installs), caches, optional re-arm. Each stage can be skipped:
+#   ai_sdlc_site_images, ai_sdlc_site_cluster, ai_sdlc_site_allowlist,
+#   ai_sdlc_site_caches (true by default), ai_sdlc_rearm (false by default).
+# measure.yml runs separately, after the evaluation window.
+- name: Run the local evaluation lifecycle
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Prepare the shared facts
+      ansible.builtin.include_role:
+        name: common
+
+    - name: Prepare the image lock
+      ansible.builtin.include_role:
+        name: images
+      when: ai_sdlc_site_images | default(true) | bool
+
+    - name: Reconcile the cluster
+      ansible.builtin.include_role:
+        name: cluster
+      vars:
+        ai_sdlc_allowlist_during_install: "{{ ai_sdlc_site_allowlist | default(true) | bool }}"
+      when: ai_sdlc_site_cluster | default(true) | bool
+
+    - name: Allowlist the nodes of the existing cluster
+      ansible.builtin.include_role:
+        name: allowlist
+      when:
+        - ai_sdlc_site_allowlist | default(true) | bool
+        - not ai_sdlc_site_cluster | default(true) | bool
+
+    - name: Restore the caches
+      ansible.builtin.include_role:
+        name: caches
+      when: ai_sdlc_site_caches | default(true) | bool
+
+    - name: Re-arm the issues
+      ansible.builtin.include_role:
+        name: rearm
+      when: ai_sdlc_rearm | default(false) | bool

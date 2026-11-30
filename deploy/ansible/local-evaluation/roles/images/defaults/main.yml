@@ -1,0 +1,11 @@
+---
+# containers workflow run that published the images of ai_sdlc_revision.
+# Empty: the push run of that commit on main is looked up with gh.
+ai_sdlc_images_run_id: ""
+# How long to wait for that run to complete.
+ai_sdlc_images_wait_minutes: 120
+# Extra install_images.py image sets.
+ai_sdlc_images_include_console: true
+ai_sdlc_images_include_build: false
+ai_sdlc_images_include_release: false
+ai_sdlc_images_include_browser: false

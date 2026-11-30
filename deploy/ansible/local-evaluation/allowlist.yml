@@ -1,0 +1,9 @@
+---
+# Allow the cluster's node addresses in the host model service and restart
+# it when the allowlist changed.
+- name: Allowlist the kind nodes in the host model service
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - allowlist

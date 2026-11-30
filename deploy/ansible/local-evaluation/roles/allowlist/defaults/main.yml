@@ -1,0 +1,30 @@
+---
+# Host model service configuration and systemd unit.
+ai_sdlc_maas_config: /etc/ai-sdlc-local-maas/config.json
+ai_sdlc_maas_unit: ai-sdlc-local-maas
+# Restart the unit after a change, or when it is not active or started
+# before the configuration's last change (it reads allowedClients at start).
+ai_sdlc_maas_restart: true
+ai_sdlc_systemctl: systemctl
+# Discover the node addresses of ai_sdlc_cluster (podman/docker inspect).
+ai_sdlc_allowlist_discover: true
+# Further addresses to allow.
+ai_sdlc_allowlist_addresses: []
+# Addresses never pruned, for example the bridge gateway.
+ai_sdlc_allowlist_keep: []
+# Remove addresses inside ai_sdlc_allowlist_prune_network that no kind node
+# (of any cluster), keep entry, network gateway or added address uses.
+# Needs ai_sdlc_allowlist_discover. Stopped kind nodes hold no address; they
+# get a new one on restart and must be allowlisted again.
+ai_sdlc_allowlist_prune: false
+ai_sdlc_allowlist_prune_network: ""
+# Keep a timestamped copy of the configuration before a change; only the
+# newest ai_sdlc_allowlist_backup_keep copies are kept.
+ai_sdlc_allowlist_backup: true
+ai_sdlc_allowlist_backup_keep: 5
+# Wait until the cluster has this many running nodes (used during install).
+ai_sdlc_allowlist_wait_nodes: 0
+ai_sdlc_allowlist_wait_retries: 150
+# Check the installer ownership marker first (off while installing: the
+# marker is written once the cluster exists).
+ai_sdlc_allowlist_check_ownership: true
