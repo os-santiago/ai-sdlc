@@ -319,7 +319,7 @@ Tools are off by default. Enable them at installation:
 ./install.sh local --provider podman --profile verification \
   --repository os-santiago/quarkus-super-heroes --project-manifest quarkus.project.json \
   --tekton-ci --model-upstream upstream.json --generation-seconds 900 --generation-steps 32 \
-  --generation-tool-calls 4 --generation-tool-seconds 300 ...   # upstream callSeconds <= 300
+  --generation-tool-calls 4 --generation-tool-seconds 300 ...
 ```
 
 - `--generation-tool-calls N` (1-8) allows up to N tool calls per generation.
@@ -345,23 +345,31 @@ Tools are off by default. Enable them at installation:
   only the catalog pipelines with build-test under `ai-sdlc-offline`,
   ConfigMaps created or updated are only immutable candidates, and a delete
   removes only a candidate (`ai-sdlc-ci-candidate-configmap-deletes`; the
-  kube-system controllers and cluster administrators are exempt). List cannot
+  Kubernetes controllers and cluster administrators are exempt; the root CA
+  bundle can be written only by its publisher). List cannot
   be narrowed, because reads are not admitted; the namespace holds only
   candidates and the public root CA bundle. Without generator tools Tekton CI
   still follows the runtime, so a Tekton failure leaves the runtime intact.
 - **The budget leaves room for the model.** The generator waits for each
-  tool inside its own `maxSeconds`, after one model call that requests it and
-  before one that reads its result, so the tool window plus two model call
-  windows must fit the generation time: `S + 2 x callSeconds <= maxSeconds`
-  (`callSeconds` is 60 without a model upstream). The executor profile
-  validation enforces the same invariant, and the model-upstream runtime
-  transition refuses a new call window that would break a recorded tool
-  budget. With `--generation-seconds 900`, a 300-second window leaves 300
-  seconds per tool call, and a window above 390 seconds leaves less than the
-  120-second minimum, so tools cannot be enabled there. Steps and model calls
-  need no separate check: each tool call is one SCC step and needs at least one
-  more model call, and 8 calls stay within half of every reviewed step budget
-  (24-32) and call ledger (16, or one call per step).
+  tool inside its own `maxSeconds`, so the tool window plus one model call
+  window must fit the generation time: `S + callSeconds <= maxSeconds`
+  (`callSeconds` is 60 without a model upstream). The installer refuses a
+  budget that breaks it, and the model-upstream runtime transition refuses a
+  new call window that would break a recorded one. With
+  `--generation-seconds 900` and a 600-second model call window (what hosted
+  and slower local models need) that allows at most 300 seconds per call.
+- **Advisory second window.** A tool call also follows the model call that
+  requested it. When `S + 2 x callSeconds` exceeds `maxSeconds` (for example
+  300 + 2 x 600 > 900), the plan and installation reports carry a
+  `generatorTools.warning`, also printed: if both the model and the tool run
+  long, the generator may not get a turn to read a late tool result. It is a
+  warning, not a refusal. The runtime itself only requires the tool window
+  within `maxSeconds`, so an installed profile always loads in every
+  component, whatever upgrade path follows.
+- Steps and model calls need no separate check: each tool call is one SCC
+  step and needs at least one more model call, and 8 calls stay within half of
+  every reviewed step budget (24-32) and call ledger (16, or one call per
+  step).
 - Fill the repository's offline Maven cache first
   (`tools/tekton_ci_run.py maven-dependencies`, see
   [Tekton CI](tekton-ci.md#run-it-for-quarkus-super-heroes)); a build that

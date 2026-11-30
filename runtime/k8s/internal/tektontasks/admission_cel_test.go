@@ -1,0 +1,305 @@
+package tektontasks
+
+import (
+	"encoding/json"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/google/cel-go/cel"
+	"gopkg.in/yaml.v3"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+)
+
+// The ai-sdlc-ci ValidatingAdmissionPolicies, evaluated with CEL the way the
+// API server applies them (matchConstraints operations, then every
+// matchCondition, then every validation), against the objects this package
+// renders. A mutated rule (an added "|| true", a "&&" turned into "||", a
+// dropped exemption) changes a verdict here, not only a string.
+
+type policySpec struct {
+	MatchConstraints struct {
+		ResourceRules []struct {
+			Operations []string `yaml:"operations"`
+			Resources  []string `yaml:"resources"`
+		} `yaml:"resourceRules"`
+	} `yaml:"matchConstraints"`
+	MatchConditions []struct {
+		Name       string `yaml:"name"`
+		Expression string `yaml:"expression"`
+	} `yaml:"matchConditions"`
+	Variables []struct {
+		Name       string `yaml:"name"`
+		Expression string `yaml:"expression"`
+	} `yaml:"variables"`
+	Validations []struct {
+		Expression string `yaml:"expression"`
+	} `yaml:"validations"`
+}
+
+func loadPolicies(t *testing.T) map[string]policySpec {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/tekton-ci/ci/admission-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policies := map[string]policySpec{}
+	decoder := yaml.NewDecoder(strings.NewReader(string(raw)))
+	for {
+		var doc struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name string `yaml:"name"`
+			} `yaml:"metadata"`
+			Spec policySpec `yaml:"spec"`
+		}
+		if err := decoder.Decode(&doc); err != nil {
+			break
+		}
+		if doc.Kind == "ValidatingAdmissionPolicy" {
+			policies[doc.Metadata.Name] = doc.Spec
+		}
+	}
+	return policies
+}
+
+type admission struct {
+	operation, resource, username string
+	groups                        []string
+	object, oldObject             map[string]any
+}
+
+// verdict is "skip" when the policy does not apply, else "admit" or "deny".
+func verdict(t *testing.T, p policySpec, a admission) string {
+	t.Helper()
+	matched := false
+	for _, rule := range p.MatchConstraints.ResourceRules {
+		if slices.Contains(rule.Operations, a.operation) && slices.Contains(rule.Resources, a.resource) {
+			matched = true
+		}
+	}
+	if !matched {
+		return "skip"
+	}
+	env, err := cel.NewEnv(cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
+		cel.Variable("request", cel.DynType), cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := []any{}
+	for _, g := range a.groups {
+		groups = append(groups, g)
+	}
+	vars := map[string]any{}
+	input := map[string]any{"object": a.object, "oldObject": a.oldObject, "variables": vars,
+		"request": map[string]any{"operation": a.operation, "userInfo": map[string]any{"username": a.username, "groups": groups}}}
+	if a.object == nil {
+		input["object"] = nil
+	}
+	if a.oldObject == nil {
+		input["oldObject"] = nil
+	}
+	eval := func(expression string) bool {
+		ast, issues := env.Compile(expression)
+		if issues != nil && issues.Err() != nil {
+			t.Fatal("compile", expression, issues.Err())
+		}
+		program, err := env.Program(ast)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _, err := program.Eval(input)
+		if err != nil {
+			t.Fatal("eval", expression, err)
+		}
+		result, ok := out.Value().(bool)
+		if !ok {
+			t.Fatal("not a boolean", expression)
+		}
+		return result
+	}
+	for _, c := range p.MatchConditions {
+		if !eval(c.Expression) {
+			return "skip"
+		}
+	}
+	for _, v := range p.Variables {
+		ast, issues := env.Compile(v.Expression)
+		if issues != nil && issues.Err() != nil {
+			t.Fatal(issues.Err())
+		}
+		program, _ := env.Program(ast)
+		out, _, err := program.Eval(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vars[v.Name] = out.Value()
+	}
+	for _, v := range p.Validations {
+		if !eval(v.Expression) {
+			return "deny"
+		}
+	}
+	return "admit"
+}
+
+// plain round-trips an object through JSON, as the API server sees it.
+func plain(t *testing.T, object map[string]any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+const (
+	controllerSA = "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-execution-controller"
+	publisherSA  = "system:serviceaccount:kube-system:root-ca-cert-publisher"
+	gcSA         = "system:serviceaccount:kube-system:generic-garbage-collector"
+	kcm          = "system:kube-controller-manager"
+)
+
+func toolRun(t *testing.T) (map[string]any, map[string]any) {
+	t.Helper()
+	raw, err := os.ReadFile("../execution/testdata/generator-tools-project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := project.ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := FromTool(m, "build_test", "rest-villains", nil, strings.Repeat("b", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Candidate = []byte("--- a/rest-villains/A\n+++ b/rest-villains/A\n@@ -1 +1 @@\n-a\n+b\n")
+	r.CandidateConfigMap = NewCandidateName(r.Candidate)
+	run, err := r.PipelineRun("ai-sdlc-offline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plain(t, run), plain(t, CandidateObject(r.CandidateConfigMap, r.Candidate))
+}
+
+func TestCIAdmissionPoliciesAdmitTheToolRunAndRefuseMutations(t *testing.T) {
+	policies := loadPolicies(t)
+	runs := policies["ai-sdlc-ci-pipelineruns"]
+	run, _ := toolRun(t)
+	create := func(object map[string]any) string {
+		return verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: controllerSA, object: object})
+	}
+	if got := create(run); got != "admit" {
+		t.Fatal("the rendered tool run is refused", got)
+	}
+	mutate := func(change func(spec map[string]any)) map[string]any {
+		copied := plain(t, run)
+		change(copied["spec"].(map[string]any))
+		return copied
+	}
+	buildTest := func(spec map[string]any) map[string]any {
+		for _, s := range spec["taskRunSpecs"].([]any) {
+			if s.(map[string]any)["pipelineTaskName"] == "build-test" {
+				return s.(map[string]any)["podTemplate"].(map[string]any)
+			}
+		}
+		t.Fatal("no build-test spec")
+		return nil
+	}
+	for name, change := range map[string]func(map[string]any){
+		"runc":          func(s map[string]any) { buildTest(s)["runtimeClassName"] = "runc" },
+		"no-sandbox":    func(s map[string]any) { delete(buildTest(s), "runtimeClassName") },
+		"no-priority":   func(s map[string]any) { delete(buildTest(s), "priorityClassName") },
+		"other-account": func(s map[string]any) { s["taskRunTemplate"].(map[string]any)["serviceAccountName"] = "default" },
+		"other-pipeline": func(s map[string]any) {
+			s["pipelineRef"].(map[string]any)["name"] = "custom"
+		},
+		"writable-cache": func(s map[string]any) {
+			for _, w := range s["workspaces"].([]any) {
+				if claim, ok := w.(map[string]any)["persistentVolumeClaim"].(map[string]any); ok {
+					claim["readOnly"] = false
+				}
+			}
+		},
+		"inline-spec": func(s map[string]any) { s["pipelineSpec"] = map[string]any{} },
+	} {
+		if got := create(mutate(change)); got != "deny" {
+			t.Fatal("mutated run admitted:", name, got)
+		}
+	}
+}
+
+func TestCIAdmissionPoliciesLimitConfigMapsToCandidates(t *testing.T) {
+	policies := loadPolicies(t)
+	writes, deletes := policies["ai-sdlc-ci-candidate-configmaps"], policies["ai-sdlc-ci-candidate-configmap-deletes"]
+	_, candidate := toolRun(t)
+	other := plain(t, map[string]any{"metadata": map[string]any{"name": "other"}, "data": map[string]any{"a": "b"}})
+	rootCA := plain(t, map[string]any{"metadata": map[string]any{"name": "kube-root-ca.crt"}, "data": map[string]any{"ca.crt": "x"}})
+	unlabelled := plain(t, candidate)
+	delete(unlabelled["metadata"].(map[string]any), "labels")
+	admins := []string{"system:masters"}
+	for _, c := range []struct {
+		name, operation, user string
+		groups                []string
+		object                map[string]any
+		want                  string
+	}{
+		{"candidate create", "CREATE", controllerSA, nil, candidate, "admit"},
+		{"other create", "CREATE", controllerSA, nil, other, "deny"},
+		{"unlabelled candidate create", "CREATE", controllerSA, nil, unlabelled, "deny"},
+		{"root CA write by the controller", "UPDATE", controllerSA, nil, rootCA, "deny"},
+		{"root CA write by another kube-system account", "UPDATE", gcSA, nil, rootCA, "deny"},
+		{"root CA write by its publisher", "UPDATE", publisherSA, nil, rootCA, "skip"},
+		{"root CA write by the controller manager", "CREATE", kcm, nil, rootCA, "skip"},
+		{"other write by the publisher", "CREATE", publisherSA, nil, other, "deny"},
+		{"admin write", "CREATE", "kubernetes-admin", admins, other, "skip"},
+		{"delete is not a write", "DELETE", controllerSA, nil, other, "skip"},
+	} {
+		object := c.object
+		if got := verdict(t, writes, admission{operation: c.operation, resource: "configmaps", username: c.user, groups: c.groups, object: object}); got != c.want {
+			t.Fatal(c.name, got)
+		}
+	}
+	for _, c := range []struct {
+		name, user string
+		groups     []string
+		old        map[string]any
+		want       string
+	}{
+		{"candidate delete", controllerSA, nil, candidate, "admit"},
+		{"other delete", controllerSA, nil, other, "deny"},
+		{"unlabelled delete", controllerSA, nil, unlabelled, "deny"},
+		{"root CA delete", controllerSA, nil, rootCA, "deny"},
+		{"garbage collector", gcSA, nil, other, "skip"},
+		{"namespace teardown by the controller manager", kcm, nil, rootCA, "skip"},
+		{"admin delete", "kubernetes-admin", admins, rootCA, "skip"},
+		{"look-alike user", "system:serviceaccount:ai-sdlc-ci:kube-system", nil, other, "deny"},
+	} {
+		if got := verdict(t, deletes, admission{operation: "DELETE", resource: "configmaps", username: c.user, groups: c.groups, oldObject: c.old}); got != c.want {
+			t.Fatal(c.name, got)
+		}
+	}
+	if got := verdict(t, deletes, admission{operation: "CREATE", resource: "configmaps", username: controllerSA, object: other}); got != "skip" {
+		t.Fatal("delete policy applied to a create", got)
+	}
+}
+
+func TestCIAdmissionPoliciesKeepTheEgressLabel(t *testing.T) {
+	labels := loadPolicies(t)["ai-sdlc-ci-pipelinerun-labels"]
+	run, _ := toolRun(t)
+	changed := plain(t, run)
+	changed["metadata"].(map[string]any)["labels"].(map[string]any)["ai-sdlc.io/ci-egress"] = "fetch"
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: run, oldObject: run}); got != "admit" {
+		t.Fatal("unchanged labels refused", got)
+	}
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: changed, oldObject: run}); got != "deny" {
+		t.Fatal("egress label change admitted", got)
+	}
+}

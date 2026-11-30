@@ -560,7 +560,7 @@ def _main(argv, stack):
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-32, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-tool-calls', type=int, help='Let the generator call the project manifest\'s tekton.tools (maven-build-test) up to N times per generation (1-8; off by default); requires --tekton-ci and --project-manifest with a tekton.tools section, recorded in the execution configuration (docs/operations/candidate-runtime.md#generator-tools)')
-    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus two model call windows must fit --generation-seconds); requires --generation-tool-calls')
+    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
     args = parser.parse_args(argv)
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
@@ -792,8 +792,15 @@ def _main(argv, stack):
             json.dump(preview_values, preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = tekton_ci_install.plan() if args.tekton_ci else None
-    generator_tools_report = ({'calls': generation_tools[0], 'seconds': generation_tools[1],
-                               'tools': candidate_install.manifest_tools(project_manifest)} if generation_tools else None)
+    generator_tools_report = None
+    if generation_tools:
+        generator_tools_report = {'calls': generation_tools[0], 'seconds': generation_tools[1],
+                                  'tools': candidate_install.manifest_tools(project_manifest)}
+        warning = candidate_install.tool_room_warning(json.loads(execution_values['candidate']['configJSON'])['profile'],
+                                                      generation_tools[1])
+        if warning:
+            generator_tools_report['warning'] = warning
+            print('Warning: ' + warning, file=sys.stderr)
     if args.command == 'plan':
         print(json.dumps({'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE,
                           'chart': str(CHART.relative_to(ROOT)), 'mode': args.profile,

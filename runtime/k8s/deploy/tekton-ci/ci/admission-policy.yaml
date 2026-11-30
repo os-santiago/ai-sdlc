@@ -168,7 +168,10 @@ spec:
 # RBAC cannot restrict the names of created objects, so admission does: in
 # ai-sdlc-ci, a ConfigMap is only a generator tool's candidate (a digest-named,
 # immutable carrier of exactly a diff and its SHA-256, labelled as such). The
-# root CA bundle Kubernetes publishes into every namespace and cluster
+# root CA bundle Kubernetes publishes into every namespace is exempt only for
+# its publisher (the root-ca-cert-publisher controller, which runs as its own
+# service account or, without service-account credentials, as the
+# kube-controller-manager), so no other identity can write it; cluster
 # administrators are exempt.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -185,8 +188,10 @@ spec:
         operations: [CREATE, UPDATE]
         resources: [configmaps]
   matchConditions:
-    - name: not-root-ca
-      expression: object.metadata.name != 'kube-root-ca.crt'
+    - name: not-root-ca-publisher
+      expression: >-
+        !(object.metadata.name == 'kube-root-ca.crt' &&
+        request.userInfo.username in ['system:serviceaccount:kube-system:root-ca-cert-publisher', 'system:kube-controller-manager'])
     - name: not-cluster-admin
       expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins'])"
   validations:
@@ -217,8 +222,10 @@ spec:
 # unowned candidates, and cleanup when a run cannot own its candidate). RBAC
 # cannot restrict deletion to names it does not know in advance, so admission
 # does: a deletion removes only a generator candidate. The Kubernetes
-# controllers in kube-system (garbage collection of a finished run's
-# candidate, namespace deletion) and cluster administrators are exempt.
+# controllers (garbage collection of a finished run's candidate, namespace
+# deletion), whether they run as kube-system service accounts or, without
+# service-account credentials, as the kube-controller-manager, and cluster
+# administrators are exempt.
 # Reads are not admitted: list stays namespace-wide, and the namespace holds
 # only candidates and the public root CA bundle.
 apiVersion: admissionregistration.k8s.io/v1
@@ -237,7 +244,9 @@ spec:
         resources: [configmaps]
   matchConditions:
     - name: not-kube-system-controller
-      expression: "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
+      expression: >-
+        !request.userInfo.username.startsWith('system:serviceaccount:kube-system:') &&
+        request.userInfo.username != 'system:kube-controller-manager'
     - name: not-cluster-admin
       expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins'])"
   validations:

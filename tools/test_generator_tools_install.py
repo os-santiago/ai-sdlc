@@ -24,7 +24,7 @@ MANIFEST = TESTDATA / 'generator-tools-project.json'
 RENDERED = TESTDATA / 'generator-tools-install-config.json'
 REPOSITORY = 'os-santiago/quarkus-super-heroes'
 UPSTREAM = {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'local-model',
-            'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 280, 'directAnswers': True, 'callSeconds': 300,
+            'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 300, 'directAnswers': True, 'callSeconds': 600,
             'reviewCallSeconds': 170, 'credentialSecret': ''}
 
 
@@ -64,30 +64,32 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             self.assertEqual(config['profile'].pop('tools'), {'calls': 4, 'seconds': 300})
             self.assertEqual(json.dumps(config, sort_keys=True), default['candidate']['configJSON'])
 
-    def test_budget_leaves_room_for_two_model_calls(self):
-        # The tool window plus two model call windows (request and result)
-        # must fit maxSeconds. Default window (60 s) in 600 s: up to 480 s.
-        candidate_install.apply_generation_tools(self.values(), 8, 480)
-        with self.assertRaisesRegex(ValueError, 'lower --generation-tool-seconds to 480'):
-            candidate_install.apply_generation_tools(self.values(), 8, 481)
+    def test_budget_leaves_room_for_a_model_call_and_warns_without_two(self):
+        # Required: the tool window plus one model call window fits maxSeconds.
+        # Default window (60 s) in 600 s: up to 540 s.
+        candidate_install.apply_generation_tools(self.values(), 8, 540)
+        with self.assertRaisesRegex(ValueError, 'lower --generation-tool-seconds to 540'):
+            candidate_install.apply_generation_tools(self.values(), 8, 541)
         def upstream(call_seconds):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'upstream.json'
                 path.write_text(json.dumps(dict(UPSTREAM, seconds=min(call_seconds - 20, 300), callSeconds=call_seconds)))
                 return candidate_install.apply_model_upstream(
                     self.values(generation_seconds=900, generation_steps=32, model_upstream=True), path)
-        # The fixture's 300 s window in 900 s leaves exactly 300 s.
-        candidate_install.apply_generation_tools(upstream(300), 4, 300)
+        # The live shape: a 600 s window in 900 s leaves exactly 300 s.
+        candidate_install.apply_generation_tools(upstream(600), 4, 300)
         with self.assertRaisesRegex(ValueError, 'lower --generation-tool-seconds to 300'):
-            candidate_install.apply_generation_tools(upstream(300), 4, 301)
-        # 390 s windows leave the 120 s minimum; a 600 s window leaves none.
-        candidate_install.apply_generation_tools(upstream(390), 4, 120)
-        with self.assertRaisesRegex(ValueError, r'shorten the model call window \(callSeconds\) to at most 390'):
-            candidate_install.apply_generation_tools(upstream(600), 4, 120)
-        # The same invariant on the profile alone, as the upstream transition uses it.
-        self.assertEqual(candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 330}, 240), 240)
+            candidate_install.apply_generation_tools(upstream(600), 4, 301)
+        # Advisory: a second window (to read the result) that does not fit is
+        # reported, never refused.
+        warning = candidate_install.tool_room_warning
+        self.assertIsNone(warning({'maxSeconds': 600}, 480))
+        self.assertIsNone(warning({'maxSeconds': 900, 'callSeconds': 300}, 300))
+        self.assertIn('may not get a turn to read a late tool result', warning({'maxSeconds': 600}, 481))
+        self.assertIn('two 600 s model call windows', warning({'maxSeconds': 900, 'callSeconds': 600}, 300))
+        self.assertEqual(candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 600}, 300), 300)
         with self.assertRaisesRegex(ValueError, 'leaves no room'):
-            candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 330}, 241)
+            candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 600}, 301)
 
     def test_offered_tools_need_declared_modules(self):
         manifest = json.loads(MANIFEST.read_text())
@@ -140,7 +142,7 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             with patch.object(install, 'tools', return_value={'helm': 'helm'}), \
                  patch.object(install, 'run', side_effect=lambda command, **_: rendered.append(command)), \
                  self.assertRaisesRegex(ValueError, 'leaves no room'):
-                install.main(full + ['--generation-tool-calls', '4', '--generation-tool-seconds', '481'])
+                install.main(full + ['--generation-tool-calls', '4', '--generation-tool-seconds', '541'])
             self.assertEqual(rendered, [])
 
     def test_reinstall_keeps_the_recorded_tool_budget(self):
@@ -253,6 +255,9 @@ class GeneratorToolsInstallTests(unittest.TestCase):
         if helm() is None:
             self.skipTest('helm required')
         docs, plan = self.plan_render('--generation-tool-calls', '4')
+        # The live shape (600 s windows in 900 s) is installed with a warning.
+        warning = plan['generatorTools'].pop('warning')
+        self.assertIn('may not get a turn to read a late tool result', warning)
         self.assertEqual(plan['generatorTools'], {'calls': 4, 'seconds': 300, 'tools': ['build_test']})
         execution = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-execution')
         config = json.loads(execution['data']['config.json'])

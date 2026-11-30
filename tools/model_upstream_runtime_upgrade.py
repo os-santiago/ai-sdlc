@@ -250,8 +250,8 @@ def targets(source, selection, upstream, approvals, render_source, render_target
         raise ValueError('Completed repair generator profile without a call window required')
     profile['callSeconds'] = upstream['callSeconds']
     if 'tools' in profile:
-        # A generator tool budget must keep room for the model under the new
-        # call window; a switch that breaks it is refused, not narrowed.
+        # A generator tool budget must keep room for one model call under the
+        # new call window; a switch that breaks it is refused, not narrowed.
         candidate_install.tool_room(profile, profile['tools']['seconds'])
     active['candidate']['configJSON'] = json.dumps(candidate, sort_keys=True)
     review = json.loads(active['review']['configJSON'])

@@ -103,8 +103,12 @@ func flagValue(t *testing.T, command []string, name string) int {
 // the controller admits the relayed call and renders the sandboxed catalog run.
 func TestInstalledGeneratorToolsAreOfferedAndAdmitted(t *testing.T) {
 	config, profileRaw, adev, policy := installedGeneratorTools(t)
-	if config.Profile.Tools == nil || *config.Profile.Tools != (executor.ToolProfile{Calls: 4, Seconds: 300}) {
-		t.Fatal("profile tool budget", config.Profile.Tools)
+	// The fixture is live-shaped: 600 s model call windows in 900 s with 4
+	// calls of 300 s (the installer warns that a second window does not fit).
+	// LoadRuntime, which every component runs, must keep accepting it.
+	if config.Profile.Tools == nil || *config.Profile.Tools != (executor.ToolProfile{Calls: 4, Seconds: 300}) ||
+		config.Profile.CallSeconds != 600 || config.Profile.MaxSeconds != 900 {
+		t.Fatal("profile tool budget", config.Profile.Tools, config.Profile.CallSeconds, config.Profile.MaxSeconds)
 	}
 	profileDigest := workspacebundle.Digest(profileRaw)
 

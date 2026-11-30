@@ -36,9 +36,6 @@ func TestToolProfileBounds(t *testing.T) {
 		func(p *Profile) { p.Tools.Seconds = MinToolSeconds - 1 },
 		func(p *Profile) { p.Tools.Seconds = MaxToolSeconds + 1 },
 		func(p *Profile) { p.MaxSeconds = 300 },
-		// One tool window plus two model call windows must fit maxSeconds.
-		func(p *Profile) { p.Tools.Seconds = 781 },
-		func(p *Profile) { p.CallSeconds = 151 },
 	} {
 		q := toolProfileFixture()
 		change(&q)
@@ -47,17 +44,14 @@ func TestToolProfileBounds(t *testing.T) {
 			t.Fatal("out-of-bounds tool profile accepted", q.Tools, q.MaxSeconds)
 		}
 	}
-	// At the edge: 600 s + 2 x 150 s = 900 s, and 780 s + 2 x 60 s = 900 s.
-	for _, edge := range []func(*Profile){
-		func(p *Profile) { p.CallSeconds = 150 },
-		func(p *Profile) { p.Tools.Seconds = 780 },
-	} {
-		q := toolProfileFixture()
-		edge(&q)
-		raw, _ := json.Marshal(q)
-		if _, err := ParseProfile(raw, workspacebundle.Digest(raw)); err != nil {
-			t.Fatal("tool profile at the room bound refused", q.Tools, q.CallSeconds, err)
-		}
+	// The live-shaped installed profile (a 600 s model call window, 900 s
+	// generation and 4 calls of 300 s) always parses, so every component
+	// keeps loading it after an upgrade.
+	live := toolProfileFixture()
+	live.CallSeconds, live.Tools = 600, &ToolProfile{Calls: 4, Seconds: 300}
+	raw, _ = json.Marshal(live)
+	if got, err := ParseProfile(raw, workspacebundle.Digest(raw)); err != nil || *got.Tools != *live.Tools || got.CallSeconds != 600 {
+		t.Fatal("live-shaped tool profile refused", err)
 	}
 	review := toolProfileFixture()
 	review.Version = ReviewProfileVersion

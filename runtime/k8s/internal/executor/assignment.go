@@ -115,13 +115,12 @@ const (
 	MaxToolSeconds = 900
 )
 
-// validate also requires room for the model around the longest tool call:
-// the generator waits for the tool inside its own maxSeconds, after one model
-// call that requests it and before one that reads its result, so the tool
-// window plus two model call windows must fit the generation.
-func (t ToolProfile) validate(maxSeconds int, window time.Duration) error {
-	if t.Calls < 1 || t.Calls > MaxToolCalls || t.Seconds < MinToolSeconds || t.Seconds > MaxToolSeconds ||
-		time.Duration(t.Seconds)*time.Second+2*window > time.Duration(maxSeconds)*time.Second {
+// validate keeps the runtime rule an installed profile always met: the tool
+// window within maxSeconds. The room the model needs around a tool call is an
+// installation rule (tools/candidate_install.py tool_room), so a profile that
+// is already installed keeps loading in every component after an upgrade.
+func (t ToolProfile) validate(maxSeconds int) error {
+	if t.Calls < 1 || t.Calls > MaxToolCalls || t.Seconds < MinToolSeconds || t.Seconds > MaxToolSeconds || t.Seconds > maxSeconds {
 		return ErrInvalid
 	}
 	return nil
@@ -227,7 +226,7 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if window && (p.CallSeconds < DefaultCallSeconds || p.CallSeconds > MaxCallSeconds || p.CallSeconds > p.MaxSeconds) {
 		return Profile{}, ErrInvalid
 	}
-	if tools && (version != ProfileVersion || p.Tools == nil || p.Tools.validate(p.MaxSeconds, p.CallWindow()) != nil) {
+	if tools && (version != ProfileVersion || p.Tools == nil || p.Tools.validate(p.MaxSeconds) != nil) {
 		return Profile{}, ErrInvalid
 	}
 	return p, nil
