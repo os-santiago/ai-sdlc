@@ -53,6 +53,10 @@ type DecisionError struct {
 	// Secret is set only for the "candidate-secret" refusal. It names the
 	// rule and path class, never the matched text or the path.
 	Secret secretscan.Finding
+	// Diagnostics are the failed runs' operator-only output excerpts, already
+	// sanitized again here. They are only logged (OperatorDiagnostics): never
+	// stored, bound into a proof or passed to a model or reviewer.
+	Diagnostics []RunDiagnostic
 }
 
 // SecretRefusal is the reason of a candidate that adds a credential.
@@ -431,7 +435,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			if fence() != nil {
 				return proof, ControllerError{"authority"}
 			}
-			return proof, DecisionError{Reason: decision.Reason}
+			return proof, DecisionError{Reason: decision.Reason, Diagnostics: runDiagnostics(v, results)}
 		}
 		if fence() != nil {
 			return proof, ControllerError{"authority"}

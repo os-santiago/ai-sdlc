@@ -1,0 +1,267 @@
+package repositorytests
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
+)
+
+// A failed test command's diagnostic: a bounded, sanitized excerpt of its
+// output (the first [ERROR] lines and the last lines) for operators only.
+//
+// Trust boundary: the text is written by repository code, the candidate's
+// included, so it is untrusted. It never becomes evidence (Decide ignores
+// it, the summary and the proof never carry it), it is never stored, and it
+// never reaches a model or the independent reviewer: the verifier writes it
+// only to its own log, quoted on one line. Sanitizing is done twice, by the
+// runner before it leaves the pod and by the verifier before it is logged:
+// printable ASCII only, terminal escape sequences removed, credential-shaped
+// values and the manifest's secret-named env values redacted, every line and
+// the whole text bounded.
+const (
+	MaxDiagnosticBytes = 4096
+	// maxDiagnosticLine bounds one sanitized line.
+	maxDiagnosticLine = 240
+	// maxErrorLines and maxLastLines bound the excerpt's two parts.
+	maxErrorLines = 12
+	maxLastLines  = 24
+	// maxCapturedLine bounds one raw line kept for the excerpt; longer lines
+	// are cut there, before sanitizing.
+	maxCapturedLine = 1024
+	// diagnosticOmitted separates the error lines from the last lines.
+	diagnosticOmitted = "..."
+)
+
+// errorLine is a Maven error line (and Gradle's, and many tools'): the part
+// operators read first, because the last lines of a failed build are often
+// only its summary.
+func errorLine(line string) bool {
+	if strings.IndexByte(line, 0x1b) >= 0 {
+		line = terminalEscape.ReplaceAllString(line, "")
+	}
+	return strings.HasPrefix(line, "[ERROR]")
+}
+
+// outputTail is the test command's stdout and stderr, as one writer: it keeps
+// only the first error lines and a ring of the last lines, each cut at
+// maxCapturedLine, so memory stays bounded whatever the repository writes.
+// It never fails a write, so the command never sees a broken pipe.
+type outputTail struct {
+	line      []byte
+	cut       bool // the current line exceeded maxCapturedLine
+	errors    []capturedLine
+	last      []capturedLine // ring of at most maxLastLines
+	next      int            // ring position of the oldest line once full
+	sawOutput bool
+}
+
+type capturedLine struct {
+	text string
+	cut  bool
+}
+
+func (t *outputTail) Write(p []byte) (int, error) {
+	for _, b := range p {
+		t.sawOutput = true
+		if b == '\n' {
+			t.end()
+			continue
+		}
+		if len(t.line) < maxCapturedLine {
+			t.line = append(t.line, b)
+		} else {
+			t.cut = true
+		}
+	}
+	return len(p), nil
+}
+
+// end finishes the current line.
+func (t *outputTail) end() {
+	line := capturedLine{text: strings.TrimSuffix(string(t.line), "\r"), cut: t.cut}
+	t.line, t.cut = t.line[:0], false
+	if errorLine(line.text) && len(t.errors) < maxErrorLines {
+		t.errors = append(t.errors, line)
+	}
+	if len(t.last) < maxLastLines {
+		t.last = append(t.last, line)
+		return
+	}
+	t.last[t.next] = line
+	t.next = (t.next + 1) % maxLastLines
+}
+
+// Diagnostic returns the sanitized excerpt, or "" when the command wrote
+// nothing. literals are values to redact wherever they occur (see
+// SecretLiterals).
+func (t *outputTail) Diagnostic(literals []string) string {
+	if !t.sawOutput {
+		return ""
+	}
+	if len(t.line) > 0 || t.cut {
+		t.end()
+	}
+	clean := func(lines []capturedLine) []string {
+		out := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if s := sanitizeLine(l.text, l.cut, literals); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	last := append(append([]capturedLine{}, t.last[t.next:]...), t.last[:t.next]...)
+	return compose(clean(t.errors), clean(last))
+}
+
+// compose joins the error lines and the last lines within
+// MaxDiagnosticBytes. The error lines get at most half when there are last
+// lines; the last lines keep their end. A last line already among the error
+// lines is not repeated.
+func compose(errors, last []string) string {
+	seen := map[string]bool{}
+	for _, e := range errors {
+		seen[e] = true
+	}
+	tail := make([]string, 0, len(last))
+	for _, l := range last {
+		if !seen[l] {
+			tail = append(tail, l)
+		}
+	}
+	budget := MaxDiagnosticBytes
+	if len(tail) > 0 {
+		budget = MaxDiagnosticBytes / 2
+	}
+	head, used := []string{}, 0
+	for _, e := range errors {
+		if used+len(e)+1 > budget {
+			break
+		}
+		head, used = append(head, e), used+len(e)+1
+	}
+	if len(head) > 0 && len(tail) > 0 {
+		head, used = append(head, diagnosticOmitted), used+len(diagnosticOmitted)+1
+	}
+	start := len(tail)
+	for start > 0 && used+len(tail[start-1])+1 <= MaxDiagnosticBytes+1 {
+		used += len(tail[start-1]) + 1
+		start--
+	}
+	if start == len(tail) && len(head) > 0 && head[len(head)-1] == diagnosticOmitted {
+		head = head[:len(head)-1]
+	}
+	// Each line counted its separator, so the joined text (one separator
+	// fewer) fits MaxDiagnosticBytes.
+	return strings.Join(append(head, tail[start:]...), "\n")
+}
+
+// terminalEscape matches ANSI CSI and OSC sequences and other two-byte
+// escapes, which could rewrite what an operator's terminal shows.
+var terminalEscape = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[@-Z\\\\-_])")
+
+// sanitizeLine keeps printable ASCII, redacts credentials and literals, and
+// bounds the line. A line that was cut loses its last, partial word first,
+// because a cut credential no longer matches its redaction rule.
+func sanitizeLine(line string, cut bool, literals []string) string {
+	line = terminalEscape.ReplaceAllString(line, "")
+	var b strings.Builder
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '\t':
+			b.WriteByte(' ')
+		case c >= 0x20 && c <= 0x7e:
+			b.WriteByte(c)
+		}
+	}
+	line = b.String()
+	if cut {
+		line = dropPartialWord(line)
+	}
+	for _, literal := range literals {
+		line = strings.ReplaceAll(line, literal, secretscan.Redacted)
+	}
+	line = strings.TrimRight(secretscan.Redact(line), " ")
+	if len(line) > maxDiagnosticLine {
+		line = dropPartialWord(line[:maxDiagnosticLine])
+	}
+	return line
+}
+
+// dropPartialWord removes the text after the last space (the whole line when
+// it has none).
+func dropPartialWord(line string) string {
+	if i := strings.LastIndexByte(line, ' '); i >= 0 {
+		return line[:i]
+	}
+	return ""
+}
+
+// SanitizeDiagnostic applies the runner's sanitizing again to a diagnostic
+// received from a pod: every line, then the bound. It is idempotent on the
+// runner's output.
+func SanitizeDiagnostic(text string, literals []string) string {
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if s := sanitizeLine(line, false, literals); s != "" {
+			out = append(out, s)
+		}
+	}
+	// Redaction can lengthen a line, so the bound applies again: whole lines
+	// from the start (the error lines come first) while they fit.
+	kept, used := []string{}, 0
+	for _, line := range out {
+		if used+len(line) > MaxDiagnosticBytes {
+			break
+		}
+		kept, used = append(kept, line), used+len(line)+1
+	}
+	return strings.Join(kept, "\n")
+}
+
+// secretName matches env names whose values are credentials.
+var secretName = regexp.MustCompile(`(?i)passw(?:or)?d|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key`)
+
+// SecretLiterals are the manifest env values to redact from a diagnostic:
+// those of secret-named variables (QUARKUS_DATASOURCE_PASSWORD), at least
+// four characters long, longest first so a value inside another goes after it.
+func SecretLiterals(env map[string]string) []string {
+	var out []string
+	for name, value := range env {
+		if secretName.MatchString(name) && len(value) >= 4 {
+			out = append(out, value)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// validDiagnostic is the shape ParseRun accepts: bounded printable ASCII
+// lines, none empty.
+func validDiagnostic(text string) bool {
+	if len(text) > MaxDiagnosticBytes {
+		return false
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if line == "" || len(line) > maxDiagnosticLine {
+			return false
+		}
+		for i := 0; i < len(line); i++ {
+			if line[i] < 0x20 || line[i] > 0x7e {
+				return false
+			}
+		}
+	}
+	return true
+}

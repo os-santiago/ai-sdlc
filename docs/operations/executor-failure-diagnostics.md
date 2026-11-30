@@ -446,6 +446,44 @@ computed) and `dependencies-unavailable` (the verifier namespace has no
 sealed, bound cache claim `deps-<key>` for the base revision). Fill and seal
 the cache for that revision; see [the dependency cache](dependency-cache.md).
 
+### Why a refused run failed
+
+A refusal such as `refused-baseline-failing` or `refused-candidate-failed`
+names the rule, not the build error, and the test pods are deleted when the
+verification ends. For each repository-tests run that exited non-zero, the
+verifier therefore logs one more line after the stop:
+
+```text
+verification diagnostic (operator only, untrusted repository output): run=baseline repetition=1 exitCode=1 output="[ERROR] Non-resolvable import POM: ...\n...\n[INFO] BUILD FAILURE"
+```
+
+`output` is an excerpt of the test command's stdout and stderr: the first
+`[ERROR]` lines (at most 12), then `...`, then the last lines (at most 24),
+together at most 4 KiB. It is Go-quoted, so it stays on one line.
+
+The excerpt is written by repository code, the candidate's included, so treat
+it as untrusted:
+
+- The runner keeps only printable ASCII, removes terminal escape sequences,
+  redacts credential-shaped values (the secret-scan vendor rules, assignments
+  to names such as `PASSWORD` or `TOKEN`, authorization headers, URL user
+  information, long encoded runs) and the values of the manifest's
+  secret-named `env` variables, and cuts each line to 240 characters. A line
+  cut at a bound loses its partial last word, so a cut credential cannot leak
+  its prefix. The verifier sanitizes the excerpt again before it logs it.
+- The excerpt exists only in this log line. It is never stored in the
+  database, never bound into a proof or the decision summary, never counted
+  in a metric, and never passed to a model or the independent reviewer.
+  Feeding failures back to generation is a separate design
+  ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)), and it would
+  need its own trust review.
+- The line never contains `stopped safely` (the phrase is rewritten inside the
+  excerpt), so tools that collect stop lines, such as the evaluation battery,
+  never copy repository output into their reports.
+
+Read it with `kubectl logs deploy/ai-sdlc-verifier -c verifier`. Do not paste
+it into a model prompt or an issue without reviewing it first.
+
 In battery 24 a verification stopped at plain `candidate` 3 s after the
 verifier's readiness probe timed out, while its pods were transferring source.
 That image named the last run for a claim renewal, deadline or context stop

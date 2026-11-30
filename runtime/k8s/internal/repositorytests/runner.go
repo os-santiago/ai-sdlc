@@ -1,6 +1,7 @@
 package repositorytests
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -53,11 +54,16 @@ var errRunner = errors.New("repository test runner refused its input")
 // not an error; only an invalid setup or an unreadable report is an error.
 func (r Runner) Run(ctx context.Context) (Run, error) {
 	v := r.Verification
-	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second)
+	output := &outputTail{}
+	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
 	if err != nil {
 		return Run{}, err
 	}
 	result := Run{ExitCode: code}
+	if code != 0 {
+		// Operator-only: see MaxDiagnosticBytes for the trust boundary.
+		result.Diagnostic = output.Diagnostic(SecretLiterals(v.Env))
+	}
 	if !found {
 		// The command could not be found: there is no report to read.
 		return result, nil
@@ -74,7 +80,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 
 // Analyze executes each reviewed analysis command once, in order, each with
 // the analysis timeout, and returns their exit codes (124 for a timeout, 125
-// for a command that could not run). Like Run, the output is discarded and a
+// for a command that could not run). Their output is discarded, and a
 // failing command is a result, not an error.
 func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 	a := r.Verification.Analysis
@@ -83,7 +89,7 @@ func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 	}
 	codes := make([]int, 0, len(a.Commands))
 	for _, command := range a.Commands {
-		code, _, err := r.execute(ctx, command, time.Duration(a.TimeoutSeconds)*time.Second)
+		code, _, err := r.execute(ctx, command, time.Duration(a.TimeoutSeconds)*time.Second, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -113,8 +119,10 @@ func (r Runner) searchPath() []string {
 // execute runs one reviewed argv in the workspace with the fixed environment
 // and returns its exit code: 124 for a timeout, 125 when it could not run or
 // was killed by a signal. found is false when a bare program name is not on
-// the reviewed PATH (exit code 125, nothing ran).
-func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration) (code int, found bool, err error) {
+// the reviewed PATH (exit code 125, nothing ran). With output, the command's
+// stdout and stderr go to it (one pipe, read by this process); otherwise to
+// /dev/null.
+func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found bool, err error) {
 	v := r.Verification
 	if len(argv) == 0 || !filepath.IsAbs(r.Workspace) || !filepath.IsAbs(r.Scratch) {
 		return 0, false, errRunner
@@ -148,8 +156,15 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 		cmd.Env = append(cmd.Env, name+"="+v.Env[name])
 	}
 	// Repository output is untrusted and never becomes evidence: it goes to
-	// /dev/null, so no pipe can keep the runner waiting.
+	// /dev/null, or, for the test command, to the bounded operator-only
+	// excerpt. That pipe's read end stays in this non-dumpable process, and
+	// WaitDelay bounds how long a leftover process holding its write end can
+	// keep the runner waiting.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	if output != nil {
+		// The same comparable writer for both: one pipe, one reader.
+		cmd.Stdout, cmd.Stderr = output, output
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
@@ -164,11 +179,14 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	case ctx.Err() != nil:
 		return 124, true, nil // timed out
 	}
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() < 0 || exit.ExitCode() > 255 {
+	// The process's own status decides, not the output pipe: a leftover
+	// process that held the pipe past WaitDelay (exec.ErrWaitDelay) does not
+	// turn a passing command into a failure.
+	state := cmd.ProcessState
+	if state == nil || !state.Exited() || state.ExitCode() < 0 || state.ExitCode() > 255 {
 		return 125, true, nil // could not run, or killed by a signal
 	}
-	return exit.ExitCode(), true, nil
+	return state.ExitCode(), true, nil
 }
 
 // noSymlinks reports whether every component of rel under root exists and
@@ -301,10 +319,15 @@ func framed(name string) []byte {
 	return append([]byte(strconv.Itoa(len(name))+":"), name...)
 }
 
-// Encode renders a Run as the single result line ParseRun accepts.
+// Encode renders a Run as the single result line ParseRun accepts. HTML
+// escaping is off, so a diagnostic's '<', '>' and '&' take one byte each and
+// the worst-case line stays within MaxResultBytes.
 func (r Run) Encode() []byte {
-	raw, _ := json.Marshal(r)
-	return raw
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(r)
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
 }
 
 // reapAll kills and waits for every other process of the pid namespace (the
