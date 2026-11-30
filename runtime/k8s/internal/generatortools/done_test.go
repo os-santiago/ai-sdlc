@@ -130,8 +130,18 @@ func TestServeReturnsWhenTheGenerationIsDoneWithStdinOpen(t *testing.T) {
 			func(context.Context, []byte) (int, []byte, error) { return 200, []byte(`{"text":"ok"}`), nil })
 	}()
 	go func() { _, _ = io.WriteString(feed, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n") }()
-	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || !strings.Contains(line, `"result":{}`) {
-		t.Fatal("ping", line, err)
+	// Bounded: if the watcher fired early, Serve returned and never answers.
+	pong := make(chan string, 1)
+	go func() { line, _ := bufio.NewReader(out).ReadString('\n'); pong <- line }()
+	select {
+	case line := <-pong:
+		if !strings.Contains(line, `"result":{}`) {
+			t.Fatal("ping", line)
+		}
+	case err := <-served:
+		t.Fatal("served returned before answering", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer to ping")
 	}
 	select {
 	case err := <-served:

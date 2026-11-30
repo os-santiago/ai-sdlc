@@ -205,9 +205,13 @@ execution controller (worker) ──pods/exec read-tool──┘
   run summary (`--done-file`, the same path as SCC's `--summary-file`, which
   SCC writes as the last step of every terminal path); SCC then sees the
   child close and exits with its own code.
-- **Guidance.** The generator prompt names each offered tool, its targets and
-  the call budget, and tells the generator to build and test every module it
-  changed before it finishes and again after fixing what the tool reports.
+- **Guidance.** The generator prompt names each offered tool and its targets,
+  the generation's time, the per-call window and the runs that fit:
+  min(calls, (SCC seconds - 180 s) / tool seconds), at least one. SCC checks
+  its time only between steps. Without a toolchain the generator builds each
+  changed module once when the change is complete, retries only while a whole
+  run fits, and never starts a run that cannot finish. With a toolchain the
+  local test command stays the check and a CI run is at most one final check.
 - **Candidate in.** A unified text diff against the base revision, carried
   in the request and then in an immutable ConfigMap with its SHA-256. The
   768 KiB limit applies to the decoded diff; JSON escaping in the tool request

@@ -206,17 +206,6 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if err != nil {
 		return 1
 	}
-	prompt := stateDirectory + "/run/prompt.md"
-	promptText := BuildPrompt(a, policy)
-	if ToolsEnabled(p, a.Tools) {
-		promptText = BuildToolPrompt(a, policy, *p.Tools)
-	}
-	if p.Version == ReviewProfileVersion {
-		promptText = BuildReviewPrompt(a, policy, p.MaxSteps)
-	}
-	if os.WriteFile(prompt, []byte(promptText), 0600) != nil {
-		return 1
-	}
 	if a.Repair != nil || a.ExternalReview != nil {
 		if p.Version != ProfileVersion || (a.Repair != nil && p.MaxRepairs != 1) {
 			return 1
@@ -228,6 +217,11 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return 1
 		}
 		p.MaxSeconds = min(p.MaxSeconds, remaining)
+	}
+	// After the repair cut: the tool guidance counts the runs that fit p.
+	prompt := stateDirectory + "/run/prompt.md"
+	if os.WriteFile(prompt, []byte(launchPrompt(a, policy, p)), 0600) != nil {
+		return 1
 	}
 	if a.Toolchain != nil && prepareToolchain(ToolchainDirectory, ScratchDirectory, a.Toolchain) != nil {
 		return 1
@@ -324,6 +318,19 @@ func prepareToolchain(toolchainDirectory, scratchDirectory string, t *Toolchain)
 		}
 	}
 	return nil
+}
+
+// launchPrompt is the prompt SCC runs: the review prompt for a review
+// profile, the tool prompt when the generation is offered tools, and
+// BuildPrompt otherwise.
+func launchPrompt(a Assignment, policy string, p Profile) string {
+	if p.Version == ReviewProfileVersion {
+		return BuildReviewPrompt(a, policy, p.MaxSteps)
+	}
+	if ToolsEnabled(p, a.Tools) {
+		return BuildToolPrompt(a, policy, p)
+	}
+	return BuildPrompt(a, policy)
 }
 
 // SummaryFile is SCC's run summary under a state directory. Tools are offered

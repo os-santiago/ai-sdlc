@@ -17,7 +17,7 @@ import (
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "tools-mcp" {
-		os.Exit(toolsMCP(os.Args[2:]))
+		os.Exit(toolsMCP(os.Args[2:], executor.WorkspaceDirectory, os.Stdin, os.Stdout))
 	}
 	if len(os.Args) != 3 || os.Args[1] != "--assignment-sha256" {
 		os.Exit(1)
@@ -52,15 +52,16 @@ func main() {
 // toolsMCP serves the generator tools MCP server that SCC starts from its
 // trusted configuration (executor.SCCConfiguration). Its spec and bounds come
 // from that configuration, which the launcher verified against the reviewed
-// profile; it reaches nothing but the loopback mailbox.
-func toolsMCP(args []string) int {
+// profile; it reaches nothing but the loopback mailbox. workspace is
+// executor.WorkspaceDirectory outside tests.
+func toolsMCP(args []string, workspace string, in io.Reader, out io.Writer) int {
 	flags := flag.NewFlagSet("tools-mcp", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	rawSpec := flags.String("spec", "", "generator tool spec")
 	wait := flags.Int("wait-seconds", 0, "window for one tool call")
 	doneFile := flags.String("done-file", "", "SCC's run summary; the server exits once it exists")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *wait < executor.MinToolSeconds || *wait > executor.MaxToolSeconds ||
-		*doneFile != executor.SummaryFile(executor.WorkspaceDirectory) {
+		*doneFile != executor.SummaryFile(workspace) {
 		return 2
 	}
 	var spec generatortools.Spec
@@ -73,8 +74,8 @@ func toolsMCP(args []string) int {
 	// exits: leave once SCC has written its summary.
 	ctx, stopWatch := generatortools.WatchDone(ctx, *doneFile, generatortools.DonePoll)
 	defer stopWatch()
-	candidate := generatortools.GitCandidate("/usr/bin/git", executor.WorkspaceDirectory+"/repository", executor.WorkspaceDirectory+"/tmp")
-	err := generatortools.Serve(ctx, os.Stdin, os.Stdout, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second))
+	candidate := generatortools.GitCandidate("/usr/bin/git", workspace+"/repository", workspace+"/tmp")
+	err := generatortools.Serve(ctx, in, out, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second))
 	if err != nil && !errors.Is(context.Cause(ctx), generatortools.ErrGenerationDone) {
 		return 1
 	}
