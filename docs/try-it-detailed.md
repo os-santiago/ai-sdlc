@@ -70,8 +70,8 @@ Reference measurements on the sample repositories are in
   `tekton.tools` declares `build_test` on `maven-build-test`, add
   `--generation-tool-calls 4` (1-8, off by default) and optionally
   `--generation-tool-seconds 300` (120-900) so the generator can build and
-  test a module with its changes while it works. One tool call plus one model
-  call window must fit `--generation-seconds`. See
+  test a module with its changes while it works. The tool window plus two
+  model call windows must fit `--generation-seconds`. See
   [generator tools](operations/candidate-runtime.md#generator-tools) for the
   manifest example and the reinstall rules.
 - **One repository per cluster.** The installer refuses to change the

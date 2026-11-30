@@ -132,6 +132,21 @@ class Targets(unittest.TestCase):
         profile = json.loads(self.run_targets(source)['active']['values']['candidate']['configJSON'])['profile']
         self.assertEqual((profile['maxSeconds'], profile['maxSteps'], profile['callSeconds']), (900, 32, 330))
 
+    def test_a_recorded_tool_budget_must_keep_room_under_the_new_call_window(self):
+        # 330 s windows in 900 s leave 240 s for one tool call (tool + 2 windows).
+        for seconds, allowed in ((240, True), (241, False)):
+            source = self.source()
+            candidate = json.loads(source['values']['candidate']['configJSON'])
+            candidate['profile'].update(maxSeconds=900, tools={'calls': 4, 'seconds': seconds})
+            source['values']['candidate']['configJSON'] = json.dumps(candidate)
+            with self.subTest(seconds=seconds):
+                if allowed:
+                    profile = json.loads(self.run_targets(source)['active']['values']['candidate']['configJSON'])['profile']
+                    self.assertEqual((profile['tools'], profile['callSeconds']), ({'calls': 4, 'seconds': 240}, 330))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'leaves no room for the model'):
+                        self.run_targets(source)
+
     def test_a_recorded_answer_bound_is_inherited_and_sizes_the_benchmark(self):
         self.assertEqual(self.run_targets()['active']['values']['modelGateway']['benchmark']['completionTokens'], 4096)
         source = self.source()

@@ -212,3 +212,51 @@ spec:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: ai-sdlc-ci
+---
+# The execution controller may delete ConfigMaps in ai-sdlc-ci (its sweep of
+# unowned candidates, and cleanup when a run cannot own its candidate). RBAC
+# cannot restrict deletion to names it does not know in advance, so admission
+# does: a deletion removes only a generator candidate. The Kubernetes
+# controllers in kube-system (garbage collection of a finished run's
+# candidate, namespace deletion) and cluster administrators are exempt.
+# Reads are not admitted: list stays namespace-wide, and the namespace holds
+# only candidates and the public root CA bundle.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-candidate-configmap-deletes
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [DELETE]
+        resources: [configmaps]
+  matchConditions:
+    - name: not-kube-system-controller
+      expression: "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
+    - name: not-cluster-admin
+      expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins'])"
+  validations:
+    - expression: >-
+        oldObject.metadata.name.matches('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$') &&
+        has(oldObject.metadata.labels) && 'ai-sdlc.io/candidate' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['ai-sdlc.io/candidate'] == 'true'
+      message: only generator candidate ConfigMaps may be deleted in ai-sdlc-ci
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-candidate-configmap-deletes
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-candidate-configmap-deletes
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci

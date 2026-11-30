@@ -231,7 +231,12 @@ execution controller (worker) ──pods/exec read-tool──┘
   `ai-sdlc-ci`, a ConfigMap is only an immutable `ai-sdlc-candidate-<digest>-<suffix>`
   labelled `ai-sdlc.io/candidate=true` that holds exactly `candidate.diff`
   and `candidate.sha256` (the namespace's `kube-root-ca.crt` and cluster
-  administrators are exempt). Admission admits the candidate workspace only
+  administrators are exempt). A second policy,
+  `ai-sdlc-ci-candidate-configmap-deletes`, lets a delete there remove only
+  such a candidate (the kube-system controllers, for garbage collection and
+  namespace deletion, and cluster administrators are exempt). With generator
+  tools the installer applies Tekton CI, and so these policies, before the
+  runtime chart grants the Role. Admission admits the candidate workspace only
   as such a ConfigMap and only for `ai-sdlc-maven-build-test`; build-test
   still runs under the sandbox.
 - **Where the tools come from.** The tool list is per repository: the

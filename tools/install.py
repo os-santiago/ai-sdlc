@@ -560,7 +560,7 @@ def _main(argv, stack):
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-32, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-tool-calls', type=int, help='Let the generator call the project manifest\'s tekton.tools (maven-build-test) up to N times per generation (1-8; off by default); requires --tekton-ci and --project-manifest with a tekton.tools section, recorded in the execution configuration (docs/operations/candidate-runtime.md#generator-tools)')
-    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; one tool call plus one model call window must fit --generation-seconds); requires --generation-tool-calls')
+    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus two model call windows must fit --generation-seconds); requires --generation-tool-calls')
     args = parser.parse_args(argv)
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
@@ -1074,10 +1074,20 @@ def _main(argv, stack):
         public_values.update(execution_values)
     if build_bundle is not None:
         public_values['build'] = build_runtime_install.values(provider, image_lock(args.images), build_bundle, public_values, intake_values)
+    def install_tekton_ci():
+        return tekton_ci_install.install(run, kubectl, cluster_uid, tekton_ci_install.cache_dir(), args.timeout,
+                                         args.tekton_ci_repository or [args.repository.lower()],
+                                         tekton_quotas,
+                                         kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
+                                         kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None)
+    tekton_ci = None
     if generation_tools is not None:
-        # The chart renders the execution controller's Role in the Tekton CI
-        # namespace, which Tekton CI is installed into only after the runtime.
-        tekton_ci_install.prepare_namespace(run, kubectl, cluster_uid)
+        # The chart grants the execution controller its Role in ai-sdlc-ci.
+        # Tekton CI, with the namespace, quotas and the admission policies
+        # that limit what that Role can create, update or delete, is installed
+        # first, so the grant never exists without them; a Tekton failure then
+        # stops before the chart changes the runtime.
+        tekton_ci = install_tekton_ci()
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
@@ -1112,13 +1122,11 @@ def _main(argv, stack):
                                                          'tolerations': [kind_nodes.toleration()]},
                                               # A fresh worker first pulls the probe image.
                                               ready_seconds=300)
-    # After the runtime is ready: a Tekton failure leaves the runtime intact
-    # and the owned Tekton state in place for reapplication.
-    tekton_ci = tekton_ci_install.install(run, kubectl, cluster_uid, tekton_ci_install.cache_dir(), args.timeout,
-                                          args.tekton_ci_repository or [args.repository.lower()],
-                                          tekton_quotas,
-                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
-                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None) if args.tekton_ci else None
+    # Without generator tools, after the runtime is ready: a Tekton failure
+    # leaves the runtime intact and the owned Tekton state in place for
+    # reapplication.
+    if args.tekton_ci and tekton_ci is None:
+        tekton_ci = install_tekton_ci()
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,

@@ -9,7 +9,7 @@
   },
   "profile": {
     "aDevSHA256": "7f252d41d6a25912bad7963116c1c191d89910213b522588f38c0b0190ed0789",
-    "callSeconds": 600,
+    "callSeconds": 300,
     "maxSeconds": 900,
     "maxSteps": 32,
     "maxTokens": 4096,

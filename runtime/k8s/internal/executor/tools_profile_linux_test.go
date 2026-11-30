@@ -36,12 +36,27 @@ func TestToolProfileBounds(t *testing.T) {
 		func(p *Profile) { p.Tools.Seconds = MinToolSeconds - 1 },
 		func(p *Profile) { p.Tools.Seconds = MaxToolSeconds + 1 },
 		func(p *Profile) { p.MaxSeconds = 300 },
+		// One tool window plus two model call windows must fit maxSeconds.
+		func(p *Profile) { p.Tools.Seconds = 781 },
+		func(p *Profile) { p.CallSeconds = 151 },
 	} {
 		q := toolProfileFixture()
 		change(&q)
 		raw, _ := json.Marshal(q)
 		if _, err := ParseProfile(raw, workspacebundle.Digest(raw)); err == nil {
 			t.Fatal("out-of-bounds tool profile accepted", q.Tools, q.MaxSeconds)
+		}
+	}
+	// At the edge: 600 s + 2 x 150 s = 900 s, and 780 s + 2 x 60 s = 900 s.
+	for _, edge := range []func(*Profile){
+		func(p *Profile) { p.CallSeconds = 150 },
+		func(p *Profile) { p.Tools.Seconds = 780 },
+	} {
+		q := toolProfileFixture()
+		edge(&q)
+		raw, _ := json.Marshal(q)
+		if _, err := ParseProfile(raw, workspacebundle.Digest(raw)); err != nil {
+			t.Fatal("tool profile at the room bound refused", q.Tools, q.CallSeconds, err)
 		}
 	}
 	review := toolProfileFixture()
