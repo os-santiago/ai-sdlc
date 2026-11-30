@@ -1,0 +1,46 @@
+---
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+  when: ai_sdlc_allowlist_discover | bool and ai_sdlc_allowlist_check_ownership | bool
+
+- name: Discover the node addresses
+  ai_sdlc_kind_nodes:
+    provider: "{{ ai_sdlc_provider }}"
+    cluster: "{{ ai_sdlc_cluster }}"
+    network: "{{ ai_sdlc_kind_network }}"
+    shared_path: "{{ ai_sdlc_shared_path }}"
+  register: ai_sdlc_allowlist_nodes
+  until: ai_sdlc_allowlist_nodes.nodes | length >= ai_sdlc_allowlist_wait_nodes | int
+  retries: 150
+  delay: 4
+  when: ai_sdlc_allowlist_discover | bool
+
+- name: Require node addresses
+  ansible.builtin.assert:
+    that: ai_sdlc_allowlist_nodes.addresses | length > 0
+    fail_msg: No running node of {{ ai_sdlc_cluster }} has an address on network {{ ai_sdlc_kind_network }}.
+    quiet: true
+  when: ai_sdlc_allowlist_discover | bool
+
+- name: Update the model service allowlist
+  ai_sdlc_allowlist:
+    path: "{{ ai_sdlc_maas_config }}"
+    add: "{{ (ai_sdlc_allowlist_nodes.addresses if ai_sdlc_allowlist_discover | bool else []) + ai_sdlc_allowlist_addresses }}"
+    keep: "{{ ai_sdlc_allowlist_keep }}"
+    live: "{{ ai_sdlc_allowlist_nodes.all_kind_addresses if ai_sdlc_allowlist_discover | bool else [] }}"
+    prune: "{{ ai_sdlc_allowlist_prune | bool }}"
+    prune_network: "{{ ai_sdlc_allowlist_prune_network or omit }}"
+    backup: "{{ ai_sdlc_allowlist_backup | bool }}"
+  register: ai_sdlc_allowlist_result
+
+- name: Report the allowlist change
+  ansible.builtin.debug:
+    msg: "added {{ ai_sdlc_allowlist_result.added }}, removed {{ ai_sdlc_allowlist_result.removed }}"
+
+- name: Restart the model service
+  ansible.builtin.systemd_service:
+    name: "{{ ai_sdlc_maas_unit }}"
+    state: restarted
+  when: ai_sdlc_allowlist_result.changed and ai_sdlc_maas_restart | bool

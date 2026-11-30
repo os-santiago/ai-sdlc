@@ -1,0 +1,53 @@
+---
+# Refuse clusters the installer does not own: the same marker tools/install.py
+# writes on creation and checks on every reconciliation
+# ({cluster, provider, clusterUID} in <state>/ownership.json).
+- name: List kind clusters
+  ansible.builtin.command:
+    argv: ["{{ ai_sdlc_tools.kind }}", get, clusters]
+  environment: "{{ ai_sdlc_environment }}"
+  register: ai_sdlc_kind_clusters
+  changed_when: false
+  check_mode: false
+
+- name: Read the installer ownership marker
+  ansible.builtin.slurp:
+    src: "{{ ai_sdlc_state_dir }}/ownership.json"
+  register: ai_sdlc_marker_raw
+  failed_when: false
+  check_mode: false
+
+- name: Record the cluster and marker
+  ansible.builtin.set_fact:
+    ai_sdlc_cluster_exists: "{{ ai_sdlc_cluster in ai_sdlc_kind_clusters.stdout_lines }}"
+    ai_sdlc_marker: "{{ (ai_sdlc_marker_raw.content | b64decode | from_json) if ai_sdlc_marker_raw.content is defined else {} }}"
+
+- name: Refuse a cluster without the installer ownership marker
+  ansible.builtin.assert:
+    that:
+      - not ai_sdlc_cluster_exists or ai_sdlc_marker != {}
+      - ai_sdlc_marker == {} or (ai_sdlc_marker.cluster == ai_sdlc_cluster and ai_sdlc_marker.provider == ai_sdlc_provider)
+    fail_msg: "{{ ai_sdlc_cluster }} has no matching installer ownership record in {{ ai_sdlc_state_dir }}; refusing to touch it."
+    quiet: true
+
+- name: Require the cluster
+  ansible.builtin.assert:
+    that: ai_sdlc_cluster_exists
+    fail_msg: "kind cluster {{ ai_sdlc_cluster }} does not exist."
+    quiet: true
+  when: ai_sdlc_require_cluster | default(true) | bool
+
+- name: Read the live cluster identity
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'] }}"
+  register: ai_sdlc_cluster_uid
+  changed_when: false
+  check_mode: false
+  when: ai_sdlc_cluster_exists
+
+- name: Refuse a cluster whose identity differs from its ownership record
+  ansible.builtin.assert:
+    that: ai_sdlc_cluster_uid.stdout == ai_sdlc_marker.clusterUID
+    fail_msg: "{{ ai_sdlc_cluster }} is not the cluster its ownership record names; refusing to touch it."
+    quiet: true
+  when: ai_sdlc_cluster_exists

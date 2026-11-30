@@ -1,0 +1,53 @@
+---
+# Exercises the allowlist role against a temporary configuration file
+# (-e config=<path>): add, rerun without change, prune inside one network.
+# Never point it at the real host service configuration.
+- name: Allowlist idempotency
+  hosts: localhost
+  gather_facts: false
+  vars:
+    ai_sdlc_maas_config: "{{ config }}"
+    ai_sdlc_maas_restart: false
+    ai_sdlc_allowlist_discover: false
+    ai_sdlc_allowlist_backup: false
+    ai_sdlc_allowlist_keep: [10.89.0.1]
+    ai_sdlc_allowlist_addresses: [10.89.0.40, 10.89.0.41]
+  tasks:
+    - name: Add the addresses
+      ansible.builtin.include_role:
+        name: allowlist
+
+    - name: Expect a change
+      ansible.builtin.assert:
+        that:
+          - ai_sdlc_allowlist_result.changed == (not ansible_check_mode) or ansible_check_mode
+          - ai_sdlc_allowlist_result.added == ['10.89.0.40', '10.89.0.41']
+
+    - name: Add the same addresses again
+      ansible.builtin.include_role:
+        name: allowlist
+      when: not ansible_check_mode
+
+    - name: Expect no change
+      ansible.builtin.assert:
+        that:
+          - not ai_sdlc_allowlist_result.changed
+          - ai_sdlc_allowlist_result.added == []
+      when: not ansible_check_mode
+
+    - name: Prune stale addresses inside the kind network
+      ansible.builtin.include_role:
+        name: allowlist
+      vars:
+        ai_sdlc_allowlist_prune: true
+        ai_sdlc_allowlist_prune_network: 10.89.0.0/24
+        ai_sdlc_allowlist_addresses: [10.89.0.41]
+      when: not ansible_check_mode
+
+    - name: Expect only the stale in-network addresses removed
+      ansible.builtin.assert:
+        that:
+          - ai_sdlc_allowlist_result.changed
+          - ai_sdlc_allowlist_result.removed == ['10.89.0.5', '10.89.0.40']
+          - ai_sdlc_allowlist_result.allowed_clients == ['10.89.0.1', '192.168.1.9', '10.89.0.41']
+      when: not ansible_check_mode

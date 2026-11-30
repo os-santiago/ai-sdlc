@@ -1,0 +1,19 @@
+---
+# install: create the cluster when absent, otherwise upgrade it in place
+#          (./install.sh local reconciles an owned cluster).
+# recreate: delete the owned cluster (and its shared directory) first.
+ai_sdlc_cluster_action: install
+# Destructive steps run only when this equals ai_sdlc_cluster.
+ai_sdlc_confirm_destroy: ""
+# On recreate, also delete <state>/shared, which survives kind delete.
+ai_sdlc_delete_shared_dir: true
+# ./install.sh local flags: name (without --) -> value. true adds the bare
+# flag, false or null omits it, a list repeats it. --cluster and --provider
+# come from ai_sdlc_cluster and ai_sdlc_provider. Values are paths, never
+# credentials. See examples/quarkus.yml for a recorded flag set.
+ai_sdlc_install_flags: {}
+ai_sdlc_install_timeout_minutes: 60
+ai_sdlc_install_log: "{{ ai_sdlc_work_dir }}/install-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}.log"
+# Allowlist the node addresses in the host model service as soon as the nodes
+# exist, while the installer is still running (it reaches the model service).
+ai_sdlc_allowlist_during_install: false

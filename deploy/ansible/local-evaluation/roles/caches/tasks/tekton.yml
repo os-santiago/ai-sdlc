@@ -1,0 +1,52 @@
+---
+- name: Name the Tekton cache claim
+  ansible.builtin.set_fact:
+    ai_sdlc_tekton_claim: >-
+      ai-sdlc-ci-maven-cache-{{ ((ai_sdlc_tekton_cache_repository or ai_sdlc_install_flags.repository | default(''))
+      | hash('sha256'))[:16] }}
+    ai_sdlc_tekton_repository: "{{ ai_sdlc_tekton_cache_repository or ai_sdlc_install_flags.repository | default('') }}"
+
+- name: Require the cache repository
+  ansible.builtin.assert:
+    that: ai_sdlc_tekton_repository is match('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+    fail_msg: Set ai_sdlc_tekton_cache_repository (owner/name) or ai_sdlc_install_flags.repository.
+    quiet: true
+
+- name: Resolve the Tekton cache directory from its live volume
+  ai_sdlc_claim_directory:
+    kubectl: "{{ ai_sdlc_tools.kubectl }}"
+    kubeconfig: "{{ ai_sdlc_kubeconfig }}"
+    context: "{{ ai_sdlc_kube_context }}"
+    namespace: "{{ ai_sdlc_cache_namespace }}"
+    claim: "{{ ai_sdlc_tekton_claim }}"
+    shared_host_dir: "{{ ai_sdlc_cache_nodes.shared_source }}"
+    shared_path: "{{ ai_sdlc_shared_path }}"
+    wait_seconds: "{{ ai_sdlc_cache_bind_seconds }}"
+  register: ai_sdlc_tekton_dir
+
+- name: Restore the Tekton cache from its backup
+  ansible.builtin.include_tasks: restore.yml
+  vars:
+    cache_source: "{{ ai_sdlc_tekton_cache_backup }}"
+    cache_directory: "{{ ai_sdlc_tekton_dir.directory }}"
+    cache_empty: "{{ ai_sdlc_tekton_dir.empty }}"
+  when: ai_sdlc_tekton_cache_backup != ''
+
+- name: Fill the Tekton cache through the reviewed pipeline
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', 'tools/tekton_ci_run.py', 'maven-dependencies', '--cluster', ai_sdlc_cluster,
+          '--project', ai_sdlc_tekton_project, '--repository', ai_sdlc_tekton_repository,
+          '--wait', ai_sdlc_tekton_fill_wait_seconds | string]
+         + (['--maven-mirror-url', ai_sdlc_tekton_maven_mirror_url] if ai_sdlc_tekton_maven_mirror_url else []) }}
+    chdir: "{{ ai_sdlc_source_dir }}"
+  environment: "{{ ai_sdlc_environment }}"
+  changed_when: true
+  when:
+    - ai_sdlc_tekton_cache_backup == ''
+    - ai_sdlc_tekton_cache_fill | bool
+    - ai_sdlc_tekton_dir.empty
+
+- name: Report the Tekton cache
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_tekton_claim }} -> {{ ai_sdlc_tekton_dir.directory }} (volume {{ ai_sdlc_tekton_dir.volume_name }})"

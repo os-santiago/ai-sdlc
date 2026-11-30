@@ -1,0 +1,47 @@
+---
+- name: Validate the shared inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_cluster is match('^[a-z0-9]([-a-z0-9]{0,48}[a-z0-9])?$')
+      - ai_sdlc_provider in ['podman', 'docker']
+      - ai_sdlc_revision == '' or ai_sdlc_revision is match('^[0-9a-f]{40}$')
+    fail_msg: Set ai_sdlc_cluster (kind name), ai_sdlc_provider (podman or docker) and, if used, a full ai_sdlc_revision.
+    quiet: true
+
+- name: Check the ai-sdlc checkout
+  ansible.builtin.include_tasks: source.yml
+
+- name: Resolve the installer's verified client tools
+  ansible.builtin.command:
+    argv: [./install.sh, tools]
+    chdir: "{{ ai_sdlc_source_dir }}"
+  register: ai_sdlc_tools_result
+  changed_when: false
+  check_mode: false
+
+- name: Record the tool paths
+  ansible.builtin.set_fact:
+    ai_sdlc_tools: "{{ ai_sdlc_tools_result.stdout | from_json }}"
+    ai_sdlc_bin_dir: "{{ ai_sdlc_work_dir }}/bin"
+
+- name: Create the playbook work directory
+  ansible.builtin.file:
+    path: "{{ ai_sdlc_bin_dir }}"
+    state: directory
+    mode: "0700"
+
+# Some tools call plain `kubectl`; link the verified binary onto their PATH.
+- name: Link the verified kubectl
+  ansible.builtin.file:
+    src: "{{ ai_sdlc_tools.kubectl }}"
+    dest: "{{ ai_sdlc_bin_dir }}/kubectl"
+    state: link
+    force: true
+
+- name: Set the tool environment
+  ansible.builtin.set_fact:
+    ai_sdlc_environment:
+      KIND_EXPERIMENTAL_PROVIDER: "{{ ai_sdlc_provider }}"
+      KUBECONFIG: "{{ ai_sdlc_kubeconfig }}"
+      PATH: "{{ ai_sdlc_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+    ai_sdlc_kubectl: "{{ [ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_kube_context, '--request-timeout=30s'] }}"

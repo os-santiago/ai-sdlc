@@ -1,0 +1,35 @@
+-- Read-only measurement of one evaluation run. psql sets :since; a section
+-- whose table this installation's schema lacks reads null.
+BEGIN TRANSACTION READ ONLY;
+SELECT json_build_object(
+  'version', 'ai-sdlc.local-evaluation-measurement/v1',
+  'observedAt', now(),
+  'since', CAST(:'since' AS timestamptz),
+  'missingTables', json_build_array({{ ai_sdlc_measure_missing | map('regex_replace', '^(.*)$', "'\\1'") | join(', ') }}),
+  'verification', {% if 'verification_requests' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.count DESC, r.state, r.reason), '[]')
+    FROM (SELECT state, reason, count(*) AS count FROM verification_requests
+          WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state, reason) r){% else %}NULL{% endif %},
+  'toolCalls', {% if 'tool_calls' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.count DESC, r.state), '[]')
+    FROM (SELECT state, count(*) AS count FROM tool_calls
+          WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state) r){% else %}NULL{% endif %},
+  'executions', {% if 'execution_requests' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.count DESC, r.state, r.stop_reason), '[]')
+    FROM (SELECT state, stop_reason, count(*) AS count FROM execution_requests
+          WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state, stop_reason) r){% else %}NULL{% endif %},
+  'executionList', {% if 'execution_candidates' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.created_at, r.id), '[]')
+    FROM (SELECT e.id, e.repository, e.attempt, e.state, e.stop_reason, e.created_at, e.updated_at,
+                 c.model_calls, c.changes
+          FROM execution_requests e LEFT JOIN execution_candidates c ON c.request_id = e.id
+          WHERE e.created_at >= CAST(:'since' AS timestamptz)) r){% else %}NULL{% endif %},
+  'reviewRuns', {% if 'review_runs' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.count DESC, r.state, r.reason), '[]')
+    FROM (SELECT state, reason, count(*) AS count FROM review_runs
+          WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state, reason) r){% else %}NULL{% endif %},
+  'publications', {% if 'publication_requests' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.count DESC, r.state, r.reason), '[]')
+    FROM (SELECT state, reason, count(*) AS count FROM publication_requests
+          WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state, reason) r){% else %}NULL{% endif %},
+  'merges', {% if 'merge_requests' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.count DESC, r.state, r.reason), '[]')
+    FROM (SELECT state, reason, count(*) AS count FROM merge_requests
+          WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state, reason) r){% else %}NULL{% endif %},
+  'pullRequestsCreated', {% if 'published_records' in ai_sdlc_measure_present %}(SELECT count(*) FROM published_records WHERE published_at >= CAST(:'since' AS timestamptz)){% else %}NULL{% endif %},
+  'pullRequestsMerged', {% if 'merged_records' in ai_sdlc_measure_present %}(SELECT count(*) FROM merged_records WHERE merged_at >= CAST(:'since' AS timestamptz)){% else %}NULL{% endif %}
+);
+ROLLBACK;

@@ -1,0 +1,9 @@
+---
+# Create, upgrade in place (ai_sdlc_cluster_action=install) or recreate
+# (ai_sdlc_cluster_action=recreate, confirmed) an installer-owned kind cluster.
+- name: Reconcile the evaluation cluster
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - cluster

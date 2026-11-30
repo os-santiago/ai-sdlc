@@ -1,0 +1,8 @@
+---
+# Wait for the containers run of ai_sdlc_revision and write its image lock.
+- name: Prepare the image lock of a main revision
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - images

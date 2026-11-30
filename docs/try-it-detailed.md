@@ -82,6 +82,11 @@ Reference measurements on the sample repositories are in
   token for the verifier is described in
   [source availability](operations/source-availability.md#authenticated-verification-and-review-reads).
   Without it, public repositories are read anonymously.
+- **Optional: automate repeated evaluations.** The image lock, the cluster
+  (create, upgrade, recreate), the host model service allowlist, the cache
+  restore, re-arming issues and a measurement report are Ansible playbooks
+  with recorded inputs; see
+  [local evaluation automation](operations/local-evaluation-automation.md).
 
 ## 2. Open the console
 

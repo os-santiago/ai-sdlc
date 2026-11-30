@@ -1,0 +1,39 @@
+---
+# Shared inputs of every local-evaluation playbook. Pass an environment file
+# with `-e @examples/<name>.yml` (see examples/) and override single values
+# with `-e name=value`. No file here holds a credential: credentials come from
+# the existing gh CLI session and from files referenced by path only.
+
+# kind cluster the playbooks operate on (required).
+ai_sdlc_cluster: ""
+# Container provider of the kind nodes: podman or docker.
+ai_sdlc_provider: podman
+# ai-sdlc checkout whose installer and tools run. Defaults to the checkout
+# that contains these playbooks.
+ai_sdlc_source_dir: "{{ (playbook_dir + '/../../..') | realpath }}"
+# Reviewed main commit (40 hex digits). images.yml requires it; the other
+# playbooks check that the checkout is at it when it is set.
+ai_sdlc_revision: ""
+# Fetch origin and detach the checkout at ai_sdlc_revision first (refused
+# when the checkout has local changes).
+ai_sdlc_source_checkout: false
+# Repository that publishes the component images.
+ai_sdlc_github_repository: os-santiago/ai-sdlc
+
+# Installer state, as tools/install.py resolves it (XDG_STATE_HOME or
+# ~/.local/state). The ownership marker and kubeconfig live here.
+ai_sdlc_state_root: "{{ lookup('ansible.builtin.env', 'XDG_STATE_HOME') | default(lookup('ansible.builtin.env', 'HOME') + '/.local/state', true) }}/ai-sdlc"
+ai_sdlc_state_dir: "{{ ai_sdlc_state_root }}/{{ ai_sdlc_cluster }}"
+ai_sdlc_kubeconfig: "{{ ai_sdlc_state_dir }}/kubeconfig"
+ai_sdlc_kube_context: "kind-{{ ai_sdlc_cluster }}"
+# Host directory every node mounts with --shared-storage; survives kind delete.
+ai_sdlc_shared_dir: "{{ ai_sdlc_state_dir }}/shared"
+ai_sdlc_shared_path: /var/local/ai-sdlc-shared
+ai_sdlc_kind_network: kind
+
+# Operator data: image locks, project manifests, model upstream files, logs.
+ai_sdlc_data_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.local/share/ai-sdlc-e2e"
+ai_sdlc_images_dir: "{{ ai_sdlc_data_dir }}/images-{{ ai_sdlc_revision[:7] }}"
+ai_sdlc_images_lock: "{{ ai_sdlc_images_dir }}/images.lock.json"
+# Scratch space of the playbooks (tool links, logs, reports).
+ai_sdlc_work_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.local/share/ai-sdlc-ansible/{{ ai_sdlc_cluster }}"

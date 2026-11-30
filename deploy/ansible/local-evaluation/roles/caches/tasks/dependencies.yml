@@ -1,0 +1,140 @@
+---
+- name: Require the dependency cache inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_dependency_cache_manifest != ''
+      - ai_sdlc_dependency_cache_source != ''
+      - ai_sdlc_dependency_cache_access_mode in ['ReadWriteOnce', 'ReadWriteMany']
+    fail_msg: Set ai_sdlc_dependency_cache_manifest and ai_sdlc_dependency_cache_source.
+    quiet: true
+
+- name: Resolve the base revision
+  when: ai_sdlc_dependency_cache_revision == ''
+  block:
+    - name: Fetch the project clone
+      ansible.builtin.command:
+        argv: [git, -C, "{{ ai_sdlc_dependency_cache_source }}", fetch, --quiet, origin]
+      changed_when: false
+      check_mode: false
+
+    - name: Read the base revision
+      ansible.builtin.command:
+        argv: [git, -C, "{{ ai_sdlc_dependency_cache_source }}", rev-parse, --verify, "{{ ai_sdlc_dependency_cache_ref }}^{commit}"]
+      register: ai_sdlc_dependency_base
+      changed_when: false
+      check_mode: false
+
+- name: Record the base revision
+  ansible.builtin.set_fact:
+    ai_sdlc_dependency_revision: "{{ ai_sdlc_dependency_cache_revision or ai_sdlc_dependency_base.stdout }}"
+    ai_sdlc_dependency_args:
+      - --project-manifest
+      - "{{ ai_sdlc_dependency_cache_manifest }}"
+      - --source
+      - "{{ ai_sdlc_dependency_cache_source }}"
+      - --revision
+      - "{{ ai_sdlc_dependency_cache_revision or ai_sdlc_dependency_base.stdout }}"
+
+- name: Name the dependency cache claim
+  ansible.builtin.command:
+    argv: "{{ ['python3', 'tools/dependency_cache_install.py', 'key'] + ai_sdlc_dependency_args }}"
+    chdir: "{{ ai_sdlc_source_dir }}"
+  register: ai_sdlc_dependency_claim
+  changed_when: false
+  check_mode: false
+
+- name: Look for the sealed cache
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'pvc', ai_sdlc_dependency_claim.stdout, '-n', 'ai-sdlc-verifiers', '--ignore-not-found', '-o', 'name'] }}"
+  register: ai_sdlc_dependency_sealed
+  changed_when: false
+  check_mode: false
+
+# A seal interrupted after the hand-over started leaves the volume marked
+# with the key and no work claim; seal resumes it, prepare must not run.
+- name: Look for a volume an interrupted seal already retained
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'pv', '-o', 'jsonpath={range .items[*]}{.metadata.annotations.ai-sdlc\\.io/dependency-key}{\"\\n\"}{end}'] }}"
+  register: ai_sdlc_dependency_volumes
+  changed_when: false
+  check_mode: false
+  when: ai_sdlc_dependency_sealed.stdout == ''
+
+- name: Record an interrupted seal
+  ansible.builtin.set_fact:
+    ai_sdlc_dependency_handed: "{{ ai_sdlc_dependency_sealed.stdout == '' and ai_sdlc_dependency_claim.stdout[5:] in ai_sdlc_dependency_volumes.stdout_lines }}"
+
+- name: Prepare and restore the work claim
+  when: ai_sdlc_dependency_sealed.stdout == '' and not ai_sdlc_dependency_handed | bool
+  block:
+    - name: Create the work claim
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', 'tools/dependency_cache_install.py', 'prepare', '--context', ai_sdlc_kube_context,
+              '--namespace', ai_sdlc_cache_namespace, '--size', ai_sdlc_dependency_cache_size,
+              '--access-mode', ai_sdlc_dependency_cache_access_mode]
+             + (['--storage-class', ai_sdlc_dependency_cache_storage_class] if ai_sdlc_dependency_cache_storage_class else [])
+             + ai_sdlc_dependency_args }}
+        chdir: "{{ ai_sdlc_source_dir }}"
+      environment: "{{ ai_sdlc_environment }}"
+      changed_when: true
+
+    - name: Resolve the work claim directory from its live volume
+      ai_sdlc_claim_directory:
+        kubectl: "{{ ai_sdlc_tools.kubectl }}"
+        kubeconfig: "{{ ai_sdlc_kubeconfig }}"
+        context: "{{ ai_sdlc_kube_context }}"
+        namespace: "{{ ai_sdlc_cache_namespace }}"
+        claim: "{{ ai_sdlc_dependency_claim.stdout }}"
+        shared_host_dir: "{{ ai_sdlc_cache_nodes.shared_source }}"
+        shared_path: "{{ ai_sdlc_shared_path }}"
+        wait_seconds: "{{ ai_sdlc_cache_bind_seconds }}"
+      register: ai_sdlc_dependency_dir
+      when: not ansible_check_mode
+
+    - name: Restore the dependency cache
+      ansible.builtin.include_tasks: restore.yml
+      vars:
+        cache_source: >-
+          {{ ai_sdlc_dependency_cache_backup if ai_sdlc_dependency_cache_backup
+             else ai_sdlc_tekton_dir.directory + '/repository' }}
+        cache_directory: "{{ ai_sdlc_dependency_dir.directory }}"
+        cache_empty: "{{ ai_sdlc_dependency_dir.empty }}"
+      when:
+        - not ansible_check_mode
+        - ai_sdlc_dependency_cache_backup != '' or (ai_sdlc_dependency_cache_seed_from_tekton | bool and ai_sdlc_tekton_dir.directory is defined)
+
+    - name: Recheck the work claim content
+      ansible.builtin.find:
+        paths: "{{ ai_sdlc_dependency_dir.directory }}"
+        file_type: any
+      register: ai_sdlc_dependency_content
+      when: not ansible_check_mode
+
+    # Sealing is final: an empty cache would make every verification of the
+    # key fail offline.
+    - name: Refuse to seal an empty cache
+      ansible.builtin.assert:
+        that: ai_sdlc_dependency_content.matched > 0
+        fail_msg: >-
+          {{ ai_sdlc_dependency_claim.stdout }} is empty. Set ai_sdlc_dependency_cache_backup or
+          ai_sdlc_dependency_cache_seed_from_tekton, or fill the work claim with the maven-dependencies
+          Task (docs/operations/dependency-cache.md), then rerun.
+        quiet: true
+      when: not ansible_check_mode
+
+- name: Seal the cache into the verifier namespace
+  when: ai_sdlc_dependency_sealed.stdout == ''
+  block:
+    - name: Run dependency_cache_install.py seal
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', 'tools/dependency_cache_install.py', 'seal', '--context', ai_sdlc_kube_context,
+              '--namespace', ai_sdlc_cache_namespace] + ai_sdlc_dependency_args }}
+        chdir: "{{ ai_sdlc_source_dir }}"
+      environment: "{{ ai_sdlc_environment }}"
+      changed_when: true
+
+- name: Report the dependency cache
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_dependency_claim.stdout }} sealed in ai-sdlc-verifiers{{ ' (already)' if ai_sdlc_dependency_sealed.stdout != '' else '' }}"

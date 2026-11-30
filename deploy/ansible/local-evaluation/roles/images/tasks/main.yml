@@ -1,0 +1,67 @@
+---
+- name: Require a reviewed revision
+  ansible.builtin.assert:
+    that: ai_sdlc_revision is match('^[0-9a-f]{40}$')
+    fail_msg: images.yml needs ai_sdlc_revision, the full main commit whose images to lock.
+    quiet: true
+
+- name: Check for an existing image lock
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_images_lock }}"
+  register: ai_sdlc_images_lock_stat
+
+- name: Build the image lock
+  when: not ai_sdlc_images_lock_stat.stat.exists
+  block:
+    - name: Find the containers run of the revision
+      ansible.builtin.command:
+        argv: [gh, run, list, -R, "{{ ai_sdlc_github_repository }}", --workflow, containers.yml, --branch, main,
+               --event, push, --commit, "{{ ai_sdlc_revision }}", --limit, "1", --json, databaseId, --jq, ".[0].databaseId // empty"]
+      register: ai_sdlc_images_run_lookup
+      changed_when: false
+      check_mode: false
+      when: ai_sdlc_images_run_id | string == ''
+
+    - name: Record the run
+      ansible.builtin.set_fact:
+        ai_sdlc_images_run: "{{ ai_sdlc_images_run_id | string if ai_sdlc_images_run_id | string != '' else ai_sdlc_images_run_lookup.stdout | trim }}"
+
+    - name: Require the run
+      ansible.builtin.assert:
+        that: ai_sdlc_images_run is match('^[0-9]+$')
+        fail_msg: No containers push run found on main for {{ ai_sdlc_revision }}; set ai_sdlc_images_run_id.
+        quiet: true
+
+    - name: Wait for the containers run to complete
+      ansible.builtin.command:
+        argv: [gh, run, view, "{{ ai_sdlc_images_run }}", -R, "{{ ai_sdlc_github_repository }}", --json, "status,conclusion,headSha"]
+      register: ai_sdlc_images_run_state
+      changed_when: false
+      check_mode: false
+      until: (ai_sdlc_images_run_state.stdout | from_json).status == 'completed'
+      retries: "{{ ai_sdlc_images_wait_minutes | int }}"
+      delay: 60
+
+    - name: Require a successful run of the revision
+      ansible.builtin.assert:
+        that:
+          - (ai_sdlc_images_run_state.stdout | from_json).conclusion == 'success'
+          - (ai_sdlc_images_run_state.stdout | from_json).headSha == ai_sdlc_revision
+        fail_msg: "containers run {{ ai_sdlc_images_run }}: {{ ai_sdlc_images_run_state.stdout }}"
+        quiet: true
+
+    - name: Prepare the image lock with install_images.py
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', 'tools/install_images.py', '--run', ai_sdlc_images_run, '--revision', ai_sdlc_revision,
+              '--output', ai_sdlc_images_dir]
+             + (['--include-console'] if ai_sdlc_images_include_console | bool else [])
+             + (['--include-build'] if ai_sdlc_images_include_build | bool else [])
+             + (['--include-release'] if ai_sdlc_images_include_release | bool else [])
+             + (['--include-browser'] if ai_sdlc_images_include_browser | bool else []) }}
+        chdir: "{{ ai_sdlc_source_dir }}"
+        creates: "{{ ai_sdlc_images_lock }}"
+
+- name: Report the image lock
+  ansible.builtin.debug:
+    msg: "Image lock: {{ ai_sdlc_images_lock }}"

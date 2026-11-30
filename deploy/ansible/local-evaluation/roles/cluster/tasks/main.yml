@@ -1,0 +1,90 @@
+---
+- name: Validate the cluster action
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_cluster_action in ['install', 'recreate']
+      - ai_sdlc_install_flags is mapping
+    fail_msg: ai_sdlc_cluster_action must be install or recreate, and ai_sdlc_install_flags a mapping.
+    quiet: true
+
+- name: Build the installer arguments
+  ansible.builtin.set_fact:
+    ai_sdlc_install_argv: >-
+      {{ ['./install.sh', 'local', '--cluster', ai_sdlc_cluster, '--provider', ai_sdlc_provider]
+         + (ai_sdlc_install_flags | ai_sdlc_install_argv) }}
+    ai_sdlc_install_log_file: "{{ ai_sdlc_install_log }}"
+
+- name: Check ownership of an existing cluster
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+  vars:
+    ai_sdlc_require_cluster: false
+
+- name: Recreate the cluster
+  ansible.builtin.include_tasks: recreate.yml
+  when: ai_sdlc_cluster_action == 'recreate'
+
+- name: Show the installer command (check mode)
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_install_argv | join(' ') }}"
+  when: ansible_check_mode
+
+- name: Install, upgrade or create the cluster
+  when: not ansible_check_mode
+  block:
+    - name: Start ./install.sh local
+      ansible.builtin.shell:
+        cmd: "exec {{ ai_sdlc_install_argv | map('quote') | join(' ') }} > {{ ai_sdlc_install_log_file | quote }} 2>&1"
+        chdir: "{{ ai_sdlc_source_dir }}"
+      environment:
+        KIND_EXPERIMENTAL_PROVIDER: "{{ ai_sdlc_provider }}"
+        PATH: "{{ ai_sdlc_environment.PATH }}"
+      async: "{{ ai_sdlc_install_timeout_minutes | int * 60 }}"
+      poll: 0
+      register: ai_sdlc_install_job
+      changed_when: true
+
+    - name: Allowlist the new nodes while the installer runs
+      ansible.builtin.include_role:
+        name: allowlist
+      vars:
+        ai_sdlc_allowlist_wait_nodes: "{{ (ai_sdlc_install_flags.workers | default(0) | int) + 1 }}"
+        # Ownership was checked before the installer started; a new
+        # cluster's marker appears only once it exists.
+        ai_sdlc_allowlist_check_ownership: false
+      when: ai_sdlc_allowlist_during_install | bool
+
+    - name: Wait for the installer
+      ansible.builtin.async_status:
+        jid: "{{ ai_sdlc_install_job.ansible_job_id }}"
+      register: ai_sdlc_install_result
+      until: ai_sdlc_install_result.finished
+      retries: "{{ ai_sdlc_install_timeout_minutes | int * 6 }}"
+      delay: 10
+      failed_when: false
+
+    - name: Read the end of the installer log
+      ansible.builtin.command:
+        argv: [tail, -n, "15", "{{ ai_sdlc_install_log_file }}"]
+      register: ai_sdlc_install_tail
+      changed_when: false
+      when: ai_sdlc_install_result.rc | default(1) != 0
+
+    - name: Fail on an installer error
+      ansible.builtin.fail:
+        msg: "./install.sh local failed (log {{ ai_sdlc_install_log_file }}): {{ ai_sdlc_install_tail.stdout_lines }}"
+      when: ai_sdlc_install_result.rc | default(1) != 0
+
+  always:
+    - name: Remove the installer job record
+      ansible.builtin.async_status:
+        jid: "{{ ai_sdlc_install_job.ansible_job_id }}"
+        mode: cleanup
+      when: ai_sdlc_install_job.ansible_job_id is defined
+      changed_when: false
+
+- name: Report the installation
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_cluster }} reconciled; log {{ ai_sdlc_install_log_file }}"
+  when: not ansible_check_mode

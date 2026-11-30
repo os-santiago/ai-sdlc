@@ -1,0 +1,64 @@
+---
+- name: Require the destructive-step confirmation
+  ansible.builtin.assert:
+    that: ai_sdlc_confirm_destroy == ai_sdlc_cluster
+    fail_msg: >-
+      Recreating deletes kind cluster {{ ai_sdlc_cluster }}{{ ' and ' + ai_sdlc_shared_dir if ai_sdlc_delete_shared_dir | bool else '' }}.
+      Confirm with -e ai_sdlc_confirm_destroy={{ ai_sdlc_cluster }}.
+    quiet: true
+
+- name: Read the shared mount of the cluster
+  ai_sdlc_kind_nodes:
+    provider: "{{ ai_sdlc_provider }}"
+    cluster: "{{ ai_sdlc_cluster }}"
+    network: "{{ ai_sdlc_kind_network }}"
+    shared_path: "{{ ai_sdlc_shared_path }}"
+  register: ai_sdlc_recreate_nodes
+  when: ai_sdlc_cluster_exists
+
+- name: Refuse a shared mount outside the installer state
+  ansible.builtin.assert:
+    that: ai_sdlc_recreate_nodes.shared_source in [None, ai_sdlc_shared_dir]
+    fail_msg: "{{ ai_sdlc_cluster }} mounts {{ ai_sdlc_recreate_nodes.shared_source }}, not {{ ai_sdlc_shared_dir }}; refusing to delete it."
+    quiet: true
+  when: ai_sdlc_cluster_exists and ai_sdlc_delete_shared_dir | bool
+
+- name: Delete the kind cluster
+  ansible.builtin.command:
+    argv: ["{{ ai_sdlc_tools.kind }}", delete, cluster, --name, "{{ ai_sdlc_cluster }}"]
+  environment: "{{ ai_sdlc_environment }}"
+  when: ai_sdlc_cluster_exists
+  changed_when: true
+
+- name: Check the shared directory
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_shared_dir }}"
+    follow: false
+  register: ai_sdlc_shared_stat
+  when: ai_sdlc_delete_shared_dir | bool
+
+# kind delete leaves the host directory and its caches; a new cluster would
+# otherwise see the old volumes' directories.
+- name: Delete the shared directory
+  when:
+    - ai_sdlc_delete_shared_dir | bool
+    - ai_sdlc_shared_stat.stat.exists
+  block:
+    - name: Refuse a shared directory that is not the installer's
+      ansible.builtin.assert:
+        that:
+          - ai_sdlc_shared_stat.stat.isdir
+          - not ai_sdlc_shared_stat.stat.islnk
+          - ai_sdlc_marker != {}
+        fail_msg: "{{ ai_sdlc_shared_dir }} is not an installer-owned directory; refusing to delete it."
+        quiet: true
+
+    - name: Remove the shared directory without crossing file systems
+      ansible.builtin.command:
+        argv: [rm, -rf, --one-file-system, --, "{{ ai_sdlc_shared_dir }}"]
+        removes: "{{ ai_sdlc_shared_dir }}"
+
+- name: Record the deleted cluster
+  ansible.builtin.set_fact:
+    ai_sdlc_cluster_exists: false
+  when: not ansible_check_mode

@@ -1,0 +1,25 @@
+---
+# Copy cache_source/. into cache_directory (when empty or forced) and hand
+# the files to the pods' user.
+- name: Check the cache source
+  ansible.builtin.stat:
+    path: "{{ cache_source }}"
+  register: ai_sdlc_cache_source_stat
+
+- name: Require the cache source directory
+  ansible.builtin.assert:
+    that: ai_sdlc_cache_source_stat.stat.isdir | default(false)
+    fail_msg: "{{ cache_source }} is not a directory."
+    quiet: true
+
+- name: Copy the cache
+  ansible.builtin.command:
+    argv: [cp, -a, --, "{{ cache_source }}/.", "{{ cache_directory }}/"]
+  changed_when: true
+  when: cache_empty or ai_sdlc_cache_restore_force | bool
+
+- name: Hand the cache to the pods' user
+  ansible.builtin.command:
+    argv: [chown, -R, "{{ ai_sdlc_cache_owner }}:{{ ai_sdlc_cache_group }}", --, "{{ cache_directory }}"]
+  changed_when: true
+  when: cache_empty or ai_sdlc_cache_restore_force | bool

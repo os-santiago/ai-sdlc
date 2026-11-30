@@ -1,0 +1,43 @@
+---
+# Namespace of the Tekton cache and of the dependency work claim.
+ai_sdlc_cache_namespace: ai-sdlc-ci
+# Owner the Tekton and verifier pods write and read the caches as.
+ai_sdlc_cache_owner: "1000"
+ai_sdlc_cache_group: "1000"
+# Copy a backup even into a non-empty cache directory.
+ai_sdlc_cache_restore_force: false
+# How long to wait for a claim to bind.
+ai_sdlc_cache_bind_seconds: 120
+
+# Tekton CI per-repository Maven cache (ai-sdlc-ci-maven-cache-<hash>).
+ai_sdlc_tekton_cache: true
+# owner/name of the cache; empty: ai_sdlc_install_flags.repository.
+ai_sdlc_tekton_cache_repository: ""
+# Directory holding a copy of the cache (the claim's content, with
+# repository/); restored when the claim directory is empty.
+ai_sdlc_tekton_cache_backup: ""
+# Without a backup, fill the empty cache with tekton_ci_run.py
+# maven-dependencies (needs ai_sdlc_tekton_project).
+ai_sdlc_tekton_cache_fill: false
+# Tekton CI catalog, relative to the checkout.
+ai_sdlc_tekton_project: ""
+ai_sdlc_tekton_maven_mirror_url: ""
+ai_sdlc_tekton_fill_wait_seconds: 3600
+
+# Sealed verification dependency cache (deps-<key> in ai-sdlc-verifiers).
+ai_sdlc_dependency_cache: false
+# Project manifest that declares verification.dependencies.
+ai_sdlc_dependency_cache_manifest: ""
+# Local clone of the project repository with the base revision.
+ai_sdlc_dependency_cache_source: ""
+# Base revision; empty: fetch the clone and use ai_sdlc_dependency_cache_ref.
+ai_sdlc_dependency_cache_revision: ""
+ai_sdlc_dependency_cache_ref: origin/main
+# Directory holding a copy of a filled dependency cache (Maven repository
+# layout); restored into the work claim before sealing.
+ai_sdlc_dependency_cache_backup: ""
+# Without a backup, seed the work claim from the Tekton cache's repository/.
+ai_sdlc_dependency_cache_seed_from_tekton: false
+ai_sdlc_dependency_cache_size: 8Gi
+ai_sdlc_dependency_cache_storage_class: ai-sdlc-shared
+ai_sdlc_dependency_cache_access_mode: ReadWriteMany
