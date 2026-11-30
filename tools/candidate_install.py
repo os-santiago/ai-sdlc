@@ -15,6 +15,17 @@ DEFAULT_GENERATION_STEPS, MIN_GENERATION_STEPS, MAX_GENERATION_STEPS = 24, 24, 3
 # maximum is the runtime's own cap: executor profile validation, the mailbox
 # RequestLimits and the bundled adapter contract all refuse more than 8192.
 DEFAULT_ANSWER_TOKENS, MIN_ANSWER_TOKENS, MAX_ANSWER_TOKENS = 4096, 4096, 8192
+# Generator tool budget: the profile's tools section (calls, and seconds each
+# call may take). The bounds are the executor profile's own
+# (internal/executor ToolProfile: 1-8 calls, 120-900 seconds within
+# maxSeconds). Off by default: the profile then has no tools section.
+MIN_TOOL_CALLS, MAX_TOOL_CALLS = 1, 8
+DEFAULT_TOOL_SECONDS, MIN_TOOL_SECONDS, MAX_TOOL_SECONDS = 300, 120, 900
+# The runtime's per-model-call window when the profile records none.
+DEFAULT_CALL_SECONDS = 60
+# The only catalog pipeline the runtime offers as a generator tool
+# (internal/generatortools Offered); npm tools are not offered yet.
+OFFERED_TOOL_PIPELINES = ('maven-build-test',)
 
 
 def generation_budget(seconds=None, steps=None, model_upstream=False):
@@ -51,6 +62,61 @@ def answer_tokens(tokens=None, model_upstream=False):
         raise ValueError('--generation-answer-tokens above 4096 requires --model-upstream: the bundled Codex adapter '
                          'does not apply a per-answer token bound, so a larger one would change nothing')
     return tokens
+
+
+def tool_options(calls=None, seconds=None):
+    """Validated (calls, seconds) of the generator tool budget, or None when
+    --generation-tool-calls is omitted (tools stay off)."""
+    if calls is None:
+        if seconds is not None:
+            raise ValueError('--generation-tool-seconds requires --generation-tool-calls')
+        return None
+    seconds = DEFAULT_TOOL_SECONDS if seconds is None else seconds
+    if type(calls) is not int or not MIN_TOOL_CALLS <= calls <= MAX_TOOL_CALLS:
+        raise ValueError('Generation tool calls must be an integer from 1 to 8')
+    if type(seconds) is not int or not MIN_TOOL_SECONDS <= seconds <= MAX_TOOL_SECONDS:
+        raise ValueError('Generation tool seconds must be an integer from 120 to 900')
+    return calls, seconds
+
+
+def manifest_tools(manifest):
+    """The offered generator tools a project manifest declares (tekton.tools
+    entries on a catalog pipeline the runtime offers, with declared modules
+    as targets). Empty when the manifest declares none."""
+    tekton = manifest.get('tekton') if isinstance(manifest, dict) else None
+    if not isinstance(tekton, dict) or not isinstance(tekton.get('modules'), dict) or not tekton['modules']:
+        return []
+    tools = tekton.get('tools')
+    if not isinstance(tools, list):
+        return []
+    return [t['name'] for t in tools if isinstance(t, dict) and isinstance(t.get('name'), str)
+            and t.get('pipeline') in OFFERED_TOOL_PIPELINES]
+
+
+def apply_generation_tools(values, calls, seconds):
+    """Give the generator profile its tool budget and render the execution
+    controller's Role in the Tekton CI namespace (candidate.generatorTools).
+
+    Call after apply_model_upstream: the per-call window and the model call
+    ledger it selects decide whether the budget leaves room. A tool call is an
+    SCC step and needs a model call to request it and another to read its
+    result, and the generator waits for the tool inside its own maxSeconds."""
+    config = json.loads(values['candidate']['configJSON'])
+    profile = config['profile']
+    window = profile.get('callSeconds', DEFAULT_CALL_SECONDS)
+    if seconds > profile['maxSeconds'] - window:
+        raise ValueError('--generation-tool-seconds ' + str(seconds) + ' leaves no room for a model call: one tool call '
+                         'plus one model call window (' + str(window) + ' s) must fit the generation time budget ('
+                         + str(profile['maxSeconds']) + ' s); lower it to ' + str(profile['maxSeconds'] - window)
+                         + ' or raise --generation-seconds')
+    if 2 * calls > profile['maxSteps'] or 2 * calls > config['model']['Limits']['Calls']:
+        raise ValueError('--generation-tool-calls ' + str(calls) + ' leaves too few steps or model calls: at most half of '
+                         'the generation steps (' + str(profile['maxSteps']) + ') and model calls ('
+                         + str(config['model']['Limits']['Calls']) + ') may go to tools')
+    profile['tools'] = {'calls': calls, 'seconds': seconds}
+    values['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
+    values['candidate']['generatorTools'] = True
+    return values
 
 
 def installed_execution_config(kubectl):
@@ -119,6 +185,12 @@ def require_unchanged_tool_budget(kubectl, desired):
                 or type(seconds) is not int or not 1 <= seconds <= 900
                 or type(tokens) is not int or not 1 <= tokens <= MAX_ANSWER_TOKENS):
             raise ValueError()
+        tools = profile.get('tools')
+        if tools is not None and (not isinstance(tools, dict) or set(tools) != {'calls', 'seconds'}
+                                  or type(tools['calls']) is not int or not MIN_TOOL_CALLS <= tools['calls'] <= MAX_TOOL_CALLS
+                                  or type(tools['seconds']) is not int
+                                  or not MIN_TOOL_SECONDS <= tools['seconds'] <= min(MAX_TOOL_SECONDS, seconds)):
+            raise ValueError()
     except (KeyError, TypeError, ValueError):
         raise ValueError('Installed execution configuration is malformed; preserve it for review') from None
     expected = json.loads(desired['candidate']['configJSON'])['profile']
@@ -140,6 +212,14 @@ def require_unchanged_tool_budget(kubectl, desired):
     if tokens != expected['maxTokens']:
         raise ValueError('Installed generation answer-token bound differs; repeat the recorded --generation-answer-tokens. '
                          'No runtime transition changes it: changing an installed bound requires a reinstallation')
+    # The recorded generator tool budget is reselected with the same
+    # --generation-tool-calls and --generation-tool-seconds; omitting them
+    # never turns installed tools off, and adding them never turns tools on in
+    # an existing installation, like every other budget field.
+    if tools != expected.get('tools'):
+        raise ValueError('Installed generator tool budget differs; repeat the recorded --generation-tool-calls and '
+                         '--generation-tool-seconds (none when tools are off). No runtime transition changes it: '
+                         'changing an installed budget requires a reinstallation')
     if config.get('model', {}).get('Limits') != json.loads(desired['candidate']['configJSON']).get('model', {}).get('Limits'):
         raise ValueError('Installed model budget differs; use a reviewed runtime transition before reconciliation')
 

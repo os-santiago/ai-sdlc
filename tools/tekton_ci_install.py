@@ -492,6 +492,24 @@ def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None
                 cacheClaims={r: cache_claim(r) for r in sorted(set(repositories))})
 
 
+def prepare_namespace(run, kubectl, cluster_uid):
+    """Create (or keep) the owned CI namespace before the runtime chart.
+
+    With generator tools the runtime chart renders the execution controller's
+    Role in ai-sdlc-ci, while Tekton CI is installed after the runtime. The
+    namespace is the reviewed namespace.yaml with this installation's marks,
+    applied under the same field manager, so the later Tekton CI install finds
+    it owned; an existing namespace this installation did not create is never
+    adopted."""
+    ci_raw, _ = ci_manifests()
+    items = desired_ci(objects(run, kubectl, ci_raw['namespace.yaml']), cluster_uid)
+    if [key(i) for i in items] != [('Namespace', '', CI_NAMESPACE)]:
+        raise ValueError('The reviewed CI namespace manifest must declare exactly ' + CI_NAMESPACE)
+    require_ownership(run, kubectl, items, cluster_uid)
+    apply(run, kubectl, items)
+    return CI_NAMESPACE
+
+
 def validate_options(args):
     if not getattr(args, 'tekton_ci', None):
         if getattr(args, 'tekton_ci_repository', None):

@@ -559,6 +559,8 @@ def _main(argv, stack):
     parser.add_argument('--generation-seconds', type=int, help='Generation time budget in seconds (600-900, default 600); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-32, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
+    parser.add_argument('--generation-tool-calls', type=int, help='Let the generator call the project manifest\'s tekton.tools (maven-build-test) up to N times per generation (1-8; off by default); requires --tekton-ci and --project-manifest with a tekton.tools section, recorded in the execution configuration (docs/operations/candidate-runtime.md#generator-tools)')
+    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; one tool call plus one model call window must fit --generation-seconds); requires --generation-tool-calls')
     args = parser.parse_args(argv)
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
@@ -688,6 +690,21 @@ def _main(argv, stack):
             raise ValueError('A generation answer-token bound requires plan or local with the candidate or verification profile')
         import candidate_install
         candidate_install.answer_tokens(args.generation_answer_tokens, args.model_upstream is not None)
+    generation_tools = None
+    if args.generation_tool_calls is not None or args.generation_tool_seconds is not None:
+        import candidate_install
+        generation_tools = candidate_install.tool_options(args.generation_tool_calls, args.generation_tool_seconds)
+        if args.command not in ('plan', 'local') or args.profile not in ('candidate', 'verification'):
+            raise ValueError('Generator tools require plan or local with the candidate or verification profile')
+        if not args.tekton_ci:
+            raise ValueError('Generator tools run the reviewed Tekton catalog: --generation-tool-calls requires --tekton-ci')
+        if project_manifest is None or not candidate_install.manifest_tools(project_manifest):
+            raise ValueError('Generator tools come from the project manifest: --generation-tool-calls requires --project-manifest '
+                             'with a tekton.tools entry on maven-build-test and its tekton.modules (a project manifest requires '
+                             'the verification profile; docs/architecture/tekton-task-integration.md#manifest)')
+        if args.repository.lower() not in [r.lower() for r in (args.tekton_ci_repository or [args.repository])]:
+            raise ValueError('Generator tools build with the repository\'s Tekton CI Maven cache: include ' + args.repository
+                             + ' in --tekton-ci-repository')
     if args.refresh_model_credential and args.codex_auth_file is None:
         raise ValueError('Model credential refresh requires an explicit authentication file')
     if args.github_auth != 'none' and args.command not in ('plan', 'local', 'credentials'):
@@ -728,6 +745,10 @@ def _main(argv, stack):
                                                           generation_answer_tokens=args.generation_answer_tokens)
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(execution_values, args.model_upstream)
+        if generation_tools is not None:
+            # After the model upstream: its call window and call ledger decide
+            # whether the tool budget leaves room for model calls.
+            candidate_install.apply_generation_tools(execution_values, *generation_tools)
         if args.external_review_repair:
             # Rendered into the merge ConfigMap; absent (the default) keeps
             # the release manager's external review step off.
@@ -771,6 +792,8 @@ def _main(argv, stack):
             json.dump(preview_values, preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = tekton_ci_install.plan() if args.tekton_ci else None
+    generator_tools_report = ({'calls': generation_tools[0], 'seconds': generation_tools[1],
+                               'tools': candidate_install.manifest_tools(project_manifest)} if generation_tools else None)
     if args.command == 'plan':
         print(json.dumps({'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE,
                           'chart': str(CHART.relative_to(ROOT)), 'mode': args.profile,
@@ -785,6 +808,7 @@ def _main(argv, stack):
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
+                          **({'generatorTools': generator_tools_report} if generation_tools else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
@@ -1050,6 +1074,10 @@ def _main(argv, stack):
         public_values.update(execution_values)
     if build_bundle is not None:
         public_values['build'] = build_runtime_install.values(provider, image_lock(args.images), build_bundle, public_values, intake_values)
+    if generation_tools is not None:
+        # The chart renders the execution controller's Role in the Tekton CI
+        # namespace, which Tekton CI is installed into only after the runtime.
+        tekton_ci_install.prepare_namespace(run, kubectl, cluster_uid)
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
@@ -1111,6 +1139,7 @@ def _main(argv, stack):
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
+              **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
