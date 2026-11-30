@@ -16,7 +16,9 @@ var ErrAdmissionFeedback = errors.New("admission feedback journal denied")
 
 // AdmissionFeedback is one journaled issue comment: the issue content
 // revision it answers and the fixed decision and reason codes it renders
-// (internal/admissionfeedback). It never holds issue text.
+// (internal/admissionfeedback). Reasons, which bind the row to the exact
+// decision, are a copy of admissions.reasons and can contain issue text; they
+// are never rendered into the comment.
 type AdmissionFeedback struct {
 	Repository  string
 	IssueNumber int
@@ -24,8 +26,9 @@ type AdmissionFeedback struct {
 	Generation  int64
 	Decision    string
 	Codes       []string
-	// Reasons are the decision's reasons as recorded in admissions; they
-	// bind the row to that exact outcome and are never rendered.
+	// Reasons are the decision's reasons as recorded in admissions (they can
+	// quote issue text); they bind the row to that exact outcome and are
+	// never rendered.
 	Reasons []string
 }
 

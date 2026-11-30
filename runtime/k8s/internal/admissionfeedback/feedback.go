@@ -40,7 +40,7 @@ var fixes = []struct {
 	code Code
 	fix  string
 }{
-	{AcceptanceCriteriaMissing, "Add a section headed `## Acceptance criteria` with a bullet list (`- ...`), one observable outcome per bullet. The headings `## Acceptance`, `## AC` and `## Criterios de aceptación` are accepted too; a section without bullets does not count."},
+	{AcceptanceCriteriaMissing, "Add a section headed `## Acceptance criteria` with a bullet list (`- ...`), one observable outcome per bullet. `## AC`, `## Acceptance criterion` and `## Criterios de aceptación` are accepted too; `## Acceptance` alone is not, and a section without bullets does not count."},
 	{IssueTooShort, "Describe the change in more detail: the title must not be trivially short and the description must reach the installation's minimum length (120 characters by default)."},
 	{CriterionDeliveryObligation, "Remove criteria about independent verification or review, required checks, signed builds, provenance, promotion or deployment: ai-sdlc enforces these for every issue, and a reviewer cannot verify them in the change."},
 	{CriterionBaselineComparison, "Rephrase criteria such as \"byte-for-byte\" or \"every other file unchanged\": state only the files and changes that are allowed."},

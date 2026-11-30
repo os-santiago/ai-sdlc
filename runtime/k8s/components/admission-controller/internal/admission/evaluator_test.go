@@ -168,18 +168,20 @@ func TestEvaluateEmitsFixedReasonCodes(t *testing.T) {
 	}
 }
 
-// Issue os-santiago/quarkus-super-heroes#14 used "## Acceptance": the
-// heading is tolerated, and the section still needs a list.
-func TestHandWrittenAcceptanceHeadingIsAdmitted(t *testing.T) {
+// Issue os-santiago/quarkus-super-heroes#14 used "## Acceptance". Bare
+// "Acceptance" is not a tolerated heading (it also heads sign-off notes): the
+// issue is decided needs-clarification with the code whose feedback names the
+// heading to use, and "## Acceptance criterion" with the same list is admitted.
+func TestHandWrittenAcceptanceHeadingGetsActionableFeedback(t *testing.T) {
 	issue := validIssue()
 	issue.Body += "\n\n## Acceptance\n- Search returns the same results\n- Latency is covered by a regression test\n"
 	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
-	if got := Evaluate(issue, DefaultPolicy()); got.Decision != Accepted || len(got.Codes) != 0 {
+	if got := Evaluate(issue, DefaultPolicy()); got.Decision != NeedsClarification || strings.Join(got.Codes, ",") != "acceptance-criteria-missing" {
 		t.Fatalf("got %#v", got)
 	}
-	issue.Body = validIssue().Body + "\n\n## Acceptance\nSearch should keep working.\n"
+	issue.Body = validIssue().Body + "\n\n## Acceptance criterion\n- Search returns the same results\n- Latency is covered by a regression test\n"
 	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
-	if got := Evaluate(issue, DefaultPolicy()); got.Decision != NeedsClarification || strings.Join(got.Codes, ",") != "acceptance-criteria-missing" {
+	if got := Evaluate(issue, DefaultPolicy()); got.Decision != Accepted || len(got.Codes) != 0 {
 		t.Fatalf("got %#v", got)
 	}
 }

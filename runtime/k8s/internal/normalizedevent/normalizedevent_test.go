@@ -89,13 +89,12 @@ func TestToIssueViewRejectsMissingRepository(t *testing.T) {
 
 func intPtr(v int) *int { return &v }
 
-// Hand-written issues use heading variants (issue
-// os-santiago/quarkus-super-heroes#14 used "## Acceptance"). The heading is
-// tolerant; the explicit list of criteria is still required.
+// Hand-written issues use heading variants. The heading is tolerant; the
+// explicit list of criteria is still required.
 func TestExtractAcceptanceCriteriaToleratesHeadingVariants(t *testing.T) {
 	for _, heading := range []string{
-		"## Acceptance criteria", "## AC", "## Acceptance", "## Acceptance Criteria:", "### acceptance  criteria",
-		"## **Acceptance criteria**", "## **Acceptance**:", "## **Acceptance:**", "## Acceptance ##", "## Criterios de aceptación", "## Criterios de Aceptacion:",
+		"## Acceptance criteria", "## AC", "## Acceptance Criteria:", "### acceptance  criteria",
+		"## **Acceptance criteria**", "## **Acceptance criterion**:", "## **Acceptance criteria:**", "## Acceptance criterion ##", "## Criterios de aceptación", "## Criterios de Aceptacion:",
 		"## CRITERIOS DE ACEPTACIÓN", "# Acceptance criterion",
 	} {
 		body := "Report odd numbers.\n\n" + heading + "\r\n- `is_odd(n)` reports whether n is odd.\n2. Tests cover 0.\n\n## Notes\n- not a criterion\n"
@@ -108,17 +107,19 @@ func TestExtractAcceptanceCriteriaToleratesHeadingVariants(t *testing.T) {
 
 func TestExtractAcceptanceCriteriaKeepsTheGate(t *testing.T) {
 	for name, body := range map[string]string{
-		"other heading":       "## Acceptance tests\n- one\n",
-		"heading in prose":    "## Notes on acceptance\n- one\n",
-		"plain text label":    "Acceptance criteria:\n- one\n",
-		"bold label":          "**Acceptance criteria**\n- one\n",
-		"no list":             "## Acceptance\nIt should work well.\n",
-		"list after section":  "## Acceptance\nIt should work.\n## Details\n- one\n",
-		"empty bullets":       "## Acceptance criteria\n- \n* \n",
-		"seven hashes":        "####### Acceptance\n- one\n",
-		"no space after hash": "##Acceptance\n- one\n",
-		"fenced heading":      "```markdown\n## Acceptance\n- one\n```\n",
-		"only the word title": "## Acceptance criteria and notes\n- one\n",
+		"other heading":        "## Acceptance tests\n- one\n",
+		"bare acceptance":      "## Acceptance\n- Approval from the platform lead is required.\n",
+		"bold bare acceptance": "## **Acceptance**:\n- one\n",
+		"heading in prose":     "## Notes on acceptance\n- one\n",
+		"plain text label":     "Acceptance criteria:\n- one\n",
+		"bold label":           "**Acceptance criteria**\n- one\n",
+		"no list":              "## Acceptance criterion\nIt should work well.\n",
+		"list after section":   "## Acceptance criterion\nIt should work.\n## Details\n- one\n",
+		"empty bullets":        "## Acceptance criteria\n- \n* \n",
+		"seven hashes":         "####### Acceptance criterion\n- one\n",
+		"no space after hash":  "##Acceptance criterion\n- one\n",
+		"fenced heading":       "```markdown\n## Acceptance criterion\n- one\n```\n",
+		"only the word title":  "## Acceptance criteria and notes\n- one\n",
 	} {
 		if got := ExtractAcceptanceCriteria(body); got != nil {
 			t.Fatalf("%s: criteria = %#v, want none", name, got)
@@ -128,8 +129,8 @@ func TestExtractAcceptanceCriteriaKeepsTheGate(t *testing.T) {
 
 func TestAcceptanceHeading(t *testing.T) {
 	for title, want := range map[string]bool{
-		"Acceptance criteria": true, "acceptance": true, "AC": true, "Acceptance Criteria:": true,
-		"__Acceptance__": true, "Criterios de aceptación": true, "criterio de aceptacion": true,
+		"Acceptance criteria": true, "acceptance": false, "**Acceptance**:": false, "AC": true, "Acceptance Criteria:": true,
+		"__Acceptance criterion__": true, "Criterios de aceptación": true, "criterio de aceptacion": true,
 		"Acceptance tests": false, "Accept": false, "": false, "Acceptance criteria (draft)": false, "ACK": false,
 	} {
 		if got := AcceptanceHeading(title); got != want {
@@ -189,17 +190,17 @@ func TestFindAcceptanceKeepsTheEarlierResultForAdmittedIssues(t *testing.T) {
 // The tolerated tier ignores fenced code: a heading or bullet inside a fence
 // neither starts, ends nor adds to the section.
 func TestFindAcceptanceToleratedTierIsFenceAware(t *testing.T) {
-	body := "Intro\n```md\n## Acceptance\n- fake\n```\n## Acceptance\n- real one\n```sh\n# comment\n- not a criterion\n```\n- real two\n## Notes\n- after\n"
+	body := "Intro\n```md\n## Acceptance criterion\n- fake\n```\n## Acceptance criterion\n- real one\n```sh\n# comment\n- not a criterion\n```\n- real two\n## Notes\n- after\n"
 	got := FindAcceptance(body)
 	if strings.Join(got.Criteria, "|") != "real one|real two" || got.Line != 5 || !got.Tolerated {
 		t.Fatalf("got %#v", got)
 	}
 	// A canonical heading without bullets falls through to a tolerated one.
-	got = FindAcceptance("## Acceptance criteria\nTBD\n## Acceptance\n- one\n")
+	got = FindAcceptance("## Acceptance criteria\nTBD\n## Acceptance criterion\n- one\n")
 	if strings.Join(got.Criteria, "|") != "one" || got.Line != 2 || !got.Tolerated {
 		t.Fatalf("got %#v", got)
 	}
-	if got := FindAcceptance("## Acceptance\nprose only\n"); got.Line != -1 || got.Criteria != nil {
+	if got := FindAcceptance("## Acceptance criterion\nprose only\n"); got.Line != -1 || got.Criteria != nil {
 		t.Fatalf("got %#v", got)
 	}
 }
@@ -208,10 +209,10 @@ func TestFindAcceptanceToleratedTierIsFenceAware(t *testing.T) {
 // after it (review of #874).
 func TestFencedLinesFollowsCommonMarkClosing(t *testing.T) {
 	for name, body := range map[string]string{
-		"tilde fence holding a backtick fence": "~~~markdown\n```\n## Acceptance\n- example\n```\n~~~\n",
-		"longer opening fence":                 "````\n```\n## Acceptance\n- example\n````\n",
-		"close with info string is content":    "```\n```sh\n## Acceptance\n- example\n```\n",
-		"unclosed fence":                       "```\n## Acceptance\n- example\n",
+		"tilde fence holding a backtick fence": "~~~markdown\n```\n## Acceptance criterion\n- example\n```\n~~~\n",
+		"longer opening fence":                 "````\n```\n## Acceptance criterion\n- example\n````\n",
+		"close with info string is content":    "```\n```sh\n## Acceptance criterion\n- example\n```\n",
+		"unclosed fence":                       "```\n## Acceptance criterion\n- example\n",
 	} {
 		if got := FindAcceptance(body); got.Criteria != nil {
 			t.Fatalf("%s: fenced list used as criteria: %#v", name, got)
@@ -224,7 +225,7 @@ func TestFencedLinesFollowsCommonMarkClosing(t *testing.T) {
 			t.Fatalf("FencedLines = %v, want %v", got, want)
 		}
 	}
-	if got := FindAcceptance("```\n## x\n```\n## Acceptance\n- real\n"); strings.Join(got.Criteria, "|") != "real" {
+	if got := FindAcceptance("```\n## x\n```\n## Acceptance criterion\n- real\n"); strings.Join(got.Criteria, "|") != "real" {
 		t.Fatalf("got %#v", got)
 	}
 }

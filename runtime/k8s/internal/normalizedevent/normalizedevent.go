@@ -105,16 +105,21 @@ func FencedLines(body string) []bool {
 
 // acceptanceTitles are the normalized section titles that introduce the
 // acceptance criteria. "Acceptance criteria" and "AC" are the documented
-// form (spec/definition-of-ready.md R2); the rest are equivalents people
-// write by hand (issue os-santiago/quarkus-super-heroes#14 used
-// "## Acceptance" and waited unnoticed). Only the heading is tolerant: the
-// section must still hold at least one bullet or numbered criterion, and
-// criteria found under a tolerated heading get the stricter reviewability
-// check (see AcceptanceSection.Tolerated).
+// form (spec/definition-of-ready.md R2); the rest are unambiguous
+// equivalents people write by hand. Only the heading is tolerant: the section
+// must still hold at least one bullet or numbered criterion, and a section
+// under a tolerated heading gets the stricter reviewability check (see
+// AcceptanceSection.Tolerated).
+//
+// Bare "Acceptance" is deliberately absent. Issue
+// os-santiago/quarkus-super-heroes#14 used it, but it also heads sign-off
+// notes ("Approval from the platform lead is required." / "Signed off by the
+// PO"), which no term list can tell apart from criteria. Such an issue is
+// decided needs-clarification, and admission feedback tells its author to
+// use "## Acceptance criteria".
 var acceptanceTitles = map[string]bool{
 	"acceptance criteria":     true,
 	"acceptance criterion":    true,
-	"acceptance":              true,
 	"ac":                      true,
 	"criterios de aceptación": true,
 	"criterios de aceptacion": true,
@@ -151,6 +156,9 @@ type AcceptanceSection struct {
 	// Tolerated is true when the criteria come from a tolerated heading
 	// rather than the documented "## Acceptance criteria" or "## AC".
 	Tolerated bool
+	// Text is the tolerated section's text after its heading, up to the next
+	// heading outside a fence (empty for the documented heading).
+	Text string
 }
 
 // FindAcceptance selects the acceptance section of an issue body in two
@@ -162,8 +170,8 @@ type AcceptanceSection struct {
 //     criteria and section.
 //  2. Otherwise the first heading, outside fenced code blocks and with a
 //     space after '#', whose title AcceptanceHeading accepts but that is not
-//     the documented form (for example "## Acceptance" or "## Acceptance
-//     Criteria:"). Its bullets outside fenced code blocks, up to the next
+//     the documented form (for example "## Acceptance Criteria:" or
+//     "## Criterios de aceptación"). Its bullets outside fenced code blocks, up to the next
 //     heading outside a fence, are the criteria.
 //
 // When neither tier yields a criterion, the result has no criteria and Line
@@ -203,12 +211,14 @@ func FindAcceptance(body string) AcceptanceSection {
 		return AcceptanceSection{Line: -1}
 	}
 	var criteria []string
+	end := len(lines)
 	for i := start + 1; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		if fenced[i] {
 			continue
 		}
 		if nextHeading.MatchString(line) {
+			end = i
 			break
 		}
 		if match := bulletLine.FindStringSubmatch(line); match != nil {
@@ -220,7 +230,7 @@ func FindAcceptance(body string) AcceptanceSection {
 	if len(criteria) == 0 {
 		return AcceptanceSection{Line: -1}
 	}
-	return AcceptanceSection{Criteria: criteria, Line: start, Tolerated: true}
+	return AcceptanceSection{Criteria: criteria, Line: start, Tolerated: true, Text: strings.Join(lines[start+1:end], "\n")}
 }
 
 // ExtractAcceptanceCriteria returns the criteria of FindAcceptance, per

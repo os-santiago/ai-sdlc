@@ -28,9 +28,10 @@ const (
 	// OperationalSection carries authority or operations notes a reviewer
 	// would read as requirements.
 	OperationalSection FindingKind = "operational-section"
-	// OperationalCriterion is an operational or authority note listed as a
-	// criterion under a tolerated heading ("## Acceptance" also reads as a
-	// sign-off section).
+	// OperationalCriterion is an operational or authority note in the
+	// acceptance section under a tolerated heading: one criterion (Criterion
+	// set), or the section as a whole when the note is split across criteria
+	// (Criterion 0).
 	OperationalCriterion FindingKind = "operational-criterion"
 )
 
@@ -72,14 +73,19 @@ func operational(text string) bool {
 // independent reviewer cannot judge from the candidate.
 //
 // RV3 applies to every section except the one the criteria come from
-// (normalizedevent.FindAcceptance). When that section has a tolerated heading
-// rather than the documented "## Acceptance criteria" or "## AC", RV3 also
-// applies to each criterion: "## Acceptance" is also how people head a
-// sign-off note ("Approval by the platform lead expires Friday"), and such a
-// note must not pass as criteria. Under the documented heading the author
-// declared the list as requirements, and a criterion such as "The approval
-// expiry is shown before the budget deadline" is product behavior, so it is
-// not checked (and every issue earlier releases admitted keeps its outcome).
+// (normalizedevent.FindAcceptance), identified by its heading line, not its
+// title: any other section, including a second "## Acceptance criteria", is
+// judged like the rest of the issue. This is stricter than earlier releases,
+// which exempted every acceptance-titled section.
+//
+// When the criteria come from a tolerated heading rather than the documented
+// "## Acceptance criteria" or "## AC", RV3 also applies to that section's
+// text and to each criterion, so a note split across bullets ("Approval from
+// the platform lead is required." / "The change request expires Friday.") is
+// refused too. Under the documented heading the author declared the list as
+// requirements, and a criterion such as "The approval expiry is shown before
+// the budget deadline" is product behavior, so it is not checked (and every
+// issue earlier releases admitted keeps its outcome).
 func ReviewabilityFindings(issue Issue) []Finding {
 	var findings []Finding
 	selected := normalizedevent.FindAcceptance(issue.Body)
@@ -96,6 +102,9 @@ func ReviewabilityFindings(issue Issue) []Finding {
 				"Acceptance criterion %d is an operational or authority note, not a property a reviewer can verify; remove it, or head the list \"## Acceptance criteria\" if it describes product behavior.", i+1)})
 		}
 	}
+	if selected.Tolerated && operational(selected.Text) && !hasKind(findings, OperationalCriterion) {
+		findings = append(findings, Finding{Kind: OperationalCriterion, Reason: "The acceptance section contains operational or authority notes, not properties a reviewer can verify; remove them, or head the list \"## Acceptance criteria\" if they describe product behavior."})
+	}
 	for _, section := range sections(issue.Body) {
 		if section.line != selected.Line && operational(section.text) {
 			findings = append(findings, Finding{Kind: OperationalSection, Section: section.title, Reason: fmt.Sprintf(
@@ -103,6 +112,15 @@ func ReviewabilityFindings(issue Issue) []Finding {
 		}
 	}
 	return findings
+}
+
+func hasKind(findings []Finding, kind FindingKind) bool {
+	for _, f := range findings {
+		if f.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // ProposeRevision returns a reviewable issue body: delivery obligations and

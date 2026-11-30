@@ -13,8 +13,11 @@
 -- moved on before the forge call, is superseded and never sent. An intent is
 -- never sent again: uncertain is final.
 --
--- Rows hold only fixed reason codes (internal/admissionfeedback), never issue
--- text.
+-- The comment is rendered only from decision and codes, which are fixed values
+-- (internal/admissionfeedback). reasons binds a row to the exact decision
+-- for the supersede check. It is a copy of admissions.reasons and can contain
+-- issue text (for example a section heading quoted in a reviewability
+-- reason); it is never rendered into the comment.
 CREATE TABLE admission_feedback (
     repository text NOT NULL CHECK (repository ~ '^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$'),
     issue_number integer NOT NULL CHECK (issue_number > 0),

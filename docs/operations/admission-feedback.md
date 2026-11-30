@@ -6,7 +6,9 @@ to an operator: in the `admissions` table and, with the
 [flow console](flow-console.md), as an `admission` step with the decision as
 its diagnostic (the reasons are not shown). Nothing was written on the issue.
 An issue written with `## Acceptance` instead of `## Acceptance criteria`
-therefore waited hours until an operator looked at the database.
+therefore waited hours until an operator looked at the database. That heading
+is still refused, because it also heads sign-off notes, but its author now
+gets a comment that names the heading to use.
 
 Admission feedback posts **one comment on the issue** that names each problem
 with a fixed reason code and says how to fix it. It is **off by default**.
@@ -34,7 +36,7 @@ heading or criterion, because issue text is untrusted. Example:
 
 Admission decision: `needs-clarification`. To fix it:
 
-- `acceptance-criteria-missing`: Add a section headed `## Acceptance criteria` with a bullet list (`- ...`), one observable outcome per bullet. The headings `## Acceptance`, `## AC` and `## Criterios de aceptación` are accepted too; a section without bullets does not count.
+- `acceptance-criteria-missing`: Add a section headed `## Acceptance criteria` with a bullet list (`- ...`), one observable outcome per bullet. `## AC`, `## Acceptance criterion` and `## Criterios de aceptación` are accepted too; `## Acceptance` alone is not, and a section without bullets does not count.
 
 Edit the issue to fix it: ai-sdlc evaluates every new revision of the issue again; no new label or comment is needed. The required issue format is described in https://github.com/os-santiago/ai-sdlc/blob/main/docs/try-it.md#issue-format.
 
@@ -50,7 +52,7 @@ The reason codes:
 | `criterion-delivery-obligation` | A criterion is a delivery obligation (RV1) |
 | `criterion-baseline-comparison` | A criterion needs the original source (RV2) |
 | `operational-section` | A section carries operational or authority notes (RV3) |
-| `criterion-operational-note` | A criterion under a tolerated heading such as `## Acceptance` is an operational or authority note (RV3 applied to the criterion) |
+| `criterion-operational-note` | Under a tolerated heading such as `## Acceptance Criteria:`, a criterion or the section holds an operational or authority note (RV3 applied to the criteria section) |
 | `too-many-criteria` | More criteria than the contract allows per issue |
 | `destructive-request` | Destructive, secret-disclosing or protection-bypass request |
 | `guardrail-weakening` | The request may weaken tests, validation, monitoring or logging |

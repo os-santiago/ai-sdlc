@@ -83,9 +83,9 @@ func TestSignedAdmissionJournalsFeedbackOncePerRevision(t *testing.T) {
 	if decision("3") != "rejected" || rows() != 1 {
 		t.Fatal("ineligible issue commented")
 	}
-	// The same heading with a bullet list is admitted: the tolerant heading
-	// still requires the list.
-	apply(snapshot(4, true, long+"\n## Acceptance\n- The local setup is documented.\n"))
+	// A tolerated heading with a bullet list is admitted: the tolerant
+	// heading still requires the list.
+	apply(snapshot(4, true, long+"\n## Acceptance Criteria:\n- The local setup is documented.\n"))
 	if decision("4") != "accepted" || rows() != 1 {
 		t.Fatal("tolerant heading not admitted", decision("4"))
 	}

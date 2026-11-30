@@ -151,35 +151,55 @@ func TestReviewabilityAvoidsFalsePositivesAndLossyRewrites(t *testing.T) {
 	}
 }
 
-// A bare "## Acceptance" sign-off section is not criteria: under a tolerated
-// heading RV3 applies to each criterion (audit of #874, finding 1).
-func TestSignOffUnderToleratedHeadingIsRefused(t *testing.T) {
-	body := validIssue().Body + "\n\n## Acceptance\n- Approval by the platform lead expires Friday\n- Budget authority stays with the PM\n"
-	issue := validIssue()
-	issue.Body = body
-	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(body)
-	findings := ReviewabilityFindings(issue)
-	if len(findings) != 2 || findings[0].Kind != OperationalCriterion || findings[0].Criterion != 1 || findings[1].Criterion != 2 {
-		t.Fatalf("findings = %#v", findings)
+// Sign-off notes never pass as criteria (audits of #874): bare
+// "## Acceptance" is not an acceptance heading, and under a tolerated heading
+// RV3 applies to each criterion and to the section text, so a note split
+// across bullets is refused too.
+func TestSignOffNotesAreNotCriteria(t *testing.T) {
+	issueWith := func(section string) Issue {
+		issue := validIssue()
+		issue.Body = validIssue().Body + "\n\n" + section
+		issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
+		return issue
 	}
-	got := Evaluate(issue, DefaultPolicy())
-	if got.Decision != NeedsClarification || strings.Join(got.Codes, ",") != "criterion-operational-note" {
-		t.Fatalf("got %#v", got)
+	codes := func(issue Issue) string { return strings.Join(Evaluate(issue, DefaultPolicy()).Codes, ",") }
+	// Bare "## Acceptance": no criteria, whatever the wording. As an ordinary
+	// section, its text is also judged by RV3.
+	for section, want := range map[string]string{
+		"## Acceptance\n- Approval by the platform lead expires Friday\n- Budget authority stays with the PM\n": "acceptance-criteria-missing,operational-section",
+		"## Acceptance\n- Approval from the platform lead is required.\n- The change request expires Friday.\n": "acceptance-criteria-missing,operational-section",
+		"## Acceptance\n- Signed off by the PO\n": "acceptance-criteria-missing",
+	} {
+		if got := codes(issueWith(section)); got != want {
+			t.Fatalf("%q: codes = %s, want %s", section, got, want)
+		}
+	}
+	// Each criterion with an operational note, under a tolerated heading.
+	issue := issueWith("## Acceptance Criteria:\n- Approval by the platform lead expires Friday\n- Budget authority stays with the PM\n")
+	findings := ReviewabilityFindings(issue)
+	if len(findings) != 2 || findings[0].Kind != OperationalCriterion || findings[0].Criterion != 1 || findings[1].Criterion != 2 || codes(issue) != "criterion-operational-note" {
+		t.Fatalf("findings = %#v", findings)
 	}
 	if _, unresolved := ProposeRevision(issue); len(unresolved) != 2 {
 		t.Fatalf("an operational criterion was removed automatically: %#v", unresolved)
 	}
+	// The same note split across bullets: each holds one term, the section two.
+	issue = issueWith("## Criterios de aceptación\n- Approval from the platform lead is required.\n- The change request expires Friday.\n")
+	findings = ReviewabilityFindings(issue)
+	if len(findings) != 1 || findings[0].Kind != OperationalCriterion || findings[0].Criterion != 0 || codes(issue) != "criterion-operational-note" {
+		t.Fatalf("findings = %#v", findings)
+	}
+	if got := Evaluate(issue, DefaultPolicy()); got.Decision != NeedsClarification {
+		t.Fatalf("got %#v", got)
+	}
 	// Under the documented heading the same words are product behavior, as
 	// before tolerant headings.
-	issue.Body = validIssue().Body + "\n\n## Acceptance criteria\n- The approval expiry is shown before the budget deadline.\n"
-	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
+	issue = issueWith("## Acceptance criteria\n- The approval expiry is shown before the budget deadline.\n")
 	if findings := ReviewabilityFindings(issue); len(findings) != 0 {
 		t.Fatalf("findings = %#v", findings)
 	}
 	// A product criterion under a tolerated heading passes.
-	issue.Body = validIssue().Body + "\n\n## Acceptance\n- Search returns the same results\n"
-	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
-	if got := Evaluate(issue, DefaultPolicy()); got.Decision != Accepted {
+	if got := Evaluate(issueWith("## Acceptance criterion\n- Search returns the same results\n"), DefaultPolicy()); got.Decision != Accepted {
 		t.Fatalf("got %#v", got)
 	}
 }
@@ -208,7 +228,7 @@ func TestOnlyTheCriteriaSectionIsExempt(t *testing.T) {
 // A heading inside a fenced block of a tolerated section neither ends that
 // section nor hides its findings from the proposed revision (review of #874).
 func TestProposeRevisionIgnoresFencedHeadingsInAToleratedSection(t *testing.T) {
-	body := "## Acceptance\n- Show state.\n```sh\n# example\n```\n- Obtain independent verification\n"
+	body := "## Acceptance criterion\n- Show state.\n```sh\n# example\n```\n- Obtain independent verification\n"
 	issue := Issue{Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
 	if len(issue.AcceptanceCriteria) != 2 {
 		t.Fatalf("criteria = %#v", issue.AcceptanceCriteria)
