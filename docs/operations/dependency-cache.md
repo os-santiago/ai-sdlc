@@ -141,6 +141,53 @@ verifier settings and rendered pods.
 - `keyGlobs` lists 1–32 globs with the manifest glob syntax.
 - Files matching `keyGlobs` are always harness files. A candidate that
   changes one is refused (`harness-changed`), whatever `harnessGlobs` says.
+- **Run Maven per module.** The `maven-dependencies` task fills the cache
+  from one module's directory, so the cache holds what that module's build
+  resolves. A command that runs Maven from the root with a reactor selection
+  (`-pl`/`--projects`, or resuming with `-rf`/`--resume-from`) makes Maven
+  read every module's model, including the import BOMs of modules it never
+  builds. Offline, those are missing, and every run fails in seconds, the
+  baseline too. Project validation therefore refuses a manifest with
+  `dependencies` whose test or analysis commands give Maven `pl`,
+  `projects`, `rf` or `resume-from`, by exact option name, with one or two
+  dashes (Maven accepts both for any option), and with an optional `=value`
+  or a following value. The refusal names the option it found.
+  Only Maven's own words count. A command's executable is its first word
+  after `NAME=value` assignments and the wrappers `env`, `exec`, `command`,
+  `time`, `nice`, `nohup` and `timeout` (with their options). When that
+  executable is a Maven launcher (`mvn`, `mvnw`, `mvnd`), its arguments are
+  checked, and so is a `MAVEN_ARGS=...` assignment before it. The manifest's
+  `MAVEN_ARGS` is checked when any command runs Maven. Direct arguments are
+  taken as they are. The script a shell runs (`sh -c`, also `bash -ec`) is
+  split into commands at unquoted, unescaped separators (`;`, `&`, `|`, `(`,
+  `)`, a backquote, a newline), and its quotes and escapes are handled the
+  way the shell handles them. So:
+  - accepted: `sh -c "rm -rf target && mvn -o -f a/pom.xml test"`, `printf '%s' mvn -pl`;
+  - refused: `mvn -o -rf :b`, `mvn --pl a` and `sh -c "mvn '-Dlabel=a;b' -pl a"`.
+
+  It is not a shell interpreter. Known false negatives: a selection reached
+  through indirection (a shell variable, `eval`, a script or wrapper the
+  command calls, an alias, a wrapper other than those listed), a short
+  option with its value attached (`-plrest-villains`), and a module-local
+  `.mvn/maven.config` (Maven reads the one at the project base directory it
+  detects; the installer checks only the root one).
+
+  Use the per-module form instead:
+
+  ```json
+  "command": ["mvn", "-B", "-o", "-C", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps", "-f", "rest-villains/pom.xml", "test"]
+  ```
+
+  For several modules, run one such command per module, for example
+  `["sh", "-c", "mvn -o ... -f rest-heroes/pom.xml test && mvn -o ... -f rest-villains/pom.xml test"]`,
+  and fill the cache for each of those modules. `dependency_cache_install.py`
+  refuses the same manifests, and also a selection in the base revision's
+  `.mvn/maven.config`, which Maven reads from the root.
+
+  Refusing was chosen over a fill that copies the command's shape: the fill
+  task runs with network access, so it stays one fixed, reviewed invocation
+  that never interprets the manifest's command, and the mismatch is reported
+  before any cache is filled instead of as a failed verification.
 
 **Key.** The cache is the claim `deps-<key>` in `ai-sdlc-verifiers`. `key` is
 the sha256 of this text:
@@ -178,7 +225,8 @@ changed:
 python3 tools/dependency_cache_install.py prepare --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA> --size 8Gi
 # 2. Run maven-dependencies on <base SHA> with the work claim as its
-#    writable maven-cache workspace and the proxy as maven-mirror-url.
+#    writable maven-cache workspace and the proxy as maven-mirror-url, once
+#    for each module the verification command builds (-f <module>/pom.xml).
 # 3. Hand the filled volume over to the verifier namespace.
 python3 tools/dependency_cache_install.py seal --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA>

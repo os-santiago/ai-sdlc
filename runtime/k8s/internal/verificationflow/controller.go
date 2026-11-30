@@ -53,6 +53,10 @@ type DecisionError struct {
 	// Secret is set only for the "candidate-secret" refusal. It names the
 	// rule and path class, never the matched text or the path.
 	Secret secretscan.Finding
+	// Diagnostics are the failed runs' operator-only output excerpts, already
+	// sanitized again here. They are only logged (OperatorDiagnostics): never
+	// stored, bound into a proof or passed to a model or reviewer.
+	Diagnostics []RunDiagnostic
 }
 
 // SecretRefusal is the reason of a candidate that adds a credential.
@@ -410,28 +414,15 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 		}
 		stage = "results"
-		results := map[string][]repositorytests.Run{}
-		logs := map[string]string{}
-		for _, run := range repositorytests.RunNames() {
+		decision, logs, e := compareRuns(v, trees.Changes, func(run string) ([]repositorytests.Run, []byte, error) {
 			kind := repositorytests.LedgerKind(run)
 			if renew() != nil || fence() != nil {
-				return proof, ControllerError{stage}
+				return nil, nil, verification.ErrVerification
 			}
-			runs, raw, e := testRuns[kind].Collect(ctx, pods[kind])
-			if e != nil {
-				return proof, ControllerError{stage}
-			}
-			results[run], logs[kind] = runs, authority.Digest(raw)
-		}
-		stage = "comparison"
-		decision := repositorytests.Decide(v, repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0], Cross: results[repositorytests.RunCross][0],
-			Candidate: results[repositorytests.RunCandidate], Changes: trees.Changes})
-		if !decision.Passed {
-			// A refusal is recorded only under current authority.
-			if fence() != nil {
-				return proof, ControllerError{"authority"}
-			}
-			return proof, DecisionError{Reason: decision.Reason}
+			return testRuns[kind].Collect(ctx, pods[kind])
+		}, fence, func(next string) { stage = next })
+		if e != nil {
+			return proof, e
 		}
 		if fence() != nil {
 			return proof, ControllerError{"authority"}

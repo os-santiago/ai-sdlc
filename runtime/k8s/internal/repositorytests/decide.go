@@ -54,10 +54,16 @@ const (
 // A run of a manifest with analysis also carries, on its first result line
 // only, each analysis command's exit code in manifest order. The field is
 // omitted otherwise, so results without analysis are unchanged.
+//
+// A failed run (non-zero exit code) may also carry Diagnostic: a bounded,
+// sanitized excerpt of the command's output for operators only (see
+// MaxDiagnosticBytes). It is untrusted repository text and never evidence:
+// Decide ignores it.
 type Run struct {
-	ExitCode int               `json:"exitCode"`
-	Tests    map[string]string `json:"tests,omitempty"`
-	Analysis []int             `json:"analysis,omitempty"`
+	ExitCode   int               `json:"exitCode"`
+	Tests      map[string]string `json:"tests,omitempty"`
+	Analysis   []int             `json:"analysis,omitempty"`
+	Diagnostic string            `json:"diagnostic,omitempty"`
 }
 
 // ParseRun accepts exactly one bounded runner result; the exit code must be
@@ -68,6 +74,10 @@ func ParseRun(raw []byte) (Run, error) {
 	if len(raw) == 0 || len(raw) > MaxResultBytes || authority.DecodeStrict(raw, &r) != nil ||
 		json.Unmarshal(raw, &fields) != nil || fields["exitCode"] == nil || string(fields["exitCode"]) == "null" ||
 		r.ExitCode < 0 || r.ExitCode > 255 || len(r.Tests) > MaxTests || len(r.Analysis) > project.MaxAnalysisCommands {
+		return Run{}, ErrResult
+	}
+	// Only a failed run explains itself, within the diagnostic's shape.
+	if r.Diagnostic != "" && (r.ExitCode == 0 || !validDiagnostic(r.Diagnostic)) {
 		return Run{}, ErrResult
 	}
 	for _, code := range r.Analysis {

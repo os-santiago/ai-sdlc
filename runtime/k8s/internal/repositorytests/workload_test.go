@@ -167,7 +167,9 @@ func TestRunsShareSettingsAndTheCandidateRepeats(t *testing.T) {
 }
 
 // Digests of the pods rendered on main before analysis existed: a manifest
-// without analysis must render every run byte for byte as before.
+// without analysis must render every run byte for byte as before, except
+// the diagnose argument the baseline and candidate runners now get (never
+// the cross run's).
 func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 	want := map[string]string{
 		RunBaseline:  "7edc86efb09dcb3d7e892a609f8fe0c17e8c1a85e101ede22b87177f2c1452dd",
@@ -198,6 +200,14 @@ func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 			}
 			quota["ephemeral-storage"] = "1408Mi"
 		}
+		container := spec["containers"].([]any)[0].(map[string]any)
+		command := container["command"].([]any)
+		if diagnoses := len(command) == 8 && command[7] == DiagnoseArgument; diagnoses != Diagnoses(run) || diagnoses == (run == RunCross) {
+			t.Fatal(run, "diagnose argument", command)
+		}
+		if Diagnoses(run) {
+			container["command"] = command[:7]
+		}
 		raw, _ := json.Marshal(w)
 		if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want[run] {
 			t.Fatalf("%s pod changed: %s", run, got)
@@ -225,7 +235,7 @@ func TestPodsWithAnalysisAnalyzeBaselineAndCandidateOnly(t *testing.T) {
 		if analyzes {
 			extra = 2 * 90
 		}
-		if (len(command) == 8 && command[7] == AnalyzeArgument) != analyzes || (!analyzes && len(command) != 7) {
+		if (len(command) == 9 && command[7] == AnalyzeArgument && command[8] == DiagnoseArgument) != analyzes || (!analyzes && len(command) != 7) {
 			t.Fatal(run, "runner command", command)
 		}
 		if spec["activeDeadlineSeconds"] != float64(PullSeconds+ReadySeconds+Repetitions(run, p.Verification)*300+extra+MarginSeconds) ||

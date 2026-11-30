@@ -53,7 +53,169 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 ACCESS_MODES = ('ReadWriteOnce', 'ReadWriteMany')
 RECLAIM_ANNOTATION = 'ai-sdlc.io/original-reclaim-policy'
 RUNTIME_CLASS = 'ai-sdlc-offline'
+# project.selectsReactorProjects: Maven launchers by base name, the
+# separators a shell script splits on, and the quotes and backslashes it
+# removes without splitting (--pro'jects'=a is --projects=a).
+MAVEN_PROGRAMS = frozenset(('mvn', 'mvnw', 'mvnd', 'mvn.cmd', 'mvnw.cmd'))
+SELECTION_NAMES = frozenset(('pl', 'projects', 'rf', 'resume-from'))
+MAVEN_CONFIG = '.mvn/maven.config'
+REACTOR_SELECTION = ('verification.command or an analysis command selects Maven reactor projects (%r in %s; '
+                     '-pl/--projects or -rf/--resume-from, with one or two dashes), but the '
+                     'maven-dependencies task fills the cache per module, from the module directory, so offline Maven '
+                     'cannot read the other modules\' import BOMs. Run Maven on each module\'s POM instead, for example '
+                     '"mvn -o -f <module>/pom.xml test", or sh -c with one such command per module, and fill the cache '
+                     'for each of those modules.')
 HOSTNAME = 'kubernetes.io/hostname'
+
+
+def selection(words):
+    """project.firstSelection: the first word that is a reactor selection
+    option by its exact name (pl, projects, rf, resume-from), with one or two
+    dashes and an optional =value, or None."""
+    for w in words:
+        if w.startswith('-'):
+            name = (w[2:] if w.startswith('--') else w[1:]).split('=', 1)[0]
+            if name in SELECTION_NAMES:
+                return w
+    return None
+
+
+SHELL_PROGRAMS = frozenset(('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'))
+COMMAND_WRAPPERS = frozenset(('env', 'exec', 'command', 'time', 'nice', 'nohup', 'timeout'))
+ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
+SHELL_C_FLAG = re.compile(r'-[A-Za-z]*c[A-Za-z]*')
+
+
+def base(word):
+    return word.rsplit('/', 1)[-1]
+
+
+def shell_commands(script):
+    """project.shellCommands: a shell script's commands as word lists.
+    Unquoted whitespace separates words, unquoted operators end a command,
+    single quotes keep everything, double quotes keep all but a backslash
+    escape, a backslash elsewhere escapes the next character; quotes are
+    removed and adjacent parts concatenate."""
+    commands, current, word, in_word, quote, i = [], [], [], False, '', 0
+
+    def end_word():
+        nonlocal word, in_word
+        if in_word:
+            current.append(''.join(word))
+            word, in_word = [], False
+
+    while i < len(script):
+        c = script[i]
+        if quote == "'":
+            if c == "'":
+                quote = ''
+            else:
+                word.append(c)
+        elif quote == '"':
+            if c == '"':
+                quote = ''
+            elif c == '\\' and i + 1 < len(script):
+                i += 1
+                word.append(script[i])
+            else:
+                word.append(c)
+        elif c in '\'"':
+            quote, in_word = c, True
+        elif c == '\\':
+            if i + 1 < len(script):
+                i += 1
+                if script[i] != '\n':
+                    word.append(script[i])
+                    in_word = True
+        elif c in ' \t':
+            end_word()
+        elif c in ';&|()`\n\r':
+            end_word()
+            if current:
+                commands.append(current)
+                current = []
+        else:
+            word.append(c)
+            in_word = True
+        i += 1
+    end_word()
+    if current:
+        commands.append(current)
+    return commands
+
+
+def argv_commands(argv):
+    """project.argvCommands: the commands an argv runs. Arguments are words
+    as they are, except the script a shell runs with -c (also combined flags
+    such as -ec); the script's own arguments start another command."""
+    commands, current, shell, i = [], [], False, 0
+    while i < len(argv):
+        arg = argv[i]
+        if shell and SHELL_C_FLAG.fullmatch(arg) and i + 1 < len(argv):
+            commands.append(current + [arg])
+            commands += shell_commands(argv[i + 1])
+            current, shell = [], False
+            i += 2
+            continue
+        if not current or base(current[-1]) in COMMAND_WRAPPERS or ASSIGNMENT.match(current[-1]):
+            shell = shell or base(arg) in SHELL_PROGRAMS
+        current.append(arg)
+        i += 1
+    if current:
+        commands.append(current)
+    return commands
+
+
+def maven_launcher(words):
+    """project.mavenLauncher: the index of the Maven launcher a command runs
+    (its first word after assignments and the wrappers, with their options
+    and timeout's duration), or None, and the assignments before it."""
+    prefix, wrapper = [], ''
+    for i, word in enumerate(words):
+        if ASSIGNMENT.match(word):
+            prefix.append(word)
+        elif wrapper and word.startswith('-'):
+            continue
+        elif wrapper == 'timeout':
+            wrapper = 'timeout-duration'
+        elif base(word) in COMMAND_WRAPPERS:
+            wrapper = base(word)
+        else:
+            return (i, prefix) if base(word) in MAVEN_PROGRAMS else (None, [])
+    return None, []
+
+
+def refuse_reactor_selection(verification, maven_config=None):
+    """Refuse what project.selectsReactorProjects refuses, and also a
+    selection in the base revision's .mvn/maven.config, which Maven reads
+    from the root and the runtime cannot see when it validates a manifest."""
+    command = verification.get('command')
+    if not isinstance(command, list) or not command or any(not isinstance(a, str) for a in command):
+        raise ValueError('verification.command must list its arguments')
+    # Analysis commands run offline against the same cache.
+    analysis = verification.get('analysis') if isinstance(verification.get('analysis'), dict) else {}
+    commands = [command] + [c for c in analysis.get('commands') or [] if isinstance(c, list)]
+    maven = False
+    for argv in commands:
+        for words in argv_commands([a for a in argv if isinstance(a, str)]):
+            launcher, prefix = maven_launcher(words)
+            if launcher is None:
+                continue
+            maven = True
+            found = selection(words[launcher + 1:])
+            for w in prefix:
+                if not found and w.startswith('MAVEN_ARGS='):
+                    found = selection(w[len('MAVEN_ARGS='):].split())
+            if found:
+                raise ValueError(REACTOR_SELECTION % (found, 'the command'))
+    if not maven:
+        return
+    env = verification.get('env') if isinstance(verification.get('env'), dict) else {}
+    for where, text in (('MAVEN_ARGS', str(env.get('MAVEN_ARGS', ''))),
+                        (MAVEN_CONFIG, maven_config.decode('utf-8', 'replace') if maven_config else '')):
+        found = selection(text.split())
+        if found:
+            raise ValueError(REACTOR_SELECTION % (found, where))
 
 
 def dependencies(manifest):
@@ -69,6 +231,7 @@ def dependencies(manifest):
         raise ValueError('verification.dependencies.keyGlobs must list one to 32 globs')
     if not isinstance(section['cachePath'], str) or not section['cachePath'].startswith('/'):
         raise ValueError('verification.dependencies.cachePath must be absolute')
+    refuse_reactor_selection(verification)
     return verification, section
 
 
@@ -135,7 +298,11 @@ def claim_name(key):
 
 def revision_key(run, manifest, repository, revision):
     verification, section = dependencies(manifest)
-    return dependency_key(verification, section, key_files(run, repository, revision, section['keyGlobs']))
+    # Maven reads .mvn/maven.config from the root, so it is read with the key
+    # files (dependency_key hashes only the files keyGlobs match).
+    files = key_files(run, repository, revision, section['keyGlobs'] + [MAVEN_CONFIG])
+    refuse_reactor_selection(verification, files.get(MAVEN_CONFIG))
+    return dependency_key(verification, section, files)
 
 
 def work_claim(key, namespace, size, storage_class=None, access_mode='ReadWriteOnce'):

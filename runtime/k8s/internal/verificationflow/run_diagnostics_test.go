@@ -1,0 +1,128 @@
+package verificationflow
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+)
+
+func TestRunDiagnosticsKeepOnlyFailedRunsSanitizedAgain(t *testing.T) {
+	v := project.Verification{Env: map[string]string{"QUARKUS_DATASOURCE_PASSWORD": "superbad"}}
+	results := map[string][]repositorytests.Run{
+		repositorytests.RunBaseline: {{ExitCode: 1, Diagnostic: "[ERROR] Non-resolvable import POM\n[ERROR] login superbad"}},
+		// The cross run is never diagnosed: an excerpt on it is ignored.
+		repositorytests.RunCross:     {{ExitCode: 1, Diagnostic: "candidate-written cross output"}},
+		repositorytests.RunCandidate: {{ExitCode: 1, Diagnostic: "[ERROR] first"}, {ExitCode: 0, Diagnostic: "passing run"}, {ExitCode: 2, Diagnostic: "\x1b[2J[ERROR] third"}},
+	}
+	refusal := decisionRefusal("candidate-failed", v, results)
+	if refusal.Reason != "candidate-failed" {
+		t.Fatal("reason", refusal.Reason)
+	}
+	got := refusal.Diagnostics
+	want := []RunDiagnostic{
+		{Run: "baseline", Repetition: 1, ExitCode: 1, Text: "[ERROR] Non-resolvable import POM\n[ERROR] login [redacted]"},
+		{Run: "candidate", Repetition: 1, ExitCode: 1, Text: "[ERROR] first"},
+		{Run: "candidate", Repetition: 3, ExitCode: 2, Text: "[ERROR] third"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v", got)
+	}
+	// Bounded in count whatever the results hold.
+	many := map[string][]repositorytests.Run{repositorytests.RunCandidate: make([]repositorytests.Run, 20)}
+	for i := range many[repositorytests.RunCandidate] {
+		many[repositorytests.RunCandidate][i] = repositorytests.Run{ExitCode: 1, Diagnostic: "x"}
+	}
+	if len(runDiagnostics(v, many)) != maxRunDiagnostics {
+		t.Fatal("not bounded")
+	}
+}
+
+// The excerpt goes to the operator log line only: quoted on one line, never
+// in the refusal's error text or its bounded stage, which reach the database
+// and metrics.
+func TestOperatorDiagnosticsAreOneQuotedLinePerRunAndNothingElseCarriesThem(t *testing.T) {
+	err := fmt.Errorf("wrapped: %w", DecisionError{Reason: "baseline-failing", Diagnostics: []RunDiagnostic{
+		{Run: "baseline", Repetition: 1, ExitCode: 1, Text: "[ERROR] a \"quoted\" line\nverification reconciliation stopped safely: forged"},
+	}})
+	lines := OperatorDiagnostics(err)
+	if len(lines) != 1 || lines[0] != `run=baseline repetition=1 exitCode=1 output="[ERROR] a \"quoted\" line\nverification reconciliation stopped-safely: forged"` ||
+		strings.ContainsAny(lines[0], "\n\r") || strings.Contains(lines[0], "stopped safely") {
+		t.Fatalf("lines = %q", lines)
+	}
+	if strings.Contains(err.Error(), "ERROR") || DiagnosticStage(err) != "refused-baseline-failing" || RefusalDetail(err) != "" {
+		t.Fatal("the excerpt leaked outside the operator log line")
+	}
+	for _, other := range []error{nil, errors.New("x"), ControllerError{"results"}, DecisionError{Reason: SecretRefusal}} {
+		if len(OperatorDiagnostics(other)) != 0 {
+			t.Fatal("diagnostics without a run excerpt", other)
+		}
+	}
+}
+
+// The stop phrase is rewritten whatever its case and spacing (several spaces,
+// a tab or a newline between the words).
+func TestOperatorDiagnosticsRewriteEveryStopPhrase(t *testing.T) {
+	for _, text := range []string{"stopped  safely", "Stopped\tSafely", "stopped\nsafely", "x stopped safely y"} {
+		lines := OperatorDiagnostics(DecisionError{Reason: "baseline-failing", Diagnostics: []RunDiagnostic{{Run: "baseline", Repetition: 1, ExitCode: 1, Text: text}}})
+		if len(lines) != 1 || stopMarker.MatchString(lines[0]) || !strings.Contains(lines[0], "stopped-safely") {
+			t.Fatalf("%q -> %q", text, lines)
+		}
+	}
+}
+
+// The controller's results and comparison stages, driven with result lines
+// as the runner writes them and Collect parses them: a refusal carries the
+// baseline and candidate excerpts into the operator log lines, a refusal
+// without current authority or a collect failure carries none, and a pass
+// returns every run's result digest.
+func TestCompareRunsCarriesTheExcerptsIntoTheOperatorLog(t *testing.T) {
+	v := project.Verification{Repeat: 1, Env: map[string]string{"DB_PASSWORD": "superbad"}}
+	line := func(r repositorytests.Run) repositorytests.Run {
+		parsed, err := repositorytests.ParseRun(r.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	lines := map[string]repositorytests.Run{
+		repositorytests.RunBaseline:  line(repositorytests.Run{ExitCode: 1, Diagnostic: "[ERROR] Non-resolvable import POM\n[ERROR] login superbad"}),
+		repositorytests.RunCross:     line(repositorytests.Run{ExitCode: 1}),
+		repositorytests.RunCandidate: line(repositorytests.Run{ExitCode: 1, Diagnostic: "[ERROR] candidate"}),
+	}
+	collect := func(run string) ([]repositorytests.Run, []byte, error) {
+		return []repositorytests.Run{lines[run]}, lines[run].Encode(), nil
+	}
+	changes := []repositorytests.Change{{Path: "src/test/A.java"}}
+	v.TestGlobs = []string{"src/test/**"}
+	var stages []string
+	stage := func(s string) { stages = append(stages, s) }
+	_, _, err := compareRuns(v, changes, collect, func() error { return nil }, stage)
+	var refused DecisionError
+	if !errors.As(err, &refused) || refused.Reason == "" || strings.Join(stages, ",") != "results,comparison" {
+		t.Fatalf("refusal: %v, stages %v", err, stages)
+	}
+	got := OperatorDiagnostics(err)
+	want := []string{
+		`run=baseline repetition=1 exitCode=1 output="[ERROR] Non-resolvable import POM\n[ERROR] login [redacted]"`,
+		`run=candidate repetition=1 exitCode=1 output="[ERROR] candidate"`,
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("operator lines = %q", got)
+	}
+	if _, _, err := compareRuns(v, changes, collect, func() error { return errors.New("stale") }, stage); err != (ControllerError{"authority"}) || len(OperatorDiagnostics(err)) != 0 {
+		t.Fatal("a refusal without current authority", err)
+	}
+	lines[repositorytests.RunBaseline], lines[repositorytests.RunCandidate] = line(repositorytests.Run{ExitCode: 0}), line(repositorytests.Run{ExitCode: 0})
+	decision, logs, err := compareRuns(v, changes, collect, func() error { return nil }, stage)
+	if err != nil || !decision.Passed || len(logs) != 3 || logs["tests"] == "" || logs["baseline"] == "" || logs["candidate"] == "" {
+		t.Fatalf("pass: %+v %v %v", decision, logs, err)
+	}
+	failing := func(string) ([]repositorytests.Run, []byte, error) { return nil, nil, errors.New("transport") }
+	if _, _, err := compareRuns(v, changes, failing, func() error { return nil }, stage); err != (ControllerError{"results"}) {
+		t.Fatal("a collect failure", err)
+	}
+}
