@@ -193,10 +193,20 @@ func TestInstalledGeneratorToolsAreOfferedAndAdmitted(t *testing.T) {
 	}
 	httpServer := httptest.NewServer(mailbox)
 	t.Cleanup(httpServer.Close)
+	// Cleanups run in reverse: a failed assertion cancels the waiting call
+	// first, so closing the server does not wait out the tool window.
+	callCtx, cancelCall := context.WithCancel(context.Background())
+	t.Cleanup(cancelCall)
 	call := `{"tool":"build_test","target":"rest-villains","diff":"--- a/rest-villains/A\n+++ b/rest-villains/A\n@@ -1 +1 @@\n-a\n+b\n"}`
 	answered := make(chan int, 1)
 	go func() {
-		response, err := http.Post(httpServer.URL+"/v1/ai-sdlc/tools", "application/json", bytes.NewReader([]byte(call)))
+		request, err := http.NewRequestWithContext(callCtx, http.MethodPost, httpServer.URL+"/v1/ai-sdlc/tools", bytes.NewReader([]byte(call)))
+		if err != nil {
+			answered <- 0
+			return
+		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := http.DefaultClient.Do(request)
 		if err != nil {
 			answered <- 0
 			return
