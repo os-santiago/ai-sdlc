@@ -118,8 +118,14 @@ func TestSanitizeDiagnosticIsIdempotentAndBounded(t *testing.T) {
 func TestSecretLiteralsAreTheSecretNamedEnvValues(t *testing.T) {
 	got := SecretLiterals(map[string]string{"QUARKUS_DATASOURCE_PASSWORD": "superbad", "DB_PWD": "superbad-longer", "API_TOKEN": "abc",
 		"QUARKUS_DATASOURCE_USERNAME": "superbad-user", "CLIENT_SECRET": "s3cr3t-value", "DB_PASS": "pass-value", "SIGNING_KEY": "key-value",
-		"KEYSTORE_TYPE": "pkcs12-type", "PASSWORDLESS_LOGIN": "enabled-value", "TOKEN_ENABLED": "true", "DB_PASSWORD_RETRIES": "1234", "apikey": "lower-case-value"})
-	if strings.Join(got, ",") != "lower-case-value,superbad-longer,s3cr3t-value,pass-value,key-value,superbad" {
+		"KEYSTORE_TYPE": "pkcs12-type", "PASSWORDLESS_LOGIN": "enabled-value", "TOKEN_ENABLED": "true", "DB_PASSWORD_RETRIES": "123", "apikey": "lower-case-value",
+		// Separator-less names: the long words as a suffix, KEY and PASS not.
+		"PGPASSWORD": "pg-value", "MYSQLPASSWORD": "my-value", "CLIENTSECRET": "cs-value", "SIGNINGKEY": "sk-value",
+		"MONKEY": "monkey-value", "BYPASS": "bypass-value", "COMPASS_MODE": "compass-value",
+		// A long number can be a credential.
+		"DB_PASSWORD": "12345678"})
+	want := "lower-case-value,superbad-longer,s3cr3t-value,pass-value,key-value,12345678,cs-value,my-value,pg-value,sk-value,superbad"
+	if strings.Join(got, ",") != want {
 		t.Fatal(got)
 	}
 }

@@ -11,6 +11,14 @@ const Redacted = "[redacted]"
 
 func redactedAs(rule string) string { return "[redacted:" + rule + "]" }
 
+// assignedName is a credential word in an assigned name, and assignedValue
+// the value: quoted up to its closing quote (or the end of a cut line), or
+// unquoted to the end of the line.
+const (
+	assignedName  = `(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)`
+	assignedValue = `("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`
+)
+
 // credentialName matches the part of a name that says its value is a
 // credential.
 const credentialName = `(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)`
@@ -28,25 +36,34 @@ var (
 	// so test locations such as TokenServiceTest.shouldRefresh:42 do not
 	// match; after a quoted name ("password":"x", compact JSON) it needs
 	// none, and neither do '=', ':=' and '=>'.
-	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)[A-Za-z0-9_.-]*(?:["']\s*(?::=|=>|[:=])|\s*(?::=|=>|=|:\s))\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`)
-	// plainValue is a boolean or a number, which a flag such as
-	// token.enabled=true or tokens=3 assigns and which is not a credential.
-	plainValue = regexp.MustCompile(`(?i)^["']?(true|false|yes|no|on|off|null|[0-9]+)["']?$`)
+	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*` + assignedName + `[A-Za-z0-9_.-]*(?:["']\s*(?::=|=>|[:=])|\s*(?::=|=>|=|:\s))\s*)` + assignedValue)
+	// A bare ':' (password:x, quarkus.datasource.password:x) counts when the
+	// credential word ends the name, at its start or after '.', '_' or '-'
+	// (the leading boundary character is part of the match), or when the
+	// value is quoted (dbPassword:"x"). TokenServiceTest.shouldRefresh:42
+	// matches neither.
+	redactBareColon   = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*[._-])?` + assignedName + `:\s*)` + assignedValue)
+	redactQuotedColon = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*` + assignedName + `[A-Za-z0-9_.-]*:\s*)("[^"]*(?:"|$)|'[^']*(?:'|$))`)
+	// plainValue is a boolean or a short number (three digits at most), which
+	// a flag such as token.enabled=true or tokens=3 assigns; a longer number
+	// (password=12345678) can be a credential and is redacted.
+	plainValue = regexp.MustCompile(`(?i)^["']?(true|false|yes|no|on|off|null|[0-9]{1,3})["']?$`)
 	// placeholder is a value Redact already wrote, kept as it is so a second
 	// pass changes nothing.
 	placeholder = regexp.MustCompile(`^\[redacted(?::[a-z0-9-]+)?\]$`)
 	// HTTP authorization schemes followed by their credential.
 	redactScheme = regexp.MustCompile(`(?i)\b(bearer|basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	// An XML element named exactly as a credential, such as Maven's
-	// <password>x</password>: the text up to the next tag (or the end of a
-	// cut line). <tokenizer> and other names that only contain a word do not
-	// match.
-	redactElement = regexp.MustCompile(`(?i)(<(?:password|passwd|passphrase|token|secret|apiKey|api-key|accessKey|privateKey|credential|credentials)>)[^<]*`)
-	// A command-line option named exactly --password, --token or --secret
-	// (two dashes) and its value, such as --token "x y" (--password=x is an
+	// An XML element named as a credential, exactly or as the last '.' or
+	// '-' part of its name, such as Maven's <password>x</password> or
+	// <db.password>: the text up to the next tag (or the end of a cut line).
+	// <tokenizer> and other names that only contain a word do not match.
+	redactElement = regexp.MustCompile(`(?i)(<(?:[A-Za-z0-9_]+[.-])*(?:password|passwd|passphrase|token|secret|apiKey|api-key|accessKey|privateKey|credential|credentials)>)[^<]*`)
+	// A command-line option named --password, --token or --secret (two
+	// dashes), also as the last '.' or '-' part of its name (--db-password),
+	// and its value, such as --token "x y" (--password=x is an
 	// assignment). Short forms such as -p are ambiguous (Maven's -P, a port)
 	// and are left to the other rules.
-	redactOption = regexp.MustCompile(`(?i)(\s|^)(--(?:password|token|secret)\s+)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)`)
+	redactOption = regexp.MustCompile(`(?i)(\s|^)(--(?:[A-Za-z0-9]+[.-])*(?:password|token|secret)\s+)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)`)
 	// A URL: its user information is redacted by redactURL.
 	redactUserinfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)(\S*)`)
 	// Long runs that look like encoded key material or random tokens: base64
@@ -78,7 +95,9 @@ func Redact(line string) string {
 		return parts[1] + parts[2] + Redacted
 	})
 	line = redactScheme.ReplaceAllString(line, "${1}${2}"+Redacted)
-	line = redactAssignments(line)
+	for _, rule := range []*regexp.Regexp{redactAssignment, redactBareColon, redactQuotedColon} {
+		line = redactAssignments(line, rule)
+	}
 	return redactEncoded.ReplaceAllStringFunc(line, func(m string) string {
 		if encodedSecret(m) {
 			return Redacted
@@ -93,10 +112,10 @@ func Redact(line string) string {
 // another field (token.enabled=true password=x, tokens=3, failures=0), in
 // which case the rest of the line is scanned again, so a credential later on
 // the line still goes. password=1234 maple river goes whole.
-func redactAssignments(line string) string {
+func redactAssignments(line string, rule *regexp.Regexp) string {
 	var out strings.Builder
 	for line != "" {
-		m := redactAssignment.FindStringSubmatchIndex(line)
+		m := rule.FindStringSubmatchIndex(line)
 		if m == nil {
 			break
 		}

@@ -475,20 +475,26 @@ included:
 
 - The runner removes terminal escape sequences and keeps only printable
   ASCII. It then redacts:
-  - the values of the manifest's `env` variables with a `PASS`, `PASSWORD`,
-    `PWD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `KEY` or `APIKEY` name segment
-    (`DB_PASSWORD`, `SIGNING_KEY`, not `KEYSTORE_TYPE`), except booleans
-    and numbers. They are matched after the filtering, so values split by
+  - the values of the manifest's `env` variables whose name has a `PASS`,
+    `PASSWORD`, `PASSWD`, `PWD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `KEY` or
+    `APIKEY` segment (`DB_PASSWORD`, `SIGNING_KEY`), or ends in one of the
+    long words (`PGPASSWORD`, `CLIENTSECRET`, `SIGNINGKEY`). `KEYSTORE_TYPE`
+    and `MONKEY` do not match. Booleans and numbers of three digits or fewer
+    are skipped. Values are matched after the filtering, so values split by
     control bytes are caught. Values shorter than four bytes are not
     redacted, because they would match common words, so such a value printed
     on its own can appear in an excerpt;
   - credential-shaped values: the secret-scan vendor rules; assignments
-    (`PASSWORD=...`, `password: ...`, `"token": "..."`, `{"password":"..."}`, but not a test
+    (`PASSWORD=...`, `password: ...`, `password:x`,
+    `quarkus.datasource.password:x`, `dbPassword:"x"`, `"token": "..."`,
+    `{"password":"..."}`, but not a test
     location such as `TokenServiceTest.shouldRefresh:42`, and not a value
-    that is only a boolean or a number such as `token.enabled=true`;
-    `password=1234 maple river` goes whole); the XML elements
-    `<password>`, `<token>`, `<secret>` and similar exact names (not
-    `<tokenizer>`); the options `--password`, `--token` and `--secret`;
+    that is only a boolean or a number of three digits or fewer, such as
+    `token.enabled=true`; `password=12345678` and
+    `password=123 maple river` go whole); XML elements named `<password>`,
+    `<token>`, `<secret>` and similar, also as the last part of a dotted or
+    dashed name (`<db.password>`, not `<tokenizer>`); the options
+    `--password`, `--token` and `--secret`, also `--db-password`;
     authorization schemes (`Bearer ...`); URL user information (up to the
     last `@`, but not a path with an `@` after the host); and long encoded
     runs.

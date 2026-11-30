@@ -112,6 +112,7 @@ class DependencyKeyTests(unittest.TestCase):
             'quoted separator': ['sh', '-c', "mvn -o '-Dlabel=a;b' -pl a test"],
             'escaped separator': ['sh', '-c', 'mvn -o -Dlabel=a\\;b -pl a test'],
             'literal argv pipe': ['mvn', '-Dpattern=a|b', '--projects=rest-villains', 'test'],
+            'newline command': ['sh', '-c', 'mvn -o -f a/pom.xml test\nmvn -o -pl b test'],
             'second command': ['sh', '-c', 'mvn -o -f a/pom.xml test; mvn -o -pl b test'],
             'combined shell flag': ['bash', '-ec', 'mvn -o -pl a test'],
             'timeout duration': ['timeout', '600', 'mvn', '-o', '-pl', 'a', 'test'],
@@ -148,6 +149,7 @@ class DependencyKeyTests(unittest.TestCase):
                               'rm -rf before mvn': ['sh', '-c', 'rm -rf target && mvn -o -f a/pom.xml test'],
                               'launcher options': ['timeout', '--pl', '600', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
                               'maven as argument': ['sh', '-c', "printf '%s' mvn -pl; mvn -o -f a/pom.xml test"],
+                              'newline separates': ['sh', '-c', 'mvn -o -f a/pom.xml test\necho -pl done'],
                               'echo mvn': ['sh', '-c', 'echo mvn -pl a && mvn -o -f a/pom.xml test'],
                               'other tools': ['sh', '-c', 'date --rfc-3339=s; docker --platform x y; mvn -o test; cp -rf a b'],
                               'no maven': ['npm', 'test', '--', '-pl']}.items():

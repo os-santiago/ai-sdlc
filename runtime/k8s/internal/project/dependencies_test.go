@@ -2,6 +2,7 @@ package project
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -307,5 +308,18 @@ func TestPerModuleAndNonMavenCommandsWithACacheAreAccepted(t *testing.T) {
 	m.Verification.Command = []string{"npm", "test"}
 	if err := m.Validate(); err != nil {
 		t.Fatal("MAVEN_ARGS without a Maven command:", err)
+	}
+}
+
+// A newline ends a shell command. Manifest commands cannot hold one (control
+// characters are refused), but the tokenizer must still split on it, like
+// the installer's.
+func TestShellCommandsSplitOnNewlines(t *testing.T) {
+	got := shellCommands("mvn -o -f a/pom.xml test\necho -pl done\nmvn -o -pl b test")
+	if fmt.Sprint(got) != "[[mvn -o -f a/pom.xml test] [echo -pl done] [mvn -o -pl b test]]" {
+		t.Fatal(got)
+	}
+	if got := shellCommands("mvn -o \\\n-pl b"); fmt.Sprint(got) != "[[mvn -o -pl b]]" {
+		t.Fatal("an escaped newline continues the command:", got)
 	}
 }

@@ -270,11 +270,15 @@ func SanitizeDiagnostic(text string, literals []string) string {
 }
 
 // secretName matches env names whose values are credentials.
-var secretName = regexp.MustCompile(`(?i)(?:^|_)(?:pass|password|pwd|secret|token|credential|key|apikey)(?:_|$)`)
+// The long credential words also count as a name's suffix (PGPASSWORD,
+// CLIENTSECRET, SIGNINGKEY); the short ones (PASS, PWD, KEY) only as a whole
+// '_' segment, so KEYSTORE_TYPE or MONKEY_COUNT do not.
+var secretName = regexp.MustCompile(`(?i)(?:(?:^|_)(?:pass|password|passwd|pwd|secret|token|credential|key|apikey)(?:_|$)|(?:password|passwd|secret|token|credential|apikey|(?:signing|private|secret|access|api|encryption|master)key)$)`)
 
-// plainEnvValue is a boolean or a number: a flag such as TOKEN_ENABLED=true
-// or DB_PASSWORD_RETRIES=3, not a credential, and too common to redact.
-var plainEnvValue = regexp.MustCompile(`(?i)^(?:true|false|yes|no|on|off|[0-9]+)$`)
+// plainEnvValue is a boolean or a short number (three digits at most): a flag
+// such as TOKEN_ENABLED=true or DB_PASSWORD_RETRIES=3, not a credential, and
+// too common to redact. A longer number can be a credential.
+var plainEnvValue = regexp.MustCompile(`(?i)^(?:true|false|yes|no|on|off|[0-9]{1,3})$`)
 
 // SecretLiterals are the manifest env values to redact from a diagnostic:
 // those of variables with a secret-named segment (QUARKUS_DATASOURCE_PASSWORD,

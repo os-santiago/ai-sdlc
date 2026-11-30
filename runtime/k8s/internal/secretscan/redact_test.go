@@ -119,6 +119,41 @@ func TestRedactKeepsBuildTextAroundCredentialWords(t *testing.T) {
 	}
 }
 
+// A bare ':' after a name that ends in a credential word, or before a quoted
+// value, still redacts; longer numbers are credentials; dotted and dashed
+// element and option names ending in a credential word count.
+func TestRedactBareColonsLongNumbersAndQualifiedNames(t *testing.T) {
+	for line, want := range map[string]string{
+		"password:hunter9x":                      "password:[redacted]",
+		"quarkus.datasource.password:hunter9x":   "quarkus.datasource.password:[redacted]",
+		"db_token:hunter9x ok":                   "db_token:[redacted]",
+		`password:"amber meadow" next`:           `password:[redacted] next`,
+		`dbPassword:'hunter9x'`:                  `dbPassword:[redacted]`,
+		"password=12345678":                      "password=[redacted]",
+		"password=123 maple river":               "password=[redacted]",
+		"DB_PASSWORD=12345678":                   "DB_PASSWORD=[redacted]",
+		"<db.password>hunter9x</db.password>":    "<db.password>[redacted]</db.password>",
+		"<db-token>hunter9x</db-token>":          "<db-token>[redacted]</db-token>",
+		"login --db-password hunter9x --verbose": "login --db-password [redacted] --verbose",
+	} {
+		if got := Redact(line); got != want {
+			t.Fatalf("Redact(%q) = %q, want %q", line, got, want)
+		}
+	}
+	for _, line := range []string{
+		"[ERROR]   TokenServiceTest.shouldRefresh:42 expected: <200> but was: <401>",
+		"[ERROR] TokenServiceTest.shouldRefresh:L42",
+		"[ERROR] AuthServiceTest.getToken:L42 expected",
+		"[INFO] retries=3 password.length=12",
+		"<tokenizer>whitespace</tokenizer>",
+		"run --password-file x",
+	} {
+		if got := Redact(line); got != line {
+			t.Fatalf("over-redacted %q to %q", line, got)
+		}
+	}
+}
+
 // Build output stays readable: coordinates, paths, class names and test
 // counts are not credentials.
 func TestRedactKeepsOrdinaryBuildOutput(t *testing.T) {
