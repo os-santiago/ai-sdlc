@@ -99,9 +99,25 @@
              else ai_sdlc_tekton_dir.directory + '/repository' }}
         cache_directory: "{{ ai_sdlc_dependency_dir.directory }}"
         cache_empty: "{{ ai_sdlc_dependency_dir.empty }}"
+        cache_owner: "{{ ai_sdlc_dependency_cache_owner }}"
+        cache_group: "{{ ai_sdlc_dependency_cache_group }}"
       when:
         - not ansible_check_mode
         - ai_sdlc_dependency_cache_backup != '' or (ai_sdlc_dependency_cache_seed_from_tekton | bool and ai_sdlc_tekton_dir.directory is defined)
+
+    - name: Look for an interrupted restore
+      ansible.builtin.stat:
+        path: "{{ ai_sdlc_dependency_dir.directory }}/{{ ai_sdlc_cache_restore_marker }}"
+        follow: false
+      register: ai_sdlc_dependency_marker
+      when: not ansible_check_mode
+
+    - name: Refuse to seal a partly restored cache
+      ansible.builtin.assert:
+        that: not ai_sdlc_dependency_marker.stat.exists
+        fail_msg: "{{ ai_sdlc_dependency_claim.stdout }} holds a restore that did not finish; rerun with the backup to replace it."
+        quiet: true
+      when: not ansible_check_mode
 
     - name: Recheck the work claim content
       ansible.builtin.find:
@@ -122,8 +138,9 @@
         quiet: true
       when: not ansible_check_mode
 
+# Also when the sealed claim exists: seal then only finishes an interrupted
+# hand-over (restores the volume's reclaim policy) and checks the claim.
 - name: Seal the cache into the verifier namespace
-  when: ai_sdlc_dependency_sealed.stdout == ''
   block:
     - name: Run dependency_cache_install.py seal
       ansible.builtin.command:

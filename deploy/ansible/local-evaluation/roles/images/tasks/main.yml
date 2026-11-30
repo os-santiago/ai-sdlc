@@ -10,6 +10,22 @@
     path: "{{ ai_sdlc_images_lock }}"
   register: ai_sdlc_images_lock_stat
 
+- name: Check for the console image pin
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_images_dir }}/console-images.json"
+  register: ai_sdlc_images_console_stat
+
+# install_images.py refuses an existing directory, so an existing set that
+# lacks the console pin cannot be completed in place.
+- name: Refuse an image set without the console pin
+  ansible.builtin.assert:
+    that: ai_sdlc_images_console_stat.stat.exists or not ai_sdlc_images_include_console | bool
+    fail_msg: >-
+      {{ ai_sdlc_images_dir }} has an image lock but no console-images.json; set ai_sdlc_images_dir to a new
+      directory (or remove that one) and rerun.
+    quiet: true
+  when: ai_sdlc_images_lock_stat.stat.exists
+
 - name: Build the image lock
   when: not ai_sdlc_images_lock_stat.stat.exists
   block:
@@ -50,17 +66,48 @@
         fail_msg: "containers run {{ ai_sdlc_images_run }}: {{ ai_sdlc_images_run_state.stdout }}"
         quiet: true
 
+    # Written to a staging directory and moved into place when complete, so
+    # an interrupted run never leaves a directory install_images.py refuses.
+    - name: Check the staging directory
+      ansible.builtin.stat:
+        path: "{{ ai_sdlc_images_dir }}.partial"
+        follow: false
+      register: ai_sdlc_images_partial_stat
+
+    - name: Remove a staging directory left by an interrupted run
+      ansible.builtin.file:
+        path: "{{ ai_sdlc_images_dir }}.partial"
+        state: absent
+      when: ai_sdlc_images_partial_stat.stat.isdir | default(false) and not ai_sdlc_images_partial_stat.stat.islnk
+
+    - name: Check the image directory
+      ansible.builtin.stat:
+        path: "{{ ai_sdlc_images_dir }}"
+        follow: false
+      register: ai_sdlc_images_dir_stat
+
+    - name: Refuse an image directory without a lock
+      ansible.builtin.assert:
+        that: not ai_sdlc_images_dir_stat.stat.exists
+        fail_msg: "{{ ai_sdlc_images_dir }} exists without images.lock.json; remove it or choose another ai_sdlc_images_dir."
+        quiet: true
+
     - name: Prepare the image lock with install_images.py
       ansible.builtin.command:
         argv: >-
           {{ ['python3', 'tools/install_images.py', '--run', ai_sdlc_images_run, '--revision', ai_sdlc_revision,
-              '--output', ai_sdlc_images_dir]
+              '--output', ai_sdlc_images_dir + '.partial']
              + (['--include-console'] if ai_sdlc_images_include_console | bool else [])
              + (['--include-build'] if ai_sdlc_images_include_build | bool else [])
              + (['--include-release'] if ai_sdlc_images_include_release | bool else [])
              + (['--include-browser'] if ai_sdlc_images_include_browser | bool else []) }}
         chdir: "{{ ai_sdlc_run_dir }}"
-        creates: "{{ ai_sdlc_images_lock }}"
+      changed_when: true
+
+    - name: Publish the complete image set
+      ansible.builtin.command:
+        argv: [mv, --no-target-directory, --, "{{ ai_sdlc_images_dir }}.partial", "{{ ai_sdlc_images_dir }}"]
+      changed_when: true
 
 - name: Report the image lock
   ansible.builtin.debug:

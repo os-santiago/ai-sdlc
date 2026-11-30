@@ -66,7 +66,9 @@ def summarize(documents, cluster, network='kind', shared_path='/var/local/ai-sdl
         'nodes': nodes,
         'addresses': [a for n in nodes for a in n['addresses']],
         'shared_source': found.pop() if found else None,
-        'all_kind_addresses': sorted({a for n in described for a in n['addresses']}),
+        # On every network: pruning may cover any subnet, and a node of
+        # another cluster may sit on another network.
+        'all_kind_addresses': sorted({a for d in documents for a in describe(d, '', shared_path)['addresses']}),
         'stopped_nodes': sorted(n['name'] for n in described if not n['running']),
     }
 

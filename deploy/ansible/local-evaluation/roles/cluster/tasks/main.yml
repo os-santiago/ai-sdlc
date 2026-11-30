@@ -45,14 +45,17 @@
 
     - name: Start ./install.sh local under the cluster lock
       ansible.builtin.shell:
+        # The PID file is written only once the lock is held, so a refused
+        # run never replaces the running installer's PID.
         cmd: >-
-          echo $$ > {{ ai_sdlc_install_pid_file | quote }};
           exec flock --nonblock --conflict-exit-code 75 {{ (ai_sdlc_state_dir + '/ansible-install.lock') | quote }}
+          sh -c 'echo $$ > "$1"; shift; exec "$@"' sh {{ ai_sdlc_install_pid_file | quote }}
           {{ ai_sdlc_install_argv | map('quote') | join(' ') }} > {{ ai_sdlc_install_log_file | quote }} 2>&1
         chdir: "{{ ai_sdlc_run_dir }}"
       environment:
         KIND_EXPERIMENTAL_PROVIDER: "{{ ai_sdlc_provider }}"
         PATH: "{{ ai_sdlc_environment.PATH }}"
+        XDG_STATE_HOME: "{{ ai_sdlc_environment.XDG_STATE_HOME }}"
       async: "{{ ai_sdlc_install_timeout_minutes | int * 60 }}"
       poll: 0
       register: ai_sdlc_install_job

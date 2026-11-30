@@ -32,22 +32,37 @@
     cache_source: "{{ ai_sdlc_tekton_cache_backup }}"
     cache_directory: "{{ ai_sdlc_tekton_dir.directory }}"
     cache_empty: "{{ ai_sdlc_tekton_dir.empty }}"
+    cache_owner: "{{ ai_sdlc_tekton_cache_owner }}"
+    cache_group: "{{ ai_sdlc_tekton_cache_group }}"
   when: ai_sdlc_tekton_cache_backup != ''
 
 - name: Fill the Tekton cache through the reviewed pipeline
-  ansible.builtin.command:
-    argv: >-
-      {{ ['python3', 'tools/tekton_ci_run.py', 'maven-dependencies', '--cluster', ai_sdlc_cluster,
-          '--project', ai_sdlc_tekton_project, '--repository', ai_sdlc_tekton_repository,
-          '--wait', ai_sdlc_tekton_fill_wait_seconds | string]
-         + (['--maven-mirror-url', ai_sdlc_tekton_maven_mirror_url] if ai_sdlc_tekton_maven_mirror_url else []) }}
-    chdir: "{{ ai_sdlc_run_dir }}"
-  environment: "{{ ai_sdlc_environment }}"
-  changed_when: true
   when:
     - ai_sdlc_tekton_cache_backup == ''
     - ai_sdlc_tekton_cache_fill | bool
     - ai_sdlc_tekton_dir.empty
+  block:
+    - name: Require the catalog and its modules
+      ansible.builtin.assert:
+        that:
+          - ai_sdlc_tekton_project != ''
+          - ai_sdlc_tekton_fill_modules is sequence and ai_sdlc_tekton_fill_modules is not string
+          - ai_sdlc_tekton_fill_modules | length > 0
+        fail_msg: Set ai_sdlc_tekton_project and ai_sdlc_tekton_fill_modules (catalog modules, for example [rest-villains]).
+        quiet: true
+
+    # The catalog has no root module; maven-dependencies fills per module.
+    - name: Run maven-dependencies per module
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', 'tools/tekton_ci_run.py', 'maven-dependencies', '--cluster', ai_sdlc_cluster,
+              '--project', ai_sdlc_tekton_project, '--repository', ai_sdlc_tekton_repository,
+              '--module', item, '--wait', ai_sdlc_tekton_fill_wait_seconds | string]
+             + (['--maven-mirror-url', ai_sdlc_tekton_maven_mirror_url] if ai_sdlc_tekton_maven_mirror_url else []) }}
+        chdir: "{{ ai_sdlc_run_dir }}"
+      environment: "{{ ai_sdlc_environment }}"
+      changed_when: true
+      loop: "{{ ai_sdlc_tekton_fill_modules }}"
 
 - name: Report the Tekton cache
   ansible.builtin.debug:

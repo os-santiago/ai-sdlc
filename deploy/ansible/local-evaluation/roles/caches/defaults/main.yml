@@ -1,9 +1,15 @@
 ---
 # Namespace of the Tekton cache and of the dependency work claim.
 ai_sdlc_cache_namespace: ai-sdlc-ci
-# Owner the Tekton and verifier pods write and read the caches as.
-ai_sdlc_cache_owner: "1000"
-ai_sdlc_cache_group: "1000"
+# Owners of restored files: the Tekton Maven steps run as 65532, the
+# verification pods that read the sealed dependency cache as 1000.
+ai_sdlc_tekton_cache_owner: "65532"
+ai_sdlc_tekton_cache_group: "65532"
+ai_sdlc_dependency_cache_owner: "1000"
+ai_sdlc_dependency_cache_group: "1000"
+# Hidden file present while a restore runs; a cache that still holds it is
+# restored again and never sealed.
+ai_sdlc_cache_restore_marker: .ai-sdlc-restore-incomplete
 # Copy a backup even into a non-empty cache directory.
 ai_sdlc_cache_restore_force: false
 # How long to wait for a claim to bind.
@@ -17,8 +23,10 @@ ai_sdlc_tekton_cache_repository: ""
 # repository/); restored when the claim directory is empty.
 ai_sdlc_tekton_cache_backup: ""
 # Without a backup, fill the empty cache with tekton_ci_run.py
-# maven-dependencies (needs ai_sdlc_tekton_project).
+# maven-dependencies, once per catalog module in ai_sdlc_tekton_fill_modules
+# (needs ai_sdlc_tekton_project).
 ai_sdlc_tekton_cache_fill: false
+ai_sdlc_tekton_fill_modules: []
 # Tekton CI catalog, relative to the checkout.
 ai_sdlc_tekton_project: ""
 ai_sdlc_tekton_maven_mirror_url: ""

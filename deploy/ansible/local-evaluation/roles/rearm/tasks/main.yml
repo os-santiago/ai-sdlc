@@ -9,10 +9,13 @@
   ansible.builtin.assert:
     that:
       - ai_sdlc_rearm_repository is match('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+      - ai_sdlc_rearm_issues is sequence and ai_sdlc_rearm_issues is not string and ai_sdlc_rearm_issues is not mapping
       - ai_sdlc_rearm_issues | length > 0
       - ai_sdlc_rearm_issues | map('string') | select('match', '^[0-9]+$') | list | length == ai_sdlc_rearm_issues | length
       - ai_sdlc_rearm_label | length > 0
-    fail_msg: Set ai_sdlc_rearm_repository (owner/name), ai_sdlc_rearm_issues (numbers) and ai_sdlc_rearm_label.
+    fail_msg: >-
+      Set ai_sdlc_rearm_repository (owner/name), ai_sdlc_rearm_issues as a list of numbers
+      (-e '{"ai_sdlc_rearm_issues": [14]}', not ai_sdlc_rearm_issues=14) and ai_sdlc_rearm_label.
     quiet: true
 
 # The existing gh session is the credential; its output is never shown.
@@ -34,9 +37,7 @@
   ansible.builtin.command:
     argv: [gh, issue, edit, "{{ item }}", -R, "{{ ai_sdlc_rearm_repository }}", --remove-label, "{{ ai_sdlc_rearm_label }}"]
   loop: "{{ ai_sdlc_rearm_issues | map('string') | list }}"
-  register: ai_sdlc_rearm_removed
-  changed_when: ai_sdlc_rearm_removed.rc == 0
-  failed_when: false
+  changed_when: true
 
 - name: Let intake observe the removal
   ansible.builtin.pause:

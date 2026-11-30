@@ -1,11 +1,12 @@
 ---
-# Copy cache_source/. into cache_directory and hand the files to the pods'
-# user. The directory is writable by pods, so this runs as root against
-# content it must not trust: an existing entry is never written through
-# (a forced restore first deletes the content without following links, and
-# cp replaces rather than opens any entry it meets), and chown changes links
-# themselves, never their targets. A non-empty directory is left as is
-# unless ai_sdlc_cache_restore_force is set.
+# Copy cache_source/. into cache_directory and hand the files to
+# cache_owner:cache_group (the user of the pods that write the cache).
+# The directory is writable by pods, so this runs as root against content it
+# must not trust: an existing entry is never written through (a replacement
+# first deletes the content without following links, and cp replaces rather
+# than opens any entry it meets), and chown changes links themselves, never
+# their targets. A non-empty directory is left as is unless forced, or
+# unless an earlier restore stopped half way (its marker is still there).
 - name: Check the cache source
   ansible.builtin.stat:
     path: "{{ cache_source }}"
@@ -20,19 +21,38 @@
     fail_msg: "{{ cache_source }} is not a directory."
     quiet: true
 
+- name: Look for an interrupted restore
+  ansible.builtin.stat:
+    path: "{{ cache_directory }}/{{ ai_sdlc_cache_restore_marker }}"
+    follow: false
+  register: ai_sdlc_cache_marker_stat
+
+- name: Record the restore decision
+  ansible.builtin.set_fact:
+    ai_sdlc_cache_replace: "{{ cache_empty or ai_sdlc_cache_restore_force | bool or ai_sdlc_cache_marker_stat.stat.exists }}"
+
 - name: Leave a filled cache as is
   ansible.builtin.debug:
     msg: "{{ cache_directory }} is not empty; left as is (set ai_sdlc_cache_restore_force=true to replace it)."
-  when: not cache_empty and not ai_sdlc_cache_restore_force | bool
+  when: not ai_sdlc_cache_replace | bool
 
 - name: Replace the cache content
-  when: cache_empty or ai_sdlc_cache_restore_force | bool
+  when: ai_sdlc_cache_replace | bool
   block:
     - name: Delete the existing content without following links
       ansible.builtin.command:
         argv: [find, "{{ cache_directory }}", -xdev, -mindepth, "1", -delete]
       changed_when: true
       when: not cache_empty
+
+    # Present until the copy and chown finish, so a partial copy is never
+    # taken for a filled cache.
+    - name: Mark the restore as incomplete
+      ansible.builtin.copy:
+        content: "restore in progress\n"
+        dest: "{{ cache_directory }}/{{ ai_sdlc_cache_restore_marker }}"
+        mode: "0644"
+        follow: false
 
     - name: Copy the cache
       ansible.builtin.command:
@@ -41,5 +61,10 @@
 
     - name: Hand the cache to the pods' user
       ansible.builtin.command:
-        argv: [chown, -R, -P, -h, "{{ ai_sdlc_cache_owner }}:{{ ai_sdlc_cache_group }}", --, "{{ cache_directory }}"]
+        argv: [chown, -R, -P, -h, "{{ cache_owner }}:{{ cache_group }}", --, "{{ cache_directory }}"]
       changed_when: true
+
+    - name: Mark the restore as complete
+      ansible.builtin.file:
+        path: "{{ cache_directory }}/{{ ai_sdlc_cache_restore_marker }}"
+        state: absent

@@ -8,6 +8,7 @@ cluster, a systemd unit or GitHub.
 Run from the repository root:
     python3 -m unittest discover -s deploy/ansible/local-evaluation/tests -v
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -100,7 +101,9 @@ class PlaybookGuards(unittest.TestCase):
         values = {'ai_sdlc_cluster': CLUSTER, 'ai_sdlc_provider': 'podman', 'ai_sdlc_source_dir': str(self.source),
                   'ai_sdlc_work_dir': str(self.tmp / 'work'), 'ai_sdlc_maas_config': str(self.maas),
                   'ai_sdlc_tool_paths': {'kind': str(self.bin / 'kind'), 'kubectl': str(self.bin / 'kubectl')},
-                  'ai_sdlc_cache_owner': str(os.getuid()), 'ai_sdlc_cache_group': str(os.getgid()),
+                  'ai_sdlc_tekton_cache_owner': str(os.getuid()), 'ai_sdlc_tekton_cache_group': str(os.getgid()),
+                  'ai_sdlc_dependency_cache_owner': str(os.getuid()),
+                  'ai_sdlc_dependency_cache_group': str(os.getgid()),
                   'ai_sdlc_install_flags': {'repository': REPOSITORY}}
         values.update(variables)
         (self.tmp / 'vars.json').write_text(json.dumps(values))
@@ -185,6 +188,15 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('cluster.yml', 'a component is a symbolic link', **self.recreate())
         self.assertTrue((real_root / CLUSTER / 'shared').is_dir())
 
+    def test_recreate_refuses_before_deleting_anything(self):
+        for key in ('n1', 'n2'):
+            self.scenario['containers'][key]['Mounts'] = []
+        self.shared.rmdir()
+        self.shared.write_text('not a directory')
+        self.assert_failed('cluster.yml', 'is not an installer-owned directory', **self.recreate())
+        self.assertEqual(self.called('kind', 'delete'), [])
+        self.assertTrue(self.shared.is_file())
+
     def test_recreate_deletes_on_one_file_system_and_reinstalls(self):
         (self.shared / 'old-volume').mkdir()
         self.assertEqual(self.run_playbook('cluster.yml', **self.recreate()), 0, self.output[-3000:])
@@ -200,14 +212,13 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_nothing_deleted()
 
     def test_second_installer_is_refused_by_the_lock(self):
-        lock = self.state / 'ansible-install.lock'
-        holder = subprocess.Popen(['flock', str(lock), 'sleep', '60'])
-        self.addCleanup(holder.kill)
-        for _ in range(50):
-            if subprocess.run(['flock', '-n', str(lock), 'true']).returncode != 0:
-                break
-        self.assert_failed('cluster.yml', 'Another installer holds')
+        # Held by this process (flock(1) and fcntl.flock share the lock).
+        with open(self.state / 'ansible-install.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_failed('cluster.yml', 'Another installer holds')
         self.assertFalse(self.install_log.exists())
+        # A refused run never writes the PID file the running installer owns.
+        self.assertFalse((self.tmp / 'work/install.pid').exists())
 
     # -- allowlist -----------------------------------------------------------
 
@@ -288,6 +299,23 @@ class PlaybookGuards(unittest.TestCase):
         self.assertFalse((path / 'file').is_symlink())
         self.assertEqual((path / 'dir/inner').read_text(), 'cache')
 
+    def test_an_interrupted_restore_is_redone(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        (path / 'partial').write_text('half')
+        (path / '.ai-sdlc-restore-incomplete').write_text('restore in progress\n')
+        backup = self.backup({'repository/org/a.jar': 'jar'})
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup)), 0, self.output[-3000:])
+        self.assertEqual(sorted(p.name for p in path.iterdir()), ['repository'])
+
+    def test_a_partly_restored_dependency_cache_is_never_sealed(self):
+        path = self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')
+        (path / 'org').mkdir()
+        (path / '.ai-sdlc-restore-incomplete').write_text('restore in progress\n')
+        self.assert_failed('caches.yml', 'holds a restore that did not finish', ai_sdlc_tekton_cache=False,
+                           ai_sdlc_dependency_cache=True, ai_sdlc_dependency_cache_manifest='m.json',
+                           ai_sdlc_dependency_cache_source=str(self.tmp), ai_sdlc_dependency_cache_revision='b' * 40)
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'seal'), [])
+
     def test_an_empty_dependency_cache_is_never_sealed(self):
         self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')
         self.assert_failed('caches.yml', DEPS_CLAIM + ' is empty', ai_sdlc_tekton_cache=False, ai_sdlc_dependency_cache=True,
@@ -302,7 +330,9 @@ class PlaybookGuards(unittest.TestCase):
                                            ai_sdlc_dependency_cache_manifest='m.json',
                                            ai_sdlc_dependency_cache_source=str(self.tmp),
                                            ai_sdlc_dependency_cache_revision='b' * 40), 0, self.output[-3000:])
-        self.assertEqual([c for c in self.called('python3') if c['argv'][1] in ('prepare', 'seal')], [])
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'prepare'), [])
+        # seal still runs: it finishes an interrupted hand-over of the sealed claim.
+        self.assertEqual(len(self.called('python3', 'tools/dependency_cache_install.py', 'seal')), 1)
 
     # -- rearm and site ----------------------------------------------------
 
@@ -310,6 +340,11 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('rearm.yml', 'run with -e ai_sdlc_rearm=true to opt in',
                            ai_sdlc_rearm_repository='example/app', ai_sdlc_rearm_issues=[1])
         self.assertEqual(self.called('gh'), [])
+
+    def test_rearm_refuses_issues_given_as_a_string(self):
+        self.assert_failed('rearm.yml', 'as a list of numbers', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                           ai_sdlc_rearm_issues='14')
+        self.assertEqual(self.called('gh', 'issue'), [])
 
     def test_rearm_hides_the_session_and_relabels_in_order(self):
         # Verbose output prints command output unless no_log hides it.

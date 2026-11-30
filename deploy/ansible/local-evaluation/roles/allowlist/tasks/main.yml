@@ -60,8 +60,9 @@
       if ai_sdlc_allowlist_discover | bool and ai_sdlc_allowlist_nodes.stopped_nodes | length > 0 else '' }}
 
 # The service reads allowedClients at start. Restart after a change, and also
-# when the unit is not active or started before the configuration's last
-# change, so a restart that failed earlier is retried.
+# when the unit is not active or did not start after the configuration's last
+# change, so a restart that failed earlier is retried. systemd reports whole
+# seconds, so a start in the same second as the change counts as before it.
 - name: Restart the model service when needed
   when: ai_sdlc_maas_restart | bool
   block:
@@ -85,7 +86,7 @@
              or 'ActiveState=active' not in ai_sdlc_maas_unit_state.stdout_lines
              or (ai_sdlc_maas_unit_state.stdout_lines | select('match', '^ActiveEnterTimestamp=@[0-9]+$')
                  | map('regex_replace', '^ActiveEnterTimestamp=@', '') | map('int') | first | default(0))
-                < (ai_sdlc_maas_config_stat.stat.mtime | default(0) | int) }}
+                <= (ai_sdlc_maas_config_stat.stat.mtime | default(0) | int) }}
 
     - name: Restart the model service
       ansible.builtin.command:

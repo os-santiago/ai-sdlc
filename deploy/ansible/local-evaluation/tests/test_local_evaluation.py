@@ -95,6 +95,8 @@ class KindNodes(unittest.TestCase):
     def test_other_networks_are_ignored(self):
         result = kind_nodes.summarize([inspect('a-control-plane', 'a', '172.18.0.2', network='podman')], 'a')
         self.assertEqual(result['addresses'], [])
+        # Still protected from pruning.
+        self.assertEqual(result['all_kind_addresses'], ['172.18.0.2'])
 
     def test_refuses_a_partial_shared_mount(self):
         with self.assertRaises(ValueError):

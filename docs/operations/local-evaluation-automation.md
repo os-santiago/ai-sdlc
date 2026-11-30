@@ -35,6 +35,7 @@ Install Ansible if needed, for example in a virtual environment:
 ```bash
 python3 -m venv /var/tmp/ansible-venv
 /var/tmp/ansible-venv/bin/pip install -r deploy/ansible/local-evaluation/requirements.txt
+source /var/tmp/ansible-venv/bin/activate
 ```
 
 Run the playbooks from the playbook directory, so its `ansible.cfg` applies.
@@ -88,8 +89,10 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_allowlist_prune`, `ai_sdlc_allowlist_prune_network` | `false`, empty | Prune addresses inside this CIDR that no kind node (of any cluster), keep entry, network gateway or new address uses. Needs discovery (`ai_sdlc_allowlist_discover`, the default) |
 | `ai_sdlc_install_stop_on_failure` | `false` | When the playbook fails while the installer still runs, terminate it instead of only reporting its PID |
 | `ai_sdlc_cache_restore_force` | `false` | Replace a non-empty cache directory with the backup |
+| `ai_sdlc_tekton_cache_owner`, `ai_sdlc_dependency_cache_owner` (and `_group`) | `65532`, `1000` | Owners of restored files: the Tekton Maven steps' user, the verification pods' user |
+| `ai_sdlc_tekton_fill_modules` | `[]` | Catalog modules `maven-dependencies` fills, one run each |
 | `ai_sdlc_tekton_cache_backup` | empty | Copy of the Tekton cache, restored into an empty cache directory |
-| `ai_sdlc_tekton_cache_fill`, `ai_sdlc_tekton_project` | `false`, empty | Without a backup, fill the cache with `tekton_ci_run.py maven-dependencies` and this catalog |
+| `ai_sdlc_tekton_cache_fill`, `ai_sdlc_tekton_project` | `false`, empty | Without a backup, fill the cache with `tekton_ci_run.py maven-dependencies` and this catalog, once per module in `ai_sdlc_tekton_fill_modules` |
 | `ai_sdlc_dependency_cache` | `false` | Prepare, restore and seal `deps-<key>` |
 | `ai_sdlc_dependency_cache_manifest`, `ai_sdlc_dependency_cache_source` | empty | Project manifest and a local clone of the project |
 | `ai_sdlc_dependency_cache_revision` | `origin/main` of the clone | Base revision of the key |
@@ -132,13 +135,22 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   bound to another claim is refused.
 - **Restoring.** Cache directories are writable by pods, and the restore runs
   as root, so it never writes through what it finds there:
-  - a non-empty directory is left as is unless forced;
+  - a non-empty directory is left as is unless forced, or unless a marker
+    file shows that an earlier restore stopped half way; a dependency cache
+    with that marker is never sealed;
   - a forced restore first deletes the content without following links;
   - `cp` replaces entries instead of opening them;
   - `chown` changes links themselves, never their targets.
-- **Sealing.** The dependency cache is sealed only when it is not empty, and
-  a sealed cache is left as is. A seal that stopped after the hand-over
+- **Sealing.** The dependency cache is sealed only when it is not empty. A
+  sealed cache is never prepared or restored again, but `seal` still runs to
+  finish an interrupted hand-over. A seal that stopped after the hand-over
   started is resumed with `seal`, never prepared again.
+- **Image locks.** `install_images.py` writes to `<images dir>.partial`,
+  which is moved into place when complete. An existing set without the
+  console pin, when the console is requested, is refused.
+- **State root.** The installer and the tools get `XDG_STATE_HOME` from
+  `ai_sdlc_state_root`, which must end in `/ai-sdlc`, so the playbooks and the
+  installer read the same ownership record and kubeconfig.
 - **Allowlist.** The module changes only `allowedClients`. It replaces the
   file with Ansible's `atomic_move`, which keeps the mode, owner and SELinux
   context, then syncs the directory. POSIX ACLs on the file are not carried
