@@ -47,11 +47,39 @@ In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); l
   (`#226 generating 10 min · p90 6 min`, only once three runs of that stage
   are visible); and degradation bursts. Click a work item to open it, or a
   burst to zoom to it. Four items show by default; *show all* expands.
+- **Agent and automation**: a strip under the tiles splits the flow's work
+  into *generative* steps (the AI agent: model calls of generation and
+  review, and the captured model output) and *automated* steps (pre-built,
+  deterministic automation: intake, admission, planning, pods, verification
+  runs, Tekton tool and CI runs, publication, external review rounds and
+  replies, merge, cleanup), so the agent's share is visible at a glance:
+  `28% of working time generative`, then `72 model calls, 29 min 23 s · 118
+  automated steps, 1 h 14 min incl. 9 Tekton builds`, and a two-part bar
+  (solid for generative, hatched for automated) with the same sentence as
+  its text alternative. The detail panel shows the same line and bar for one
+  work item. Generative time is the model calls' latency; a generator call's
+  latency runs from the previous hand-off, so the Tekton tool runs of the
+  same attempt are subtracted from it. Automated time is the rest of the time
+  any stage was working (claim to end, queue waits excluded, overlapping
+  stages counted once). Steps count finished events (`progressed`,
+  `completed`, `failed`, `stopped-safely`).
+  [flow-console-work.png](flow-console-work.png) shows it on events derived
+  from a read-only export of a live evaluation journal (public fork
+  `os-santiago/quarkus-super-heroes`, 2026-11-30: 9 Tekton tool runs, one
+  expired external review round), with issue #2's panel open;
+  [flow-console-work-es.png](flow-console-work-es.png) shows the same data in
+  Spanish with the *Generative* filter and the live events.
+- **Work filter**: *All work*, *Automated* (⚙) or *Generative* (✦) next to
+  the status filter, or `?work=automated|generative` in a link. It filters
+  the detail panel's events and the live events; on the timeline,
+  *Generative* dims the stages without model work and *Automated* hides the
+  model-call ticks. Every row in the detail panel and the live events starts
+  with the ✦ or ⚙ glyph, named for screen readers and on hover.
 - **The blocked tile names what blocks**, for example `1 publication
   quarantined · 1 needs clarification · 1 lease lapsed`.
 - **Work now**: a strip above the timeline counts the work items currently
-  queued, generating, verifying, reviewing, publishing, merging and blocked
-  or quarantined. Click a cell to show only those lanes; click it again to
+  queued, generating, verifying, reviewing, publishing, repairing an external
+  review, merging and blocked or quarantined. Click a cell to show only those lanes; click it again to
   clear the filter.
 - **Trends**: sparklines in the tiles over the visible window (24 buckets):
   model call latency p50 and p90, stops and refusals per hour, and
@@ -77,7 +105,16 @@ In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); l
   degradations (a failed or uncertain model call, a cleanup retry), blocks and
   quarantine. Markers closer than about 15 px merge into one badge with a
   count; its tooltip lists each of them.
-- **Model calls** as ticks along the generation and review bars.
+- **Model calls** (generative) as ticks along the bottom edge of the
+  generation and review bars, and **Tekton tool runs** (automated, a
+  `maven-build-test` run the generator asked for) as short spans along the
+  top edge of the generation bar, from the run's start to its end.
+- **External review rounds** as their own stage (cyan, initial E) on the
+  lane of the published candidate they repair: from the round's planning to
+  its push (completed), expiry or stop (stopped safely), or blocked once its
+  deadline passed. The child generation, its verification, review and
+  republication appear as the next attempt's bars; replies and resolutions
+  are steps of the round.
 - **Issue closed after merge**: after each merge, up to the first accepted
   admission or new work item, the server-labelled `issue-closed` and
   `after-issue-closed` admission steps and the intake revisions leading to
@@ -155,29 +192,39 @@ In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); l
   reachable yet and that it is waiting for the database.
 
 The view is shareable: `?range=<hours>`, `?status=inflight|delivered|failed|blocked`,
-`?issue=<text>`, `?sort=problems`, `?lang=es|en`, `?theme=light|dark`, `?now=queued|execution|verification|review|publication|merge|blocked`, `?feed=1` and `?open=<owner>/<repository>%23<issue>` set the initial
+`?issue=<text>`, `?sort=problems`, `?lang=es|en`, `?theme=light|dark`, `?now=queued|execution|verification|review|publication|external-review|merge|blocked`, `?work=automated|generative`, `?feed=1` and `?open=<owner>/<repository>%23<issue>` set the initial
 window, filters and detail panel.
 
-## Event contract: `ai-sdlc.flow-event/v1`
+## Event contract: `ai-sdlc.flow-event/v2`
 
 The console consumes and serves events in one bounded format, defined by
 [`spec/flow-event.schema.json`](../../spec/flow-event.schema.json) and enforced
-by `runtime/k8s/internal/flowevent`:
+by `runtime/k8s/internal/flowevent`. Version 2 adds the required `work`
+field, the `external-review` stage and the attributes `round`,
+`childAttempt` and `reply`. Because v1 rejected unknown fields, stages and
+attributes, these additions are a new version rather than optional v1
+fields. A recorded v1 line (no `work`, v1 stages and attributes only) still
+decodes: it is returned as the same fact, with the same id, in v2 form, with
+`work` derived from its stage and step. The committed battery fixture is such
+a v1 recording; the derived fixtures are v2. The snapshot document is
+`ai-sdlc.flow-snapshot/v2` because it carries v2 events; its own fields are
+unchanged.
 
 | Field | Meaning |
 |---|---|
-| `version` | Always `ai-sdlc.flow-event/v1`. |
+| `version` | Always `ai-sdlc.flow-event/v2` when served; a fixture may also hold `ai-sdlc.flow-event/v1` lines. |
 | `id` | 24 hex characters derived from the journal identity of the fact (table, key, kind). The same fact always has the same id, so consumers de-duplicate by id. |
 | `time` | When the fact happened (RFC 3339, UTC), not when it was observed. |
-| `component` | The component that owns `stage`: `intake`, `admission-controller`, `orchestrator`, `worker`, `verifier` (verification and review) or `release-manager` (publication and merge). |
+| `component` | The component that owns `stage`: `intake`, `admission-controller`, `orchestrator`, `worker`, `verifier` (verification and review) or `release-manager` (publication, external review and merge). |
 | `repository`, `issue` | The issue the work belongs to; `issue` or `workItem` is always present. |
 | `workItem`, `attempt` | The work item UUID and attempt number, when the stage has one. |
-| `stage` | `intake`, `admission`, `planning`, `execution`, `verification`, `review`, `publication` or `merge`. |
-| `step` | A bounded name inside the stage: an effect kind (`config`, `pod`, `tests`, `pull-request`, ...), `model-call`, `queued`, `claim`, `verdict`, `stop`, `cleanup`, `lease`. |
+| `stage` | `intake`, `admission`, `planning`, `execution`, `verification`, `review`, `publication`, `external-review` or `merge`. |
+| `step` | A bounded name inside the stage: an effect kind (`config`, `pod`, `tests`, `pull-request`, ...), `model-call`, `tool-call`, `queued`, `claim`, `verdict`, `stop`, `cleanup`, `lease`, and for external review `round`, `child`, `reply`, `resolve`. |
 | `kind` | `started`, `progressed`, `completed`, `failed` (a verdict against the work), `stopped-safely` (stopped without a verdict), `waiting`, `retried`, `quarantined`, `degraded` or `blocked`. |
-| `diagnostic` | A bounded name (`^[a-z0-9][a-z0-9.-]{0,79}$`), for example `worker-exit-22`, `comparison-failed`, `stale-wait`, `model-status-503`, `cleanup-uncertain`, `unresolved-effect`, `lease-lapsed`. |
+| `work` | `generative` or `automated`, a pure function of `stage` and `step`: `generative` exactly for `execution`/`model-call`, `review`/`model-call` and `execution`/`candidate` (the captured model output), `automated` for every other event. An external review round's child generation is an execution attempt, so its model calls are `execution`/`model-call`. A consumer can recompute it; an event whose `work` disagrees is rejected. |
+| `diagnostic` | A bounded name (`^[a-z0-9][a-z0-9.-]{0,79}$`), for example `worker-exit-22`, `comparison-failed`, `stale-wait`, `model-status-503`, `cleanup-uncertain`, `unresolved-effect`, `lease-lapsed`, `tool-error`, `reply-uncertain`. |
 | `durationMs`, `latencyMs` | Duration of the stage or step, and latency of a model call, when known. |
-| `attributes` | At most eight values from a closed key set (`phase`, `exitCode`, `reason`, `decision`, `risk`, `status`, `changes`, `modelCalls`, `sequence`, `inputBytes`, `outputBytes`, `responseStatus`, `cleanup`, `cleanupAttempts`, `generation`, `previousAttempt`, `waitedMs`, `effects`, `source`, `effect`), each a short name or number. |
+| `attributes` | At most eight values from a closed key set (`phase`, `exitCode`, `reason`, `decision`, `risk`, `status`, `changes`, `modelCalls`, `sequence`, `inputBytes`, `outputBytes`, `responseStatus`, `cleanup`, `cleanupAttempts`, `generation`, `previousAttempt`, `waitedMs`, `effects`, `source`, `effect`, `round`, `childAttempt`, `reply`), each a short name or number. |
 
 An event never carries source code, diffs, prompts, model output, issue text,
 review text, tokens, digests, Kubernetes object names or credentials. Unknown
@@ -207,6 +254,9 @@ ids it has not published before.
 | `review_runs`, `review_effects`, `review_model_calls` | the same for review (`request-changes` is a verdict), with reviewer model call latency |
 | `publication_requests`, `publication_effects`, `published_records` | publication, with `quarantined` (`unresolved-effect`) when a failed publication has an effect that was neither acknowledged nor sealed as not sent: the same condition that blocks the release manager. An effect of a failed publication that was resolved more than 120 s after its claim ended was resolved by [reconciliation](publication-reconciliation.md). It is shown as `progressed`, step `reconciled`, diagnostic `completed` or `not-sent`, with attributes `effect` and `reason`. A reconciliation that keeps the quarantine changes no row, so it stays the `quarantined` event. |
 | `merge_requests`, `merge_effects` | merge, with the same quarantine rule, and step `reconciled` (attribute `effect=merge`) for an effect resolved by [merge reconciliation](merge-reconciliation.md) more than 120 s after its claim ended |
+| `tool_calls` (through `execution_models`) | each finished generator tool run (a catalog Tekton pipeline the generator requested): execution `progressed`, step `tool-call`, with its run time as `durationMs` and attributes `sequence` and `status` (`passed`, `failed`, `error`, `abandoned`). Failed builds or tests are a result the generator reads, not a stage failure; an `error` or `abandoned` run is also `degraded` (`tool-error`, `tool-abandoned`). A started run has no event until it finishes. The journal keeps no tool kind, target module or test counts (the run summary is stored by digest only), so none are shown; today `maven-build-test` is the only offered tool |
+| `external_review_rounds`, `external_repair_executions` | external review `started` (step `round`, attribute `round`) when a round is planned; `progressed` (step `child`, attribute `childAttempt`) when the orchestrator derives its child generation; `completed` when pushed, `stopped-safely` (`expired`, `stopped`) or `blocked` (`deadline-passed`) for a round still planned past its deadline, with attribute `status`. On the lane and attempt of the published candidate the round repairs |
+| `external_review_replies` | external review `progressed` (step `reply`, attributes `reply` = `addressed` or `not-applicable`, `reason` = its code, `round` when addressed by a round) for each sent reply and (step `resolve`) each resolved thread, `degraded` (`reply-uncertain`, `resolve-uncertain`) for an unknown outcome; an intent has no event yet. Thread, comment and reply body are never read |
 
 The journal records state, not a log, so a few timings are derived:
 
@@ -237,8 +287,8 @@ The console accepts only `GET` and `HEAD`:
 |---|---|
 | `/` | The embedded UI (HTML, CSS and vanilla JavaScript; no external requests). |
 | `/events` | Server-Sent Events. First a replay of the most recent history (up to 5,000 events, `-replay` to change it), then a `ready` event with the cursor, then live events. Events travel in `flows` messages: a JSON array of up to 250 `{cursor, event}` elements (the snapshot's element shape), whose SSE `id` is the cursor of its last element. Browsers dispatch every SSE message as a separate task, so batching keeps a 20,000-event replay under a second; a reconnecting client sends `Last-Event-ID` (or `?since=<cursor>`) and receives only later events. A `gap` event says events after the cursor were already evicted (also on a live stream that fell behind), and the page then keeps a warning that its view is incomplete; `status` events report the source state. Each write batch has a 10-second deadline, so a client that stops reading frees its slot. A resumed stream replays its backlog in batches of at most 1,000 events. At most 32 concurrent streams; a refused page reconnects with a growing delay from its last cursor. |
-| `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v1`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
-| `/api/contract` | The contract version, stages and kinds. |
+| `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
+| `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys and the `generative` stage/step pairs; every other event is automated. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -260,8 +310,9 @@ as HTML.
   inbox, and it holds no `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `CREATE`
   privilege.
 - **Forced row security.** Journal tables force row security per role.
-  Migration `0039_flow_console_reader.sql` adds one `SELECT`-only policy for
-  the console role on each such table it reads; tables without row security
+  Migrations `0039_flow_console_reader.sql` and
+  `0047_flow_console_work_reader.sql` (tool calls and external review) add
+  one `SELECT`-only policy for the console role on each such table it reads; tables without row security
   need only the column grant. A policy grants nothing by itself.
 - **Why columns and policies, not views.** The upgrade fence and the initial
   installation inspection accept a closed inventory of ordinary tables only
@@ -387,7 +438,7 @@ privileges granted by the same grantor (the bootstrap owner, who ran the
 migrator), so no column grant remains. Check with
 `SELECT count(*) FROM information_schema.column_privileges WHERE grantee='aisdlc_flow_console'`
 (expect 0). Leave the role and the
-migration 0039 policies in place (migrations are not reverted): the policies
+migration 0039 and 0047 policies in place (migrations are not reverted): the policies
 admit nothing to a role that cannot log in and holds no grants.
 
 ## Reach it
@@ -528,6 +579,11 @@ verification looked like a 6-second step (see
   a policy freeze) are not journal rows and are not shown as events.
 - Repair, build, provenance, promotion and deployment stages are not derived
   yet; their journals can be added to the contract as new stages.
+- Tool runs show state and run time only: the tool kind, its target module
+  and test or failure counts are not journaled (the summary is kept by
+  digest). An external review round shows its replies, but not its item
+  count, because the round's items are sanitized review text that the
+  console never reads.
 - Generator model call latency is an interval between hand-offs (see above).
 - The console has no authentication of its own; rely on port-forward or an
   authenticating proxy admitted by `console.accessFrom`.
@@ -568,6 +624,18 @@ ready.
   configuration upgrade fence admits a source catalog without it and the
   upgrade's own migrator Job applies it. Every bridge that admits a fixed
   historical catalog is unchanged.
+- **Migration `0047_flow_console_work_reader.sql`** adds only the console's
+  `SELECT` policies on `tool_calls`, `external_review_rounds`,
+  `external_review_replies` and `external_repair_executions`, and is listed in
+  `store.RelaxationMigrations` like 0039. Role provisioning grants the new
+  timeline columns (states, round numbers, lineage identifiers, times; never
+  digests, object names, review items, thread or comment IDs or payloads).
+  A console reading a database whose roles were provisioned before these
+  grants skips those journals, shows every other stage and says so in the
+  source badge (`journal-partial`: *tool and external review journals not
+  granted yet*) until the migrator runs again.
+- **Event contract v2**: events and snapshots now carry
+  `ai-sdlc.flow-event/v2`; v1 fixtures still replay.
 - **Role provisioning** accepts the optional `flow-console` credential; with
   it absent nothing changes for existing installations.
 - **Upgrade order**: a console image that reads new columns reports the

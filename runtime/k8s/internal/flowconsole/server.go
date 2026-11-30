@@ -16,8 +16,33 @@ import (
 //go:embed ui/*
 var uiFS embed.FS
 
-// SnapshotVersion identifies the JSON snapshot document.
-const SnapshotVersion = "ai-sdlc.flow-snapshot/v1"
+// SnapshotVersion identifies the JSON snapshot document. Version 2 carries
+// ai-sdlc.flow-event/v2 events; the document's own fields are unchanged.
+const SnapshotVersion = "ai-sdlc.flow-snapshot/v2"
+
+// ContractDocument is the body of /api/contract: the event contract version,
+// its closed vocabularies and how work is classified.
+type ContractDocument struct {
+	Version string `json:"version"`
+	// Accepts lists the event versions a recorded fixture may use; older
+	// versions are classified on read.
+	Accepts    []string `json:"accepts"`
+	Stages     []string `json:"stages"`
+	Kinds      []string `json:"kinds"`
+	Work       []string `json:"work"`
+	Attributes []string `json:"attributes"`
+	// Generative lists the stage/step pairs classified generative; every
+	// other event is automated.
+	Generative []string `json:"generative"`
+}
+
+// Contract returns the /api/contract document.
+func Contract() ContractDocument {
+	return ContractDocument{Version: flowevent.Version, Accepts: []string{flowevent.Version, flowevent.LegacyVersion}, Stages: flowevent.Stages,
+		Kinds: []string{flowevent.KindStarted, flowevent.KindProgressed, flowevent.KindCompleted, flowevent.KindFailed, flowevent.KindStoppedSafely,
+			flowevent.KindWaiting, flowevent.KindRetried, flowevent.KindQuarantined, flowevent.KindDegraded, flowevent.KindBlocked},
+		Work: []string{flowevent.WorkGenerative, flowevent.WorkAutomated}, Attributes: flowevent.AttributeKeys(), Generative: flowevent.GenerativeSteps()}
+}
 
 // Server serves the read-only console. It accepts only GET and HEAD.
 type Server struct {
@@ -105,9 +130,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/snapshot", s.snapshot)
 	mux.HandleFunc("/api/contract", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"version": flowevent.Version, "stages": flowevent.Stages,
-			"kinds": []string{flowevent.KindStarted, flowevent.KindProgressed, flowevent.KindCompleted, flowevent.KindFailed, flowevent.KindStoppedSafely,
-				flowevent.KindWaiting, flowevent.KindRetried, flowevent.KindQuarantined, flowevent.KindDegraded, flowevent.KindBlocked}})
+		json.NewEncoder(w).Encode(Contract())
 	})
 	mux.Handle("/", files)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -41,8 +41,13 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 	}
 	c.Hub.Forget(j.ObservedAt.Add(-c.Window-time.Hour), current)
 	problem := ""
-	if j.Truncated {
+	switch {
+	case j.Truncated:
 		problem = "window-truncated"
+	case j.Partial:
+		// The tool call or external review journal is not granted yet (roles
+		// provisioned by an earlier release): every other stage is shown.
+		problem = "journal-partial"
 	}
 	c.Hub.SetStatus(Status{Source: "journal", Healthy: true, Problem: problem, ObservedAt: j.ObservedAt, Truncated: j.Truncated, Window: c.Window.String()})
 	return added, nil

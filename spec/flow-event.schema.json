@@ -1,14 +1,20 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/os-santiago/ai-sdlc/spec/flow-event.schema.json",
-  "title": "ai-sdlc.flow-event/v1",
-  "description": "One bounded, derived observation of the autonomous flow for the read-only flow console (docs/operations/flow-console.md). It never carries source code, prompts, model output, issue text, tokens or credentials. runtime/k8s/internal/flowevent enforces the same contract, including that component owns stage.",
+  "title": "ai-sdlc.flow-event/v2",
+  "description": "One bounded, derived observation of the autonomous flow for the read-only flow console (docs/operations/flow-console.md). It never carries source code, prompts, model output, issue or review text, tokens or credentials. runtime/k8s/internal/flowevent enforces the same contract, including that component owns stage. Version 2 adds work (the classification of stage and step), the external-review stage and the attributes round, childAttempt and reply. Recorded ai-sdlc.flow-event/v1 lines (no work, v1 stages and attributes) stay valid recordings, classified on read.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "id", "time", "component", "stage", "kind"],
   "anyOf": [{"required": ["issue"]}, {"required": ["workItem"]}],
+  "allOf": [
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v2"}}}, "then": {"required": ["work"]}},
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v1"}}}, "then": {"not": {"required": ["work"]}, "properties": {"stage": {"not": {"const": "external-review"}}, "attributes": {"propertyNames": {"not": {"enum": ["round", "childAttempt", "reply"]}}}}}},
+    {"if": {"required": ["work"], "properties": {"work": {"const": "generative"}}}, "then": {"$ref": "#/$defs/generativeStep"}},
+    {"if": {"required": ["work"], "properties": {"work": {"const": "automated"}}}, "then": {"not": {"$ref": "#/$defs/generativeStep"}}}
+  ],
   "properties": {
-    "version": {"const": "ai-sdlc.flow-event/v1"},
+    "version": {"enum": ["ai-sdlc.flow-event/v2", "ai-sdlc.flow-event/v1"]},
     "id": {"type": "string", "pattern": "^[a-f0-9]{24}$", "description": "Stable id derived from the journal identity of the fact; consumers de-duplicate by id."},
     "time": {"type": "string", "format": "date-time", "description": "When the fact happened (RFC 3339, UTC)."},
     "component": {"enum": ["intake", "admission-controller", "orchestrator", "worker", "verifier", "release-manager"]},
@@ -16,20 +22,25 @@
     "issue": {"type": "integer", "minimum": 1, "maximum": 1073741824},
     "workItem": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
     "attempt": {"type": "integer", "minimum": 1, "maximum": 1000},
-    "stage": {"enum": ["intake", "admission", "planning", "execution", "verification", "review", "publication", "merge"]},
+    "stage": {"enum": ["intake", "admission", "planning", "execution", "verification", "review", "publication", "external-review", "merge"]},
     "step": {"$ref": "#/$defs/name"},
     "kind": {"enum": ["started", "progressed", "completed", "failed", "stopped-safely", "waiting", "retried", "quarantined", "degraded", "blocked"]},
+    "work": {"enum": ["generative", "automated"], "description": "generative: a model call of generation or review, or the captured model output (execution/candidate); automated: every other step, done by pre-built deterministic automation."},
     "diagnostic": {"$ref": "#/$defs/name"},
     "durationMs": {"type": "integer", "minimum": 1, "maximum": 604800000},
     "latencyMs": {"type": "integer", "minimum": 1, "maximum": 604800000},
     "attributes": {
       "type": "object",
       "maxProperties": 8,
-      "propertyNames": {"enum": ["phase", "exitCode", "reason", "decision", "risk", "status", "changes", "modelCalls", "sequence", "inputBytes", "outputBytes", "responseStatus", "cleanup", "cleanupAttempts", "generation", "previousAttempt", "waitedMs", "effects", "source", "effect"]},
+      "propertyNames": {"enum": ["phase", "exitCode", "reason", "decision", "risk", "status", "changes", "modelCalls", "sequence", "inputBytes", "outputBytes", "responseStatus", "cleanup", "cleanupAttempts", "generation", "previousAttempt", "waitedMs", "effects", "source", "effect", "round", "childAttempt", "reply"]},
       "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"}
     }
   },
   "$defs": {
-    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,79}$"}
+    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,79}$"},
+    "generativeStep": {"required": ["step"], "anyOf": [
+      {"properties": {"stage": {"enum": ["execution", "review"]}, "step": {"const": "model-call"}}},
+      {"properties": {"stage": {"const": "execution"}, "step": {"const": "candidate"}}}
+    ]}
   }
 }

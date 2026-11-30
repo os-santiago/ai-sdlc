@@ -35,6 +35,13 @@
   <div class="tile"><div class="tile-label" data-i18n="tile.latency"></div><div class="tile-row"><div class="tile-value" id="t-latency">–</div><svg class="spark" id="s-latency" role="img"></svg></div><div class="tile-note" id="t-latency-note"></div></div>
 </section>
 
+<section class="work" aria-labelledby="work-title">
+  <h2 id="work-title"><span data-i18n="work.title"></span> <span class="work-share" id="work-share">–</span></h2>
+  <div class="work-split" id="work-split"></div>
+  <p class="work-sentence" id="work-sentence"></p>
+  <p class="work-key"><span class="work-glyph generative" aria-hidden="true">✦</span> <span data-i18n="work.key.generative"></span> <span class="work-glyph automated" aria-hidden="true">⚙</span> <span data-i18n="work.key.automated"></span></p>
+</section>
+
 <details class="trend-table" id="trend-table">
   <summary data-i18n="trend.summary"></summary>
   <table>
@@ -50,6 +57,11 @@
     <button type="button" data-status="delivered" aria-pressed="false" data-i18n="f.delivered"></button>
     <button type="button" data-status="failed" aria-pressed="false" data-i18n="f.failed"></button>
     <button type="button" data-status="blocked" aria-pressed="false" data-i18n="f.blocked"></button>
+  </div>
+  <div class="seg" role="group" data-i18n-aria-label="work.filter" id="work-filter">
+    <button type="button" data-work="all" aria-pressed="true" data-i18n="w.all"></button>
+    <button type="button" data-work="automated" aria-pressed="false"><span class="work-glyph automated" aria-hidden="true">⚙</span> <span data-i18n="w.automated"></span></button>
+    <button type="button" data-work="generative" aria-pressed="false"><span class="work-glyph generative" aria-hidden="true">✦</span> <span data-i18n="w.generative"></span></button>
   </div>
   <label class="field"><span data-i18n="component"></span>
     <select id="component-filter">

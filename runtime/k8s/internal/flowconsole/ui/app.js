@@ -1,5 +1,5 @@
 // AI-SDLC flow console: vanilla JS, no dependencies. It consumes
-// ai-sdlc.flow-event/v1 events from /events (Server-Sent Events) and draws one
+// ai-sdlc.flow-event/v2 events from /events (Server-Sent Events) and draws one
 // swimlane per issue with ordered stage bars. All event text is inserted with
 // textContent or SVG text nodes, never as HTML.
 //
@@ -9,17 +9,24 @@
 // or quarantined, and failed, stopped, blocked and quarantined bars carry an
 // end badge with their own glyph. Markers sit on their own row above the bars
 // and cluster into a counted badge when they would overlap.
+//
+// Work class: every event says whether it is generative (a model call of
+// generation or review, or the captured model output) or automated (the
+// pre-built, deterministic automation around the agent). Lists mark it with
+// a glyph and a text label, bars draw model calls as ticks along the bottom
+// edge and Tekton tool runs as ticks along the top edge, and the work strip
+// above the filters totals both, overall and per work item.
 (function () {
   'use strict';
 
-  const STAGES = ['intake', 'admission', 'planning', 'execution', 'verification', 'review', 'publication', 'merge'];
-  const STAGE_INITIAL = { intake: 'I', admission: 'A', planning: 'P', execution: 'G', verification: 'V', review: 'R', publication: 'P', merge: 'M' };
+  const STAGES = ['intake', 'admission', 'planning', 'execution', 'verification', 'review', 'publication', 'external-review', 'merge'];
+  const STAGE_INITIAL = { intake: 'I', admission: 'A', planning: 'P', execution: 'G', verification: 'V', review: 'R', publication: 'P', 'external-review': 'E', merge: 'M' };
   // Categorical hues validated for the dark surface, in the palette's
   // CVD-safe adjacent order and assigned in flow order.
   // Light steps are the same hues stepped for the light surface.
   const STAGE_COLORS = {
-    dark: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#d95926', review: '#199e70', publication: '#c98500', merge: '#d55181' },
-    light: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#eb6834', review: '#1baf7a', publication: '#eda100', merge: '#e87ba4' },
+    dark: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#d95926', review: '#199e70', publication: '#c98500', 'external-review': '#2fa5b5', merge: '#d55181' },
+    light: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#eb6834', review: '#1baf7a', publication: '#eda100', 'external-review': '#33b5c6', merge: '#e87ba4' },
   };
   const STAGE_COLOR = Object.assign({}, STAGE_COLORS.dark);
 
@@ -50,6 +57,14 @@
     return a;
   }
   const INSTANT = { intake: true, planning: true };
+  // Work classes of the contract, and their list glyphs (always shown with a
+  // text label: the class is never told by colour alone).
+  const WORK = ['generative', 'automated'];
+  const WORK_GLYPH = { generative: '✦', automated: '⚙' };
+  const workOf = (e) => (e.work === 'generative' ? 'generative' : 'automated');
+  const workMatches = (e) => state.filter.work === 'all' || workOf(e) === state.filter.work;
+  const FINISHED = { progressed: true, completed: true, failed: true, 'stopped-safely': true };
+  const isToolRun = (e) => e.stage === 'execution' && e.step === 'tool-call' && e.kind === 'progressed';
   const MARKER_PRIORITY = { quarantined: 5, blocked: 4, degraded: 3, stale: 2, retried: 1 };
   const NS = 'http://www.w3.org/2000/svg';
 
@@ -62,7 +77,7 @@
     view: null,            // [t0, t1] in ms
     follow: true,
     sort: 'recent',
-    filter: { status: 'all', component: '', issue: '', current: '' },
+    filter: { status: 'all', component: '', issue: '', current: '', work: 'all' },
     feedOpen: false,
     replaying: true,       // receiving the initial replay: render once at "ready"
     focusIndex: -1,
@@ -70,7 +85,7 @@
   };
 
   const $ = (id) => document.getElementById(id);
-  // Shareable view: ?range=<hours>&status=<status>&issue=<text>&open=<lane key>&sort=problems
+  // Shareable view: ?range=<hours>&status=<status>&issue=<text>&open=<lane key>&sort=problems&work=<generative|automated>
   const params = new URLSearchParams(location.search);
   const chart = $('chart'), axis = $('axis'), labels = $('labels'), lanesBox = $('lanes'), tooltip = $('tooltip');
   const css = getComputedStyle(document.documentElement);
@@ -218,11 +233,13 @@
     for (const e of lane.events) {
       const attempt = e.attempt || 0;
       attempts = Math.max(attempts, attempt);
-      const key = (STAGES.indexOf(e.stage) < 3 ? 'pre' : (e.workItem + '/' + attempt)) + '/' + e.stage + (e.stage === 'admission' || e.stage === 'intake' ? '/' + e.id : e.stage === 'planning' ? '/' + (e.workItem || '') : '');
+      // External review: one segment per round; replies outside a round
+      // (round 0) form a short segment of their own.
+      const key = (STAGES.indexOf(e.stage) < 3 ? 'pre' : (e.workItem + '/' + attempt)) + '/' + e.stage + (e.stage === 'admission' || e.stage === 'intake' ? '/' + e.id : e.stage === 'planning' ? '/' + (e.workItem || '') : e.stage === 'external-review' ? '/' + ((e.attributes && e.attributes.round) || '0') : '');
       let s = segments.get(key);
       if (!s) {
         s = { stage: e.stage, attempt, workItem: e.workItem, first: e.t, queued: null, start: null, end: null, outcome: null, diagnostic: '',
-          events: [], calls: [], effects: 0, stale: null, blocked: null, quarantined: null, degraded: [], lastAt: e.t };
+          events: [], calls: [], tools: [], effects: 0, stale: null, blocked: null, quarantined: null, degraded: [], lastAt: e.t };
         segments.set(key, s);
       }
       s.events.push(e);
@@ -233,7 +250,7 @@
           break;
         case 'started': if (s.start === null) s.start = e.t; break;
         case 'progressed':
-          if (e.step === 'model-call') s.calls.push(e); else s.effects++;
+          if (e.step === 'model-call') s.calls.push(e); else if (isToolRun(e)) s.tools.push(e); else s.effects++;
           if (s.start === null) s.start = e.t - (e.durationMs || e.latencyMs || 0);
           break;
         case 'completed': case 'failed': case 'stopped-safely':
@@ -252,6 +269,8 @@
       if (s.start === null) s.start = s.end !== null ? s.end : (s.blocked ? s.queued : null);
       if (s.end !== null && s.start > s.end) s.start = s.end;
       s.open = s.end === null && !INSTANT[s.stage];
+      // Replies outside any round have no round start or end: a finished step.
+      if (s.stage === 'external-review' && s.end === null && !s.blocked && !s.events.some((e) => e.step === 'round')) { s.end = s.lastAt; s.outcome = 'completed'; }
       if (s.quarantined) { s.outcome = 'quarantined'; s.diagnostic = s.diagnostic || s.quarantined.diagnostic || ''; }
       else if (s.end === null) {
         if (s.blocked) { s.outcome = 'blocked'; s.diagnostic = s.blocked.diagnostic || ''; }
@@ -294,7 +313,92 @@
     lane.delivery = merged ? merged.end - lane.first : null;
     lane.stopped = list.filter((s) => !s.postDelivery && !afterStop(s) && (s.outcome === 'failed' || s.outcome === 'stopped-safely')).length;
     lane.hasOpen = list.some((s) => s.open);
+    lane.work = workSplit(lane.events, list);
     lane.dirty = false;
+  }
+
+  // Generative versus automated work of a set of events and their stage
+  // segments. Generative time is the model calls' latency; a generator call's
+  // latency runs from the previous hand-off, so it includes the Tekton tool
+  // runs the executor did in between, which are subtracted per attempt.
+  // Automated time is the rest of the time any stage was working (the union
+  // of claim-to-end intervals, queue waits excluded).
+  function workSplit(events, segments) {
+    const out = { calls: 0, genMs: 0, steps: 0, autoMs: 0, tools: 0, activeMs: 0 };
+    const generator = new Map();
+    for (const e of events) {
+      if (workOf(e) === 'generative') {
+        if (e.step !== 'model-call' || e.kind !== 'progressed') continue;
+        out.calls++;
+        if (e.stage === 'execution') {
+          const k = e.workItem + '/' + (e.attempt || 0), g = generator.get(k) || { calls: 0, tools: 0 };
+          g.calls += e.latencyMs || 0; generator.set(k, g);
+        } else out.genMs += e.latencyMs || 0;
+      } else if (FINISHED[e.kind]) {
+        out.steps++;
+        if (isToolRun(e)) {
+          out.tools++;
+          const k = e.workItem + '/' + (e.attempt || 0), g = generator.get(k) || { calls: 0, tools: 0 };
+          g.tools += e.durationMs || 0; generator.set(k, g);
+        }
+      }
+    }
+    for (const g of generator.values()) out.genMs += Math.max(0, g.calls - g.tools);
+    const spans = segments.filter((s) => !INSTANT[s.stage] && s.start !== null).map((s) => [s.start, s.drawEnd]).sort((a, b) => a[0] - b[0]);
+    let lo = -Infinity, hi = -Infinity;
+    for (const [a, b] of spans) {
+      if (a > hi) { if (hi > lo) out.activeMs += hi - lo; lo = a; hi = b; } else hi = Math.max(hi, b);
+    }
+    if (hi > lo) out.activeMs += hi - lo;
+    out.genMs = Math.min(out.genMs, out.activeMs || out.genMs);
+    out.autoMs = Math.max(0, out.activeMs - out.genMs);
+    return out;
+  }
+  function addSplit(a, b) {
+    const out = {};
+    for (const k in a) out[k] = a[k] + b[k];
+    return out;
+  }
+  function workSentence(w) {
+    const gen = t(w.calls === 1 ? 'work.calls.one' : 'work.calls', { n: w.calls, d: fmtDuration(w.genMs) });
+    const auto = t(w.steps === 1 ? 'work.steps.one' : 'work.steps', { n: w.steps, d: fmtDuration(w.autoMs) }) +
+      (w.tools ? t(w.tools === 1 ? 'work.tools.one' : 'work.tools', { n: w.tools }) : '');
+    return gen + ' · ' + auto;
+  }
+  // A two-part bar of generative and automated time, with a text alternative.
+  function splitBar(parent, w) {
+    const total = w.genMs + w.autoMs;
+    const bar = html('div', 'work-bar', null, parent);
+    bar.setAttribute('role', 'img');
+    const share = total > 0 ? Math.round(w.genMs / total * 100) : 0;
+    bar.setAttribute('aria-label', t('work.aria', { g: share, a: total > 0 ? 100 - share : 0, sentence: workSentence(w) }));
+    if (total <= 0) return share;
+    for (const k of WORK) {
+      const ms = k === 'generative' ? w.genMs : w.autoMs;
+      if (ms <= 0) continue;
+      const seg = html('span', 'work-seg ' + k, null, bar);
+      seg.style.flexGrow = String(ms);
+      seg.title = t('work.' + k) + ' · ' + fmtDuration(ms);
+    }
+    return share;
+  }
+  // Overall work strip: how small the agent's share of the flow is.
+  function renderWork(all) {
+    const w = all.reduce((acc, l) => addSplit(acc, l.work), { calls: 0, genMs: 0, steps: 0, autoMs: 0, tools: 0, activeMs: 0 });
+    const box = $('work-split');
+    box.textContent = '';
+    const share = splitBar(box, w);
+    $('work-share').textContent = all.length ? t('work.share', { p: share }) : '–';
+    $('work-sentence').textContent = all.length ? workSentence(w) : t('work.none');
+  }
+  // The class glyph of a list row, with its name for assistive technology.
+  function workGlyph(parent, e) {
+    const k = workOf(e);
+    const g = html('span', 'work-glyph ' + k, WORK_GLYPH[k], parent);
+    g.title = t('work.' + k);
+    g.setAttribute('role', 'img');
+    g.setAttribute('aria-label', t('work.' + k));
+    return g;
   }
 
   // One short line under the issue number: where the work is or why it ended.
@@ -529,6 +633,7 @@
     { key: 'verification', stage: 'verification' },
     { key: 'review', stage: 'review' },
     { key: 'publication', stage: 'publication' },
+    { key: 'external-review', stage: 'external-review' },
     { key: 'merge', stage: 'merge' },
     { key: 'blocked', name: 'funnel.blocked', note: 'funnel.blocked.note', swatch: 'hatch' },
   ];
@@ -563,6 +668,7 @@
   const PROBLEM_KINDS = { failed: true, 'stopped-safely': true, degraded: true, quarantined: true, blocked: true, retried: true };
   let feedShown = 0;
   function feedMatches(e, q, kind) {
+    if (!workMatches(e)) return false;
     if (kind === 'problems' && (quiet(e) || (!PROBLEM_KINDS[e.kind] && e.diagnostic !== 'stale-wait'))) return false;
     if (kind === 'lifecycle' && e.kind === 'progressed') return false;
     if (!q) return true;
@@ -595,7 +701,9 @@
       li.style.borderLeftColor = STAGE_COLOR[e.stage];
       const time = html('span', 'time', fmtClock(e.t, true), li);
       time.title = fmtUTC(e.t);
-      html('span', 'what', (e.issue ? '#' + e.issue + ' ' : '') + stageName(e.stage) + (e.step ? ' · ' + e.step : '') + ' — ' + kindLabel(e.kind) + (e.diagnostic ? ' (' + e.diagnostic + ')' : ''), li);
+      const what = html('span', 'what', null, li);
+      workGlyph(what, e);
+      what.appendChild(document.createTextNode((e.issue ? '#' + e.issue + ' ' : '') + stageName(e.stage) + (e.step ? ' · ' + e.step : '') + ' — ' + kindLabel(e.kind) + (e.diagnostic ? ' (' + e.diagnostic + ')' : '')));
       html('span', 'detail', [e.component, e.attempt ? t('attempt', { n: e.attempt }) : '', e.durationMs ? fmtDuration(e.durationMs) : '', e.latencyMs ? t('panel.lat', { d: fmtDuration(e.latencyMs) }) : ''].filter(Boolean).join(' · '), li);
     }
     if (state.follow) list.scrollTop = 0;
@@ -607,10 +715,11 @@
     const rows = [], groups = new Map();
     for (const e of sorted) {
       if (e.kind === 'progressed') {
-        const key = laneKey(e) + '|' + (e.attempt || 0) + '|' + e.stage;
+        // Generative and automated progress of one stage group separately.
+        const key = laneKey(e) + '|' + (e.attempt || 0) + '|' + e.stage + '|' + workOf(e);
         let g = groups.get(key);
-        if (!g) { g = { group: true, e, calls: [], steps: 0 }; groups.set(key, g); rows.push(g); }
-        if (e.step === 'model-call') g.calls.push(e); else g.steps++;
+        if (!g) { g = { group: true, e, calls: [], steps: 0, tools: 0 }; groups.set(key, g); rows.push(g); }
+        if (e.step === 'model-call') g.calls.push(e); else if (isToolRun(e)) g.tools++; else g.steps++;
       } else rows.push({ e });
       if (rows.length >= 300) break;
     }
@@ -627,11 +736,16 @@
         const lat = r.calls.map((c) => c.latencyMs).filter(Boolean);
         const parts = [who];
         if (r.calls.length) parts.push((r.calls.length > 1 ? t('feed.calls', { n: r.calls.length }) : t('feed.call')) + (lat.length ? ' · p50 ' + fmtDuration(median(lat)) : ''));
+        if (r.tools) parts.push(r.tools > 1 ? t('feed.tools', { n: r.tools }) : t('feed.tool'));
         if (r.steps) parts.push(r.steps > 1 ? t('feed.steps', { n: r.steps }) : t('feed.step'));
-        html('span', 'what', parts.join(' · '), li);
+        const what = html('span', 'what', null, li);
+        workGlyph(what, e);
+        what.appendChild(document.createTextNode(parts.join(' · ')));
         html('span', 'detail', [t('feed.last', { t: fmtClock(e.t, true) }), e.component, e.attempt ? t('attempt', { n: e.attempt }) : ''].filter(Boolean).join(' · '), li);
       } else {
-        html('span', 'what', who + (e.step ? ' · ' + e.step : '') + ' — ' + kindLabel(e.kind) + (e.diagnostic ? ' (' + e.diagnostic + ')' : ''), li);
+        const what = html('span', 'what', null, li);
+        workGlyph(what, e);
+        what.appendChild(document.createTextNode(who + (e.step ? ' · ' + e.step : '') + ' — ' + kindLabel(e.kind) + (e.diagnostic ? ' (' + e.diagnostic + ')' : '')));
         html('span', 'detail', [e.component, e.attempt ? t('attempt', { n: e.attempt }) : '', e.durationMs ? fmtDuration(e.durationMs) : ''].filter(Boolean).join(' · '), li);
       }
     }
@@ -812,10 +926,16 @@
         svg('path', { d: `M${x0 + width - 1},${cy - BAR_H / 2} l6,${BAR_H / 2} l-6,${BAR_H / 2} z`, fill: color }, g);
       }
       if (s.outcome === 'failed' || s.outcome === 'stopped-safely') svg('rect', { x: x0 + 0.5, y: cy - BAR_H / 2 + 0.5, width: width - 1, height: BAR_H - 1, rx: 4, fill: 'none', stroke: '#f0efec', 'stroke-width': 1, opacity: 0.7 }, g);
-      // Model calls: ticks along the bottom edge.
-      if (width > 30) for (const c of s.calls) {
+      // Model calls (generative): ticks along the bottom edge. Tekton tool
+      // runs (automated): a span along the top edge. The work filter hides
+      // the class it excludes.
+      if (width > 30 && state.filter.work !== 'automated') for (const c of s.calls) {
         const px = x(c.t);
-        if (px > x0 + 2 && px < x0 + width - 2) svg('line', { x1: px, x2: px, y1: cy + BAR_H / 2 - 4, y2: cy + BAR_H / 2 - 1, stroke: 'rgba(14,14,13,.6)', 'stroke-width': 1 }, g);
+        if (px > x0 + 2 && px < x0 + width - 2) svg('line', { class: 'gen-tick', x1: px, x2: px, y1: cy + BAR_H / 2 - 5, y2: cy + BAR_H / 2 - 1 }, g);
+      }
+      if (width > 30 && state.filter.work !== 'generative') for (const r of s.tools) {
+        const a = Math.max(x(r.t - (r.durationMs || 0)), x0 + 2), b = Math.min(x(r.t), x0 + width - 2);
+        if (b > a) svg('line', { class: 'tool-run', x1: a, x2: Math.max(b, a + 2), y1: cy - BAR_H / 2 + 2.5, y2: cy - BAR_H / 2 + 2.5 }, g);
       }
     }
     if (chip) {
@@ -866,6 +986,7 @@
     for (const lane of state.lanes.values()) if (lane.dirty || lane.segments === undefined || lane.hasOpen) buildLane(lane, now);
     const all = Array.from(state.lanes.values());
     renderTiles(all);
+    renderWork(all);
     renderFunnel(all);
     const matching = visibleLanes();
     // One repository for every lane: name it once in the header instead.
@@ -979,7 +1100,8 @@
       }
       for (const s of lane.segments) {
         if (s.postDelivery) continue;
-        const box = drawSegment(bars, lane, s, y0, w, dim && s.events[0].component !== dim, overlay);
+        const genOnly = state.filter.work === 'generative' && !s.events.some((e) => workOf(e) === 'generative');
+        const box = drawSegment(bars, lane, s, y0, w, (dim && s.events[0].component !== dim) || genOnly, overlay);
         if (!box) continue;
         lastEnd = Math.max(lastEnd, box.x1);
         if (s === lane.final) finalBox = box;
@@ -1059,11 +1181,12 @@
       const lat = s.calls.map((c) => c.latencyMs).filter(Boolean);
       rows.push([t('tt.calls'), s.calls.length + (lat.length ? ' · p50 ' + fmtDuration(median(lat)) + ' · ' + t('tt.max') + ' ' + fmtDuration(Math.max.apply(null, lat)) : '')]);
     }
+    if (s.tools.length) rows.push([t('tt.tools'), s.tools.length + ' · ' + fmtDuration(s.tools.reduce((n, r) => n + (r.durationMs || 0), 0))]);
     if (s.effects) rows.push([t('tt.effects'), String(s.effects)]);
     if (s.degraded.length) rows.push([t('tt.degraded'), s.degraded.map((d) => d.diagnostic).join(', ')]);
     if (s.stale) rows.push([t('tt.stale'), t('tt.queuedover', { d: fmtDuration(Number(s.stale.attributes && s.stale.attributes.waitedMs) || 0) })]);
     const attrs = s.terminal && s.terminal.attributes;
-    if (attrs) for (const k of ['phase', 'exitCode', 'changes', 'reason']) if (attrs[k]) rows.push([k, attrs[k]]);
+    if (attrs) for (const k of ['phase', 'exitCode', 'changes', 'reason', 'round', 'childAttempt']) if (attrs[k]) rows.push([k, attrs[k]]);
     return { title: (lane.issue ? '#' + lane.issue + ' · ' : '') + stageName(s.stage), rows };
   }
   function markerTooltip(lane, items) {
@@ -1112,10 +1235,17 @@
     add(t('panel.attempts'), String(Math.max(lane.attempts, 1)));
     if (lane.delivery !== null) add(t('panel.ttd'), fmtDuration(lane.delivery));
     add(t('panel.events'), String(lane.events.length));
+    if (lane.work) {
+      html('dt', null, t('panel.work'), meta);
+      const dd = html('dd', 'panel-work', null, meta);
+      splitBar(dd, lane.work);
+      html('span', null, workSentence(lane.work), dd);
+    }
     const list = $('panel-events');
     list.textContent = '';
     let group = '';
-    const events = lane.events;
+    const events = lane.events.filter(workMatches);
+    if (!events.length && lane.events.length) html('li', 'group', t('panel.nowork', { work: t('work.' + state.filter.work) }), list);
     for (let i = 0; i < events.length; i++) {
       const e = events[i];
       const g = e.attempt ? t('panel.attempt', { n: e.attempt }) : t('panel.pre');
@@ -1133,14 +1263,16 @@
       sw.style.background = KIND_COLOR[e.kind] || 'var(--waiting)';
       sw.setAttribute('aria-hidden', 'true');
       const details = [];
+      const what = html('span', 'what', null, li);
+      workGlyph(what, e);
       if (j > i) {
         const calls = events.slice(i, j + 1), lat = calls.map((c) => c.latencyMs).filter(Boolean);
-        html('span', 'what', t('panel.calls', { stage: stageName(e.stage), n: calls.length, kind: kindLabel('progressed') }), li);
+        what.appendChild(document.createTextNode(t('panel.calls', { stage: stageName(e.stage), n: calls.length, kind: kindLabel('progressed') })));
         details.push(t('panel.until', { t: fmtClock(events[j].t, true) }));
         if (lat.length) details.push(t('panel.latency', { p50: fmtDuration(median(lat)), max: fmtDuration(Math.max.apply(null, lat)) }));
         i = j;
       } else {
-        html('span', 'what', stageName(e.stage) + (e.step ? ' · ' + e.step : '') + ' — ' + kindLabel(e.kind) + (e.diagnostic ? ' (' + e.diagnostic + ')' : ''), li);
+        what.appendChild(document.createTextNode(stageName(e.stage) + (e.step ? ' · ' + e.step : '') + ' — ' + kindLabel(e.kind) + (e.diagnostic ? ' (' + e.diagnostic + ')' : '')));
         if (e.durationMs) details.push(t('panel.duration', { d: fmtDuration(e.durationMs) }));
         if (e.latencyMs) details.push(t('panel.lat', { d: fmtDuration(e.latencyMs) }));
         for (const k in e.attributes || {}) details.push(fmtAttribute(k, e.attributes[k]));
@@ -1212,8 +1344,9 @@
     item((s) => marker(s, 'retried', 20, 10), t('lg.retried'));
     item((s) => marker(s, 'stale', 20, 10), t('lg.stale'));
     item((s) => { marker(s, 'quarantined', 16, 10); svg('rect', { x: 21, y: 2, width: 13, height: 11, rx: 5.5, fill: '#f0efec' }, s); text(s, { class: 'count', x: 27.5, y: 10.6, 'text-anchor': 'middle' }, '3'); }, t('lg.cluster'));
-    item((s) => { svg('rect', { x: 1, y: 2, width: 32, height: 16, rx: 4, fill: color }, s); for (const px of [8, 14, 18, 26]) svg('line', { x1: px, x2: px, y1: 14, y2: 17, stroke: 'rgba(14,14,13,.7)' }, s); }, t('lg.calls'));
     item((s) => closedTick(s, 18, 10), t('lg.closed'));
+    item((s) => { svg('rect', { x: 1, y: 2, width: 32, height: 16, rx: 4, fill: color }, s); for (const px of [8, 14, 18, 26]) svg('line', { class: 'gen-tick', x1: px, x2: px, y1: 13, y2: 17 }, s); }, WORK_GLYPH.generative + ' ' + t('lg.generative'));
+    item((s) => { svg('rect', { x: 1, y: 2, width: 32, height: 16, rx: 4, fill: color }, s); svg('line', { class: 'tool-run', x1: 6, x2: 16, y1: 4.5, y2: 4.5 }, s); svg('line', { class: 'tool-run', x1: 20, x2: 28, y1: 4.5, y2: 4.5 }, s); }, WORK_GLYPH.automated + ' ' + t('lg.automated'));
   }
 
   // ---------- interaction ----------
@@ -1247,6 +1380,13 @@
     schedule();
   });
   $('component-filter').addEventListener('change', (ev) => { state.filter.component = ev.target.value; schedule(); });
+  function setWork(work) {
+    state.filter.work = work === 'generative' || work === 'automated' ? work : 'all';
+    document.querySelectorAll('#work-filter button').forEach((o) => o.setAttribute('aria-pressed', String(o.dataset.work === state.filter.work)));
+    renderFeed(true);
+    schedule();
+  }
+  $('work-filter').addEventListener('click', (ev) => { const b = ev.target.closest('button'); if (b) setWork(b.dataset.work); });
   $('issue-filter').addEventListener('input', (ev) => { state.filter.issue = ev.target.value; schedule(); });
   $('funnel').addEventListener('click', (ev) => {
     const b = ev.target.closest('button');
@@ -1385,7 +1525,7 @@
     if (!s.healthy && s.problem === 'journal-connecting') return setSource(t('src.connecting', { source }), 'down');
     if (!s.healthy) return setSource(t('src.unavailable', { source }) + gap, 'down');
     const when = s.observedAt ? t('src.read', { t: fmtClock(Date.parse(s.observedAt), true) }) : '';
-    setSource(t('src.live', { source }) + (s.problem === 'window-truncated' ? t('src.truncated') : '') + when + gap, gap ? 'down' : 'live');
+    setSource(t('src.live', { source }) + (s.problem === 'window-truncated' ? t('src.truncated') : s.problem === 'journal-partial' ? t('src.partial') : '') + when + gap, gap ? 'down' : 'live');
   }
   let stream = null, cursor = '', retryDelay = 1000;
   function connect() {
@@ -1508,6 +1648,7 @@
   if (FUNNEL.some((f) => f.key === params.get('now'))) state.filter.current = params.get('now');
   if (params.get('issue')) { state.filter.issue = params.get('issue').slice(0, 100); $('issue-filter').value = state.filter.issue; }
   if (params.get('sort') === 'problems') { state.sort = 'problems'; $('sort').value = 'problems'; }
+  if (params.get('work')) setWork(params.get('work'));
   const initialStatus = params.get('status');
   if (['inflight', 'delivered', 'failed', 'blocked'].indexOf(initialStatus) >= 0) {
     state.filter.status = initialStatus;

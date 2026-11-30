@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build the flow console demo fixture from committed evaluation battery reports.
 
-The fixture is ai-sdlc.flow-event/v1 JSON lines (docs/operations/flow-console.md).
+The fixture is ai-sdlc.flow-event/v1 JSON lines (docs/operations/flow-console.md); the
+console still replays v1 recordings and classifies their work on read.
 Each attempt in the battery reports keeps its documented facts: start time,
 total seconds, model call count, the stage it reached, its stop reason and
 diagnostic, and whether it delivered. The finer timing inside an attempt

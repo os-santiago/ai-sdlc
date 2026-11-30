@@ -53,10 +53,11 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	}
 	d.intake(j.Intake)
 	d.workItems(j.WorkItems)
-	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls))
+	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
 	d.verdicts("review", j.Reviews, group(j.ReviewEffects), groupCalls(j.ReviewModelCalls), successors(j.Publications))
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
+	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
 	// Admissions last: a rejection is labelled from the work events above.
 	d.admissions(j.Admissions, d.mergedIssues(j.Merges), d.workTransitions())
@@ -82,6 +83,17 @@ func group(effects []store.FlowEffect) map[string][]store.FlowEffect {
 
 func groupCalls(calls []store.FlowModelCall) map[string][]store.FlowModelCall {
 	out := map[string][]store.FlowModelCall{}
+	for _, c := range calls {
+		out[c.Parent] = append(out[c.Parent], c)
+	}
+	for _, list := range out {
+		sort.Slice(list, func(i, j int) bool { return list[i].Sequence < list[j].Sequence })
+	}
+	return out
+}
+
+func groupTools(calls []store.FlowToolCall) map[string][]store.FlowToolCall {
+	out := map[string][]store.FlowToolCall{}
 	for _, c := range calls {
 		out[c.Parent] = append(out[c.Parent], c)
 	}
@@ -153,7 +165,7 @@ func (d *deriver) emit(l link, stage, step, kind, diagnostic string, at time.Tim
 func (d *deriver) emitAs(idStep string, l link, stage, step, kind, diagnostic string, at time.Time, duration, latency int64, attributes map[string]string, key ...string) {
 	e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID(append([]string{stage, kind, idStep}, key...)...), Time: at.UTC(),
 		Component: flowevent.ComponentOf(stage), Repository: l.repository, Issue: l.issue, WorkItem: l.workItem, Attempt: l.attempt,
-		Stage: stage, Step: name(step), Kind: kind, Diagnostic: name(diagnostic), DurationMs: duration, LatencyMs: latency, Attributes: attributes}
+		Stage: stage, Step: name(step), Kind: kind, Work: flowevent.Classify(stage, name(step)), Diagnostic: name(diagnostic), DurationMs: duration, LatencyMs: latency, Attributes: attributes}
 	if e.Validate() == nil {
 		d.out = append(d.out, e)
 	}
@@ -416,7 +428,7 @@ func lastEffect(effects []store.FlowEffect) time.Time {
 	return last
 }
 
-func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall) {
+func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, tools map[string][]store.FlowToolCall) {
 	for _, r := range rows {
 		l := d.link(r.FlowLink)
 		key := r.ID
@@ -431,6 +443,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 		}
 		d.effects(l, "execution", effects[r.ID], key)
 		d.calls(l, "execution", calls[r.ID], r.UpdatedAt, key)
+		d.tools(l, tools[r.ID], key)
 		exitCode, changes, modelCalls := "", "", ""
 		if r.ExitCode != nil {
 			exitCode = strconv.Itoa(*r.ExitCode)
@@ -601,5 +614,88 @@ func (d *deriver) reconciled(l link, stage string, r store.FlowVerdict, effects 
 			continue
 		}
 		d.emit(l, stage, "reconciled", flowevent.KindProgressed, outcome, at, 0, 0, attrs("effect", e.Kind, "reason", r.Reason), key, "reconciled", e.Kind)
+	}
+}
+
+// tools emits each finished generator tool run (a catalog Tekton pipeline the
+// generator requested through the mailbox) as execution / tool-call /
+// progressed with its duration and state. A failed build or test run is a
+// result the generator reads, not a stage failure, so it stays progressed
+// with status=failed; a run that errored or that recovery abandoned is also
+// degraded. A started run is still in flight and has no event yet. The
+// journal records no tool kind, target or test counts (the summary is kept
+// by digest only), so none are shown.
+func (d *deriver) tools(l link, calls []store.FlowToolCall, key string) {
+	for _, c := range calls {
+		if c.FinishedAt == nil {
+			continue
+		}
+		seq := strconv.Itoa(c.Sequence)
+		a := attrs("sequence", seq, "status", c.State)
+		d.emit(l, "execution", "tool-call", flowevent.KindProgressed, "", *c.FinishedAt, ms(c.FinishedAt.Sub(c.CreatedAt)), 0, a, key, "tool", seq)
+		if c.State == "error" || c.State == "abandoned" {
+			d.emit(l, "execution", "tool-call", flowevent.KindDegraded, "tool-"+c.State, *c.FinishedAt, 0, 0, a, key, "tool", seq, "degraded")
+		}
+	}
+}
+
+// externalReview emits the external review repair journal on the lane of
+// the published candidate it repairs. A round starts when the release
+// manager plans it, its child generation is derived by the orchestrator
+// (the child's own generation, verification, review and republication are
+// the child attempt's execution, verification, review and publication
+// events), and it ends pushed (completed), expired or stopped
+// (stopped-safely), or blocked once its deadline passed while still planned.
+// Each sent reply and each resolution is one step; an outcome left unknown
+// is degraded. Only round numbers, states, reply kinds and codes, and times
+// are read: never review items, threads, comments or reply bodies.
+func (d *deriver) externalReview(rounds []store.FlowReviewRound, replies []store.FlowReviewReply) {
+	const stage = "external-review"
+	for _, r := range rounds {
+		l := d.link(r.FlowLink)
+		key := r.ID
+		round := strconv.Itoa(r.Round)
+		d.emit(l, stage, "round", flowevent.KindStarted, "", r.CreatedAt, 0, 0, attrs("round", round), key)
+		child := ""
+		if r.ChildAttempt > 0 {
+			child = strconv.Itoa(r.ChildAttempt)
+		}
+		if r.ChildCreatedAt != nil {
+			d.emit(l, stage, "child", flowevent.KindProgressed, "", *r.ChildCreatedAt, 0, 0, attrs("round", round, "childAttempt", child), key)
+		}
+		a := attrs("round", round, "status", r.State, "childAttempt", child)
+		switch {
+		case r.State == "pushed" && r.FinishedAt != nil:
+			d.emit(l, stage, "round", flowevent.KindCompleted, "", *r.FinishedAt, ms(r.FinishedAt.Sub(r.CreatedAt)), 0, a, key)
+		case (r.State == "expired" || r.State == "stopped") && r.FinishedAt != nil:
+			d.emit(l, stage, "round", flowevent.KindStoppedSafely, r.State, *r.FinishedAt, ms(r.FinishedAt.Sub(r.CreatedAt)), 0, a, key)
+		case r.State == "planned" && r.DeadlineAt.Before(d.now):
+			d.emit(l, stage, "round", flowevent.KindBlocked, "deadline-passed", r.DeadlineAt, 0, 0, a, key)
+		}
+	}
+	for _, r := range replies {
+		l := d.link(r.FlowLink)
+		key := r.Publication
+		created := r.CreatedAt.UTC().Format(time.RFC3339Nano)
+		round := ""
+		if r.Round > 0 {
+			round = strconv.Itoa(r.Round)
+		}
+		a := attrs("round", round, "reply", r.Kind, "reason", r.Code)
+		switch {
+		case r.State == "sent" && r.FinishedAt != nil:
+			d.emit(l, stage, "reply", flowevent.KindProgressed, "", *r.FinishedAt, ms(r.FinishedAt.Sub(r.CreatedAt)), 0, a, key, "reply", created)
+		case r.State == "uncertain" && r.FinishedAt != nil:
+			d.emit(l, stage, "reply", flowevent.KindDegraded, "reply-uncertain", *r.FinishedAt, 0, 0, a, key, "reply", created)
+		}
+		if r.ResolveStartedAt == nil {
+			continue
+		}
+		switch r.ResolveState {
+		case "resolved":
+			d.emit(l, stage, "resolve", flowevent.KindProgressed, "", *r.ResolveStartedAt, 0, 0, attrs("round", round), key, "resolve", created)
+		case "uncertain":
+			d.emit(l, stage, "resolve", flowevent.KindDegraded, "resolve-uncertain", *r.ResolveStartedAt, 0, 0, attrs("round", round), key, "resolve", created)
+		}
 	}
 }
