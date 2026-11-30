@@ -66,10 +66,11 @@ check (`model-response-policy`).
 
 ## Format re-ask (opt-in)
 
-A reviewer answer can be refused only for its format: well-formed text that is
-not a valid verdict (no `VERDICT` line, a second `verdict:` mention, a fence
-or a line starting with `<`), or a well-formed read-only tool proposal on the
-last turn. On the quarkus evaluation fork on 2026-11-30, three independent
+A reviewer answer can be refused only for its format: one complete,
+well-formed assistant choice that finished with text the verdict parser
+refuses (no `VERDICT` line, a second `verdict:` mention, a fence or a line
+starting with `<`, but also empty or oversized text, a carriage return or a
+NUL byte), or a well-formed read-only tool proposal on the last turn. On the quarkus evaluation fork on 2026-11-30, three independent
 reviews of one issue whose verification had passed stopped this way
 (`model-response-policy`); the model service's answer shapes showed a fenced
 answer, an answer with two `verdict:` mentions and a 72-character answer
@@ -91,17 +92,30 @@ default), the broker re-asks such a turn once:
 - **Once per review.** Neither a second re-ask in the same turn nor one in a
   later turn of the same review: the broker checks the recorded observations,
   and `store.ReserveReviewReask` refuses again when any recorded observation
-  holds a re-ask.
+  holds a re-ask, or when one is already reserved on the started call (only
+  call reservations and re-asks add to `reserved_input_bytes`, so a review
+  without a re-ask has exactly the sum of its calls' input bytes reserved; a
+  re-ask in flight or replayed breaks that balance).
 - **Within the existing budget.** The re-ask answers the same worker turn, so
-  it adds no model call. Its request bytes are added to the review's
+  it adds no journaled model call: `reserved_calls` still counts worker turns,
+  and the provider receives at most one HTTP request more than
+  `reserved_calls` per review. The call row's `input_bytes` keeps the first
+  request's size. Each provider request, the re-ask included, is counted once
+  in the `reviewer` model-call metrics. Its request bytes are added to the review's
   `reserved_input_bytes` (1 MiB bound) in a committed reservation before the
   re-send, and it runs inside the same claim, expiry and profile deadline,
   after a fresh authority check. A lost reservation or provider failure stops
   the review as `model-reask-reservation` or `model-reask-provider`; a refused
   authority check, as `model-reask-authorization`.
-- **Never toward approval.** If the refused answer's text names
-  `request_changes` anywhere, a re-asked `approve` is refused. A re-ask can
-  repair the format of a request for changes, never turn it into an approval.
+- **Never toward approval.** A re-asked `approve` is accepted only when the
+  refused answer was unambiguously an approval: its last line that mentions a
+  verdict reads `verdict: approve` (or `approved`), in any letter case and
+  with Markdown emphasis, quoting or fences around it, and nothing anywhere in
+  its text leans the other way (`request` and `changes` with any separator or
+  none, `changes requested`, `reject`, `deny`/`denied`, `block`, `not
+  approve`). After any other refused answer, a tool proposal included, the
+  only accepted outcome is `request_changes`; a re-asked `approve` stops the
+  review as `model-response-policy`.
 - **Bound evidence.** The refused answer never reaches the worker. The journal
   keeps the call's original token and request digest (column grants forbid
   rewriting a request identity) and records the re-asked response's digest.

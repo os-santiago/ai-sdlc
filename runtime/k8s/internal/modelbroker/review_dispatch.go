@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -196,9 +197,9 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			return result, ErrUncertain
 		}
 		first := authority.Digest(response)
-		// A re-ask may repair the format, never turn a refused answer that
-		// asked for changes into an approval.
-		askedChanges := firstAnswerAsksChanges(response)
+		// A re-ask may repair the format, never turn a refused answer into
+		// an approval unless that answer was unambiguously one.
+		mayApprove := firstAnswerApproves(response)
 		retryCtx, cancelRetry := context.WithDeadline(ctx, until)
 		stage = "reask-provider"
 		response, err = d.Provider.observedInvoke(retryCtx, "reviewer", retry, 32768)
@@ -208,7 +209,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		}
 		stage = "response-policy"
 		observation, _, err = observeReviewResponse(response, profile.Model)
-		if refused(observation, err) || (askedChanges && observation.Verdict == "approve") {
+		if refused(observation, err) || (!mayApprove && observation.Verdict == "approve") {
 			return result, ErrRejected
 		}
 		observation.Reask = &reviewresult.Reask{RequestSHA256: authority.Digest(retry), FirstResponseSHA256: first}
@@ -301,10 +302,13 @@ func reviewReaskPayload(sent []byte) ([]byte, error) {
 	return encodeVerbatim(fields)
 }
 
-// firstAnswerAsksChanges reports whether a refused answer's text names the
-// request_changes verdict anywhere, in any letter case. Unreadable answers
-// (a tool proposal has no text) do not.
-func firstAnswerAsksChanges(raw []byte) bool {
+// firstAnswerApproves reports whether a refused answer may be followed by a
+// re-asked approval: its last line that mentions a verdict must be
+// unambiguously an approval (case and Markdown emphasis, fences or quoting
+// aside), and nothing anywhere in its text may lean the other way. A tool
+// proposal, an answer without a verdict-like line and every ambiguous answer
+// do not qualify: their re-ask may only request changes.
+func firstAnswerApproves(raw []byte) bool {
 	var answer struct {
 		Choices []struct {
 			Message struct {
@@ -312,16 +316,31 @@ func firstAnswerAsksChanges(raw []byte) bool {
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if json.Unmarshal(raw, &answer) != nil {
+	if json.Unmarshal(raw, &answer) != nil || len(answer.Choices) != 1 || answer.Choices[0].Message.Content == nil {
 		return false
 	}
-	for _, choice := range answer.Choices {
-		if choice.Message.Content != nil && strings.Contains(strings.ToLower(*choice.Message.Content), "request_changes") {
-			return true
+	text := strings.ToLower(*answer.Choices[0].Message.Content)
+	if negativeVerdict.MatchString(text) {
+		return false
+	}
+	last := ""
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "verdict") {
+			last = line
 		}
 	}
-	return false
+	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_~>#|"))
 }
+
+var (
+	// negativeVerdict is any wording that leans away from approval:
+	// request(ed) change(s) with any separator, changes requested, reject,
+	// deny/denied, block, and not approve(d).
+	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv`)
+	// approvalLine is a verdict line whose value is approve, with optional
+	// emphasis around the value and a trailing period.
+	approvalLine = regexp.MustCompile(`^verdict[\s*_]*[:=][\s*_` + "`" + `]*approved?[\s*_` + "`" + `.]*$`)
+)
 
 // finalReviewTurn reports whether sequence is the last turn the signed review
 // profile permits. The first turn never qualifies: it must read the candidate,

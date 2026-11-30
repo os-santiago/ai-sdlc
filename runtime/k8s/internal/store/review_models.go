@@ -73,9 +73,16 @@ func (db *DB) ReserveReviewReask(ctx context.Context, c ReviewModelCall, request
 		if lockReview(ctx, tx, c.Claim) != nil || reviewPending(ctx, tx, c.Claim) != nil {
 			return ErrExecution
 		}
-		// At most one re-ask per review: no earlier observation records one.
-		var started, reasked bool
-		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_model_calls WHERE run_id=$1 AND sequence=$2 AND token=$3 AND pod_uid=$4 AND request_digest=$5 AND state='started'),EXISTS(SELECT 1 FROM review_model_calls WHERE run_id=$1 AND observation IS NOT NULL AND (convert_from(observation,'UTF8')::jsonb->'reask') IS NOT NULL)`, c.Claim.ID, c.Sequence, c.Token, c.PodUID, c.RequestDigest).Scan(&started, &reasked) != nil || !started || reasked {
+		// At most one re-ask per review: no recorded observation holds one,
+		// and none is in flight. Only BeginReviewModelCall and this function
+		// add to reserved_input_bytes, so a review without a re-ask has
+		// exactly the sum of its calls' input bytes reserved; a re-ask already
+		// reserved on the started call (in flight, or after a lost commit
+		// reply) breaks that equality and is refused, as is a replay.
+		var started, reasked, unbalanced bool
+		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_model_calls WHERE run_id=$1 AND sequence=$2 AND token=$3 AND pod_uid=$4 AND request_digest=$5 AND state='started'),
+ EXISTS(SELECT 1 FROM review_model_calls WHERE run_id=$1 AND observation IS NOT NULL AND (convert_from(observation,'UTF8')::jsonb->'reask') IS NOT NULL),
+ (SELECT reserved_input_bytes FROM review_runs WHERE id=$1)<>(SELECT COALESCE(SUM(input_bytes),0) FROM review_model_calls WHERE run_id=$1)`, c.Claim.ID, c.Sequence, c.Token, c.PodUID, c.RequestDigest).Scan(&started, &reasked, &unbalanced) != nil || !started || reasked || unbalanced {
 			return ErrExecution
 		}
 		r, e := tx.ExecContext(ctx, `UPDATE review_runs SET reserved_input_bytes=reserved_input_bytes+$2 WHERE id=$1 AND reserved_input_bytes+$2<=1048576`, c.Claim.ID, len(request))

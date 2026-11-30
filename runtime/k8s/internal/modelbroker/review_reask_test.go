@@ -63,16 +63,41 @@ func TestReviewReaskPayloadAppendsOnlyTheFixedNote(t *testing.T) {
 	}
 }
 
-func TestFirstAnswerAsksChanges(t *testing.T) {
-	for raw, want := range map[string]bool{
-		string(reviewResponse("", "", "Verdict: bad\nVERDICT: request_changes")): true,
-		string(reviewResponse("", "", "I would REQUEST_CHANGES here")):           true,
-		string(reviewResponse("", "", "Looks right.\nverdict: approve")):         false,
-		string(reviewResponse("read_file", `{"path":"a"}`, "")):                  false,
-		"{": false,
-	} {
-		if firstAnswerAsksChanges([]byte(raw)) != want {
-			t.Fatal(raw, want)
+// Only an answer whose last verdict-like line is unambiguously an approval,
+// with no negative wording anywhere, may be followed by a re-asked approval.
+func TestFirstAnswerApprovesOnlyWhenUnambiguous(t *testing.T) {
+	approves := map[string]bool{
+		"Checked.\nVerdict: fine\nVERDICT: approve":           true,
+		"Checked.\n**VERDICT: approve**":                      true,
+		"Checked.\nVERDICT: **APPROVE**":                      true,
+		"Checked.\n```\nVERDICT: approve\n```":                true,
+		"Checked.\n> verdict: Approved.":                      true,
+		"Checked.\n`VERDICT: approve`":                        true,
+		"Checked.\nVERDICT: request_changes":                  false,
+		"Checked.\nVERDICT: request changes":                  false,
+		"Checked.\nVERDICT: REQUEST-CHANGES":                  false,
+		"Checked.\nVERDICT: Request/Changes":                  false,
+		"Checked.\n**VERDICT: reject**":                       false,
+		"Checked.\nVerdict: changes requested":                false,
+		"Checked.\nVERDICT: deny":                             false,
+		"Checked.\nVERDICT: blocked":                          false,
+		"Checked.\nVERDICT: not approved":                     false,
+		"I would not approve this.\nVERDICT: approve":         false,
+		"Requested changes are missing.\nVERDICT: approve":    false,
+		"This rejects null input.\nVERDICT: approve":          false,
+		"Checked.\nVERDICT: approve\nThe verdict may change.": false,
+		"Checked, no verdict line here.":                      false,
+		"Checked.\nVERDICT: approve with nits":                false,
+		"":                                                    false,
+	}
+	for text, want := range approves {
+		if got := firstAnswerApproves(reviewResponse("", "", text)); got != want {
+			t.Errorf("%q: %v, want %v", text, got, want)
+		}
+	}
+	for _, raw := range [][]byte{reviewResponse("read_file", `{"path":"a"}`, ""), []byte("{"), []byte(`{"choices":[]}`)} {
+		if firstAnswerApproves(raw) {
+			t.Errorf("%s may approve", raw)
 		}
 	}
 }
