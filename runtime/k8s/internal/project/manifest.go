@@ -484,6 +484,9 @@ func ParseManifest(raw []byte) (Manifest, error) {
 		if errors.Is(err, ErrServiceBudget) {
 			return Manifest{}, ErrServiceBudget
 		}
+		if errors.Is(err, ErrReactorSelection) {
+			return Manifest{}, ErrReactorSelection
+		}
 		return Manifest{}, ErrManifest
 	}
 	return m, nil
@@ -636,6 +639,9 @@ func (v Verification) validate() error {
 	}
 	if v.Dependencies != nil && v.Dependencies.validate() != nil {
 		return ErrManifest
+	}
+	if v.Dependencies != nil && selectsReactorProjects(v) {
+		return ErrReactorSelection
 	}
 	if v.Result.JUnitPath != "" && cleanPath(v.Result.JUnitPath) != nil {
 		return ErrManifest

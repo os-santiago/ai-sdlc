@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -53,6 +55,60 @@ var (
 	// hide.
 	dependencyExcluded = append(append([]string{}, toolchainExcluded...), "/usr/bin", "/bin", "/sbin", "/usr/sbin", "/lib", "/lib64", "/usr/lib")
 )
+
+// ErrReactorSelection refuses a manifest with verification.dependencies whose
+// command runs Maven with a reactor selection (-pl/--projects). The
+// maven-dependencies Task fills the cache per module, from the module
+// directory, so the cache holds only what that module's build resolves. A
+// selection makes Maven read the model of every module in the reactor,
+// including the import BOMs of modules it never builds; offline, those are
+// missing and every run (the baseline too) fails before any test.
+var ErrReactorSelection = fmt.Errorf("%w: verification.command selects Maven reactor projects (-pl/--projects), "+
+	"but the dependencies cache is filled per module, so offline Maven cannot read the other modules' import BOMs; "+
+	"run Maven on each module's POM instead, for example \"mvn -o -f <module>/pom.xml test\", or sh -c with one such command per module",
+	ErrManifest)
+
+// mavenPrograms are the Maven launchers a command may name, by base name.
+var mavenPrograms = map[string]bool{"mvn": true, "mvnw": true, "mvnd": true, "mvn.cmd": true, "mvnw.cmd": true}
+
+// selectsReactorProjects reports whether the verification command runs Maven
+// with a reactor selection: a -pl/--projects option in its arguments, in a
+// shell script it passes (sh -c '... mvn -pl a ...'), or in MAVEN_ARGS, which
+// Maven 3.9 prepends to its arguments. It is deliberately conservative: a
+// command that names a Maven launcher anywhere and a selection option
+// anywhere is refused, because the per-module form is always available.
+// .mvn/maven.config, a dependency key file, is checked by the cache
+// installer, which reads the base revision.
+func selectsReactorProjects(v Verification) bool {
+	maven, selection := false, false
+	scan := func(text string) {
+		for _, token := range shellWords(text) {
+			maven = maven || mavenPrograms[path.Base(token)]
+			selection = selection || reactorSelection(token)
+		}
+	}
+	for _, arg := range v.Command {
+		scan(arg)
+	}
+	if maven {
+		scan(v.Env["MAVEN_ARGS"])
+	}
+	return maven && selection
+}
+
+// shellWords splits text on whitespace and shell operators and drops quotes,
+// enough to find program names and options inside a shell script.
+func shellWords(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || strings.ContainsRune(";&|()<>`'\"", r)
+	})
+}
+
+// reactorSelection reports whether token is Maven's -pl/--projects option,
+// with or without an attached value.
+func reactorSelection(token string) bool {
+	return strings.HasPrefix(token, "-pl") || token == "--projects" || strings.HasPrefix(token, "--projects=")
+}
 
 func (d Dependencies) validate() error {
 	if validCachePath(d.CachePath) != nil || len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {

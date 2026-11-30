@@ -45,6 +45,18 @@ func TestProjectInstallationCompilerBindsOnlyTheInstallationRepository(t *testin
 	}
 	delete(manifest, "generation")
 	delete(manifest["verification"].(map[string]any), "env")
+	// A reactor selection with a per-module dependency cache is refused with
+	// the per-module form named, so the installer can show it.
+	verification := manifest["verification"].(map[string]any)
+	command := verification["command"]
+	verification["command"] = []string{"mvn", "-o", "-pl", "rest-villains", "test"}
+	verification["dependencies"] = map[string]any{"cachePath": "/deps", "keyGlobs": []string{"**/pom.xml"}}
+	raw, _ = json.Marshal(map[string]any{"policy": m.Policy, "manifest": manifest})
+	if err := compileProjectInstallation(bytes.NewReader(raw), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "-f <module>/pom.xml") {
+		t.Fatal("reactor selection not named", err)
+	}
+	verification["command"] = command
+	delete(verification, "dependencies")
 	manifest["repository"] = "example/other"
 	raw, _ = json.Marshal(map[string]any{"policy": m.Policy, "manifest": manifest})
 	if compileProjectInstallation(bytes.NewReader(raw), &bytes.Buffer{}) == nil {

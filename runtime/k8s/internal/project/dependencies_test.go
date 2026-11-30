@@ -1,6 +1,7 @@
 package project
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -188,5 +189,73 @@ func TestMavenExampleManifestParses(t *testing.T) {
 		!m.Verification.MatchesHarness("rest-villains/pom.xml") || !m.Verification.MatchesHarness(".mvn/wrapper/maven-wrapper.properties") ||
 		m.Publication.Allows("rest-villains/pom.xml") || !m.Verification.MatchesTest("rest-villains/src/test/java/A.java") {
 		t.Fatalf("unexpected Maven example manifest: %+v", m)
+	}
+}
+
+// The maven-dependencies Task fills the cache per module, from the module
+// directory. A reactor selection from the root reads every module's model,
+// so a manifest that combines the two is refused with a message that names
+// the per-module form; the same command without a cache is unaffected.
+func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
+	maven := []string{"mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps"}
+	for name, command := range map[string][]string{
+		"short option":       append(append([]string{}, maven...), "-pl", "rest-villains", "test"),
+		"attached value":     append(append([]string{}, maven...), "-plrest-villains", "test"),
+		"long option":        append(append([]string{}, maven...), "--projects", "a,b", "test"),
+		"long option equals": append(append([]string{}, maven...), "--projects=a,b", "test"),
+		"wrapper":            {"./mvnw", "-o", "-pl", "a", "test"},
+		"wrapper path":       {"/workspaces/repository/mvnw", "-o", "--projects", "a", "test"},
+		"daemon":             {"mvnd", "-o", "-pl", "a", "test"},
+		"shell script":       {"sh", "-c", "mvn -o -pl a,b test"},
+		"shell sequence":     {"/bin/bash", "-c", "set -e; cd x && ./mvnw -o -f a/pom.xml test; mvn -o -pl b test"},
+		"quoted in script":   {"sh", "-c", "exec 'mvn' \"-pl\" a test"},
+		"env prefix":         {"env", "MAVEN_OPTS=-Xmx1g", "mvn", "-o", "-pl", "a", "test"},
+	} {
+		m := withDependencies()
+		m.Verification.Command = command
+		err := m.Validate()
+		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) {
+			t.Fatalf("%s: got %v", name, err)
+		}
+		if _, err := ParseManifest(m.Canonical()); err != ErrReactorSelection {
+			t.Fatalf("%s: ParseManifest got %v", name, err)
+		}
+		m.Verification.Dependencies = nil
+		if err := m.Validate(); err != nil {
+			t.Fatalf("%s without a cache: %v", name, err)
+		}
+	}
+	if !strings.Contains(ErrReactorSelection.Error(), "-f <module>/pom.xml") {
+		t.Fatal("the refusal must name the per-module form")
+	}
+	// MAVEN_ARGS is prepended by Maven 3.9, so a selection there counts.
+	m := withDependencies()
+	m.Verification.Env = map[string]string{"MAVEN_ARGS": "-B -pl rest-villains"}
+	if !errors.Is(m.Validate(), ErrReactorSelection) {
+		t.Fatal("a selection in MAVEN_ARGS was accepted")
+	}
+}
+
+func TestPerModuleAndNonMavenCommandsWithACacheAreAccepted(t *testing.T) {
+	for name, command := range map[string][]string{
+		"module pom":         {"mvn", "-B", "-o", "-Dmaven.repo.local.tail=/deps", "-f", "rest-villains/pom.xml", "test"},
+		"whole reactor":      {"mvn", "-o", "test"},
+		"per-module script":  {"sh", "-c", "mvn -o -f rest-villains/pom.xml test && mvn -o -f rest-heroes/pom.xml test"},
+		"profile option":     {"mvn", "-o", "-P", "ci", "-ntp", "test"},
+		"selection, no mvn":  {"npm", "test", "--", "-pl"},
+		"maven word in path": {"/opt/mvn-tools/run", "-pl"},
+		"property value":     {"mvn", "-o", "-Dprojects.list=-plain", "test"},
+	} {
+		m := withDependencies()
+		m.Verification.Command = command
+		if err := m.Validate(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	m := withDependencies()
+	m.Verification.Env = map[string]string{"MAVEN_ARGS": "-pl a"}
+	m.Verification.Command = []string{"npm", "test"}
+	if err := m.Validate(); err != nil {
+		t.Fatal("MAVEN_ARGS without a Maven command:", err)
 	}
 }

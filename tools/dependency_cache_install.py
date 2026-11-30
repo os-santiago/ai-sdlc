@@ -53,7 +53,44 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 ACCESS_MODES = ('ReadWriteOnce', 'ReadWriteMany')
 RECLAIM_ANNOTATION = 'ai-sdlc.io/original-reclaim-policy'
 RUNTIME_CLASS = 'ai-sdlc-offline'
+# project.selectsReactorProjects: Maven launchers by base name, and the
+# separators and quotes a shell script splits on.
+MAVEN_PROGRAMS = frozenset(('mvn', 'mvnw', 'mvnd', 'mvn.cmd', 'mvnw.cmd'))
+SHELL_SEPARATORS = re.compile(r'[ \t\n\r;&|()<>`\'"]+')
+MAVEN_CONFIG = '.mvn/maven.config'
+REACTOR_SELECTION = ('verification.command selects Maven reactor projects (-pl/--projects) in %s, but the '
+                     'maven-dependencies task fills the cache per module, from the module directory, so offline Maven '
+                     'cannot read the other modules\' import BOMs. Run Maven on each module\'s POM instead, for example '
+                     '"mvn -o -f <module>/pom.xml test", or sh -c with one such command per module, and fill the cache '
+                     'for each of those modules.')
 HOSTNAME = 'kubernetes.io/hostname'
+
+
+def selection(words):
+    """project.reactorSelection over shell words: -pl or --projects, with or
+    without an attached value."""
+    return any(w.startswith('-pl') or w == '--projects' or w.startswith('--projects=') for w in words)
+
+
+def shell_words(text):
+    return [w for w in SHELL_SEPARATORS.split(text) if w]
+
+
+def refuse_reactor_selection(verification, maven_config=None):
+    """Refuse what project.selectsReactorProjects refuses, and also a
+    selection in the base revision's .mvn/maven.config, which Maven reads
+    from the root and the runtime cannot see when it validates a manifest."""
+    command = verification.get('command')
+    if not isinstance(command, list) or not command or any(not isinstance(a, str) for a in command):
+        raise ValueError('verification.command must list its arguments')
+    words = [w for argument in command for w in shell_words(argument)]
+    if not any(w.rsplit('/', 1)[-1] in MAVEN_PROGRAMS for w in words):
+        return
+    env = verification.get('env') if isinstance(verification.get('env'), dict) else {}
+    for where, text in (('the command', words), ('MAVEN_ARGS', shell_words(str(env.get('MAVEN_ARGS', '')))),
+                        (MAVEN_CONFIG, shell_words(maven_config.decode('utf-8', 'replace')) if maven_config else [])):
+        if selection(text):
+            raise ValueError(REACTOR_SELECTION % where)
 
 
 def dependencies(manifest):
@@ -69,6 +106,7 @@ def dependencies(manifest):
         raise ValueError('verification.dependencies.keyGlobs must list one to 32 globs')
     if not isinstance(section['cachePath'], str) or not section['cachePath'].startswith('/'):
         raise ValueError('verification.dependencies.cachePath must be absolute')
+    refuse_reactor_selection(verification)
     return verification, section
 
 
@@ -135,7 +173,11 @@ def claim_name(key):
 
 def revision_key(run, manifest, repository, revision):
     verification, section = dependencies(manifest)
-    return dependency_key(verification, section, key_files(run, repository, revision, section['keyGlobs']))
+    # Maven reads .mvn/maven.config from the root, so it is read with the key
+    # files (dependency_key hashes only the files keyGlobs match).
+    files = key_files(run, repository, revision, section['keyGlobs'] + [MAVEN_CONFIG])
+    refuse_reactor_selection(verification, files.get(MAVEN_CONFIG))
+    return dependency_key(verification, section, files)
 
 
 def work_claim(key, namespace, size, storage_class=None, access_mode='ReadWriteOnce'):

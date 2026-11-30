@@ -91,6 +91,52 @@ class DependencyKeyTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=name):
                 deps.dependencies(manifest)
 
+    def test_reactor_selection_with_a_per_module_cache_is_refused(self):
+        """project.TestReactorSelectionWithAPerModuleCacheIsRefused, plus
+        MAVEN_ARGS and .mvn/maven.config."""
+        for name, command in {
+            'short option': ['mvn', '-o', '-pl', 'rest-villains', 'test'],
+            'attached value': ['mvn', '-o', '-plrest-villains', 'test'],
+            'long option': ['./mvnw', '-o', '--projects', 'a,b', 'test'],
+            'long option equals': ['mvnd', '-o', '--projects=a,b', 'test'],
+            'shell script': ['sh', '-c', 'set -e; mvn -o -f a/pom.xml test; mvn -o -pl b test'],
+            'quoted in script': ['sh', '-c', "exec 'mvn' \"-pl\" a test"],
+        }.items():
+            manifest = copy.deepcopy(MANIFEST)
+            manifest['verification']['command'] = command
+            with self.assertRaisesRegex(ValueError, r'-f <module>/pom\.xml', msg=name):
+                deps.dependencies(manifest)
+        manifest = copy.deepcopy(MANIFEST)
+        manifest['verification']['env'] = {'MAVEN_ARGS': '-B -pl a'}
+        with self.assertRaisesRegex(ValueError, 'MAVEN_ARGS'):
+            deps.dependencies(manifest)
+        for name, command in {'module pom': ['mvn', '-o', '-f', 'rest-villains/pom.xml', 'test'],
+                              'per-module script': ['sh', '-c', 'mvn -o -f a/pom.xml test && mvn -o -f b/pom.xml test'],
+                              'no maven': ['npm', 'test', '--', '-pl']}.items():
+            manifest = copy.deepcopy(MANIFEST)
+            manifest['verification']['command'] = command
+            manifest['verification']['env'] = {'MAVEN_ARGS': '-pl a'} if name == 'no maven' else {}
+            deps.dependencies(manifest)
+        with self.assertRaisesRegex(ValueError, 'maven.config'):
+            deps.refuse_reactor_selection(MANIFEST['verification'], b'-B\n-pl\nrest-villains\n')
+        deps.refuse_reactor_selection(MANIFEST['verification'], b'-B\n-ntp\n')
+
+    def test_a_selection_in_the_revision_maven_config_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            revision = repository(directory)
+            self.assertEqual(deps.revision_key(subprocess.run, MANIFEST, directory, revision), GO_VECTOR)
+            git = lambda *a: subprocess.run(['git', '-C', directory, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *a],
+                                            check=True, capture_output=True).stdout.decode().strip()
+            (Path(directory) / '.mvn' / 'maven.config').write_text('--projects=rest-villains\n')
+            git('add', '-A')
+            git('commit', '-q', '-m', 'select')
+            other = copy.deepcopy(MANIFEST)
+            # Outside keyGlobs too: Maven still reads it.
+            other['verification']['dependencies']['keyGlobs'] = ['**/pom.xml']
+            for manifest in (MANIFEST, other):
+                with self.assertRaisesRegex(ValueError, 'maven.config'):
+                    deps.revision_key(subprocess.run, manifest, directory, git('rev-parse', 'HEAD'))
+
     def test_claims(self):
         claim = deps.work_claim(GO_VECTOR, 'ai-sdlc-ci', '8Gi', 'standard')
         self.assertEqual(claim['metadata']['labels']['ai-sdlc.io/dependency-state'], 'filling')
