@@ -108,13 +108,15 @@ default), the broker re-asks such a turn once:
   the review as `model-reask-reservation` or `model-reask-provider`; a refused
   authority check, as `model-reask-authorization`.
 - **Never toward approval.** A re-asked `approve` is accepted only when the
-  refused answer was unambiguously an approval: its last line that mentions a
-  verdict reads `verdict: approve` (or `approved`), in any letter case and
-  with Markdown emphasis, quoting or fences around it, and nothing anywhere in
+  refused answer was unambiguously an approval: its last non-empty line
+  outside fence lines reads `verdict: approve` (or `approved`), in any letter
+  case and with Markdown emphasis or quoting around it (so a trailing
+  retraction refuses), and nothing anywhere in
   its text leans the other way (`request` and `changes` with any separator or
   none, `changes requested`, `reject`, `deny`/`denied`, `block`, `not
   approve`); a tool proposal never qualifies, whatever text accompanies it,
-  and a struck-out (`~~`) verdict is not an approval. After any other refused
+  and any strikethrough (`~~`) in the text refuses, because it can span
+  lines. After any other refused
   answer the only accepted re-asked *verdict* is `request_changes`; a
   re-asked `approve` stops the review as `model-response-policy`. Before the
   last turn the re-ask may instead request read-only tools (as the fixed note

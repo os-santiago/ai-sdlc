@@ -305,11 +305,12 @@ func reviewReaskPayload(sent []byte) ([]byte, error) {
 }
 
 // firstAnswerApproves reports whether a refused answer may be followed by a
-// re-asked approval: its last line that mentions a verdict must be
-// unambiguously an approval (case and Markdown emphasis, fences or quoting
-// aside; strikethrough is not), and nothing anywhere in its text may lean the other way. A tool
-// proposal, an answer without a verdict-like line and every ambiguous answer
-// do not qualify: their re-ask may only request changes.
+// re-asked approval: its last non-empty line outside fence lines must be
+// unambiguously an approval verdict (case, Markdown emphasis, quoting and
+// surrounding fences aside), the text may contain no strikethrough (~~)
+// anywhere, and nothing in it may lean the other way. A tool proposal, an
+// answer that ends with anything else (a retraction included) and every
+// ambiguous answer do not qualify: their re-ask may only request changes.
 func firstAnswerApproves(raw []byte) bool {
 	var answer struct {
 		Choices []struct {
@@ -322,16 +323,18 @@ func firstAnswerApproves(raw []byte) bool {
 		return false
 	}
 	text := strings.ToLower(*answer.Choices[0].Message.Content)
-	if negativeVerdict.MatchString(text) {
+	// Strikethrough can span lines, so any ~~ refuses.
+	if strings.Contains(text, "~~") || negativeVerdict.MatchString(text) {
 		return false
 	}
 	last := ""
 	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "verdict") {
-			last = line
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
+			continue
 		}
+		last = trimmed
 	}
-	// Strikethrough (~) is not trimmed: a struck-out verdict is no approval.
 	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_>#|"))
 }
 

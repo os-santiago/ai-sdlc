@@ -88,6 +88,10 @@ func TestFirstAnswerApprovesOnlyWhenUnambiguous(t *testing.T) {
 		"Checked.\nVERDICT: approve\nThe verdict may change.": false,
 		"Checked, no verdict line here.":                      false,
 		"Checked.\nVERDICT: approve with nits":                false,
+		"Checked.\n~~old note~~\nVERDICT: approve":            false,
+		"Checked.\n~~old\nVERDICT: approve\nfin~~":            false,
+		"Checked.\nVERDICT: approve\nActually, wait.":         false,
+		"Checked.\nVERDICT: approve\n\n```\n":                 true,
 		"Checked.\n~~VERDICT: approve~~":                      false,
 		"":                                                    false,
 	}
