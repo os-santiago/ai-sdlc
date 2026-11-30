@@ -211,7 +211,14 @@ func run() error {
 		if externalReview != "" && externalReview != "false" && externalReview != "true" {
 			return errors.New("invalid external review option")
 		}
-		if err := db.ProvisionRolesForExternalReview(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true", externalReview == "true"); err != nil {
+		// AI_SDLC_ADMISSION_FEEDBACK is set only when the installation enables
+		// admission feedback (with publication); otherwise its journal grants
+		// stay revoked.
+		admissionFeedback := os.Getenv("AI_SDLC_ADMISSION_FEEDBACK")
+		if admissionFeedback != "" && admissionFeedback != "false" && admissionFeedback != "true" {
+			return errors.New("invalid admission feedback option")
+		}
+		if err := db.ProvisionRolesForAdmissionFeedback(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true", externalReview == "true", admissionFeedback == "true"); err != nil {
 			return err
 		}
 		log.Print("schema and component database roles ready")

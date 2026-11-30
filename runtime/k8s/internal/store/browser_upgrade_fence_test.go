@@ -89,7 +89,15 @@ func TestUpgradeFenceBrowserBridgePreservesContainedHistory(t *testing.T) {
 				}
 				// Query the history predicate in the same transaction to exercise EACH
 				// table's emptiness independently without weakening any production FK.
-				f := &UpgradeFence{tx: tx, source: source, tables: bootstrapTables, reviewerHistory: true}
+				// The bridge's own table selection: the full inventory names
+				// later journals (for example admission_feedback, 0045) that a
+				// schema-35 source does not have.
+				tables, err := selectedUpgradeFenceTables(source, true)
+				if err != nil {
+					tx.Rollback()
+					t.Fatal(err)
+				}
+				f := &UpgradeFence{tx: tx, source: source, tables: tables, reviewerHistory: true}
 				if err = f.inspectHistory(ctx); !errors.Is(err, ErrUpgradeFenceHistory) {
 					tx.Rollback()
 					t.Fatal("browser row accepted", table, err)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
@@ -278,6 +279,35 @@ func main() {
 		}
 	})
 	defer stop()
+	// Admission feedback (off by default; docs/operations/admission-feedback.md)
+	// posts the journaled fixed-template comment on an issue admission did not
+	// start, with the publication credential this component already holds.
+	if bootstrap.AdmissionFeedbackEnabled() {
+		stopFeedback := bootstrap.Periodic(15*time.Second, func(ctx context.Context) {
+			if p, _, e := c.Authority(); e != nil || p.Freeze {
+				return
+			}
+			value, e := credential()
+			if e != nil {
+				log.Print("admission feedback stopped safely: credential")
+				return
+			}
+			w, e := admissionfeedback.NewWriter(value)
+			if e != nil {
+				metrics.Stop("release-manager", "admission-feedback", "configuration")
+				log.Print("admission feedback stopped safely: configuration")
+				return
+			}
+			outcome, e := admissionfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			if e != nil {
+				metrics.Stop("release-manager", "admission-feedback", metrics.Unclassified)
+				log.Print("admission feedback stopped safely")
+			} else if outcome != "idle" {
+				log.Print("admission feedback: " + outcome)
+			}
+		})
+		defer stopFeedback()
+	}
 	if bootstrap.BuildEnabled() {
 		loadBuild := func() (building.Configuration, authority.Identity, error) {
 			p, key, e := c.Authority()

@@ -537,6 +537,7 @@ def _main(argv, stack):
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
     parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
+    parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret')
@@ -666,6 +667,12 @@ def _main(argv, stack):
         raise ValueError('External review actors and resolution require --external-review-repair')
     if args.external_review_repair and args.command in ('plan', 'local'):
         external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
+    if getattr(args, 'admission_feedback', None) and not args.publication:
+        raise ValueError('Admission feedback requires publication')
+    if getattr(args, 'admission_feedback', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
+        # The prepared transition renders from its durable intent, which does
+        # not record the option; refuse rather than silently omit it.
+        raise ValueError('--admission-feedback requires plan or local without --configure-prepared')
     if args.review_repair and not args.independent_review:
         raise ValueError('Review repair requires independent review')
     if args.review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -733,6 +740,10 @@ def _main(argv, stack):
             # the release manager's external review step off.
             execution_values['merge']['externalReviewJSON'] = json.dumps(
                 external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable), sort_keys=True)
+        if getattr(args, 'admission_feedback', None):
+            # Rendered as AI_SDLC_ADMISSION_FEEDBACK for every component and
+            # the migrator (journal grants); absent keeps the feature off.
+            execution_values['admissionFeedback'] = {'enabled': True}
     elif args.model_upstream is not None:
         raise ValueError('A model upstream requires the candidate or verification profile')
     # A local install needs the reviewed console pin before any effect; a plan
@@ -784,6 +795,7 @@ def _main(argv, stack):
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
+                          **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
@@ -1108,6 +1120,7 @@ def _main(argv, stack):
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
+                          **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),

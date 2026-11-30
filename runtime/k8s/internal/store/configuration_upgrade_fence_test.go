@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -28,20 +28,26 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 30; n <= len(catalog); n++ {
-		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)) {
+		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)) {
 			t.Fatal("configuration source", n)
 		}
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-3].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-4].Filename}) {
 		t.Fatal("tool journal migration misclassified")
 	}
 	// 0043 and 0044 add tables too: admitted only by their own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") ||
 		slices.Contains(RelaxationMigrations, "0044_external_review_repair.sql") || slices.Contains(ToolJournalMigrations, "0044_external_review_repair.sql") ||
-		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-2].Filename, catalog[len(catalog)-1].Filename}) {
+		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-3].Filename, catalog[len(catalog)-2].Filename}) {
 		t.Fatal("external review migration misclassified")
+	}
+	// 0045 adds a table too: admitted only by its own reviewed list.
+	if slices.Contains(RelaxationMigrations, "0045_admission_feedback.sql") || slices.Contains(ToolJournalMigrations, "0045_admission_feedback.sql") ||
+		slices.Contains(ExternalReviewMigrations, "0045_admission_feedback.sql") ||
+		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-1].Filename}) {
+		t.Fatal("admission feedback migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)
@@ -118,6 +124,13 @@ func configurationFenceAt(t *testing.T, count int) {
 	}
 	if count >= 44 {
 		externalRepairFenceAt(t, db, source, tables)
+	}
+	// The admission feedback journal is fenced only by a source that has it (45).
+	if slices.Contains(tables, "admission_feedback") != (count >= 45) {
+		t.Fatal("admission feedback journal fenced by a source without it", count)
+	}
+	if count >= 45 {
+		admissionFeedbackFenceAt(t, db, source, tables)
 	}
 	history := append(append(slices.Clone(browserUpgradeTables), "review_feedback"), slices.DeleteFunc(slices.Clone(repairUpgradeTables), func(s string) bool { return s == "repair_model_budgets" })...)
 	for _, table := range history {
@@ -295,6 +308,40 @@ func externalRepairFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tab
 		tx.Rollback()
 		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
 			t.Fatal("external repair allowance", state, err)
+		}
+	}
+}
+
+// admissionFeedbackFenceAt checks that a send in intent is in flight and that
+// pending and finished feedback rows are history.
+func admissionFeedbackFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tables []string) {
+	t.Helper()
+	ctx := context.Background()
+	for state, admitted := range map[string]bool{"pending": true, "sent": true, "uncertain": true, "superseded": true, "intent": false} {
+		tx, err := db.Pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started, finished, comment := "NULL", "NULL", "NULL"
+		if state != "pending" && state != "superseded" {
+			started = "clock_timestamp()"
+		}
+		if state != "pending" && state != "intent" {
+			finished = "clock_timestamp()"
+		}
+		if state == "sent" {
+			comment = "1"
+		}
+		if _, err = tx.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,state,started_at,finished_at,comment_id)
+ VALUES('o/r',1,repeat('a',64),1,'needs-clarification','acceptance-criteria-missing',$1,`+started+`,`+finished+`,`+comment+`)`, state); err != nil {
+			tx.Rollback()
+			t.Fatal(state, err)
+		}
+		f := &UpgradeFence{tx: tx, source: source, tables: tables, configurationHistory: true}
+		err = f.inspectHistory(ctx)
+		tx.Rollback()
+		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
+			t.Fatal("admission feedback row", state, err)
 		}
 	}
 }

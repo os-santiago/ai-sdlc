@@ -1,0 +1,162 @@
+# Admission feedback
+
+Admission decides, for every new revision of a labeled issue, whether work may
+start. Before this feature, a decision other than `accepted` was visible only
+to an operator: in the `admissions` table and, with the
+[flow console](flow-console.md), as an `admission` step with the decision as
+its diagnostic (the reasons are not shown). Nothing was written on the issue.
+An issue written with `## Acceptance` instead of `## Acceptance criteria`
+therefore waited hours until an operator looked at the database.
+
+Admission feedback posts **one comment on the issue** that names each problem
+with a fixed reason code and says how to fix it. It is **off by default**.
+
+## What is posted
+
+Only for decisions the issue author can act on:
+
+| Decision | Commented | Why |
+|---|---|---|
+| `needs-clarification` | yes | Edit the issue |
+| `requires-decomposition` | yes | Split the issue |
+| `rejected` | yes, unless the issue is closed or its label or authorization was withdrawn | Rewrite the request |
+| `needs-human` | no | It waits for a person, not the author |
+| `accepted` | no | Work starts |
+
+The comment is built only from fixed templates
+(`runtime/k8s/internal/admissionfeedback`): a headline for the decision and
+one line per reason code. It **never contains issue text**, not even a quoted
+heading or criterion, because issue text is untrusted. Example:
+
+```markdown
+<!-- ai-sdlc:admission-feedback v1 -->
+**ai-sdlc did not start work on this issue: it needs clarification.**
+
+Admission decision: `needs-clarification`. To fix it:
+
+- `acceptance-criteria-missing`: Add a section headed `## Acceptance criteria` with a bullet list (`- ...`), one observable outcome per bullet. The headings `## Acceptance`, `## AC` and `## Criterios de aceptación` are accepted too; a section without bullets does not count.
+
+Edit the issue to fix it: ai-sdlc evaluates every new revision of the issue again; no new label or comment is needed. The required issue format is described in https://github.com/os-santiago/ai-sdlc/blob/main/docs/try-it.md#issue-format.
+
+<sub>Posted once for this revision of the issue by ai-sdlc admission feedback.</sub>
+```
+
+The reason codes:
+
+| Code | Rule |
+|---|---|
+| `acceptance-criteria-missing` | No acceptance heading, or no bullet under it ([issue format](../try-it.md#issue-format)) |
+| `issue-too-short` | Title or description below the minimum length |
+| `criterion-delivery-obligation` | A criterion is a delivery obligation (RV1) |
+| `criterion-baseline-comparison` | A criterion needs the original source (RV2) |
+| `operational-section` | A section carries operational or authority notes (RV3) |
+| `too-many-criteria` | More criteria than the contract allows per issue |
+| `destructive-request` | Destructive, secret-disclosing or protection-bypass request |
+| `guardrail-weakening` | The request may weaken tests, validation, monitoring or logging |
+| `security-review-required` | Security or data boundary change |
+| `authorization-missing` | No authorized actor applied the label |
+| `issue-identity-missing` | Repository, number or revision missing (operator side) |
+
+A comment lists every code the evaluation found, so a `rejected` comment can
+also list clarification codes.
+
+## Once per revision, at most once
+
+The admission controller records a **pending** row in the `admission_feedback`
+journal in the same signed transaction that records the decision. The release
+manager sends it:
+
+1. `pending`: recorded with the decision; holds only the decision and codes.
+2. `intent`: set before the forge call, in its own committed transaction.
+3. `sent` (with the comment ID), or `uncertain` when the call may have
+   happened but its outcome is unknown, or `superseded`.
+
+An intent is never sent again, so a comment is posted **at most once**. An
+intent left by a stopped release manager becomes `uncertain` after 10 minutes
+and is never retried. A pending row is `superseded`, and never sent, when the
+issue changed since (its newest intake revision is another content revision)
+or was evaluated again with another decision. The write fence re-checks this
+immediately before the forge call.
+
+The journal adds nothing, without error, when:
+
+- the issue content revision already has a row (a redelivery, or the same
+  content evaluated again under a new authority revision);
+- the issue's newest sent comment has the same decision and codes (an edit
+  that fixes nothing does not repeat the same comment);
+- the issue already has 5 comments that were sent, are pending or are in
+  flight (superseded rows do not count).
+
+A comment is not an issue revision: intake ignores comments, so posting one
+never re-triggers or blocks admission. Editing the issue creates a new
+revision, which admission evaluates again as before.
+
+A journal failure in the admission transaction (for example the grants are
+not provisioned yet) is logged and rolled back to a savepoint: it never blocks
+or changes the decision.
+
+## Identity and credential
+
+The release manager posts the comment with the **publication credential**
+(`ai-sdlc-publication-client`) it already holds for its other forge writes:
+pull requests, merges, review-thread replies (with
+[external review repair](external-review-repair.md)) and closing the issue
+after release. No component gains a credential: the intake's read credential
+(`ai-sdlc-github-client`) is not used, and the admission controller never
+calls the forge. This is why the feature requires `--publication`.
+
+The comment appears under that credential's account. The installer imports it
+from `gh auth token`, so it can be a person's account. GitHub needs the
+`repo` scope (`public_repo` for a public repository) and write access to the
+repository to create an issue comment. The installer already requires write
+access for the publication credential; it does not separately verify the
+issue-comment permission. A refused request is recorded `uncertain` and is
+not retried.
+
+The writer (`admissionfeedback.Writer`) has one effect: create one comment on
+one issue of the credential's repository. It never edits or deletes comments,
+and never changes labels or the issue state.
+
+## Why off by default
+
+Every outward forge write in this runtime is gated behind an explicit
+installation option (`--publication`, `--merge`, `--external-review-repair`).
+A comment is public, written under a credential that may be a person's
+account, and repeated across every issue an installation admits. Turning it on
+is the operator's decision. When it is off, nothing is journaled, the journal
+grants are revoked, and the release manager runs no feedback step.
+
+## Enable it
+
+```bash
+./install.sh local ... --profile verification --independent-review --publication \
+  --admission-feedback
+```
+
+`--admission-feedback` requires `--publication` and is accepted only by `plan`
+and `local` (not with `--configure-prepared`). It sets the chart value
+`admissionFeedback.enabled`, which renders `AI_SDLC_ADMISSION_FEEDBACK=true` for
+the components and the migrator only when `publication.enabled` is also true.
+The migrator then grants:
+
+- the admission controller: `SELECT` and `INSERT` of the row's key, decision
+  and codes (`pending` only, by row security);
+- the release manager: `SELECT` and `UPDATE` of the state, comment ID and
+  times.
+
+Neither role can change a row's issue, revision, decision or codes. Disabling
+the option revokes the grants. A configuration upgrade refuses a journal with
+a send in `intent` (see `store.AdmissionFeedbackMigrations`).
+
+## Observe it
+
+The release manager logs `admission feedback: sent`, `uncertain` or
+`superseded` for each step that did something, and
+`admission feedback stopped safely` (metric
+`ai_sdlc_stops_total{loop="admission-feedback"}`, see [metrics](metrics.md))
+when the journal or the send failed. The journal holds the history:
+
+```sql
+SELECT issue_number, decision, codes, state, comment_id, created_at
+FROM admission_feedback ORDER BY created_at DESC LIMIT 20;
+```

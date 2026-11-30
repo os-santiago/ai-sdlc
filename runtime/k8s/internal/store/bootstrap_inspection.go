@@ -14,7 +14,7 @@ var ErrBootstrapInspection = errors.New("initial installation requires an empty,
 // This is deliberately a closed inventory. Adding a durable aggregate requires
 // reviewing bootstrap exclusion; unknown tables must never be silently ignored.
 var bootstrapTables = []string{
-	"admission_heads", "admissions", "attempts", "authorized_inbox", "authorized_nonces", "authorized_outbox",
+	"admission_feedback", "admission_heads", "admissions", "attempts", "authorized_inbox", "authorized_nonces", "authorized_outbox",
 	"build_cleanups", "build_contexts", "build_effects", "build_handoffs", "build_observations", "build_plans", "build_requests", "build_slots", "built_records",
 	"completion_handoffs",
 	"deployment_browser_cleanups", "deployment_browser_evidence", "deployment_browser_intents", "deployment_browser_pods", "deployment_browser_sends",

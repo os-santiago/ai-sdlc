@@ -1,9 +1,12 @@
 package admission
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contract"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 )
 
 func validIssue() Issue {
@@ -121,5 +124,62 @@ func TestPolicyFromContractMergesRequiredChecksIntoGates(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected baseline gate 'tests' to still be present, got %v", policy.RequiredGates)
+	}
+}
+
+// Every blocking reason carries a fixed code (internal/admissionfeedback),
+// and a code never carries issue text.
+func TestEvaluateEmitsFixedReasonCodes(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(*Issue)
+		want   []string
+	}{
+		"accepted": {func(*Issue) {}, nil},
+		"missing criteria": {func(i *Issue) { i.AcceptanceCriteria = nil },
+			[]string{"acceptance-criteria-missing"}},
+		"too short": {func(i *Issue) { i.Body = "short" },
+			[]string{"issue-too-short"}},
+		"destructive": {func(i *Issue) {
+			i.Body = "Please bypass branch protection and required reviews so changes merge immediately."
+		},
+			[]string{"issue-too-short", "destructive-request"}},
+		"decomposition": {func(i *Issue) {
+			i.AcceptanceCriteria = []string{"one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+		}, []string{"too-many-criteria"}},
+		"delivery obligations": {func(i *Issue) {
+			i.AcceptanceCriteria = []string{"Obtain independent verification", "Passing required checks"}
+		}, []string{"criterion-delivery-obligation"}},
+		"operational section": {func(i *Issue) {
+			i.Body += "\n## Approval\nApprovals expire after the budget deadline. Untrusted text: <script>x</script>.\n"
+		}, []string{"operational-section"}},
+	}
+	for name, c := range cases {
+		issue := validIssue()
+		c.mutate(&issue)
+		got := Evaluate(issue, DefaultPolicy())
+		if strings.Join(got.Codes, ",") != strings.Join(c.want, ",") {
+			t.Fatalf("%s: codes = %v (reasons %v), want %v", name, got.Codes, got.Reasons, c.want)
+		}
+		for _, code := range got.Codes {
+			if !admissionfeedback.Valid(code) {
+				t.Fatalf("%s: unknown code %q", name, code)
+			}
+		}
+	}
+}
+
+// Issue os-santiago/quarkus-super-heroes#14 used "## Acceptance": the
+// heading is tolerated, and the section still needs a list.
+func TestHandWrittenAcceptanceHeadingIsAdmitted(t *testing.T) {
+	issue := validIssue()
+	issue.Body += "\n\n## Acceptance\n- Search returns the same results\n- Latency is covered by a regression test\n"
+	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
+	if got := Evaluate(issue, DefaultPolicy()); got.Decision != Accepted || len(got.Codes) != 0 {
+		t.Fatalf("got %#v", got)
+	}
+	issue.Body = validIssue().Body + "\n\n## Acceptance\nSearch should keep working.\n"
+	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
+	if got := Evaluate(issue, DefaultPolicy()); got.Decision != NeedsClarification || strings.Join(got.Codes, ",") != "acceptance-criteria-missing" {
+		t.Fatalf("got %#v", got)
 	}
 }

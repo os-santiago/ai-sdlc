@@ -111,6 +111,10 @@ line names:
   when external review repair is enabled: `configuration` (the credential,
   manifest scope or clients are unavailable) or `unclassified` (see
   [external review repair](external-review-repair.md)).
+- release manager `admission-feedback`, only when admission feedback is
+  enabled: `configuration` (the publication credential does not build a
+  comment writer) or `unclassified` (the journal or the send failed; see
+  [admission feedback](admission-feedback.md)).
 
 Model stages embed `modelbroker.SafeFailureStage`. The other loops log no
 diagnostic and use `stage="unclassified"`. They are: verifier

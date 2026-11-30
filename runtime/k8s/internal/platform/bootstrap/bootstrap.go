@@ -64,7 +64,24 @@ func ValidateMode() error {
 	if release == "true" && provenance != "true" {
 		return errors.New("release requires verified provenance")
 	}
+	feedback := os.Getenv("AI_SDLC_ADMISSION_FEEDBACK")
+	if feedback != "" && feedback != "false" && feedback != "true" {
+		return errors.New("invalid admission feedback option")
+	}
+	if feedback == "true" && option != "true" {
+		return errors.New("admission feedback requires verified publication")
+	}
 	return nil
+}
+
+// AdmissionFeedbackEnabled reports whether the installation enables admission
+// feedback (AI_SDLC_ADMISSION_FEEDBACK, off by default): the admission
+// controller journals a fixed-template issue comment for a decision the
+// issue author can act on, and the release manager posts it once with the
+// publication credential. It requires publication, which holds that
+// credential.
+func AdmissionFeedbackEnabled() bool {
+	return PublicationEnabled() && os.Getenv("AI_SDLC_ADMISSION_FEEDBACK") == "true"
 }
 func ReleaseEnabled() bool { return ValidateMode() == nil && os.Getenv("AI_SDLC_RELEASE") == "true" }
 

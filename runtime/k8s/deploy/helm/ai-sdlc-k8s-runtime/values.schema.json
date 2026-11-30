@@ -1212,6 +1212,18 @@
         }
       }
     },
+    "admissionFeedback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
     "merge": {
       "type": "object",
       "additionalProperties": false,

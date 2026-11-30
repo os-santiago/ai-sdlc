@@ -99,6 +99,17 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 // read and allowance) only when the installation enables the feature, which
 // requires verification, independent review, publication and merge.
 func (db *DB) ProvisionRolesForExternalReview(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview bool) error {
+	return db.ProvisionRolesForAdmissionFeedback(ctx, passwords, mode, review, publication, merge, build, provenance, promotion, deployment, externalReview, false)
+}
+
+// ProvisionRolesForAdmissionFeedback also grants the admission feedback
+// journal (docs/operations/admission-feedback.md) only when the installation
+// enables the feature, which requires publication: the admission controller
+// may then record a pending comment and the release manager may send it.
+func (db *DB) ProvisionRolesForAdmissionFeedback(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback bool) error {
+	if admissionFeedback && !publication {
+		return errors.New("admission feedback requires verified publication")
+	}
 	if externalReview && (mode != "verification" || !review || !publication || !merge) {
 		return errors.New("external review repair requires verification, independent review, publication and merge")
 	}
@@ -251,6 +262,12 @@ func (db *DB) ProvisionRolesForExternalReview(ctx context.Context, passwords map
 			}
 			if externalReview && component == "release-manager" {
 				statements = append(statements, externalRepairReleaseManagerPrivileges...)
+			}
+			if admissionFeedback && component == "admission-controller" {
+				statements = append(statements, admissionFeedbackRecorderPrivileges...)
+			}
+			if admissionFeedback && component == "release-manager" {
+				statements = append(statements, admissionFeedbackSenderPrivileges...)
 			}
 			if build && component == "release-manager" {
 				statements = append(statements, `GRANT SELECT ON build_handoffs TO aisdlc_release_manager`, `GRANT INSERT(merge_id,command_id,payload_digest) ON build_handoffs TO aisdlc_release_manager`)
