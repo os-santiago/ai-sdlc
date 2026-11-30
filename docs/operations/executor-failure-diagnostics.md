@@ -483,9 +483,10 @@ included:
     redacted, because they would match common words, so such a value printed
     on its own can appear in an excerpt;
   - credential-shaped values: the secret-scan vendor rules; assignments
-    (`PASSWORD=...`, `password: ...`, `"token": "..."`, but not a test
-    location such as `TokenServiceTest.shouldRefresh:42`, and not a boolean
-    or numeric value such as `token.enabled=true`); the XML elements
+    (`PASSWORD=...`, `password: ...`, `"token": "..."`, `{"password":"..."}`, but not a test
+    location such as `TokenServiceTest.shouldRefresh:42`, and not a value
+    that is only a boolean or a number such as `token.enabled=true`;
+    `password=1234 maple river` goes whole); the XML elements
     `<password>`, `<token>`, `<secret>` and similar exact names (not
     `<tokenizer>`); the options `--password`, `--token` and `--secret`;
     authorization schemes (`Bearer ...`); URL user information (up to the

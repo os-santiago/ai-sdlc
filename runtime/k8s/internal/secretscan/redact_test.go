@@ -107,6 +107,10 @@ func TestRedactKeepsBuildTextAroundCredentialWords(t *testing.T) {
 		"spring.datasource.password: hunter2x": "spring.datasource.password: [redacted]",
 		"DB_PASSWORD=hunter2x":                 "DB_PASSWORD=[redacted]",
 		"token.enabled=true password=hunter2x": "token.enabled=true password=[redacted]",
+		`{"password":"hunter2x","id":1}`:       `{"password":[redacted],"id":1}`,
+		"password=1234 maple river":            "password=[redacted]",
+		"tokens=3, failures=0":                 "tokens=3, failures=0",
+		"token=true --token hunter2x":          "token=true --token [redacted]",
 		"password=1234abcd":                    "password=[redacted]",
 	} {
 		if got := Redact(line); got != want {

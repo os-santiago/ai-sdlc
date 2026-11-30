@@ -109,6 +109,15 @@ class DependencyKeyTests(unittest.TestCase):
             'resume long equals': ['mvn', '-o', '--resume-from=a', 'test'],
             'resume single dash': ['mvn', '-o', '-resume-from', 'a', 'test'],
             'double-dash pl': ['mvn', '-o', '--pl', 'rest-villains', 'test'],
+            'quoted separator': ['sh', '-c', "mvn -o '-Dlabel=a;b' -pl a test"],
+            'escaped separator': ['sh', '-c', 'mvn -o -Dlabel=a\\;b -pl a test'],
+            'literal argv pipe': ['mvn', '-Dpattern=a|b', '--projects=rest-villains', 'test'],
+            'second command': ['sh', '-c', 'mvn -o -f a/pom.xml test; mvn -o -pl b test'],
+            'combined shell flag': ['bash', '-ec', 'mvn -o -pl a test'],
+            'timeout duration': ['timeout', '600', 'mvn', '-o', '-pl', 'a', 'test'],
+            'env options': ['env', '-i', 'MAVEN_ARGS=-pl a', 'mvn', '-o', 'test'],
+            'dash c not a shell': ['mvn', '-o', '-c', 'x|y', '-pl', 'a', 'test'],
+            'env then shell': ['env', 'FOO=1', 'sh', '-c', 'mvn -o -pl a test'],
             'double-dash pl equals': ['mvn', '-o', '--pl=a', 'test'],
             'double-dash rf': ['mvn', '-o', '--rf', ':a', 'test'],
         }.items():
@@ -138,6 +147,8 @@ class DependencyKeyTests(unittest.TestCase):
                               'projects property': ['mvn', '-o', '-Dprojects=a', '-f', 'projects/pom.xml', 'test'],
                               'rm -rf before mvn': ['sh', '-c', 'rm -rf target && mvn -o -f a/pom.xml test'],
                               'launcher options': ['timeout', '--pl', '600', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
+                              'maven as argument': ['sh', '-c', "printf '%s' mvn -pl; mvn -o -f a/pom.xml test"],
+                              'echo mvn': ['sh', '-c', 'echo mvn -pl a && mvn -o -f a/pom.xml test'],
                               'other tools': ['sh', '-c', 'date --rfc-3339=s; docker --platform x y; mvn -o test; cp -rf a b'],
                               'no maven': ['npm', 'test', '--', '-pl']}.items():
             manifest = copy.deepcopy(MANIFEST)

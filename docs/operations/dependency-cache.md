@@ -152,19 +152,26 @@ verifier settings and rendered pods.
   `projects`, `rf` or `resume-from`, by exact option name, with one or two
   dashes (Maven accepts both for any option), and with an optional `=value`
   or a following value. The refusal names the option it found.
-  Only Maven's own words count: those after a Maven launcher (`mvn`, `mvnw`,
-  `mvnd`), up to the next shell separator (`;`, `&`, `|`, `(`, `)`, a
-  newline), in an argv or a `sh -c` script, plus a `MAVEN_ARGS=...`
-  assignment before the launcher in the same command and the manifest's
-  `MAVEN_ARGS`. So `sh -c "rm -rf target && mvn -o -f a/pom.xml test"` is
-  accepted, and `mvn -o -rf :b` or `mvn --pl a` is refused.
+  Only Maven's own words count. A command's executable is its first word
+  after `NAME=value` assignments and the wrappers `env`, `exec`, `command`,
+  `time`, `nice`, `nohup` and `timeout` (with their options). When that
+  executable is a Maven launcher (`mvn`, `mvnw`, `mvnd`), its arguments are
+  checked, and so is a `MAVEN_ARGS=...` assignment before it. The manifest's
+  `MAVEN_ARGS` is checked when any command runs Maven. Direct arguments are
+  taken as they are. The script a shell runs (`sh -c`, also `bash -ec`) is
+  split into commands at unquoted, unescaped separators (`;`, `&`, `|`, `(`,
+  `)`, a backquote, a newline), and its quotes and escapes are handled the
+  way the shell handles them. So:
+  - accepted: `sh -c "rm -rf target && mvn -o -f a/pom.xml test"`, `printf '%s' mvn -pl`;
+  - refused: `mvn -o -rf :b`, `mvn --pl a` and `sh -c "mvn '-Dlabel=a;b' -pl a"`.
 
   It is not a shell interpreter. Known false negatives: a selection reached
   through indirection (a shell variable, `eval`, a script or wrapper the
-  command calls, an alias), a short option with its value attached
-  (`-plrest-villains`), and a module-local `.mvn/maven.config` (Maven reads
-  the one at the project base directory it detects; the installer checks
-  only the root one).
+  command calls, an alias, a wrapper other than those listed), a short
+  option with its value attached (`-plrest-villains`), and a module-local
+  `.mvn/maven.config` (Maven reads the one at the project base directory it
+  detects; the installer checks only the root one).
+
   Use the per-module form instead:
 
   ```json

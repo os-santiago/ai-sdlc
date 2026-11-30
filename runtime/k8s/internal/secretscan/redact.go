@@ -24,10 +24,11 @@ var (
 	// quoted value goes up to its closing quote (or the end of a cut line);
 	// an unquoted one goes to the end of the line, since where a value with
 	// spaces ends cannot be known.
-	// A ':' separator needs whitespace after it (password: x, "token": "x"),
+	// A ':' after an unquoted name needs whitespace after it (password: x),
 	// so test locations such as TokenServiceTest.shouldRefresh:42 do not
-	// match; '=', ':=' and '=>' need none.
-	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)[A-Za-z0-9_.-]*["']?\s*(?::=|=>|=|:\s)\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`)
+	// match; after a quoted name ("password":"x", compact JSON) it needs
+	// none, and neither do '=', ':=' and '=>'.
+	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)[A-Za-z0-9_.-]*(?:["']\s*(?::=|=>|[:=])|\s*(?::=|=>|=|:\s))\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`)
 	// plainValue is a boolean or a number, which a flag such as
 	// token.enabled=true or tokens=3 assigns and which is not a credential.
 	plainValue = regexp.MustCompile(`(?i)^["']?(true|false|yes|no|on|off|null|[0-9]+)["']?$`)
@@ -86,10 +87,12 @@ func Redact(line string) string {
 	})
 }
 
-// redactAssignments redacts each assigned credential value. A value whose
-// first word is a placeholder, a boolean or a number (token.enabled=true) is
-// kept, and the rest of the line after that word is scanned again, so a
-// credential later on the line still goes.
+// redactAssignments redacts each assigned credential value. The whole value
+// decides: it is kept only when it is a placeholder, a boolean or a number
+// (token.enabled=true), or when its first word is one and what follows starts
+// another field (token.enabled=true password=x, tokens=3, failures=0), in
+// which case the rest of the line is scanned again, so a credential later on
+// the line still goes. password=1234 maple river goes whole.
 func redactAssignments(line string) string {
 	var out strings.Builder
 	for line != "" {
@@ -98,13 +101,18 @@ func redactAssignments(line string) string {
 			break
 		}
 		value := line[m[4]:m[5]]
-		word := value
-		if i := strings.IndexAny(value, " \t"); i >= 0 && value[0] != '"' && value[0] != '\'' {
-			word = value[:i]
+		keep := len(value)
+		if value[0] != '"' && value[0] != '\'' {
+			if i := strings.IndexAny(value, " \t,;"); i >= 0 {
+				keep = i
+				if !nextField.MatchString(value[i:]) {
+					keep = -1
+				}
+			}
 		}
-		if placeholder.MatchString(word) || plainValue.MatchString(word) {
-			out.WriteString(line[:m[4]+len(word)])
-			line = line[m[4]+len(word):]
+		if keep >= 0 && (placeholder.MatchString(value[:keep]) || plainValue.MatchString(value[:keep])) {
+			out.WriteString(line[:m[4]+keep])
+			line = line[m[4]+keep:]
 			continue
 		}
 		out.WriteString(line[:m[4]] + Redacted)
@@ -113,6 +121,10 @@ func redactAssignments(line string) string {
 	out.WriteString(line)
 	return out.String()
 }
+
+// nextField is what follows a kept first word when it starts another field:
+// a separator, or a word that is itself an assignment or an option.
+var nextField = regexp.MustCompile(`^(?:\s*[,;]|\s+(?:-|[A-Za-z0-9_."'-]+\s*(?:=|:\s)))`)
 
 // redactURL redacts a URL's user information. It is everything before the
 // last '@', when that part is user information

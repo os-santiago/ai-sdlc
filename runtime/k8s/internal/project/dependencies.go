@@ -97,14 +97,8 @@ func selectsReactorProjects(v Verification) string {
 	}
 	maven := false
 	for _, argv := range commands {
-		for _, words := range shellCommands(argv) {
-			launcher := -1
-			for i, word := range words {
-				if mavenPrograms[path.Base(word)] {
-					launcher = i
-					break
-				}
-			}
+		for _, words := range argvCommands(argv) {
+			launcher, prefix := mavenLauncher(words)
 			if launcher < 0 {
 				continue
 			}
@@ -112,11 +106,9 @@ func selectsReactorProjects(v Verification) string {
 			if option := firstSelection(words[launcher+1:]); option != "" {
 				return option
 			}
-			// An assignment's value may have been split by quoting:
-			// every word from MAVEN_ARGS= up to the launcher counts.
-			for i, word := range words[:launcher] {
+			for _, word := range prefix {
 				if value, ok := strings.CutPrefix(word, "MAVEN_ARGS="); ok {
-					if option := firstSelection(append([]string{value}, words[i+1:launcher]...)); option != "" {
+					if option := firstSelection(strings.Fields(value)); option != "" {
 						return option
 					}
 				}
@@ -129,36 +121,136 @@ func selectsReactorProjects(v Verification) string {
 	return ""
 }
 
-// shellSeparator is a word that ends one shell command.
-const shellSeparator = "\x00"
+// Programs that only start the command after them, with their options.
+var (
+	shellPrograms   = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true, "zsh": true}
+	commandWrappers = map[string]bool{"env": true, "exec": true, "command": true, "time": true, "nice": true, "nohup": true, "timeout": true}
+	assignment      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	shellCFlag      = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
+)
 
-// shellCommands splits an argv into the commands it runs: each argument is
-// split on whitespace, and on shell operators (; & | ( ) newline and
-// backquote), which end a command; quotes and backslashes are removed without
-// splitting, so the shell's concatenation (--pro'jects'=a is --projects=a) is
-// kept. A quoted argument with spaces is split, which only makes the check
-// more conservative.
-func shellCommands(argv []string) [][]string {
+// mavenLauncher returns the index of the Maven launcher that a command runs,
+// or -1, and the assignments before it. The executable is the command's first
+// word after NAME=value assignments and the wrappers env, exec, command,
+// time, nice, nohup and timeout (with their options, and timeout's
+// duration), so a Maven name that is only an argument (printf '%s' mvn -pl)
+// does not count.
+func mavenLauncher(words []string) (int, []string) {
+	var prefix []string
+	wrapper := ""
+	for i := 0; i < len(words); i++ {
+		word := words[i]
+		switch {
+		case assignment.MatchString(word):
+			prefix = append(prefix, word)
+		case wrapper != "" && strings.HasPrefix(word, "-"):
+		case wrapper == "timeout":
+			wrapper = "timeout-duration"
+		case commandWrappers[path.Base(word)]:
+			wrapper = path.Base(word)
+		default:
+			if mavenPrograms[path.Base(word)] {
+				return i, prefix
+			}
+			return -1, nil
+		}
+	}
+	return -1, nil
+}
+
+// argvCommands splits an argv into the commands it runs. Its arguments are
+// words as they are, except the script a shell runs (sh -c '<script>', also
+// with combined flags such as -ec), which shellCommands splits; the script's
+// own arguments start another command.
+func argvCommands(argv []string) [][]string {
 	var commands [][]string
 	var current []string
-	for _, arg := range argv {
-		arg = strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(arg)
-		for _, r := range ";&|()`\n\r" {
-			arg = strings.ReplaceAll(arg, string(r), " "+shellSeparator+" ")
+	shell := false
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if shell && shellCFlag.MatchString(arg) && i+1 < len(argv) {
+			current = append(current, arg)
+			commands = append(commands, current)
+			commands = append(commands, shellCommands(argv[i+1])...)
+			current, shell = nil, false
+			i++
+			continue
 		}
-		for _, word := range strings.Fields(arg) {
-			if word == shellSeparator {
-				if len(current) > 0 {
-					commands, current = append(commands, current), nil
-				}
-				continue
-			}
-			current = append(current, word)
+		if len(current) == 0 || commandWrappers[path.Base(current[len(current)-1])] || assignment.MatchString(current[len(current)-1]) {
+			shell = shell || shellPrograms[path.Base(arg)]
 		}
+		current = append(current, arg)
 	}
 	if len(current) > 0 {
 		commands = append(commands, current)
 	}
+	return commands
+}
+
+// shellCommands splits a shell script into its commands' words, as the shell
+// does for these purposes: unquoted whitespace separates words, unquoted
+// operators (; & | ( ) newline and backquote) end a command, single quotes
+// keep everything, double quotes keep everything but a backslash escape, and
+// a backslash outside single quotes escapes the next character. Quotes are
+// removed and adjacent parts concatenate (--pro'jects'=a is --projects=a).
+func shellCommands(script string) [][]string {
+	var commands [][]string
+	var current []string
+	var word strings.Builder
+	inWord := false
+	endWord := func() {
+		if inWord {
+			current = append(current, word.String())
+			word.Reset()
+			inWord = false
+		}
+	}
+	endCommand := func() {
+		endWord()
+		if len(current) > 0 {
+			commands, current = append(commands, current), nil
+		}
+	}
+	quote := byte(0)
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				word.WriteByte(c)
+			}
+		case quote == '"':
+			switch {
+			case c == '"':
+				quote = 0
+			case c == '\\' && i+1 < len(script):
+				i++
+				word.WriteByte(script[i])
+			default:
+				word.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote, inWord = c, true
+		case c == '\\':
+			if i+1 < len(script) {
+				i++
+				if script[i] != '\n' {
+					word.WriteByte(script[i])
+					inWord = true
+				}
+			}
+		case c == ' ' || c == '\t':
+			endWord()
+		case strings.IndexByte(";&|()`\n\r", c) >= 0:
+			endCommand()
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	endCommand()
 	return commands
 }
 

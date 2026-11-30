@@ -57,8 +57,6 @@ RUNTIME_CLASS = 'ai-sdlc-offline'
 # separators a shell script splits on, and the quotes and backslashes it
 # removes without splitting (--pro'jects'=a is --projects=a).
 MAVEN_PROGRAMS = frozenset(('mvn', 'mvnw', 'mvnd', 'mvn.cmd', 'mvnw.cmd'))
-SHELL_OPERATORS = re.compile(r'[;&|()`\n\r]')
-SHELL_QUOTES = re.compile(r'[\'"\\]')
 SELECTION_NAMES = frozenset(('pl', 'projects', 'rf', 'resume-from'))
 MAVEN_CONFIG = '.mvn/maven.config'
 REACTOR_SELECTION = ('verification.command or an analysis command selects Maven reactor projects (%r in %s; '
@@ -82,19 +80,109 @@ def selection(words):
     return None
 
 
-def shell_commands(argv):
-    """project.shellCommands: the commands an argv runs, as word lists split
-    on whitespace and ended by shell operators; quotes and backslashes are
-    removed without splitting."""
-    commands, current = [], []
-    for argument in argv:
-        for i, part in enumerate(SHELL_OPERATORS.split(SHELL_QUOTES.sub('', argument))):
-            if i and current:
-                commands, current = commands + [current], []
-            current += part.split()
+SHELL_PROGRAMS = frozenset(('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'))
+COMMAND_WRAPPERS = frozenset(('env', 'exec', 'command', 'time', 'nice', 'nohup', 'timeout'))
+ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
+SHELL_C_FLAG = re.compile(r'-[A-Za-z]*c[A-Za-z]*')
+
+
+def base(word):
+    return word.rsplit('/', 1)[-1]
+
+
+def shell_commands(script):
+    """project.shellCommands: a shell script's commands as word lists.
+    Unquoted whitespace separates words, unquoted operators end a command,
+    single quotes keep everything, double quotes keep all but a backslash
+    escape, a backslash elsewhere escapes the next character; quotes are
+    removed and adjacent parts concatenate."""
+    commands, current, word, in_word, quote, i = [], [], [], False, '', 0
+
+    def end_word():
+        nonlocal word, in_word
+        if in_word:
+            current.append(''.join(word))
+            word, in_word = [], False
+
+    while i < len(script):
+        c = script[i]
+        if quote == "'":
+            if c == "'":
+                quote = ''
+            else:
+                word.append(c)
+        elif quote == '"':
+            if c == '"':
+                quote = ''
+            elif c == '\\' and i + 1 < len(script):
+                i += 1
+                word.append(script[i])
+            else:
+                word.append(c)
+        elif c in '\'"':
+            quote, in_word = c, True
+        elif c == '\\':
+            if i + 1 < len(script):
+                i += 1
+                if script[i] != '\n':
+                    word.append(script[i])
+                    in_word = True
+        elif c in ' \t':
+            end_word()
+        elif c in ';&|()`\n\r':
+            end_word()
+            if current:
+                commands.append(current)
+                current = []
+        else:
+            word.append(c)
+            in_word = True
+        i += 1
+    end_word()
     if current:
         commands.append(current)
     return commands
+
+
+def argv_commands(argv):
+    """project.argvCommands: the commands an argv runs. Arguments are words
+    as they are, except the script a shell runs with -c (also combined flags
+    such as -ec); the script's own arguments start another command."""
+    commands, current, shell, i = [], [], False, 0
+    while i < len(argv):
+        arg = argv[i]
+        if shell and SHELL_C_FLAG.fullmatch(arg) and i + 1 < len(argv):
+            commands.append(current + [arg])
+            commands += shell_commands(argv[i + 1])
+            current, shell = [], False
+            i += 2
+            continue
+        if not current or base(current[-1]) in COMMAND_WRAPPERS or ASSIGNMENT.match(current[-1]):
+            shell = shell or base(arg) in SHELL_PROGRAMS
+        current.append(arg)
+        i += 1
+    if current:
+        commands.append(current)
+    return commands
+
+
+def maven_launcher(words):
+    """project.mavenLauncher: the index of the Maven launcher a command runs
+    (its first word after assignments and the wrappers, with their options
+    and timeout's duration), or None, and the assignments before it."""
+    prefix, wrapper = [], ''
+    for i, word in enumerate(words):
+        if ASSIGNMENT.match(word):
+            prefix.append(word)
+        elif wrapper and word.startswith('-'):
+            continue
+        elif wrapper == 'timeout':
+            wrapper = 'timeout-duration'
+        elif base(word) in COMMAND_WRAPPERS:
+            wrapper = base(word)
+        else:
+            return (i, prefix) if base(word) in MAVEN_PROGRAMS else (None, [])
+    return None, []
 
 
 def refuse_reactor_selection(verification, maven_config=None):
@@ -109,15 +197,15 @@ def refuse_reactor_selection(verification, maven_config=None):
     commands = [command] + [c for c in analysis.get('commands') or [] if isinstance(c, list)]
     maven = False
     for argv in commands:
-        for words in shell_commands([a for a in argv if isinstance(a, str)]):
-            launcher = next((i for i, w in enumerate(words) if w.rsplit('/', 1)[-1] in MAVEN_PROGRAMS), None)
+        for words in argv_commands([a for a in argv if isinstance(a, str)]):
+            launcher, prefix = maven_launcher(words)
             if launcher is None:
                 continue
             maven = True
             found = selection(words[launcher + 1:])
-            for i, w in enumerate(words[:launcher]):
+            for w in prefix:
                 if not found and w.startswith('MAVEN_ARGS='):
-                    found = selection([w[len('MAVEN_ARGS='):]] + words[i + 1:launcher])
+                    found = selection(w[len('MAVEN_ARGS='):].split())
             if found:
                 raise ValueError(REACTOR_SELECTION % (found, 'the command'))
     if not maven:
