@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -53,6 +55,234 @@ var (
 	// hide.
 	dependencyExcluded = append(append([]string{}, toolchainExcluded...), "/usr/bin", "/bin", "/sbin", "/usr/sbin", "/lib", "/lib64", "/usr/lib")
 )
+
+// ErrReactorSelection refuses a manifest with verification.dependencies whose
+// command runs Maven with a reactor selection (-pl/--projects). The
+// maven-dependencies Task fills the cache per module, from the module
+// directory, so the cache holds only what that module's build resolves. A
+// selection makes Maven read the model of every module in the reactor,
+// including the import BOMs of modules it never builds; offline, those are
+// missing and every run (the baseline too) fails before any test.
+var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis command selects Maven reactor projects (-pl/--projects or -rf/--resume-from, with one or two dashes), "+
+	"but the dependencies cache is filled per module, so offline Maven cannot read the other modules' import BOMs; "+
+	"run Maven on each module's POM instead, for example \"mvn -o -f <module>/pom.xml test\", or sh -c with one such command per module",
+	ErrManifest)
+
+// mavenPrograms are the Maven launchers a command may name, by base name.
+var mavenPrograms = map[string]bool{"mvn": true, "mvnw": true, "mvnd": true, "mvn.cmd": true, "mvnw.cmd": true}
+
+// reactorSelectionError names the option that made a manifest refused.
+func reactorSelectionError(option string) error {
+	return fmt.Errorf("%w (found %q)", ErrReactorSelection, option)
+}
+
+// selectsReactorProjects returns the first reactor selection the verification
+// or analysis commands give Maven, or "": an option among the words after a
+// Maven launcher, up to the next shell separator (in an argv or a sh -c
+// script); a MAVEN_ARGS=... assignment before the launcher in the same
+// command (env MAVEN_ARGS=-pl a mvn ...); or, when a command runs Maven, the
+// manifest's MAVEN_ARGS, which Maven 3.9 prepends to its arguments.
+// .mvn/maven.config, a dependency key file, is checked by the cache
+// installer, which reads the base revision.
+//
+// Known false negatives: a selection reached through indirection (a shell
+// variable, eval, a script or wrapper the command calls, an alias), a short
+// option with its value attached (-plrest-villains) and a module-local
+// .mvn/maven.config are not seen. The check catches the mismatch in the forms
+// manifests use; it is not a shell interpreter.
+func selectsReactorProjects(v Verification) string {
+	commands := [][]string{v.Command}
+	if v.Analysis != nil {
+		commands = append(commands, v.Analysis.Commands...)
+	}
+	maven := false
+	for _, argv := range commands {
+		for _, words := range argvCommands(argv) {
+			launcher, prefix := mavenLauncher(words)
+			if launcher < 0 {
+				continue
+			}
+			maven = true
+			if option := firstSelection(words[launcher+1:]); option != "" {
+				return option
+			}
+			for _, word := range prefix {
+				if value, ok := strings.CutPrefix(word, "MAVEN_ARGS="); ok {
+					if option := firstSelection(strings.Fields(value)); option != "" {
+						return option
+					}
+				}
+			}
+		}
+	}
+	if maven {
+		return firstSelection(strings.Fields(v.Env["MAVEN_ARGS"]))
+	}
+	return ""
+}
+
+// Programs that only start the command after them, with their options.
+var (
+	shellPrograms   = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true, "zsh": true}
+	commandWrappers = map[string]bool{"env": true, "exec": true, "command": true, "time": true, "nice": true, "nohup": true, "timeout": true}
+	assignment      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	shellCFlag      = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
+)
+
+// mavenLauncher returns the index of the Maven launcher that a command runs,
+// or -1, and the assignments before it. The executable is the command's first
+// word after NAME=value assignments and the wrappers env, exec, command,
+// time, nice, nohup and timeout (with their options, and timeout's
+// duration), so a Maven name that is only an argument (printf '%s' mvn -pl)
+// does not count.
+func mavenLauncher(words []string) (int, []string) {
+	var prefix []string
+	wrapper := ""
+	for i := 0; i < len(words); i++ {
+		word := words[i]
+		switch {
+		case assignment.MatchString(word):
+			prefix = append(prefix, word)
+		case wrapper != "" && strings.HasPrefix(word, "-"):
+		case wrapper == "timeout":
+			wrapper = "timeout-duration"
+		case commandWrappers[path.Base(word)]:
+			wrapper = path.Base(word)
+		default:
+			if mavenPrograms[path.Base(word)] {
+				return i, prefix
+			}
+			return -1, nil
+		}
+	}
+	return -1, nil
+}
+
+// argvCommands splits an argv into the commands it runs. Its arguments are
+// words as they are, except the script a shell runs (sh -c '<script>', also
+// with combined flags such as -ec), which shellCommands splits; the script's
+// own arguments start another command.
+func argvCommands(argv []string) [][]string {
+	var commands [][]string
+	var current []string
+	shell := false
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if shell && shellCFlag.MatchString(arg) && i+1 < len(argv) {
+			current = append(current, arg)
+			commands = append(commands, current)
+			commands = append(commands, shellCommands(argv[i+1])...)
+			current, shell = nil, false
+			i++
+			continue
+		}
+		if len(current) == 0 || commandWrappers[path.Base(current[len(current)-1])] || assignment.MatchString(current[len(current)-1]) {
+			shell = shell || shellPrograms[path.Base(arg)]
+		}
+		current = append(current, arg)
+	}
+	if len(current) > 0 {
+		commands = append(commands, current)
+	}
+	return commands
+}
+
+// shellCommands splits a shell script into its commands' words, as the shell
+// does for these purposes: unquoted whitespace separates words, unquoted
+// operators (; & | ( ) newline and backquote) end a command, single quotes
+// keep everything, double quotes keep everything but a backslash escape, and
+// a backslash outside single quotes escapes the next character. Quotes are
+// removed and adjacent parts concatenate (--pro'jects'=a is --projects=a).
+func shellCommands(script string) [][]string {
+	var commands [][]string
+	var current []string
+	var word strings.Builder
+	inWord := false
+	endWord := func() {
+		if inWord {
+			current = append(current, word.String())
+			word.Reset()
+			inWord = false
+		}
+	}
+	endCommand := func() {
+		endWord()
+		if len(current) > 0 {
+			commands, current = append(commands, current), nil
+		}
+	}
+	quote := byte(0)
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				word.WriteByte(c)
+			}
+		case quote == '"':
+			switch {
+			case c == '"':
+				quote = 0
+			case c == '\\' && i+1 < len(script):
+				i++
+				word.WriteByte(script[i])
+			default:
+				word.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote, inWord = c, true
+		case c == '\\':
+			if i+1 < len(script) {
+				i++
+				if script[i] != '\n' {
+					word.WriteByte(script[i])
+					inWord = true
+				}
+			}
+		case c == ' ' || c == '\t':
+			endWord()
+		case strings.IndexByte(";&|()`\n\r", c) >= 0:
+			endCommand()
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	endCommand()
+	return commands
+}
+
+// firstSelection returns the first of words that is one of Maven's reactor
+// selection options, or "".
+func firstSelection(words []string) string {
+	for _, word := range words {
+		if reactorSelection(word) {
+			return word
+		}
+	}
+	return ""
+}
+
+// reactorSelection reports whether word is one of Maven's reactor selection
+// options by its exact name, with one or two dashes (Maven's parser takes
+// either for any option) and an optional =value (a following value is a
+// separate word): pl or projects, and rf or resume-from (resuming also builds
+// the whole reactor model).
+func reactorSelection(word string) bool {
+	name, ok := strings.CutPrefix(word, "-")
+	if !ok {
+		return false
+	}
+	name = strings.TrimPrefix(name, "-")
+	name, _, _ = strings.Cut(name, "=")
+	switch name {
+	case "pl", "projects", "rf", "resume-from":
+		return true
+	}
+	return false
+}
 
 func (d Dependencies) validate() error {
 	if validCachePath(d.CachePath) != nil || len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {

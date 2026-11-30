@@ -1,6 +1,8 @@
 package project
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -188,5 +190,136 @@ func TestMavenExampleManifestParses(t *testing.T) {
 		!m.Verification.MatchesHarness("rest-villains/pom.xml") || !m.Verification.MatchesHarness(".mvn/wrapper/maven-wrapper.properties") ||
 		m.Publication.Allows("rest-villains/pom.xml") || !m.Verification.MatchesTest("rest-villains/src/test/java/A.java") {
 		t.Fatalf("unexpected Maven example manifest: %+v", m)
+	}
+}
+
+// The maven-dependencies Task fills the cache per module, from the module
+// directory. A reactor selection from the root reads every module's model,
+// so a manifest that combines the two is refused with a message that names
+// the per-module form; the same command without a cache is unaffected.
+func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
+	maven := []string{"mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps"}
+	for name, command := range map[string][]string{
+		"short option":        append(append([]string{}, maven...), "-pl", "rest-villains", "test"),
+		"long option":         append(append([]string{}, maven...), "--projects", "a,b", "test"),
+		"long option equals":  append(append([]string{}, maven...), "--projects=a,b", "test"),
+		"wrapper":             {"./mvnw", "-o", "-pl", "a", "test"},
+		"wrapper path":        {"/workspaces/repository/mvnw", "-o", "--projects", "a", "test"},
+		"daemon":              {"mvnd", "-o", "-pl", "a", "test"},
+		"shell script":        {"sh", "-c", "mvn -o -pl a,b test"},
+		"shell sequence":      {"/bin/bash", "-c", "set -e; cd x && ./mvnw -o -f a/pom.xml test; mvn -o -pl b test"},
+		"quoted in script":    {"sh", "-c", "exec 'mvn' \"-pl\" a test"},
+		"env prefix":          {"env", "MAVEN_OPTS=-Xmx1g", "mvn", "-o", "-pl", "a", "test"},
+		"env MAVEN_ARGS":      {"env", "MAVEN_ARGS=--projects=a", "mvn", "-o", "test"},
+		"script MAVEN_ARGS":   {"sh", "-c", "MAVEN_ARGS=-pl\\ a mvn -o test"},
+		"quoted concat":       {"/bin/bash", "-c", "mvn -o --pro'jects'=a test"},
+		"double concat":       {"sh", "-c", `mvn -o --pro"jects"=a test`},
+		"escaped":             {"sh", "-c", `mvn -o -\pl a test`},
+		"single-dash long":    {"mvn", "-o", "-projects", "a", "test"},
+		"single-dash equals":  {"mvn", "-o", "-projects=a", "test"},
+		"resume short":        {"mvn", "-o", "-rf", ":a", "test"},
+		"resume long":         {"mvn", "-o", "--resume-from", "a", "test"},
+		"resume long equals":  {"mvn", "-o", "--resume-from=a", "test"},
+		"resume single dash":  {"mvn", "-o", "-resume-from=a", "test"},
+		"env resume":          {"env", "MAVEN_ARGS=-rf :a", "mvn", "-o", "test"},
+		"quoted separator":    {"sh", "-c", "mvn -o '-Dlabel=a;b' -pl a test"},
+		"escaped separator":   {"sh", "-c", `mvn -o -Dlabel=a\;b -pl a test`},
+		"literal argv pipe":   {"mvn", "-Dpattern=a|b", "--projects=rest-villains", "test"},
+		"second command":      {"sh", "-c", "mvn -o -f a/pom.xml test; mvn -o -pl b test"},
+		"combined shell flag": {"bash", "-ec", "mvn -o -pl a test"},
+		"env then shell":      {"env", "FOO=1", "sh", "-c", "mvn -o -pl a test"},
+		"timeout duration":    {"timeout", "600", "mvn", "-o", "-pl", "a", "test"},
+		"dash c not a shell":  {"mvn", "-o", "-c", "x|y", "-pl", "a", "test"},
+		"env options":         {"env", "-i", "MAVEN_ARGS=-pl a", "mvn", "-o", "test"},
+		"double-dash pl":      {"mvn", "-o", "--pl", "a", "test"},
+		"double-dash pl eq":   {"mvn", "-o", "--pl=a", "test"},
+		"double-dash rf":      {"mvn", "-o", "--rf", ":a", "test"},
+		"double-dash rf eq":   {"mvn", "-o", "--rf=:a", "test"},
+	} {
+		m := withDependencies()
+		m.Verification.Command = command
+		err := m.Validate()
+		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) {
+			t.Fatalf("%s: got %v", name, err)
+		}
+		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
+			t.Fatalf("%s: ParseManifest got %v", name, err)
+		}
+		m.Verification.Dependencies = nil
+		if err := m.Validate(); err != nil {
+			t.Fatalf("%s without a cache: %v", name, err)
+		}
+	}
+	m := withDependencies()
+	m.Verification.Command = []string{"sh", "-c", "rm -rf target && mvn -o -rf :b test"}
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) || !strings.Contains(err.Error(), `(found "-rf")`) ||
+		!strings.Contains(err.Error(), "-f <module>/pom.xml") {
+		t.Fatal("the refusal must name the option and the per-module form:", err)
+	}
+	m.Verification.Command = []string{"mvn", "--pl", "a"}
+	if err := m.Validate(); !strings.Contains(err.Error(), `(found "--pl")`) {
+		t.Fatal(err)
+	}
+	// Analysis commands run offline against the same cache.
+	m = withDependencies()
+	m.Verification.Analysis = &Analysis{Commands: [][]string{{"mvn", "-o", "-pl", "b", "verify"}}, TimeoutSeconds: 60}
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) {
+		t.Fatal("a selection in an analysis command was accepted:", err)
+	}
+	// MAVEN_ARGS is prepended by Maven 3.9, so a selection there counts.
+	m = withDependencies()
+	m.Verification.Env = map[string]string{"MAVEN_ARGS": "-B -pl rest-villains"}
+	if !errors.Is(m.Validate(), ErrReactorSelection) {
+		t.Fatal("a selection in MAVEN_ARGS was accepted")
+	}
+}
+
+func TestPerModuleAndNonMavenCommandsWithACacheAreAccepted(t *testing.T) {
+	for name, command := range map[string][]string{
+		"module pom":         {"mvn", "-B", "-o", "-Dmaven.repo.local.tail=/deps", "-f", "rest-villains/pom.xml", "test"},
+		"whole reactor":      {"mvn", "-o", "test"},
+		"per-module script":  {"sh", "-c", "mvn -o -f rest-villains/pom.xml test && mvn -o -f rest-heroes/pom.xml test"},
+		"profile option":     {"mvn", "-o", "-P", "ci", "-ntp", "test"},
+		"selection, no mvn":  {"npm", "test", "--", "-pl"},
+		"maven word in path": {"/opt/mvn-tools/run", "-pl"},
+		"property value":     {"mvn", "-o", "-Dprojects.list=-plain", "test"},
+		"quoted module pom":  {"sh", "-c", "mvn -o -f 'a/pom.xml' test"},
+		"other env args":     {"env", "MAVEN_ARGS=-B", "MAVEN_OPTS=-Xmx1g", "mvn", "-f", "a/pom.xml", "test"},
+		"rm -rf before mvn":  {"sh", "-c", "rm -rf target && mvn -o -f a/pom.xml test"},
+		"maven as argument":  {"sh", "-c", "printf '%s' mvn -pl; mvn -o -f a/pom.xml test"},
+		"echo mvn":           {"sh", "-c", "echo mvn -pl a && mvn -o -f a/pom.xml test"},
+		"script arguments":   {"sh", "-c", "mvn -o -f \"$1\" test", "sh", "-pl"},
+		// Options of the program that starts Maven are not Maven's.
+		"launcher options":   {"timeout", "--pl", "600", "mvn", "-o", "-f", "a/pom.xml", "test"},
+		"cp -rf after mvn":   {"sh", "-c", "mvn -o -f a/pom.xml test; cp -rf a b"},
+		"other tools":        {"sh", "-c", "date --rfc-3339=s | tee x && docker --platform linux/amd64 x; mvn -o test"},
+		"plugin-like option": {"mvn", "-o", "--plugin-x", "-platform", "-rfc", "test"},
+		"projects property":  {"mvn", "-o", "-Dprojects=a", "-Dresume-from=x", "test"},
+		"projects in value":  {"mvn", "-o", "-f", "projects/pom.xml", "test"},
+	} {
+		m := withDependencies()
+		m.Verification.Command = command
+		if err := m.Validate(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	m := withDependencies()
+	m.Verification.Env = map[string]string{"MAVEN_ARGS": "-pl a"}
+	m.Verification.Command = []string{"npm", "test"}
+	if err := m.Validate(); err != nil {
+		t.Fatal("MAVEN_ARGS without a Maven command:", err)
+	}
+}
+
+// A newline ends a shell command. Manifest commands cannot hold one (control
+// characters are refused), but the tokenizer must still split on it, like
+// the installer's.
+func TestShellCommandsSplitOnNewlines(t *testing.T) {
+	got := shellCommands("mvn -o -f a/pom.xml test\necho -pl done\nmvn -o -pl b test")
+	if fmt.Sprint(got) != "[[mvn -o -f a/pom.xml test] [echo -pl done] [mvn -o -pl b test]]" {
+		t.Fatal(got)
+	}
+	if got := shellCommands("mvn -o \\\n-pl b"); fmt.Sprint(got) != "[[mvn -o -pl b]]" {
+		t.Fatal("an escaped newline continues the command:", got)
 	}
 }

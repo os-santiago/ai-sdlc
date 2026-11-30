@@ -31,7 +31,7 @@ const (
 // runs inside the repository's pinned toolchain image:
 //
 //	repository-tests install <dest>
-//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze]
+//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose]
 //
 // The same binary, run inside the pinned toolchain image, copies a reviewed
 // toolchain root into a volume for the generation worker:
@@ -73,11 +73,16 @@ func main() {
 // is fixed, on a fresh copy of the verified tree written from memory. Their
 // exit codes go on the first result line.
 //
-//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze]
+// With the diagnose argument (the baseline and candidate runs only) a failed
+// test run's result line also carries a bounded, sanitized excerpt of its
+// output for operators (repositorytests.Run.Diagnostic); without it the
+// output is discarded.
+//
+//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose]
 func runRepositoryTests(ctx context.Context, args []string, out io.Writer, parent, uidPath string) error {
-	analyze := len(args) == 6 && args[5] == repositorytests.AnalyzeArgument
-	if (len(args) != 5 && !analyze) || len(args[4]) != 1 || args[4][0] < '1' || args[4][0] > '3' {
-		return errors.New("usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze]")
+	analyze, diagnose, ok := runFlags(args)
+	if !ok || len(args[4]) != 1 || args[4][0] < '1' || args[4][0] > '3' {
+		return errors.New("usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose]")
 	}
 	runs := int(args[4][0] - '0')
 	f, err := os.Open(args[0])
@@ -146,7 +151,7 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	// results.
 	results := make([]repositorytests.Run, 0, len(workspaces))
 	for _, workspace := range workspaces {
-		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1}
+		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose}
 		result, err := runner.Run(ctx)
 		if err != nil {
 			return err
@@ -175,6 +180,22 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	// One write after every run, so a failure leaves no partial result set.
 	_, err = out.Write(lines)
 	return err
+}
+
+// runFlags reads the optional arguments after the five positional ones:
+// analyze, then diagnose, each at most once, in that order.
+func runFlags(args []string) (analyze, diagnose, ok bool) {
+	if len(args) < 5 {
+		return false, false, false
+	}
+	flags := args[5:]
+	if len(flags) > 0 && flags[0] == repositorytests.AnalyzeArgument {
+		analyze, flags = true, flags[1:]
+	}
+	if len(flags) > 0 && flags[0] == repositorytests.DiagnoseArgument {
+		diagnose, flags = true, flags[1:]
+	}
+	return analyze, diagnose, len(flags) == 0
 }
 
 func readUID(path string) (string, error) {

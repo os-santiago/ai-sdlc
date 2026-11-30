@@ -2,9 +2,14 @@ package verificationflow
 
 import (
 	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -85,6 +90,105 @@ func RefusalDetail(err error) string {
 		return ""
 	}
 	return "rule=" + refused.Secret.Rule + " class=" + refused.Secret.PathClass
+}
+
+// RunDiagnostic is one failed repository-tests run's output excerpt, for
+// operators only: untrusted repository text, sanitized by the runner and
+// again by runDiagnostics.
+type RunDiagnostic struct {
+	Run        string // baseline or candidate
+	Repetition int    // 1-based, for the candidate's repeated runs
+	ExitCode   int
+	Text       string
+}
+
+// stopMarker is the phrase stop lines carry, in any case and spacing.
+var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
+
+// maxRunDiagnostics bounds the excerpts of one refusal: the baseline and
+// every candidate repetition.
+const maxRunDiagnostics = 1 + 3
+
+// compareRuns is the repository-tests controller's results and comparison
+// stages: it collects every run's result lines in run order (collect also
+// renews and fences), decides, and returns the decision, each run's result
+// digest by ledger kind, and, for a refusal recorded under current
+// authority, the DecisionError with the failed runs' operator-only excerpts.
+// setStage follows the stage the controller reports on a stop.
+func compareRuns(v project.Verification, changes []repositorytests.Change, collect func(run string) ([]repositorytests.Run, []byte, error),
+	fence func() error, setStage func(string)) (repositorytests.Decision, map[string]string, error) {
+	setStage("results")
+	results := map[string][]repositorytests.Run{}
+	logs := map[string]string{}
+	for _, run := range repositorytests.RunNames() {
+		runs, raw, e := collect(run)
+		if e != nil || len(runs) == 0 {
+			return repositorytests.Decision{}, nil, ControllerError{"results"}
+		}
+		results[run], logs[repositorytests.LedgerKind(run)] = runs, authority.Digest(raw)
+	}
+	setStage("comparison")
+	decision := repositorytests.Decide(v, repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0], Cross: results[repositorytests.RunCross][0],
+		Candidate: results[repositorytests.RunCandidate], Changes: changes})
+	if !decision.Passed {
+		// A refusal is recorded only under current authority.
+		if fence() != nil {
+			return decision, nil, ControllerError{"authority"}
+		}
+		return decision, nil, decisionRefusal(decision.Reason, v, results)
+	}
+	return decision, logs, nil
+}
+
+// decisionRefusal is the refusal of a failed decision, with the failed runs'
+// operator-only excerpts.
+func decisionRefusal(reason string, v project.Verification, results map[string][]repositorytests.Run) DecisionError {
+	return DecisionError{Reason: reason, Diagnostics: runDiagnostics(v, results)}
+}
+
+// runDiagnostics collects the excerpts of the runs that failed, in run order,
+// sanitized again with the manifest's secret-named env values. Only the runs
+// the runner diagnoses count: the cross run never carries an excerpt, and
+// one there is ignored.
+func runDiagnostics(v project.Verification, results map[string][]repositorytests.Run) []RunDiagnostic {
+	literals := repositorytests.SecretLiterals(v.Env)
+	var out []RunDiagnostic
+	for _, name := range repositorytests.RunNames() {
+		if !repositorytests.Diagnoses(name) {
+			continue
+		}
+		for i, run := range results[name] {
+			if run.ExitCode == 0 || len(out) == maxRunDiagnostics {
+				continue
+			}
+			if text := repositorytests.SanitizeDiagnostic(run.Diagnostic, literals); text != "" {
+				out = append(out, RunDiagnostic{Run: name, Repetition: i + 1, ExitCode: run.ExitCode, Text: text})
+			}
+		}
+	}
+	return out
+}
+
+// OperatorDiagnostics renders a refusal's run excerpts as log lines, one per
+// failed run, for example
+//
+//	run=baseline repetition=1 exitCode=1 output="[ERROR] ...\n..."
+//
+// The excerpt is Go-quoted, so it stays on one line and cannot forge another
+// log record. Any other error has none. The lines never say "stopped safely",
+// not even inside the excerpt, so tools that collect stop lines into reports
+// (tools/evaluation/run_battery.py) never pick up repository output.
+func OperatorDiagnostics(err error) []string {
+	var refused DecisionError
+	if !errors.As(err, &refused) {
+		return nil
+	}
+	lines := make([]string, 0, len(refused.Diagnostics))
+	for _, d := range refused.Diagnostics {
+		lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+
+			" output="+strconv.Quote(stopMarker.ReplaceAllString(d.Text, "stopped-safely")))
+	}
+	return lines
 }
 
 // createStop names which step of creating a verification resource failed.

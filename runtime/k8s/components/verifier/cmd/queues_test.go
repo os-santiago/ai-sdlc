@@ -137,3 +137,21 @@ func TestSecretRefusalLogNamesOnlyTheRuleAndPathClass(t *testing.T) {
 		t.Fatal("secret refusal not counted under its stage")
 	}
 }
+
+// A refusal's failed-run excerpts follow its stop line, one quoted line each,
+// labelled operator-only, and never as a stop line that tools collect.
+func TestRefusalLogsItsRunDiagnosticsForOperators(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	reconcileQueues(context.Background(), nil, func(context.Context) (string, error) {
+		return "", verificationflow.DecisionError{Reason: "baseline-failing", Diagnostics: []verificationflow.RunDiagnostic{
+			{Run: "baseline", Repetition: 1, ExitCode: 1, Text: "[ERROR] Non-resolvable import POM\n[INFO] BUILD FAILURE"}}}
+	}, nil)
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) != 2 || !strings.HasSuffix(lines[0], "verification reconciliation stopped safely: refused-baseline-failing") ||
+		!strings.HasSuffix(lines[1], `verification diagnostic (operator only, untrusted repository output): run=baseline repetition=1 exitCode=1 output="[ERROR] Non-resolvable import POM\n[INFO] BUILD FAILURE"`) ||
+		strings.Contains(lines[1], "stopped safely") {
+		t.Fatalf("log = %q", buf.String())
+	}
+}

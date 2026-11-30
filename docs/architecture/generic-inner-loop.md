@@ -54,11 +54,15 @@ The sandboxed verifier runs the manifest's command on three trees:
 | candidate | candidate revision, repeated | the change passes, consistently |
 
 The runner gives the command only fixed variables (PATH, HOME, TMPDIR,
-LC_ALL, TZ, CI) plus the manifest's reviewed `env`, and discards untrusted
-output. It
+LC_ALL, TZ, CI) plus the manifest's reviewed `env`, and never uses its
+output as evidence. It
 reads only a regular report file inside the workspace and emits one bounded
 result: an exit code and per-test status keyed by the sha256 of the test
-identity.
+identity. A failed baseline or candidate run's result (never the cross
+run's) also carries a sanitized excerpt of the output (the first `[ERROR]`
+lines and the last lines, at most 4 KiB) that the decision ignores and the
+verifier logs for operators; see
+[why a refused run failed](../operations/executor-failure-diagnostics.md#why-a-refused-run-failed).
 
 **Decision rules.** Each refusal has one reason, checked in this order:
 

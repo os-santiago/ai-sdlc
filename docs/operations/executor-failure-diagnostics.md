@@ -446,6 +446,99 @@ computed) and `dependencies-unavailable` (the verifier namespace has no
 sealed, bound cache claim `deps-<key>` for the base revision). Fill and seal
 the cache for that revision; see [the dependency cache](dependency-cache.md).
 
+### Why a refused run failed
+
+A refusal such as `refused-baseline-failing` or `refused-candidate-failed`
+names the rule, not the build error, and the test pods are deleted when the
+verification ends. For each baseline or candidate run that exited non-zero,
+the verifier therefore logs one more line after the stop:
+
+```text
+verification diagnostic (operator only, untrusted repository output): run=baseline repetition=1 exitCode=1 output="[ERROR] Non-resolvable import POM: ...\n...\n[INFO] BUILD FAILURE"
+```
+
+`output` is an excerpt of the test command's stdout and stderr: the first
+`[ERROR]` lines (at most 12), then `...`, then the last lines (at most 24),
+together at most 4 KiB. It is Go-quoted, so it stays on one line.
+
+**Which runs.** Only the runs whose failure refuses the candidate get an
+excerpt: the baseline and the candidate (the runs that also execute any
+`verification.analysis`). Their pods pass the runner the `diagnose`
+argument. The cross run (the candidate's tests on the base code) is
+expected to fail on almost every verification and runs candidate-written
+tests, so it never keeps its output. Its result line stays exactly as before,
+and `CrossResultSHA256` stays deterministic. Analysis commands' own output
+is still discarded.
+
+**Untrusted text.** The excerpt is written by repository code, the candidate's
+included:
+
+- The runner removes terminal escape sequences and keeps only printable
+  ASCII. It then redacts:
+  - the values of the manifest's `env` variables whose name has a `PASS`,
+    `PASSWORD`, `PASSWD`, `PWD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `KEY` or
+    `APIKEY` segment (`DB_PASSWORD`, `SIGNING_KEY`), or ends in one of the
+    long words (`PGPASSWORD`, `CLIENTSECRET`, `SIGNINGKEY`). `KEYSTORE_TYPE`
+    and `MONKEY` do not match. Booleans and numbers of three digits or fewer
+    are skipped. Values are matched after the filtering, so values split by
+    control bytes are caught. Values shorter than four bytes are not
+    redacted, because they would match common words, so such a value printed
+    on its own can appear in an excerpt;
+  - credential-shaped values: the secret-scan vendor rules; assignments
+    (`PASSWORD=...`, `password: ...`, `password:x`,
+    `quarkus.datasource.password:x`, `dbPassword:"x"`, `"token": "..."`,
+    `{"password":"..."}`, but not a test
+    location such as `TokenServiceTest.shouldRefresh:42`, and not a value
+    that is only a boolean or a number of three digits or fewer, such as
+    `token.enabled=true`; `password=12345678` and
+    `password=123 maple river` go whole); XML elements named `<password>`,
+    `<token>`, `<secret>` and similar, also as the last part of a dotted or
+    dashed name (`<db.password>`, not `<tokenizer>`); the options
+    `--password`, `--token` and `--secret`, also `--db-password`;
+    authorization schemes (`Bearer ...`); URL user information (up to the
+    last `@`, but not a path with an `@` after the host); and long encoded
+    runs.
+
+  A line cut at the 1 KiB capture bound loses its partial last word and any
+  trailing start of such an `env` value. Each line is cut to 240 characters.
+  The verifier sanitizes the excerpt again before it logs it.
+- **Where it goes.** The excerpt is part of the baseline or candidate result
+  line. That line is the tests container's output, so it is also in that
+  container's log, kept by the kubelet on the node and readable through
+  `pods/log` in `ai-sdlc-verifiers` until the pod is deleted (and in the
+  node's log files until they rotate). For a passing verification, the proof's
+  `BaselineResultSHA256` is a digest of the baseline line, so it covers the
+  excerpt's bytes when the baseline failed. The proof never holds the text.
+  Beyond that, the excerpt is only in the verifier's log line above. It is
+  never stored in the database, never in the decision summary, never counted
+  in a metric, and never passed to a model or the independent reviewer.
+  Feeding failures back to generation is a separate design
+  ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)), and it would
+  need its own trust review.
+- The verifier's line never contains `stopped safely` (the phrase is
+  rewritten inside the excerpt in any case or spacing), so tools that collect
+  stop lines, such as the evaluation battery, do not copy repository output
+  into their reports.
+- Redaction is heuristic. It removes the common credential shapes and the
+  manifest's secret-named values, but it cannot recognise every secret: a
+  credential printed without a recognisable name or shape can remain. Review
+  an excerpt before pasting it into a model prompt, an issue or a report.
+
+**Upgrade order.** The verifier renders the `diagnose` argument, and the
+runner in the `model-mailbox` image adds the field the verifier parses
+strictly. Upgrade the mailbox image together with, or before, the verifier:
+
+| Mailbox (runner) | Verifier | Result |
+|---|---|---|
+| new | old | Compatible: the old verifier passes no `diagnose`, so no run emits an excerpt |
+| old | new | Every verification fails: the old runner refuses the unknown `diagnose` argument in the baseline and candidate pods |
+
+(Without the argument, a new runner on every run would have broken every
+verification with an old verifier, because the cross run fails on nearly
+every passing verification and its line would carry the new field.)
+
+Read the excerpt with `kubectl logs deploy/ai-sdlc-verifier -c verifier`.
+
 In battery 24 a verification stopped at plain `candidate` 3 s after the
 verifier's readiness probe timed out, while its pods were transferring source.
 That image named the last run for a claim renewal, deadline or context stop

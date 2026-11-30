@@ -42,6 +42,12 @@ func reconcileQueues(ctx context.Context, review, verify queuePoll, handoff func
 			line += " " + detail
 		}
 		log.Print("verification reconciliation stopped safely: " + line)
+		// A refusal's failed runs: bounded, sanitized, untrusted repository
+		// output for operators. It goes to this log only; no model, reviewer,
+		// proof or database ever receives it.
+		for _, diagnostic := range verificationflow.OperatorDiagnostics(err) {
+			log.Print("verification diagnostic (operator only, untrusted repository output): " + diagnostic)
+		}
 		// A missing sandbox class stops only new claims; cleanup already
 		// completed, so approved work is still handed off.
 		if !verificationflow.SandboxUnavailable(err) {
