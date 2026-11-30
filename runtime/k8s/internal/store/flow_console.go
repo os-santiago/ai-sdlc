@@ -56,10 +56,12 @@ var flowConsoleColumns = map[string][]string{
 	"tool_calls": {"allocation_id", "sequence", "state", "created_at", "finished_at"},
 	// External review repair (0043, 0044): round numbers, states, lineage
 	// identifiers and times. The sanitized review items, lineage, feedback
-	// and reply body digests, the result head and tree, thread and comment
+	// and reply body digests, the result head and tree, comment IDs and the
 	// IDs and the child payload are never granted.
-	"external_review_rounds":     {"id", "publication_id", "round", "state", "deadline_at", "created_at", "finished_at", "republication_id"},
-	"external_review_replies":    {"publication_id", "kind", "code", "round_id", "state", "resolve", "resolve_state", "created_at", "finished_at", "resolve_started_at"},
+	"external_review_rounds": {"id", "publication_id", "round", "state", "deadline_at", "created_at", "finished_at", "republication_id"},
+	// The thread ID (an opaque forge node ID) only keys the reply's event id;
+	// it is never emitted.
+	"external_review_replies":    {"publication_id", "thread_id", "kind", "code", "round_id", "state", "resolve", "resolve_state", "created_at", "finished_at", "resolve_started_at"},
 	"external_repair_executions": {"child_request_id", "round_id", "attempt", "created_at"},
 }
 
@@ -245,11 +247,13 @@ type FlowReviewRound struct {
 
 // FlowReviewReply is one reply ai-sdlc posted (or intended to post) to a
 // review thread of a published candidate, and its resolution. Round is 0 for
-// a reply outside any round (a not-applicable thread). The thread and the
+// a reply outside any round (a not-applicable thread). Thread is the opaque
+// thread ID, used only to key the event id. The thread's content and the
 // reply text are never read.
 type FlowReviewReply struct {
 	FlowLink
 	Publication      string
+	Thread           string
 	Round            int
 	Kind, Code       string
 	State            string
@@ -330,7 +334,8 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	r := flowReader{ctx: ctx, tx: tx, since: since, limit: limit}
 	r.intake(&j)
 	r.admissions(&j)
-	r.workItems(&j)
+	readable := r.optionalTables()
+	r.workItems(&j, readable["external_review_rounds"], readable["external_review_replies"])
 	r.executions(&j)
 	r.effects(`SELECT e.request_id,e.kind,e.created_at,e.completed_at,NULL::timestamptz FROM execution_effects e JOIN execution_requests r ON r.id=e.request_id
  WHERE r.created_at>=$1 ORDER BY e.created_at DESC LIMIT $2`, &j.ExecutionEffects)
@@ -354,7 +359,6 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
  WHERE m.created_at>=$1 ORDER BY m.created_at DESC LIMIT $2`, &j.Merges)
 	r.effects(`SELECT e.request_id,'merge',e.created_at,e.completed_at,e.not_sent_at FROM merge_effects e JOIN merge_requests m ON m.id=e.request_id
  WHERE m.created_at>=$1 ORDER BY e.created_at DESC LIMIT $2`, &j.MergeEffects)
-	readable := r.optionalTables()
 	if readable["tool_calls"] {
 		r.toolCalls(&j)
 	}
@@ -449,10 +453,20 @@ func (r *flowReader) admissions(j *FlowJournal) {
 	})
 }
 
-func (r *flowReader) workItems(j *FlowJournal) {
-	// Include older work items still referenced by an attempt in the window.
+func (r *flowReader) workItems(j *FlowJournal, rounds, replies bool) {
+	// Include older work items still referenced by an attempt in the window,
+	// and, when those journals are readable, by an external review round or
+	// reply in the window (a round can come long after its attempt), so they
+	// stay on their issue's lane.
+	extra := ""
+	if rounds {
+		extra += ` OR w.uuid IN (SELECT q.work_item_uuid FROM external_review_rounds x JOIN publication_requests p ON p.id=x.publication_id JOIN execution_requests q ON q.id=p.candidate_id WHERE x.created_at>=$1)`
+	}
+	if replies {
+		extra += ` OR w.uuid IN (SELECT q.work_item_uuid FROM external_review_replies y JOIN publication_requests p ON p.id=y.publication_id JOIN execution_requests q ON q.id=p.candidate_id WHERE y.created_at>=$1)`
+	}
 	r.query(`SELECT w.uuid::text,p.repository,w.issue_numbers,w.status,w.created_at,w.updated_at FROM work_items w JOIN plans p ON p.id=w.plan_id
- WHERE w.updated_at>=$1 OR w.uuid IN (SELECT work_item_uuid FROM execution_requests WHERE created_at>=$1) ORDER BY w.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+ WHERE w.updated_at>=$1 OR w.uuid IN (SELECT work_item_uuid FROM execution_requests WHERE created_at>=$1)`+extra+` ORDER BY w.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowWorkItem
 		var issues []byte
 		if err := rows.Scan(&v.UUID, &v.Repository, &issues, &v.Status, &v.CreatedAt, &v.UpdatedAt); err != nil {
@@ -595,13 +609,13 @@ func (r *flowReader) reviewRounds(j *FlowJournal) {
 }
 
 func (r *flowReader) reviewReplies(j *FlowJournal) {
-	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,y.publication_id,COALESCE(x.round,0),y.kind,y.code,y.state,y.resolve,y.resolve_state,
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,y.publication_id,y.thread_id,COALESCE(x.round,0),y.kind,y.code,y.state,y.resolve,y.resolve_state,
  y.created_at,y.finished_at,y.resolve_started_at
  FROM external_review_replies y JOIN publication_requests p ON p.id=y.publication_id JOIN execution_requests r ON r.id=p.candidate_id
  LEFT JOIN external_review_rounds x ON x.id=y.round_id WHERE y.created_at>=$1 ORDER BY y.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowReviewReply
 		var finished, resolved sql.NullTime
-		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.Publication, &v.Round, &v.Kind, &v.Code, &v.State, &v.Resolve, &v.ResolveState,
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.Publication, &v.Thread, &v.Round, &v.Kind, &v.Code, &v.State, &v.Resolve, &v.ResolveState,
 			&v.CreatedAt, &finished, &resolved); err != nil {
 			return err
 		}

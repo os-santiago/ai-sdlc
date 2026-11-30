@@ -270,7 +270,7 @@
       if (s.end !== null && s.start > s.end) s.start = s.end;
       s.open = s.end === null && !INSTANT[s.stage];
       // Replies outside any round have no round start or end: a finished step.
-      if (s.stage === 'external-review' && s.end === null && !s.blocked && !s.events.some((e) => e.step === 'round')) { s.end = s.lastAt; s.outcome = 'completed'; }
+      if (s.stage === 'external-review' && s.end === null && !s.blocked && !s.events.some((e) => e.step === 'round')) { s.end = s.lastAt; s.outcome = 'completed'; s.open = false; }
       if (s.quarantined) { s.outcome = 'quarantined'; s.diagnostic = s.diagnostic || s.quarantined.diagnostic || ''; }
       else if (s.end === null) {
         if (s.blocked) { s.outcome = 'blocked'; s.diagnostic = s.blocked.diagnostic || ''; }

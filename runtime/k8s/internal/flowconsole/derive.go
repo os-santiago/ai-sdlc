@@ -648,7 +648,9 @@ func (d *deriver) tools(l link, calls []store.FlowToolCall, key string) {
 // (stopped-safely), or blocked once its deadline passed while still planned.
 // Each sent reply and each resolution is one step; an outcome left unknown
 // is degraded. Only round numbers, states, reply kinds and codes, and times
-// are read: never review items, threads, comments or reply bodies.
+// are read, plus the opaque thread ID that keys each reply's event id (it is
+// never emitted): never review items, thread content, comments or reply
+// bodies.
 func (d *deriver) externalReview(rounds []store.FlowReviewRound, replies []store.FlowReviewReply) {
 	const stage = "external-review"
 	for _, r := range rounds {
@@ -676,7 +678,10 @@ func (d *deriver) externalReview(rounds []store.FlowReviewRound, replies []store
 	for _, r := range replies {
 		l := d.link(r.FlowLink)
 		key := r.Publication
-		created := r.CreatedAt.UTC().Format(time.RFC3339Nano)
+		thread := r.Thread
+		if thread == "" {
+			thread = r.CreatedAt.UTC().Format(time.RFC3339Nano)
+		}
 		round := ""
 		if r.Round > 0 {
 			round = strconv.Itoa(r.Round)
@@ -684,18 +689,18 @@ func (d *deriver) externalReview(rounds []store.FlowReviewRound, replies []store
 		a := attrs("round", round, "reply", r.Kind, "reason", r.Code)
 		switch {
 		case r.State == "sent" && r.FinishedAt != nil:
-			d.emit(l, stage, "reply", flowevent.KindProgressed, "", *r.FinishedAt, ms(r.FinishedAt.Sub(r.CreatedAt)), 0, a, key, "reply", created)
+			d.emit(l, stage, "reply", flowevent.KindProgressed, "", *r.FinishedAt, ms(r.FinishedAt.Sub(r.CreatedAt)), 0, a, key, "reply", thread)
 		case r.State == "uncertain" && r.FinishedAt != nil:
-			d.emit(l, stage, "reply", flowevent.KindDegraded, "reply-uncertain", *r.FinishedAt, 0, 0, a, key, "reply", created)
+			d.emit(l, stage, "reply", flowevent.KindDegraded, "reply-uncertain", *r.FinishedAt, 0, 0, a, key, "reply", thread)
 		}
 		if r.ResolveStartedAt == nil {
 			continue
 		}
 		switch r.ResolveState {
 		case "resolved":
-			d.emit(l, stage, "resolve", flowevent.KindProgressed, "", *r.ResolveStartedAt, 0, 0, attrs("round", round), key, "resolve", created)
+			d.emit(l, stage, "resolve", flowevent.KindProgressed, "", *r.ResolveStartedAt, 0, 0, attrs("round", round), key, "resolve", thread)
 		case "uncertain":
-			d.emit(l, stage, "resolve", flowevent.KindDegraded, "resolve-uncertain", *r.ResolveStartedAt, 0, 0, attrs("round", round), key, "resolve", created)
+			d.emit(l, stage, "resolve", flowevent.KindDegraded, "resolve-uncertain", *r.ResolveStartedAt, 0, 0, attrs("round", round), key, "resolve", thread)
 		}
 	}
 }

@@ -500,13 +500,35 @@ func TestJournalDerivesToolCallsAndExternalReview(t *testing.T) {
 		`SELECT request_sha256 FROM tool_calls LIMIT 1`, `SELECT summary_sha256 FROM tool_calls LIMIT 1`, `SELECT pipeline_run FROM tool_calls LIMIT 1`,
 		`SELECT config_map FROM tool_calls LIMIT 1`, `SELECT * FROM tool_calls LIMIT 1`,
 		`SELECT items FROM external_review_rounds LIMIT 1`, `SELECT lineage FROM external_review_rounds LIMIT 1`, `SELECT result_head FROM external_review_rounds LIMIT 1`,
-		`SELECT thread_id FROM external_review_replies LIMIT 1`, `SELECT body_sha256 FROM external_review_replies LIMIT 1`, `SELECT comment_id FROM external_review_replies LIMIT 1`,
+		`SELECT kind, thread_id FROM external_review_replies WHERE false FOR UPDATE`, `SELECT body_sha256 FROM external_review_replies LIMIT 1`, `SELECT comment_id FROM external_review_replies LIMIT 1`,
 		`SELECT child_payload FROM external_repair_executions LIMIT 1`, `SELECT handoff_digest FROM external_repair_executions LIMIT 1`,
 		`UPDATE tool_calls SET state=state`, `DELETE FROM external_review_replies`,
 	} {
 		if _, err := f.console.Pool.ExecContext(ctx, statement); err == nil || !strings.Contains(err.Error(), "permission denied") {
 			t.Errorf("console statement not denied: %s (%v)", statement, err)
 		}
+	}
+	// A round long after its attempt (work item and execution outside the
+	// read window) still lands on its issue's lane.
+	plan, old := store.NewID(), store.NewID()
+	oldID, oldRows := split(t, f.execution(t, old, 1, "stopped", "candidate-captured", -1900, ""))
+	oldPublication, oldRound := "publication-"+digest("p", old), "external-repair-"+digest("round", old)
+	f.seed(t, append([]string{
+		fmt.Sprintf(`INSERT INTO plans(id,repository,correlation_id,created_at,updated_at) VALUES('%s','%s','flow-test',%s,%s)`, plan, f.repository, f.at(-1950), f.at(-1950)),
+		fmt.Sprintf(`INSERT INTO work_items(plan_id,id,uuid,issue_numbers,acceptance_criteria,status,created_at,updated_at) VALUES('%s','item','%s','[552]','["criterion"]','completed',%s,%s)`, plan, old, f.at(-1940), f.at(-1940)),
+		fmt.Sprintf(`INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,proof,created_at)
+ VALUES('%s','review-%s','verification-%s','%s','%s','%s','\x01','\x01',%s,'published','%s',%s,'%s',%s,'\x01',%s)`, oldPublication, digest("r", old), digest("v", old), oldID, f.repository, digest(31), f.at(-1800), store.NewID(), f.at(-1850), digest(32), f.at(-1860), f.at(-1861)),
+		fmt.Sprintf(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,state,deadline_at,created_at)
+ VALUES('%s','%s',1,'\x7b7d','%s','\x5b5d','%s','planned',%s,%s)`, oldRound, oldPublication, digest("lineage2"), digest("feedback2"), f.at(30), f.at(-5)),
+	}, oldRows...)...)
+	found := false
+	for _, e := range f.derive(t)["external-review"] {
+		if e.Step == "round" && e.Kind == flowevent.KindStarted && e.WorkItem == old {
+			found = e.Issue == 552
+		}
+	}
+	if !found {
+		t.Fatal("late round lost its issue lane")
 	}
 	// Roles provisioned before these grants existed: the read skips the
 	// optional journals, says so, and still derives every other stage.

@@ -256,7 +256,7 @@ ids it has not published before.
 | `merge_requests`, `merge_effects` | merge, with the same quarantine rule, and step `reconciled` (attribute `effect=merge`) for an effect resolved by [merge reconciliation](merge-reconciliation.md) more than 120 s after its claim ended |
 | `tool_calls` (through `execution_models`) | each finished generator tool run (a catalog Tekton pipeline the generator requested): execution `progressed`, step `tool-call`, with its run time as `durationMs` and attributes `sequence` and `status` (`passed`, `failed`, `error`, `abandoned`). Failed builds or tests are a result the generator reads, not a stage failure; an `error` or `abandoned` run is also `degraded` (`tool-error`, `tool-abandoned`). A started run has no event until it finishes. The journal keeps no tool kind, target module or test counts (the run summary is stored by digest only), so none are shown; today `maven-build-test` is the only offered tool |
 | `external_review_rounds`, `external_repair_executions` | external review `started` (step `round`, attribute `round`) when a round is planned; `progressed` (step `child`, attribute `childAttempt`) when the orchestrator derives its child generation; `completed` when pushed, `stopped-safely` (`expired`, `stopped`) or `blocked` (`deadline-passed`) for a round still planned past its deadline, with attribute `status`. On the lane and attempt of the published candidate the round repairs |
-| `external_review_replies` | external review `progressed` (step `reply`, attributes `reply` = `addressed` or `not-applicable`, `reason` = its code, `round` when addressed by a round) for each sent reply and (step `resolve`) each resolved thread, `degraded` (`reply-uncertain`, `resolve-uncertain`) for an unknown outcome; an intent has no event yet. Thread, comment and reply body are never read |
+| `external_review_replies` | external review `progressed` (step `reply`, attributes `reply` = `addressed` or `not-applicable`, `reason` = its code, `round` when addressed by a round) for each sent reply and (step `resolve`) each resolved thread, `degraded` (`reply-uncertain`, `resolve-uncertain`) for an unknown outcome; an intent has no event yet. The opaque thread ID only keys the event id and is never shown; thread content, comment and reply body are never read |
 
 The journal records state, not a log, so a few timings are derived:
 
@@ -629,13 +629,18 @@ ready.
   `external_review_replies` and `external_repair_executions`, and is listed in
   `store.RelaxationMigrations` like 0039. Role provisioning grants the new
   timeline columns (states, round numbers, lineage identifiers, times; never
-  digests, object names, review items, thread or comment IDs or payloads).
+  digests, object names, review items, comment IDs or payloads; the opaque
+  thread ID only keys reply event ids).
   A console reading a database whose roles were provisioned before these
   grants skips those journals, shows every other stage and says so in the
   source badge (`journal-partial`: *tool and external review journals not
-  granted yet*) until the migrator runs again.
-- **Event contract v2**: events and snapshots now carry
-  `ai-sdlc.flow-event/v2`; v1 fixtures still replay.
+  granted yet*) until the migrator runs again. A truncated window takes
+  precedence in the badge (`window-truncated`), so a missing
+  `journal-partial` notice during truncation does not prove every journal
+  was read.
+- **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
+  `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
+  replay.
 - **Role provisioning** accepts the optional `flow-console` credential; with
   it absent nothing changes for existing installations.
 - **Upgrade order**: a console image that reads new columns reports the
