@@ -316,7 +316,7 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.run_playbook('rearm.yml', verbose=True, ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
                                            ai_sdlc_rearm_issues=[14, 2], ai_sdlc_rearm_pause_seconds=0), 0,
                          self.output[-3000:])
-        self.assertNotIn('stub-secret-value', self.output)
+        self.assertNotIn('gh-session-details-marker', self.output)
         edits = [(c['argv'][2], c['argv'][5]) for c in self.called('gh', 'issue', 'edit')]
         self.assertEqual(edits, [('14', '--remove-label'), ('2', '--remove-label'), ('14', '--add-label'), ('2', '--add-label')])
 

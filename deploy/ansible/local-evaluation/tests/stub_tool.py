@@ -16,6 +16,7 @@ TOOL = os.path.basename(sys.argv[0])
 ARGS = sys.argv[1:]
 SCENARIO = os.environ['STUB_SCENARIO']
 STUB_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+SESSION_MARKER = 'gh-session-details-marker'
 
 
 def load():
@@ -114,9 +115,9 @@ def systemctl(s):
 
 def gh(s):
     if ARGS[:2] == ['auth', 'status']:
-        # A stand-in for the token line gh prints; it must never be shown.
-        print('Token: ' + s.get('secret', 'stub-secret-value'))
-        print('Token: ' + s.get('secret', 'stub-secret-value'), file=sys.stderr)
+        # Stands in for the session details gh prints; never shown by the playbook.
+        print(SESSION_MARKER)
+        print(SESSION_MARKER, file=sys.stderr)
     elif ARGS[:2] != ['issue', 'edit']:
         sys.exit(2)
 
