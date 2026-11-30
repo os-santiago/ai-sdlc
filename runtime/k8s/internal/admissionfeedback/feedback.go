@@ -31,6 +31,7 @@ const (
 	CriterionDeliveryObligation Code = "criterion-delivery-obligation"
 	CriterionBaselineComparison Code = "criterion-baseline-comparison"
 	OperationalSection          Code = "operational-section"
+	CriterionOperationalNote    Code = "criterion-operational-note"
 	Ineligible                  Code = "issue-ineligible"
 )
 
@@ -44,6 +45,7 @@ var fixes = []struct {
 	{CriterionDeliveryObligation, "Remove criteria about independent verification or review, required checks, signed builds, provenance, promotion or deployment: ai-sdlc enforces these for every issue, and a reviewer cannot verify them in the change."},
 	{CriterionBaselineComparison, "Rephrase criteria such as \"byte-for-byte\" or \"every other file unchanged\": state only the files and changes that are allowed."},
 	{OperationalSection, "Remove sections, other than the acceptance criteria, that carry approvals, expiry, renewal, budget, authority or deadline notes: reviewers would read them as requirements."},
+	{CriterionOperationalNote, "Remove approvals, expiry, renewal, budget, authority or deadline notes from the acceptance list: a sign-off note is not a criterion. If the items describe what the software must do, head the list `## Acceptance criteria`."},
 	{TooManyCriteria, "Split the issue: it has more acceptance criteria than this installation accepts in one issue. File one issue per independently deliverable part."},
 	{DestructiveRequest, "ai-sdlc does not implement requests to delete or wipe data, drop schemas, disclose secrets, disable security or bypass protections. Rewrite the request without such work, or have a person do it."},
 	{GuardrailWeakening, "The request may remove tests, validation, monitoring or logging, or ignore checks. A person must decide on it; rewrite the request if that is not the intent."},

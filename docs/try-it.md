@@ -62,16 +62,25 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
 
 Admission reads the issue before any work starts. It needs:
 
-- **A heading for the criteria.** Use `## Acceptance criteria`. `## AC`,
-  `## Acceptance`, `## Acceptance criterion` and `## Criterios de aceptación`
-  are accepted too. Case, a trailing colon (`## Acceptance Criteria:`) and
-  bold (`## **Acceptance criteria**`) do not matter, and any heading level
-  from `#` to `######` works. A bold line or plain text such as
-  `Acceptance criteria:` is not a heading and does not count.
+- **A heading for the criteria.** Use `## Acceptance criteria` (or `## AC`),
+  at any level from `#` to `######`. When the issue has no such heading with
+  a list, these are accepted too: `## Acceptance`, `## Acceptance criterion`
+  and `## Criterios de aceptación`, in any case, in bold, or with a trailing
+  colon (`## Acceptance Criteria:`). These need a space after the `#` run, and
+  headings inside fenced code blocks (```` ``` ````) are ignored. A bold line
+  or plain text such as `Acceptance criteria:` is not a heading and does not
+  count.
 - **A list under that heading**: at least one bullet (`- ...` or `* ...`), a
   numbered item (`1. ...`) or a checkbox (`- [ ] ...`), one observable outcome
   per item, before the next heading. A heading with only prose under it
-  counts as no criteria.
+  counts as no criteria. Only the first heading that supplies criteria
+  counts; any other section, even one titled "Acceptance", is checked like
+  the rest of the issue.
+- **Under a heading other than `## Acceptance criteria`, no sign-off notes**:
+  an item such as "Approval by the platform lead expires Friday" or "Budget
+  authority stays with the PM" is refused (`criterion-operational-note`),
+  because `## Acceptance` also reads as a sign-off section. If such an item is
+  product behavior, use the heading `## Acceptance criteria`.
 - **A description of the change**: by default at least 120 characters
   (`triggers.min_body_length` in the repository contract).
 - **Only reviewable criteria**: no delivery obligations (independent review,

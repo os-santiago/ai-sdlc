@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -132,9 +133,12 @@ var ExternalReviewMigrations = []string{"0043_external_review.sql", "0044_extern
 //     inventories only the source tables (it is excluded below for sources
 //     older than 45), and the upgrade's own migrator Job creates it;
 //   - on a source that has it, a send whose outcome is not recorded yet
-//     (intent) is in-flight work that the fence refuses. A pending row is
-//     not: nothing was sent, and the restarted release manager sends it only
-//     while it is still current.
+//     (intent, started within AdmissionFeedbackIntentAge) is in-flight work
+//     that the fence refuses. An older intent is past any live send and is
+//     history (uncertain once swept), so a feature disabled after a crash
+//     never blocks upgrades. A pending row is not in flight either: nothing
+//     was sent, and the restarted release manager sends it only while it is
+//     still current.
 var AdmissionFeedbackMigrations = []string{"0045_admission_feedback.sql"}
 
 var externalReviewTables = []string{"external_review_replies", "external_review_rounds"}
@@ -336,7 +340,11 @@ func (f *UpgradeFence) inspectHistory(ctx context.Context) error {
 		// An admission feedback send whose outcome is not recorded is in
 		// flight. Only a source that has the journal (45) fences it.
 		if slices.Contains(f.tables, "admission_feedback") {
-			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.admission_feedback WHERE state='intent')`).Scan(&blocked) != nil {
+			// An intent older than AdmissionFeedbackIntentAge is past
+			// any live send: the sweep records it uncertain, and it must not
+			// block an upgrade of an installation that has since disabled the
+			// feature (and with it the release manager's sweep grants).
+			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.admission_feedback WHERE state='intent' AND started_at>clock_timestamp()-interval '`+strconv.Itoa(int(AdmissionFeedbackIntentAge/time.Second))+` seconds')`).Scan(&blocked) != nil {
 				return ErrUpgradeFence
 			}
 			if blocked {

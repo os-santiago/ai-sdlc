@@ -67,9 +67,10 @@ When an issue cannot satisfy DoR:
 ```
 R1  title matches ^(feat|fix|docs|chore|refactor|perf|test|build|ci|security)(\(.+\))?: .{5,}
 R2  body contains a non-empty "## Acceptance criteria" (or AC) section;
-    runtime/k8s also accepts the headings "Acceptance", "Acceptance
-    criterion" and "Criterios de aceptación", ignoring case, emphasis and a
-    trailing colon (R3 still applies: the section needs a list)
+    when there is none with a list, runtime/k8s also accepts the headings
+    "Acceptance", "Acceptance criterion" and "Criterios de aceptación",
+    ignoring case, emphasis and a trailing colon, outside fenced code (R3
+    still applies, and RV3 also applies to each criterion under them)
 R3  AC section contains ≥1 checkbox or bullet line
 R4  body length ≥ 120 chars (non-trivial description)
 R5  labels include ≤1 priority:P* and no skip-labels (epic/wontfix/…)

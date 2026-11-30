@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strconv"
@@ -23,6 +24,9 @@ type AdmissionFeedback struct {
 	Generation  int64
 	Decision    string
 	Codes       []string
+	// Reasons are the decision's reasons as recorded in admissions; they
+	// bind the row to that exact outcome and are never rendered.
+	Reasons []string
 }
 
 // AdmissionFeedbackPerIssue bounds the comments one issue can receive across
@@ -33,6 +37,11 @@ const AdmissionFeedbackPerIssue = 5
 // SweepAdmissionFeedback records it uncertain. One send is bounded to
 // seconds, so the sweep never races a live write.
 const AdmissionFeedbackIntentAge = 10 * time.Minute
+
+// AdmissionFeedbackPendingAge is how long a pending row may wait to be sent.
+// An older one (for example recorded before the feature was disabled and
+// found again when it is re-enabled) is superseded instead of posted late.
+const AdmissionFeedbackPendingAge = 7 * 24 * time.Hour
 
 var (
 	feedbackRepository = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
@@ -53,27 +62,33 @@ func (f AdmissionFeedback) valid() bool {
 			return false
 		}
 	}
-	return true
+	return len(f.Reasons) > 0 && len(f.Reasons) <= 20
 }
 
 // admissionFeedbackCurrent holds for a row (alias f) while the issue's newest
 // intake revision is still the row's content revision and the newest
 // admission decision of the issue evaluated that revision with the row's
-// decision. An edited issue (a new content revision) or a re-evaluation with
-// another outcome supersedes the row.
+// decision and the same reasons (so the same codes). An edited issue (a new
+// content revision, even before admission evaluated it) supersedes the row,
+// and so does a re-evaluation with another outcome. Eligibility and
+// authorization are covered by both: the label event, the authorizing actor
+// and the state are part of the content revision, and a re-evaluation that
+// finds the issue ineligible records the ineligible reason.
 const admissionFeedbackCurrent = `EXISTS(SELECT 1 FROM intake_heads h JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation
   WHERE h.repository=f.repository AND h.issue_number=f.issue_number AND r.revision=f.revision)
  AND EXISTS(SELECT 1 FROM admission_heads a JOIN admissions d ON d.repository=a.repository AND d.issue_number=a.issue_number AND d.issue_revision=f.revision||':'||a.generation::text
-  WHERE a.repository=f.repository AND a.issue_number=f.issue_number AND d.decision=f.decision)`
+  WHERE a.repository=f.repository AND a.issue_number=f.issue_number AND d.decision=f.decision AND d.reasons=f.reasons)`
 
 // RecordAdmissionFeedback journals a pending comment for an admission
 // decision. The admission controller calls it inside the signed transaction
 // that records the decision, so the decision and its feedback are atomic.
 // It records nothing, without error, when the revision already has a row
 // (at most one comment per issue revision), when the issue reached
-// AdmissionFeedbackPerIssue comments, or when the newest sent comment of the
-// issue already carries the same decision and codes (an edit that fixes
-// nothing does not repeat the same comment). It reports whether it recorded.
+// AdmissionFeedbackPerIssue comments over its lifetime (the bound does not
+// reset), or when the newest sent or uncertain comment of the issue already
+// carries the same decision and codes (an edit that fixes nothing does not
+// repeat the same comment, nor risk a duplicate of one that may have been
+// posted). It reports whether it recorded.
 func RecordAdmissionFeedback(ctx context.Context, tx Querier, f AdmissionFeedback) (bool, error) {
 	if !f.valid() {
 		return false, ErrAdmissionFeedback
@@ -82,11 +97,15 @@ func RecordAdmissionFeedback(ctx context.Context, tx Querier, f AdmissionFeedbac
 		return false, ErrAdmissionFeedback
 	}
 	codes := strings.Join(f.Codes, ",")
-	result, err := tx.ExecContext(ctx, `INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes)
- SELECT $1::text,$2::integer,$3::text,$4::bigint,$5::text,$6::text
+	reasons, err := json.Marshal(f.Reasons)
+	if err != nil {
+		return false, ErrAdmissionFeedback
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons)
+ SELECT $1::text,$2::integer,$3::text,$4::bigint,$5::text,$6::text,$8::jsonb
  WHERE (SELECT count(*) FROM admission_feedback WHERE repository=$1::text AND issue_number=$2::integer AND state<>'superseded') < $7::bigint
-  AND (SELECT decision||'|'||codes FROM admission_feedback WHERE repository=$1::text AND issue_number=$2::integer AND state='sent' ORDER BY finished_at DESC LIMIT 1) IS DISTINCT FROM $5::text||'|'||$6::text
- ON CONFLICT (repository,issue_number,revision) DO NOTHING`, f.Repository, f.IssueNumber, f.Revision, f.Generation, f.Decision, codes, AdmissionFeedbackPerIssue)
+  AND (SELECT decision||'|'||codes FROM admission_feedback WHERE repository=$1::text AND issue_number=$2::integer AND state IN ('sent','uncertain') ORDER BY finished_at DESC LIMIT 1) IS DISTINCT FROM $5::text||'|'||$6::text
+ ON CONFLICT (repository,issue_number,revision) DO NOTHING`, f.Repository, f.IssueNumber, f.Revision, f.Generation, f.Decision, codes, AdmissionFeedbackPerIssue, string(reasons))
 	if err != nil {
 		return false, ErrAdmissionFeedback
 	}
@@ -100,8 +119,8 @@ func RecordAdmissionFeedback(ctx context.Context, tx Querier, f AdmissionFeedbac
 // SweepAdmissionFeedback records every send left in intent for longer than
 // AdmissionFeedbackIntentAge (a release manager stopped between the intent
 // and its outcome) as uncertain, which is final, and supersedes every pending
-// row of the repository that is no longer current. It returns the rows it
-// changed.
+// row of the repository that is no longer current or is older than
+// AdmissionFeedbackPendingAge. It returns the rows it changed.
 func (db *DB) SweepAdmissionFeedback(ctx context.Context, repository string) (int64, error) {
 	if !feedbackRepository.MatchString(repository) {
 		return 0, ErrAdmissionFeedback
@@ -112,12 +131,13 @@ func (db *DB) SweepAdmissionFeedback(ctx context.Context, repository string) (in
 		return 0, ErrAdmissionFeedback
 	}
 	age := strconv.Itoa(int(AdmissionFeedbackIntentAge / time.Second))
+	pendingAge := strconv.Itoa(int(AdmissionFeedbackPendingAge / time.Second))
 	var total int64
 	for _, query := range []string{
 		`UPDATE admission_feedback SET state='uncertain',finished_at=clock_timestamp()
  WHERE repository=$1 AND state='intent' AND started_at<=clock_timestamp()-interval '` + age + ` seconds'`,
 		`UPDATE admission_feedback f SET state='superseded',finished_at=clock_timestamp()
- WHERE f.repository=$1 AND f.state='pending' AND NOT (` + admissionFeedbackCurrent + `)`,
+ WHERE f.repository=$1 AND f.state='pending' AND (f.created_at<=clock_timestamp()-interval '` + pendingAge + ` seconds' OR NOT (` + admissionFeedbackCurrent + `))`,
 	} {
 		result, err := db.Pool.ExecContext(ctx, query, repository)
 		if err != nil {
@@ -149,9 +169,10 @@ func (db *DB) BeginAdmissionFeedback(ctx context.Context, repository string) (Ad
 			return ErrAdmissionFeedback
 		}
 		var codes string
-		err := tx.QueryRowContext(ctx, `SELECT f.repository,f.issue_number,f.revision,f.generation,f.decision,f.codes FROM admission_feedback f
+		var reasons []byte
+		err := tx.QueryRowContext(ctx, `SELECT f.repository,f.issue_number,f.revision,f.generation,f.decision,f.codes,f.reasons FROM admission_feedback f
  WHERE f.repository=$1 AND f.state='pending' AND `+admissionFeedbackCurrent+`
- ORDER BY f.created_at,f.issue_number LIMIT 1 FOR UPDATE OF f SKIP LOCKED`, repository).Scan(&f.Repository, &f.IssueNumber, &f.Revision, &f.Generation, &f.Decision, &codes)
+ ORDER BY f.created_at,f.issue_number LIMIT 1 FOR UPDATE OF f SKIP LOCKED`, repository).Scan(&f.Repository, &f.IssueNumber, &f.Revision, &f.Generation, &f.Decision, &codes, &reasons)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -159,7 +180,7 @@ func (db *DB) BeginAdmissionFeedback(ctx context.Context, repository string) (Ad
 			return ErrAdmissionFeedback
 		}
 		f.Codes = strings.Split(codes, ",")
-		if !f.valid() {
+		if json.Unmarshal(reasons, &f.Reasons) != nil || !f.valid() {
 			return ErrAdmissionFeedback
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE admission_feedback SET state='intent',started_at=clock_timestamp()

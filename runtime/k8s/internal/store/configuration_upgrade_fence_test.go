@@ -317,7 +317,9 @@ func externalRepairFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tab
 func admissionFeedbackFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tables []string) {
 	t.Helper()
 	ctx := context.Background()
-	for state, admitted := range map[string]bool{"pending": true, "sent": true, "uncertain": true, "superseded": true, "intent": false} {
+	// A stale intent (older than AdmissionFeedbackIntentAge) is past any live
+	// send and does not block an upgrade, even with the feature disabled.
+	for state, admitted := range map[string]bool{"pending": true, "sent": true, "uncertain": true, "superseded": true, "intent": false, "stale-intent": true} {
 		tx, err := db.Pool.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -326,14 +328,18 @@ func admissionFeedbackFenceAt(t *testing.T, db *DB, source []MigrationIdentity, 
 		if state != "pending" && state != "superseded" {
 			started = "clock_timestamp()"
 		}
-		if state != "pending" && state != "intent" {
+		row := state
+		if state == "stale-intent" {
+			row, started = "intent", "clock_timestamp()-interval '11 minutes'"
+		}
+		if row != "pending" && row != "intent" {
 			finished = "clock_timestamp()"
 		}
 		if state == "sent" {
 			comment = "1"
 		}
-		if _, err = tx.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,state,started_at,finished_at,comment_id)
- VALUES('o/r',1,repeat('a',64),1,'needs-clarification','acceptance-criteria-missing',$1,`+started+`,`+finished+`,`+comment+`)`, state); err != nil {
+		if _, err = tx.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,state,started_at,finished_at,comment_id)
+ VALUES('o/r',1,repeat('a',64),1,'needs-clarification','acceptance-criteria-missing','["r"]',$1,`+started+`,`+finished+`,`+comment+`)`, row); err != nil {
 			tx.Rollback()
 			t.Fatal(state, err)
 		}

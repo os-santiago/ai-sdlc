@@ -80,9 +80,10 @@ func (r *Result) block(code admissionfeedback.Code, reason string) {
 }
 
 var findingCodes = map[FindingKind]admissionfeedback.Code{
-	DeliveryObligation: admissionfeedback.CriterionDeliveryObligation,
-	BaselineComparison: admissionfeedback.CriterionBaselineComparison,
-	OperationalSection: admissionfeedback.OperationalSection,
+	DeliveryObligation:   admissionfeedback.CriterionDeliveryObligation,
+	BaselineComparison:   admissionfeedback.CriterionBaselineComparison,
+	OperationalSection:   admissionfeedback.OperationalSection,
+	OperationalCriterion: admissionfeedback.CriterionOperationalNote,
 }
 
 var destructivePatterns = compileAll(

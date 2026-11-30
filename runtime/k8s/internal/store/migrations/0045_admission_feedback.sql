@@ -22,6 +22,10 @@ CREATE TABLE admission_feedback (
     generation bigint NOT NULL CHECK (generation > 0),
     decision text NOT NULL CHECK (decision IN ('needs-clarification','requires-decomposition','rejected')),
     codes text NOT NULL CHECK (codes ~ '^[a-z][a-z-]{0,39}(,[a-z][a-z-]{0,39}){0,15}$'),
+    -- The decision's reasons exactly as admissions records them: the row is
+    -- current only while the newest decision has the same reasons (and so
+    -- the same codes). Never shown on the issue.
+    reasons jsonb NOT NULL CHECK (jsonb_typeof(reasons) = 'array' AND octet_length(reasons::text) <= 65536),
     state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','intent','sent','uncertain','superseded')),
     comment_id bigint CHECK (comment_id > 0),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),

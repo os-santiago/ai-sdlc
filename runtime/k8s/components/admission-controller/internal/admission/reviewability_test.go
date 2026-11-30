@@ -151,17 +151,56 @@ func TestReviewabilityAvoidsFalsePositivesAndLossyRewrites(t *testing.T) {
 	}
 }
 
-// The acceptance section is recognized by the extraction's own heading rule,
-// so a tolerated heading such as "## Acceptance" is never also judged as an
-// operational section.
-func TestTolerantAcceptanceHeadingIsNotAnOperationalSection(t *testing.T) {
-	body := "Keep the budget report.\n\n## Acceptance Criteria:\n- The approval expiry is shown before the budget deadline.\n"
-	issue := Issue{Body: body, AcceptanceCriteria: []string{"The approval expiry is shown before the budget deadline."}}
+// A bare "## Acceptance" sign-off section is not criteria: under a tolerated
+// heading RV3 applies to each criterion (audit of #874, finding 1).
+func TestSignOffUnderToleratedHeadingIsRefused(t *testing.T) {
+	body := validIssue().Body + "\n\n## Acceptance\n- Approval by the platform lead expires Friday\n- Budget authority stays with the PM\n"
+	issue := validIssue()
+	issue.Body = body
+	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(body)
+	findings := ReviewabilityFindings(issue)
+	if len(findings) != 2 || findings[0].Kind != OperationalCriterion || findings[0].Criterion != 1 || findings[1].Criterion != 2 {
+		t.Fatalf("findings = %#v", findings)
+	}
+	got := Evaluate(issue, DefaultPolicy())
+	if got.Decision != NeedsClarification || strings.Join(got.Codes, ",") != "criterion-operational-note" {
+		t.Fatalf("got %#v", got)
+	}
+	if _, unresolved := ProposeRevision(issue); len(unresolved) != 2 {
+		t.Fatalf("an operational criterion was removed automatically: %#v", unresolved)
+	}
+	// Under the documented heading the same words are product behavior, as
+	// before tolerant headings.
+	issue.Body = validIssue().Body + "\n\n## Acceptance criteria\n- The approval expiry is shown before the budget deadline.\n"
+	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
 	if findings := ReviewabilityFindings(issue); len(findings) != 0 {
 		t.Fatalf("findings = %#v", findings)
 	}
-	issue.Body = strings.Replace(body, "## Acceptance Criteria:", "## Approvals", 1)
-	if findings := ReviewabilityFindings(issue); len(findings) != 1 || findings[0].Kind != OperationalSection {
+	// A product criterion under a tolerated heading passes.
+	issue.Body = validIssue().Body + "\n\n## Acceptance\n- Search returns the same results\n"
+	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
+	if got := Evaluate(issue, DefaultPolicy()); got.Decision != Accepted {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+// Only the section the criteria come from is exempt from RV3; a second
+// acceptance-titled section is judged like any other (finding 2).
+func TestOnlyTheCriteriaSectionIsExempt(t *testing.T) {
+	body := "Keep the report.\n\n## Acceptance criteria\n- The report lists every item.\n\n## Acceptance\nApproval by the platform lead expires Friday; budget authority stays with the PM.\n"
+	issue := Issue{Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	findings := ReviewabilityFindings(issue)
+	if len(findings) != 1 || findings[0].Kind != OperationalSection || findings[0].Section != "Acceptance" {
 		t.Fatalf("findings = %#v", findings)
+	}
+	revised, unresolved := ProposeRevision(issue)
+	if len(unresolved) != 0 || !strings.Contains(revised, "## Acceptance criteria\n- The report lists every item.") || strings.Contains(revised, "platform lead") {
+		t.Fatalf("revised = %q", revised)
+	}
+	// The same title twice: only the selected one is kept.
+	body = "Keep it.\n\n## Acceptance criteria\n- One.\n\n## Acceptance criteria\nApprovals expire with the budget deadline.\n"
+	issue = Issue{Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	if revised, _ := ProposeRevision(issue); !strings.Contains(revised, "- One.") || strings.Contains(revised, "Approvals expire") {
+		t.Fatalf("revised = %q", revised)
 	}
 }

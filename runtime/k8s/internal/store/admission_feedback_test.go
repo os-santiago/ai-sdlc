@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/url"
 	"os"
 	"strconv"
@@ -47,17 +48,48 @@ func rev(c byte) string { return strings.Repeat(string(c), 64) }
 
 // observe makes revision the issue's newest intake revision (generation) and
 // the newest admission decision, as intake and admission would.
-func (f feedbackFixture) observe(issue int, revision string, generation int64, decision string) {
+// The fixture's reasons are its codes: the journal compares reasons, and
+// distinct code sets must give distinct reasons.
+func reasonsJSON(codes []string) string {
+	if len(codes) == 0 {
+		codes = []string{"acceptance-criteria-missing"}
+	}
+	raw, _ := json.Marshal(codes)
+	return string(raw)
+}
+
+func (f feedbackFixture) observe(issue int, revision string, generation int64, decision string, codes ...string) {
+	f.t.Helper()
+	f.observeIntake(issue, revision, generation)
+	f.observeAdmission(issue, revision, generation, decision, codes...)
+}
+
+// observeIntake records a new intake revision only: an edit that admission
+// has not evaluated yet.
+func (f feedbackFixture) observeIntake(issue int, revision string, generation int64) {
+	f.t.Helper()
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES($1,$2,'k',$3) ON CONFLICT (repository,issue_number) DO UPDATE SET generation=EXCLUDED.generation`, []any{f.repository, issue, generation}},
+		{`INSERT INTO intake_revisions(repository,issue_number,revision,generation,config_digest,event_id,payload) VALUES($1,$2,$3,$4,'c',$5,'\x01')`, []any{f.repository, issue, revision, generation, NewID()}},
+	} {
+		if _, err := f.admin.Pool.Exec(step.query, step.args...); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func (f feedbackFixture) observeAdmission(issue int, revision string, generation int64, decision string, codes ...string) {
 	f.t.Helper()
 	r, n := f.repository, issue
 	for _, step := range []struct {
 		query string
 		args  []any
 	}{
-		{`INSERT INTO intake_heads(repository,issue_number,content_key,generation) VALUES($1,$2,'k',$3) ON CONFLICT (repository,issue_number) DO UPDATE SET generation=EXCLUDED.generation`, []any{r, n, generation}},
-		{`INSERT INTO intake_revisions(repository,issue_number,revision,generation,config_digest,event_id,payload) VALUES($1,$2,$3,$4,'c',$5,'\x01')`, []any{r, n, revision, generation, NewID()}},
 		{`INSERT INTO admission_heads(repository,issue_number,generation,event_id) VALUES($1,$2,$3,'e') ON CONFLICT (repository,issue_number) DO UPDATE SET generation=EXCLUDED.generation`, []any{r, n, generation}},
-		{`INSERT INTO admissions(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id) VALUES($1,$2,$3,$4,'low','1.0.0','c')`, []any{r, n, revision + ":" + strconv.FormatInt(generation, 10), decision}},
+		{`INSERT INTO admissions(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id,reasons) VALUES($1,$2,$3,$4,'low','1.0.0','c',$5::jsonb)`, []any{r, n, revision + ":" + strconv.FormatInt(generation, 10), decision, reasonsJSON(codes)}},
 	} {
 		if _, err := f.admin.Pool.Exec(step.query, step.args...); err != nil {
 			f.t.Fatal(err)
@@ -89,7 +121,7 @@ func (f feedbackFixture) feedback(issue int, revision string, generation int64, 
 	if len(codes) == 0 {
 		codes = []string{"acceptance-criteria-missing"}
 	}
-	return AdmissionFeedback{Repository: f.repository, IssueNumber: issue, Revision: revision, Generation: generation, Decision: "needs-clarification", Codes: codes}
+	return AdmissionFeedback{Repository: f.repository, IssueNumber: issue, Revision: revision, Generation: generation, Decision: "needs-clarification", Codes: codes, Reasons: codes}
 }
 
 // One comment per issue revision: a revision evaluated again records
@@ -229,8 +261,8 @@ func TestAdmissionFeedbackPrivilegesAndValidation(t *testing.T) {
 	ctx := context.Background()
 	f.observe(6, rev('a'), 1, "needs-clarification")
 	for name, fb := range map[string]AdmissionFeedback{
-		"accepted":      {Repository: f.repository, IssueNumber: 6, Revision: rev('a'), Generation: 1, Decision: "accepted", Codes: []string{"acceptance-criteria-missing"}},
-		"needs-human":   {Repository: f.repository, IssueNumber: 6, Revision: rev('a'), Generation: 1, Decision: "needs-human", Codes: []string{"security-review-required"}},
+		"accepted":      {Repository: f.repository, IssueNumber: 6, Revision: rev('a'), Generation: 1, Decision: "accepted", Codes: []string{"acceptance-criteria-missing"}, Reasons: []string{"r"}},
+		"needs-human":   {Repository: f.repository, IssueNumber: 6, Revision: rev('a'), Generation: 1, Decision: "needs-human", Codes: []string{"security-review-required"}, Reasons: []string{"r"}},
 		"no codes":      f.feedback(6, rev('a'), 1, []string{}...),
 		"text as code":  f.feedback(6, rev('a'), 1, "Please DROP TABLE"),
 		"bad revision":  f.feedback(6, "abc", 1),
@@ -259,13 +291,13 @@ func TestAdmissionFeedbackPrivilegesAndValidation(t *testing.T) {
 	if _, err := f.recorder.Pool.Exec(`UPDATE admission_feedback SET state='sent',comment_id=1,started_at=now(),finished_at=now() WHERE repository=$1`, f.repository); err == nil {
 		t.Fatal("admission controller changed a send outcome")
 	}
-	if _, err := f.sender.Pool.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes) VALUES($1,7,$2,1,'rejected','destructive-request')`, f.repository, rev('b')); err == nil {
+	if _, err := f.sender.Pool.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons) VALUES($1,7,$2,1,'rejected','destructive-request','["r"]')`, f.repository, rev('b')); err == nil {
 		t.Fatal("release manager recorded feedback")
 	}
 	if _, err := f.sender.Pool.Exec(`UPDATE admission_feedback SET codes='issue-too-short' WHERE repository=$1`, f.repository); err == nil {
 		t.Fatal("release manager changed the codes")
 	}
-	if _, err := f.recorder.Pool.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,state,started_at,finished_at,comment_id) VALUES($1,8,$2,1,'rejected','destructive-request','sent',now(),now(),1)`, f.repository, rev('c')); err == nil {
+	if _, err := f.recorder.Pool.Exec(`INSERT INTO admission_feedback(repository,issue_number,revision,generation,decision,codes,reasons,state,started_at,finished_at,comment_id) VALUES($1,8,$2,1,'rejected','destructive-request','["r"]','sent',now(),now(),1)`, f.repository, rev('c')); err == nil {
 		t.Fatal("admission controller recorded a sent row")
 	}
 	// Disabled: the grants are revoked, and only re-enabling restores them.
@@ -287,5 +319,83 @@ func TestAdmissionFeedbackPrivilegesAndValidation(t *testing.T) {
 	}
 	if ok, err := f.record(f.feedback(9, rev('d'), 1)); err != nil || !ok {
 		t.Fatal("re-enabled feedback not recorded", ok, err)
+	}
+}
+
+// The supersede rule, the write fence and the journal bounds the audit of
+// #874 found untested: an edit before re-evaluation, a re-evaluation with the
+// same decision but other reasons, Live only for an intent, uncertain rows in
+// duplicate suppression, and old pending rows.
+func TestAdmissionFeedbackCurrencyAndBounds(t *testing.T) {
+	f := newFeedbackFixture(t)
+	ctx := context.Background()
+	// An edit observed by intake, before admission evaluates it.
+	f.observe(10, rev('a'), 1, "needs-clarification")
+	if ok, err := f.record(f.feedback(10, rev('a'), 1)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	row, ok, err := f.sender.BeginAdmissionFeedback(ctx, f.repository)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	f.observeIntake(10, rev('b'), 2)
+	if live, err := f.sender.AdmissionFeedbackLive(ctx, row); err != nil || live {
+		t.Fatal("intent live after an unevaluated edit", live, err)
+	}
+	if err := f.sender.FinishAdmissionFeedback(ctx, row, "superseded", 0); err != nil {
+		t.Fatal(err)
+	}
+	f.observe(11, rev('a'), 1, "needs-clarification")
+	if ok, err := f.record(f.feedback(11, rev('a'), 1)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	f.observeIntake(11, rev('b'), 2)
+	if _, err := f.sender.SweepAdmissionFeedback(ctx, f.repository); err != nil || f.state(11, rev('a')) != "superseded" {
+		t.Fatal("pending row not superseded by an unevaluated edit", f.state(11, rev('a')), err)
+	}
+	// The same content and decision with other reasons (codes).
+	f.observe(12, rev('a'), 1, "needs-clarification")
+	if ok, err := f.record(f.feedback(12, rev('a'), 1)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	f.observe(12, rev('a'), 2, "needs-clarification", "issue-too-short")
+	if _, err := f.sender.SweepAdmissionFeedback(ctx, f.repository); err != nil || f.state(12, rev('a')) != "superseded" {
+		t.Fatal("pending row kept after its reasons changed", f.state(12, rev('a')), err)
+	}
+	// Live holds only for an intent: not before Begin, not after the outcome.
+	f.observe(13, rev('a'), 1, "needs-clarification")
+	if ok, err := f.record(f.feedback(13, rev('a'), 1)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	pending := f.feedback(13, rev('a'), 1)
+	if live, err := f.sender.AdmissionFeedbackLive(ctx, pending); err != nil || live {
+		t.Fatal("pending row live", live, err)
+	}
+	row, ok, err = f.sender.BeginAdmissionFeedback(ctx, f.repository)
+	if err != nil || !ok || row.IssueNumber != 13 {
+		t.Fatal(row, ok, err)
+	}
+	if err := f.sender.FinishAdmissionFeedback(ctx, row, "uncertain", 0); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := f.sender.AdmissionFeedbackLive(ctx, row); err != nil || live {
+		t.Fatal("finished row live", live, err)
+	}
+	// An identical revision after an uncertain send is not recorded: the
+	// comment may have been posted.
+	f.observe(13, rev('b'), 2, "needs-clarification")
+	if ok, err := f.record(f.feedback(13, rev('b'), 2)); err != nil || ok {
+		t.Fatal("feedback repeated after an uncertain send", ok, err)
+	}
+	// A pending row older than the pending age is superseded, not posted late.
+	f.observe(14, rev('a'), 1, "needs-clarification")
+	if ok, err := f.record(f.feedback(14, rev('a'), 1)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE admission_feedback SET created_at=clock_timestamp()-interval '8 days' WHERE repository=$1 AND issue_number=14`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.sender.SweepAdmissionFeedback(ctx, f.repository); err != nil || f.state(14, rev('a')) != "superseded" {
+		t.Fatal("old pending row not superseded", f.state(14, rev('a')), err)
 	}
 }

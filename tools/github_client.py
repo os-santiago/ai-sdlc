@@ -98,17 +98,41 @@ def verify_pull_request_write(token, repository):
     return True
 
 
+ISSUE_WRITE_REFUSED = ('Admission feedback needs a publication credential verified to comment on issues: a gh OAuth '
+                       'or classic token with the repo scope (public_repo for a public repository) and write '
+                       'access to the repository')
+
+
+def verify_issue_write(token, repository):
+    """Verify issues write (create an issue comment) by the same reported
+    OAuth scopes as verify_pull_request_write. A credential that reports no
+    scopes (for example a fine-grained token) is refused rather than assumed
+    to have the permission."""
+    try:
+        return verify_pull_request_write(token, repository)
+    except ValueError as error:
+        if str(error) == PULL_REQUEST_WRITE_REFUSED:
+            raise ValueError(ISSUE_WRITE_REFUSED) from None
+        raise
+
+
 def configure(installer, kubectl, cluster_uid, repository, refresh=False, name='ai-sdlc-github-client',
-              pull_request_write=False):
+              pull_request_write=False, issue_write=False):
     """Import or revalidate the credential. pull_request_write, set only when
-    external review repair is enabled, also verifies pull_requests write."""
+    external review repair is enabled, also verifies pull_requests write;
+    issue_write, set only when admission feedback is enabled, verifies issue
+    comment write."""
     status = _configure(installer, kubectl, cluster_uid, repository, refresh, name)
-    if pull_request_write:
+    if pull_request_write or issue_write:
         if name != 'ai-sdlc-publication-client':
-            raise ValueError('Only the publication credential replies to review threads')
+            raise ValueError('Only the publication credential writes review replies or issue comments')
         stored = json.loads(installer.owned_secret(kubectl, name, cluster_uid)['credential.json'])
-        verify_pull_request_write(stored['token'], repository)
-        status['pullRequestWriteVerified'] = True
+        if pull_request_write:
+            verify_pull_request_write(stored['token'], repository)
+            status['pullRequestWriteVerified'] = True
+        if issue_write:
+            verify_issue_write(stored['token'], repository)
+            status['issueWriteVerified'] = True
     return status
 
 

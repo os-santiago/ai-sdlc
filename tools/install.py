@@ -422,7 +422,7 @@ def configure_github_client(kubectl, cluster_uid, repository, refresh=False, ins
 
 
 def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh=False, installer=None, project_manifest=None,
-                                 external_review=False):
+                                 external_review=False, admission_feedback=False):
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     name = 'ai-sdlc-publication-client'
@@ -432,7 +432,9 @@ def configure_publication_client(kubectl, cluster_uid, repository, auth, refresh
         raise ValueError('Publication needs an explicitly imported client via --github-auth gh-cli')
     # pull_requests write is verified only when external review repair is
     # enabled; otherwise the credential's checks are unchanged.
-    github_client.configure(api, kubectl, cluster_uid, repository, refresh, name=name, pull_request_write=external_review)
+    # Issue comment write is verified only when admission feedback is enabled.
+    github_client.configure(api, kubectl, cluster_uid, repository, refresh, name=name, pull_request_write=external_review,
+                            issue_write=admission_feedback)
     resource = api.read_resource(kubectl, 'secret', name)
     revision = (resource or {}).get('metadata', {}).get('resourceVersion', '')
     if not re.fullmatch(r'[0-9]{1,64}', revision):
@@ -1054,7 +1056,7 @@ def _main(argv, stack):
         if args.profile == 'verification':
             candidate_install.apply_source_credential(execution_values, kubectl, cluster_uid, args.repository)
         if args.publication:
-            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair))
+            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair), admission_feedback=bool(getattr(args, 'admission_feedback', None)))
         if not openshift:
             offline_runtime.install(kubectl, provider, kind, args.cluster, cluster_uid, cache,
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])

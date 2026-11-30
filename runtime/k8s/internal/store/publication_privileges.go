@@ -38,7 +38,7 @@ var externalRepairReleaseManagerPrivileges = []string{
 // Neither can change a row's issue, revision, decision or codes.
 var admissionFeedbackRecorderPrivileges = []string{
 	`GRANT SELECT ON admission_feedback TO aisdlc_admission_controller`,
-	`GRANT INSERT(repository,issue_number,revision,generation,decision,codes) ON admission_feedback TO aisdlc_admission_controller`,
+	`GRANT INSERT(repository,issue_number,revision,generation,decision,codes,reasons) ON admission_feedback TO aisdlc_admission_controller`,
 }
 
 var admissionFeedbackSenderPrivileges = []string{

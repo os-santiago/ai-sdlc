@@ -117,5 +117,5 @@ func recordFeedback(ctx context.Context, tx *sql.Tx, snapshot intake.Snapshot, r
 		return false, errors.New("invalid admission feedback")
 	}
 	return store.RecordAdmissionFeedback(ctx, tx, store.AdmissionFeedback{Repository: snapshot.Repository, IssueNumber: snapshot.Issue.Number,
-		Revision: snapshot.Revision, Generation: snapshot.Generation, Decision: string(result.Decision), Codes: codes})
+		Revision: snapshot.Revision, Generation: snapshot.Generation, Decision: string(result.Decision), Codes: codes, Reasons: result.Reasons})
 }

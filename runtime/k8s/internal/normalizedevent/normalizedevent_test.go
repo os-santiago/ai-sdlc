@@ -1,6 +1,10 @@
 package normalizedevent
 
-import "testing"
+import (
+	"regexp"
+	"strings"
+	"testing"
+)
 
 const sampleWorkItemJSON = `{
   "version": "1.0.0",
@@ -91,7 +95,7 @@ func intPtr(v int) *int { return &v }
 func TestExtractAcceptanceCriteriaToleratesHeadingVariants(t *testing.T) {
 	for _, heading := range []string{
 		"## Acceptance criteria", "## AC", "## Acceptance", "## Acceptance Criteria:", "### acceptance  criteria",
-		"## **Acceptance criteria**", "##Acceptance", "## Criterios de aceptación", "## Criterios de Aceptacion:",
+		"## **Acceptance criteria**", "## Acceptance ##", "## Criterios de aceptación", "## Criterios de Aceptacion:",
 		"## CRITERIOS DE ACEPTACIÓN", "# Acceptance criterion",
 	} {
 		body := "Report odd numbers.\n\n" + heading + "\r\n- `is_odd(n)` reports whether n is odd.\n2. Tests cover 0.\n\n## Notes\n- not a criterion\n"
@@ -112,6 +116,8 @@ func TestExtractAcceptanceCriteriaKeepsTheGate(t *testing.T) {
 		"list after section":  "## Acceptance\nIt should work.\n## Details\n- one\n",
 		"empty bullets":       "## Acceptance criteria\n- \n* \n",
 		"seven hashes":        "####### Acceptance\n- one\n",
+		"no space after hash": "##Acceptance\n- one\n",
+		"fenced heading":      "```markdown\n## Acceptance\n- one\n```\n",
 		"only the word title": "## Acceptance criteria and notes\n- one\n",
 	} {
 		if got := ExtractAcceptanceCriteria(body); got != nil {
@@ -129,5 +135,71 @@ func TestAcceptanceHeading(t *testing.T) {
 		if got := AcceptanceHeading(title); got != want {
 			t.Fatalf("AcceptanceHeading(%q) = %v, want %v", title, got, want)
 		}
+	}
+}
+
+// mainExtract is the extraction of the release before tolerant headings,
+// copied verbatim: every issue it admitted must keep the same criteria.
+func mainExtract(body string) []string {
+	loc := regexp.MustCompile(`(?im)^#{1,6}\s*(acceptance criteria|ac)\s*$`).FindStringIndex(body)
+	if loc == nil {
+		return nil
+	}
+	rest := body[loc[1]:]
+	if end := regexp.MustCompile(`(?m)^#{1,6}\s`).FindStringIndex(rest); end != nil {
+		rest = rest[:end[0]]
+	}
+	var criteria []string
+	for _, line := range strings.Split(rest, "\n") {
+		if match := regexp.MustCompile(`^\s*(?:[-*]|\d+[.)])\s*(?:\[[ xX]\]\s*)?(.+?)\s*$`).FindStringSubmatch(line); match != nil {
+			if criterion := strings.TrimSpace(match[1]); criterion != "" {
+				criteria = append(criteria, criterion)
+			}
+		}
+	}
+	return criteria
+}
+
+// An issue the earlier release admitted keeps exactly the same criteria and
+// section, whatever tolerated headings it also has.
+func TestFindAcceptanceKeepsTheEarlierResultForAdmittedIssues(t *testing.T) {
+	for name, body := range map[string]string{
+		"prose acceptance then canonical list": "## Acceptance\nSigned off by the lead.\n\n## Acceptance criteria\n- one\n- two\n",
+		"canonical list then acceptance list":  "## Acceptance criteria\n- one\n\n## Acceptance\n- approval expires Friday\n",
+		"acceptance list then canonical list":  "## Acceptance\n- other\n\n## Acceptance criteria\n- one\n",
+		"no space canonical":                   "Body\n##Acceptance criteria\n- one\n",
+		"fenced canonical quirk":               "```\n## AC\n- fenced\n```\n",
+		"bash comment ends section":            "## AC\n- one\n```\n# install\n```\n- two\n",
+		"crlf":                                 "## Acceptance criteria\r\n- one\r\n",
+	} {
+		want := mainExtract(body)
+		if want == nil {
+			t.Fatalf("%s: fixture not admitted by the earlier rule", name)
+		}
+		got := FindAcceptance(body)
+		if strings.Join(got.Criteria, "|") != strings.Join(want, "|") || got.Tolerated {
+			t.Fatalf("%s: got %#v, want %#v", name, got, want)
+		}
+	}
+	if got := FindAcceptance("## Acceptance\nSigned off.\n\n## Acceptance criteria\n- one\n"); got.Line != 3 {
+		t.Fatalf("canonical section line = %d", got.Line)
+	}
+}
+
+// The tolerated tier ignores fenced code: a heading or bullet inside a fence
+// neither starts, ends nor adds to the section.
+func TestFindAcceptanceToleratedTierIsFenceAware(t *testing.T) {
+	body := "Intro\n```md\n## Acceptance\n- fake\n```\n## Acceptance\n- real one\n```sh\n# comment\n- not a criterion\n```\n- real two\n## Notes\n- after\n"
+	got := FindAcceptance(body)
+	if strings.Join(got.Criteria, "|") != "real one|real two" || got.Line != 5 || !got.Tolerated {
+		t.Fatalf("got %#v", got)
+	}
+	// A canonical heading without bullets falls through to a tolerated one.
+	got = FindAcceptance("## Acceptance criteria\nTBD\n## Acceptance\n- one\n")
+	if strings.Join(got.Criteria, "|") != "one" || got.Line != 2 || !got.Tolerated {
+		t.Fatalf("got %#v", got)
+	}
+	if got := FindAcceptance("## Acceptance\nprose only\n"); got.Line != -1 || got.Criteria != nil {
+		t.Fatalf("got %#v", got)
 	}
 }

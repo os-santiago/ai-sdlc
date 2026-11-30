@@ -6,9 +6,14 @@ import os
 import shutil
 import subprocess
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+import github_client as client
 import install
+
+TOKEN = 'fixture_credential_value_not_a_real_token'
+REPO = 'example/project'
 
 BASE = ['plan', '--profile', 'verification', '--repository', 'os-santiago/homedir', '--publication', '--independent-review']
 
@@ -57,6 +62,42 @@ class AdmissionFeedbackInstallTests(unittest.TestCase):
             install.main(['plan', '--profile', 'verification', '--repository', 'os-santiago/homedir', '--independent-review', '--admission-feedback'])
         with self.assertRaisesRegex(ValueError, '--admission-feedback requires plan or local'):
             install.main(['status', '--repository', 'os-santiago/homedir', '--publication', '--independent-review', '--admission-feedback'])
+
+
+class IssueWriteTests(unittest.TestCase):
+    def test_issue_write_needs_reported_repo_scope_and_push(self):
+        repo = {'full_name': REPO, 'private': True, 'archived': False, 'permissions': {'push': True}}
+        with patch.object(client, 'request', return_value=(repo, {'x-oauth-scopes': 'repo, gist'})):
+            self.assertTrue(client.verify_issue_write(TOKEN, REPO))
+        for body, headers in [(repo, {}), (repo, {'x-oauth-scopes': 'gist'}),
+                              (dict(repo, permissions={'push': False}), {'x-oauth-scopes': 'repo'})]:
+            with patch.object(client, 'request', return_value=(body, headers)):
+                with self.assertRaisesRegex(ValueError, 'Admission feedback needs') as error:
+                    client.verify_issue_write(TOKEN, REPO)
+            self.assertNotIn(TOKEN, str(error.exception))
+
+    def test_configure_verifies_only_when_enabled(self):
+        stored = {'credential.json': json.dumps({'token': TOKEN})}
+        api = SimpleNamespace(owned_secret=Mock(return_value=stored))
+        with patch.object(client, '_configure', return_value={'credentialReady': True}), \
+             patch.object(client, 'verify_issue_write') as verify:
+            self.assertNotIn('issueWriteVerified', client.configure(api, [], 'uid', REPO, name='ai-sdlc-publication-client'))
+            verify.assert_not_called()
+            report = client.configure(api, [], 'uid', REPO, name='ai-sdlc-publication-client', issue_write=True)
+            verify.assert_called_once_with(TOKEN, REPO)
+            self.assertTrue(report['issueWriteVerified'])
+            with self.assertRaises(ValueError):
+                client.configure(api, [], 'uid', REPO, issue_write=True)
+
+    def test_publication_client_passes_the_flag(self):
+        api = SimpleNamespace(owned_secret=Mock(return_value={'credential.json': '{}'}),
+                              read_resource=Mock(return_value={'metadata': {'resourceVersion': '7'}}))
+        with patch.object(install.project_install, 'reviewed', return_value=True), \
+             patch.object(install.github_client, 'configure') as configure:
+            install.configure_publication_client(['kubectl'], 'uid', 'os-santiago/homedir', 'gh-cli', installer=api)
+            self.assertFalse(configure.call_args.kwargs['issue_write'])
+            install.configure_publication_client(['kubectl'], 'uid', 'os-santiago/homedir', 'gh-cli', installer=api, admission_feedback=True)
+            self.assertTrue(configure.call_args.kwargs['issue_write'])
 
 
 if __name__ == '__main__':

@@ -50,6 +50,7 @@ The reason codes:
 | `criterion-delivery-obligation` | A criterion is a delivery obligation (RV1) |
 | `criterion-baseline-comparison` | A criterion needs the original source (RV2) |
 | `operational-section` | A section carries operational or authority notes (RV3) |
+| `criterion-operational-note` | A criterion under a tolerated heading such as `## Acceptance` is an operational or authority note (RV3 applied to the criterion) |
 | `too-many-criteria` | More criteria than the contract allows per issue |
 | `destructive-request` | Destructive, secret-disclosing or protection-bypass request |
 | `guardrail-weakening` | The request may weaken tests, validation, monitoring or logging |
@@ -73,19 +74,31 @@ manager sends it:
 
 An intent is never sent again, so a comment is posted **at most once**. An
 intent left by a stopped release manager becomes `uncertain` after 10 minutes
-and is never retried. A pending row is `superseded`, and never sent, when the
-issue changed since (its newest intake revision is another content revision)
-or was evaluated again with another decision. The write fence re-checks this
-immediately before the forge call.
+and is never retried. A pending row is `superseded`, and never sent, when:
+
+- the issue changed since: its newest intake revision is another content
+  revision, even before admission evaluated it. The label event, the
+  authorizing actor and the issue state are part of the content revision;
+- it was evaluated again with another decision or other reasons (and so
+  other codes), for example after a configuration change made it ineligible;
+- it waited longer than 7 days (for example recorded before the feature was
+  disabled and found when it is re-enabled): late feedback is dropped, not
+  posted.
+
+The write fence re-checks the first two, and that the option is still
+enabled, immediately before the forge call.
 
 The journal adds nothing, without error, when:
 
 - the issue content revision already has a row (a redelivery, or the same
   content evaluated again under a new authority revision);
-- the issue's newest sent comment has the same decision and codes (an edit
-  that fixes nothing does not repeat the same comment);
-- the issue already has 5 comments that were sent, are pending or are in
-  flight (superseded rows do not count).
+- the issue's newest sent or uncertain comment has the same decision and
+  codes (an edit that fixes nothing does not repeat the same comment, nor
+  risk a duplicate of one that may have been posted);
+- the issue already has 5 rows that were sent, are uncertain, pending or in
+  flight (superseded rows do not count). This bound is for the issue's
+  lifetime and does not reset when the decision changes: an issue that needs
+  more than five rounds of feedback needs a person.
 
 A comment is not an issue revision: intake ignores comments, so posting one
 never re-triggers or blocks admission. Editing the issue creates a new
@@ -108,10 +121,12 @@ calls the forge. This is why the feature requires `--publication`.
 The comment appears under that credential's account. The installer imports it
 from `gh auth token`, so it can be a person's account. GitHub needs the
 `repo` scope (`public_repo` for a public repository) and write access to the
-repository to create an issue comment. The installer already requires write
-access for the publication credential; it does not separately verify the
-issue-comment permission. A refused request is recorded `uncertain` and is
-not retried.
+repository to create an issue comment. With `--admission-feedback`, the
+installer verifies this when it imports or revalidates the publication
+credential, from the scopes GitHub reports (`X-OAuth-Scopes`); a credential
+that reports none, such as a fine-grained token, is refused rather than
+assumed to have the permission. A request GitHub still refuses is recorded
+`uncertain` and is not retried.
 
 The writer (`admissionfeedback.Writer`) has one effect: create one comment on
 one issue of the credential's repository. It never edits or deletes comments,
@@ -144,9 +159,12 @@ The migrator then grants:
 - the release manager: `SELECT` and `UPDATE` of the state, comment ID and
   times.
 
-Neither role can change a row's issue, revision, decision or codes. Disabling
-the option revokes the grants. A configuration upgrade refuses a journal with
-a send in `intent` (see `store.AdmissionFeedbackMigrations`).
+Neither role can change a row's issue, revision, decision, codes or reasons.
+Disabling the option revokes the grants. A configuration upgrade refuses a
+journal with a send in `intent` that started within the last 10 minutes (see
+`store.AdmissionFeedbackMigrations`). An older intent is past any live send,
+so a release manager stopped mid-send and a feature disabled since never
+block upgrades.
 
 ## Observe it
 

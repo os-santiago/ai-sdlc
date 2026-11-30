@@ -123,7 +123,7 @@ func (c *fakeCommenter) Comment(ctx context.Context, fence Fence, number int, bo
 }
 
 func row() store.AdmissionFeedback {
-	return store.AdmissionFeedback{Repository: "o/r", IssueNumber: 14, Revision: strings.Repeat("a", 64), Generation: 1, Decision: "needs-clarification", Codes: []string{string(AcceptanceCriteriaMissing)}}
+	return store.AdmissionFeedback{Repository: "o/r", IssueNumber: 14, Revision: strings.Repeat("a", 64), Generation: 1, Decision: "needs-clarification", Codes: []string{string(AcceptanceCriteriaMissing)}, Reasons: []string{"Explicit acceptance criteria are required."}}
 }
 
 func TestSenderPostsOnceAndRecordsTheOutcome(t *testing.T) {
@@ -236,5 +236,21 @@ func TestWriterTreatsUnexpectedResponsesAsUncertain(t *testing.T) {
 		if _, err := w.Comment(context.Background(), func(context.Context) error { return nil }, 3, body); !errors.Is(err, ErrForge) {
 			t.Error(name, err)
 		}
+	}
+}
+
+// The write fence re-reads the option: disabled after the step began, the
+// send stops before the forge call and is superseded (audit of #874, 8b).
+func TestSenderFenceRechecksTheOption(t *testing.T) {
+	calls := 0
+	enabled := func() bool { calls++; return calls == 1 }
+	journal := &fakeJournal{pending: []store.AdmissionFeedback{row()}, live: true}
+	writer := &fakeCommenter{id: 5}
+	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: enabled}.Step(context.Background())
+	if err != nil || outcome != "superseded" || writer.calls != 0 || calls != 2 {
+		t.Fatal(outcome, err, writer.calls, calls)
+	}
+	if _, ok := journal.finished["superseded"]; !ok {
+		t.Fatal(journal.finished)
 	}
 }
