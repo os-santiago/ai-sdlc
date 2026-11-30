@@ -485,7 +485,8 @@ func ParseManifest(raw []byte) (Manifest, error) {
 			return Manifest{}, ErrServiceBudget
 		}
 		if errors.Is(err, ErrReactorSelection) {
-			return Manifest{}, ErrReactorSelection
+			// It names the option, a reviewed manifest value.
+			return Manifest{}, err
 		}
 		return Manifest{}, ErrManifest
 	}
@@ -640,8 +641,10 @@ func (v Verification) validate() error {
 	if v.Dependencies != nil && v.Dependencies.validate() != nil {
 		return ErrManifest
 	}
-	if v.Dependencies != nil && selectsReactorProjects(v) {
-		return ErrReactorSelection
+	if v.Dependencies != nil {
+		if option := selectsReactorProjects(v); option != "" {
+			return reactorSelectionError(option)
+		}
 	}
 	if v.Result.JUnitPath != "" && cleanPath(v.Result.JUnitPath) != nil {
 		return ErrManifest

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
@@ -107,6 +108,37 @@ var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
 // maxRunDiagnostics bounds the excerpts of one refusal: the baseline and
 // every candidate repetition.
 const maxRunDiagnostics = 1 + 3
+
+// compareRuns is the repository-tests controller's results and comparison
+// stages: it collects every run's result lines in run order (collect also
+// renews and fences), decides, and returns the decision, each run's result
+// digest by ledger kind, and, for a refusal recorded under current
+// authority, the DecisionError with the failed runs' operator-only excerpts.
+// setStage follows the stage the controller reports on a stop.
+func compareRuns(v project.Verification, changes []repositorytests.Change, collect func(run string) ([]repositorytests.Run, []byte, error),
+	fence func() error, setStage func(string)) (repositorytests.Decision, map[string]string, error) {
+	setStage("results")
+	results := map[string][]repositorytests.Run{}
+	logs := map[string]string{}
+	for _, run := range repositorytests.RunNames() {
+		runs, raw, e := collect(run)
+		if e != nil || len(runs) == 0 {
+			return repositorytests.Decision{}, nil, ControllerError{"results"}
+		}
+		results[run], logs[repositorytests.LedgerKind(run)] = runs, authority.Digest(raw)
+	}
+	setStage("comparison")
+	decision := repositorytests.Decide(v, repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0], Cross: results[repositorytests.RunCross][0],
+		Candidate: results[repositorytests.RunCandidate], Changes: changes})
+	if !decision.Passed {
+		// A refusal is recorded only under current authority.
+		if fence() != nil {
+			return decision, nil, ControllerError{"authority"}
+		}
+		return decision, nil, decisionRefusal(decision.Reason, v, results)
+	}
+	return decision, logs, nil
+}
 
 // decisionRefusal is the refusal of a failed decision, with the failed runs'
 // operator-only excerpts.

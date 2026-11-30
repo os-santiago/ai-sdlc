@@ -148,19 +148,23 @@ verifier settings and rendered pods.
   read every module's model, including the import BOMs of modules it never
   builds. Offline, those are missing, and every run fails in seconds, the
   baseline too. Project validation therefore refuses a manifest with
-  `dependencies` whose test or analysis commands (their arguments, a `sh -c`
-  script, a `MAVEN_ARGS=...` assignment or the manifest's `MAVEN_ARGS`) run
-  Maven with `pl`, `projects`, `rf` or `resume-from`, with one or two
-  dashes (Maven accepts both for any option) and with or without an attached
-  value. The check is
-  deliberately conservative: a command that names Maven anywhere and a
-  selection option anywhere is refused.
+  `dependencies` whose test or analysis commands give Maven `pl`,
+  `projects`, `rf` or `resume-from`, by exact option name, with one or two
+  dashes (Maven accepts both for any option), and with an optional `=value`
+  or a following value. The refusal names the option it found.
+  Only Maven's own words count: those after a Maven launcher (`mvn`, `mvnw`,
+  `mvnd`), up to the next shell separator (`;`, `&`, `|`, `(`, `)`, a
+  newline), in an argv or a `sh -c` script, plus a `MAVEN_ARGS=...`
+  assignment before the launcher in the same command and the manifest's
+  `MAVEN_ARGS`. So `sh -c "rm -rf target && mvn -o -f a/pom.xml test"` is
+  accepted, and `mvn -o -rf :b` or `mvn --pl a` is refused.
 
   It is not a shell interpreter. Known false negatives: a selection reached
   through indirection (a shell variable, `eval`, a script or wrapper the
-  command calls, an alias), and a module-local `.mvn/maven.config` (Maven
-  reads the one at the project base directory it detects; the installer
-  checks only the root one).
+  command calls, an alias), a short option with its value attached
+  (`-plrest-villains`), and a module-local `.mvn/maven.config` (Maven reads
+  the one at the project base directory it detects; the installer checks
+  only the root one).
   Use the per-module form instead:
 
   ```json

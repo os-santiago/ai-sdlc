@@ -117,8 +117,9 @@ func TestSanitizeDiagnosticIsIdempotentAndBounded(t *testing.T) {
 
 func TestSecretLiteralsAreTheSecretNamedEnvValues(t *testing.T) {
 	got := SecretLiterals(map[string]string{"QUARKUS_DATASOURCE_PASSWORD": "superbad", "DB_PWD": "superbad-longer", "API_TOKEN": "abc",
-		"QUARKUS_DATASOURCE_USERNAME": "superbad-user", "CLIENT_SECRET": "s3cr3t-value", "DB_PASS": "pass-value", "SIGNING_KEY": "key-value"})
-	if strings.Join(got, ",") != "superbad-longer,s3cr3t-value,pass-value,key-value,superbad" {
+		"QUARKUS_DATASOURCE_USERNAME": "superbad-user", "CLIENT_SECRET": "s3cr3t-value", "DB_PASS": "pass-value", "SIGNING_KEY": "key-value",
+		"KEYSTORE_TYPE": "pkcs12-type", "PASSWORDLESS_LOGIN": "enabled-value", "TOKEN_ENABLED": "true", "DB_PASSWORD_RETRIES": "1234", "apikey": "lower-case-value"})
+	if strings.Join(got, ",") != "lower-case-value,superbad-longer,s3cr3t-value,pass-value,key-value,superbad" {
 		t.Fatal(got)
 	}
 }

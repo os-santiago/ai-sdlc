@@ -69,15 +69,45 @@ func TestRedactCredentialElementsOptionsURLsAndSchemes(t *testing.T) {
 	for line, want := range map[string]string{
 		"<server><id>central</id><password>s3cr3t value</password></server>": "<server><id>central</id><password>[redacted]</password></server>",
 		"<privateKey>abc":                              "<privateKey>[redacted]",
+		"<tokenizer>standard</tokenizer>":              "<tokenizer>standard</tokenizer>",
+		"get https://host:8080/a@b done":               "get https://host:8080/a@b done",
+		"get https://host/p/a:b@c/x done":              "get https://host/p/a:b@c/x done",
+		"--secret hunter2x":                            "--secret [redacted]",
+		"-passphrase kept -p 8080 --password-file x":   "-passphrase kept -p 8080 --password-file x",
+		"Gradle TokenServiceTest:shouldRefreshExpired": "Gradle TokenServiceTest:shouldRefreshExpired",
 		"run --password hunter2x --user bob":           "run --password [redacted] --user bob",
 		`login --token "amber meadow" --verbose`:       "login --token [redacted] --verbose",
-		"-passphrase hunter2x":                         "-passphrase [redacted]",
 		"get https://user:pa/ss@word@host/x done":      "get https://[redacted]@host/x done",
 		"clone https://tokenvalue@github.com/x":        "clone https://[redacted]@github.com/x",
 		"fetch https://registry.npmjs.org/@types/node": "fetch https://registry.npmjs.org/@types/node",
 		"sent Bearer abcdefgh12345 to host":            "sent Bearer [redacted] to host",
 		"header basic dXNlcjpwYXNz used":               "header basic [redacted] used",
 		"short bearer abc stays":                       "short bearer abc stays",
+	} {
+		if got := Redact(line); got != want {
+			t.Fatalf("Redact(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
+func TestRedactKeepsBuildTextAroundCredentialWords(t *testing.T) {
+	for _, line := range []string{
+		"[INFO] Tests run: 1000, Failures: 0, Errors: 0, Skipped: 0",
+		"[ERROR]   TokenServiceTest.shouldRefresh:42 expected: <200> but was: <401>",
+		"[ERROR] PasswordEncoderTest.matches:17 expected true",
+		"<tokenizer>whitespace</tokenizer>",
+		"[INFO] -Dsecret.enabled true",
+		"[INFO] token.enabled=true tokens=3",
+	} {
+		if got := Redact(line); got != line {
+			t.Fatalf("over-redacted %q to %q", line, got)
+		}
+	}
+	for line, want := range map[string]string{
+		"spring.datasource.password: hunter2x": "spring.datasource.password: [redacted]",
+		"DB_PASSWORD=hunter2x":                 "DB_PASSWORD=[redacted]",
+		"token.enabled=true password=hunter2x": "token.enabled=true password=[redacted]",
+		"password=1234abcd":                    "password=[redacted]",
 	} {
 		if got := Redact(line); got != want {
 			t.Fatalf("Redact(%q) = %q, want %q", line, got, want)

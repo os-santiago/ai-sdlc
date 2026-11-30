@@ -73,3 +73,56 @@ func TestOperatorDiagnosticsRewriteEveryStopPhrase(t *testing.T) {
 		}
 	}
 }
+
+// The controller's results and comparison stages, driven with result lines
+// as the runner writes them and Collect parses them: a refusal carries the
+// baseline and candidate excerpts into the operator log lines, a refusal
+// without current authority or a collect failure carries none, and a pass
+// returns every run's result digest.
+func TestCompareRunsCarriesTheExcerptsIntoTheOperatorLog(t *testing.T) {
+	v := project.Verification{Repeat: 1, Env: map[string]string{"DB_PASSWORD": "superbad"}}
+	line := func(r repositorytests.Run) repositorytests.Run {
+		parsed, err := repositorytests.ParseRun(r.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	lines := map[string]repositorytests.Run{
+		repositorytests.RunBaseline:  line(repositorytests.Run{ExitCode: 1, Diagnostic: "[ERROR] Non-resolvable import POM\n[ERROR] login superbad"}),
+		repositorytests.RunCross:     line(repositorytests.Run{ExitCode: 1}),
+		repositorytests.RunCandidate: line(repositorytests.Run{ExitCode: 1, Diagnostic: "[ERROR] candidate"}),
+	}
+	collect := func(run string) ([]repositorytests.Run, []byte, error) {
+		return []repositorytests.Run{lines[run]}, lines[run].Encode(), nil
+	}
+	changes := []repositorytests.Change{{Path: "src/test/A.java"}}
+	v.TestGlobs = []string{"src/test/**"}
+	var stages []string
+	stage := func(s string) { stages = append(stages, s) }
+	_, _, err := compareRuns(v, changes, collect, func() error { return nil }, stage)
+	var refused DecisionError
+	if !errors.As(err, &refused) || refused.Reason == "" || strings.Join(stages, ",") != "results,comparison" {
+		t.Fatalf("refusal: %v, stages %v", err, stages)
+	}
+	got := OperatorDiagnostics(err)
+	want := []string{
+		`run=baseline repetition=1 exitCode=1 output="[ERROR] Non-resolvable import POM\n[ERROR] login [redacted]"`,
+		`run=candidate repetition=1 exitCode=1 output="[ERROR] candidate"`,
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("operator lines = %q", got)
+	}
+	if _, _, err := compareRuns(v, changes, collect, func() error { return errors.New("stale") }, stage); err != (ControllerError{"authority"}) || len(OperatorDiagnostics(err)) != 0 {
+		t.Fatal("a refusal without current authority", err)
+	}
+	lines[repositorytests.RunBaseline], lines[repositorytests.RunCandidate] = line(repositorytests.Run{ExitCode: 0}), line(repositorytests.Run{ExitCode: 0})
+	decision, logs, err := compareRuns(v, changes, collect, func() error { return nil }, stage)
+	if err != nil || !decision.Passed || len(logs) != 3 || logs["tests"] == "" || logs["baseline"] == "" || logs["candidate"] == "" {
+		t.Fatalf("pass: %+v %v %v", decision, logs, err)
+	}
+	failing := func(string) ([]repositorytests.Run, []byte, error) { return nil, nil, errors.New("transport") }
+	if _, _, err := compareRuns(v, changes, failing, func() error { return nil }, stage); err != (ControllerError{"results"}) {
+		t.Fatal("a collect failure", err)
+	}
+}

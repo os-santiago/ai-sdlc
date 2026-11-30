@@ -96,7 +96,6 @@ class DependencyKeyTests(unittest.TestCase):
         MAVEN_ARGS and .mvn/maven.config."""
         for name, command in {
             'short option': ['mvn', '-o', '-pl', 'rest-villains', 'test'],
-            'attached value': ['mvn', '-o', '-plrest-villains', 'test'],
             'long option': ['./mvnw', '-o', '--projects', 'a,b', 'test'],
             'long option equals': ['mvnd', '-o', '--projects=a,b', 'test'],
             'shell script': ['sh', '-c', 'set -e; mvn -o -f a/pom.xml test; mvn -o -pl b test'],
@@ -118,6 +117,13 @@ class DependencyKeyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'-f <module>/pom\.xml', msg=name):
                 deps.dependencies(manifest)
         manifest = copy.deepcopy(MANIFEST)
+        manifest['verification']['command'] = ['sh', '-c', 'rm -rf target && mvn -o -rf :b test']
+        with self.assertRaisesRegex(ValueError, "'-rf' in the command"):
+            deps.dependencies(manifest)
+        manifest['verification']['command'] = ['mvn', '--pl', 'a']
+        with self.assertRaisesRegex(ValueError, "'--pl'"):
+            deps.dependencies(manifest)
+        manifest = copy.deepcopy(MANIFEST)
         manifest['verification']['analysis'] = {'commands': [['mvn', '-o', '-pl', 'b', 'verify']], 'timeoutSeconds': 60}
         with self.assertRaisesRegex(ValueError, 'analysis command'):
             deps.dependencies(manifest)
@@ -130,6 +136,9 @@ class DependencyKeyTests(unittest.TestCase):
                               'quoted module pom': ['sh', '-c', "mvn -o -f 'a/pom.xml' test"],
                               'env without selection': ['env', 'MAVEN_ARGS=-B', 'mvn', '-f', 'a/pom.xml', 'test'],
                               'projects property': ['mvn', '-o', '-Dprojects=a', '-f', 'projects/pom.xml', 'test'],
+                              'rm -rf before mvn': ['sh', '-c', 'rm -rf target && mvn -o -f a/pom.xml test'],
+                              'launcher options': ['timeout', '--pl', '600', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
+                              'other tools': ['sh', '-c', 'date --rfc-3339=s; docker --platform x y; mvn -o test; cp -rf a b'],
                               'no maven': ['npm', 'test', '--', '-pl']}.items():
             manifest = copy.deepcopy(MANIFEST)
             manifest['verification']['command'] = command

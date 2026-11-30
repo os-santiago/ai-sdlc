@@ -270,18 +270,22 @@ func SanitizeDiagnostic(text string, literals []string) string {
 }
 
 // secretName matches env names whose values are credentials.
-var secretName = regexp.MustCompile(`(?i)pass|pwd|secret|token|credential|key`)
+var secretName = regexp.MustCompile(`(?i)(?:^|_)(?:pass|password|pwd|secret|token|credential|key|apikey)(?:_|$)`)
 
-// SecretLiterals are the manifest env values to redact from a diagnostic.
-// Values shorter than four bytes are not redacted (they would match common
-// words), so such a value printed on its own can appear in an excerpt:
-// those of secret-named variables (QUARKUS_DATASOURCE_PASSWORD, DB_PASS,
-// SIGNING_KEY; over-matching such as KEYSTORE_TYPE only redacts more), at least
-// four characters long, longest first so a value inside another goes after it.
+// plainEnvValue is a boolean or a number: a flag such as TOKEN_ENABLED=true
+// or DB_PASSWORD_RETRIES=3, not a credential, and too common to redact.
+var plainEnvValue = regexp.MustCompile(`(?i)^(?:true|false|yes|no|on|off|[0-9]+)$`)
+
+// SecretLiterals are the manifest env values to redact from a diagnostic:
+// those of variables with a secret-named segment (QUARKUS_DATASOURCE_PASSWORD,
+// DB_PASS, SIGNING_KEY, not KEYSTORE_TYPE), other than booleans and numbers,
+// at least four bytes long (shorter values would match common words, so such
+// a value printed on its own can appear in an excerpt), longest first so a
+// value inside another goes after it.
 func SecretLiterals(env map[string]string) []string {
 	var out []string
 	for name, value := range env {
-		if secretName.MatchString(name) && len(value) >= 4 {
+		if secretName.MatchString(name) && len(value) >= 4 && !plainEnvValue.MatchString(value) {
 			out = append(out, value)
 		}
 	}

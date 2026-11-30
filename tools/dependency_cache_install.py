@@ -57,11 +57,12 @@ RUNTIME_CLASS = 'ai-sdlc-offline'
 # separators a shell script splits on, and the quotes and backslashes it
 # removes without splitting (--pro'jects'=a is --projects=a).
 MAVEN_PROGRAMS = frozenset(('mvn', 'mvnw', 'mvnd', 'mvn.cmd', 'mvnw.cmd'))
-SHELL_SEPARATORS = re.compile(r'[ \t\n\r;&|()<>`]+')
+SHELL_OPERATORS = re.compile(r'[;&|()`\n\r]')
 SHELL_QUOTES = re.compile(r'[\'"\\]')
+SELECTION_NAMES = frozenset(('pl', 'projects', 'rf', 'resume-from'))
 MAVEN_CONFIG = '.mvn/maven.config'
-REACTOR_SELECTION = ('verification.command or an analysis command selects Maven reactor projects (-pl/--projects or '
-                     '-rf/--resume-from, with one or two dashes) in %s, but the '
+REACTOR_SELECTION = ('verification.command or an analysis command selects Maven reactor projects (%r in %s; '
+                     '-pl/--projects or -rf/--resume-from, with one or two dashes), but the '
                      'maven-dependencies task fills the cache per module, from the module directory, so offline Maven '
                      'cannot read the other modules\' import BOMs. Run Maven on each module\'s POM instead, for example '
                      '"mvn -o -f <module>/pom.xml test", or sh -c with one such command per module, and fill the cache '
@@ -70,21 +71,30 @@ HOSTNAME = 'kubernetes.io/hostname'
 
 
 def selection(words):
-    """project.reactorSelection over shell words: pl or projects, and rf or
-    resume-from, with one or two dashes and with or without an attached
-    value, also as the start of a MAVEN_ARGS assignment."""
-    names = []
+    """project.firstSelection: the first word that is a reactor selection
+    option by its exact name (pl, projects, rf, resume-from), with one or two
+    dashes and an optional =value, or None."""
     for w in words:
-        w = w[len('MAVEN_ARGS='):] if w.startswith('MAVEN_ARGS=') else w
         if w.startswith('-'):
-            # Maven's parser takes one or two leading dashes for any option.
-            names.append(w[2:] if w.startswith('--') else w[1:])
-    longs = ('projects', 'resume-from')
-    return any(n.startswith(('pl', 'rf')) or n in longs or n.startswith(tuple(o + '=' for o in longs)) for n in names)
+            name = (w[2:] if w.startswith('--') else w[1:]).split('=', 1)[0]
+            if name in SELECTION_NAMES:
+                return w
+    return None
 
 
-def shell_words(text):
-    return [w for w in SHELL_SEPARATORS.split(SHELL_QUOTES.sub('', text)) if w]
+def shell_commands(argv):
+    """project.shellCommands: the commands an argv runs, as word lists split
+    on whitespace and ended by shell operators; quotes and backslashes are
+    removed without splitting."""
+    commands, current = [], []
+    for argument in argv:
+        for i, part in enumerate(SHELL_OPERATORS.split(SHELL_QUOTES.sub('', argument))):
+            if i and current:
+                commands, current = commands + [current], []
+            current += part.split()
+    if current:
+        commands.append(current)
+    return commands
 
 
 def refuse_reactor_selection(verification, maven_config=None):
@@ -97,14 +107,27 @@ def refuse_reactor_selection(verification, maven_config=None):
     # Analysis commands run offline against the same cache.
     analysis = verification.get('analysis') if isinstance(verification.get('analysis'), dict) else {}
     commands = [command] + [c for c in analysis.get('commands') or [] if isinstance(c, list)]
-    words = [w for c in commands for argument in c if isinstance(argument, str) for w in shell_words(argument)]
-    if not any(w.rsplit('/', 1)[-1] in MAVEN_PROGRAMS for w in words):
+    maven = False
+    for argv in commands:
+        for words in shell_commands([a for a in argv if isinstance(a, str)]):
+            launcher = next((i for i, w in enumerate(words) if w.rsplit('/', 1)[-1] in MAVEN_PROGRAMS), None)
+            if launcher is None:
+                continue
+            maven = True
+            found = selection(words[launcher + 1:])
+            for i, w in enumerate(words[:launcher]):
+                if not found and w.startswith('MAVEN_ARGS='):
+                    found = selection([w[len('MAVEN_ARGS='):]] + words[i + 1:launcher])
+            if found:
+                raise ValueError(REACTOR_SELECTION % (found, 'the command'))
+    if not maven:
         return
     env = verification.get('env') if isinstance(verification.get('env'), dict) else {}
-    for where, text in (('the command', words), ('MAVEN_ARGS', shell_words(str(env.get('MAVEN_ARGS', '')))),
-                        (MAVEN_CONFIG, shell_words(maven_config.decode('utf-8', 'replace')) if maven_config else [])):
-        if selection(text):
-            raise ValueError(REACTOR_SELECTION % where)
+    for where, text in (('MAVEN_ARGS', str(env.get('MAVEN_ARGS', ''))),
+                        (MAVEN_CONFIG, maven_config.decode('utf-8', 'replace') if maven_config else '')):
+        found = selection(text.split())
+        if found:
+            raise ValueError(REACTOR_SELECTION % (found, where))
 
 
 def dependencies(manifest):

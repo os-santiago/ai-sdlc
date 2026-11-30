@@ -71,74 +71,123 @@ var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis co
 // mavenPrograms are the Maven launchers a command may name, by base name.
 var mavenPrograms = map[string]bool{"mvn": true, "mvnw": true, "mvnd": true, "mvn.cmd": true, "mvnw.cmd": true}
 
-// selectsReactorProjects reports whether the verification or analysis
-// commands run Maven with a reactor selection: a -pl/--projects option in
-// their arguments, in a shell script they pass (sh -c '... mvn -pl a ...'),
-// in a MAVEN_ARGS=... assignment they make (env MAVEN_ARGS=-pl a mvn ...), or
-// in the manifest's MAVEN_ARGS, which Maven 3.9 prepends to its arguments.
+// reactorSelectionError names the option that made a manifest refused.
+func reactorSelectionError(option string) error {
+	return fmt.Errorf("%w (found %q)", ErrReactorSelection, option)
+}
+
+// selectsReactorProjects returns the first reactor selection the verification
+// or analysis commands give Maven, or "": an option among the words after a
+// Maven launcher, up to the next shell separator (in an argv or a sh -c
+// script); a MAVEN_ARGS=... assignment before the launcher in the same
+// command (env MAVEN_ARGS=-pl a mvn ...); or, when a command runs Maven, the
+// manifest's MAVEN_ARGS, which Maven 3.9 prepends to its arguments.
+// .mvn/maven.config, a dependency key file, is checked by the cache
+// installer, which reads the base revision.
+//
 // Known false negatives: a selection reached through indirection (a shell
-// variable, eval, a script or wrapper the command calls, an alias) and a
-// module-local .mvn/maven.config are not seen. The check catches the
-// mismatch in the forms manifests use; it is not a shell interpreter.
-// It is deliberately conservative: a command that names a Maven launcher
-// anywhere and a selection option anywhere is refused (even "echo mvn -pl"),
-// because the per-module form is always available and a missed selection
-// only shows up as a verifier that always fails. .mvn/maven.config, a
-// dependency key file, is checked by the cache installer, which reads the
-// base revision.
-func selectsReactorProjects(v Verification) bool {
-	maven, selection := false, false
-	scan := func(text string) {
-		for _, token := range shellWords(text) {
-			maven = maven || mavenPrograms[path.Base(token)]
-			selection = selection || reactorSelection(token)
-		}
-	}
+// variable, eval, a script or wrapper the command calls, an alias), a short
+// option with its value attached (-plrest-villains) and a module-local
+// .mvn/maven.config are not seen. The check catches the mismatch in the forms
+// manifests use; it is not a shell interpreter.
+func selectsReactorProjects(v Verification) string {
 	commands := [][]string{v.Command}
 	if v.Analysis != nil {
 		commands = append(commands, v.Analysis.Commands...)
 	}
-	for _, command := range commands {
-		for _, arg := range command {
-			scan(arg)
+	maven := false
+	for _, argv := range commands {
+		for _, words := range shellCommands(argv) {
+			launcher := -1
+			for i, word := range words {
+				if mavenPrograms[path.Base(word)] {
+					launcher = i
+					break
+				}
+			}
+			if launcher < 0 {
+				continue
+			}
+			maven = true
+			if option := firstSelection(words[launcher+1:]); option != "" {
+				return option
+			}
+			// An assignment's value may have been split by quoting:
+			// every word from MAVEN_ARGS= up to the launcher counts.
+			for i, word := range words[:launcher] {
+				if value, ok := strings.CutPrefix(word, "MAVEN_ARGS="); ok {
+					if option := firstSelection(append([]string{value}, words[i+1:launcher]...)); option != "" {
+						return option
+					}
+				}
+			}
 		}
 	}
 	if maven {
-		scan(v.Env["MAVEN_ARGS"])
+		return firstSelection(strings.Fields(v.Env["MAVEN_ARGS"]))
 	}
-	return maven && selection
+	return ""
 }
 
-// shellWords splits text on whitespace and shell operators, and removes
-// quotes and backslashes without splitting on them, so the shell's
-// concatenation (--pro'jects'=a is --projects=a) is kept. A quoted argument
-// with spaces is split, which only makes the check more conservative.
-func shellWords(text string) []string {
-	text = strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(text)
-	return strings.FieldsFunc(text, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || strings.ContainsRune(";&|()<>`", r)
-	})
+// shellSeparator is a word that ends one shell command.
+const shellSeparator = "\x00"
+
+// shellCommands splits an argv into the commands it runs: each argument is
+// split on whitespace, and on shell operators (; & | ( ) newline and
+// backquote), which end a command; quotes and backslashes are removed without
+// splitting, so the shell's concatenation (--pro'jects'=a is --projects=a) is
+// kept. A quoted argument with spaces is split, which only makes the check
+// more conservative.
+func shellCommands(argv []string) [][]string {
+	var commands [][]string
+	var current []string
+	for _, arg := range argv {
+		arg = strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(arg)
+		for _, r := range ";&|()`\n\r" {
+			arg = strings.ReplaceAll(arg, string(r), " "+shellSeparator+" ")
+		}
+		for _, word := range strings.Fields(arg) {
+			if word == shellSeparator {
+				if len(current) > 0 {
+					commands, current = append(commands, current), nil
+				}
+				continue
+			}
+			current = append(current, word)
+		}
+	}
+	if len(current) > 0 {
+		commands = append(commands, current)
+	}
+	return commands
 }
 
-// reactorSelection reports whether token is one of Maven's reactor selection
-// options, with or without an attached value, or a MAVEN_ARGS assignment that
-// starts with one: pl or projects, and rf or resume-from (resuming also
-// builds the whole reactor model). Maven's option parser takes one or two
-// leading dashes for any option, so -pl, --pl, -projects and --projects all
-// count.
-func reactorSelection(token string) bool {
-	token = strings.TrimPrefix(token, "MAVEN_ARGS=")
-	if !strings.HasPrefix(token, "-") {
+// firstSelection returns the first of words that is one of Maven's reactor
+// selection options, or "".
+func firstSelection(words []string) string {
+	for _, word := range words {
+		if reactorSelection(word) {
+			return word
+		}
+	}
+	return ""
+}
+
+// reactorSelection reports whether word is one of Maven's reactor selection
+// options by its exact name, with one or two dashes (Maven's parser takes
+// either for any option) and an optional =value (a following value is a
+// separate word): pl or projects, and rf or resume-from (resuming also builds
+// the whole reactor model).
+func reactorSelection(word string) bool {
+	name, ok := strings.CutPrefix(word, "-")
+	if !ok {
 		return false
 	}
-	name := strings.TrimPrefix(strings.TrimPrefix(token, "-"), "-")
-	if strings.HasPrefix(name, "pl") || strings.HasPrefix(name, "rf") {
+	name = strings.TrimPrefix(name, "-")
+	name, _, _ = strings.Cut(name, "=")
+	switch name {
+	case "pl", "projects", "rf", "resume-from":
 		return true
-	}
-	for _, long := range []string{"projects", "resume-from"} {
-		if name == long || strings.HasPrefix(name, long+"=") {
-			return true
-		}
 	}
 	return false
 }

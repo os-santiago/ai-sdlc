@@ -24,19 +24,28 @@ var (
 	// quoted value goes up to its closing quote (or the end of a cut line);
 	// an unquoted one goes to the end of the line, since where a value with
 	// spaces ends cannot be known.
-	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)[A-Za-z0-9_.-]*["']?\s*(?::=|=>|[:=])\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`)
+	// A ':' separator needs whitespace after it (password: x, "token": "x"),
+	// so test locations such as TokenServiceTest.shouldRefresh:42 do not
+	// match; '=', ':=' and '=>' need none.
+	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)[A-Za-z0-9_.-]*["']?\s*(?::=|=>|=|:\s)\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`)
+	// plainValue is a boolean or a number, which a flag such as
+	// token.enabled=true or tokens=3 assigns and which is not a credential.
+	plainValue = regexp.MustCompile(`(?i)^["']?(true|false|yes|no|on|off|null|[0-9]+)["']?$`)
 	// placeholder is a value Redact already wrote, kept as it is so a second
 	// pass changes nothing.
 	placeholder = regexp.MustCompile(`^\[redacted(?::[a-z0-9-]+)?\]$`)
 	// HTTP authorization schemes followed by their credential.
 	redactScheme = regexp.MustCompile(`(?i)\b(bearer|basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	// An XML element whose name says it holds a credential, such as Maven's
+	// An XML element named exactly as a credential, such as Maven's
 	// <password>x</password>: the text up to the next tag (or the end of a
-	// cut line).
-	redactElement = regexp.MustCompile(`(?i)(<[A-Za-z0-9_.:-]*` + credentialName + `[A-Za-z0-9_.:-]*>)[^<]*`)
-	// A command-line option whose name says it takes a credential, such as
-	// --password x or --token "x y" (--password=x is an assignment).
-	redactOption = regexp.MustCompile(`(?i)(\s|^)(--?[A-Za-z0-9_.-]*` + credentialName + `[A-Za-z0-9_.-]*\s+)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)`)
+	// cut line). <tokenizer> and other names that only contain a word do not
+	// match.
+	redactElement = regexp.MustCompile(`(?i)(<(?:password|passwd|passphrase|token|secret|apiKey|api-key|accessKey|privateKey|credential|credentials)>)[^<]*`)
+	// A command-line option named exactly --password, --token or --secret
+	// (two dashes) and its value, such as --token "x y" (--password=x is an
+	// assignment). Short forms such as -p are ambiguous (Maven's -P, a port)
+	// and are left to the other rules.
+	redactOption = regexp.MustCompile(`(?i)(\s|^)(--(?:password|token|secret)\s+)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)`)
 	// A URL: its user information is redacted by redactURL.
 	redactUserinfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)(\S*)`)
 	// Long runs that look like encoded key material or random tokens: base64
@@ -68,13 +77,7 @@ func Redact(line string) string {
 		return parts[1] + parts[2] + Redacted
 	})
 	line = redactScheme.ReplaceAllString(line, "${1}${2}"+Redacted)
-	line = redactAssignment.ReplaceAllStringFunc(line, func(m string) string {
-		parts := redactAssignment.FindStringSubmatch(m)
-		if placeholder.MatchString(parts[2]) {
-			return m
-		}
-		return parts[1] + Redacted
-	})
+	line = redactAssignments(line)
 	return redactEncoded.ReplaceAllStringFunc(line, func(m string) string {
 		if encodedSecret(m) {
 			return Redacted
@@ -83,21 +86,59 @@ func Redact(line string) string {
 	})
 }
 
-// redactURL redacts a URL's user information: everything before the last
-// '@' of the token, so a password holding '/' or '@' goes whole, and a
-// user-only token (https://token@host) goes too. A part before that '@'
-// with a '/' and no ':' is a path (https://host/@scope/pkg) and is kept.
+// redactAssignments redacts each assigned credential value. A value whose
+// first word is a placeholder, a boolean or a number (token.enabled=true) is
+// kept, and the rest of the line after that word is scanned again, so a
+// credential later on the line still goes.
+func redactAssignments(line string) string {
+	var out strings.Builder
+	for line != "" {
+		m := redactAssignment.FindStringSubmatchIndex(line)
+		if m == nil {
+			break
+		}
+		value := line[m[4]:m[5]]
+		word := value
+		if i := strings.IndexAny(value, " \t"); i >= 0 && value[0] != '"' && value[0] != '\'' {
+			word = value[:i]
+		}
+		if placeholder.MatchString(word) || plainValue.MatchString(word) {
+			out.WriteString(line[:m[4]+len(word)])
+			line = line[m[4]+len(word):]
+			continue
+		}
+		out.WriteString(line[:m[4]] + Redacted)
+		line = line[m[5]:]
+	}
+	out.WriteString(line)
+	return out.String()
+}
+
+// redactURL redacts a URL's user information. It is everything before the
+// last '@', when that part is user information
+// rather than a path: it has no '/', or it has a ':' before its first '/'
+// that is not a port (user:pa/ss@host). So a password holding '/' or '@'
+// goes whole, a user-only token (https://token@host) goes too, and a path
+// with an '@' after the host (https://host/@scope/pkg, https://host:8080/a@b,
+// https://host/p/a:b@c) is kept.
 func redactURL(m string) string {
 	parts := redactUserinfo.FindStringSubmatch(m)
-	at := strings.LastIndexByte(parts[2], '@')
+	rest := parts[2]
+	at := strings.LastIndexByte(rest, '@')
 	if at < 0 {
 		return m
 	}
-	if user := parts[2][:at]; strings.Contains(user, "/") && !strings.Contains(user, ":") {
-		return m
+	user := rest[:at]
+	if slash := strings.IndexByte(user, '/'); slash >= 0 {
+		colon := strings.IndexByte(user[:slash], ':')
+		if colon < 0 || port.MatchString(user[colon+1:slash]) {
+			return m
+		}
 	}
-	return parts[1] + Redacted + parts[2][at:]
+	return parts[1] + Redacted + rest[at:]
 }
+
+var port = regexp.MustCompile(`^[0-9]+$`)
 
 // redactRule replaces each value of the rule (its first submatch). Like
 // rule.matches it resumes at the end of each value, so a value right after

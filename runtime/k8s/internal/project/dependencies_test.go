@@ -200,7 +200,6 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 	maven := []string{"mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps"}
 	for name, command := range map[string][]string{
 		"short option":       append(append([]string{}, maven...), "-pl", "rest-villains", "test"),
-		"attached value":     append(append([]string{}, maven...), "-plrest-villains", "test"),
 		"long option":        append(append([]string{}, maven...), "--projects", "a,b", "test"),
 		"long option equals": append(append([]string{}, maven...), "--projects=a,b", "test"),
 		"wrapper":            {"./mvnw", "-o", "-pl", "a", "test"},
@@ -218,7 +217,6 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 		"single-dash long":   {"mvn", "-o", "-projects", "a", "test"},
 		"single-dash equals": {"mvn", "-o", "-projects=a", "test"},
 		"resume short":       {"mvn", "-o", "-rf", ":a", "test"},
-		"resume attached":    {"mvn", "-o", "-rf:a", "test"},
 		"resume long":        {"mvn", "-o", "--resume-from", "a", "test"},
 		"resume long equals": {"mvn", "-o", "--resume-from=a", "test"},
 		"resume single dash": {"mvn", "-o", "-resume-from=a", "test"},
@@ -234,7 +232,7 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) {
 			t.Fatalf("%s: got %v", name, err)
 		}
-		if _, err := ParseManifest(m.Canonical()); err != ErrReactorSelection {
+		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
 			t.Fatalf("%s: ParseManifest got %v", name, err)
 		}
 		m.Verification.Dependencies = nil
@@ -243,8 +241,14 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 		}
 	}
 	m := withDependencies()
-	if !strings.Contains(ErrReactorSelection.Error(), "-f <module>/pom.xml") {
-		t.Fatal("the refusal must name the per-module form")
+	m.Verification.Command = []string{"sh", "-c", "rm -rf target && mvn -o -rf :b test"}
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) || !strings.Contains(err.Error(), `(found "-rf")`) ||
+		!strings.Contains(err.Error(), "-f <module>/pom.xml") {
+		t.Fatal("the refusal must name the option and the per-module form:", err)
+	}
+	m.Verification.Command = []string{"mvn", "--pl", "a"}
+	if err := m.Validate(); !strings.Contains(err.Error(), `(found "--pl")`) {
+		t.Fatal(err)
 	}
 	// Analysis commands run offline against the same cache.
 	m = withDependencies()
@@ -271,6 +275,12 @@ func TestPerModuleAndNonMavenCommandsWithACacheAreAccepted(t *testing.T) {
 		"property value":     {"mvn", "-o", "-Dprojects.list=-plain", "test"},
 		"quoted module pom":  {"sh", "-c", "mvn -o -f 'a/pom.xml' test"},
 		"other env args":     {"env", "MAVEN_ARGS=-B", "MAVEN_OPTS=-Xmx1g", "mvn", "-f", "a/pom.xml", "test"},
+		"rm -rf before mvn":  {"sh", "-c", "rm -rf target && mvn -o -f a/pom.xml test"},
+		// Options of the program that starts Maven are not Maven's.
+		"launcher options":   {"timeout", "--pl", "600", "mvn", "-o", "-f", "a/pom.xml", "test"},
+		"cp -rf after mvn":   {"sh", "-c", "mvn -o -f a/pom.xml test; cp -rf a b"},
+		"other tools":        {"sh", "-c", "date --rfc-3339=s | tee x && docker --platform linux/amd64 x; mvn -o test"},
+		"plugin-like option": {"mvn", "-o", "--plugin-x", "-platform", "-rfc", "test"},
 		"projects property":  {"mvn", "-o", "-Dprojects=a", "-Dresume-from=x", "test"},
 		"projects in value":  {"mvn", "-o", "-f", "projects/pom.xml", "test"},
 	} {

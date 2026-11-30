@@ -475,15 +475,22 @@ included:
 
 - The runner removes terminal escape sequences and keeps only printable
   ASCII. It then redacts:
-  - the values of the manifest's `env` variables whose names contain `pass`,
-    `pwd`, `secret`, `token`, `credential` or `key`, matched after the
-    filtering, so values split by control bytes are caught. Values shorter
-    than four bytes are not redacted, because they would match common words,
-    so such a value printed on its own can appear in an excerpt;
-  - credential-shaped values: the secret-scan vendor rules, assignments
-    (`PASSWORD=...`, `"token": "..."`), XML elements (`<password>...`),
-    options (`--password x`), authorization schemes (`Bearer ...`), URL user
-    information (up to the last `@`) and long encoded runs.
+  - the values of the manifest's `env` variables with a `PASS`, `PASSWORD`,
+    `PWD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `KEY` or `APIKEY` name segment
+    (`DB_PASSWORD`, `SIGNING_KEY`, not `KEYSTORE_TYPE`), except booleans
+    and numbers. They are matched after the filtering, so values split by
+    control bytes are caught. Values shorter than four bytes are not
+    redacted, because they would match common words, so such a value printed
+    on its own can appear in an excerpt;
+  - credential-shaped values: the secret-scan vendor rules; assignments
+    (`PASSWORD=...`, `password: ...`, `"token": "..."`, but not a test
+    location such as `TokenServiceTest.shouldRefresh:42`, and not a boolean
+    or numeric value such as `token.enabled=true`); the XML elements
+    `<password>`, `<token>`, `<secret>` and similar exact names (not
+    `<tokenizer>`); the options `--password`, `--token` and `--secret`;
+    authorization schemes (`Bearer ...`); URL user information (up to the
+    last `@`, but not a path with an `@` after the host); and long encoded
+    runs.
 
   A line cut at the 1 KiB capture bound loses its partial last word and any
   trailing start of such an `env` value. Each line is cut to 240 characters.
