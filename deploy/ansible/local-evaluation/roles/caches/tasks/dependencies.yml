@@ -15,7 +15,6 @@
       ansible.builtin.command:
         argv: [git, -C, "{{ ai_sdlc_dependency_cache_source }}", fetch, --quiet, origin]
       changed_when: false
-      check_mode: false
 
     - name: Read the base revision
       ansible.builtin.command:
@@ -38,7 +37,7 @@
 - name: Name the dependency cache claim
   ansible.builtin.command:
     argv: "{{ ['python3', 'tools/dependency_cache_install.py', 'key'] + ai_sdlc_dependency_args }}"
-    chdir: "{{ ai_sdlc_source_dir }}"
+    chdir: "{{ ai_sdlc_run_dir }}"
   register: ai_sdlc_dependency_claim
   changed_when: false
   check_mode: false
@@ -75,7 +74,7 @@
               '--access-mode', ai_sdlc_dependency_cache_access_mode]
              + (['--storage-class', ai_sdlc_dependency_cache_storage_class] if ai_sdlc_dependency_cache_storage_class else [])
              + ai_sdlc_dependency_args }}
-        chdir: "{{ ai_sdlc_source_dir }}"
+        chdir: "{{ ai_sdlc_run_dir }}"
       environment: "{{ ai_sdlc_environment }}"
       changed_when: true
 
@@ -131,7 +130,7 @@
         argv: >-
           {{ ['python3', 'tools/dependency_cache_install.py', 'seal', '--context', ai_sdlc_kube_context,
               '--namespace', ai_sdlc_cache_namespace] + ai_sdlc_dependency_args }}
-        chdir: "{{ ai_sdlc_source_dir }}"
+        chdir: "{{ ai_sdlc_run_dir }}"
       environment: "{{ ai_sdlc_environment }}"
       changed_when: true
 

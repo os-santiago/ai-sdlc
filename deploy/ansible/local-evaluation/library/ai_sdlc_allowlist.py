@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import re
 import tempfile
 
 from ansible.module_utils.basic import AnsibleModule
@@ -14,7 +15,9 @@ description:
   - Reads the JSON configuration of the host model service, adds addresses to
     its C(allowedClients) list and, when asked, prunes stale addresses inside
     one network. Every other key is preserved and never returned.
-  - The file is replaced atomically with its original mode and owner.
+  - The file is replaced atomically (Ansible's atomic_move), keeping its mode,
+    owner and SELinux context, and the directory is synced. POSIX ACLs on the
+    file are not carried over.
 options:
   path: {description: Configuration file, required: true, type: path}
   add: {description: Addresses that must be allowed, type: list, elements: str, default: []}
@@ -23,6 +26,7 @@ options:
   prune: {description: Remove addresses inside prune_network that are not in add, keep or live, type: bool, default: false}
   prune_network: {description: Network (CIDR) that prune may remove addresses from; required with prune, type: str}
   backup: {description: Keep a timestamped copy before a change, type: bool, default: false}
+  backup_keep: {description: Newest backup copies kept (older ones are deleted), type: int, default: 5}
 '''
 
 RETURN = r'''
@@ -67,24 +71,40 @@ def merge(current, add=(), keep=(), live=(), prune=False, prune_network=None):
     return result, added, removed
 
 
-def write_atomic(path, document):
-    info = os.stat(path)
+def write_atomic(module, path, document):
+    """Write next to path, then move over it with atomic_move, which copies
+    the destination's mode, owner and SELinux context; sync the directory so
+    the rename survives a crash."""
     directory = os.path.dirname(os.path.abspath(path))
     fd, temporary = tempfile.mkstemp(prefix='.allowlist-', dir=directory)
     try:
         with os.fdopen(fd, 'w') as handle:
-            os.fchmod(handle.fileno(), info.st_mode & 0o7777)
-            if os.geteuid() == 0:
-                os.fchown(handle.fileno(), info.st_uid, info.st_gid)
             json.dump(document, handle, indent=2)
             handle.write('\n')
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
+        module.atomic_move(temporary, path)
+    finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-        raise
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def prune_backups(path, keep):
+    """Delete all but the newest keep copies made by backup_local."""
+    directory, name = os.path.split(os.path.abspath(path))
+    pattern = re.compile(re.escape(name) + r'\.[0-9]+\.[0-9]{4}-[0-9]{2}-[0-9]{2}@[0-9]{2}:[0-9]{2}:[0-9]{2}~')
+    copies = sorted((entry for entry in os.scandir(directory) if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)),
+                    key=lambda entry: entry.stat(follow_symlinks=False).st_mtime, reverse=True)
+    removed = []
+    for entry in copies[max(keep, 0):]:
+        os.unlink(entry.path)
+        removed.append(entry.path)
+    return removed
 
 
 def main():
@@ -97,6 +117,7 @@ def main():
             prune=dict(type='bool', default=False),
             prune_network=dict(type='str'),
             backup=dict(type='bool', default=False),
+            backup_keep=dict(type='int', default=5),
         ),
         supports_check_mode=True,
     )
@@ -123,8 +144,9 @@ def main():
     if changed and not module.check_mode:
         if module.params['backup']:
             response['backup_file'] = module.backup_local(path)
+            response['backups_removed'] = prune_backups(path, module.params['backup_keep'])
         document['allowedClients'] = result
-        write_atomic(path, document)
+        write_atomic(module, path, document)
     module.exit_json(**response)
 
 

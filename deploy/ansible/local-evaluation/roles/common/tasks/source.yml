@@ -1,50 +1,68 @@
 ---
-- name: Read the checkout revision
-  ansible.builtin.command:
-    argv: [git, -C, "{{ ai_sdlc_source_dir }}", rev-parse, HEAD]
-  register: ai_sdlc_source_head
-  changed_when: false
-  check_mode: false
+- name: Choose the checkout the tools run from
+  ansible.builtin.set_fact:
+    ai_sdlc_run_dir: "{{ ai_sdlc_source_worktree if ai_sdlc_source_checkout | bool else ai_sdlc_source_dir }}"
 
-- name: Detach the checkout at the reviewed revision
-  when:
-    - ai_sdlc_source_checkout | bool
-    - ai_sdlc_revision != ''
-    - ai_sdlc_source_head.stdout != ai_sdlc_revision
+# A separate worktree, so the checkout running these playbooks is never
+# switched under them.
+- name: Prepare the worktree at the reviewed revision
+  when: ai_sdlc_source_checkout | bool
   block:
-    - name: Refuse a checkout with local changes
+    - name: Require a revision and a separate worktree path
+      ansible.builtin.assert:
+        that:
+          - ai_sdlc_revision != ''
+          - ai_sdlc_source_worktree is abs
+          - (ai_sdlc_source_worktree | realpath) != (ai_sdlc_source_dir | realpath)
+          - (ai_sdlc_source_worktree | realpath) != (playbook_dir + '/../../..') | realpath
+        fail_msg: ai_sdlc_source_checkout needs ai_sdlc_revision and an absolute ai_sdlc_source_worktree other than the running checkout.
+        quiet: true
+
+    - name: Check for the worktree
+      ansible.builtin.stat:
+        path: "{{ ai_sdlc_source_worktree }}/.git"
+      register: ai_sdlc_worktree_stat
+
+    - name: Refuse a worktree with local changes
       ansible.builtin.command:
-        argv: [git, -C, "{{ ai_sdlc_source_dir }}", status, --porcelain, --untracked-files=no]
-      register: ai_sdlc_source_status
+        argv: [git, -C, "{{ ai_sdlc_source_worktree }}", status, --porcelain, --untracked-files=no]
+      register: ai_sdlc_worktree_status
       changed_when: false
       check_mode: false
-      failed_when: ai_sdlc_source_status.rc != 0 or ai_sdlc_source_status.stdout != ''
+      failed_when: ai_sdlc_worktree_status.rc != 0 or ai_sdlc_worktree_status.stdout != ''
+      when: ai_sdlc_worktree_stat.stat.exists
 
     - name: Fetch origin
       ansible.builtin.command:
         argv: [git, -C, "{{ ai_sdlc_source_dir }}", fetch, --quiet, origin]
       changed_when: false
 
-    - name: Check out the revision
+    - name: Add the worktree
       ansible.builtin.command:
-        argv: [git, -C, "{{ ai_sdlc_source_dir }}", checkout, --quiet, --detach, "{{ ai_sdlc_revision }}"]
+        argv: [git, -C, "{{ ai_sdlc_source_dir }}", worktree, add, --quiet, --detach, "{{ ai_sdlc_source_worktree }}", "{{ ai_sdlc_revision }}"]
       changed_when: true
+      when: not ai_sdlc_worktree_stat.stat.exists
 
-    - name: Reread the checkout revision
+    - name: Move the worktree to the revision
       ansible.builtin.command:
-        argv: [git, -C, "{{ ai_sdlc_source_dir }}", rev-parse, HEAD]
-      register: ai_sdlc_source_reread
-      changed_when: false
-      check_mode: false
+        argv: [git, -C, "{{ ai_sdlc_source_worktree }}", checkout, --quiet, --detach, "{{ ai_sdlc_revision }}"]
+      changed_when: true
+      when: ai_sdlc_worktree_stat.stat.exists
 
-- name: Record the checkout revision
-  ansible.builtin.set_fact:
-    ai_sdlc_source_revision: "{{ ai_sdlc_source_reread.stdout | default(ai_sdlc_source_head.stdout, true) }}"
+- name: Read the checkout revision
+  ansible.builtin.command:
+    argv: [git, -C, "{{ ai_sdlc_run_dir }}", rev-parse, HEAD]
+  register: ai_sdlc_source_head
+  changed_when: false
+  check_mode: false
+  failed_when: false
 
 - name: Require the checkout at the reviewed revision
   ansible.builtin.assert:
-    that: ai_sdlc_revision == '' or ai_sdlc_source_revision == ai_sdlc_revision or ansible_check_mode
+    that: >-
+      ai_sdlc_revision == '' or ai_sdlc_source_head.stdout == ai_sdlc_revision
+      or (ansible_check_mode and ai_sdlc_source_checkout | bool)
     fail_msg: >-
-      {{ ai_sdlc_source_dir }} is at {{ ai_sdlc_source_revision }}, not {{ ai_sdlc_revision }};
-      set ai_sdlc_source_checkout=true or check it out yourself.
+      {{ ai_sdlc_run_dir }} is at {{ ai_sdlc_source_head.stdout | default('?') }}, not {{ ai_sdlc_revision }};
+      set ai_sdlc_source_checkout=true for a worktree at it, or check it out yourself.
     quiet: true

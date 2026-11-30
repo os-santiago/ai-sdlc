@@ -8,10 +8,13 @@ DOCUMENTATION = r'''
 module: ai_sdlc_kind_nodes
 short_description: Discover the running node containers of a kind cluster
 description:
-  - Lists running containers labelled C(io.x-k8s.kind.cluster), returns the
-    nodes of one cluster with their addresses and the host directory they all
-    mount at the shared storage path, and the addresses of every running kind
-    node of any cluster. Read only; supports check mode.
+  - Lists every container labelled C(io.x-k8s.kind.cluster), running or
+    stopped, and returns the running nodes of one cluster with their
+    addresses and the host directory they all mount at the shared storage
+    path, the addresses of every kind node of any cluster, the names of
+    stopped kind nodes (they hold no address until restarted, and then get a
+    new one) and the gateways of the container network. Read only; supports
+    check mode.
 options:
   provider: {description: podman or docker, type: str, default: podman, choices: [podman, docker]}
   cluster: {description: kind cluster name, type: str, required: true}
@@ -33,8 +36,20 @@ def describe(document, network='kind', shared_path='/var/local/ai-sdlc-shared'):
     shared = next(((m.get('Source') or m.get('source') or '') for m in mounts
                    if (m.get('Destination') or m.get('destination')) == shared_path), None)
     name = (document.get('Name') or '').lstrip('/')
+    running = bool((document.get('State') or {}).get('Running'))
     return {'name': name, 'cluster': labels.get(LABEL), 'role': labels.get(ROLE), 'addresses': addresses,
-            'sharedSource': shared}
+            'sharedSource': shared, 'running': running}
+
+
+def gateways(documents):
+    """Gateways of a network from podman or docker network inspect."""
+    found = []
+    for document in documents or []:
+        for subnet in document.get('subnets') or []:
+            found.append(subnet.get('gateway'))
+        for config in (document.get('IPAM') or {}).get('Config') or []:
+            found.append(config.get('Gateway'))
+    return sorted({g for g in found if g})
 
 
 def summarize(documents, cluster, network='kind', shared_path='/var/local/ai-sdlc-shared'):
@@ -42,7 +57,7 @@ def summarize(documents, cluster, network='kind', shared_path='/var/local/ai-sdl
     addresses of every kind node. A partial or inconsistent shared mount is
     refused, as the installer does."""
     described = [describe(d, network, shared_path) for d in documents]
-    nodes = sorted((n for n in described if n['cluster'] == cluster), key=lambda n: n['name'])
+    nodes = sorted((n for n in described if n['cluster'] == cluster and n['running']), key=lambda n: n['name'])
     sources = [n['sharedSource'] for n in nodes]
     found = {s for s in sources if s is not None}
     if found and (len(found) != 1 or None in sources or '' in found):
@@ -52,6 +67,7 @@ def summarize(documents, cluster, network='kind', shared_path='/var/local/ai-sdl
         'addresses': [a for n in nodes for a in n['addresses']],
         'shared_source': found.pop() if found else None,
         'all_kind_addresses': sorted({a for n in described for a in n['addresses']}),
+        'stopped_nodes': sorted(n['name'] for n in described if not n['running']),
     }
 
 
@@ -66,7 +82,7 @@ def main():
         supports_check_mode=True,
     )
     provider = module.get_bin_path(module.params['provider'], required=True)
-    rc, out, err = module.run_command([provider, 'ps', '--filter', 'label=' + LABEL, '--format', '{{.ID}}'])
+    rc, out, err = module.run_command([provider, 'ps', '--all', '--filter', 'label=' + LABEL, '--format', '{{.ID}}'])
     if rc != 0:
         module.fail_json(msg='Cannot list containers', stderr=err)
     ids = [line.strip() for line in out.splitlines() if line.strip()]
@@ -80,6 +96,11 @@ def main():
         result = summarize(documents, module.params['cluster'], module.params['network'], module.params['shared_path'])
     except ValueError as error:
         module.fail_json(msg=str(error))
+    result['gateways'] = []
+    if module.params['network']:
+        rc, out, err = module.run_command([provider, 'network', 'inspect', module.params['network']])
+        if rc == 0:
+            result['gateways'] = gateways(json.loads(out))
     module.exit_json(changed=False, **result)
 
 

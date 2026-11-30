@@ -13,6 +13,7 @@
       {{ ['./install.sh', 'local', '--cluster', ai_sdlc_cluster, '--provider', ai_sdlc_provider]
          + (ai_sdlc_install_flags | ai_sdlc_install_argv) }}
     ai_sdlc_install_log_file: "{{ ai_sdlc_install_log }}"
+    ai_sdlc_install_pid_file: "{{ ai_sdlc_work_dir }}/install.pid"
 
 - name: Check ownership of an existing cluster
   ansible.builtin.include_role:
@@ -30,13 +31,25 @@
     msg: "{{ ai_sdlc_install_argv | join(' ') }}"
   when: ansible_check_mode
 
+# One installer per cluster: flock on a file in the cluster state directory
+# (created with the installer's own mode) refuses a second run while one is
+# still going, for example after an interrupted playbook.
 - name: Install, upgrade or create the cluster
   when: not ansible_check_mode
   block:
-    - name: Start ./install.sh local
+    - name: Create the cluster state directory
+      ansible.builtin.file:
+        path: "{{ ai_sdlc_state_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Start ./install.sh local under the cluster lock
       ansible.builtin.shell:
-        cmd: "exec {{ ai_sdlc_install_argv | map('quote') | join(' ') }} > {{ ai_sdlc_install_log_file | quote }} 2>&1"
-        chdir: "{{ ai_sdlc_source_dir }}"
+        cmd: >-
+          echo $$ > {{ ai_sdlc_install_pid_file | quote }};
+          exec flock --nonblock --conflict-exit-code 75 {{ (ai_sdlc_state_dir + '/ansible-install.lock') | quote }}
+          {{ ai_sdlc_install_argv | map('quote') | join(' ') }} > {{ ai_sdlc_install_log_file | quote }} 2>&1
+        chdir: "{{ ai_sdlc_run_dir }}"
       environment:
         KIND_EXPERIMENTAL_PROVIDER: "{{ ai_sdlc_provider }}"
         PATH: "{{ ai_sdlc_environment.PATH }}"
@@ -64,17 +77,51 @@
       delay: 10
       failed_when: false
 
+    - name: Refuse a second installer
+      ansible.builtin.fail:
+        msg: Another installer holds {{ ai_sdlc_state_dir }}/ansible-install.lock; wait for it or stop it, then rerun.
+      when: ai_sdlc_install_result.rc | default(1) == 75
+
+    - name: Fail on an installer error
+      ansible.builtin.fail:
+        msg: "./install.sh local exited {{ ai_sdlc_install_result.rc | default('without finishing') }}"
+      when: ai_sdlc_install_result.rc | default(1) != 0
+
+  rescue:
+    - name: Read the installer process
+      ansible.builtin.shell:
+        cmd: >-
+          pid=$(cat {{ ai_sdlc_install_pid_file | quote }} 2>/dev/null) &&
+          kill -0 "$pid" 2>/dev/null && echo "$pid $(ps -o pgid= -p "$pid")" || true
+      register: ai_sdlc_install_process
+      changed_when: false
+
+    - name: Stop the installer
+      ansible.builtin.command:
+        argv: [kill, -TERM, --, "-{{ ai_sdlc_install_process.stdout.split()[1] }}"]
+      changed_when: true
+      when:
+        - ai_sdlc_install_stop_on_failure | bool
+        - ai_sdlc_install_process.stdout.split() | length == 2
+
     - name: Read the end of the installer log
       ansible.builtin.command:
         argv: [tail, -n, "15", "{{ ai_sdlc_install_log_file }}"]
       register: ai_sdlc_install_tail
       changed_when: false
-      when: ai_sdlc_install_result.rc | default(1) != 0
+      failed_when: false
 
-    - name: Fail on an installer error
+    - name: Report the failure
       ansible.builtin.fail:
-        msg: "./install.sh local failed (log {{ ai_sdlc_install_log_file }}): {{ ai_sdlc_install_tail.stdout_lines }}"
-      when: ai_sdlc_install_result.rc | default(1) != 0
+        msg:
+          - "{{ ansible_failed_result.msg | default('installation failed') }}"
+          - >-
+            {{ ('installer still running as PID ' + ai_sdlc_install_process.stdout.split()[0]
+                + (' (stopped: process group terminated)' if ai_sdlc_install_stop_on_failure | bool
+                   else '; it holds the cluster lock; stop it with kill -TERM -- -' + ai_sdlc_install_process.stdout.split()[1]))
+               if ai_sdlc_install_process.stdout.split() | length == 2 else 'installer not running' }}
+          - "log {{ ai_sdlc_install_log_file }}:"
+          - "{{ ai_sdlc_install_tail.stdout_lines | default([]) }}"
 
   always:
     - name: Remove the installer job record

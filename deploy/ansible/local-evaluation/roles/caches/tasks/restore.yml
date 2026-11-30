@@ -1,25 +1,45 @@
 ---
-# Copy cache_source/. into cache_directory (when empty or forced) and hand
-# the files to the pods' user.
+# Copy cache_source/. into cache_directory and hand the files to the pods'
+# user. The directory is writable by pods, so this runs as root against
+# content it must not trust: an existing entry is never written through
+# (a forced restore first deletes the content without following links, and
+# cp replaces rather than opens any entry it meets), and chown changes links
+# themselves, never their targets. A non-empty directory is left as is
+# unless ai_sdlc_cache_restore_force is set.
 - name: Check the cache source
   ansible.builtin.stat:
     path: "{{ cache_source }}"
+    follow: false
   register: ai_sdlc_cache_source_stat
 
 - name: Require the cache source directory
   ansible.builtin.assert:
-    that: ai_sdlc_cache_source_stat.stat.isdir | default(false)
+    that:
+      - ai_sdlc_cache_source_stat.stat.isdir | default(false)
+      - not ai_sdlc_cache_source_stat.stat.islnk | default(false)
     fail_msg: "{{ cache_source }} is not a directory."
     quiet: true
 
-- name: Copy the cache
-  ansible.builtin.command:
-    argv: [cp, -a, --, "{{ cache_source }}/.", "{{ cache_directory }}/"]
-  changed_when: true
-  when: cache_empty or ai_sdlc_cache_restore_force | bool
+- name: Leave a filled cache as is
+  ansible.builtin.debug:
+    msg: "{{ cache_directory }} is not empty; left as is (set ai_sdlc_cache_restore_force=true to replace it)."
+  when: not cache_empty and not ai_sdlc_cache_restore_force | bool
 
-- name: Hand the cache to the pods' user
-  ansible.builtin.command:
-    argv: [chown, -R, "{{ ai_sdlc_cache_owner }}:{{ ai_sdlc_cache_group }}", --, "{{ cache_directory }}"]
-  changed_when: true
+- name: Replace the cache content
   when: cache_empty or ai_sdlc_cache_restore_force | bool
+  block:
+    - name: Delete the existing content without following links
+      ansible.builtin.command:
+        argv: [find, "{{ cache_directory }}", -xdev, -mindepth, "1", -delete]
+      changed_when: true
+      when: not cache_empty
+
+    - name: Copy the cache
+      ansible.builtin.command:
+        argv: [cp, -a, --no-dereference, --remove-destination, --one-file-system, --, "{{ cache_source }}/.", "{{ cache_directory }}/"]
+      changed_when: true
+
+    - name: Hand the cache to the pods' user
+      ansible.builtin.command:
+        argv: [chown, -R, -P, -h, "{{ ai_sdlc_cache_owner }}:{{ ai_sdlc_cache_group }}", --, "{{ cache_directory }}"]
+      changed_when: true

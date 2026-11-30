@@ -8,6 +8,3 @@ ai_sdlc_measure_namespace: ai-sdlc-runtime
 ai_sdlc_measure_pod: ai-sdlc-postgres-0
 ai_sdlc_measure_database: ai_sdlc
 ai_sdlc_measure_user: ai_sdlc
-# Tables the report reads (fixed; never taken from input).
-ai_sdlc_measure_tables: [verification_requests, tool_calls, execution_requests, execution_candidates, review_runs,
-                         publication_requests, merge_requests, published_records, merged_records]

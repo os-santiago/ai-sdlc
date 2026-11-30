@@ -68,8 +68,10 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_cluster` | required | kind cluster name |
 | `ai_sdlc_provider` | `podman` | `podman` or `docker` |
 | `ai_sdlc_revision` | empty | Full main commit. `images.yml` requires it. Every playbook checks that the checkout is at this commit |
-| `ai_sdlc_source_dir` | this checkout | Checkout whose installer and tools run |
-| `ai_sdlc_source_checkout` | `false` | Fetch, then detach the checkout at `ai_sdlc_revision`. Refused when there are local changes |
+| `ai_sdlc_source_dir` | this checkout | Repository whose installer and tools run |
+| `ai_sdlc_source_checkout`, `ai_sdlc_source_worktree` | `false`, `<work dir>/source` | Run the tools from a separate worktree detached at `ai_sdlc_revision`, so the checkout running the playbooks is never switched. Refused when the worktree has local changes |
+| `ai_sdlc_state_root` | `$XDG_STATE_HOME/ai-sdlc` or `~/.local/state/ai-sdlc` | Installer state root. The cluster's state directory, kubeconfig and shared directory are always `<root>/<cluster>`, `<root>/<cluster>/kubeconfig` and `<root>/<cluster>/shared`; they are not inputs |
+| `ai_sdlc_tool_paths` | resolved | kind and kubectl paths. Empty: `./install.sh tools`, or in check mode the installer's tool cache without downloading |
 | `ai_sdlc_data_dir` | `~/.local/share/ai-sdlc-e2e` | Image locks, manifests and model upstream files |
 | `ai_sdlc_images_run_id` | looked up | `containers` run of the revision |
 | `ai_sdlc_images_wait_minutes` | `120` | How long to wait for that run |
@@ -80,9 +82,12 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_install_timeout_minutes` | `60` | Installer time limit |
 | `ai_sdlc_allowlist_during_install` | `false` (`true` in `site.yml`) | Allowlist the nodes as soon as they exist, while the installer runs |
 | `ai_sdlc_maas_config` | `/etc/ai-sdlc-local-maas/config.json` | Model service configuration |
-| `ai_sdlc_maas_unit`, `ai_sdlc_maas_restart` | `ai-sdlc-local-maas`, `true` | Unit restarted after a change |
+| `ai_sdlc_maas_unit`, `ai_sdlc_maas_restart` | `ai-sdlc-local-maas`, `true` | Unit restarted after a change, or when it is not active or started before the configuration's last change |
+| `ai_sdlc_allowlist_backup`, `ai_sdlc_allowlist_backup_keep` | `true`, `5` | Backup copy before a change; only the newest copies are kept |
 | `ai_sdlc_allowlist_keep` | `[]` | Addresses never pruned (for example the bridge gateway) |
-| `ai_sdlc_allowlist_prune`, `ai_sdlc_allowlist_prune_network` | `false`, empty | Prune addresses inside this CIDR that no running kind node (of any cluster), keep entry or new address uses |
+| `ai_sdlc_allowlist_prune`, `ai_sdlc_allowlist_prune_network` | `false`, empty | Prune addresses inside this CIDR that no kind node (of any cluster), keep entry, network gateway or new address uses. Needs discovery (`ai_sdlc_allowlist_discover`, the default) |
+| `ai_sdlc_install_stop_on_failure` | `false` | When the playbook fails while the installer still runs, terminate it instead of only reporting its PID |
+| `ai_sdlc_cache_restore_force` | `false` | Replace a non-empty cache directory with the backup |
 | `ai_sdlc_tekton_cache_backup` | empty | Copy of the Tekton cache, restored into an empty cache directory |
 | `ai_sdlc_tekton_cache_fill`, `ai_sdlc_tekton_project` | `false`, empty | Without a backup, fill the cache with `tekton_ci_run.py maven-dependencies` and this catalog |
 | `ai_sdlc_dependency_cache` | `false` | Prepare, restore and seal `deps-<key>` |
@@ -105,23 +110,50 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   refused.
 - **Destructive steps.** Recreating deletes the cluster and its shared
   directory, which survives `kind delete`. It runs only with
-  `ai_sdlc_confirm_destroy=<cluster>`. The shared directory is deleted only
-  when the nodes mount exactly `<state>/shared`, the path is a real directory
-  and not a symbolic link, and the cluster has an ownership record. `rm` never
-  crosses file systems.
+  `ai_sdlc_confirm_destroy=<cluster>`. The shared directory is always
+  `<state root>/<cluster>/shared`, derived and not an input; setting it is
+  refused. It is deleted only when:
+  - no component of its path is a symbolic link (checked with `realpath`,
+    whether or not the cluster still exists);
+  - the nodes mount exactly that directory;
+  - it is a real directory with an ownership record beside it.
+
+  `rm` never crosses file systems.
+- **One installer at a time.** The installer runs under `flock` on
+  `<state>/ansible-install.lock`, so a rerun cannot start a second one while
+  an earlier run is still going. If the playbook fails while the installer
+  runs (for example while waiting for the nodes), it reports the installer's
+  PID and the end of its log. With `ai_sdlc_install_stop_on_failure=true` it
+  terminates the installer's process group instead.
 - **Volume identity.** A cache directory comes from the live claim's
   `spec.volumeName`, that volume's `claimRef` and its node path, mapped onto
   the host directory the nodes mount. It is never found by glob. A directory
   left by an earlier cluster can therefore never be chosen, and a volume
   bound to another claim is refused.
+- **Restoring.** Cache directories are writable by pods, and the restore runs
+  as root, so it never writes through what it finds there:
+  - a non-empty directory is left as is unless forced;
+  - a forced restore first deletes the content without following links;
+  - `cp` replaces entries instead of opening them;
+  - `chown` changes links themselves, never their targets.
 - **Sealing.** The dependency cache is sealed only when it is not empty, and
   a sealed cache is left as is. A seal that stopped after the hand-over
   started is resumed with `seal`, never prepared again.
 - **Allowlist.** The module changes only `allowedClients`. It replaces the
-  file atomically and keeps its mode and owner. A backup copy is the default.
-  The rest of the configuration is never returned or printed, because it
-  references credential files. Pruning stays inside one network, and the unit
-  restarts only after a change.
+  file with Ansible's `atomic_move`, which keeps the mode, owner and SELinux
+  context, then syncs the directory. POSIX ACLs on the file are not carried
+  over. A bounded backup copy is the default. The rest of the configuration
+  is never returned or printed, because it references credential files.
+  Pruning:
+  - needs discovery;
+  - stays inside one network;
+  - always keeps the network gateway and the address of every kind node of
+    any cluster.
+
+  Stopped kind nodes hold no address; they get a new one on restart and must
+  be allowlisted again. The unit restarts after a change, or when it is not
+  active or started before the configuration's last change, so a failed
+  restart is retried.
 - **Outward actions.** Re-arming edits GitHub issues through the existing `gh`
   session. It runs only with `ai_sdlc_rearm=true`. The session status is
   checked with its output hidden.
@@ -130,7 +162,8 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   `model-upstream`.
 - **Check mode.** `--check` runs the read-only steps: ownership, node and
   volume discovery, and the allowlist diff. It prints the installer command
-  and skips every change.
+  and skips every change. It downloads nothing and does not fetch: tools
+  come from the installer's cache.
 - **Measurement.** The database is read in a `READ ONLY` transaction through
   `kubectl exec` and `psql` in the runtime database pod, which is rolled back
   at the end.
@@ -154,8 +187,9 @@ All counts cover records created at or after `ai_sdlc_measure_since`.
   change `workers` or `shared-storage`, recreate the cluster; the installer
   refuses the change otherwise.
 - The installer runs as a background job so that the allowlist can be updated
-  while it runs. If the playbook is interrupted, the installer keeps running;
-  its log is the path printed by the playbook.
+  while it runs. If the playbook is killed, the installer keeps running; its
+  log is the path printed by the playbook, and the cluster lock keeps a rerun
+  from starting a second installer until it ends.
 - The dependency work claim is filled from a backup or from the Tekton cache.
   Filling it with a dedicated `maven-dependencies` run is the manual
   procedure in [dependency cache](dependency-cache.md#3-ai-sdlc-verification-with-a-sealed-cache).
@@ -166,12 +200,28 @@ All counts cover records created at or after `ai_sdlc_measure_since`.
 
 The `ansible` workflow runs on changes under `deploy/ansible/`. It
 syntax-checks every playbook and runs `ansible-lint` (production profile).
-It also runs `tests/test_local_evaluation.py`, which covers:
-- the allowlist merge, the node discovery, the volume path mapping and the
-  installer flag filter;
-- the allowlist role against a temporary file: add, unchanged rerun, scoped
-  prune, check mode;
-- the report template.
+It also runs the tests in `tests/`:
+- `test_local_evaluation.py` covers:
+  - the allowlist merge, backup pruning, the node and gateway discovery, the
+    volume path mapping and the installer flag filter;
+  - the allowlist role against a temporary file: add, unchanged rerun, the
+    refusal to prune without discovery, check mode, and mode preservation;
+  - the report template.
+- `test_playbook_guards.py` runs the real playbooks against stub host tools
+  (`tests/stub_tool.py`: podman, kind, kubectl, systemctl, gh,
+  `dependency_cache_install.py`), a temporary `XDG_STATE_HOME` and a fake
+  installer. It covers:
+  - every recreate guard: confirmation, marker, cluster UID, shared mount,
+    symbolic links in the path, `--one-file-system`, check mode, the
+    installer lock;
+  - the cluster-name check and the derived state paths;
+  - restart only when needed, mode preservation, and pruning that keeps live
+    nodes and the gateway;
+  - caches: shared storage required, a claim bound elsewhere, a directory
+    symbolic link, restore once, forced restore over planted links, never
+    sealing an empty cache, and leaving a sealed one alone;
+  - the re-arm opt-in, the hidden `gh` session, the `site.yml` gates;
+  - the read-only measurement transaction.
 
 ```bash
 python3 -m unittest discover -s deploy/ansible/local-evaluation/tests -v

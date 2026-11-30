@@ -65,7 +65,8 @@ def inspect(name, cluster, address, source=None, network='kind'):
     mounts = [{'Source': '/var/lib/x', 'Destination': '/var'}]
     if source is not None:
         mounts.append({'Source': source, 'Destination': '/var/local/ai-sdlc-shared'})
-    return {'Name': name, 'Config': {'Labels': {'io.x-k8s.kind.cluster': cluster, 'io.x-k8s.kind.role': 'worker'}},
+    return {'Name': name, 'State': {'Running': True},
+            'Config': {'Labels': {'io.x-k8s.kind.cluster': cluster, 'io.x-k8s.kind.role': 'worker'}},
             'NetworkSettings': {'Networks': {network: {'IPAddress': address}}}, 'Mounts': mounts}
 
 
@@ -78,6 +79,18 @@ class KindNodes(unittest.TestCase):
         self.assertEqual(result['addresses'], ['10.89.0.2', '10.89.0.3'])
         self.assertEqual(result['shared_source'], '/s')
         self.assertEqual(result['all_kind_addresses'], ['10.89.0.2', '10.89.0.3', '10.89.0.9'])
+
+    def test_stopped_nodes_are_reported_not_used(self):
+        stopped = inspect('a-worker2', 'a', '', '/s')
+        stopped['State'] = {'Running': False}
+        result = kind_nodes.summarize([inspect('a-control-plane', 'a', '10.89.0.2', '/s'), stopped], 'a')
+        self.assertEqual([n['name'] for n in result['nodes']], ['a-control-plane'])
+        self.assertEqual(result['stopped_nodes'], ['a-worker2'])
+
+    def test_reads_podman_and_docker_gateways(self):
+        self.assertEqual(kind_nodes.gateways([{'subnets': [{'gateway': '10.89.0.1'}, {'gateway': 'fc00::1'}]}]),
+                         ['10.89.0.1', 'fc00::1'])
+        self.assertEqual(kind_nodes.gateways([{'IPAM': {'Config': [{'Gateway': '172.18.0.1'}]}}]), ['172.18.0.1'])
 
     def test_other_networks_are_ignored(self):
         result = kind_nodes.summarize([inspect('a-control-plane', 'a', '172.18.0.2', network='podman')], 'a')
@@ -117,6 +130,27 @@ class ClaimDirectory(unittest.TestCase):
                 claim_directory.host_directory(pv, '/var/local/ai-sdlc-shared', '/h')
 
 
+class BackupPruning(unittest.TestCase):
+    def test_keeps_only_the_newest_copies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'config.json')
+            path.write_text('{}')
+            names = ['config.json.%d.2026-11-30@08:00:%02d~' % (100 + i, i) for i in range(4)]
+            for i, name in enumerate(names):
+                Path(directory, name).write_text('x')
+                os.utime(Path(directory, name), (1000 + i, 1000 + i))
+            Path(directory, 'config.json.unrelated~').write_text('x')
+            removed = allowlist.prune_backups(str(path), 2)
+            self.assertEqual(sorted(Path(r).name for r in removed), names[:2])
+            self.assertTrue(Path(directory, 'config.json.unrelated~').exists())
+
+
+class CachedTools(unittest.TestCase):
+    def test_maps_pinned_versions_to_cache_paths(self):
+        lock = {'kind': {'version': '0.33.0'}, 'kubectl': {'version': '1.35.8'}, 'bad': {'version': '../x'}}
+        self.assertEqual(filters.cached_tools(lock, '/c'), {'kind': '/c/kind-0.33.0', 'kubectl': '/c/kubectl-1.35.8'})
+
+
 class InstallArgv(unittest.TestCase):
     def test_renders_flags_in_order(self):
         argv = filters.install_argv({'workers': 2, 'shared-storage': True, 'merge': False, 'publication': None,
@@ -141,7 +175,8 @@ class AllowlistRole(unittest.TestCase):
         self.original = {'address': '10.89.0.1', 'port': 18090, 'environmentValues': {'X': 'path-only'},
                          'allowedClients': ['10.89.0.1', '10.89.0.5', '192.168.1.9']}
         self.config.write_text(json.dumps(self.original))
-        self.config.chmod(0o600)
+        # Not mkstemp's 0600, so a lost mode is detected.
+        self.config.chmod(0o640)
 
     def tearDown(self):
         self.directory.cleanup()
@@ -156,10 +191,12 @@ class AllowlistRole(unittest.TestCase):
         result = self.play()
         self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-2000:])
         written = json.loads(self.config.read_text())
-        self.assertEqual(written['allowedClients'], ['10.89.0.1', '192.168.1.9', '10.89.0.41'])
+        self.assertEqual(written['allowedClients'], ['10.89.0.1', '10.89.0.5', '192.168.1.9', '10.89.0.40', '10.89.0.41'])
+        backups = sorted(Path(self.directory.name).glob('config.json.*~'))
+        self.assertEqual(len(backups), 1)
         self.assertEqual({k: v for k, v in written.items() if k != 'allowedClients'},
                          {k: v for k, v in self.original.items() if k != 'allowedClients'})
-        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o640)
         self.assertNotIn('path-only', result.stdout)
 
     def test_check_mode_writes_nothing(self):

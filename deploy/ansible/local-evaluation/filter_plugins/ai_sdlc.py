@@ -30,6 +30,15 @@ def install_argv(flags):
     return argv
 
 
+def cached_tools(lock, cache):
+    """Paths ./install.sh tools uses for the pinned versions in lock
+    (<cache>/<name>-<version>), without downloading or verifying them."""
+    if not isinstance(lock, dict):
+        raise ValueError('install-tools.lock.json must be a mapping')
+    return {name: '%s/%s-%s' % (cache, name, entry['version']) for name, entry in lock.items()
+            if isinstance(entry, dict) and re.fullmatch(r'[0-9A-Za-z.+-]+', str(entry.get('version', '')))}
+
+
 class FilterModule:
     def filters(self):
-        return {'ai_sdlc_install_argv': install_argv}
+        return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools}

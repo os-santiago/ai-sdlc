@@ -1,14 +1,16 @@
 ---
+# The claim name hashes the lowercase owner/name, as tekton_ci_install.py
+# and tekton_ci_run.py derive it.
 - name: Name the Tekton cache claim
   ansible.builtin.set_fact:
+    ai_sdlc_tekton_repository: "{{ (ai_sdlc_tekton_cache_repository or ai_sdlc_install_flags.repository | default('')) | lower }}"
     ai_sdlc_tekton_claim: >-
-      ai-sdlc-ci-maven-cache-{{ ((ai_sdlc_tekton_cache_repository or ai_sdlc_install_flags.repository | default(''))
+      ai-sdlc-ci-maven-cache-{{ ((ai_sdlc_tekton_cache_repository or ai_sdlc_install_flags.repository | default('')) | lower
       | hash('sha256'))[:16] }}
-    ai_sdlc_tekton_repository: "{{ ai_sdlc_tekton_cache_repository or ai_sdlc_install_flags.repository | default('') }}"
 
 - name: Require the cache repository
   ansible.builtin.assert:
-    that: ai_sdlc_tekton_repository is match('^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+    that: ai_sdlc_tekton_repository is match('^[a-z0-9_.-]+/[a-z0-9_.-]+$')
     fail_msg: Set ai_sdlc_tekton_cache_repository (owner/name) or ai_sdlc_install_flags.repository.
     quiet: true
 
@@ -39,7 +41,7 @@
           '--project', ai_sdlc_tekton_project, '--repository', ai_sdlc_tekton_repository,
           '--wait', ai_sdlc_tekton_fill_wait_seconds | string]
          + (['--maven-mirror-url', ai_sdlc_tekton_maven_mirror_url] if ai_sdlc_tekton_maven_mirror_url else []) }}
-    chdir: "{{ ai_sdlc_source_dir }}"
+    chdir: "{{ ai_sdlc_run_dir }}"
   environment: "{{ ai_sdlc_environment }}"
   changed_when: true
   when:

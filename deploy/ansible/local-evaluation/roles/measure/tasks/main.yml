@@ -4,6 +4,14 @@
     name: common
     tasks_from: ownership
 
+- name: Validate the measurement inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_measure_tables | select('match', '^[a-z_]+$') | list | length == ai_sdlc_measure_tables | length
+      - ai_sdlc_measure_since == '' or ai_sdlc_measure_since is match('^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9:.]+)?(Z|[+-][0-9:]+)?$')
+    fail_msg: ai_sdlc_measure_since must be an ISO 8601 time.
+    quiet: true
+
 # Older installations lack some tables (for example tool_calls before the
 # generator tools); their sections read null instead of failing.
 - name: Find the measured tables in this schema

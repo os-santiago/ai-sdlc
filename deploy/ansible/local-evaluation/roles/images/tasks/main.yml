@@ -59,7 +59,7 @@
              + (['--include-build'] if ai_sdlc_images_include_build | bool else [])
              + (['--include-release'] if ai_sdlc_images_include_release | bool else [])
              + (['--include-browser'] if ai_sdlc_images_include_browser | bool else []) }}
-        chdir: "{{ ai_sdlc_source_dir }}"
+        chdir: "{{ ai_sdlc_run_dir }}"
         creates: "{{ ai_sdlc_images_lock }}"
 
 - name: Report the image lock

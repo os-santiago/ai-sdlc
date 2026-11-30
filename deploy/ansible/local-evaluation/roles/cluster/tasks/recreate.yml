@@ -7,6 +7,20 @@
       Confirm with -e ai_sdlc_confirm_destroy={{ ai_sdlc_cluster }}.
     quiet: true
 
+# The directory is always <state root>/<cluster>/shared (derived in common,
+# never an input), and no component of it may be a symbolic link, whether or
+# not the cluster still exists.
+- name: Refuse a shared directory path through a symbolic link
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_shared_dir == ai_sdlc_state_root + '/' + ai_sdlc_cluster + '/shared'
+      - (ai_sdlc_shared_dir | realpath) == ai_sdlc_shared_dir
+    fail_msg: >-
+      {{ ai_sdlc_shared_dir }} resolves to {{ ai_sdlc_shared_dir | realpath }}; a component is a symbolic link
+      (or ai_sdlc_state_root is not canonical). Refusing to delete it.
+    quiet: true
+  when: ai_sdlc_delete_shared_dir | bool
+
 - name: Read the shared mount of the cluster
   ai_sdlc_kind_nodes:
     provider: "{{ ai_sdlc_provider }}"
