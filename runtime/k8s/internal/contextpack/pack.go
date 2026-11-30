@@ -223,7 +223,7 @@ type selector struct {
 	moduleIn map[string]string   // moduleOf by directory
 	all      map[string]bool     // every bundle path, eligible or not
 	manifest project.Manifest
-	modules  []string // manifest Maven modules, longest first
+	modules  []string // manifest Maven modules, longest first, "." last
 }
 
 func newSelector(ctx context.Context, bundle workspacebundle.Bundle, m project.Manifest) *selector {
@@ -251,7 +251,15 @@ func newSelector(ctx context.Context, bundle workspacebundle.Bundle, m project.M
 			s.modules = append(s.modules, module)
 		}
 	}
+	// Longest first, and the root module "." always last, so a file in a
+	// declared module's directory belongs to that module.
 	slices.SortFunc(s.modules, func(a, b string) int {
+		if (a == ".") != (b == ".") {
+			if a == "." {
+				return 1
+			}
+			return -1
+		}
 		if len(a) != len(b) {
 			return len(b) - len(a)
 		}
@@ -400,8 +408,9 @@ func (s *selector) isTest(file string) bool {
 func (s *selector) nearbyTests(file string) []string {
 	stem := stemOf(path.Base(file))
 	module := s.moduleOf(file)
+	// A test of the same module: a nested module's tests belong to it.
 	inModule := func(p string) bool {
-		return module == "" || module == "." || strings.HasPrefix(p, module+"/")
+		return module == "" || s.moduleOf(p) == module
 	}
 	want := map[string]bool{stem + "Test": true, stem + "Tests": true, stem + "IT": true, "Test" + stem: true, "test_" + stem: true,
 		stem + "_test": true, stem + ".test": true, stem + ".spec": true}
@@ -618,9 +627,9 @@ func names(text string) (paths, idents, modules []string) {
 		}
 		if strings.Contains(token, "/") {
 			if !strings.Contains(token, "#") && workspacebundle.ValidPath(token) {
-				if extPattern.MatchString(path.Base(token)) {
-					take(&paths, "p", token)
-				} else {
+				// A path names a file (scripts/check) or a module directory.
+				take(&paths, "p", token)
+				if !extPattern.MatchString(path.Base(token)) {
 					take(&modules, "m", token)
 				}
 			}

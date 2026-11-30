@@ -121,3 +121,31 @@ func TestBuildTimeAtTheLimits(t *testing.T) {
 		t.Fatal("build at the limits", elapsed, p == nil)
 	}
 }
+
+// A declared root module "." never shadows another module, a nested module's
+// tests are not the parent's nearby tests, and a path without an extension
+// names a file as well as a module directory.
+func TestModuleAttributionAndExtensionlessPaths(t *testing.T) {
+	b := bundleOf(map[string]string{
+		"pom.xml": "<project/>\n", "a/pom.xml": "<project/>\n", "a/src/main/java/Thing.java": "class Thing {}\n",
+		"a/src/test/java/ThingTest.java": "class ThingTest {}\n",
+		"parent/pom.xml":                 "<project/>\n", "parent/src/main/java/Widget.java": "class Widget {}\n",
+		"parent/child/pom.xml": "<project/>\n", "parent/child/src/test/java/WidgetTest.java": "class WidgetTest {}\n",
+		"parent/child/src/test/java/WidgetTests.java": "class WidgetTests {}\n", "parent/src/test/java/WidgetIT.java": "class WidgetIT {}\n",
+		"scripts/check": "#!/bin/sh\n",
+	})
+	m := project.Manifest{Publication: project.Publication{Allow: []string{"**"}}, Verification: &project.Verification{TestGlobs: []string{"**/src/test/**"}},
+		Tekton: &project.Tekton{Modules: map[string]project.TektonModule{".": {}, "a": {}, "parent": {}, "parent/child": {}}}}
+	p := mustBuild(t, Issue{Title: "Thing", Body: "x"}, b, m)
+	if p == nil || len(p.Modules) != 1 || p.Modules[0].Path != "a" {
+		t.Fatal("root module shadowed a", p)
+	}
+	p = mustBuild(t, Issue{Title: "Widget", Body: "x"}, b, m)
+	if got := paths(p); len(got) != 2 || got[1] != "test:parent/src/test/java/WidgetIT.java" {
+		t.Fatalf("nearby tests of parent: %q", got)
+	}
+	p = mustBuild(t, Issue{Title: "Run scripts/check", Body: "x"}, b, m)
+	if got := paths(p); len(got) != 1 || got[0] != "named:scripts/check" {
+		t.Fatalf("extensionless path: %q", got)
+	}
+}
