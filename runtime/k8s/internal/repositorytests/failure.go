@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 )
 
 // FailureSummary is the structured, deterministic detail of a failed
@@ -77,19 +79,20 @@ var (
 const missingDependency = "has not been downloaded from it before"
 
 // ValidFailureSummary checks a summary's shape: bounded, sorted, unique and
-// charset-restricted entries, and non-nil lists.
+// charset-restricted entries without a credential-shaped part, and non-nil
+// lists.
 func ValidFailureSummary(s FailureSummary) bool {
 	if s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > MaxFailingTests || len(s.CompilerErrors) > MaxCompilerErrors {
 		return false
 	}
 	for i, name := range s.FailingTests {
-		if !failureName.MatchString(name) || (i > 0 && s.FailingTests[i-1] >= name) {
+		if !failureName.MatchString(name) || (i > 0 && s.FailingTests[i-1] >= name) || SensitiveFailureEntry(name, nil) {
 			return false
 		}
 	}
 	seen := map[SourceLocation]bool{}
 	for _, l := range s.CompilerErrors {
-		if !validLocation(l) || seen[l] {
+		if !validLocation(l) || seen[l] || SensitiveFailureEntry(l.Path, nil) {
 			return false
 		}
 		seen[l] = true
@@ -109,10 +112,46 @@ func validLocation(l SourceLocation) bool {
 	return true
 }
 
+// SensitiveFailureEntry reports whether a summary entry (a test name or a
+// path) contains one of literals (SecretLiterals of the manifest's env) or
+// has any credential-shaped part secretscan.Redact would rewrite. Such an
+// entry is dropped, never rewritten.
+func SensitiveFailureEntry(entry string, literals []string) bool {
+	for _, literal := range printableLiterals(literals) {
+		if strings.Contains(entry, literal) {
+			return true
+		}
+	}
+	return secretscan.Redact(entry) != entry
+}
+
+// FilterFailureSummary drops every entry SensitiveFailureEntry flags and
+// marks the summary truncated when it dropped one. The verifier applies it
+// again with the manifest's literals before recording.
+func FilterFailureSummary(s FailureSummary, literals []string) FailureSummary {
+	out := FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{}, MissingDependencies: s.MissingDependencies, Truncated: s.Truncated}
+	for _, name := range s.FailingTests {
+		if SensitiveFailureEntry(name, literals) {
+			out.Truncated = true
+			continue
+		}
+		out.FailingTests = append(out.FailingTests, name)
+	}
+	for _, l := range s.CompilerErrors {
+		if SensitiveFailureEntry(l.Path, literals) {
+			out.Truncated = true
+			continue
+		}
+		out.CompilerErrors = append(out.CompilerErrors, l)
+	}
+	return out
+}
+
 // failureCollector builds a FailureSummary from the test command's output
 // lines, as they stream, and the report's failing cases.
 type failureCollector struct {
 	workspace string
+	literals  []string
 	names     map[string]bool
 	locations []SourceLocation
 	seen      map[SourceLocation]bool
@@ -120,8 +159,8 @@ type failureCollector struct {
 	truncated bool
 }
 
-func newFailureCollector(workspace string) *failureCollector {
-	return &failureCollector{workspace: workspace, names: map[string]bool{}, seen: map[SourceLocation]bool{}}
+func newFailureCollector(workspace string, literals []string) *failureCollector {
+	return &failureCollector{workspace: workspace, literals: literals, names: map[string]bool{}, seen: map[SourceLocation]bool{}}
 }
 
 // line inspects one output line (terminal escapes already removed).
@@ -145,7 +184,7 @@ func (f *failureCollector) line(text string) {
 	}
 	switch {
 	case f.seen[l]:
-	case !validLocation(l) || len(f.locations) == MaxCompilerErrors:
+	case !validLocation(l) || SensitiveFailureEntry(l.Path, f.literals) || len(f.locations) == MaxCompilerErrors:
 		f.truncated = true
 	default:
 		f.seen[l] = true
@@ -172,7 +211,7 @@ func (f *failureCollector) failingCase(classname, name string) {
 	if classname != "" {
 		full = classname + "." + name
 	}
-	if !failureName.MatchString(full) {
+	if !failureName.MatchString(full) || SensitiveFailureEntry(full, f.literals) {
 		f.truncated = true
 		return
 	}

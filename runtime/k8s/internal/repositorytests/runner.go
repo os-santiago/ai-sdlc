@@ -63,7 +63,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	var output *outputTail
 	var failure *failureCollector
 	if r.Summarize {
-		failure = newFailureCollector(r.Workspace)
+		failure = newFailureCollector(r.Workspace, SecretLiterals(v.Env))
 	}
 	if r.Diagnose || r.Summarize {
 		output = &outputTail{failure: failure}

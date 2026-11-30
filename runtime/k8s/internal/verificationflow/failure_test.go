@@ -8,6 +8,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
 
 // Only a "candidate-failed" refusal whose candidate run carries a valid
@@ -107,5 +108,61 @@ func TestFailureRecordIsBoundAndBounded(t *testing.T) {
 	}
 	if _, err := encodeFailureRecord(r); err != nil {
 		t.Fatal("the largest record does not fit", err)
+	}
+}
+
+// The pod plan carries Summarize only from the installation option, and the
+// recording decision needs the option, a refusal under the live claim and a
+// kept summary.
+func TestSummarizeWiringFollowsTheOption(t *testing.T) {
+	c := verification.Command{Repository: "fixture/product", SourceSHA: strings.Repeat("c", 40), WorkItemID: "11111111-1111-4111-8111-111111111111"}
+	for _, option := range []bool{false, true} {
+		for _, run := range repositorytests.RunNames() {
+			if p := testsPod(c, run, strings.Repeat("d", 64), project.Verification{}, "", "m", "r", option); p.Summarize != option || p.Run != run {
+				t.Fatal("pod plan", option, run, p.Summarize)
+			}
+		}
+	}
+	r := failureRecordFixture()
+	refused := DecisionError{Reason: "candidate-failed", Failure: &r.Summary, CandidateResultSHA256: r.CandidateResultSHA256}
+	if raw, ok := failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); !ok {
+		t.Fatal("no record with the option")
+	} else if got, err := ParseFailureRecord(raw, r.VerificationID, r.PayloadDigest); err != nil || got.CandidateTreeSHA256 != r.CandidateTreeSHA256 {
+		t.Fatal(got, err)
+	}
+	for name, tc := range map[string]struct {
+		summarize bool
+		reason    string
+		refused   DecisionError
+	}{
+		"option off":      {false, "comparison-failed", refused},
+		"uncertain stop":  {true, "uncertain", refused},
+		"no summary kept": {true, "comparison-failed", DecisionError{Reason: "candidate-failed"}},
+		"invalid summary": {true, "comparison-failed", DecisionError{Reason: "candidate-failed", Failure: &repositorytests.FailureSummary{}}},
+	} {
+		if _, ok := failureToRecord(tc.summarize, tc.reason, tc.refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
+			t.Fatal("recorded", name)
+		}
+	}
+}
+
+// The verifier drops entries with a manifest secret again, and a record with
+// a credential-shaped entry is refused.
+func TestVerifierDropsSecretsFromTheSummary(t *testing.T) {
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"src/test/**"}, Env: map[string]string{"API_TOKEN": "Zq9xLm2Wv7"}}
+	summary := &repositorytests.FailureSummary{FailingTests: []string{"a.B.testOk", "a.B.testZq9xLm2Wv7"}, CompilerErrors: []repositorytests.SourceLocation{}}
+	lines := map[string]repositorytests.Run{repositorytests.RunBaseline: {ExitCode: 0}, repositorytests.RunCross: {ExitCode: 1}, repositorytests.RunCandidate: {ExitCode: 1, Failure: summary}}
+	collect := func(run string) ([]repositorytests.Run, []byte, error) {
+		return []repositorytests.Run{lines[run]}, lines[run].Encode(), nil
+	}
+	_, _, err := compareRuns(v, []repositorytests.Change{{Path: "src/test/A.java"}}, collect, func() error { return nil }, func(string) {})
+	var refused DecisionError
+	if !errors.As(err, &refused) || refused.Failure == nil || len(refused.Failure.FailingTests) != 1 || refused.Failure.FailingTests[0] != "a.B.testOk" || !refused.Failure.Truncated {
+		t.Fatalf("secret kept: %+v", refused.Failure)
+	}
+	r := failureRecordFixture()
+	r.Summary.FailingTests = []string{"a.B.ghp_" + strings.Repeat("A1b2", 9)}
+	if _, err := encodeFailureRecord(r); err == nil {
+		t.Fatal("a token-shaped entry was recorded")
 	}
 }

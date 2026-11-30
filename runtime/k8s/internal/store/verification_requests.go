@@ -220,8 +220,10 @@ func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationCla
 const MaxVerificationFailureBytes = 4096
 
 // ReadVerificationFailure returns a refused verification's failure record,
-// only when it is bound to payloadDigest and its digest still matches, with
-// that digest.
+// only when it is bound to payloadDigest, the verification ended as a
+// refusal and the record's digest still matches, with that digest. It is the
+// only read path for a future consumer, whose role needs its own reviewed
+// SELECT policy and grant: no role has one yet.
 func (db *DB) ReadVerificationFailure(ctx context.Context, id, payloadDigest string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

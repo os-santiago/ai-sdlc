@@ -15,8 +15,8 @@ import (
 func TestVerificationFailureIsRecordedWithTheRefusalAndBound(t *testing.T) {
 	f, db, r := verificationClaimFixture(t)
 	ctx := context.Background()
-	// The verifier's grant, as role provisioning gives it.
-	if _, err := f.Admin.Pool.Exec(`GRANT SELECT,INSERT(verification_id,payload_digest,reason,summary,summary_digest) ON verification_failures TO aisdlc_verifier`); err != nil {
+	// The verifier's grant, exactly as role provisioning gives it.
+	if _, err := f.Admin.Pool.Exec(store.VerificationFailureGrant); err != nil {
 		t.Fatal(err)
 	}
 	record := []byte(`{"version":"ai-sdlc.verification-failure/v1","summary":{"failingTests":["a.B.c"]}}`)
@@ -62,12 +62,33 @@ func TestVerificationFailureIsRecordedWithTheRefusalAndBound(t *testing.T) {
 	if count() != 1 || state() != "failed:comparison-failed" {
 		t.Fatal("refusal and record not committed together", count(), state())
 	}
+	// No role reads the table yet, the verifier included.
+	if _, _, err = db.ReadVerificationFailure(ctx, r.ID, r.PayloadDigest); err == nil {
+		t.Fatal("the verifier read a failure summary without a reviewed read grant")
+	}
+	// A future consumer gets its own policy and grant; emulate one here.
+	if _, err = f.Admin.Pool.Exec(`CREATE POLICY fixture_consumer ON verification_failures FOR SELECT USING (current_user='aisdlc_verifier')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Admin.Pool.Exec(`GRANT SELECT ON verification_failures TO aisdlc_verifier`); err != nil {
+		t.Fatal(err)
+	}
 	got, digest, err := db.ReadVerificationFailure(ctx, r.ID, r.PayloadDigest)
 	if err != nil || string(got) != string(record) || digest != authority.Digest(record) {
 		t.Fatal("record not read back", string(got), err)
 	}
 	if _, _, err = db.ReadVerificationFailure(ctx, r.ID, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("a record was read for another payload digest")
+	}
+	// Only a verification that ended as a refusal yields its record.
+	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET reason='uncertain' WHERE id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = db.ReadVerificationFailure(ctx, r.ID, r.PayloadDigest); err == nil {
+		t.Fatal("a record was read for a verification that did not end as a refusal")
+	}
+	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET reason='comparison-failed' WHERE id=$1`, r.ID); err != nil {
+		t.Fatal(err)
 	}
 	// Immutable: the verifier can neither rewrite nor remove it, and a
 	// second refusal of the same verification cannot add another.

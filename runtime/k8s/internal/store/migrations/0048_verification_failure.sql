@@ -9,7 +9,8 @@
 -- the transaction that records the refusal, under its live claim. The row is
 -- bound to the signed verification command (payload_digest, checked against
 -- the request when inserted), and summary_digest is the SHA-256 of the exact
--- record bytes, enforced here. No role may update or delete a row.
+-- record bytes, enforced here. No role may update or delete a row, and none
+-- may read one yet.
 CREATE TABLE verification_failures (
     verification_id text PRIMARY KEY REFERENCES verification_requests(id),
     payload_digest text NOT NULL CHECK (payload_digest ~ '^[a-f0-9]{64}$'),
@@ -21,8 +22,8 @@ CREATE TABLE verification_failures (
 
 ALTER TABLE verification_failures ENABLE ROW LEVEL SECURITY;
 ALTER TABLE verification_failures FORCE ROW LEVEL SECURITY;
-CREATE POLICY verification_failure_reader ON verification_failures FOR SELECT
-    USING (current_user = 'aisdlc_verifier');
+-- No role reads the table yet: a future consumer (a repair derivation) adds
+-- its own reviewed SELECT policy and grant.
 CREATE POLICY verification_failure_writer ON verification_failures FOR INSERT
     WITH CHECK (current_user = 'aisdlc_verifier');
 REVOKE ALL ON verification_failures FROM PUBLIC;

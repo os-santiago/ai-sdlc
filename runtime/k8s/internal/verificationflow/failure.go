@@ -6,8 +6,11 @@ import (
 	"regexp"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -70,4 +73,26 @@ func (r FailureRecord) valid() bool {
 	return r.Version == FailureRecordVersion && verificationIDPattern.MatchString(r.VerificationID) && workspacebundle.ValidDigest(r.PayloadDigest) &&
 		r.Reason == store.VerificationFailureReason && workspacebundle.ValidDigest(r.CandidateTreeSHA256) && workspacebundle.ValidDigest(r.CandidateResultSHA256) &&
 		repositorytests.ValidFailureSummary(r.Summary)
+}
+
+// testsPod is one repository-tests run's pod plan. Summarize reaches it only
+// from the installation option; the pod plan keeps the argument to the
+// candidate run (repositorytests.Summarizes).
+func testsPod(c verification.Command, run, tree string, v project.Verification, cache, mailboxImage, runtimeClass string, summarize bool) repositorytests.Pod {
+	return repositorytests.Pod{Namespace: podtransport.VerifierNamespace, MailboxImage: mailboxImage, RuntimeClass: runtimeClass, VerificationID: c.ID(), WorkItemID: c.WorkItemID,
+		Run: run, SourceSHA: c.SourceSHA, TreeSHA256: tree, Verification: v, DependencyCache: cache, Summarize: summarize}
+}
+
+// failureToRecord is the record a stopping verification writes with its
+// refusal: only with the installation option, only for a refusal recorded
+// under the live claim ("comparison-failed"), and only when the decision
+// kept a summary. Anything else, or a record that does not encode, records
+// none.
+func failureToRecord(summarize bool, reason string, refused DecisionError, id, payloadDigest, candidateTree string) ([]byte, bool) {
+	if !summarize || reason != "comparison-failed" || refused.Failure == nil {
+		return nil, false
+	}
+	record, err := encodeFailureRecord(FailureRecord{Version: FailureRecordVersion, VerificationID: id, PayloadDigest: payloadDigest,
+		Reason: refused.Reason, CandidateTreeSHA256: candidateTree, CandidateResultSHA256: refused.CandidateResultSHA256, Summary: *refused.Failure})
+	return record, err == nil
 }

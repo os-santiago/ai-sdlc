@@ -137,11 +137,16 @@ func compareRuns(v project.Verification, changes []repositorytests.Change, colle
 			return decision, nil, ControllerError{"authority"}
 		}
 		refused := decisionRefusal(decision.Reason, v, results)
-		// Only a deterministic candidate failure (every repetition agreed,
-		// or Decide would have said uncertain) carries a failure summary,
-		// and only one its runner was asked for and that is well formed.
+		// Only a candidate failure (every repetition agreed on the exit code
+		// and test statuses, or Decide would have said uncertain) carries a
+		// failure summary, and only one its runner was asked for and that is
+		// well formed.
+		// The summary is taken from the first candidate repetition. Entries
+		// with a manifest secret or a credential-shaped part are dropped
+		// again here (the runner already drops them).
 		if failure := results[repositorytests.RunCandidate][0].Failure; decision.Reason == store.VerificationFailureReason && failure != nil && repositorytests.ValidFailureSummary(*failure) {
-			refused.Failure, refused.CandidateResultSHA256 = failure, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+			filtered := repositorytests.FilterFailureSummary(*failure, repositorytests.SecretLiterals(v.Env))
+			refused.Failure, refused.CandidateResultSHA256 = &filtered, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
 		}
 		return decision, nil, refused
 	}

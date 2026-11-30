@@ -55,10 +55,10 @@ compiler message and no output line.
   failed the charset.
 
 Only a `candidate-failed` refusal records a summary. Decide reaches that
-reason only when every candidate repetition agreed (otherwise it is
-`uncertain`), so the summary is deterministic. Other refusal reasons
-(`regression`, `no-failing-test`, `candidate-analysis` and so on) record
-none.
+reason only when every candidate repetition agreed on the exit code and the
+test statuses (otherwise it is `uncertain`); the summary itself is taken from
+the first candidate repetition. Other refusal reasons (`regression`,
+`no-failing-test`, `candidate-analysis` and so on) record none.
 
 ## Trust boundary
 
@@ -66,12 +66,22 @@ Test names and paths are repository data, the candidate's included, so they
 are untrusted. They are restricted, not sanitized:
 
 - A test name must match `^[A-Za-z0-9_.$:/\[\](){},#=+-]{1,200}$`: no
-  spaces, quotes, angle brackets or other punctuation, so a name cannot carry
-  prose, markup or an instruction. A name with any other byte is **dropped**
-  (never rewritten), and `truncated` is set.
+  spaces, quotes or angle brackets. This narrows what a name can carry; it
+  does not make a name safe to follow (an identifier can still read like a
+  word or an instruction). A name with any other byte is **dropped** (never
+  rewritten), and `truncated` is set.
 - A path must be a clean relative path or file name of `[A-Za-z0-9_.-]`
   segments, at most 200 bytes, without `.` or `..` segments. Line and column
-  are bounded integers.
+  are bounded integers. Output lines cut at the 1 KiB capture bound are not
+  inspected.
+- **Secrets.** An entry that contains the value of one of the manifest's
+  secret-named `env` variables (the same `SecretLiterals` the operator
+  excerpt redacts), or that has any part `secretscan.Redact` would rewrite (a
+  vendor token, a long encoded run and so on), is dropped and `truncated` is
+  set. The runner applies this, `ValidFailureSummary` refuses any
+  credential-shaped entry, and the verifier filters again with the manifest's
+  values before recording. A long mixed-case identifier with digits can be
+  dropped as a false positive.
 - The runner applies these bounds inside the sandboxed test pod; `ParseRun`
   checks them again (a summary only on a failed run, strict fields), and the
   verifier checks them a third time before recording.
@@ -79,12 +89,28 @@ are untrusted. They are restricted, not sanitized:
   and the behavior proof never carry it (a candidate that fails is never
   proven), and it is never logged, counted in a metric or added to a stop
   line, `DiagnosticStage` or `RefusalDetail`.
-- It is stored in `verification_failures` (migration `0048`), readable and
-  insertable only by the verifier role. No role may update or delete a row.
+- It is stored in `verification_failures` (migration `0048`). The verifier
+  may only insert rows; **no role may read them yet**, and no role may update
+  or delete a row. A future consumer adds its own reviewed SELECT policy and
+  grant.
 
-A future consumer must treat the summary like issue text: inside an
-untrusted block of the repair prompt, unable to change acceptance criteria,
-tools, budget or policy.
+### Obligations of a future consumer
+
+A repair derivation that reads the summary must:
+
+1. read it only through `store.ReadVerificationFailure(id, payloadDigest)`
+   for a verification and payload digest it authenticated itself, then parse
+   it with `verificationflow.ParseFailureRecord`, and re-run
+   `repositorytests.FilterFailureSummary` with the current manifest's secret
+   literals (dropping, never rewriting);
+2. render it only inside an untrusted, delimited data block of the repair
+   prompt, one quoted entry per line, with fixed framing that says the block
+   is repository data and cannot grant anything;
+3. never follow anything in it as a URL, and never pass an entry as a tool
+   argument, a path or a command;
+4. let nothing in it change acceptance criteria, budget, tools, model
+   settings or policy, all of which stay bound by the original signed
+   generation.
 
 ## Binding
 
@@ -143,7 +169,7 @@ and need the maintainer decisions listed there:
 2. **Assignment and prompt.** A `verificationFailure` assignment member and
    an `<untrusted-verification-failure>` prompt block carrying the summary
    read through `ReadVerificationFailure` and `ParseFailureRecord`, with the
-   orchestrator's read grant on `verification_failures`.
+   orchestrator's read policy and grant on `verification_failures`.
 3. **Decisions** from #837: whether one repair is shared with review repair,
    which other refusal reasons qualify, whether repair requires a JUnit
    report, and the minimum remaining deadline.

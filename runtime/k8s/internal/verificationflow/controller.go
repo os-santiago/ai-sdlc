@@ -210,15 +210,18 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			// A failure summary is recorded with the refusal or not at all;
 			// failing to record it never blocks the refusal itself.
-			if reason == "comparison-failed" && summarize && refused.Failure != nil {
-				record, e := encodeFailureRecord(FailureRecord{Version: FailureRecordVersion, VerificationID: claim.ID, PayloadDigest: request.PayloadDigest,
-					Reason: refused.Reason, CandidateTreeSHA256: candidateTree, CandidateResultSHA256: refused.CandidateResultSHA256, Summary: *refused.Failure})
+			if record, ok := failureToRecord(summarize, reason, refused, claim.ID, request.PayloadDigest, candidateTree); ok {
 				recordCtx, stopRecord := context.WithTimeout(context.Background(), 2*time.Second)
-				recorded := e == nil && db.StopVerificationWithFailure(recordCtx, claim, request.PayloadDigest, record) == nil
+				recorded := db.StopVerificationWithFailure(recordCtx, claim, request.PayloadDigest, record) == nil
 				stopRecord()
 				if recorded {
 					return
 				}
+				// The failed attempt may have used up stopCtx: the plain
+				// refusal gets a fresh bound of its own.
+				fresh, stopFresh := context.WithTimeout(context.Background(), 3*time.Second)
+				defer stopFresh()
+				stopCtx = fresh
 			}
 			if db.StopVerification(stopCtx, claim, reason) != nil && reason != "uncertain" {
 				// The claim lapsed between the check and the update.
@@ -336,8 +339,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			if run == repositorytests.RunCandidate {
 				candidateTree = tree
 			}
-			p := repositorytests.Pod{Namespace: podtransport.VerifierNamespace, MailboxImage: mailboxImage, RuntimeClass: runtimeClass, VerificationID: c.ID(), WorkItemID: c.WorkItemID,
-				Run: run, SourceSHA: c.SourceSHA, TreeSHA256: tree, Verification: v, DependencyCache: cache, Summarize: summarize}
+			p := testsPod(c, run, tree, v, cache, mailboxImage, runtimeClass, summarize)
 			// The run shares the tree's bytes with source and encodes it only
 			// while importing, so three runs do not hold three wire copies.
 			planned, e := podtransport.PlanTestsRunTree(client, p, admission, bundle, time.UnixMilli(c.ExpiresAt))
