@@ -64,6 +64,79 @@ The llama.cpp server honours `"none"`: it builds no tool-call grammar or
 parser, so a tool call written anyway stays plain text and fails the verdict
 check (`model-response-policy`).
 
+## Format re-ask (opt-in)
+
+A reviewer answer can be refused only for its format: one complete,
+well-formed assistant choice that finished with text the verdict parser
+refuses (no `VERDICT` line, a second `verdict:` mention, a fence or a line
+starting with `<`, but also empty or oversized text, a carriage return or a
+NUL byte), or a well-formed read-only tool proposal on the last turn. On the quarkus evaluation fork on 2026-11-30, three independent
+reviews of one issue whose verification had passed stopped this way
+(`model-response-policy`); the model service's answer shapes showed a fenced
+answer, an answer with two `verdict:` mentions and a 72-character answer
+without a verdict on a non-final turn.
+
+With `verdictReask: true` in the signed reviewer profile (installer option
+`--review-verdict-reask`, configuration field `reviewVerdictReask`; off by
+default), the broker re-asks such a turn once:
+
+- **Deterministic and fixed.** The re-sent request is the request already
+  sent for that turn (including a last turn's `tool_choice: "none"` and final
+  note) plus one fixed user message, `ReviewReaskNote`:
+  "Your previous answer was refused because it did not follow the answer format, and it was discarded. Answer this turn again. If you still need to read files and this is not your last turn, request read-only tools and write no verdict. Otherwise write the final answer as plain text: no code fences, no line that starts with "<", and the word "verdict" followed by a colon only once, in the last line, which is exactly VERDICT: approve or VERDICT: request_changes."
+  It carries no source, model or repository content, and the refused answer
+  is not included.
+- **Narrow.** Only the format class above qualifies. Wrong model, truncation,
+  unknown fields, unsafe or malformed tools, and a verdict on the first turn
+  stop the review as before.
+- **Once per review.** Neither a second re-ask in the same turn nor one in a
+  later turn of the same review: the broker checks the recorded observations,
+  and `store.ReserveReviewReask` refuses again when any recorded observation
+  holds a re-ask, or when one is already reserved on the started call (only
+  call reservations and re-asks add to `reserved_input_bytes`, so a review
+  without a re-ask has exactly the sum of its calls' input bytes reserved; a
+  re-ask in flight or replayed breaks that balance).
+- **Within the existing budget.** The re-ask answers the same worker turn, so
+  it adds no journaled model call: `reserved_calls` still counts worker turns,
+  and the provider receives at most one HTTP request more than
+  `reserved_calls` per review. The call row's `input_bytes` keeps the first
+  request's size. Each provider request, the re-ask included, is counted once
+  in the `reviewer` model-call metrics. Its request bytes are added to the review's
+  `reserved_input_bytes` (1 MiB bound) in a committed reservation before the
+  re-send, and it runs inside the same claim, expiry and profile deadline,
+  after a fresh authority check. A lost reservation or provider failure stops
+  the review as `model-reask-reservation` or `model-reask-provider`; a refused
+  authority check, as `model-reask-authorization`.
+- **Never toward approval.** A re-asked `approve` is accepted only when the
+  refused answer was unambiguously an approval: its last non-empty line
+  outside fence lines reads `verdict: approve` (or `approved`), in any letter
+  case and with Markdown emphasis or quoting around it (so a trailing
+  retraction refuses), and nothing anywhere in
+  its text leans the other way (`request` and `changes` with any separator or
+  none, `changes requested`, `reject`, `deny`/`denied`, `block`, `not
+  approve`); a tool proposal never qualifies, whatever text accompanies it,
+  and any strikethrough (`~~`) in the text refuses, because it can span
+  lines. After any other refused
+  answer the only accepted re-asked *verdict* is `request_changes`; a
+  re-asked `approve` stops the review as `model-response-policy`. Before the
+  last turn the re-ask may instead request read-only tools (as the fixed note
+  allows), which the usual tool policy checks; on the last turn it must be a
+  verdict.
+- **Bound evidence.** The refused answer never reaches the worker. The journal
+  keeps the call's original token and request digest (column grants forbid
+  rewriting a request identity) and records the re-asked response's digest.
+  The observation adds `reask: {requestSHA256, firstResponseSHA256}`, the
+  digests of the re-sent request and of the refused answer; observations
+  without a re-ask keep their exact encoding. `MatchObservations` requires both
+  digests to be well formed when present. SCC receives, digests and reports
+  the re-asked answer as usual, so the summary binding and the review proof
+  are unchanged.
+
+A re-asked answer that is still refused stops the review as
+`model-response-policy`, as before. Enabling the option on an existing
+installation changes the review configuration digest, so reviews queued under
+the previous configuration stop; enable it while no review is in flight.
+
 A request beyond `maxSteps` binds but is refused before any journal read,
 reservation or provider call, as `model-request-turn-budget` rather than
 `model-request-binding` (see
@@ -74,7 +147,9 @@ request was refused.
 Independent observations retain only tool counts and final-message SHA-256 plus
 verdict. The journal binds the exact request/response hashes and handoff. A final
 verdict ends the conversation; a rejected answer cannot be followed by another
-model request seeking approval. Every failed/uncertain delivery stops its parent,
+model request seeking approval (the opt-in format re-ask above is the broker's
+own, fixed, once per review, and cannot turn a request for changes into an
+approval). Every failed/uncertain delivery stops its parent,
 including a lost successful handoff commit. No call is replayed or refunded.
 
 `MatchReviewSummary` compares SCC's advisory summary with these trusted

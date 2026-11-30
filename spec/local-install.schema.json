@@ -82,6 +82,10 @@
       "type": "boolean",
       "description": "Allow at most one repair from original unused generation capacity; disabled by default."
     },
+    "reviewVerdictReask": {
+      "type": "boolean",
+      "description": "Allow the review broker one bounded re-ask of a reviewer turn whose answer broke only the verdict format; disabled by default; requires independent review."
+    },
     "externalReviewActors": {
       "type": "array",
       "minItems": 1,
@@ -294,6 +298,31 @@
           },
           "independentReview": {
             "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "reviewVerdictReask"
+        ],
+        "properties": {
+          "reviewVerdictReask": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "independentReview"
+        ],
+        "properties": {
+          "independentReview": {
+            "const": true
+          },
+          "profile": {
+            "const": "verification"
           }
         }
       }

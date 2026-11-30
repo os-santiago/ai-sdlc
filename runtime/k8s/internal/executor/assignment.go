@@ -130,6 +130,11 @@ type Profile struct {
 	// server in SCC's trusted configuration and the mailbox tool route).
 	// Omitted keeps the original configuration and workloads.
 	Tools *ToolProfile `json:"tools,omitempty"`
+	// VerdictReask permits the review broker one bounded re-ask per review
+	// when the reviewer's answer breaks only the answer format (see
+	// docs/operations/review-model-guard.md). Reviewer profiles only; omitted
+	// keeps the original fail-closed policy and identical profile digests.
+	VerdictReask bool `json:"verdictReask,omitempty"`
 }
 
 // ToolProfile bounds the generator's tool calls: how many and how long each
@@ -251,6 +256,10 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if tools {
 		keys = append(keys, "tools")
 	}
+	reask := fields["verdictReask"] != nil
+	if reask {
+		keys = append(keys, "verdictReask")
+	}
 	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > 32 || p.MaxSeconds < 1 || p.MaxSeconds > 900 || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
 		return Profile{}, ErrInvalid
 	}
@@ -261,6 +270,10 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 		return Profile{}, ErrInvalid
 	}
 	if tools && (version != ProfileVersion || p.Tools == nil || p.Tools.validate(p.MaxSeconds) != nil) {
+		return Profile{}, ErrInvalid
+	}
+	// Present only as true, so one setting has one signed encoding.
+	if reask && (version != ReviewProfileVersion || !p.VerdictReask) {
 		return Profile{}, ErrInvalid
 	}
 	return p, nil

@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -113,6 +116,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	}
 	// Previous final verdicts end the conversation; source cannot solicit another
 	// response after seeing an unfavorable answer. DB checks contiguous handoffs.
+	reasked := false
 	if request.Sequence > 1 {
 		previous, e := d.DB.ReadReviewModelEvidence(ctx, c)
 		if e != nil || len(previous) != int(request.Sequence)-1 {
@@ -123,6 +127,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			if json.Unmarshal(entry.Observation, &o) != nil || o.Version != reviewObservationVersion || o.Verdict != "" {
 				return result, ErrRejected
 			}
+			reasked = reasked || o.Reask != nil
 		}
 	}
 	stage = "authorization-reservation"
@@ -162,11 +167,54 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		return result, ErrUncertain
 	}
 	stage = "response-policy"
-	observation, err := ObserveReviewResponse(response, profile.Model)
+	final := finalReviewTurn(request.Sequence, profile.MaxSteps)
+	observation, formatOnly, err := observeReviewResponse(response, profile.Model)
 	// The last permitted turn must be the verdict: a tool proposal there could
 	// only lead to a refused request, so it is refused now.
-	if err != nil || (request.Sequence == 1 && observation.Verdict != "") || (finalReviewTurn(request.Sequence, profile.MaxSteps) && observation.Verdict == "") {
-		return result, ErrRejected
+	refused := func(o ReviewObservation, err error) bool {
+		return err != nil || (request.Sequence == 1 && o.Verdict != "") || (final && o.Verdict == "")
+	}
+	if refused(observation, err) {
+		// One bounded re-ask, only when the signed profile permits it, no
+		// earlier turn of this review was re-asked, and the answer broke only
+		// the answer format: text that is not a valid verdict, or a well-formed
+		// tool proposal on the last turn. The refused answer never reaches the
+		// worker; the re-ask is the same request plus a fixed note.
+		if !profile.VerdictReask || reasked || !(formatOnly || (err == nil && final && observation.Verdict == "")) {
+			return result, ErrRejected
+		}
+		retry, e := reviewReaskPayload(sent)
+		if e != nil || len(retry) > modelmailbox.MaxRequestBytes || limits.Validate(retry) != nil {
+			return result, ErrRejected
+		}
+		stage = "reask-authorization"
+		until, err = d.authorizeReview(ctx, run, c)
+		if err != nil {
+			return result, ErrUncertain
+		}
+		stage = "reask-reservation"
+		if err = d.DB.ReserveReviewReask(ctx, call, retry); err != nil {
+			return result, ErrUncertain
+		}
+		first := authority.Digest(response)
+		// A re-ask may repair the format, never turn a refused answer into
+		// an approval unless that answer was unambiguously one.
+		// Only a refused text answer can have been an approval: a tool
+		// proposal never qualifies, whatever text accompanies it.
+		mayApprove := formatOnly && firstAnswerApproves(response)
+		retryCtx, cancelRetry := context.WithDeadline(ctx, until)
+		stage = "reask-provider"
+		response, err = d.Provider.observedInvoke(retryCtx, "reviewer", retry, 32768)
+		cancelRetry()
+		if err != nil {
+			return result, ErrUncertain
+		}
+		stage = "response-policy"
+		observation, _, err = observeReviewResponse(response, profile.Model)
+		if refused(observation, err) || (!mayApprove && observation.Verdict == "approve") {
+			return result, ErrRejected
+		}
+		observation.Reask = &reviewresult.Reask{RequestSHA256: authority.Digest(retry), FirstResponseSHA256: first}
 	}
 	observationRaw, err := json.Marshal(observation)
 	if err != nil {
@@ -224,6 +272,81 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 // ReviewFinalTurnNote is the broker's fixed instruction on the last permitted
 // review turn. It carries no source, model or repository content.
 const ReviewFinalTurnNote = "This is your last turn: give the final verdict now in the required format."
+
+// ReviewReaskNote is the broker's fixed instruction for the one permitted
+// re-ask of a review turn whose answer broke only the answer format. It
+// carries no source, model or repository content, and restates the rules the
+// verdict parser applies.
+const ReviewReaskNote = "Your previous answer was refused because it did not follow the answer format, and it was discarded. Answer this turn again. If you still need to read files and this is not your last turn, request read-only tools and write no verdict. Otherwise write the final answer as plain text: no code fences, no line that starts with \"<\", and the word \"verdict\" followed by a colon only once, in the last line, which is exactly VERDICT: approve or VERDICT: request_changes."
+
+// reviewReaskPayload appends ReviewReaskNote as a last user message to the
+// request already sent for this turn. Every other field and message keeps its
+// JSON value, including a final turn's tool_choice "none".
+func reviewReaskPayload(sent []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if authority.DecodeStrict(sent, &fields) != nil || fields == nil {
+		return nil, ErrRejected
+	}
+	var messages []json.RawMessage
+	if authority.DecodeStrict(fields["messages"], &messages) != nil || len(messages) == 0 {
+		return nil, ErrRejected
+	}
+	note, err := encodeVerbatim(struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}{"user", ReviewReaskNote})
+	if err != nil {
+		return nil, ErrRejected
+	}
+	if fields["messages"], err = encodeVerbatim(append(messages, note)); err != nil {
+		return nil, ErrRejected
+	}
+	return encodeVerbatim(fields)
+}
+
+// firstAnswerApproves reports whether a refused answer may be followed by a
+// re-asked approval: its last non-empty line outside fence lines must be
+// unambiguously an approval verdict (case, Markdown emphasis, quoting and
+// surrounding fences aside), the text may contain no strikethrough (~~)
+// anywhere, and nothing in it may lean the other way. A tool proposal, an
+// answer that ends with anything else (a retraction included) and every
+// ambiguous answer do not qualify: their re-ask may only request changes.
+func firstAnswerApproves(raw []byte) bool {
+	var answer struct {
+		Choices []struct {
+			Message struct {
+				Content *string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(raw, &answer) != nil || len(answer.Choices) != 1 || answer.Choices[0].Message.Content == nil {
+		return false
+	}
+	text := strings.ToLower(*answer.Choices[0].Message.Content)
+	// Strikethrough can span lines, so any ~~ refuses.
+	if strings.Contains(text, "~~") || negativeVerdict.MatchString(text) {
+		return false
+	}
+	last := ""
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
+			continue
+		}
+		last = trimmed
+	}
+	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_>#|"))
+}
+
+var (
+	// negativeVerdict is any wording that leans away from approval:
+	// request(ed) change(s) with any separator, changes requested, reject,
+	// deny/denied, block, and not approve(d).
+	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv`)
+	// approvalLine is a verdict line whose value is approve, with optional
+	// emphasis around the value and a trailing period.
+	approvalLine = regexp.MustCompile(`^verdict[\s*_]*[:=][\s*_` + "`" + `]*approved?[\s*_` + "`" + `.]*$`)
+)
 
 // finalReviewTurn reports whether sequence is the last turn the signed review
 // profile permits. The first turn never qualifies: it must read the candidate,

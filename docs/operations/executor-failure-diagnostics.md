@@ -258,7 +258,11 @@ reservation or provider call, and names the reason:
 The broker sends the last permitted turn (`sequence == maxSteps`, from turn 2)
 with [`tool_choice: "none"`](review-model-guard.md#final-turn-no-tool-calls)
 and refuses a tool call there as `model-response-policy`, as it does an
-answer without a valid verdict line. A well-behaved reviewer therefore never
+answer without a valid verdict line. With the opt-in
+[format re-ask](review-model-guard.md#format-re-ask-opt-in), such a turn is
+re-asked once per review before it stops; the re-ask's own steps stop as
+`model-reask-authorization`, `model-reask-reservation` or
+`model-reask-provider`. A well-behaved reviewer therefore never
 reaches `model-request-turn-budget`; it appears with a worker that sends
 another request regardless, or with a controller image older than this
 change. Before this stop had its own name, it was reported as
