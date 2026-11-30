@@ -378,6 +378,22 @@ Tools are off by default. Enable them at installation:
   (`--tekton-ci-candidate-pods`, default 1). A call that waits for a slot
   spends its own seconds.
 
+- **Minimal generator space.** A generation with tools also gets a bounded
+  context pack in its assignment: the files, classes and functions the issue
+  names, their nearby tests and their modules' test files, selected
+  deterministically from the verified workspace within the manifest's
+  publication scope. Its model is offered only the file tools and the CI
+  tools: the mailbox (`--tool-surface`) removes every other tool from each
+  model request, including `run_shell` without a toolchain (SCC then also
+  denies every command). With a toolchain `run_shell` stays for the local
+  test command. See
+  [minimal generator space](../architecture/tekton-task-integration.md#minimal-generator-space-issue-879).
+- **Git is pinned in every generation.** SCC runs with its Git directory,
+  work tree and safe configuration overrides fixed in its environment, and its
+  file tools cannot touch `.git`, so a planted `.git` cannot make Git run a
+  program. This changes the SCC configuration of every generation, with or
+  without tools.
+
 Manifest example for quarkus-super-heroes, added to its project manifest:
 
 ```json

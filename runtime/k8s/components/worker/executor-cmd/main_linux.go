@@ -74,7 +74,7 @@ func toolsMCP(args []string, workspace string, in io.Reader, out io.Writer) int 
 	// exits: leave once SCC has written its summary.
 	ctx, stopWatch := generatortools.WatchDone(ctx, *doneFile, generatortools.DonePoll)
 	defer stopWatch()
-	candidate := generatortools.GitCandidate("/usr/bin/git", workspace+"/repository", workspace+"/tmp")
+	candidate := generatortools.GitCandidate("/usr/bin/git", workspace+"/git", workspace+"/repository", workspace+"/tmp")
 	err := generatortools.Serve(ctx, in, out, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second))
 	if err != nil && !errors.Is(context.Cause(ctx), generatortools.ErrGenerationDone) {
 		return 1

@@ -123,6 +123,19 @@ components and real evidence before autonomous delivery is enabled.
 
 ## Optional generation toolchain (issue #745)
 
+SCC runs unattended and offers the model every tool it registers, whatever
+its configuration. A generation offered the manifest's CI tools is therefore
+restricted at the mailbox (`--tool-surface`): its model requests carry only
+the file tools and the CI tools, plus `run_shell` with a toolchain; without a
+toolchain SCC also denies every command. Every generation runs SCC with Git
+pinned (`GIT_DIR`, `GIT_WORK_TREE` and `GIT_CONFIG_*` overrides for hooks,
+fsmonitor and ssh) and its file tools denied `.git`, so a `.git` file or
+directory the generator plants cannot make SCC's git calls run a program. A
+generation's context pack is selected by the controller from the verified
+bundle by string matching only, within the publication scope and SCC's deny
+rules, and reaches the prompt as fenced, JSON-encoded untrusted data (see
+[minimal generator space](../architecture/tekton-task-integration.md#minimal-generator-space-issue-879)).
+
 A repository whose reviewed manifest declares `generation.toolchain` gets its
 own self-contained toolchain in generation. The assignment then carries the
 pinned verification image, the toolchain root and `PATH` directories, the

@@ -1,0 +1,673 @@
+// Package contextpack builds the bounded repository context a generation
+// starts from: the files and symbols the issue names, the modules they belong
+// to and their nearby tests, selected from the verified workspace bundle
+// before the generator runs.
+//
+// The issue text is untrusted. It never names a path that is opened: every
+// name it contains is only compared, as a string, against the paths of the
+// verified bundle, and only files the reviewed publication scope allows, that
+// the generator's own deny rules would let it read, and that are UTF-8 text
+// are eligible. No model output chooses files; for a repair, file contents
+// can be the previous candidate's, written by a model, and the prompt fences
+// them as untrusted data. The same issue and bundle always
+// give the same pack, so it is bound by the digest of the assignment that
+// carries it.
+package contextpack
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
+)
+
+// Version identifies the pack format.
+const Version = "ai-sdlc.context-pack/v1"
+
+// Bounds of a pack. MaxBytes bounds its JSON encoding, the form it takes in
+// the assignment and the prompt.
+const (
+	MaxBytes        = 16 * 1024
+	MaxFiles        = 8
+	MaxExcerptBytes = 6 * 1024
+	MaxModules      = 8
+	MaxModuleTests  = 32
+	// minExcerptBytes is the smallest excerpt worth sending; a file that does
+	// not fit even that is listed by path only.
+	minExcerptBytes = 512
+	// maxMatchesPerName bounds the files one name selects.
+	maxMatchesPerName = 3
+	// Symbol search reads file contents for at most maxSymbols method-like
+	// names, at most maxSymbolFiles files each, within maxScanBytes of
+	// candidate files of at most maxScanFileBytes each.
+	maxSymbols       = 4
+	maxSymbolFiles   = 2
+	maxScanBytes     = 16 * 1024 * 1024
+	maxScanFileBytes = 512 * 1024
+	maxTestsPerFile  = 2
+)
+
+// Reasons a file is in the pack.
+const (
+	ReasonNamed  = "named"  // the issue names its path or file name
+	ReasonSymbol = "symbol" // the issue names a class, type or function it declares
+	ReasonTest   = "test"   // a test next to, or named after, a selected file
+)
+
+// Pack is the bounded repository context. Files come first in priority order;
+// Modules lists the modules of the selected files with their test files.
+type Pack struct {
+	Version string   `json:"version"`
+	Files   []File   `json:"files"`
+	Modules []Module `json:"modules,omitempty"`
+}
+
+// File is one repository file: whole when Truncated is false, otherwise its
+// first lines (Content) out of Bytes in total, or only its path when Content
+// is empty.
+type File struct {
+	Path      string `json:"path"`
+	Reason    string `json:"reason"`
+	Bytes     int    `json:"bytes"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// Module is a module directory ("." for the repository root) and the paths of
+// its test files, the first MaxModuleTests in path order; MoreTests counts the
+// rest.
+type Module struct {
+	Path      string   `json:"path"`
+	Tests     []string `json:"tests,omitempty"`
+	MoreTests int      `json:"moreTests,omitempty"`
+}
+
+// ErrInvalid reports a pack outside its bounds.
+var ErrInvalid = errors.New("invalid context pack")
+
+// Issue is the untrusted text names are taken from.
+type Issue struct {
+	Title              string
+	Body               string
+	AcceptanceCriteria []string
+}
+
+// Valid checks a pack's shape and bounds; it cannot check the selection,
+// which needs the bundle and the manifest.
+func (p Pack) Valid() error {
+	if p.Version != Version || len(p.Files) > MaxFiles || len(p.Modules) > MaxModules || len(p.Files)+len(p.Modules) == 0 || p.Files == nil {
+		return ErrInvalid
+	}
+	seen := map[string]bool{}
+	for _, f := range p.Files {
+		if !workspacebundle.ValidPath(f.Path) || seen[f.Path] || (f.Reason != ReasonNamed && f.Reason != ReasonSymbol && f.Reason != ReasonTest) ||
+			len(f.Content) > MaxExcerptBytes || f.Bytes < len(f.Content) || f.Bytes > workspacebundle.MaxFileBytes ||
+			!utf8.ValidString(f.Content) || f.Truncated != (len(f.Content) < f.Bytes) {
+			return ErrInvalid
+		}
+		seen[f.Path] = true
+	}
+	modules := map[string]bool{}
+	for _, m := range p.Modules {
+		if (m.Path != "." && !workspacebundle.ValidPath(m.Path)) || modules[m.Path] || len(m.Tests) > MaxModuleTests || m.MoreTests < 0 || m.MoreTests > workspacebundle.MaxFiles {
+			return ErrInvalid
+		}
+		modules[m.Path] = true
+		for _, t := range m.Tests {
+			if !workspacebundle.ValidPath(t) {
+				return ErrInvalid
+			}
+		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil || len(raw) > MaxBytes {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// Build selects the pack for an issue from the verified bundle, within the
+// scope of the reviewed manifest. It returns nil when nothing matches, and
+// ctx's error when ctx ends first. Its work is bounded by the bundle's own
+// bounds: indexes are built once, and every name is looked up in them.
+func Build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
+	p := build(ctx, issue, bundle, m)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
+	s := newSelector(ctx, bundle, m)
+	text := issue.Title + "\n" + issue.Body + "\n" + strings.Join(issue.AcceptanceCriteria, "\n")
+	paths, idents, modules := names(text)
+
+	var picked []pick
+	chosen := map[string]bool{}
+	add := func(file, reason string) bool {
+		if chosen[file] || len(picked) >= MaxFiles {
+			return false
+		}
+		chosen[file] = true
+		picked = append(picked, pick{file, reason})
+		return true
+	}
+	for _, name := range paths {
+		for _, file := range s.byPath(name) {
+			add(file, ReasonNamed)
+		}
+	}
+	// An identifier names the files it is the name of; a method-like one that
+	// names no file is looked up as a symbol in source files.
+	var unmatched []string
+	for _, name := range idents {
+		files := s.byStem(name)
+		for _, file := range files {
+			add(file, ReasonSymbol)
+		}
+		if len(files) == 0 && isMethodName(name) {
+			unmatched = append(unmatched, name)
+		}
+	}
+	for _, file := range s.bySymbol(unmatched) {
+		add(file, ReasonSymbol)
+	}
+	// Nearby tests of the selected non-test files, in selection order.
+	for _, p := range slices.Clone(picked) {
+		if s.isTest(p.path) {
+			continue
+		}
+		for _, file := range s.nearbyTests(p.path) {
+			add(file, ReasonTest)
+		}
+	}
+
+	moduleSet := map[string]bool{}
+	var moduleOrder []string
+	addModule := func(dir string) {
+		if dir != "" && !moduleSet[dir] && len(moduleOrder) < MaxModules {
+			moduleSet[dir] = true
+			moduleOrder = append(moduleOrder, dir)
+		}
+	}
+	for _, p := range picked {
+		addModule(s.moduleOf(p.path))
+	}
+	for _, name := range modules {
+		if s.isModule(name) {
+			addModule(name)
+		}
+	}
+	if len(picked) == 0 && len(moduleOrder) == 0 {
+		return nil
+	}
+	return s.fit(picked, moduleOrder)
+}
+
+type pick struct{ path, reason string }
+
+type selector struct {
+	ctx      context.Context
+	files    map[string][]byte
+	paths    []string // eligible files, sorted
+	stems    map[string][]string
+	bases    map[string][]string // eligible files by file name, sorted
+	moduleIn map[string]string   // moduleOf by directory
+	all      map[string]bool     // every bundle path, eligible or not
+	manifest project.Manifest
+	modules  []string // manifest Maven modules, longest first, "." last
+}
+
+func newSelector(ctx context.Context, bundle workspacebundle.Bundle, m project.Manifest) *selector {
+	s := &selector{ctx: ctx, files: map[string][]byte{}, stems: map[string][]string{}, bases: map[string][]string{}, moduleIn: map[string]string{},
+		all: map[string]bool{}, manifest: m}
+	for _, f := range bundle.Files {
+		if ctx.Err() != nil {
+			return s
+		}
+		s.all[f.Path] = true
+		if !s.eligible(f.Path, f.Data) {
+			continue
+		}
+		s.files[f.Path] = f.Data
+		s.paths = append(s.paths, f.Path)
+	}
+	slices.Sort(s.paths)
+	for _, p := range s.paths {
+		base := path.Base(p)
+		s.stems[stemOf(base)] = append(s.stems[stemOf(base)], p)
+		s.bases[base] = append(s.bases[base], p)
+	}
+	if m.Tekton != nil {
+		for module := range m.Tekton.Modules {
+			s.modules = append(s.modules, module)
+		}
+	}
+	// Longest first, and the root module "." always last, so a file in a
+	// declared module's directory belongs to that module.
+	slices.SortFunc(s.modules, func(a, b string) int {
+		if (a == ".") != (b == ".") {
+			if a == "." {
+				return 1
+			}
+			return -1
+		}
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	return s
+}
+
+// eligible admits only text files the publication scope allows and that the
+// generator could read itself (its configuration denies secret-shaped paths).
+func (s *selector) eligible(file string, data []byte) bool {
+	return s.manifest.Publication.Allows(file) && !deniedPath(file) && utf8.Valid(data) && !slices.Contains(data, 0)
+}
+
+// deniedPath mirrors the generator configuration's denyPaths (case-folded, so
+// it refuses at least as much): .env, .env.*, **/*.key, **/*.pem, **/id_rsa*,
+// **/.ssh/* and **/credentials*.
+func deniedPath(file string) bool {
+	lower := strings.ToLower(file)
+	base := path.Base(lower)
+	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".pem") ||
+		strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "credentials") {
+		return true
+	}
+	return slices.Contains(strings.Split(path.Dir(lower), "/"), ".ssh")
+}
+
+// byPath matches a path-shaped name against eligible paths: the whole path,
+// or a suffix starting at a path segment.
+func (s *selector) byPath(name string) []string {
+	var found []string
+	if _, ok := s.files[name]; ok {
+		found = append(found, name)
+	}
+	suffix := "/" + name
+	for _, p := range s.bases[path.Base(name)] {
+		if len(found) >= maxMatchesPerName {
+			break
+		}
+		if strings.HasSuffix(p, suffix) && p != name {
+			found = append(found, p)
+		}
+	}
+	return found
+}
+
+// byStem matches an identifier against file names without their extension,
+// preferring non-test files.
+func (s *selector) byStem(name string) []string {
+	files := slices.Clone(s.stems[name])
+	slices.SortStableFunc(files, func(a, b string) int {
+		ta, tb := s.isTest(a), s.isTest(b)
+		switch {
+		case ta == tb:
+			return 0
+		case tb:
+			return -1
+		default:
+			return 1
+		}
+	})
+	if len(files) > maxMatchesPerName {
+		files = files[:maxMatchesPerName]
+	}
+	return files
+}
+
+var sourceExtensions = map[string]bool{".java": true, ".kt": true, ".scala": true, ".groovy": true, ".go": true, ".py": true, ".js": true, ".jsx": true,
+	".ts": true, ".tsx": true, ".mjs": true, ".cjs": true, ".rs": true, ".rb": true, ".php": true, ".cs": true, ".c": true, ".h": true, ".cc": true,
+	".cpp": true, ".hpp": true, ".swift": true, ".m": true, ".vue": true, ".svelte": true, ".dart": true, ".ex": true, ".exs": true}
+
+// bySymbol finds, for the first maxSymbols names, the non-test source files
+// that contain the name as a whole word, scanning eligible files in path
+// order within maxScanBytes.
+func (s *selector) bySymbol(symbols []string) []string {
+	if len(symbols) > maxSymbols {
+		symbols = symbols[:maxSymbols]
+	}
+	if len(symbols) == 0 {
+		return nil
+	}
+	found := make([][]string, len(symbols))
+	scanned := 0
+	for _, p := range s.paths {
+		if s.ctx.Err() != nil {
+			break
+		}
+		data := s.files[p]
+		if !sourceExtensions[path.Ext(p)] || s.isTest(p) || len(data) > maxScanFileBytes {
+			continue
+		}
+		if scanned += len(data); scanned > maxScanBytes {
+			break
+		}
+		for i, symbol := range symbols {
+			if len(found[i]) < maxSymbolFiles && containsWord(data, symbol) {
+				found[i] = append(found[i], p)
+			}
+		}
+	}
+	var files []string
+	for _, f := range found {
+		files = append(files, f...)
+	}
+	return files
+}
+
+func containsWord(data []byte, word string) bool {
+	text := string(data)
+	for offset := 0; ; {
+		i := strings.Index(text[offset:], word)
+		if i < 0 {
+			return false
+		}
+		start, end := offset+i, offset+i+len(word)
+		if (start == 0 || !identByte(text[start-1])) && (end == len(text) || !identByte(text[end])) {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func identByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// isTest uses the manifest's test globs when it declares them, otherwise the
+// common test layouts and names.
+func (s *selector) isTest(file string) bool {
+	if v := s.manifest.Verification; v != nil && len(v.TestGlobs) > 0 {
+		return v.MatchesTest(file)
+	}
+	lower := strings.ToLower(file)
+	if strings.HasPrefix(lower, "test/") || strings.HasPrefix(lower, "tests/") || strings.Contains(lower, "/test/") || strings.Contains(lower, "/tests/") || strings.Contains(lower, "__tests__/") {
+		return true
+	}
+	stem := stemOf(path.Base(file))
+	return strings.HasSuffix(stem, "Test") || strings.HasSuffix(stem, "Tests") || strings.HasSuffix(stem, "IT") || strings.HasPrefix(stem, "Test") ||
+		strings.HasPrefix(stem, "test_") || strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, ".test") || strings.HasSuffix(stem, ".spec")
+}
+
+// nearbyTests are the test files of the same module named after the file
+// (FooTest, FooTests, FooIT, TestFoo, test_foo, foo_test, foo.test, foo.spec)
+// or, when there are none, the tests in the mirrored test directory
+// (src/main/... to src/test/...).
+func (s *selector) nearbyTests(file string) []string {
+	stem := stemOf(path.Base(file))
+	module := s.moduleOf(file)
+	// A test of the same module: a nested module's tests belong to it.
+	inModule := func(p string) bool {
+		return module == "" || s.moduleOf(p) == module
+	}
+	want := map[string]bool{stem + "Test": true, stem + "Tests": true, stem + "IT": true, "Test" + stem: true, "test_" + stem: true,
+		stem + "_test": true, stem + ".test": true, stem + ".spec": true}
+	var found []string
+	for _, p := range s.paths {
+		if len(found) >= maxTestsPerFile {
+			return found
+		}
+		if p != file && want[stemOf(path.Base(p))] && inModule(p) && s.isTest(p) {
+			found = append(found, p)
+		}
+	}
+	if len(found) > 0 {
+		return found
+	}
+	dir := path.Dir(file)
+	if !strings.Contains("/"+dir+"/", "/main/") {
+		return nil
+	}
+	mirror := strings.TrimPrefix(strings.Replace("/"+dir+"/", "/main/", "/test/", 1), "/")
+	mirror = strings.TrimSuffix(mirror, "/")
+	for _, p := range s.paths {
+		if len(found) >= maxTestsPerFile {
+			break
+		}
+		if path.Dir(p) == mirror && s.isTest(p) {
+			found = append(found, p)
+		}
+	}
+	return found
+}
+
+var buildFiles = []string{"pom.xml", "build.gradle", "build.gradle.kts", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "setup.py"}
+
+// moduleOf is the longest manifest Maven module containing the file, else the
+// nearest directory with a build file ("." for the root), else "". It is
+// cached by directory.
+func (s *selector) moduleOf(file string) string {
+	dir := path.Dir(file)
+	if module, ok := s.moduleIn[dir]; ok {
+		return module
+	}
+	module := s.findModule(dir)
+	s.moduleIn[dir] = module
+	return module
+}
+
+func (s *selector) findModule(dir string) string {
+	for _, m := range s.modules {
+		if m == "." || strings.HasPrefix(dir+"/", m+"/") {
+			return m
+		}
+	}
+	for ; ; dir = path.Dir(dir) {
+		for _, b := range buildFiles {
+			candidate := b
+			if dir != "." {
+				candidate = dir + "/" + b
+			}
+			if s.all[candidate] {
+				return dir
+			}
+		}
+		if dir == "." {
+			return ""
+		}
+	}
+}
+
+// isModule reports whether a directory name is a manifest Maven module or a
+// directory with a build file.
+func (s *selector) isModule(dir string) bool {
+	if slices.Contains(s.modules, dir) {
+		return true
+	}
+	for _, b := range buildFiles {
+		if s.all[dir+"/"+b] {
+			return true
+		}
+	}
+	return false
+}
+
+// fit encodes the picks within MaxBytes: whole files or their first lines,
+// then path-only entries, then the modules and as many of their tests as fit.
+func (s *selector) fit(picked []pick, modules []string) *Pack {
+	pack := &Pack{Version: Version, Files: []File{}}
+	size := func() int { raw, _ := json.Marshal(pack); return len(raw) }
+	for _, p := range picked {
+		data := s.files[p.path]
+		limit := min(len(data), MaxExcerptBytes)
+		placed := false
+		for limit >= minExcerptBytes || limit == len(data) {
+			content := excerpt(data, limit)
+			pack.Files = append(pack.Files, File{Path: p.path, Reason: p.reason, Bytes: len(data), Content: content, Truncated: len(content) < len(data)})
+			if size() <= MaxBytes {
+				placed = true
+				break
+			}
+			pack.Files = pack.Files[:len(pack.Files)-1]
+			if limit == 0 {
+				break
+			}
+			limit /= 2
+		}
+		if !placed {
+			pack.Files = append(pack.Files, File{Path: p.path, Reason: p.reason, Bytes: len(data), Truncated: len(data) > 0})
+			if size() > MaxBytes {
+				pack.Files = pack.Files[:len(pack.Files)-1]
+				break
+			}
+		}
+	}
+	for _, dir := range modules {
+		pack.Modules = append(pack.Modules, Module{Path: dir})
+		if size() > MaxBytes {
+			pack.Modules = pack.Modules[:len(pack.Modules)-1]
+			break
+		}
+		module := &pack.Modules[len(pack.Modules)-1]
+		tests := s.moduleTests(dir)
+		for _, t := range tests[:min(len(tests), MaxModuleTests)] {
+			module.Tests = append(module.Tests, t)
+			module.MoreTests = len(tests) - len(module.Tests)
+			if size() > MaxBytes {
+				module.Tests = module.Tests[:len(module.Tests)-1]
+				break
+			}
+		}
+		module.MoreTests = len(tests) - len(module.Tests)
+		for size() > MaxBytes && len(module.Tests) > 0 {
+			module.Tests = module.Tests[:len(module.Tests)-1]
+			module.MoreTests = len(tests) - len(module.Tests)
+		}
+		if size() > MaxBytes {
+			pack.Modules = pack.Modules[:len(pack.Modules)-1]
+			break
+		}
+	}
+	if len(pack.Files)+len(pack.Modules) == 0 || pack.Valid() != nil {
+		return nil
+	}
+	return pack
+}
+
+func (s *selector) moduleTests(dir string) []string {
+	var tests []string
+	for _, p := range s.paths {
+		if s.ctx.Err() != nil {
+			return nil
+		}
+		if (dir == "." || strings.HasPrefix(p, dir+"/")) && s.isTest(p) && s.moduleOf(p) == dir {
+			tests = append(tests, p)
+		}
+	}
+	return tests
+}
+
+// excerpt is the whole file when it fits, else its leading complete lines
+// within limit bytes.
+func excerpt(data []byte, limit int) string {
+	if len(data) <= limit {
+		return string(data)
+	}
+	cut := data[:limit]
+	if i := strings.LastIndexByte(string(cut), '\n'); i >= 0 {
+		cut = cut[:i+1]
+	} else {
+		cut = cut[:0]
+	}
+	return string(cut)
+}
+
+// stemOf is a file name without its last extension; a leading dot is part of
+// the name.
+func stemOf(base string) string {
+	if i := strings.LastIndexByte(base, '.'); i > 0 {
+		return base[:i]
+	}
+	return base
+}
+
+var (
+	tokenPattern  = regexp.MustCompile(`[A-Za-z0-9_][A-Za-z0-9_./#-]*`)
+	identPattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	classPattern  = regexp.MustCompile(`^[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*$`)
+	methodPattern = regexp.MustCompile(`^[a-z][a-z0-9]*([A-Z][a-z0-9]*)+$|^[a-z][a-z0-9]*(_[a-z0-9]+)+$`)
+	extPattern    = regexp.MustCompile(`\.[A-Za-z0-9]{1,10}$`)
+)
+
+// maxTokens bounds the words of the issue text considered.
+const maxTokens = 8192
+
+func isMethodName(name string) bool { return len(name) >= 4 && methodPattern.MatchString(name) }
+
+// names splits the issue text into the names it may mention, each kind in
+// order of first appearance: paths and file names, identifiers that may name
+// a file or a symbol (class-like, camelCase or snake_case, at least four
+// characters), and directories that may name a module. A name is never
+// resolved: it is only compared with bundle paths, and a path that is
+// absolute or has dot segments is dropped.
+func names(text string) (paths, idents, modules []string) {
+	seen := map[string]bool{}
+	take := func(list *[]string, kind, name string) {
+		if !seen[kind+name] {
+			seen[kind+name] = true
+			*list = append(*list, name)
+		}
+	}
+	for _, token := range tokenPattern.FindAllString(text, maxTokens) {
+		token = strings.TrimPrefix(strings.TrimRight(token, "./#-"), "./")
+		if token == "" || len(token) > workspacebundle.MaxPathBytes {
+			continue
+		}
+		if strings.Contains(token, "/") {
+			if !strings.Contains(token, "#") && workspacebundle.ValidPath(token) {
+				// A path names a file (scripts/check) or a module directory.
+				take(&paths, "p", token)
+				if !extPattern.MatchString(path.Base(token)) {
+					take(&modules, "m", token)
+				}
+			}
+			continue
+		}
+		if extPattern.MatchString(token) && !strings.Contains(token, "#") && workspacebundle.ValidPath(token) {
+			// A file name; Hero.findRandom is also read as identifiers below.
+			take(&paths, "p", token)
+		}
+		parts := strings.FieldsFunc(token, func(r rune) bool { return r == '.' || r == '#' })
+		if qualifiedName(token) {
+			// io.example.HeroResource names the class HeroResource.
+			parts = parts[len(parts)-1:]
+		}
+		for _, part := range parts {
+			if len(part) >= 4 && identPattern.MatchString(part) && (classPattern.MatchString(part) || isMethodName(part)) {
+				take(&idents, "i", part)
+			}
+		}
+		if len(parts) == 1 && !strings.Contains(token, ".") && strings.ToLower(token) == token {
+			take(&modules, "m", token) // rest-heroes, ui: kept only when a module
+		}
+	}
+	return paths, idents, modules
+}
+
+// qualifiedName reports a dotted name of at least three identifiers whose
+// last part is capitalized, such as io.example.HeroResource.
+func qualifiedName(token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) < 3 {
+		return false
+	}
+	for _, p := range parts {
+		if !identPattern.MatchString(p) {
+			return false
+		}
+	}
+	last := parts[len(parts)-1]
+	return last[0] >= 'A' && last[0] <= 'Z'
+}

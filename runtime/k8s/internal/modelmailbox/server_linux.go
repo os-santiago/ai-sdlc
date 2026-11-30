@@ -42,6 +42,8 @@ type Server struct {
 	tools        *ToolLimits
 	toolActive   chan struct{}
 	toolSequence uint64 // accessed only while holding toolActive
+	// surface, when set, restricts each chat request's tools (RestrictTools).
+	surface string
 }
 
 // ToolLimits bounds the generator tool route: how many calls the attempt may
@@ -157,6 +159,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ValidateRequest(body) != nil {
 		failure(w, 400, "invalid_chat_request")
 		return
+	}
+	if s.surface != "" {
+		// After validation, before the digest: the published request is
+		// exactly what the model is offered.
+		restricted, err := restrictTools(body, s.surface)
+		if err != nil {
+			log.Print("model request with a withheld tool rejected")
+			failure(w, 400, "withheld_tool")
+			return
+		}
+		body = restricted
 	}
 	s.sequence++
 	request := Envelope{Version: Version, Kind: "request", Attempt: s.id.Attempt, PodUID: s.id.PodUID, Sequence: s.sequence, RequestSHA256: Digest(body), Payload: body, ExpiresAt: time.Now().Add(s.wait).UnixMilli()}

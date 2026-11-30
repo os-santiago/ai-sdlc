@@ -97,6 +97,11 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 		mailbox["command"] = append(mailbox["command"].([]string), "--tool-calls", fmt.Sprint(p.Tools.Calls),
 			"--tool-wait-seconds", fmt.Sprint(p.Tools.Seconds))
 	}
+	if surface := ToolSurface(p, a.Toolchain, a.Tools); surface != "" {
+		// SCC offers every tool it registers; the mailbox removes every tool
+		// outside the surface from each model request.
+		mailbox["command"] = append(mailbox["command"].([]string), "--tool-surface", surface)
+	}
 	pod := map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": metadata(name), "spec": map[string]any{
 		"runtimeClassName": runtimeClass, "automountServiceAccountToken": false, "enableServiceLinks": false, "restartPolicy": "Never", "activeDeadlineSeconds": PodDeadlineSeconds(p), "terminationGracePeriodSeconds": 1,
 		"hostNetwork": false, "hostPID": false, "hostIPC": false, "shareProcessNamespace": false,

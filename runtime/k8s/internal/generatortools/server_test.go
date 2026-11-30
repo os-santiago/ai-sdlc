@@ -157,7 +157,7 @@ func TestGitCandidateDiffsAgainstTheBaselineWithoutTouchingTheIndex(t *testing.T
 	run("update-ref", BaselineRef, "HEAD")
 	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A { int x; }\n"), 0o644)
 	os.WriteFile(filepath.Join(repo, "B.java"), []byte("class B {}\n"), 0o644)
-	diff, err := GitCandidate(git, repo, scratch)(context.Background())
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
 	if err != nil || !strings.Contains(diff, "+class A { int x; }") || !strings.Contains(diff, "+++ b/B.java") {
 		t.Fatal("candidate diff", err, diff)
 	}
@@ -171,12 +171,12 @@ func TestGitCandidateDiffsAgainstTheBaselineWithoutTouchingTheIndex(t *testing.T
 	// committed change is still a change against the baseline.
 	run("add", "-A")
 	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "generator work")
-	diff, err = GitCandidate(git, repo, scratch)(context.Background())
+	diff, err = GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
 	if err != nil || !strings.Contains(diff, "+class A { int x; }") || !strings.Contains(diff, "+++ b/B.java") {
 		t.Fatal("a commit emptied the candidate diff", err, diff)
 	}
 	os.WriteFile(filepath.Join(repo, "C.txt"), bytes.Repeat([]byte("x\n"), MaxDiffBytes), 0o644)
-	if _, err := GitCandidate(git, repo, scratch)(context.Background()); err == nil {
+	if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background()); err == nil {
 		t.Fatal("accepted an oversized candidate")
 	}
 }
@@ -207,9 +207,56 @@ func TestGitCandidateSendsRenamesAsDeleteAndAdd(t *testing.T) {
 	if err := os.Rename(filepath.Join(repo, "A.java"), filepath.Join(repo, "Moved.java")); err != nil {
 		t.Fatal(err)
 	}
-	diff, err := GitCandidate(git, repo, scratch)(context.Background())
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
 	if err != nil || strings.Contains(diff, "rename from") || !strings.Contains(diff, "deleted file mode 100644") ||
 		!strings.Contains(diff, "new file mode 100644") || !strings.Contains(diff, "+++ b/Moved.java") {
 		t.Fatal("rename not sent as delete and add", err, diff)
+	}
+}
+
+// A .git file the generator plants in the repository cannot redirect the
+// candidate diff to a Git directory whose configuration runs a clean filter:
+// GitCandidate uses the generation's own Git directory.
+func TestGitCandidateIgnoresAPlantedGitDirectory(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	parent, scratch := t.TempDir(), t.TempDir()
+	repo, gitDir, evil := filepath.Join(parent, "repository"), filepath.Join(parent, "git"), filepath.Join(parent, "evil")
+	marker := filepath.Join(parent, "filter-ran")
+	os.Mkdir(repo, 0o755)
+	run := func(dir string, args ...string) {
+		command := exec.Command(git, args...)
+		command.Dir = dir
+		command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch)
+		if out, err := command.CombinedOutput(); err != nil {
+			t.Fatal(args, string(out))
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A {}\n"), 0o644)
+	run(repo, "init", "-q", "--initial-branch=ai-sdlc-baseline", "--separate-git-dir="+gitDir, ".")
+	run(repo, "add", "-A")
+	run(repo, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
+	run(repo, "update-ref", BaselineRef, "HEAD")
+	run(parent, "init", "-q", evil)
+	run(evil, "config", "filter.evil.clean", "touch "+marker+"; cat")
+	run(evil, "config", "filter.evil.required", "true")
+	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* filter=evil\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: "+filepath.Join(evil, ".git")+"\n"), 0o644)
+	diff, err := GitCandidate(git, gitDir, repo, scratch)(context.Background())
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("the planted clean filter ran")
+	}
+	if err != nil || !strings.Contains(diff, "+++ b/.gitattributes") {
+		t.Fatal("candidate diff", err, diff)
+	}
+	// Without the pinned Git directory the filter runs (the fixture is live).
+	command := exec.Command(git, "add", "-A")
+	command.Dir = repo
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch)
+	command.Run()
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("fixture: the planted clean filter did not run without the pin")
 	}
 }
