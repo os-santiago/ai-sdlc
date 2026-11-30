@@ -24,6 +24,7 @@ import (
 // whole-response mutation (model, finish reason).
 type reaskAnswer struct {
 	content, tool, model, finish string
+	toolText                     string // text alongside a tool call
 }
 
 type reaskHarness struct {
@@ -75,6 +76,9 @@ func newReaskHarness(t *testing.T, reask bool, steps int, answers []reaskAnswer,
 		finish := "stop"
 		if a.tool != "" {
 			message["content"] = nil
+			if a.toolText != "" {
+				message["content"] = a.toolText
+			}
 			message["tool_calls"] = []any{map[string]any{"id": fmt.Sprintf("call-%d", n), "type": "function", "function": map[string]string{"name": a.tool, "arguments": `{"path":"src/a.js"}`}}}
 			finish = "tool_calls"
 		}
@@ -134,6 +138,14 @@ func (h *reaskHarness) deliver(t *testing.T, last int) (modelbroker.ReviewDelive
 	return result, err
 }
 
+// captured returns copies of the provider requests, responses and mailbox
+// replies, read under the mutex the handlers write them with.
+func (h *reaskHarness) captured() (bodies, responses [][]byte, replies []modelmailbox.Envelope) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([][]byte(nil), h.bodies...), append([][]byte(nil), h.responses...), append([]modelmailbox.Envelope(nil), h.replies...)
+}
+
 func (h *reaskHarness) stopped(t *testing.T) {
 	t.Helper()
 	var state string
@@ -172,6 +184,7 @@ func TestReviewVerdictReask(t *testing.T) {
 		{name: "final-format", reask: true, answers: []reaskAnswer{{content: approving}, {content: "Checked.\nVERDICT: approve"}}, steps: 2, turns: 1, ok: true, bodies: 3},
 		{name: "final-tools", reask: true, answers: []reaskAnswer{{tool: "read_file"}, {content: "Checked.\nVERDICT: request_changes"}}, steps: 2, turns: 1, ok: true, bodies: 3},
 		{name: "final-tools-no-approve", reask: true, answers: []reaskAnswer{{tool: "read_file"}, {content: "Checked.\nVERDICT: approve"}}, steps: 2, turns: 1, ok: false, bodies: 3},
+		{name: "final-tools-with-approving-text", reask: true, answers: []reaskAnswer{{tool: "read_file", toolText: "VERDICT = approve"}, {content: "Checked.\nVERDICT: approve"}}, steps: 2, turns: 1, ok: false, bodies: 3},
 		{name: "still-invalid", reask: true, answers: []reaskAnswer{{content: approving}, {content: approving}}, steps: 2, turns: 1, ok: false, bodies: 3},
 		{name: "no-flip-request_changes", reask: true, answers: []reaskAnswer{{content: "Verdict: broken\nVERDICT: request_changes"}, {content: "Checked.\nVERDICT: approve"}}, steps: 2, turns: 1, ok: false, bodies: 3},
 		{name: "no-flip-spaced", reask: true, answers: []reaskAnswer{{content: "Checked.\nVERDICT: request changes"}, {content: "Checked.\nVERDICT: approve"}}, steps: 2, turns: 1, ok: false, bodies: 3},
@@ -182,22 +195,23 @@ func TestReviewVerdictReask(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newReaskHarness(t, tc.reask, tc.steps, tc.answers, 0)
 			result, err := h.deliver(t, tc.turns+1)
-			if len(h.bodies) != tc.bodies {
-				t.Fatalf("provider calls %d, want %d", len(h.bodies), tc.bodies)
+			bodies, responses, replies := h.captured()
+			if len(bodies) != tc.bodies {
+				t.Fatalf("provider calls %d, want %d", len(bodies), tc.bodies)
 			}
 			if !tc.ok {
-				if err == nil || result.FailureStage != "response-policy" || result.HandoffConfirmed || len(h.replies) != tc.turns {
-					t.Fatal("refused answer not stopped", result, err, len(h.replies))
+				if err == nil || result.FailureStage != "response-policy" || result.HandoffConfirmed || len(replies) != tc.turns {
+					t.Fatal("refused answer not stopped", result, err, len(replies))
 				}
 				h.stopped(t)
 				return
 			}
-			if err != nil || !result.HandoffConfirmed || len(h.replies) != tc.turns+1 {
+			if err != nil || !result.HandoffConfirmed || len(replies) != tc.turns+1 {
 				t.Fatal("re-asked turn not delivered", result, err)
 			}
 			// The re-ask is exactly the sent request plus the fixed note.
 			var sent, retry map[string]json.RawMessage
-			if json.Unmarshal(h.bodies[1], &sent) != nil || json.Unmarshal(h.bodies[2], &retry) != nil {
+			if json.Unmarshal(bodies[1], &sent) != nil || json.Unmarshal(bodies[2], &retry) != nil {
 				t.Fatal("bodies")
 			}
 			var sentMessages, retryMessages []json.RawMessage
@@ -205,26 +219,26 @@ func TestReviewVerdictReask(t *testing.T) {
 			_ = json.Unmarshal(retry["messages"], &retryMessages)
 			var note struct{ Role, Content string }
 			if len(retryMessages) != len(sentMessages)+1 || json.Unmarshal(retryMessages[len(retryMessages)-1], &note) != nil || note.Role != "user" || note.Content != modelbroker.ReviewReaskNote || string(retry["tool_choice"]) != `"none"` {
-				t.Fatalf("re-ask is not the sent request plus the note: %s", h.bodies[2])
+				t.Fatalf("re-ask is not the sent request plus the note: %s", bodies[2])
 			}
 			for i := range sentMessages {
 				if string(sentMessages[i]) != string(retryMessages[i]) {
-					t.Fatalf("re-ask changed message %d: %s", i, h.bodies[2])
+					t.Fatalf("re-ask changed message %d: %s", i, bodies[2])
 				}
 			}
 			// Only the re-asked answer reaches the worker, bound to its request.
-			if string(h.replies[1].Payload) != string(h.responses[2]) || h.replies[1].RequestSHA256 != h.request(2).RequestSHA256 {
+			if string(replies[1].Payload) != string(responses[2]) || replies[1].RequestSHA256 != h.request(2).RequestSHA256 {
 				t.Fatal("worker did not receive only the re-asked answer")
 			}
 			evidence, err := h.db.ReadReviewModelEvidence(context.Background(), h.c)
-			if err != nil || len(evidence) != 2 || evidence[1].RequestDigest != modelmailbox.Digest(h.bodies[1]) || evidence[1].ResponseDigest != modelmailbox.Digest(h.responses[2]) || evidence[1].InputBytes != len(h.bodies[1]) {
+			if err != nil || len(evidence) != 2 || evidence[1].RequestDigest != modelmailbox.Digest(bodies[1]) || evidence[1].ResponseDigest != modelmailbox.Digest(responses[2]) || evidence[1].InputBytes != len(bodies[1]) {
 				t.Fatal("journal identity changed", evidence, err)
 			}
 			var o modelbroker.ReviewObservation
-			if err = json.Unmarshal(evidence[1].Observation, &o); err != nil || o.Verdict == "" || o.Reask == nil || o.Reask.RequestSHA256 != modelmailbox.Digest(h.bodies[2]) || o.Reask.FirstResponseSHA256 != authority.Digest(h.responses[1]) {
+			if err = json.Unmarshal(evidence[1].Observation, &o); err != nil || o.Verdict == "" || o.Reask == nil || o.Reask.RequestSHA256 != modelmailbox.Digest(bodies[2]) || o.Reask.FirstResponseSHA256 != authority.Digest(responses[1]) {
 				t.Fatal("observation does not bind the re-ask", string(evidence[1].Observation), err)
 			}
-			if calls, bytes := h.reserved(t); calls != 2 || bytes != len(h.bodies[0])+len(h.bodies[1])+len(h.bodies[2]) {
+			if calls, bytes := h.reserved(t); calls != 2 || bytes != len(bodies[0])+len(bodies[1])+len(bodies[2]) {
 				t.Fatal("re-ask budget", calls, bytes)
 			}
 		})
@@ -246,9 +260,10 @@ func TestReviewVerdictReaskLeavesOtherRefusalsAlone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newReaskHarness(t, true, 3, []reaskAnswer{tc.answer}, 0)
 			result, err := h.deliver(t, tc.turn)
+			bodies, _, _ := h.captured()
 			_, bytes := h.reserved(t)
-			if err == nil || result.FailureStage != "response-policy" || len(h.bodies) != tc.turn || bytes != len(h.bodies[0])+len(h.bodies[1]) {
-				t.Fatal("non-format refusal re-asked", result, err, len(h.bodies), bytes)
+			if err == nil || result.FailureStage != "response-policy" || len(bodies) != tc.turn || bytes != len(bodies[0])+len(bodies[1]) {
+				t.Fatal("non-format refusal re-asked", result, err, len(bodies), bytes)
 			}
 			h.stopped(t)
 		})
@@ -283,9 +298,10 @@ func TestReviewVerdictReaskLeavesOtherRefusalsAlone(t *testing.T) {
 func TestReviewVerdictReaskRechecksAuthority(t *testing.T) {
 	h := newReaskHarness(t, true, 2, []reaskAnswer{{content: "Checked.\nVerdict: x\nVERDICT: approve"}, {content: "Checked.\nVERDICT: approve"}}, 1)
 	result, err := h.deliver(t, 2)
+	bodies, _, replies := h.captured()
 	_, bytes := h.reserved(t)
-	if err == nil || result.FailureStage != "reask-authorization" || len(h.bodies) != 2 || bytes != len(h.bodies[0])+len(h.bodies[1]) || len(h.replies) != 1 {
-		t.Fatal("re-ask without authority", result, err, len(h.bodies), bytes)
+	if err == nil || result.FailureStage != "reask-authorization" || len(bodies) != 2 || bytes != len(bodies[0])+len(bodies[1]) || len(replies) != 1 {
+		t.Fatal("re-ask without authority", result, err, len(bodies), bytes)
 	}
 	h.stopped(t)
 }

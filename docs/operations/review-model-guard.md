@@ -113,9 +113,13 @@ default), the broker re-asks such a turn once:
   with Markdown emphasis, quoting or fences around it, and nothing anywhere in
   its text leans the other way (`request` and `changes` with any separator or
   none, `changes requested`, `reject`, `deny`/`denied`, `block`, `not
-  approve`). After any other refused answer, a tool proposal included, the
-  only accepted outcome is `request_changes`; a re-asked `approve` stops the
-  review as `model-response-policy`.
+  approve`); a tool proposal never qualifies, whatever text accompanies it,
+  and a struck-out (`~~`) verdict is not an approval. After any other refused
+  answer the only accepted re-asked *verdict* is `request_changes`; a
+  re-asked `approve` stops the review as `model-response-policy`. Before the
+  last turn the re-ask may instead request read-only tools (as the fixed note
+  allows), which the usual tool policy checks; on the last turn it must be a
+  verdict.
 - **Bound evidence.** The refused answer never reaches the worker. The journal
   keeps the call's original token and request digest (column grants forbid
   rewriting a request identity) and records the re-asked response's digest.

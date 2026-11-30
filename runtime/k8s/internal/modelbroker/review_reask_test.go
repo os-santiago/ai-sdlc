@@ -88,6 +88,7 @@ func TestFirstAnswerApprovesOnlyWhenUnambiguous(t *testing.T) {
 		"Checked.\nVERDICT: approve\nThe verdict may change.": false,
 		"Checked, no verdict line here.":                      false,
 		"Checked.\nVERDICT: approve with nits":                false,
+		"Checked.\n~~VERDICT: approve~~":                      false,
 		"":                                                    false,
 	}
 	for text, want := range approves {

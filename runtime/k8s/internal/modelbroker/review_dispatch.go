@@ -199,7 +199,9 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		first := authority.Digest(response)
 		// A re-ask may repair the format, never turn a refused answer into
 		// an approval unless that answer was unambiguously one.
-		mayApprove := firstAnswerApproves(response)
+		// Only a refused text answer can have been an approval: a tool
+		// proposal never qualifies, whatever text accompanies it.
+		mayApprove := formatOnly && firstAnswerApproves(response)
 		retryCtx, cancelRetry := context.WithDeadline(ctx, until)
 		stage = "reask-provider"
 		response, err = d.Provider.observedInvoke(retryCtx, "reviewer", retry, 32768)
@@ -305,7 +307,7 @@ func reviewReaskPayload(sent []byte) ([]byte, error) {
 // firstAnswerApproves reports whether a refused answer may be followed by a
 // re-asked approval: its last line that mentions a verdict must be
 // unambiguously an approval (case and Markdown emphasis, fences or quoting
-// aside), and nothing anywhere in its text may lean the other way. A tool
+// aside; strikethrough is not), and nothing anywhere in its text may lean the other way. A tool
 // proposal, an answer without a verdict-like line and every ambiguous answer
 // do not qualify: their re-ask may only request changes.
 func firstAnswerApproves(raw []byte) bool {
@@ -329,7 +331,8 @@ func firstAnswerApproves(raw []byte) bool {
 			last = line
 		}
 	}
-	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_~>#|"))
+	// Strikethrough (~) is not trimmed: a struck-out verdict is no approval.
+	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_>#|"))
 }
 
 var (
