@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -29,41 +30,42 @@ func permissionsOf(t *testing.T, raw []byte) sccPermissions {
 	return cfg
 }
 
-// A generation offered the manifest's CI tools without a toolchain is not
-// offered run_shell: SCC does not auto-approve it, denies every command, and
-// the mailbox removes it from each model request. Every other generation keeps
-// run_shell exactly as before.
-func TestRunShellIsAbsentOnlyWhenCIToolsReplaceIt(t *testing.T) {
+// A generation offered the manifest's CI tools has a restricted tool surface:
+// the mailbox offers the model only the file tools and the CI tools (plus
+// run_shell with a toolchain), SCC lists only those, and without a toolchain
+// it also denies every command. Every other generation keeps every tool.
+func TestToolSurfaceIsRestrictedOnlyWithCITools(t *testing.T) {
+	all := []string{"read_file", "list_dir", "search_text", "memory_read", "write_file", "edit_file", ShellTool, "git", "memory_write", "code_query", "repo_probe"}
+	files := []string{"read_file", "list_dir", "search_text", "write_file", "edit_file"}
 	cases := []struct {
-		name      string
-		profile   Profile
-		toolchain *Toolchain
-		tools     *generatortools.Spec
-		omitted   bool
+		name        string
+		profile     Profile
+		toolchain   *Toolchain
+		tools       *generatortools.Spec
+		surface     string
+		autoApprove []string
 	}{
-		{"tools", liveToolProfile(), nil, quarkusTools(), true},
-		{"tools with a toolchain", liveToolProfile(), toolchainFixture(), quarkusTools(), false},
-		{"no tools", profileFixture(), nil, nil, false},
-		{"manifest tools without a tool profile", profileFixture(), nil, quarkusTools(), false},
-		{"tool profile without manifest tools", liveToolProfile(), nil, nil, false},
+		{"tools", liveToolProfile(), nil, quarkusTools(), "ci", append(slices.Clone(files), "mcp__ai-sdlc__build_test")},
+		{"tools with a toolchain", liveToolProfile(), toolchainFixture(), quarkusTools(), "ci-shell",
+			[]string{"read_file", "list_dir", "search_text", "write_file", "edit_file", ShellTool, "mcp__ai-sdlc__build_test"}},
+		{"no tools", profileFixture(), nil, nil, "", all},
+		{"manifest tools without a tool profile", profileFixture(), nil, quarkusTools(), "", all},
+		{"tool profile without manifest tools", liveToolProfile(), nil, nil, "", all},
 	}
 	for _, c := range cases {
-		if ShellOmitted(c.profile, c.toolchain, c.tools) != c.omitted {
-			t.Fatal("ShellOmitted", c.name)
+		if ToolSurface(c.profile, c.toolchain, c.tools) != c.surface || ShellOmitted(c.profile, c.toolchain, c.tools) != (c.surface == "ci") {
+			t.Fatal("surface", c.name)
 		}
 		cfg := permissionsOf(t, SCCToolConfiguration(c.profile, c.toolchain, c.tools))
-		if slices.Contains(cfg.Permissions.AutoApprove, ShellTool) == c.omitted {
-			t.Fatal("run_shell auto-approval", c.name, cfg.Permissions.AutoApprove)
+		if !slices.Equal(cfg.Permissions.AutoApprove, c.autoApprove) {
+			t.Fatal("auto-approved tools", c.name, cfg.Permissions.AutoApprove)
 		}
-		if c.omitted != slices.Equal(cfg.Permissions.DenyCommands, []string{"*"}) || (!c.omitted && cfg.Permissions.DenyCommands != nil) {
+		if (c.surface == "ci") != slices.Equal(cfg.Permissions.DenyCommands, []string{"*"}) || (c.surface != "ci" && cfg.Permissions.DenyCommands != nil) {
 			t.Fatal("run_shell commands", c.name, cfg.Permissions.DenyCommands)
 		}
-		if c.omitted {
-			// Read, edit and the CI tools stay.
-			for _, kept := range []string{"read_file", "edit_file", "write_file", "list_dir", "search_text", "mcp__ai-sdlc__build_test"} {
-				if !slices.Contains(cfg.Permissions.AutoApprove, kept) {
-					t.Fatal("tool dropped", kept)
-				}
+		for _, name := range c.autoApprove {
+			if c.surface != "" && !modelmailbox.SurfaceAllows(c.surface, name) {
+				t.Fatal("configuration lists a tool the mailbox withholds", c.name, name)
 			}
 		}
 
@@ -78,13 +80,17 @@ func TestRunShellIsAbsentOnlyWhenCIToolsReplaceIt(t *testing.T) {
 			t.Fatal(c.name, err)
 		}
 		pod, _ := json.Marshal(c2.workload.Pod)
-		if strings.Contains(string(pod), "--omit-shell-tool") != c.omitted {
-			t.Fatal("mailbox shell omission", c.name)
+		if strings.Contains(string(pod), "--tool-surface") != (c.surface != "") ||
+			(c.surface != "" && !strings.Contains(string(pod), `"--tool-surface","`+c.surface+`"`)) {
+			t.Fatal("mailbox tool surface", c.name)
 		}
 		scc := c2.workload.ConfigMap["data"].(map[string]any)["scc-config.json"].(string)
-		if slices.Contains(permissionsOf(t, []byte(scc)).Permissions.AutoApprove, ShellTool) == c.omitted {
+		if !slices.Equal(permissionsOf(t, []byte(scc)).Permissions.AutoApprove, c.autoApprove) {
 			t.Fatal("projected configuration", c.name)
 		}
+	}
+	if modelmailbox.GeneratorToolServer != ToolServerName || ShellTool != "run_shell" {
+		t.Fatal("the mailbox surface names another tool server")
 	}
 	// The reviewer is unchanged: no run_shell and every command denied.
 	review := profileFixture()
@@ -100,13 +106,13 @@ func TestToolPromptStatesTheShellFreeSurface(t *testing.T) {
 	a := assignmentFixture(time.Now())
 	a.Workspace, a.Tools = WorkspaceOfflineTests, quarkusTools()
 	prompt := BuildToolPrompt(a, "policy", liveToolProfile())
-	mustContain(t, prompt, "There is no shell in this generation (no run_shell): build and test only\nwith the CI tools")
+	mustContain(t, prompt, "there is no shell (run_shell), git or\nother tool. Build and test only with the CI tools.")
 	a.Toolchain = toolchainFixture()
 	prompt = BuildToolPrompt(a, "policy", liveToolProfile())
 	mustContain(t, prompt, "repository's test command with run_shell from")
-	mustNotContain(t, prompt, "There is no shell")
+	mustNotContain(t, prompt, "there is no shell")
 	a.Toolchain, a.Tools = nil, nil
-	mustNotContain(t, BuildToolPrompt(a, "policy", liveToolProfile()), "There is no shell", "CI tools")
+	mustNotContain(t, BuildToolPrompt(a, "policy", liveToolProfile()), "there is no shell", "CI tools")
 }
 
 func packFixture() *contextpack.Pack {

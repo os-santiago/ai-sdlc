@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -34,7 +35,7 @@ func newPreparationFixture(t *testing.T, configure ...func(*fixture)) *preparati
 	if f.profileModel != "" {
 		model = f.profileModel
 	}
-	profile, _ := json.Marshal(executor.Profile{Version: executor.ProfileVersion, Model: model, MaxSteps: 4, MaxSeconds: seconds, MaxTokens: 1024, MaxRepairs: f.maxRepairs, ADevSHA256: workspacebundle.Digest(adev)})
+	profile, _ := json.Marshal(executor.Profile{Version: executor.ProfileVersion, Model: model, MaxSteps: 4, MaxSeconds: seconds, MaxTokens: 1024, MaxRepairs: f.maxRepairs, ADevSHA256: workspacebundle.Digest(adev), Tools: f.profileTools})
 	f.command.ProfileSHA256 = workspacebundle.Digest(profile)
 	if _, err := f.accept(f.envelope(t, f.command)); err != nil {
 		t.Fatal(err)
@@ -48,6 +49,9 @@ func newPreparationFixture(t *testing.T, configure ...func(*fixture)) *preparati
 func (f *preparationFixture) load(context.Context) (PreparationInputs, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.manifest != nil {
+		project.SetInstalled(f.manifest)
+	}
 	return copyInputs(f.inputs), nil
 }
 func (f *preparationFixture) source(ctx context.Context, repository, sha string) (workspacebundle.Bundle, error) {

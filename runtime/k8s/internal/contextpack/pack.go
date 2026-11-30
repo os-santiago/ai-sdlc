@@ -7,12 +7,15 @@
 // name it contains is only compared, as a string, against the paths of the
 // verified bundle, and only files the reviewed publication scope allows, that
 // the generator's own deny rules would let it read, and that are UTF-8 text
-// are eligible. No model output takes part. The same issue and bundle always
+// are eligible. No model output chooses files; for a repair, file contents
+// can be the previous candidate's, written by a model, and the prompt fences
+// them as untrusted data. The same issue and bundle always
 // give the same pack, so it is bound by the digest of the assignment that
 // carries it.
 package contextpack
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path"
@@ -131,9 +134,19 @@ func (p Pack) Valid() error {
 }
 
 // Build selects the pack for an issue from the verified bundle, within the
-// scope of the reviewed manifest. It returns nil when nothing matches.
-func Build(issue Issue, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
-	s := newSelector(bundle, m)
+// scope of the reviewed manifest. It returns nil when nothing matches, and
+// ctx's error when ctx ends first. Its work is bounded by the bundle's own
+// bounds: indexes are built once, and every name is looked up in them.
+func Build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
+	p := build(ctx, issue, bundle, m)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
+	s := newSelector(ctx, bundle, m)
 	text := issue.Title + "\n" + issue.Body + "\n" + strings.Join(issue.AcceptanceCriteria, "\n")
 	paths, idents, modules := names(text)
 
@@ -202,17 +215,24 @@ func Build(issue Issue, bundle workspacebundle.Bundle, m project.Manifest) *Pack
 type pick struct{ path, reason string }
 
 type selector struct {
+	ctx      context.Context
 	files    map[string][]byte
 	paths    []string // eligible files, sorted
 	stems    map[string][]string
-	all      map[string]bool // every bundle path, eligible or not
+	bases    map[string][]string // eligible files by file name, sorted
+	moduleIn map[string]string   // moduleOf by directory
+	all      map[string]bool     // every bundle path, eligible or not
 	manifest project.Manifest
 	modules  []string // manifest Maven modules, longest first
 }
 
-func newSelector(bundle workspacebundle.Bundle, m project.Manifest) *selector {
-	s := &selector{files: map[string][]byte{}, stems: map[string][]string{}, all: map[string]bool{}, manifest: m}
+func newSelector(ctx context.Context, bundle workspacebundle.Bundle, m project.Manifest) *selector {
+	s := &selector{ctx: ctx, files: map[string][]byte{}, stems: map[string][]string{}, bases: map[string][]string{}, moduleIn: map[string]string{},
+		all: map[string]bool{}, manifest: m}
 	for _, f := range bundle.Files {
+		if ctx.Err() != nil {
+			return s
+		}
 		s.all[f.Path] = true
 		if !s.eligible(f.Path, f.Data) {
 			continue
@@ -222,8 +242,9 @@ func newSelector(bundle workspacebundle.Bundle, m project.Manifest) *selector {
 	}
 	slices.Sort(s.paths)
 	for _, p := range s.paths {
-		stem := stemOf(path.Base(p))
-		s.stems[stem] = append(s.stems[stem], p)
+		base := path.Base(p)
+		s.stems[stemOf(base)] = append(s.stems[stemOf(base)], p)
+		s.bases[base] = append(s.bases[base], p)
 	}
 	if m.Tekton != nil {
 		for module := range m.Tekton.Modules {
@@ -266,7 +287,7 @@ func (s *selector) byPath(name string) []string {
 		found = append(found, name)
 	}
 	suffix := "/" + name
-	for _, p := range s.paths {
+	for _, p := range s.bases[path.Base(name)] {
 		if len(found) >= maxMatchesPerName {
 			break
 		}
@@ -315,6 +336,9 @@ func (s *selector) bySymbol(symbols []string) []string {
 	found := make([][]string, len(symbols))
 	scanned := 0
 	for _, p := range s.paths {
+		if s.ctx.Err() != nil {
+			break
+		}
 		data := s.files[p]
 		if !sourceExtensions[path.Ext(p)] || s.isTest(p) || len(data) > maxScanFileBytes {
 			continue
@@ -413,14 +437,25 @@ func (s *selector) nearbyTests(file string) []string {
 var buildFiles = []string{"pom.xml", "build.gradle", "build.gradle.kts", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "setup.py"}
 
 // moduleOf is the longest manifest Maven module containing the file, else the
-// nearest directory with a build file ("." for the root), else "".
+// nearest directory with a build file ("." for the root), else "". It is
+// cached by directory.
 func (s *selector) moduleOf(file string) string {
+	dir := path.Dir(file)
+	if module, ok := s.moduleIn[dir]; ok {
+		return module
+	}
+	module := s.findModule(dir)
+	s.moduleIn[dir] = module
+	return module
+}
+
+func (s *selector) findModule(dir string) string {
 	for _, m := range s.modules {
-		if m == "." || strings.HasPrefix(file, m+"/") {
+		if m == "." || strings.HasPrefix(dir+"/", m+"/") {
 			return m
 		}
 	}
-	for dir := path.Dir(file); ; dir = path.Dir(dir) {
+	for ; ; dir = path.Dir(dir) {
 		for _, b := range buildFiles {
 			candidate := b
 			if dir != "." {
@@ -515,6 +550,9 @@ func (s *selector) fit(picked []pick, modules []string) *Pack {
 func (s *selector) moduleTests(dir string) []string {
 	var tests []string
 	for _, p := range s.paths {
+		if s.ctx.Err() != nil {
+			return nil
+		}
 		if (dir == "." || strings.HasPrefix(p, dir+"/")) && s.isTest(p) && s.moduleOf(p) == dir {
 			tests = append(tests, p)
 		}

@@ -42,8 +42,8 @@ type Server struct {
 	tools        *ToolLimits
 	toolActive   chan struct{}
 	toolSequence uint64 // accessed only while holding toolActive
-	// omitShell removes the shell tool from each chat request (OmitShellTool).
-	omitShell bool
+	// surface, when set, restricts each chat request's tools (RestrictTools).
+	surface string
 }
 
 // ToolLimits bounds the generator tool route: how many calls the attempt may
@@ -151,17 +151,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 413, "request_too_large")
 		return
 	}
-	if s.omitShell {
-		// Before validation and the request digest: the published request is
-		// exactly what the model is offered.
-		narrowed, err := withoutTool(body, ShellToolName)
-		if err != nil {
-			log.Print("model request with an omitted tool rejected")
-			failure(w, 400, "omitted_tool")
-			return
-		}
-		body = narrowed
-	}
 	if s.limits != nil && s.limits.Validate(body) != nil {
 		log.Print("reviewed model request rejected")
 		failure(w, 400, "reviewed_profile_rejected")
@@ -170,6 +159,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ValidateRequest(body) != nil {
 		failure(w, 400, "invalid_chat_request")
 		return
+	}
+	if s.surface != "" {
+		// After validation, before the digest: the published request is
+		// exactly what the model is offered.
+		restricted, err := restrictTools(body, s.surface)
+		if err != nil {
+			log.Print("model request with a withheld tool rejected")
+			failure(w, 400, "withheld_tool")
+			return
+		}
+		body = restricted
 	}
 	s.sequence++
 	request := Envelope{Version: Version, Kind: "request", Attempt: s.id.Attempt, PodUID: s.id.PodUID, Sequence: s.sequence, RequestSHA256: Digest(body), Payload: body, ExpiresAt: time.Now().Add(s.wait).UnixMilli()}

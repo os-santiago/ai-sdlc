@@ -281,13 +281,12 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 			return Prepared{}, ErrAuthority
 		}
 	}
-	assignment.TreeSHA256, err = bundle.TreeDigest()
-	if err != nil || (c.Repair != nil && assignment.TreeSHA256 != c.Repair.ParentTreeSHA256) ||
+	if err = bindWorkspace(ctx, &assignment, bundle, in.Policy.ProjectSHA256); err != nil {
+		return Prepared{}, err
+	}
+	if (c.Repair != nil && assignment.TreeSHA256 != c.Repair.ParentTreeSHA256) ||
 		(c.ExternalReview != nil && assignment.TreeSHA256 != c.ExternalReview.StartTreeSHA256) {
 		return Prepared{}, ErrAuthority
-	}
-	if err = addContextPack(&assignment, bundle, in.Policy.ProjectSHA256); err != nil {
-		return Prepared{}, err
 	}
 	raw, err := json.Marshal(assignment)
 	if err != nil {
@@ -324,18 +323,32 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 	return nil
 }
 
+// bindWorkspace sets the assignment's tree digest and its context pack from
+// one bundle, the tree the generator receives: after a repair's or an external
+// review round's delta, whose tree prepare then checks against the parent.
+// Building both in one call keeps the pack from describing another tree.
+func bindWorkspace(ctx context.Context, a *executor.Assignment, bundle workspacebundle.Bundle, projectSHA256 string) error {
+	tree, err := bundle.TreeDigest()
+	if err != nil {
+		return ErrAuthority
+	}
+	a.TreeSHA256 = tree
+	return addContextPack(ctx, a, bundle, projectSHA256)
+}
+
 // addContextPack adds the bounded repository context (contextpack) to a
-// generation that is offered the manifest's CI tools, and therefore no shell
-// (executor.ShellOmitted, or a toolchain run with run_shell): the pack takes
+// generation that is offered the manifest's CI tools, and so a restricted
+// tool surface (executor.ToolSurface): the pack takes
 // the place of the exploration those generations spend most of their model
 // calls on. It runs here, in the controller, because the verified workspace
 // bundle (after any repair delta, so the tree the generator receives) is
 // already in memory: it needs no network, Pod or new trust boundary, and
 // it selects files only by matching issue names against bundle paths within
-// the manifest's publication scope, never by model output. The manifest is
+// the manifest's publication scope, never by model output (a repair's file
+// contents can be model-written; they stay fenced untrusted data). The manifest is
 // the one the authorizing policy binds; a concurrent reload refuses at
 // "manifest". Generations without tools keep their original assignment.
-func addContextPack(a *executor.Assignment, bundle workspacebundle.Bundle, projectSHA256 string) error {
+func addContextPack(ctx context.Context, a *executor.Assignment, bundle workspacebundle.Bundle, projectSHA256 string) error {
 	if a.Tools == nil {
 		return nil
 	}
@@ -343,7 +356,11 @@ func addContextPack(a *executor.Assignment, bundle workspacebundle.Bundle, proje
 	if !ok {
 		return authorityStop("manifest")
 	}
-	a.ContextPack = contextpack.Build(contextpack.Issue{Title: a.Title, Body: a.Body, AcceptanceCriteria: a.AcceptanceCriteria}, bundle, m)
+	pack, err := contextpack.Build(ctx, contextpack.Issue{Title: a.Title, Body: a.Body, AcceptanceCriteria: a.AcceptanceCriteria}, bundle, m)
+	if err != nil {
+		return ErrAuthority
+	}
+	a.ContextPack = pack
 	return nil
 }
 

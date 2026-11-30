@@ -2,6 +2,8 @@ package executor
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,8 +34,38 @@ func surfaceCases() map[string]func(*Assignment, *Profile) {
 	}
 }
 
+// withoutGitDeny is an SCC configuration without gitDenyPaths, the one
+// deliberate change every generation's configuration (and so its workload's
+// ConfigMap) received; it fails when a generation's configuration lacks them.
+func withoutGitDeny(t *testing.T, raw string, generation bool) string {
+	t.Helper()
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.UseNumber()
+	var config map[string]any
+	if d.Decode(&config) != nil {
+		t.Fatal("configuration")
+	}
+	permissions := config["permissions"].(map[string]any)
+	var kept []any
+	found := 0
+	for _, path := range permissions["denyPaths"].([]any) {
+		if slices.Contains(gitDenyPaths, path.(string)) {
+			found++
+			continue
+		}
+		kept = append(kept, path)
+	}
+	if found != len(gitDenyPaths)*map[bool]int{true: 1, false: 0}[generation] {
+		t.Fatal("Git metadata deny paths", generation, found)
+	}
+	permissions["denyPaths"] = kept
+	out, _ := json.Marshal(config)
+	return string(out)
+}
+
 // surfaceDigests are the digests of the assignment, the launch prompt, the
-// SCC configuration and the compiled workload of a case.
+// SCC configuration and the compiled workload of a case, with the Git
+// metadata deny paths reverted (withoutGitDeny).
 func surfaceDigests(t *testing.T, edit func(*Assignment, *Profile)) [4]string {
 	t.Helper()
 	now := time.UnixMilli(1_800_000_000_000)
@@ -49,15 +81,23 @@ func surfaceDigests(t *testing.T, edit func(*Assignment, *Profile)) [4]string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	generation := p.Version == ProfileVersion
+	data := c.workload.ConfigMap["data"].(map[string]any)
+	data["scc-config.json"] = withoutGitDeny(t, data["scc-config.json"].(string), generation)
 	workload, _ := json.Marshal(c.workload)
+	config := withoutGitDeny(t, string(SCCToolConfiguration(p, a.Toolchain, a.Tools)), generation)
 	return [4]string{workspacebundle.Digest(c.assignment), workspacebundle.Digest([]byte(launchPrompt(a, "reviewed policy", p))),
-		workspacebundle.Digest(SCCToolConfiguration(p, a.Toolchain, a.Tools)), workspacebundle.Digest(workload)}
+		workspacebundle.Digest([]byte(config)), workspacebundle.Digest(workload)}
 }
 
 // The digests were computed by these fixtures on main (ab6f112) before the
-// context pack and the shell-free surface existed: every generation without
-// tools, a review, and a tool generation with a toolchain keep their
-// assignment, prompt, SCC configuration and workload byte for byte.
+// context pack and the restricted tool surface existed. Every generation
+// without tools and a review keep their assignment, prompt, SCC configuration
+// and workload byte for byte, apart from the Git metadata deny paths every
+// generation's SCC configuration deliberately gained. A tool generation with a
+// toolchain keeps its assignment and prompt; its configuration and workload
+// deliberately changed with its restricted tool surface (ci-shell), which
+// TestToolSurfaceIsRestrictedOnlyWithCITools checks.
 func TestSurfacesWithoutShellOmissionOrPackAreByteIdenticalToMain(t *testing.T) {
 	golden := map[string][4]string{
 		"plain":                 {"e71327394b141c496120a76836a4f3de9c4f7c412538eece1414b7e8e9c5c510", "4e1c30485a93c60742712fe373483a894b3037dc5dad182c9af4f36f42f39d91", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "bc3b52598234420c3f156b424cd315230959420f6a74d5a11a27aa58848d6694"},
@@ -72,7 +112,11 @@ func TestSurfacesWithoutShellOmissionOrPackAreByteIdenticalToMain(t *testing.T) 
 		t.Fatal("every case needs its digests")
 	}
 	for name, edit := range cases {
-		if got := surfaceDigests(t, edit); got != golden[name] {
+		got, want := surfaceDigests(t, edit), golden[name]
+		if name == "tools-toolchain" {
+			got, want = [4]string{got[0], got[1]}, [4]string{want[0], want[1]}
+		}
+		if got != want {
 			t.Errorf("%s changed: %q", name, got)
 		}
 	}

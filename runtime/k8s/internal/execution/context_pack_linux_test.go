@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -51,7 +52,7 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Tools = toolsForProfile(profileRaw, profileDigest, a.Tools)
-	if err := addContextPack(&a, quarkusWorkspace(), policy.ProjectSHA256); err != nil {
+	if err := addContextPack(context.Background(), &a, quarkusWorkspace(), policy.ProjectSHA256); err != nil {
 		t.Fatal(err)
 	}
 	if a.ContextPack == nil {
@@ -79,7 +80,7 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 	}
 	pod, _ := json.Marshal(w.Pod)
 	scc := w.ConfigMap["data"].(map[string]any)["scc-config.json"].(string)
-	if !strings.Contains(string(pod), `"--omit-shell-tool"`) || strings.Contains(scc, `"run_shell",`) || !strings.Contains(scc, `"denyCommands":["*"]`) {
+	if !strings.Contains(string(pod), `"--tool-surface","ci"`) || strings.Contains(scc, `"run_shell",`) || !strings.Contains(scc, `"denyCommands":["*"]`) {
 		t.Fatal("the installed tool generation offers a shell", scc)
 	}
 
@@ -90,7 +91,7 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 	}
 	plain.Tools = nil
 	before, _ := json.Marshal(plain)
-	if err := addContextPack(&plain, quarkusWorkspace(), policy.ProjectSHA256); err != nil {
+	if err := addContextPack(context.Background(), &plain, quarkusWorkspace(), policy.ProjectSHA256); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := json.Marshal(plain); string(after) != string(before) || strings.Contains(string(after), "contextPack") {
@@ -101,9 +102,85 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 	project.SetInstalled(nil)
 	stopped := assignment()
 	stopped.Tools = a.Tools
-	err = addContextPack(&stopped, quarkusWorkspace(), policy.ProjectSHA256)
+	err = addContextPack(context.Background(), &stopped, quarkusWorkspace(), policy.ProjectSHA256)
 	var named interface{ AuthorityStep() string }
 	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "manifest" || stopped.ContextPack != nil {
 		t.Fatal("a pack without the bound manifest", err)
+	}
+}
+
+// packManifestFixture binds a manifest with Maven modules and a build_test
+// tool to the fixture's policy, and gives the preparation profile a tool
+// budget, so prepare offers generator tools.
+func packManifestFixture(t *testing.T) func(*fixture) {
+	return func(f *fixture) {
+		m := project.Manifest{Version: project.ManifestVersion, Repository: f.Material.Policy.Repository, BaseBranch: "main",
+			Publication: project.Publication{Allow: []string{"src/**"}, MaxChangedFiles: 8, MaxChangedBytes: 65536, MaxFileBytes: 32768},
+			Tekton: &project.Tekton{Modules: map[string]project.TektonModule{"src": {Services: []string{}}},
+				Tools: []project.TektonTool{{Name: "build_test", Pipeline: "maven-build-test"}}}}
+		f.manifest = &m
+		t.Cleanup(func() { project.SetInstalled(nil) })
+		f.Material.Policy.ProjectSHA256 = m.Digest()
+		f.command.AuthorityRevision = f.Material.Policy.Revision()
+		f.seedReadiness(t)
+		f.profileSeconds = 600
+		f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}
+		f.sourceOverride = &workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: f.command.SourceSHA, Files: []workspacebundle.File{
+			{Path: "src/pom.xml", Mode: 0644, Data: []byte("<project/>\n")},
+			{Path: "src/main/java/Document.java", Mode: 0644, Data: []byte("class Document {}\n")},
+			{Path: "src/test/java/DocumentTest.java", Mode: 0644, Data: []byte("class DocumentTest {}\n")},
+			{Path: "README.md", Mode: 0644, Data: []byte("Document outside the publication scope\n")},
+		}}
+	}
+}
+
+// prepare itself adds the pack to the assignment it persists, from the
+// verified source, for a generation offered tools.
+func TestPreparationAddsTheContextPack(t *testing.T) {
+	f := newPreparationFixture(t, packManifestFixture(t))
+	p, err := prepare(context.Background(), f.db, f.load, f.claim, f.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := p.Assignment()
+	a, err := executor.ParseAssignment(raw, workspacebundle.Digest(raw), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Tools == nil || a.ContextPack == nil {
+		t.Fatal("prepared tool generation without a pack", a.Tools)
+	}
+	var packed []string
+	for _, f := range a.ContextPack.Files {
+		packed = append(packed, f.Reason+":"+f.Path)
+	}
+	if !slices.Equal(packed, []string{"symbol:src/main/java/Document.java", "test:src/test/java/DocumentTest.java"}) {
+		t.Fatalf("pack %q", packed)
+	}
+}
+
+// The pack and the tree digest come from the same bundle: a delta applied to
+// the source (a repair) is what the pack describes, and the digest prepare
+// checks against the repair's parent tree is that bundle's.
+func TestBindWorkspacePacksTheTreeItBinds(t *testing.T) {
+	_, profileRaw, _, policy := installedGeneratorTools(t)
+	digest := workspacebundle.Digest(profileRaw)
+	a := executor.Assignment{Repository: policy.Repository, Title: "VillainResource", Body: "x", AcceptanceCriteria: []string{"x"}, ProfileSHA256: digest}
+	if err := addRepositoryContext(&a, policy.ProjectSHA256); err != nil {
+		t.Fatal(err)
+	}
+	a.Tools = toolsForProfile(profileRaw, digest, a.Tools)
+	repaired := quarkusWorkspace()
+	for i := range repaired.Files {
+		if strings.HasSuffix(repaired.Files[i].Path, "/VillainResource.java") {
+			repaired.Files[i].Data = []byte("class VillainResource { /* candidate */ }\n")
+		}
+	}
+	if err := bindWorkspace(context.Background(), &a, repaired, policy.ProjectSHA256); err != nil {
+		t.Fatal(err)
+	}
+	tree, _ := repaired.TreeDigest()
+	if a.TreeSHA256 != tree || a.ContextPack == nil || a.ContextPack.Files[0].Content != "class VillainResource { /* candidate */ }\n" {
+		t.Fatal("pack and tree from different bundles", a.TreeSHA256 == tree, a.ContextPack)
 	}
 }

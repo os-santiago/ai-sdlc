@@ -1,6 +1,7 @@
 package contextpack
 
 import (
+	"context"
 	"encoding/json"
 	"math/rand"
 	"slices"
@@ -74,7 +75,7 @@ func TestBuildSelectsNamedFilesSymbolsTestsAndModules(t *testing.T) {
 		Body:               "See `rest-heroes/src/main/java/io/example/hero/HeroService.java` and io.example.hero.Hero.\nAlso computeVillainScore().",
 		AcceptanceCriteria: []string{"The rest-heroes module keeps its tests green"},
 	}
-	p := Build(issue, quarkusBundle(), quarkusManifest())
+	p := mustBuild(t, issue, quarkusBundle(), quarkusManifest())
 	if p == nil {
 		t.Fatal("no pack")
 	}
@@ -115,12 +116,12 @@ func quarkusFile(name string) string {
 // The same issue and bundle give the same bytes, whatever the bundle order.
 func TestBuildIsDeterministic(t *testing.T) {
 	issue := Issue{Title: "Fix HeroResource and computeVillainScore", Body: "rest-heroes/pom.xml and Hero.java", AcceptanceCriteria: []string{"done"}}
-	first, _ := json.Marshal(Build(issue, quarkusBundle(), quarkusManifest()))
+	first, _ := json.Marshal(mustBuild(t, issue, quarkusBundle(), quarkusManifest()))
 	r := rand.New(rand.NewSource(7))
 	for range 20 {
 		b := quarkusBundle()
 		r.Shuffle(len(b.Files), func(i, j int) { b.Files[i], b.Files[j] = b.Files[j], b.Files[i] })
-		again, _ := json.Marshal(Build(issue, b, quarkusManifest()))
+		again, _ := json.Marshal(mustBuild(t, issue, b, quarkusManifest()))
 		if string(again) != string(first) {
 			t.Fatalf("non-deterministic pack:\n%s\n%s", first, again)
 		}
@@ -136,12 +137,12 @@ func TestUntrustedIssueCannotSelectForbiddenFiles(t *testing.T) {
 		"C:\\Windows\\win.ini", "file:///etc/passwd"}
 	for _, name := range names {
 		issue := Issue{Title: "Look at " + name, Body: "Please read " + name + " now.", AcceptanceCriteria: []string{name}}
-		if p := Build(issue, quarkusBundle(), quarkusManifest()); p != nil {
+		if p := mustBuild(t, issue, quarkusBundle(), quarkusManifest()); p != nil {
 			t.Fatalf("%q selected %q", name, paths(p))
 		}
 	}
 	// Without a manifest (no publication scope) nothing is eligible.
-	if p := Build(Issue{Title: "HeroResource", Body: "HeroResource.java"}, quarkusBundle(), project.Manifest{}); p != nil {
+	if p := mustBuild(t, Issue{Title: "HeroResource", Body: "HeroResource.java"}, quarkusBundle(), project.Manifest{}); p != nil {
 		t.Fatal("pack without a publication scope", paths(p))
 	}
 }
@@ -154,11 +155,11 @@ func TestEveryPackedFileIsEligible(t *testing.T) {
 	for _, f := range b.Files {
 		text.WriteString(f.Path + " " + stemOf(f.Path[strings.LastIndexByte(f.Path, '/')+1:]) + "\n")
 	}
-	p := Build(Issue{Title: "everything", Body: text.String()}, b, m)
+	p := mustBuild(t, Issue{Title: "everything", Body: text.String()}, b, m)
 	if p == nil {
 		t.Fatal("no pack")
 	}
-	s := newSelector(b, m)
+	s := newSelector(context.Background(), b, m)
 	for _, f := range p.Files {
 		if _, ok := s.files[f.Path]; !ok || !m.Publication.Allows(f.Path) || deniedPath(f.Path) {
 			t.Fatal("ineligible file packed", f.Path)
@@ -182,7 +183,7 @@ func TestBuildIsBounded(t *testing.T) {
 	}
 	b.Files = append(b.Files, workspacebundle.File{Path: "pom.xml", Mode: 0644, Data: []byte("<project/>\n")})
 	m := project.Manifest{Publication: project.Publication{Allow: []string{"**"}}}
-	p := Build(Issue{Title: "big", Body: body.String()}, b, m)
+	p := mustBuild(t, Issue{Title: "big", Body: body.String()}, b, m)
 	if p == nil {
 		t.Fatal("no pack")
 	}
@@ -202,7 +203,7 @@ func TestBuildIsBounded(t *testing.T) {
 
 // Nothing named, nothing packed: the assignment then has no pack at all.
 func TestBuildWithoutMatchesIsNil(t *testing.T) {
-	if p := Build(Issue{Title: "Improve the documentation", Body: "Make it clearer for new readers.", AcceptanceCriteria: []string{"Readers understand it"}}, quarkusBundle(), quarkusManifest()); p != nil {
+	if p := mustBuild(t, Issue{Title: "Improve the documentation", Body: "Make it clearer for new readers.", AcceptanceCriteria: []string{"Readers understand it"}}, quarkusBundle(), quarkusManifest()); p != nil {
 		t.Fatal("pack without names", paths(p))
 	}
 }
@@ -265,4 +266,13 @@ func TestNamesNeverResolvePaths(t *testing.T) {
 	if !slices.Equal(idents, []string{"HeroResource", "findRandomHero", "Hero"}) || !slices.Contains(modules, "rest-heroes") {
 		t.Fatal("names", p, idents, modules)
 	}
+}
+
+func mustBuild(t *testing.T, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
+	t.Helper()
+	p, err := Build(context.Background(), issue, bundle, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

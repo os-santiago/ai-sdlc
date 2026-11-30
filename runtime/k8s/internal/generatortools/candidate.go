@@ -23,13 +23,17 @@ const MaxDiffBytes = 768 * 1024
 // GitCandidate returns a Candidate that diffs the working tree, including new
 // files, against the baseline commit. It stages into a private index file so
 // the generator's own index is untouched, and refuses a diff over the bound.
-func GitCandidate(gitPath, repository, scratch string) Candidate {
+// gitDir is the generation's Git directory: Git never discovers one from the
+// repository, so a .git file or directory the generator planted there (which
+// could name a configuration with a clean filter or other program) is ignored.
+func GitCandidate(gitPath, gitDir, repository, scratch string) Candidate {
 	return func(ctx context.Context) (string, error) {
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		index := filepath.Join(scratch, "ai-sdlc-tool-index")
 		defer os.Remove(index)
-		env := append(os.Environ(), "GIT_INDEX_FILE="+index, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+		env := append(os.Environ(), "GIT_INDEX_FILE="+index, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
+			"GIT_DIR="+gitDir, "GIT_WORK_TREE="+repository)
 		git := func(args ...string) ([]byte, error) {
 			command := exec.CommandContext(ctx, gitPath, append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
 				"-c", "core.quotePath=false"}, args...)...)

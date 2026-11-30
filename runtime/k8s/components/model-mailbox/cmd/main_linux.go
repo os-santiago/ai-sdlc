@@ -33,7 +33,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	waitSeconds := flags.Int("wait-seconds", 60, "reviewed per-call window from the profile")
 	toolCalls := flags.Int("tool-calls", 0, "generator tool calls allowed in this attempt (0: route off)")
 	toolWait := flags.Int("tool-wait-seconds", 0, "window for one generator tool call")
-	omitShell := flags.Bool("omit-shell-tool", false, "remove the shell tool from model requests (requires the tool route)")
+	surface := flags.String("tool-surface", "", "offer the model only this generator tool surface: ci or ci-shell (requires the tool route)")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return errors.New("invalid mailbox arguments")
 	}
@@ -41,7 +41,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return errors.New("invalid mailbox call window")
 	}
 	wait := time.Duration(*waitSeconds) * time.Second
-	if (*toolCalls == 0) != (*toolWait == 0) || (mode != "serve" && *toolCalls != 0) || (*omitShell && *toolCalls == 0) {
+	if (*toolCalls == 0) != (*toolWait == 0) || (mode != "serve" && *toolCalls != 0) || (*surface != "" && *toolCalls == 0) {
 		return errors.New("invalid mailbox tool limits")
 	}
 	if (mode != "serve" && (*model != "" || *maxTokens != 0)) || ((*model == "") != (*maxTokens == 0)) {
@@ -69,23 +69,9 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	defer store.Close()
 	switch mode {
 	case "serve":
-		var server *modelmailbox.Server
-		var err error
-		if *model != "" {
-			server, err = modelmailbox.NewRestrictedServer(store, id, wait, modelmailbox.RequestLimits{Model: *model, MaxTokens: *maxTokens})
-		} else {
-			server, err = modelmailbox.NewServer(store, id, wait)
-		}
+		server, err := serveServer(store, id, wait, serveOptions{model: *model, maxTokens: *maxTokens, toolCalls: *toolCalls, toolWait: *toolWait, surface: *surface})
 		if err != nil {
 			return err
-		}
-		if *toolCalls != 0 {
-			if err := server.EnableTools(modelmailbox.ToolLimits{MaxCalls: *toolCalls, Wait: time.Duration(*toolWait) * time.Second}); err != nil {
-				return err
-			}
-		}
-		if *omitShell {
-			server.OmitShellTool()
 		}
 		return server.Listen(ctx)
 	case "read":
@@ -167,4 +153,37 @@ func bounded(ctx context.Context, invoke func() error) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// serveOptions are the serve mode's validated request, tool and surface flags.
+type serveOptions struct {
+	model                          string
+	maxTokens, toolCalls, toolWait int
+	surface                        string
+}
+
+// serveServer builds the serving mailbox from its flags: the reviewed request
+// limits, the tool route and the tool surface.
+func serveServer(store *modelmailbox.Store, id modelmailbox.Identity, wait time.Duration, o serveOptions) (*modelmailbox.Server, error) {
+	var server *modelmailbox.Server
+	var err error
+	if o.model != "" {
+		server, err = modelmailbox.NewRestrictedServer(store, id, wait, modelmailbox.RequestLimits{Model: o.model, MaxTokens: o.maxTokens})
+	} else {
+		server, err = modelmailbox.NewServer(store, id, wait)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if o.toolCalls != 0 {
+		if err := server.EnableTools(modelmailbox.ToolLimits{MaxCalls: o.toolCalls, Wait: time.Duration(o.toolWait) * time.Second}); err != nil {
+			return nil, err
+		}
+	}
+	if o.surface != "" {
+		if err := server.RestrictTools(o.surface); err != nil {
+			return nil, err
+		}
+	}
+	return server, nil
 }

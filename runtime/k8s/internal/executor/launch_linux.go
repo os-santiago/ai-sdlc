@@ -16,6 +16,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/engine"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
 
 const InputDirectory = "/var/run/ai-sdlc/assignment"
@@ -45,32 +46,53 @@ func ToolsEnabled(p Profile, tools *generatortools.Spec) bool {
 
 // ShellOmitted reports a generation whose build and test run only through the
 // manifest's CI tools: tools are enabled and the repository has no generation
-// toolchain. Such a generation is not offered run_shell (SCCToolConfiguration,
-// the mailbox's --omit-shell-tool and the tool prompt). With a toolchain the
-// reviewed local test command stays the generator's check, and it runs with
-// run_shell (toolchainGuidance).
+// toolchain. Its tool surface (ToolSurface) has no run_shell, and SCC denies
+// every command. With a toolchain the reviewed local test command stays the
+// generator's check, and it runs with run_shell (toolchainGuidance).
 func ShellOmitted(p Profile, toolchain *Toolchain, tools *generatortools.Spec) bool {
 	return ToolsEnabled(p, tools) && toolchain == nil
 }
 
+// ToolSurface is the tool surface the mailbox restricts a generation's model
+// requests to (modelmailbox.RestrictTools): with generator tools, only the
+// file tools and the CI tools, plus run_shell with a toolchain; without tools
+// none ("", every tool SCC registers, as before).
+func ToolSurface(p Profile, toolchain *Toolchain, tools *generatortools.Spec) string {
+	switch {
+	case !ToolsEnabled(p, tools):
+		return ""
+	case toolchain != nil:
+		return modelmailbox.SurfaceCIShell
+	default:
+		return modelmailbox.SurfaceCI
+	}
+}
+
 // ShellTool is SCC's shell tool, which a ShellOmitted generation is not offered.
-const ShellTool = "run_shell"
+const ShellTool = modelmailbox.ShellToolName
+
+// gitDenyPaths keep SCC's file tools from reading or writing Git metadata
+// anywhere in the workspace (a planted .git file or directory could redirect
+// Git to an attacker's configuration). They are globs, so SCC does not turn
+// them into sandbox mount masks.
+var gitDenyPaths = []string{"**/.git", "**/.git/**"}
 
 // SCCToolConfiguration is SCCConfiguration with the manifest's generator
-// tools, offered only when ToolsEnabled. A ShellOmitted generation does not
-// auto-approve run_shell and denies every command it is given: SCC registers
-// its tools regardless of configuration, so the mailbox also removes the
-// tool's definition from each model request (modelmailbox), and a call the
-// model makes anyway is refused before it runs.
+// tools, offered only when ToolsEnabled. SCC runs unattended (-y), so its
+// autoApprove list does not limit what runs and it registers every tool
+// whatever this configuration says: the mailbox decides the tools the model is
+// offered (ToolSurface), and autoApprove lists the same tools only for
+// clarity. A ShellOmitted generation also denies every command it is given.
+// Every generation denies the file tools Git metadata (gitDenyPaths).
 func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatortools.Spec) []byte {
 	tools := []string{"read_file", "list_dir", "search_text", "memory_read", "write_file", "edit_file", ShellTool, "git", "memory_write", "code_query", "repo_probe"}
 	if p.Version == ReviewProfileVersion {
 		tools = []string{"read_file", "list_dir", "search_text", "code_query"}
 	}
-	omitShell := ShellOmitted(p, toolchain, toolSpec)
-	if omitShell {
-		tools = slices.DeleteFunc(tools, func(name string) bool { return name == ShellTool })
+	if surface := ToolSurface(p, toolchain, toolSpec); surface != "" {
+		tools = slices.DeleteFunc(tools, func(name string) bool { return !modelmailbox.SurfaceAllows(surface, name) })
 	}
+	omitShell := ShellOmitted(p, toolchain, toolSpec)
 	model := map[string]any{"provider": "openai-compatible", "baseUrl": "http://127.0.0.1:8091/v1", "apiKey": "offline-mailbox-placeholder", "model": p.Model, "temperature": 0.2, "maxTokens": p.MaxTokens, "stream": false}
 	if p.CallSeconds != 0 {
 		// SCC waits past the mailbox window so the bounded broker decides.
@@ -87,6 +109,10 @@ func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatorto
 	config := map[string]any{
 		"model":       model,
 		"permissions": map[string]any{"autoApprove": tools, "denyPaths": []string{".env", ".env.*", "**/*.key", "**/*.pem", "**/id_rsa*", "**/.ssh/*", "**/credentials*"}},
+	}
+	if p.Version == ProfileVersion {
+		permissions := config["permissions"].(map[string]any)
+		permissions["denyPaths"] = append(permissions["denyPaths"].([]string), gitDenyPaths...)
 	}
 	if enabled {
 		spec, _ := json.Marshal(toolSpec)
@@ -303,6 +329,9 @@ func launchEnvironment(p Profile, toolchain *Toolchain, stateDirectory string) [
 		"NODE_OPTIONS=--max-old-space-size=256", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
 		noBytecodeName + "=" + noBytecodeValue,
 	}
+	if p.Version == ProfileVersion {
+		env = append(env, GitEnvironment(WorkspaceDirectory)...)
+	}
 	if p.CallSeconds != 0 {
 		// The mailbox sends headers only with the completed answer.
 		env = append(env, "SC_PROVIDER_CONNECT_TIMEOUT_MS="+strconv.FormatInt(sccWaitMillis(p), 10))
@@ -314,6 +343,25 @@ func launchEnvironment(p Profile, toolchain *Toolchain, stateDirectory string) [
 		}
 	}
 	return env
+}
+
+// GitEnvironment pins Git for a generation whose workspace is workspace (the
+// repository and the separate Git directory InitializeBaseline created). SCC
+// runs git (its git tool, and its own status and diff checks) with its full
+// environment. GIT_DIR and GIT_WORK_TREE make Git ignore any .git file or
+// directory the generator plants in the repository, which could otherwise
+// redirect it to a configuration that runs a program. The GIT_CONFIG_*
+// entries override every configuration file: no hooks, no fsmonitor program
+// and no ssh command (false refuses). Reviews have no Git directory and keep
+// their environment.
+func GitEnvironment(workspace string) []string {
+	return []string{
+		"GIT_DIR=" + workspace + "/git", "GIT_WORK_TREE=" + workspace + "/repository",
+		"GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/dev/null",
+		"GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false",
+		"GIT_CONFIG_KEY_2=core.sshCommand", "GIT_CONFIG_VALUE_2=false",
+	}
 }
 
 // shadowedTools are the worker programs SCC, its tools and their shells
