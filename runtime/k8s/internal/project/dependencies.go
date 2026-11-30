@@ -63,7 +63,7 @@ var (
 // selection makes Maven read the model of every module in the reactor,
 // including the import BOMs of modules it never builds; offline, those are
 // missing and every run (the baseline too) fails before any test.
-var ErrReactorSelection = fmt.Errorf("%w: verification.command selects Maven reactor projects (-pl/--projects), "+
+var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis command selects Maven reactor projects (-pl/--projects), "+
 	"but the dependencies cache is filled per module, so offline Maven cannot read the other modules' import BOMs; "+
 	"run Maven on each module's POM instead, for example \"mvn -o -f <module>/pom.xml test\", or sh -c with one such command per module",
 	ErrManifest)
@@ -71,14 +71,17 @@ var ErrReactorSelection = fmt.Errorf("%w: verification.command selects Maven rea
 // mavenPrograms are the Maven launchers a command may name, by base name.
 var mavenPrograms = map[string]bool{"mvn": true, "mvnw": true, "mvnd": true, "mvn.cmd": true, "mvnw.cmd": true}
 
-// selectsReactorProjects reports whether the verification command runs Maven
-// with a reactor selection: a -pl/--projects option in its arguments, in a
-// shell script it passes (sh -c '... mvn -pl a ...'), or in MAVEN_ARGS, which
-// Maven 3.9 prepends to its arguments. It is deliberately conservative: a
-// command that names a Maven launcher anywhere and a selection option
-// anywhere is refused, because the per-module form is always available.
-// .mvn/maven.config, a dependency key file, is checked by the cache
-// installer, which reads the base revision.
+// selectsReactorProjects reports whether the verification or analysis
+// commands run Maven with a reactor selection: a -pl/--projects option in
+// their arguments, in a shell script they pass (sh -c '... mvn -pl a ...'),
+// in a MAVEN_ARGS=... assignment they make (env MAVEN_ARGS=-pl a mvn ...), or
+// in the manifest's MAVEN_ARGS, which Maven 3.9 prepends to its arguments.
+// It is deliberately conservative: a command that names a Maven launcher
+// anywhere and a selection option anywhere is refused (even "echo mvn -pl"),
+// because the per-module form is always available and a missed selection
+// only shows up as a verifier that always fails. .mvn/maven.config, a
+// dependency key file, is checked by the cache installer, which reads the
+// base revision.
 func selectsReactorProjects(v Verification) bool {
 	maven, selection := false, false
 	scan := func(text string) {
@@ -87,8 +90,14 @@ func selectsReactorProjects(v Verification) bool {
 			selection = selection || reactorSelection(token)
 		}
 	}
-	for _, arg := range v.Command {
-		scan(arg)
+	commands := [][]string{v.Command}
+	if v.Analysis != nil {
+		commands = append(commands, v.Analysis.Commands...)
+	}
+	for _, command := range commands {
+		for _, arg := range command {
+			scan(arg)
+		}
 	}
 	if maven {
 		scan(v.Env["MAVEN_ARGS"])
@@ -96,17 +105,22 @@ func selectsReactorProjects(v Verification) bool {
 	return maven && selection
 }
 
-// shellWords splits text on whitespace and shell operators and drops quotes,
-// enough to find program names and options inside a shell script.
+// shellWords splits text on whitespace and shell operators, and removes
+// quotes and backslashes without splitting on them, so the shell's
+// concatenation (--pro'jects'=a is --projects=a) is kept. A quoted argument
+// with spaces is split, which only makes the check more conservative.
 func shellWords(text string) []string {
+	text = strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(text)
 	return strings.FieldsFunc(text, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || strings.ContainsRune(";&|()<>`'\"", r)
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || strings.ContainsRune(";&|()<>`", r)
 	})
 }
 
 // reactorSelection reports whether token is Maven's -pl/--projects option,
-// with or without an attached value.
+// with or without an attached value, or a MAVEN_ARGS assignment that starts
+// with one.
 func reactorSelection(token string) bool {
+	token = strings.TrimPrefix(token, "MAVEN_ARGS=")
 	return strings.HasPrefix(token, "-pl") || token == "--projects" || strings.HasPrefix(token, "--projects=")
 }
 

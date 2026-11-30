@@ -119,28 +119,28 @@ func (t *outputTail) Diagnostic(literals []string) string {
 // compose joins the error lines and the last lines within
 // MaxDiagnosticBytes. The error lines get at most half when there are last
 // lines; the last lines keep their end. A last line already among the error
-// lines is not repeated.
+// lines that is shown is not repeated.
 func compose(errors, last []string) string {
-	seen := map[string]bool{}
-	for _, e := range errors {
-		seen[e] = true
-	}
-	tail := make([]string, 0, len(last))
-	for _, l := range last {
-		if !seen[l] {
-			tail = append(tail, l)
-		}
-	}
 	budget := MaxDiagnosticBytes
-	if len(tail) > 0 {
+	if len(last) > 0 {
 		budget = MaxDiagnosticBytes / 2
 	}
 	head, used := []string{}, 0
+	seen := map[string]bool{}
 	for _, e := range errors {
 		if used+len(e)+1 > budget {
 			break
 		}
 		head, used = append(head, e), used+len(e)+1
+		seen[e] = true
+	}
+	// Only lines the head shows are dropped from the tail: an error line
+	// that did not fit must still appear among the last lines.
+	tail := make([]string, 0, len(last))
+	for _, l := range last {
+		if !seen[l] {
+			tail = append(tail, l)
+		}
 	}
 	if len(head) > 0 && len(tail) > 0 {
 		head, used = append(head, diagnosticOmitted), used+len(diagnosticOmitted)+1
@@ -163,10 +163,33 @@ func compose(errors, last []string) string {
 var terminalEscape = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[@-Z\\\\-_])")
 
 // sanitizeLine keeps printable ASCII, redacts credentials and literals, and
-// bounds the line. A line that was cut loses its last, partial word first,
-// because a cut credential no longer matches its redaction rule.
+// bounds the line. Literals are replaced on the bytes the command printed,
+// after removing terminal escapes (which could split them) and before the
+// byte filter (which would change a non-ASCII value). A line cut at the
+// capture bound loses its last, partial word and any trailing prefix of a
+// literal, because a cut credential (even one with spaces) no longer matches
+// its redaction.
 func sanitizeLine(line string, cut bool, literals []string) string {
 	line = terminalEscape.ReplaceAllString(line, "")
+	for _, literal := range literals {
+		line = strings.ReplaceAll(line, literal, secretscan.Redacted)
+	}
+	line = printable(line)
+	if cut {
+		line = dropPartialWord(line)
+		line = redactLiteralPrefix(line, printableLiterals(literals))
+	}
+	line = strings.TrimRight(secretscan.Redact(line), " ")
+	if len(line) > maxDiagnosticLine {
+		// Literals were replaced whole before this cut, so it cannot leave
+		// one's prefix.
+		line = dropPartialWord(line[:maxDiagnosticLine])
+	}
+	return line
+}
+
+// printable keeps printable ASCII and turns tabs into spaces.
+func printable(line string) string {
 	var b strings.Builder
 	for i := 0; i < len(line); i++ {
 		switch c := line[i]; {
@@ -176,16 +199,28 @@ func sanitizeLine(line string, cut bool, literals []string) string {
 			b.WriteByte(c)
 		}
 	}
-	line = b.String()
-	if cut {
-		line = dropPartialWord(line)
-	}
+	return b.String()
+}
+
+func printableLiterals(literals []string) []string {
+	out := make([]string, 0, len(literals))
 	for _, literal := range literals {
-		line = strings.ReplaceAll(line, literal, secretscan.Redacted)
+		if p := printable(literal); len(p) >= 2 {
+			out = append(out, p)
+		}
 	}
-	line = strings.TrimRight(secretscan.Redact(line), " ")
-	if len(line) > maxDiagnosticLine {
-		line = dropPartialWord(line[:maxDiagnosticLine])
+	return out
+}
+
+// redactLiteralPrefix replaces a trailing part of line that begins a literal
+// (at least two bytes, shorter than the literal), as a cut leaves it.
+func redactLiteralPrefix(line string, literals []string) string {
+	for _, literal := range literals {
+		for k := len(literal) - 1; k >= 2; k-- {
+			if strings.HasSuffix(line, literal[:k]) {
+				return line[:len(line)-k] + secretscan.Redacted
+			}
+		}
 	}
 	return line
 }

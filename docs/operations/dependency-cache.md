@@ -147,8 +147,11 @@ verifier settings and rendered pods.
   (`-pl`/`--projects`) makes Maven read every module's model, including the
   import BOMs of modules it never builds. Offline, those are missing, and
   every run fails in seconds, the baseline too. Project validation therefore
-  refuses a manifest with `dependencies` whose command (its arguments, a
-  `sh -c` script or `MAVEN_ARGS`) runs Maven with `-pl` or `--projects`.
+  refuses a manifest with `dependencies` whose test or analysis commands
+  (their arguments, a `sh -c` script, a `MAVEN_ARGS=...` assignment or the
+  manifest's `MAVEN_ARGS`) run Maven with `-pl` or `--projects`. The check is
+  deliberately conservative: a command that names Maven anywhere and a
+  selection option anywhere is refused.
   Use the per-module form instead:
 
   ```json

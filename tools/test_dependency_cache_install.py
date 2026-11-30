@@ -101,17 +101,26 @@ class DependencyKeyTests(unittest.TestCase):
             'long option equals': ['mvnd', '-o', '--projects=a,b', 'test'],
             'shell script': ['sh', '-c', 'set -e; mvn -o -f a/pom.xml test; mvn -o -pl b test'],
             'quoted in script': ['sh', '-c', "exec 'mvn' \"-pl\" a test"],
+            'quoted concat': ['bash', '-c', "mvn -o --pro'jects'=a test"],
+            'double concat': ['sh', '-c', 'mvn -o --pro"jects"=rest-villains test'],
+            'env MAVEN_ARGS': ['env', 'MAVEN_ARGS=--projects=rest-villains', 'mvn', '-o', 'test'],
         }.items():
             manifest = copy.deepcopy(MANIFEST)
             manifest['verification']['command'] = command
             with self.assertRaisesRegex(ValueError, r'-f <module>/pom\.xml', msg=name):
                 deps.dependencies(manifest)
         manifest = copy.deepcopy(MANIFEST)
+        manifest['verification']['analysis'] = {'commands': [['mvn', '-o', '-pl', 'b', 'verify']], 'timeoutSeconds': 60}
+        with self.assertRaisesRegex(ValueError, 'analysis command'):
+            deps.dependencies(manifest)
+        manifest = copy.deepcopy(MANIFEST)
         manifest['verification']['env'] = {'MAVEN_ARGS': '-B -pl a'}
         with self.assertRaisesRegex(ValueError, 'MAVEN_ARGS'):
             deps.dependencies(manifest)
         for name, command in {'module pom': ['mvn', '-o', '-f', 'rest-villains/pom.xml', 'test'],
                               'per-module script': ['sh', '-c', 'mvn -o -f a/pom.xml test && mvn -o -f b/pom.xml test'],
+                              'quoted module pom': ['sh', '-c', "mvn -o -f 'a/pom.xml' test"],
+                              'env without selection': ['env', 'MAVEN_ARGS=-B', 'mvn', '-f', 'a/pom.xml', 'test'],
                               'no maven': ['npm', 'test', '--', '-pl']}.items():
             manifest = copy.deepcopy(MANIFEST)
             manifest['verification']['command'] = command

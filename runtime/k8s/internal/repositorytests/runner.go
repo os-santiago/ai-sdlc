@@ -173,20 +173,21 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 		// Something the repository started survived: its result is untrusted.
 		return 0, true, errRunner
 	}
-	switch {
-	case err == nil:
+	if err == nil {
 		return 0, true, nil
-	case ctx.Err() != nil:
+	}
+	// The process's own status decides, not the output pipe or the clock: a
+	// leftover process that held the pipe past WaitDelay (exec.ErrWaitDelay),
+	// even while the deadline passed, does not change the exit code of a
+	// command that had already exited. A command the timeout killed did not
+	// exit (it was signalled) and is a timeout.
+	if state := cmd.ProcessState; state != nil && state.Exited() && state.ExitCode() >= 0 && state.ExitCode() <= 255 {
+		return state.ExitCode(), true, nil
+	}
+	if ctx.Err() != nil {
 		return 124, true, nil // timed out
 	}
-	// The process's own status decides, not the output pipe: a leftover
-	// process that held the pipe past WaitDelay (exec.ErrWaitDelay) does not
-	// turn a passing command into a failure.
-	state := cmd.ProcessState
-	if state == nil || !state.Exited() || state.ExitCode() < 0 || state.ExitCode() > 255 {
-		return 125, true, nil // could not run, or killed by a signal
-	}
-	return state.ExitCode(), true, nil
+	return 125, true, nil // could not run, or killed by a signal
 }
 
 // noSymlinks reports whether every component of rel under root exists and

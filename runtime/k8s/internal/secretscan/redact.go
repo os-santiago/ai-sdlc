@@ -16,8 +16,14 @@ func redactedAs(rule string) string { return "[redacted:" + rule + "]" }
 // credential costs a rotation.
 var (
 	// A value assigned to a name that says it is a credential, such as
-	// QUARKUS_DATASOURCE_PASSWORD=x, "token": "x" or password => x.
-	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth)[A-Za-z0-9_.-]*["']?\s*(?::=|=>|[:=])\s*["']?)([^\s"',;]+)`)
+	// QUARKUS_DATASOURCE_PASSWORD=x, "token": "x y" or password => x. A
+	// quoted value goes up to its closing quote (or the end of a cut line);
+	// an unquoted one goes to the end of the line, since where a value with
+	// spaces ends cannot be known.
+	redactAssignment = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|auth[_-]?token)[A-Za-z0-9_.-]*["']?\s*(?::=|=>|[:=])\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|\S.*$)`)
+	// placeholder is a value Redact already wrote, kept as it is so a second
+	// pass changes nothing.
+	placeholder = regexp.MustCompile(`^\[redacted(?::[a-z0-9-]+)?\]$`)
 	// HTTP authorization schemes followed by their credential.
 	redactScheme = regexp.MustCompile(`(?i)\b(bearer|basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
 	// Credentials in a URL's user information.
@@ -45,7 +51,7 @@ func Redact(line string) string {
 	line = redactScheme.ReplaceAllString(line, "${1}${2}"+Redacted)
 	line = redactAssignment.ReplaceAllStringFunc(line, func(m string) string {
 		parts := redactAssignment.FindStringSubmatch(m)
-		if strings.HasPrefix(parts[2], "[redacted") {
+		if placeholder.MatchString(parts[2]) {
 			return m
 		}
 		return parts[1] + Redacted

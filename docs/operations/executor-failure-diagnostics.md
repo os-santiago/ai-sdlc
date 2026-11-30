@@ -481,6 +481,12 @@ it as untrusted:
   excerpt), so tools that collect stop lines, such as the evaluation battery,
   never copy repository output into their reports.
 
+The runner (in the `model-mailbox` image) adds the excerpt to its result line,
+which the verifier parses strictly. Upgrade the verifier together with, or
+before, the mailbox image: an older verifier refuses a failed run's line with
+the new field, and the verification then stops as uncertain instead of being
+refused.
+
 Read it with `kubectl logs deploy/ai-sdlc-verifier -c verifier`. Do not paste
 it into a model prompt or an issue without reviewing it first.
 

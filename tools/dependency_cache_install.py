@@ -53,12 +53,14 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 ACCESS_MODES = ('ReadWriteOnce', 'ReadWriteMany')
 RECLAIM_ANNOTATION = 'ai-sdlc.io/original-reclaim-policy'
 RUNTIME_CLASS = 'ai-sdlc-offline'
-# project.selectsReactorProjects: Maven launchers by base name, and the
-# separators and quotes a shell script splits on.
+# project.selectsReactorProjects: Maven launchers by base name, the
+# separators a shell script splits on, and the quotes and backslashes it
+# removes without splitting (--pro'jects'=a is --projects=a).
 MAVEN_PROGRAMS = frozenset(('mvn', 'mvnw', 'mvnd', 'mvn.cmd', 'mvnw.cmd'))
-SHELL_SEPARATORS = re.compile(r'[ \t\n\r;&|()<>`\'"]+')
+SHELL_SEPARATORS = re.compile(r'[ \t\n\r;&|()<>`]+')
+SHELL_QUOTES = re.compile(r'[\'"\\]')
 MAVEN_CONFIG = '.mvn/maven.config'
-REACTOR_SELECTION = ('verification.command selects Maven reactor projects (-pl/--projects) in %s, but the '
+REACTOR_SELECTION = ('verification.command or an analysis command selects Maven reactor projects (-pl/--projects) in %s, but the '
                      'maven-dependencies task fills the cache per module, from the module directory, so offline Maven '
                      'cannot read the other modules\' import BOMs. Run Maven on each module\'s POM instead, for example '
                      '"mvn -o -f <module>/pom.xml test", or sh -c with one such command per module, and fill the cache '
@@ -68,12 +70,13 @@ HOSTNAME = 'kubernetes.io/hostname'
 
 def selection(words):
     """project.reactorSelection over shell words: -pl or --projects, with or
-    without an attached value."""
+    without an attached value, also as the start of a MAVEN_ARGS assignment."""
+    words = [w[len('MAVEN_ARGS='):] if w.startswith('MAVEN_ARGS=') else w for w in words]
     return any(w.startswith('-pl') or w == '--projects' or w.startswith('--projects=') for w in words)
 
 
 def shell_words(text):
-    return [w for w in SHELL_SEPARATORS.split(text) if w]
+    return [w for w in SHELL_SEPARATORS.split(SHELL_QUOTES.sub('', text)) if w]
 
 
 def refuse_reactor_selection(verification, maven_config=None):
@@ -83,7 +86,10 @@ def refuse_reactor_selection(verification, maven_config=None):
     command = verification.get('command')
     if not isinstance(command, list) or not command or any(not isinstance(a, str) for a in command):
         raise ValueError('verification.command must list its arguments')
-    words = [w for argument in command for w in shell_words(argument)]
+    # Analysis commands run offline against the same cache.
+    analysis = verification.get('analysis') if isinstance(verification.get('analysis'), dict) else {}
+    commands = [command] + [c for c in analysis.get('commands') or [] if isinstance(c, list)]
+    words = [w for c in commands for argument in c if isinstance(argument, str) for w in shell_words(argument)]
     if not any(w.rsplit('/', 1)[-1] in MAVEN_PROGRAMS for w in words):
         return
     env = verification.get('env') if isinstance(verification.get('env'), dict) else {}

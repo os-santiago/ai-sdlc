@@ -210,6 +210,11 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 		"shell sequence":     {"/bin/bash", "-c", "set -e; cd x && ./mvnw -o -f a/pom.xml test; mvn -o -pl b test"},
 		"quoted in script":   {"sh", "-c", "exec 'mvn' \"-pl\" a test"},
 		"env prefix":         {"env", "MAVEN_OPTS=-Xmx1g", "mvn", "-o", "-pl", "a", "test"},
+		"env MAVEN_ARGS":     {"env", "MAVEN_ARGS=--projects=a", "mvn", "-o", "test"},
+		"script MAVEN_ARGS":  {"sh", "-c", "MAVEN_ARGS=-pl\\ a mvn -o test"},
+		"quoted concat":      {"/bin/bash", "-c", "mvn -o --pro'jects'=a test"},
+		"double concat":      {"sh", "-c", `mvn -o --pro"jects"=a test`},
+		"escaped":            {"sh", "-c", `mvn -o -\pl a test`},
 	} {
 		m := withDependencies()
 		m.Verification.Command = command
@@ -225,11 +230,18 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 			t.Fatalf("%s without a cache: %v", name, err)
 		}
 	}
+	m := withDependencies()
 	if !strings.Contains(ErrReactorSelection.Error(), "-f <module>/pom.xml") {
 		t.Fatal("the refusal must name the per-module form")
 	}
+	// Analysis commands run offline against the same cache.
+	m = withDependencies()
+	m.Verification.Analysis = &Analysis{Commands: [][]string{{"mvn", "-o", "-pl", "b", "verify"}}, TimeoutSeconds: 60}
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) {
+		t.Fatal("a selection in an analysis command was accepted:", err)
+	}
 	// MAVEN_ARGS is prepended by Maven 3.9, so a selection there counts.
-	m := withDependencies()
+	m = withDependencies()
 	m.Verification.Env = map[string]string{"MAVEN_ARGS": "-B -pl rest-villains"}
 	if !errors.Is(m.Validate(), ErrReactorSelection) {
 		t.Fatal("a selection in MAVEN_ARGS was accepted")
@@ -245,6 +257,8 @@ func TestPerModuleAndNonMavenCommandsWithACacheAreAccepted(t *testing.T) {
 		"selection, no mvn":  {"npm", "test", "--", "-pl"},
 		"maven word in path": {"/opt/mvn-tools/run", "-pl"},
 		"property value":     {"mvn", "-o", "-Dprojects.list=-plain", "test"},
+		"quoted module pom":  {"sh", "-c", "mvn -o -f 'a/pom.xml' test"},
+		"other env args":     {"env", "MAVEN_ARGS=-B", "MAVEN_OPTS=-Xmx1g", "mvn", "-f", "a/pom.xml", "test"},
 	} {
 		m := withDependencies()
 		m.Verification.Command = command

@@ -47,10 +47,17 @@ func TestRedactRemovesEveryVendorRuleAndGenericCredential(t *testing.T) {
 
 func TestRedactNamesTheVendorRule(t *testing.T) {
 	for line, want := range map[string]string{
-		"x " + githubClassic() + " y":                  "x [redacted:github-token] y",
-		"-----BEGIN " + "EC PRIVATE" + " KEY----- MII": "[redacted:private-key]",
-		"Authorization: Bearer hunter2xhunter2x":       "Authorization: [redacted] [redacted]",
-		"token=" + githubClassic():                     "token=[redacted:github-token]",
+		"x " + githubClassic() + " y":                       "x [redacted:github-token] y",
+		"-----BEGIN " + "EC PRIVATE" + " KEY----- MII":      "[redacted:private-key]",
+		"Authorization: Bearer hunter2xhunter2x":            "Authorization: [redacted]",
+		`password="amber meadow silver", user=bob`:          `password=[redacted], user=bob`,
+		`{"authToken": "amber meadow", "id": 1}`:            `{"authToken": [redacted], "id": 1}`,
+		"password = amber meadow silver":                    "password = [redacted]",
+		"password=" + "AK" + "IA" + "QWERTYUIOPASDFGH-rest": "password=[redacted]",
+		"password=[redacted]":                               "password=[redacted]",
+		"token=[redacted:github-token]":                     "token=[redacted:github-token]",
+		"written by the author: Jane":                       "written by the author: Jane",
+		"token=" + githubClassic():                          "token=[redacted:github-token]",
 	} {
 		if got := Redact(line); got != want {
 			t.Fatalf("Redact(%q) = %q, want %q", line, got, want)

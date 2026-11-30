@@ -76,6 +76,12 @@ func TestDiagnosticIsPrintableRedactedAndBounded(t *testing.T) {
 	if got != "[ERROR] password=[redacted]" {
 		t.Fatalf("long line = %q", got)
 	}
+	// A vendor token cut at the capture bound (escapes count towards it) no
+	// longer matches its rule; the partial word goes.
+	got = diagnosticOf(t, strings.Repeat("\x1b[0m", 250)+"[ERROR] tok "+token+"\n")
+	if got != "[ERROR] tok" {
+		t.Fatalf("cut token = %q", got)
+	}
 	got = diagnosticOf(t, "[ERROR] "+strings.Repeat("word ", 100)+"\n")
 	if len(got) > maxDiagnosticLine || !strings.HasSuffix(got, " word") {
 		t.Fatalf("bounded line = %q", got)
@@ -237,5 +243,54 @@ func TestOutputTailMemoryIsBounded(t *testing.T) {
 		if len(l.text) > maxCapturedLine || !l.cut {
 			t.Fatal("a kept line is not bounded", len(l.text))
 		}
+	}
+}
+
+// A cut never leaves the start of a secret-named env value, even one with
+// spaces, at the capture bound (escape sequences count towards it) or at
+// the sanitized line bound; non-ASCII values are redacted on the bytes the
+// command printed.
+func TestCutLinesKeepNoPrefixOfALiteral(t *testing.T) {
+	literal := "amber meadow silver fox"
+	for name, line := range map[string]string{
+		"capture bound": strings.Repeat("\x1b[0m", 250) + "[ERROR] " + literal + "\n",
+		"line bound":    "[ERROR] " + strings.Repeat("x ", 112) + literal + "\n",
+	} {
+		got := diagnosticOf(t, line, literal)
+		if strings.Contains(got, "amber") || strings.Contains(got, "meadow") {
+			t.Fatalf("%s: %q", name, got)
+		}
+	}
+	if got := diagnosticOf(t, "[ERROR] login failed for pässword\n", "pässword"); got != "[ERROR] login failed for [redacted]" {
+		t.Fatalf("non-ASCII literal: %q", got)
+	}
+	// An uncut line ending like a literal's start is left alone.
+	if got := diagnosticOf(t, "[ERROR] am\n", literal); got != "[ERROR] am" {
+		t.Fatalf("uncut line: %q", got)
+	}
+}
+
+// An error line the head had no room for still shows among the last lines.
+func TestComposeKeepsAnErrorLineTheHeadCouldNotShow(t *testing.T) {
+	var errors []string
+	for i := 0; i < maxErrorLines; i++ {
+		errors = append(errors, fmt.Sprintf("[ERROR] Failed to execute goal %02d %s", i, strings.Repeat("y", 170)))
+	}
+	got := compose(errors, []string{"[INFO] BUILD FAILURE", errors[11]})
+	if !strings.HasSuffix(got, "\n"+errors[11]) || strings.Count(got, errors[11]) != 1 || len(got) > MaxDiagnosticBytes {
+		t.Fatalf("excerpt = %q", got)
+	}
+	if got := compose(errors[:1], []string{errors[0], "[INFO] end"}); strings.Count(got, errors[0]) != 1 {
+		t.Fatal("a shown error line was repeated")
+	}
+}
+
+// A command that exits before its deadline keeps its exit code even when a
+// leftover process holds the output past the deadline.
+func TestAnExitBeforeTheDeadlineIsNotATimeout(t *testing.T) {
+	r, _ := runner(t, []string{"/bin/sh", "-c", `setsid sleep 30 >&1 2>&1 & sleep 0.3; exit 3`}, "")
+	r.Verification.TimeoutSeconds = 1
+	if got, err := r.Run(context.Background()); err != nil || got.ExitCode != 3 {
+		t.Fatalf("got %+v %v", got, err)
 	}
 }
