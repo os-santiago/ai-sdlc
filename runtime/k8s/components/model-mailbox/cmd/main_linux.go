@@ -33,6 +33,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	waitSeconds := flags.Int("wait-seconds", 60, "reviewed per-call window from the profile")
 	toolCalls := flags.Int("tool-calls", 0, "generator tool calls allowed in this attempt (0: route off)")
 	toolWait := flags.Int("tool-wait-seconds", 0, "window for one generator tool call")
+	omitShell := flags.Bool("omit-shell-tool", false, "remove the shell tool from model requests (requires the tool route)")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return errors.New("invalid mailbox arguments")
 	}
@@ -40,7 +41,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return errors.New("invalid mailbox call window")
 	}
 	wait := time.Duration(*waitSeconds) * time.Second
-	if (*toolCalls == 0) != (*toolWait == 0) || (mode != "serve" && *toolCalls != 0) {
+	if (*toolCalls == 0) != (*toolWait == 0) || (mode != "serve" && *toolCalls != 0) || (*omitShell && *toolCalls == 0) {
 		return errors.New("invalid mailbox tool limits")
 	}
 	if (mode != "serve" && (*model != "" || *maxTokens != 0)) || ((*model == "") != (*maxTokens == 0)) {
@@ -82,6 +83,9 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 			if err := server.EnableTools(modelmailbox.ToolLimits{MaxCalls: *toolCalls, Wait: time.Duration(*toolWait) * time.Second}); err != nil {
 				return err
 			}
+		}
+		if *omitShell {
+			server.OmitShellTool()
 		}
 		return server.Listen(ctx)
 	case "read":

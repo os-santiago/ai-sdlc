@@ -123,6 +123,15 @@ components and real evidence before autonomous delivery is enabled.
 
 ## Optional generation toolchain (issue #745)
 
+A generation offered the manifest's CI tools without a toolchain has no
+`run_shell` at all: its SCC configuration denies every command
+(`permissions.denyCommands: ["*"]`), and the mailbox removes the tool's
+definition from each model request (`--omit-shell-tool`). Its context pack is
+selected by the controller from the verified bundle by string matching only,
+within the publication scope and SCC's deny rules, and reaches the prompt as
+fenced, JSON-encoded untrusted data (see
+[minimal generator space](../architecture/tekton-task-integration.md#minimal-generator-space-issue-879)).
+
 A repository whose reviewed manifest declares `generation.toolchain` gets its
 own self-contained toolchain in generation. The assignment then carries the
 pinned verification image, the toolchain root and `PATH` directories, the

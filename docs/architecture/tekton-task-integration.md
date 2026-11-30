@@ -342,6 +342,101 @@ execution controller (worker) ──pods/exec read-tool──┘
   work. The flow console does not read it yet; a `tool-call` step can be
   derived from it later.
 
+### Minimal generator space (issue #879)
+
+On the quarkus fork's generations of 2026-11-30, 54 of 73 tool actions (74%)
+were exploration (`read_file` 34, `list_dir` 18, `search_text` 2) and 19 were
+edits. Every tool action is one SCC step and one model call. A generation
+offered the manifest's CI tools therefore starts from a deterministic context
+pack and has no shell, so the model spends its calls on analysis and edits.
+
+**Context pack.** Before the generation, the execution controller adds a
+bounded `contextPack` to the assignment (`internal/contextpack`):
+
+- the files the issue's title, body and acceptance criteria name: a path or
+  file name (`rest-heroes/.../HeroService.java`, `HeroService.java`), a class
+  or type name matched against file names (`HeroResource`, or the last part
+  of `io.example.hero.Hero`), and a camelCase or snake_case function name
+  that names no file, looked up as a whole word in non-test source files
+  (`findRandomHero`; at most 4 names, 2 files each, 16 MiB scanned);
+- the nearby tests of each selected file, in its module: named after it
+  (`FooTest`, `FooTests`, `FooIT`, `TestFoo`, `test_foo`, `foo_test`,
+  `foo.test`, `foo.spec`) or, without one, in the mirrored test directory
+  (`src/main/...` to `src/test/...`);
+- the modules of those files (the longest manifest `tekton.modules` entry,
+  else the nearest directory with a build file) and the paths of each
+  module's test files (up to 32, with a count of the rest).
+
+Files are sent whole up to 6 KiB, otherwise as their first complete lines,
+or by path alone when the budget is spent; at most 8 files and 16 KiB of
+encoded JSON in all. Selection order is fixed (named paths, then names, then
+symbols, then tests), so the same issue and tree always give the same bytes.
+
+- **Placement.** The controller builds the pack in preparation, right after
+  it fetched and verified the workspace bundle (and applied a repair's
+  delta), from that same bundle: it is the tree the generator receives. This
+  needs no network, Pod, Tekton result (results are cut to 12 KiB) or new
+  credential, and adds no trust boundary. A Tekton pre-stage would add a
+  pod, a second fetch and a result channel without adding any isolation,
+  because the pack reads only data the controller already holds.
+- **Untrusted issue text.** Names from the issue are only compared, as
+  strings, with the bundle's paths; nothing is opened by name, and an
+  absolute name or one with dot segments is dropped. Only files that the
+  manifest's publication scope allows (`publication.allow` and `deny`, plus
+  the always-denied repository automation), that SCC's own deny rules would
+  let it read (`.env*`, `*.key`, `*.pem`, `id_rsa*`, `.ssh/`,
+  `credentials*`, case-insensitive), and that are UTF-8 text are eligible.
+  No model output takes part. In the prompt the pack is one JSON value inside
+  `<untrusted-repository-context>`, after the issue data: JSON escapes `<`,
+  `>` and `&`, so repository text cannot close the fence, as for the issue
+  data and external review items.
+- **Binding.** The pack is part of the assignment, so the assignment digest
+  that the Pod, the claim and every later record bind also binds the pack.
+  `ParseAssignment` checks its shape and bounds; it may take the room of its
+  own encoding beyond the 64 KiB assignment bound (at most 16 KiB, within the
+  external review items' room, which it excludes, so the wire bound is
+  unchanged). The reviewer never receives it.
+- **Scope.** Only generations offered the manifest's CI tools (the profile's
+  `tools` and the manifest's `tekton.tools`) get a pack, including repairs
+  and external review rounds. Every other assignment, prompt and workload is
+  byte-identical (`TestSurfacesWithoutShellOmissionOrPackAreByteIdenticalToMain`).
+  An issue that names nothing in the repository gets no pack.
+
+**No shell.** When CI tools are offered and the repository has no generation
+toolchain (`executor.ShellOmitted`), the generator has no `run_shell`: build
+and test happen only through the CI tools.
+
+- SCC registers every tool it has whatever its configuration, and
+  `permissions.autoApprove` only approves calls. So the executor's SCC
+  configuration drops `run_shell` from `autoApprove` and sets
+  `permissions.denyCommands: ["*"]`, which refuses any command before it
+  runs, and the mailbox (`--omit-shell-tool`) removes the `run_shell`
+  definition from each chat request before publishing it, so the model is
+  never offered it. The narrowed request is the one the mailbox publishes
+  and the broker digests; every other byte of the request is unchanged, and
+  a `tool_choice` that forces `run_shell` is refused (400 `omitted_tool`).
+  A model answer that still proposes `run_shell` is refused by the gateway
+  adapters as a call to an unknown tool, like any tool the request does not
+  offer; one that reached SCC would be denied before it runs.
+- The tool prompt says there is no shell. `read_file`, `edit_file`,
+  `write_file`, `list_dir` and `search_text` stay. With a pack, the prompt asks
+  the generator to start from it, read only what it omits, and use
+  `list_dir` and `search_text` only for what it does not answer. They are not
+  removed or capped mechanically: SCC has no per-tool step limit, and a hard
+  cap would refuse legitimate exploration of a file the pack could not hold.
+- With a toolchain, `run_shell` stays: the reviewed local test command is the
+  generator's check and runs with it (one final CI check at most).
+
+**Expected effect.** A shell-free generation that receives the files, tests
+and test inventory it would otherwise list and read starts with its first
+edit. On the measured profile, the 18 `list_dir` and the `read_file` calls
+for files the issue names (most of the 34) are the calls the pack replaces;
+the remaining reads are files the pack truncated or did not hold. The
+estimate, not yet a measurement, is roughly half of the model calls of a
+generation (about 30-40 of the 73 measured tool actions), and every ad hoc
+shell command (`ls`, `cat`, `grep`, `mvn`) is gone. Step 5 of the issue
+measures it.
+
 ### Slices
 
 1. **Done (this change):** the candidate channel (`apply-candidate`, the

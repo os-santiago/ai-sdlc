@@ -42,6 +42,8 @@ type Server struct {
 	tools        *ToolLimits
 	toolActive   chan struct{}
 	toolSequence uint64 // accessed only while holding toolActive
+	// omitShell removes the shell tool from each chat request (OmitShellTool).
+	omitShell bool
 }
 
 // ToolLimits bounds the generator tool route: how many calls the attempt may
@@ -148,6 +150,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		failure(w, 413, "request_too_large")
 		return
+	}
+	if s.omitShell {
+		// Before validation and the request digest: the published request is
+		// exactly what the model is offered.
+		narrowed, err := withoutTool(body, ShellToolName)
+		if err != nil {
+			log.Print("model request with an omitted tool rejected")
+			failure(w, 400, "omitted_tool")
+			return
+		}
+		body = narrowed
 	}
 	if s.limits != nil && s.limits.Validate(body) != nil {
 		log.Print("reviewed model request rejected")

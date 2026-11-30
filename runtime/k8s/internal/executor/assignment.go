@@ -14,6 +14,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
@@ -30,11 +31,22 @@ const (
 	// exactly that member, so the items never push an otherwise valid review
 	// over the bound; every other assignment keeps MaxAssignmentBytes.
 	MaxReviewItemsBytes = 20 * 1024
+	// MaxContextPackBytes bounds the encoded ContextPack member of a
+	// generation assignment, which may exceed MaxAssignmentBytes by exactly
+	// that member, like ExternalReviewItems for a review. The two members
+	// exclude each other and the pack's room is within the review items'
+	// room, so the wire bound below is unchanged.
+	MaxContextPackBytes = contextpack.MaxBytes
 	// MaxWireAssignmentBytes is the largest assignment any transport or
 	// reader accepts; ParseAssignment applies the precise bound.
 	MaxWireAssignmentBytes = MaxAssignmentBytes + MaxReviewItemsBytes
 	MaxProfileBytes        = 16 * 1024
 )
+
+// The context pack's room lies within the review items' room (they exclude
+// each other), which keeps MaxWireAssignmentBytes; this fails to compile
+// otherwise.
+var _ = [MaxReviewItemsBytes - MaxContextPackBytes - len(`,"contextPack":`)]struct{}{}
 
 var ErrInvalid = errors.New("invalid executor assignment or profile")
 var uuidPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
@@ -83,6 +95,13 @@ type Assignment struct {
 	// It excludes Repair and ExternalReview. Omitted keeps the original
 	// assignment bytes, prompt and review.
 	ExternalReviewItems *externalreview.ReviewItems `json:"externalReviewItems,omitempty"`
+	// ContextPack is the bounded repository context the controller selected
+	// deterministically from the verified workspace for this issue (the
+	// files and symbols it names, their modules and nearby tests), so the
+	// generator starts from analysis and edits instead of exploration. It is
+	// generation context only and excludes ExternalReviewItems. Omitted keeps
+	// the original assignment bytes and prompt.
+	ContextPack *contextpack.Pack `json:"contextPack,omitempty"`
 }
 
 // Verification is installation-controlled assignment context, never issue or
@@ -298,7 +317,11 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["externalReviewItems"] != nil {
 		keys = append(keys, "externalReviewItems")
 	}
-	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+reviewItemsBytes(fields["externalReviewItems"]) || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
+	if fields["contextPack"] != nil {
+		keys = append(keys, "contextPack")
+	}
+	room := reviewItemsBytes(fields["externalReviewItems"]) + memberRoom(fields["contextPack"], "contextPack", MaxContextPackBytes)
+	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Repair != nil && (a.Attempt != 2 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
@@ -310,6 +333,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 		return Assignment{}, ErrInvalid
 	}
 	if a.ExternalReviewItems != nil && (a.Repair != nil || a.ExternalReview != nil || !a.ExternalReviewItems.Valid()) {
+		return Assignment{}, ErrInvalid
+	}
+	if a.ContextPack != nil && (a.ExternalReviewItems != nil || a.ContextPack.Valid() != nil) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Workspace != "" && a.Workspace != WorkspaceOfflineTests {
@@ -386,12 +412,15 @@ func budgetExitCode(p Profile, monotonic, wall time.Duration) int {
 // MaxAssignmentBytes: its encoded value and key, at most
 // MaxReviewItemsBytes; none without the member.
 func reviewItemsBytes(member json.RawMessage) int {
-	if member == nil {
+	return memberRoom(member, "externalReviewItems", MaxReviewItemsBytes)
+}
+
+// memberRoom is the room a bounded member may take beyond MaxAssignmentBytes:
+// its encoded value and key when the value is at most maximum bytes; none
+// without the member or beyond the bound.
+func memberRoom(member json.RawMessage, key string, maximum int) int {
+	if member == nil || len(member) > maximum {
 		return 0
 	}
-	n := len(member) + len(`,"externalReviewItems":`)
-	if len(member) > MaxReviewItemsBytes {
-		return 0
-	}
-	return n
+	return len(member) + len(`,"":`) + len(key)
 }

@@ -97,6 +97,11 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 		mailbox["command"] = append(mailbox["command"].([]string), "--tool-calls", fmt.Sprint(p.Tools.Calls),
 			"--tool-wait-seconds", fmt.Sprint(p.Tools.Seconds))
 	}
+	if ShellOmitted(p, a.Toolchain, a.Tools) {
+		// SCC offers every tool it registers; the mailbox removes run_shell
+		// from each model request so the model is never offered it.
+		mailbox["command"] = append(mailbox["command"].([]string), "--omit-shell-tool")
+	}
 	pod := map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": metadata(name), "spec": map[string]any{
 		"runtimeClassName": runtimeClass, "automountServiceAccountToken": false, "enableServiceLinks": false, "restartPolicy": "Never", "activeDeadlineSeconds": PodDeadlineSeconds(p), "terminationGracePeriodSeconds": 1,
 		"hostNetwork": false, "hostPID": false, "hostIPC": false, "shareProcessNamespace": false,

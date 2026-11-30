@@ -47,3 +47,19 @@ func TestCallWindowArgumentIsBoundedAndServeOnly(t *testing.T) {
 		t.Fatal("valid window refused")
 	}
 }
+
+// --omit-shell-tool belongs to a generation with the tool route.
+func TestOmitShellToolRequiresTheToolRoute(t *testing.T) {
+	for _, args := range [][]string{
+		{"serve", "--attempt", "a-1", "--pod-uid", "u", "--omit-shell-tool"},
+		{"read", "--attempt", "a-1", "--pod-uid", "u", "--omit-shell-tool"},
+	} {
+		if err := run(context.Background(), args, nil, io.Discard); err == nil || err.Error() != "invalid mailbox tool limits" {
+			t.Fatal("shell omission without the tool route accepted", args, err)
+		}
+	}
+	err := run(context.Background(), []string{"serve", "--attempt", "a-1", "--pod-uid", "u", "--tool-calls", "2", "--tool-wait-seconds", "300", "--omit-shell-tool"}, nil, io.Discard)
+	if err != nil && err.Error() == "invalid mailbox tool limits" {
+		t.Fatal("shell omission with the tool route refused")
+	}
+}

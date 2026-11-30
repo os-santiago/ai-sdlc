@@ -11,6 +11,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
@@ -285,6 +286,9 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 		(c.ExternalReview != nil && assignment.TreeSHA256 != c.ExternalReview.StartTreeSHA256) {
 		return Prepared{}, ErrAuthority
 	}
+	if err = addContextPack(&assignment, bundle, in.Policy.ProjectSHA256); err != nil {
+		return Prepared{}, err
+	}
 	raw, err := json.Marshal(assignment)
 	if err != nil {
 		return Prepared{}, ErrAuthority
@@ -317,6 +321,29 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 	if a.Toolchain == nil {
 		a.Verification = verificationOf(m)
 	}
+	return nil
+}
+
+// addContextPack adds the bounded repository context (contextpack) to a
+// generation that is offered the manifest's CI tools, and therefore no shell
+// (executor.ShellOmitted, or a toolchain run with run_shell): the pack takes
+// the place of the exploration those generations spend most of their model
+// calls on. It runs here, in the controller, because the verified workspace
+// bundle (after any repair delta, so the tree the generator receives) is
+// already in memory: it needs no network, Pod or new trust boundary, and
+// it selects files only by matching issue names against bundle paths within
+// the manifest's publication scope, never by model output. The manifest is
+// the one the authorizing policy binds; a concurrent reload refuses at
+// "manifest". Generations without tools keep their original assignment.
+func addContextPack(a *executor.Assignment, bundle workspacebundle.Bundle, projectSHA256 string) error {
+	if a.Tools == nil {
+		return nil
+	}
+	m, ok := project.BoundOrNone(a.Repository, projectSHA256)
+	if !ok {
+		return authorityStop("manifest")
+	}
+	a.ContextPack = contextpack.Build(contextpack.Issue{Title: a.Title, Body: a.Body, AcceptanceCriteria: a.AcceptanceCriteria}, bundle, m)
 	return nil
 }
 

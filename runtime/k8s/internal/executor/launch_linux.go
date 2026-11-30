@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,12 +43,33 @@ func ToolsEnabled(p Profile, tools *generatortools.Spec) bool {
 	return p.Version == ProfileVersion && p.Tools != nil && tools != nil
 }
 
+// ShellOmitted reports a generation whose build and test run only through the
+// manifest's CI tools: tools are enabled and the repository has no generation
+// toolchain. Such a generation is not offered run_shell (SCCToolConfiguration,
+// the mailbox's --omit-shell-tool and the tool prompt). With a toolchain the
+// reviewed local test command stays the generator's check, and it runs with
+// run_shell (toolchainGuidance).
+func ShellOmitted(p Profile, toolchain *Toolchain, tools *generatortools.Spec) bool {
+	return ToolsEnabled(p, tools) && toolchain == nil
+}
+
+// ShellTool is SCC's shell tool, which a ShellOmitted generation is not offered.
+const ShellTool = "run_shell"
+
 // SCCToolConfiguration is SCCConfiguration with the manifest's generator
-// tools, offered only when ToolsEnabled.
+// tools, offered only when ToolsEnabled. A ShellOmitted generation does not
+// auto-approve run_shell and denies every command it is given: SCC registers
+// its tools regardless of configuration, so the mailbox also removes the
+// tool's definition from each model request (modelmailbox), and a call the
+// model makes anyway is refused before it runs.
 func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatortools.Spec) []byte {
-	tools := []string{"read_file", "list_dir", "search_text", "memory_read", "write_file", "edit_file", "run_shell", "git", "memory_write", "code_query", "repo_probe"}
+	tools := []string{"read_file", "list_dir", "search_text", "memory_read", "write_file", "edit_file", ShellTool, "git", "memory_write", "code_query", "repo_probe"}
 	if p.Version == ReviewProfileVersion {
 		tools = []string{"read_file", "list_dir", "search_text", "code_query"}
+	}
+	omitShell := ShellOmitted(p, toolchain, toolSpec)
+	if omitShell {
+		tools = slices.DeleteFunc(tools, func(name string) bool { return name == ShellTool })
 	}
 	model := map[string]any{"provider": "openai-compatible", "baseUrl": "http://127.0.0.1:8091/v1", "apiKey": "offline-mailbox-placeholder", "model": p.Model, "temperature": 0.2, "maxTokens": p.MaxTokens, "stream": false}
 	if p.CallSeconds != 0 {
@@ -80,6 +102,9 @@ func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatorto
 		// Toolchain variables reach run_shell children the same way; PATH,
 		// TMPDIR and XDG_CACHE_HOME are already in SCC's base allowlist.
 		config["run_shell"] = map[string]any{"allowedEnvVars": append([]string{noBytecodeName}, toolchain.envNames()...)}
+	}
+	if omitShell {
+		config["permissions"].(map[string]any)["denyCommands"] = []string{"*"}
 	}
 	if p.Version == ReviewProfileVersion {
 		config["roles"] = map[string]string{"reviewer": p.Model}
