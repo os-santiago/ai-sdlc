@@ -113,8 +113,11 @@ line names:
   [external review repair](external-review-repair.md)).
 - release manager `admission-feedback`, only when admission feedback is
   enabled: `configuration` (the publication credential does not build a
-  comment writer) or `unclassified` (the journal or the send failed; see
-  [admission feedback](admission-feedback.md)).
+  comment writer) or `unclassified` (the journal sweep, begin or finish
+  failed). A forge call whose outcome is unknown is not a stop: the step
+  records the send `uncertain` in the journal and logs
+  `admission feedback: uncertain`, so look there rather than at this counter
+  (see [admission feedback](admission-feedback.md)).
 
 Model stages embed `modelbroker.SafeFailureStage`. The other loops log no
 diagnostic and use `stage="unclassified"`. They are: verifier

@@ -145,11 +145,18 @@ func ProposeRevision(issue Issue) (string, []Finding) {
 			skip[section.line] = true
 		}
 	}
+	// Criteria from a tolerated heading were found ignoring fenced code, so a
+	// heading inside a fence (for example a shell comment) neither ends that
+	// section nor starts another here.
+	var fenced []bool
+	if selected.Tolerated {
+		fenced = normalizedevent.FencedLines(issue.Body)
+	}
 	var out []string
 	skipping := false
 	inAcceptance := false
 	for index, line := range strings.Split(issue.Body, "\n") {
-		if m := heading.FindStringSubmatch(line); m != nil && strings.HasPrefix(strings.TrimSpace(line), "#") {
+		if m := heading.FindStringSubmatch(line); m != nil && strings.HasPrefix(strings.TrimSpace(line), "#") && (fenced == nil || !fenced[index]) {
 			inAcceptance = index == selected.Line
 			skipping = skip[index]
 		}

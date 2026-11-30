@@ -95,7 +95,7 @@ func intPtr(v int) *int { return &v }
 func TestExtractAcceptanceCriteriaToleratesHeadingVariants(t *testing.T) {
 	for _, heading := range []string{
 		"## Acceptance criteria", "## AC", "## Acceptance", "## Acceptance Criteria:", "### acceptance  criteria",
-		"## **Acceptance criteria**", "## Acceptance ##", "## Criterios de aceptación", "## Criterios de Aceptacion:",
+		"## **Acceptance criteria**", "## **Acceptance**:", "## **Acceptance:**", "## Acceptance ##", "## Criterios de aceptación", "## Criterios de Aceptacion:",
 		"## CRITERIOS DE ACEPTACIÓN", "# Acceptance criterion",
 	} {
 		body := "Report odd numbers.\n\n" + heading + "\r\n- `is_odd(n)` reports whether n is odd.\n2. Tests cover 0.\n\n## Notes\n- not a criterion\n"
@@ -200,6 +200,31 @@ func TestFindAcceptanceToleratedTierIsFenceAware(t *testing.T) {
 		t.Fatalf("got %#v", got)
 	}
 	if got := FindAcceptance("## Acceptance\nprose only\n"); got.Line != -1 || got.Criteria != nil {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+// Fences close only with the same character, at least as long, and nothing
+// after it (review of #874).
+func TestFencedLinesFollowsCommonMarkClosing(t *testing.T) {
+	for name, body := range map[string]string{
+		"tilde fence holding a backtick fence": "~~~markdown\n```\n## Acceptance\n- example\n```\n~~~\n",
+		"longer opening fence":                 "````\n```\n## Acceptance\n- example\n````\n",
+		"close with info string is content":    "```\n```sh\n## Acceptance\n- example\n```\n",
+		"unclosed fence":                       "```\n## Acceptance\n- example\n",
+	} {
+		if got := FindAcceptance(body); got.Criteria != nil {
+			t.Fatalf("%s: fenced list used as criteria: %#v", name, got)
+		}
+	}
+	got := FencedLines("a\n~~~\n```\nb\n~~~~\nc")
+	want := []bool{false, true, true, true, true, false}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("FencedLines = %v, want %v", got, want)
+		}
+	}
+	if got := FindAcceptance("```\n## x\n```\n## Acceptance\n- real\n"); strings.Join(got.Criteria, "|") != "real" {
 		t.Fatalf("got %#v", got)
 	}
 }

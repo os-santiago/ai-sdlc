@@ -19,13 +19,15 @@ BASE = ['plan', '--profile', 'verification', '--repository', 'os-santiago/homedi
 
 
 class AdmissionFeedbackInstallTests(unittest.TestCase):
-    def render(self, publication, feedback):
+    def render(self, publication, feedback, expect_failure=False):
         import test_publication_install
         if not os.environ.get('AI_SDLC_TEST_HELM') and shutil.which('helm') is None:
             self.skipTest('helm required')
         import yaml
         changes = {} if feedback is None else {'admissionFeedback': {'enabled': feedback}}
         result = test_publication_install.PublicationInstallTests().render(publication, **changes)
+        if expect_failure:
+            return result
         self.assertEqual(result.returncode, 0, result.stderr)
         docs = [d for d in yaml.safe_load_all(result.stdout) if d]
         config = next(d['data'] for d in docs if d['kind'] == 'ConfigMap' and 'AI_SDLC_RELAY_ROUTES' in d.get('data', {}))
@@ -34,7 +36,10 @@ class AdmissionFeedbackInstallTests(unittest.TestCase):
         return config, {e['name']: e.get('value') for e in container['env']}
 
     def test_chart_enables_the_feature_only_with_publication(self):
-        for publication, feedback in ((True, None), (True, False), (False, True)):
+        failed = self.render(False, True, expect_failure=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('admissionFeedback requires explicit verified publication', failed.stderr)
+        for publication, feedback in ((True, None), (True, False), (False, False)):
             config, migrator = self.render(publication, feedback)
             self.assertNotIn('AI_SDLC_ADMISSION_FEEDBACK', config, (publication, feedback))
             self.assertNotIn('AI_SDLC_ADMISSION_FEEDBACK', migrator, (publication, feedback))

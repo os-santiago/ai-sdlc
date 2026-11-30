@@ -204,3 +204,17 @@ func TestOnlyTheCriteriaSectionIsExempt(t *testing.T) {
 		t.Fatalf("revised = %q", revised)
 	}
 }
+
+// A heading inside a fenced block of a tolerated section neither ends that
+// section nor hides its findings from the proposed revision (review of #874).
+func TestProposeRevisionIgnoresFencedHeadingsInAToleratedSection(t *testing.T) {
+	body := "## Acceptance\n- Show state.\n```sh\n# example\n```\n- Obtain independent verification\n"
+	issue := Issue{Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	if len(issue.AcceptanceCriteria) != 2 {
+		t.Fatalf("criteria = %#v", issue.AcceptanceCriteria)
+	}
+	revised, unresolved := ProposeRevision(issue)
+	if len(unresolved) != 0 || strings.Contains(revised, "Obtain independent verification") || !strings.Contains(revised, "- Show state.") || !strings.Contains(revised, "# example") {
+		t.Fatalf("revised = %q unresolved = %#v", revised, unresolved)
+	}
+}

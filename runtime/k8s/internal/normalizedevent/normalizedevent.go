@@ -75,7 +75,33 @@ var nextHeading = regexp.MustCompile(`(?m)^#{1,6}\s`)
 // toleratedHeading is a heading line of the tolerated tier: a space after
 // the '#' run is required, like the section terminator.
 var toleratedHeading = regexp.MustCompile(`^#{1,6}[ \t]+(.*?)[ \t#]*$`)
-var fenceLine = regexp.MustCompile("^[ ]{0,3}(```|~~~)")
+var fenceOpen = regexp.MustCompile("^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+// FencedLines reports, per line of body, whether it is a fenced code block
+// delimiter or inside one (CommonMark: a block closes only with the same
+// character, at least as long as its opening, with nothing but spaces after
+// it; a backtick fence's info string has no backtick). An unclosed block runs
+// to the end of the body.
+func FencedLines(body string) []bool {
+	lines := strings.Split(body, "\n")
+	fenced := make([]bool, len(lines))
+	open := ""
+	for i, raw := range lines {
+		line := strings.TrimRight(raw, "\r")
+		m := fenceOpen.FindStringSubmatch(line)
+		switch {
+		case open == "" && m != nil && !(m[1][0] == '`' && strings.Contains(m[2], "`")):
+			open = m[1]
+			fenced[i] = true
+		case open != "":
+			fenced[i] = true
+			if m != nil && m[1][0] == open[0] && len(m[1]) >= len(open) && strings.TrimSpace(m[2]) == "" {
+				open = ""
+			}
+		}
+	}
+	return fenced
+}
 
 // acceptanceTitles are the normalized section titles that introduce the
 // acceptance criteria. "Acceptance criteria" and "AC" are the documented
@@ -102,7 +128,9 @@ var acceptanceTitles = map[string]bool{
 // "**Acceptance**" match; any other word, such as "Acceptance tests" or
 // "Notes on acceptance", does not.
 func AcceptanceHeading(title string) bool {
-	t := strings.TrimSpace(title)
+	// A colon may sit outside the emphasis ("**Acceptance**:") or inside it
+	// ("**Acceptance:**"); it is removed on both sides.
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(title), ":"))
 	for _, mark := range []string{"**", "__"} {
 		if len(t) > 2*len(mark) && strings.HasPrefix(t, mark) && strings.HasSuffix(t, mark) {
 			t = strings.TrimSpace(t[len(mark) : len(t)-len(mark)])
@@ -159,14 +187,11 @@ func FindAcceptance(body string) AcceptanceSection {
 		}
 	}
 	lines := strings.Split(body, "\n")
-	start, fenced := -1, false
+	fenced := FencedLines(body)
+	start := -1
 	for i, raw := range lines {
 		line := strings.TrimRight(raw, "\r")
-		if fenceLine.MatchString(line) {
-			fenced = !fenced
-			continue
-		}
-		if fenced {
+		if fenced[i] {
 			continue
 		}
 		if m := toleratedHeading.FindStringSubmatch(line); m != nil && AcceptanceHeading(m[1]) && !canonicalHeading.MatchString(line) {
@@ -178,14 +203,9 @@ func FindAcceptance(body string) AcceptanceSection {
 		return AcceptanceSection{Line: -1}
 	}
 	var criteria []string
-	fenced = false
-	for _, raw := range lines[start+1:] {
-		line := strings.TrimRight(raw, "\r")
-		if fenceLine.MatchString(line) {
-			fenced = !fenced
-			continue
-		}
-		if fenced {
+	for i := start + 1; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if fenced[i] {
 			continue
 		}
 		if nextHeading.MatchString(line) {
