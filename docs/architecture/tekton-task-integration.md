@@ -224,7 +224,8 @@ execution controller (worker) ──pods/exec read-tool──┘
   (Stage 2b).
 - **Who triggers.** Only the execution controller, with the Role
   `ai-sdlc-generator-tools` in `ai-sdlc-ci` that the runtime chart renders
-  when `candidate.generatorTools` is true (create/get/patch PipelineRuns;
+  when `candidate.generatorTools` is true, which `./install.sh local
+  --generation-tool-calls` sets (create/get/patch PipelineRuns;
   create/patch/delete/list ConfigMaps). RBAC `resourceNames` cannot restrict creation, so the
   ValidatingAdmissionPolicy `ai-sdlc-ci-candidate-configmaps` does: in
   `ai-sdlc-ci`, a ConfigMap is only an immutable `ai-sdlc-candidate-<digest>-<suffix>`
@@ -239,7 +240,9 @@ execution controller (worker) ──pods/exec read-tool──┘
   as targets; npm tools are not offered until slice 3) and puts it in the
   assignment, like the toolchain, but only when the installation's executor
   profile has a tool budget (`tools: {calls: 1-8, seconds: 120-900}`,
-  seconds within `maxSeconds`). Without that budget the assignment,
+  seconds within `maxSeconds`), which the installer writes from
+  `--generation-tool-calls` and `--generation-tool-seconds`
+  ([operations](../operations/candidate-runtime.md#generator-tools)). Without that budget the assignment,
   configuration and workload are byte-identical to before. Before the worker
   starts, the controller checks that the policy's manifest still declares
   exactly the assigned tools.

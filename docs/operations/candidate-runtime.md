@@ -307,6 +307,92 @@ gives 788. SCC never receives less than the 600 seconds it had before. To make
 time-outs end gracefully, select a budget at least one call window plus 15
 seconds above 600. See [executor failure diagnostics](executor-failure-diagnostics.md).
 
+### Generator tools
+
+The generator can call reviewed Tekton catalog pipelines as tools while it
+edits, for example `build_test(target)` to build and test one Maven module
+with its current changes in the sandboxed `maven-build-test` pipeline (see
+[generator tools](../architecture/tekton-task-integration.md#generator-tools)).
+Tools are off by default. Enable them at installation:
+
+```bash
+./install.sh local --provider podman --profile verification \
+  --repository os-santiago/quarkus-super-heroes --project-manifest quarkus.project.json \
+  --tekton-ci --model-upstream upstream.json --generation-seconds 900 --generation-steps 32 \
+  --generation-tool-calls 4 --generation-tool-seconds 300 ...
+```
+
+- `--generation-tool-calls N` (1-8) allows up to N tool calls per generation.
+  `--generation-tool-seconds S` (120-900, default 300) is the longest wait for
+  one call: the mailbox answers 504 after it, and the controller stops the run
+  ten seconds before. The two set the executor profile's
+  `tools: {calls, seconds}`, which is part of the profile digest every signed
+  command binds. Without the options the profile has no `tools` section, and
+  the configuration, the chart render and every workload stay byte-identical.
+- The option needs `--tekton-ci`, and a `--project-manifest` (so the
+  verification profile) whose `tekton` section declares the modules and at
+  least one tool on `maven-build-test`. npm tools are not offered yet. The
+  repository must be among the `--tekton-ci-repository` caches (the default).
+  Anything else is refused before any cluster change.
+- Which tools and targets exist comes from the manifest, never from the
+  installation: each `tekton.tools` entry on `maven-build-test` becomes one
+  tool whose targets are the declared `tekton.modules`.
+- The installer also renders the execution controller's Role
+  `ai-sdlc-generator-tools` in `ai-sdlc-ci` (create, get and patch
+  PipelineRuns; create, patch, delete and list candidate ConfigMaps). It
+  creates the owned `ai-sdlc-ci` namespace before the runtime chart, because
+  Tekton CI itself is installed after the runtime.
+- **The budget leaves room for the model.** The generator waits for each
+  tool inside its own `maxSeconds`, so one tool call plus one model call
+  window must fit the generation time: `S + callSeconds <= maxSeconds`
+  (`callSeconds` is 60 without a model upstream). With
+  `--generation-seconds 900` and a 600-second model call window that allows at
+  most 300 seconds per call. Each call is also an SCC step and needs a model
+  call to request it and one to read its result, so at most half of the steps
+  and model calls may go to tools; every reviewed step and call budget already
+  satisfies this for 8 calls.
+- Fill the repository's offline Maven cache first
+  (`tools/tekton_ci_run.py maven-dependencies`, see
+  [Tekton CI](tekton-ci.md#run-it-for-quarkus-super-heroes)); a build that
+  needs a dependency the cache lacks reports `missingDependencies`.
+- Builds use the CI namespace's candidate pod quota
+  (`--tekton-ci-candidate-pods`, default 1). A call that waits for a slot
+  spends its own seconds.
+
+Manifest example for quarkus-super-heroes, added to its project manifest:
+
+```json
+"tekton": {
+  "modules": {
+    "rest-villains": {"services": ["postgres"],
+                      "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]},
+    "rest-heroes":   {"services": ["postgres"],
+                      "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]}
+  },
+  "tools": [{"name": "build_test", "pipeline": "maven-build-test"}]
+}
+```
+
+The generator then sees `mcp__ai-sdlc__build_test` with the target enum
+`rest-heroes` and `rest-villains`. `-DskipITs=true` keeps a tool call to the
+unit tests, so it fits the per-call window; the independent verification still
+runs the manifest's full `verification` command. Each tool run is one module in
+its own pod, so the catalog's single `postgres` sidecar on port 5432 is meant
+to serve both modules: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
+`QUARKUS_DATASOURCE_REACTIVE_URL` to it (database and user `ci`, no password).
+The two-database layout of the `verification` section (rest-heroes on 5433)
+is needed only because verification runs both modules in one pod. The catalog
+cannot select another port, database name or credential, and rest-heroes has
+not been run in the pipeline yet (the module catalog lists it as unverified),
+so check one `tools/tekton_ci_run.py maven-build-test` run of it before
+relying on the tool there.
+
+Reinstall rules follow the other budget fields: repeat the recorded
+`--generation-tool-calls` and `--generation-tool-seconds` on every
+reconciliation. Omitting them on an installation with tools, or adding them to
+one without, is refused like a changed step or time budget; changing the tool
+budget of an existing installation requires a reinstallation.
+
 ### Existing installations
 
 This default applies to newly configured installations. Existing installations
@@ -316,8 +402,10 @@ the executor profile or replaying a failed execution. Ordinary candidate or
 verification reconciliation reads the installed execution configuration first
 and rejects a different tool budget or generation time before changing runtime
 resources or credentials. It refuses a different answer-token bound in the same
-way. Repeat the recorded `--generation-seconds`, `--generation-steps` and
-`--generation-answer-tokens` on every reconciliation; omitting them never resets an
+way, and a different [generator tool budget](#generator-tools). Repeat the
+recorded `--generation-seconds`, `--generation-steps`,
+`--generation-answer-tokens`, `--generation-tool-calls` and
+`--generation-tool-seconds` on every reconciliation; omitting them never resets an
 installed budget to the default. No runtime transition changes a selected
 generation budget yet: changing it on an existing installation requires a
 reinstallation. The closed 16-to-24-step transition in
