@@ -9,6 +9,18 @@ type Observation struct {
 	Tools       map[string]int `json:"tools"`
 	Verdict     string         `json:"verdict"`
 	FinalSHA256 string         `json:"finalSHA256"`
+	// Reask is set only when the broker re-asked this turn once because the
+	// first answer broke only the answer format. Omitted otherwise, so other
+	// observations keep their exact encoding.
+	Reask *Reask `json:"reask,omitempty"`
+}
+
+// Reask binds a re-asked turn: the digest of the request actually re-sent
+// (the journal's request digest stays the first request's) and of the
+// refused first response, which never reached the worker.
+type Reask struct {
+	RequestSHA256       string `json:"requestSHA256"`
+	FirstResponseSHA256 string `json:"firstResponseSHA256"`
 }
 
 // MatchObservations binds an untrusted summary to ordered provider observations.
@@ -20,6 +32,9 @@ func MatchObservations(summary Result, evidence []Observation) error {
 	total := 0
 	for i, o := range evidence {
 		if o.Version != ObservationVersion || o.Tools == nil {
+			return ErrInvalid
+		}
+		if o.Reask != nil && (!sha256Hex.MatchString(o.Reask.RequestSHA256) || !sha256Hex.MatchString(o.Reask.FirstResponseSHA256)) {
 			return ErrInvalid
 		}
 		if i == len(evidence)-1 {

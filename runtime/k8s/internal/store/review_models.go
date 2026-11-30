@@ -58,6 +58,37 @@ func (db *DB) BeginReviewModelCall(ctx context.Context, c ReviewClaim, pod strin
 	return call, nil
 }
 
+// ReserveReviewReask durably adds a re-asked request's bytes to the review's
+// input budget before the broker re-sends a started call. The call keeps its
+// token and request identity (column grants forbid rewriting them); the
+// re-sent request's digest is bound in the completed observation. It adds no
+// model call: the re-ask answers the same worker turn.
+func (db *DB) ReserveReviewReask(ctx context.Context, c ReviewModelCall, request []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if len(request) < 1 || len(request) > 131072 || !json.Valid(request) {
+		return ErrExecution
+	}
+	return db.WithTx(ctx, func(tx *sql.Tx) error {
+		if lockReview(ctx, tx, c.Claim) != nil || reviewPending(ctx, tx, c.Claim) != nil {
+			return ErrExecution
+		}
+		// At most one re-ask per review: no earlier observation records one.
+		var started, reasked bool
+		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_model_calls WHERE run_id=$1 AND sequence=$2 AND token=$3 AND pod_uid=$4 AND request_digest=$5 AND state='started'),EXISTS(SELECT 1 FROM review_model_calls WHERE run_id=$1 AND observation IS NOT NULL AND (convert_from(observation,'UTF8')::jsonb->'reask') IS NOT NULL)`, c.Claim.ID, c.Sequence, c.Token, c.PodUID, c.RequestDigest).Scan(&started, &reasked) != nil || !started || reasked {
+			return ErrExecution
+		}
+		r, e := tx.ExecContext(ctx, `UPDATE review_runs SET reserved_input_bytes=reserved_input_bytes+$2 WHERE id=$1 AND reserved_input_bytes+$2<=1048576`, c.Claim.ID, len(request))
+		if e != nil {
+			return ErrExecution
+		}
+		if n, e := r.RowsAffected(); e != nil || n != 1 {
+			return ErrExecution
+		}
+		return checkReviewTime(ctx, tx, c.Claim)
+	})
+}
+
 // CompleteReviewModelCall stores bounded trusted-controller observations, not
 // source-authored SCC summaries. No response body is retained in the journal.
 func (db *DB) CompleteReviewModelCall(ctx context.Context, c ReviewModelCall, response, observation []byte) error {

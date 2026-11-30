@@ -27,9 +27,9 @@ def load(path):
     fields = {'apiVersion', 'kind', 'cluster', 'provider', 'repository',
               'environment', 'profile', 'images'}
     budget = ('generationSeconds', 'generationSteps', 'generationAnswerTokens')
-    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', *budget} != fields:
+    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', *budget} != fields:
         raise ValueError('Installation configuration requires exactly the documented fields')
-    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', *budget)):
+    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', *budget)):
         raise ValueError('Installation configuration fields must be strings')
     if 'projectManifest' in config and (not config['projectManifest'] or '\x00' in config['projectManifest']
             or config['profile'] != 'verification' or config['repository'] in ('os-santiago/homedir', 'os-santiago/saferus')):
@@ -57,6 +57,8 @@ def load(path):
         raise ValueError('Konflux capability supports only frozen Saferus test production')
     if 'independentReview' in config and (type(config['independentReview']) is not bool or config['profile'] != 'verification'):
         raise ValueError('Independent review requires a boolean and verification profile')
+    if 'reviewVerdictReask' in config and (type(config['reviewVerdictReask']) is not bool or (config['reviewVerdictReask'] and config.get('independentReview') is not True)):
+        raise ValueError('A review verdict re-ask requires a boolean and independent review')
     if 'reviewRepair' in config and (type(config['reviewRepair']) is not bool or (config['reviewRepair'] and config.get('independentReview') is not True)):
         raise ValueError('Review repair requires a boolean and independent review')
     if 'publication' in config and (type(config['publication']) is not bool or (config['publication'] and (config['profile'] != 'verification' or config.get('independentReview') is not True or (config['repository'] not in ('os-santiago/homedir', 'os-santiago/saferus') and 'projectManifest' not in config)))):
@@ -83,7 +85,7 @@ def load(path):
     if any(key in config for key in budget) and config['profile'] not in ('candidate', 'verification'):
         raise ValueError('A generation budget requires the candidate or verification profile')
     digest = 'sha256:' + hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
+    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'reviewVerdictReask': 'review_verdict_reask', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
     values['images'] = (path.parent / config['images']).resolve()
     if 'buildBundle' in config:
         values['build_bundle'] = (path.parent / config['buildBundle']).resolve()

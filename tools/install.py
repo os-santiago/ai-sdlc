@@ -535,6 +535,7 @@ def _main(argv, stack):
     parser.add_argument('--merge', action='store_true', default=None, help='Enable low-risk reviewed-repository merge after authenticated required checks')
     parser.add_argument('--publication', action='store_true', default=None, help='Enable signed verified reviewed-repository PR publication; requires independent review')
     parser.add_argument('--independent-review', action='store_true', default=None, help='Enable isolated read-only review after behavior verification')
+    parser.add_argument('--review-verdict-reask', action='store_true', default=None, help='Permit the review broker one bounded re-ask of a reviewer turn whose answer broke only the verdict format (docs/operations/review-model-guard.md); off by default; requires independent review')
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
@@ -679,6 +680,10 @@ def _main(argv, stack):
         raise ValueError('--admission-feedback requires plan or local without --configure-prepared')
     if args.review_repair and not args.independent_review:
         raise ValueError('Review repair requires independent review')
+    if args.review_verdict_reask and not args.independent_review:
+        raise ValueError('A review verdict re-ask requires independent review')
+    if args.review_verdict_reask is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
+        raise ValueError('--review-verdict-reask requires an installation scope')
     if args.review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
         raise ValueError('--review-repair requires an installation scope')
     if args.independent_review and args.command in ('plan', 'local') and args.profile != 'verification':
@@ -751,7 +756,7 @@ def _main(argv, stack):
         execution_values = candidate_install.desired_values(ROOT, args.images, image_lock(args.images), verification=args.profile == "verification", review=bool(args.independent_review), publication=bool(args.publication), merge=bool(args.merge), repair=bool(args.review_repair),
                                                           generation_seconds=args.generation_seconds, generation_steps=args.generation_steps,
                                                           model_upstream=args.model_upstream is not None, runtime_class=runtime_class,
-                                                          generation_answer_tokens=args.generation_answer_tokens)
+                                                          generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask))
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(execution_values, args.model_upstream)
         if generation_tools is not None:

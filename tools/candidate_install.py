@@ -263,11 +263,13 @@ READINESS_TIMEOUT_SECONDS = 5
 
 def desired_values(root, image_lock_path, lock, verification=False, review=False, publication=False, merge=False, repair=False,
                    generation_seconds=None, generation_steps=None, model_upstream=False, runtime_class=DEFAULT_RUNTIME_CLASS,
-                   generation_answer_tokens=None):
+                   generation_answer_tokens=None, verdict_reask=False):
     seconds, steps = generation_budget(generation_seconds, generation_steps, model_upstream)
     tokens = answer_tokens(generation_answer_tokens, model_upstream)
     if type(repair) is not bool or (repair and not review):
         raise ValueError("Review repair requires explicit independent review")
+    if type(verdict_reask) is not bool or (verdict_reask and not review):
+        raise ValueError("A review verdict re-ask requires explicit independent review")
     if merge and not publication:
         raise ValueError('Merge requires verified publication')
     if publication and (not review or not verification):
@@ -328,6 +330,11 @@ def desired_values(root, image_lock_path, lock, verification=False, review=False
         # Reviewers answer with a short verdict: their answer bound stays the default.
         review_profile = dict(profile, version='ai-sdlc.reviewer-profile/v1', maxSteps=8, maxSeconds=180,
                               maxTokens=DEFAULT_ANSWER_TOKENS)
+        # One bounded re-ask of a turn whose answer broke only the verdict
+        # format (docs/operations/review-model-guard.md). Written only when
+        # selected, so other installations keep byte-identical profiles.
+        if verdict_reask:
+            review_profile['verdictReask'] = True
         review_config = {'version': 'ai-sdlc.independent-review-runtime/v1', 'profile': review_profile,
                          'aDev': adev, 'workerImage': config['placement']['WorkerImage'],
                          'mailboxImage': config['placement']['MailboxImage']}

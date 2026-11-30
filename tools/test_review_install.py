@@ -57,6 +57,55 @@ class ReviewInstallTests(unittest.TestCase):
                 install.main(['local', '--review-repair'])
             tools.assert_not_called()
 
+    def test_verdict_reask_opt_in_changes_only_the_review_profile(self):
+        lock_path = install.LOCAL / 'images.lock.json'
+        evidence = json.loads(lock_path.with_name('images.evidence.json').read_text())
+        evidence['images']['verifier'] = dict(evidence['images']['worker'], component='verifier')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'images.lock.json'
+            path.with_name('images.evidence.json').write_text(json.dumps(evidence))
+            original = candidate_install.desired_values(install.ROOT, path, install.image_lock(lock_path), verification=True, review=True)
+            reasked = candidate_install.desired_values(install.ROOT, path, install.image_lock(lock_path), verification=True, review=True, verdict_reask=True)
+        self.assertEqual(original['candidate'], reasked['candidate'])
+        before = json.loads(original['review']['configJSON'])
+        after = json.loads(reasked['review']['configJSON'])
+        self.assertNotIn('verdictReask', before['profile'])
+        self.assertIs(after['profile'].pop('verdictReask'), True)
+        self.assertEqual(after, before)
+        self.assertEqual({k: v for k, v in original['review'].items() if k != 'configJSON'},
+                         {k: v for k, v in reasked['review'].items() if k != 'configJSON'})
+        for bad in ({'verdict_reask': True}, {'verdict_reask': 1, 'verification': True, 'review': True}):
+            with self.assertRaises(ValueError):
+                candidate_install.desired_values(install.ROOT, lock_path, {}, **bad)
+
+    def test_verdict_reask_config_is_explicit_and_requires_review(self):
+        fixture = json.loads((install.ROOT / 'examples/homedir.local-install.json').read_text())
+        fixture.update(profile='verification', independentReview=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.json'
+            path.write_text(json.dumps(fixture))
+            original = install_config.load(path)[1]
+            fixture['reviewVerdictReask'] = True
+            path.write_text(json.dumps(fixture))
+            values, digest = install_config.load(path)
+            self.assertIs(values['review_verdict_reask'], True)
+            self.assertNotEqual(digest, original)
+            for value in (1, 'true', None):
+                fixture['reviewVerdictReask'] = value
+                path.write_text(json.dumps(fixture))
+                with self.assertRaises(ValueError):
+                    install_config.load(path)
+            fixture.update(reviewVerdictReask=True, independentReview=False)
+            path.write_text(json.dumps(fixture))
+            with self.assertRaises(ValueError):
+                install_config.load(path)
+        with patch.object(install, 'tools') as tools:
+            with self.assertRaises(ValueError):
+                install.main(['local', '--review-verdict-reask'])
+            with self.assertRaises(ValueError):
+                install.main(['tools', '--review-verdict-reask'])
+            tools.assert_not_called()
+
     def test_disabled_inspection_rejects_hidden_review_credentials(self):
         base = {'containers': [{'name': 'verifier'}]}
         require_review_disabled(base)

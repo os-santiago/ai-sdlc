@@ -2,6 +2,7 @@ package modelbroker
 
 import (
 	"encoding/json"
+	"errors"
 	"path"
 	"regexp"
 	"strings"
@@ -110,6 +111,29 @@ func reviewArguments(name, arguments string) bool {
 // read-only tools OR an explicit final verdict. Unknown message/choice fields,
 // legacy function calls, ambiguous JSON and truncated completions fail closed.
 func ObserveReviewResponse(raw []byte, model string) (ReviewObservation, error) {
+	o, _, err := observeReviewResponse(raw, model)
+	return o, err
+}
+
+// observeReviewResponse is ObserveReviewResponse that also reports whether a
+// refusal broke only the answer format: one complete, well-formed assistant
+// choice that finished with text and no tool calls, whose text is not a valid
+// verdict. Every other refusal (envelope, model, truncation, tools) is not.
+func observeReviewResponse(raw []byte, model string) (ReviewObservation, bool, error) {
+	o, err := observeReviewChoice(raw, model)
+	var format formatRefusal
+	if errors.As(err, &format) {
+		return ReviewObservation{}, true, ErrRejected
+	}
+	return o, false, err
+}
+
+// formatRefusal marks a final answer refused only by the verdict format.
+type formatRefusal struct{}
+
+func (formatRefusal) Error() string { return "review answer format refused" }
+
+func observeReviewChoice(raw []byte, model string) (ReviewObservation, error) {
 	invalid := func() (ReviewObservation, error) { return ReviewObservation{}, ErrRejected }
 	if len(raw) < 1 || len(raw) > 32768 || !utf8.Valid(raw) || model == "" {
 		return invalid()
@@ -169,7 +193,7 @@ func ObserveReviewResponse(raw []byte, model string) (ReviewObservation, error) 
 		}
 		verdict, err := reviewresult.Verdict(*c.Message.Content)
 		if err != nil {
-			return invalid()
+			return ReviewObservation{}, formatRefusal{}
 		}
 		o.Verdict = verdict
 		o.FinalSHA256 = authority.Digest([]byte(*c.Message.Content))
