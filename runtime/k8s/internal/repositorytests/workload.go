@@ -99,6 +99,10 @@ type Pod struct {
 	// (project.DependencyClaimName of the base tree's key) when the manifest
 	// declares verification.dependencies, and empty otherwise.
 	DependencyCache string
+	// Summarize passes SummarizeArgument to the candidate run, for
+	// installations that enable verification failure summaries. Off keeps
+	// every pod byte-identical.
+	Summarize bool
 }
 
 // Names returns the settings ConfigMap (shared by the runs of one
@@ -231,6 +235,9 @@ func CompilePod(p Pod) (Workload, error) {
 	}
 	if Diagnoses(p.Run) {
 		command = append(command, DiagnoseArgument)
+	}
+	if p.Summarize && Summarizes(p.Run) {
+		command = append(command, SummarizeArgument)
 	}
 	mounts := []any{workspace, identity,
 		map[string]any{"name": "scratch", "mountPath": ScratchDirectory},

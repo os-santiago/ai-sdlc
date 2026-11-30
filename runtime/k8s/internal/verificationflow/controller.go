@@ -57,6 +57,12 @@ type DecisionError struct {
 	// sanitized again here. They are only logged (OperatorDiagnostics): never
 	// stored, bound into a proof or passed to a model or reviewer.
 	Diagnostics []RunDiagnostic
+	// Failure is the candidate run's FailureSummary on a "candidate-failed"
+	// refusal of a run given SummarizeArgument, and CandidateResultSHA256 the
+	// digest of the candidate result lines it was read from. The controller
+	// records them with the refusal (FailureRecord); never logged.
+	Failure               *repositorytests.FailureSummary
+	CandidateResultSHA256 string
 }
 
 // SecretRefusal is the reason of a candidate that adds a credential.
@@ -108,13 +114,16 @@ func Run(ctx context.Context, db *store.DB, load PolicyLoader, id string, client
 // observed that class's admission adds to each pod.
 // It reads source anonymously; Runtime.PollOnce uses the installation's reader.
 func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission) (proof BehaviorProof, err error) {
-	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{})
+	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false)
 }
 
 // runWithMailbox fetches the pinned source with reader: anonymously, or with
 // the installation's repository-scoped read credential, which stays in this
-// controller and never reaches a pod, ConfigMap, proof or log.
-func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader) (proof BehaviorProof, err error) {
+// controller and never reaches a pod, ConfigMap, proof or log. With summarize
+// (verification failure summaries enabled), the repository-tests candidate run
+// is asked for a FailureSummary, and a "candidate-failed" refusal records it
+// as a FailureRecord in the refusal's own transaction.
+func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize bool) (proof BehaviorProof, err error) {
 	if db == nil || load == nil || client == nil {
 		return proof, ControllerError{"configuration"}
 	}
@@ -138,6 +147,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	stage := "authority"
 	var resources *podtransport.VerificationResources
 	var testRuns map[string]*podtransport.TestsRun // by ledger kind
+	candidateTree := ""                            // the candidate run's tree digest
 	configUID := ""
 	pods := map[string]string{}
 	cleaned := false
@@ -197,6 +207,18 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			// cleanup above may have outlived it.
 			if errors.As(err, &refused) && db.CheckVerificationClaim(stopCtx, claim) == nil {
 				reason = "comparison-failed"
+			}
+			// A failure summary is recorded with the refusal or not at all;
+			// failing to record it never blocks the refusal itself.
+			if reason == "comparison-failed" && summarize && refused.Failure != nil {
+				record, e := encodeFailureRecord(FailureRecord{Version: FailureRecordVersion, VerificationID: claim.ID, PayloadDigest: request.PayloadDigest,
+					Reason: refused.Reason, CandidateTreeSHA256: candidateTree, CandidateResultSHA256: refused.CandidateResultSHA256, Summary: *refused.Failure})
+				recordCtx, stopRecord := context.WithTimeout(context.Background(), 2*time.Second)
+				recorded := e == nil && db.StopVerificationWithFailure(recordCtx, claim, request.PayloadDigest, record) == nil
+				stopRecord()
+				if recorded {
+					return
+				}
 			}
 			if db.StopVerification(stopCtx, claim, reason) != nil && reason != "uncertain" {
 				// The claim lapsed between the check and the update.
@@ -311,8 +333,11 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			if treeErr != nil {
 				return proof, ControllerError{stage}
 			}
+			if run == repositorytests.RunCandidate {
+				candidateTree = tree
+			}
 			p := repositorytests.Pod{Namespace: podtransport.VerifierNamespace, MailboxImage: mailboxImage, RuntimeClass: runtimeClass, VerificationID: c.ID(), WorkItemID: c.WorkItemID,
-				Run: run, SourceSHA: c.SourceSHA, TreeSHA256: tree, Verification: v, DependencyCache: cache}
+				Run: run, SourceSHA: c.SourceSHA, TreeSHA256: tree, Verification: v, DependencyCache: cache, Summarize: summarize}
 			// The run shares the tree's bytes with source and encodes it only
 			// while importing, so three runs do not hold three wire copies.
 			planned, e := podtransport.PlanTestsRunTree(client, p, admission, bundle, time.UnixMilli(c.ExpiresAt))

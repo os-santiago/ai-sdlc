@@ -49,6 +49,9 @@ type Runner struct {
 	// Diagnose keeps a failed test run's output excerpt (Run.Diagnostic).
 	// Set only for the runs whose failure refuses the candidate (Diagnoses).
 	Diagnose bool
+	// Summarize gives a failed run a FailureSummary (Run.Failure). Set only
+	// for the candidate run of installations that enable it (Summarizes).
+	Summarize bool
 }
 
 var errRunner = errors.New("repository test runner refused its input")
@@ -58,28 +61,38 @@ var errRunner = errors.New("repository test runner refused its input")
 func (r Runner) Run(ctx context.Context) (Run, error) {
 	v := r.Verification
 	var output *outputTail
-	if r.Diagnose {
-		output = &outputTail{}
+	var failure *failureCollector
+	if r.Summarize {
+		failure = newFailureCollector(r.Workspace)
+	}
+	if r.Diagnose || r.Summarize {
+		output = &outputTail{failure: failure}
 	}
 	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
 	if err != nil {
 		return Run{}, err
 	}
 	result := Run{ExitCode: code}
-	if code != 0 && output != nil {
+	if code != 0 && r.Diagnose {
 		// Operator-only: see MaxDiagnosticBytes for the trust boundary.
 		result.Diagnostic = output.Diagnostic(SecretLiterals(v.Env))
 	}
-	if !found {
-		// The command could not be found: there is no report to read.
-		return result, nil
-	}
-	if v.Result.JUnitPath != "" {
-		tests, err := readReport(r.Workspace, v.Result.JUnitPath)
+	if found && v.Result.JUnitPath != "" {
+		var failing func(classname, name string)
+		if code != 0 && failure != nil {
+			failing = failure.failingCase
+		}
+		tests, err := readReport(r.Workspace, v.Result.JUnitPath, failing)
 		if err != nil {
 			return Run{}, err
 		}
 		result.Tests = tests
+	}
+	if code != 0 && failure != nil {
+		// A command that could not be found has no report: the summary
+		// then holds only what its output showed.
+		output.flush()
+		result.Failure = failure.summary()
 	}
 	return result, nil
 }
@@ -214,7 +227,7 @@ func noSymlinks(root, rel string) error {
 // workspace with O_NOFOLLOW (no symlink anywhere, no race between check and
 // open) and O_NONBLOCK (a FIFO or device cannot block), and reads it only if
 // it is a regular file within the size bound. A missing report yields no tests.
-func readReport(workspace, rel string) (map[string]string, error) {
+func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
 		return nil, errRunner
 	}
@@ -248,7 +261,7 @@ func readReport(workspace, rel string) (map[string]string, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxReportBytes {
 		return nil, errRunner
 	}
-	return ParseJUnit(io.LimitReader(f, MaxReportBytes))
+	return parseJUnit(io.LimitReader(f, MaxReportBytes), failing)
 }
 
 type junitCase struct {
@@ -271,6 +284,12 @@ type junitSuite struct {
 // MaxTests cases (counted with duplicates), suites deeper than MaxSuiteDepth
 // or names longer than MaxNameBytes are refused.
 func ParseJUnit(r io.Reader) (map[string]string, error) {
+	return parseJUnit(r, nil)
+}
+
+// parseJUnit is ParseJUnit that also reports each failing case's class and
+// name to failing, when set, after the bounds above were checked for it.
+func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
 	decoder := xml.NewDecoder(r)
 	decoder.Strict = true
 	decoder.Entity = map[string]string{}
@@ -299,6 +318,9 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 			status := Pass
 			if c.Failure != nil || c.Error != nil {
 				status = Fail
+				if failing != nil {
+					failing(c.Classname, c.Name)
+				}
 			} else if c.Skipped != nil {
 				status = Skip
 			}

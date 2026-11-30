@@ -55,6 +55,8 @@ type outputTail struct {
 	last      []capturedLine // ring of at most maxLastLines
 	next      int            // ring position of the oldest line once full
 	sawOutput bool
+	// failure, when set, inspects every line for a FailureSummary.
+	failure *failureCollector
 }
 
 type capturedLine struct {
@@ -82,6 +84,13 @@ func (t *outputTail) Write(p []byte) (int, error) {
 func (t *outputTail) end() {
 	line := capturedLine{text: strings.TrimSuffix(string(t.line), "\r"), cut: t.cut}
 	t.line, t.cut = t.line[:0], false
+	if t.failure != nil {
+		text := line.text
+		if strings.IndexByte(text, 0x1b) >= 0 {
+			text = terminalEscape.ReplaceAllString(text, "")
+		}
+		t.failure.line(text)
+	}
 	if errorLine(line.text) && len(t.errors) < maxErrorLines {
 		t.errors = append(t.errors, line)
 	}
@@ -93,6 +102,13 @@ func (t *outputTail) end() {
 	t.next = (t.next + 1) % maxLastLines
 }
 
+// flush finishes a last line without a newline, once.
+func (t *outputTail) flush() {
+	if len(t.line) > 0 || t.cut {
+		t.end()
+	}
+}
+
 // Diagnostic returns the sanitized excerpt, or "" when the command wrote
 // nothing. literals are values to redact wherever they occur (see
 // SecretLiterals).
@@ -100,9 +116,7 @@ func (t *outputTail) Diagnostic(literals []string) string {
 	if !t.sawOutput {
 		return ""
 	}
-	if len(t.line) > 0 || t.cut {
-		t.end()
-	}
+	t.flush()
 	clean := func(lines []capturedLine) []string {
 		out := make([]string, 0, len(lines))
 		for _, l := range lines {

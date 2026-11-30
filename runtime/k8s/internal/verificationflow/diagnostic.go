@@ -12,6 +12,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
 
@@ -135,7 +136,14 @@ func compareRuns(v project.Verification, changes []repositorytests.Change, colle
 		if fence() != nil {
 			return decision, nil, ControllerError{"authority"}
 		}
-		return decision, nil, decisionRefusal(decision.Reason, v, results)
+		refused := decisionRefusal(decision.Reason, v, results)
+		// Only a deterministic candidate failure (every repetition agreed,
+		// or Decide would have said uncertain) carries a failure summary,
+		// and only one its runner was asked for and that is well formed.
+		if failure := results[repositorytests.RunCandidate][0].Failure; decision.Reason == store.VerificationFailureReason && failure != nil && repositorytests.ValidFailureSummary(*failure) {
+			refused.Failure, refused.CandidateResultSHA256 = failure, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+		}
+		return decision, nil, refused
 	}
 	return decision, logs, nil
 }

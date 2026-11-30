@@ -361,3 +361,26 @@ func TestDiagnoseArgumentAloneKeepsTheOutputExcerpt(t *testing.T) {
 		t.Fatalf("analyze and diagnose: %+v", r)
 	}
 }
+
+// The optional arguments come in one order, each at most once.
+func TestRunFlagsOrderAndSummarize(t *testing.T) {
+	base := []string{"settings", "scratch", "source", "tree", "1"}
+	for _, tc := range []struct {
+		flags                        []string
+		analyze, diagnose, summarize bool
+		ok                           bool
+	}{
+		{nil, false, false, false, true},
+		{[]string{"diagnose", "summarize"}, false, true, true, true},
+		{[]string{"analyze", "diagnose", "summarize"}, true, true, true, true},
+		{[]string{"summarize"}, false, false, true, true},
+		{[]string{"summarize", "diagnose"}, false, false, false, false},
+		{[]string{"summarize", "summarize"}, false, false, false, false},
+		{[]string{"other"}, false, false, false, false},
+	} {
+		analyze, diagnose, summarize, ok := runFlags(append(append([]string{}, base...), tc.flags...))
+		if ok != tc.ok || (ok && (analyze != tc.analyze || diagnose != tc.diagnose || summarize != tc.summarize)) {
+			t.Fatal(tc.flags, analyze, diagnose, summarize, ok)
+		}
+	}
+}
