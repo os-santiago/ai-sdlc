@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 )
 
 // The independent reviewer reads only the issue text, its acceptance criteria
@@ -184,10 +186,10 @@ func sections(body string) []section {
 	return result
 }
 
-func acceptanceSection(title string) bool {
-	title = strings.TrimSpace(title)
-	return strings.EqualFold(title, "acceptance criteria") || strings.EqualFold(title, "ac")
-}
+// acceptanceSection uses the extraction's own heading rule, so the section
+// whose bullets became the criteria is never also judged as an operational
+// section.
+func acceptanceSection(title string) bool { return normalizedevent.AcceptanceHeading(title) }
 
 // Mirrors normalizedevent's acceptance bullet grammar exactly.
 var criterionBullet = regexp.MustCompile(`^(\s*(?:[-*]|\d+[.)])\s*(?:\[[ xX]\]\s*)?)(.+?)\s*$`)

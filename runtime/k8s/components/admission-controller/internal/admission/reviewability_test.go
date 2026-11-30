@@ -150,3 +150,18 @@ func TestReviewabilityAvoidsFalsePositivesAndLossyRewrites(t *testing.T) {
 		t.Fatalf("unresolved baseline criterion admitted %#v", got)
 	}
 }
+
+// The acceptance section is recognized by the extraction's own heading rule,
+// so a tolerated heading such as "## Acceptance" is never also judged as an
+// operational section.
+func TestTolerantAcceptanceHeadingIsNotAnOperationalSection(t *testing.T) {
+	body := "Keep the budget report.\n\n## Acceptance Criteria:\n- The approval expiry is shown before the budget deadline.\n"
+	issue := Issue{Body: body, AcceptanceCriteria: []string{"The approval expiry is shown before the budget deadline."}}
+	if findings := ReviewabilityFindings(issue); len(findings) != 0 {
+		t.Fatalf("findings = %#v", findings)
+	}
+	issue.Body = strings.Replace(body, "## Acceptance Criteria:", "## Approvals", 1)
+	if findings := ReviewabilityFindings(issue); len(findings) != 1 || findings[0].Kind != OperationalSection {
+		t.Fatalf("findings = %#v", findings)
+	}
+}

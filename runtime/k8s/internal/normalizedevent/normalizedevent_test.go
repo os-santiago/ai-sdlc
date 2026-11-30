@@ -84,3 +84,50 @@ func TestToIssueViewRejectsMissingRepository(t *testing.T) {
 }
 
 func intPtr(v int) *int { return &v }
+
+// Hand-written issues use heading variants (issue
+// os-santiago/quarkus-super-heroes#14 used "## Acceptance"). The heading is
+// tolerant; the explicit list of criteria is still required.
+func TestExtractAcceptanceCriteriaToleratesHeadingVariants(t *testing.T) {
+	for _, heading := range []string{
+		"## Acceptance criteria", "## AC", "## Acceptance", "## Acceptance Criteria:", "### acceptance  criteria",
+		"## **Acceptance criteria**", "##Acceptance", "## Criterios de aceptación", "## Criterios de Aceptacion:",
+		"## CRITERIOS DE ACEPTACIÓN", "# Acceptance criterion",
+	} {
+		body := "Report odd numbers.\n\n" + heading + "\r\n- `is_odd(n)` reports whether n is odd.\n2. Tests cover 0.\n\n## Notes\n- not a criterion\n"
+		got := ExtractAcceptanceCriteria(body)
+		if len(got) != 2 || got[0] != "`is_odd(n)` reports whether n is odd." || got[1] != "Tests cover 0." {
+			t.Fatalf("%q: criteria = %#v", heading, got)
+		}
+	}
+}
+
+func TestExtractAcceptanceCriteriaKeepsTheGate(t *testing.T) {
+	for name, body := range map[string]string{
+		"other heading":       "## Acceptance tests\n- one\n",
+		"heading in prose":    "## Notes on acceptance\n- one\n",
+		"plain text label":    "Acceptance criteria:\n- one\n",
+		"bold label":          "**Acceptance criteria**\n- one\n",
+		"no list":             "## Acceptance\nIt should work well.\n",
+		"list after section":  "## Acceptance\nIt should work.\n## Details\n- one\n",
+		"empty bullets":       "## Acceptance criteria\n- \n* \n",
+		"seven hashes":        "####### Acceptance\n- one\n",
+		"only the word title": "## Acceptance criteria and notes\n- one\n",
+	} {
+		if got := ExtractAcceptanceCriteria(body); got != nil {
+			t.Fatalf("%s: criteria = %#v, want none", name, got)
+		}
+	}
+}
+
+func TestAcceptanceHeading(t *testing.T) {
+	for title, want := range map[string]bool{
+		"Acceptance criteria": true, "acceptance": true, "AC": true, "Acceptance Criteria:": true,
+		"__Acceptance__": true, "Criterios de aceptación": true, "criterio de aceptacion": true,
+		"Acceptance tests": false, "Accept": false, "": false, "Acceptance criteria (draft)": false, "ACK": false,
+	} {
+		if got := AcceptanceHeading(title); got != want {
+			t.Fatalf("AcceptanceHeading(%q) = %v, want %v", title, got, want)
+		}
+	}
+}

@@ -62,28 +62,71 @@ func Decode(raw []byte) (Event, error) {
 	return event, nil
 }
 
-var acceptanceSectionHeading = regexp.MustCompile(`(?im)^#{1,6}\s*(acceptance criteria|ac)\s*$`)
+// headingLine matches one Markdown ATX heading line and captures its title.
+// Headings need no space after '#' (the admission reviewability rules use
+// the same grammar).
+var headingLine = regexp.MustCompile(`^#{1,6}[ \t]*(.*?)[ \t]*$`)
 var bulletLine = regexp.MustCompile(`^\s*(?:[-*]|\d+[.)])\s*(?:\[[ xX]\]\s*)?(.+?)\s*$`)
-var nextHeading = regexp.MustCompile(`(?m)^#{1,6}\s`)
+var nextHeading = regexp.MustCompile(`^#{1,6}\s`)
+
+// acceptanceTitles are the normalized section titles that introduce the
+// acceptance criteria. "Acceptance criteria" and "AC" are the documented
+// form (spec/definition-of-ready.md R2); the rest are equivalents people
+// write by hand (issue os-santiago/quarkus-super-heroes#14 used
+// "## Acceptance" and waited unnoticed). Only the heading is tolerant: the
+// section must still hold at least one bullet or numbered criterion.
+var acceptanceTitles = map[string]bool{
+	"acceptance criteria":     true,
+	"acceptance criterion":    true,
+	"acceptance":              true,
+	"ac":                      true,
+	"criterios de aceptación": true,
+	"criterios de aceptacion": true,
+	"criterio de aceptación":  true,
+	"criterio de aceptacion":  true,
+}
+
+// AcceptanceHeading reports whether a heading title introduces the
+// acceptance criteria. It ignores case, surrounding emphasis (** or __),
+// a trailing colon and repeated spaces, so "Acceptance Criteria:" and
+// "**Acceptance**" match; any other word, such as "Acceptance tests" or
+// "Notes on acceptance", does not.
+func AcceptanceHeading(title string) bool {
+	t := strings.TrimSpace(title)
+	for _, mark := range []string{"**", "__"} {
+		if len(t) > 2*len(mark) && strings.HasPrefix(t, mark) && strings.HasSuffix(t, mark) {
+			t = strings.TrimSpace(t[len(mark) : len(t)-len(mark)])
+		}
+	}
+	t = strings.TrimSpace(strings.TrimSuffix(t, ":"))
+	t = strings.Join(strings.Fields(strings.ToLower(t)), " ")
+	return acceptanceTitles[t]
+}
 
 // ExtractAcceptanceCriteria pulls the checklist/bullet lines out of the
-// "## Acceptance criteria" (or "## AC") section of an issue body, per
+// first acceptance section of an issue body ("## Acceptance criteria", "## AC"
+// or an equivalent AcceptanceHeading accepts), per
 // spec/definition-of-ready.md rules R2/R3. Returns nil when the issue has no
-// such section (callers MUST treat that as DoR failure, not an empty-but-ok
-// list — spec/definition-of-ready.md: "The agent MUST NOT silently implement
-// a best-guess interpretation.").
+// such section or the section holds no bullet (callers MUST treat that as
+// DoR failure, not an empty-but-ok list — spec/definition-of-ready.md: "The
+// agent MUST NOT silently implement a best-guess interpretation.").
 func ExtractAcceptanceCriteria(body string) []string {
-	loc := acceptanceSectionHeading.FindStringIndex(body)
-	if loc == nil {
+	lines := strings.Split(body, "\n")
+	start := -1
+	for i, line := range lines {
+		if m := headingLine.FindStringSubmatch(strings.TrimRight(line, "\r")); m != nil && AcceptanceHeading(m[1]) {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
 		return nil
 	}
-	rest := body[loc[1]:]
-	if end := nextHeading.FindStringIndex(rest); end != nil {
-		rest = rest[:end[0]]
-	}
-
 	var criteria []string
-	for _, line := range strings.Split(rest, "\n") {
+	for _, line := range lines[start:] {
+		if nextHeading.MatchString(line) {
+			break
+		}
 		if match := bulletLine.FindStringSubmatch(line); match != nil {
 			criterion := strings.TrimSpace(match[1])
 			if criterion != "" {
