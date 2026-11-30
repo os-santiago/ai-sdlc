@@ -150,8 +150,9 @@ verifier settings and rendered pods.
   baseline too. Project validation therefore refuses a manifest with
   `dependencies` whose test or analysis commands (their arguments, a `sh -c`
   script, a `MAVEN_ARGS=...` assignment or the manifest's `MAVEN_ARGS`) run
-  Maven with `-pl`, `-projects`, `--projects`, `-rf`, `-resume-from` or
-  `--resume-from`, with or without an attached value. The check is
+  Maven with `pl`, `projects`, `rf` or `resume-from`, with one or two
+  dashes (Maven accepts both for any option) and with or without an attached
+  value. The check is
   deliberately conservative: a command that names Maven anywhere and a
   selection option anywhere is refused.
 

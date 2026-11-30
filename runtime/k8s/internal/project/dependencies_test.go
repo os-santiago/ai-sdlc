@@ -223,6 +223,10 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 		"resume long equals": {"mvn", "-o", "--resume-from=a", "test"},
 		"resume single dash": {"mvn", "-o", "-resume-from=a", "test"},
 		"env resume":         {"env", "MAVEN_ARGS=-rf :a", "mvn", "-o", "test"},
+		"double-dash pl":     {"mvn", "-o", "--pl", "a", "test"},
+		"double-dash pl eq":  {"mvn", "-o", "--pl=a", "test"},
+		"double-dash rf":     {"mvn", "-o", "--rf", ":a", "test"},
+		"double-dash rf eq":  {"mvn", "-o", "--rf=:a", "test"},
 	} {
 		m := withDependencies()
 		m.Verification.Command = command

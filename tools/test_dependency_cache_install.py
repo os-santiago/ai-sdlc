@@ -109,6 +109,9 @@ class DependencyKeyTests(unittest.TestCase):
             'resume short': ['mvn', '-o', '-rf', ':a', 'test'],
             'resume long equals': ['mvn', '-o', '--resume-from=a', 'test'],
             'resume single dash': ['mvn', '-o', '-resume-from', 'a', 'test'],
+            'double-dash pl': ['mvn', '-o', '--pl', 'rest-villains', 'test'],
+            'double-dash pl equals': ['mvn', '-o', '--pl=a', 'test'],
+            'double-dash rf': ['mvn', '-o', '--rf', ':a', 'test'],
         }.items():
             manifest = copy.deepcopy(MANIFEST)
             manifest['verification']['command'] = command

@@ -274,6 +274,11 @@ func TestCutLinesKeepNoPrefixOfALiteral(t *testing.T) {
 	if got := diagnosticOf(t, "[ERROR] login failed for pässword\n", "pässword"); got != "[ERROR] login failed for [redacted]" {
 		t.Fatalf("non-ASCII literal: %q", got)
 	}
+	// The longest prefix across all literals goes, not the first match.
+	line := strings.Repeat("\x1b[0m", 250) + "[ERROR] amber meadow silver\n"
+	if got := diagnosticOf(t, line, "meadow zq8vw3lm9xy12", literal); strings.Contains(got, "amber") || strings.Contains(got, "meadow") {
+		t.Fatalf("longest prefix: %q", got)
+	}
 	// An uncut line ending like a literal's start is left alone.
 	if got := diagnosticOf(t, "[ERROR] am\n", literal); got != "[ERROR] am" {
 		t.Fatalf("uncut line: %q", got)

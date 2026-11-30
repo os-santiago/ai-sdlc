@@ -214,17 +214,24 @@ func printableLiterals(literals []string) []string {
 	return out
 }
 
-// redactLiteralPrefix replaces a trailing part of line that begins a literal
-// (at least two bytes, shorter than the literal), as a cut leaves it.
+// redactLiteralPrefix replaces the longest trailing part of line that begins
+// any literal (at least two bytes, shorter than the literal), as a cut leaves
+// it: the longest across all literals, so a shorter match of one literal
+// cannot leave the rest of another's prefix.
 func redactLiteralPrefix(line string, literals []string) string {
+	best := 0
 	for _, literal := range literals {
-		for k := len(literal) - 1; k >= 2; k-- {
+		for k := len(literal) - 1; k >= 2 && k > best; k-- {
 			if strings.HasSuffix(line, literal[:k]) {
-				return line[:len(line)-k] + secretscan.Redacted
+				best = k
+				break
 			}
 		}
 	}
-	return line
+	if best == 0 {
+		return line
+	}
+	return line[:len(line)-best] + secretscan.Redacted
 }
 
 // dropPartialWord removes the text after the last space (the whole line when
@@ -265,7 +272,9 @@ func SanitizeDiagnostic(text string, literals []string) string {
 // secretName matches env names whose values are credentials.
 var secretName = regexp.MustCompile(`(?i)pass|pwd|secret|token|credential|key`)
 
-// SecretLiterals are the manifest env values to redact from a diagnostic:
+// SecretLiterals are the manifest env values to redact from a diagnostic.
+// Values shorter than four bytes are not redacted (they would match common
+// words), so such a value printed on its own can appear in an excerpt:
 // those of secret-named variables (QUARKUS_DATASOURCE_PASSWORD, DB_PASS,
 // SIGNING_KEY; over-matching such as KEYSTORE_TYPE only redacts more), at least
 // four characters long, longest first so a value inside another goes after it.

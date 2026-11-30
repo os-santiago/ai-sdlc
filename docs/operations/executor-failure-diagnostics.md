@@ -477,7 +477,9 @@ included:
   ASCII. It then redacts:
   - the values of the manifest's `env` variables whose names contain `pass`,
     `pwd`, `secret`, `token`, `credential` or `key`, matched after the
-    filtering, so values split by control bytes are caught;
+    filtering, so values split by control bytes are caught. Values shorter
+    than four bytes are not redacted, because they would match common words,
+    so such a value printed on its own can appear in an excerpt;
   - credential-shaped values: the secret-scan vendor rules, assignments
     (`PASSWORD=...`, `"token": "..."`), XML elements (`<password>...`),
     options (`--password x`), authorization schemes (`Bearer ...`), URL user

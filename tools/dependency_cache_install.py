@@ -61,7 +61,7 @@ SHELL_SEPARATORS = re.compile(r'[ \t\n\r;&|()<>`]+')
 SHELL_QUOTES = re.compile(r'[\'"\\]')
 MAVEN_CONFIG = '.mvn/maven.config'
 REACTOR_SELECTION = ('verification.command or an analysis command selects Maven reactor projects (-pl/--projects or '
-                     '-rf/--resume-from) in %s, but the '
+                     '-rf/--resume-from, with one or two dashes) in %s, but the '
                      'maven-dependencies task fills the cache per module, from the module directory, so offline Maven '
                      'cannot read the other modules\' import BOMs. Run Maven on each module\'s POM instead, for example '
                      '"mvn -o -f <module>/pom.xml test", or sh -c with one such command per module, and fill the cache '
@@ -70,12 +70,17 @@ HOSTNAME = 'kubernetes.io/hostname'
 
 
 def selection(words):
-    """project.reactorSelection over shell words: -pl, -projects or
-    --projects, and -rf, -resume-from or --resume-from, with or without an
-    attached value, also as the start of a MAVEN_ARGS assignment."""
-    words = [w[len('MAVEN_ARGS='):] if w.startswith('MAVEN_ARGS=') else w for w in words]
-    longs = ('-projects', '--projects', '-resume-from', '--resume-from')
-    return any(w.startswith(('-pl', '-rf')) or w in longs or w.startswith(tuple(o + '=' for o in longs)) for w in words)
+    """project.reactorSelection over shell words: pl or projects, and rf or
+    resume-from, with one or two dashes and with or without an attached
+    value, also as the start of a MAVEN_ARGS assignment."""
+    names = []
+    for w in words:
+        w = w[len('MAVEN_ARGS='):] if w.startswith('MAVEN_ARGS=') else w
+        if w.startswith('-'):
+            # Maven's parser takes one or two leading dashes for any option.
+            names.append(w[2:] if w.startswith('--') else w[1:])
+    longs = ('projects', 'resume-from')
+    return any(n.startswith(('pl', 'rf')) or n in longs or n.startswith(tuple(o + '=' for o in longs)) for n in names)
 
 
 def shell_words(text):

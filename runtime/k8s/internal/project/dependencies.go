@@ -63,7 +63,7 @@ var (
 // selection makes Maven read the model of every module in the reactor,
 // including the import BOMs of modules it never builds; offline, those are
 // missing and every run (the baseline too) fails before any test.
-var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis command selects Maven reactor projects (-pl/--projects or -rf/--resume-from), "+
+var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis command selects Maven reactor projects (-pl/--projects or -rf/--resume-from, with one or two dashes), "+
 	"but the dependencies cache is filled per module, so offline Maven cannot read the other modules' import BOMs; "+
 	"run Maven on each module's POM instead, for example \"mvn -o -f <module>/pom.xml test\", or sh -c with one such command per module",
 	ErrManifest)
@@ -122,15 +122,21 @@ func shellWords(text string) []string {
 
 // reactorSelection reports whether token is one of Maven's reactor selection
 // options, with or without an attached value, or a MAVEN_ARGS assignment that
-// starts with one: -pl, -projects or --projects, and -rf, -resume-from or
-// --resume-from (resuming also builds the whole reactor model).
+// starts with one: pl or projects, and rf or resume-from (resuming also
+// builds the whole reactor model). Maven's option parser takes one or two
+// leading dashes for any option, so -pl, --pl, -projects and --projects all
+// count.
 func reactorSelection(token string) bool {
 	token = strings.TrimPrefix(token, "MAVEN_ARGS=")
-	if strings.HasPrefix(token, "-pl") || strings.HasPrefix(token, "-rf") {
+	if !strings.HasPrefix(token, "-") {
+		return false
+	}
+	name := strings.TrimPrefix(strings.TrimPrefix(token, "-"), "-")
+	if strings.HasPrefix(name, "pl") || strings.HasPrefix(name, "rf") {
 		return true
 	}
-	for _, long := range []string{"-projects", "--projects", "-resume-from", "--resume-from"} {
-		if token == long || strings.HasPrefix(token, long+"=") {
+	for _, long := range []string{"projects", "resume-from"} {
+		if name == long || strings.HasPrefix(name, long+"=") {
 			return true
 		}
 	}
