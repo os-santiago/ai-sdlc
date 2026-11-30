@@ -83,6 +83,9 @@ type Planner struct {
 	Threads Threads
 	Forge   Forge
 	Now     func() time.Time
+	// Changes, when set, replaces how the files a pushed round changed are
+	// read (default: the round's start and repaired candidates' deltas).
+	Changes func(context.Context, string) ([]string, error)
 	// Approved, when set, replaces how a pushed round's approved items are
 	// read (default: roundApproved, from the round's republication and the
 	// independent review of its child candidate).

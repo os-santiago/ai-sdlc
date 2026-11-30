@@ -3,6 +3,7 @@ package execution_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
 )
 
 const itemChild = "execution-" + "8888888888888888888888888888888888888888888888888888888888888888"
@@ -119,13 +122,15 @@ func TestExternalReviewResolvesOnlyDeclaredAndApprovedItems(t *testing.T) {
 		legacy              bool // a proof without a per-item section
 		resolved            string
 		notReproduced       string
+		untouched           bool // the repair changed no file of the items
 	}{
-		"both declared, one approved":     {[]string{"PRRT_fixed", "PRRT_other"}, []string{"PRRT_fixed"}, false, "PRRT_fixed", "PRRT_other"},
-		"one declared and approved":       {[]string{"PRRT_fixed"}, []string{"PRRT_fixed"}, false, "PRRT_fixed", "PRRT_other"},
-		"both declared and approved":      {[]string{"PRRT_fixed", "PRRT_other"}, []string{"PRRT_fixed", "PRRT_other"}, false, "PRRT_fixed,PRRT_other", ""},
-		"declared, none approved":         {[]string{"PRRT_fixed", "PRRT_other"}, []string{}, false, "", "PRRT_fixed,PRRT_other"},
-		"nothing declared":                {[]string{}, []string{}, false, "", "PRRT_fixed,PRRT_other"},
-		"proof without a per-item review": {nil, nil, true, "", "PRRT_fixed,PRRT_other"},
+		"both declared, one approved":     {[]string{"PRRT_fixed", "PRRT_other"}, []string{"PRRT_fixed"}, false, "PRRT_fixed", "PRRT_other", false},
+		"one declared and approved":       {[]string{"PRRT_fixed"}, []string{"PRRT_fixed"}, false, "PRRT_fixed", "PRRT_other", false},
+		"both declared and approved":      {[]string{"PRRT_fixed", "PRRT_other"}, []string{"PRRT_fixed", "PRRT_other"}, false, "PRRT_fixed,PRRT_other", "", false},
+		"declared, none approved":         {[]string{"PRRT_fixed", "PRRT_other"}, []string{}, false, "", "PRRT_fixed,PRRT_other", false},
+		"nothing declared":                {[]string{}, []string{}, false, "", "PRRT_fixed,PRRT_other", false},
+		"proof without a per-item review": {nil, nil, true, "", "PRRT_fixed,PRRT_other", false},
+		"approved but file untouched":     {[]string{"PRRT_fixed"}, []string{"PRRT_fixed"}, false, "", "PRRT_fixed,PRRT_other", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := enabledPolicy()
@@ -136,6 +141,16 @@ func TestExternalReviewResolvesOnlyDeclaredAndApprovedItems(t *testing.T) {
 				review = roundItemReview(t, items, c.addressed, c.approved)
 			}
 			insertRoundReview(t, f, l, "publication-"+strings.Repeat("9", 64), review, nil)
+			changed := []string{path}
+			if c.untouched {
+				changed = []string{"src/main/java/Other.java"}
+			}
+			planner.Changes = func(_ context.Context, id string) ([]string, error) {
+				if id != l.ID() {
+					return nil, errors.New("wrong round")
+				}
+				return changed, nil
+			}
 			threads.threads = []externalreview.Thread{
 				{ID: "PRRT_fixed", CommentID: 1, Author: "coderabbitai", Path: path, Line: 3, Body: "The assertion is vacuous."},
 				{ID: "PRRT_other", CommentID: 2, Author: "coderabbitai", Path: path, Line: 9, Body: "Rename this."},
@@ -184,7 +199,10 @@ func TestExternalReviewRoundEvidenceMustBind(t *testing.T) {
 			command["candidateId"] = "execution-" + strings.Repeat("7", 64)
 		},
 		"another round": func(_ *testing.T, command, _ map[string]any) {
-			command["externalReview"] = map[string]any{"roundID": "external-repair-" + strings.Repeat("7", 64)}
+			command["externalReview"].(map[string]any)["roundID"] = "external-repair-" + strings.Repeat("7", 64)
+		},
+		"other round items": func(_ *testing.T, command, _ map[string]any) {
+			command["externalReview"].(map[string]any)["feedbackSHA256"] = strings.Repeat("7", 64)
 		},
 		"no reference": func(_ *testing.T, command, _ map[string]any) { delete(command, "externalReview") },
 		"proof of another": func(_ *testing.T, _, proof map[string]any) {
@@ -208,6 +226,7 @@ func TestExternalReviewRoundEvidenceMustBind(t *testing.T) {
 			l := insertPushedItemsRound(t, f, subject, items)
 			insertRoundReview(t, f, l, "publication-"+strings.Repeat("9", 64), roundItemReview(t, items, []string{"PRRT_fixed"}, []string{"PRRT_fixed"}),
 				func(command, proof map[string]any) { mutate(t, command, proof) })
+			planner.Changes = func(context.Context, string) ([]string, error) { return []string{"src/main/java/A.java"}, nil }
 			threads.threads = []externalreview.Thread{{ID: "PRRT_fixed", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous."}}
 			if out, e := planner.Step(context.Background(), subject); e == nil || len(forge.replies) != 0 || len(forge.resolves) != 0 {
 				t.Fatal("unbound evidence answered", out, e, forge.replies, forge.resolves)
@@ -218,13 +237,75 @@ func TestExternalReviewRoundEvidenceMustBind(t *testing.T) {
 			}
 		})
 	}
+	// The review read must be the passed review of the round's own child.
+	for name, statement := range map[string]string{
+		"review not passed":           `UPDATE review_runs SET state='failed',reason='uncertain',proof=NULL WHERE id='review-'||repeat('8',64)`,
+		"review of another candidate": `UPDATE review_runs SET candidate_id='execution-'||repeat('6',64) WHERE id='review-'||repeat('8',64)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := enabledPolicy()
+			f, threads, forge, planner, subject := plannerFixture(t, &cfg)
+			l := insertPushedItemsRound(t, f, subject, items)
+			insertRoundReview(t, f, l, "publication-"+strings.Repeat("9", 64), roundItemReview(t, items, []string{"PRRT_fixed"}, []string{"PRRT_fixed"}), nil)
+			tx, e := f.Admin.Pool.Begin()
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer tx.Rollback()
+			if _, e = tx.Exec(`SET LOCAL session_replication_role = replica`); e != nil {
+				t.Fatal(e)
+			}
+			if _, e = tx.Exec(statement); e != nil {
+				t.Fatal(e)
+			}
+			if e = tx.Commit(); e != nil {
+				t.Fatal(e)
+			}
+			planner.Changes = func(context.Context, string) ([]string, error) { return []string{"src/main/java/A.java"}, nil }
+			threads.threads = []externalreview.Thread{{ID: "PRRT_fixed", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous."}}
+			if out, e := planner.Step(context.Background(), subject); e == nil || len(forge.replies) != 0 {
+				t.Fatal("unbound review answered", out, e, forge.replies)
+			}
+		})
+	}
 	// Control: the same evidence unchanged answers and resolves the item.
 	cfg := enabledPolicy()
 	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
 	l := insertPushedItemsRound(t, f, subject, items)
 	insertRoundReview(t, f, l, "publication-"+strings.Repeat("9", 64), roundItemReview(t, items, []string{"PRRT_fixed"}, []string{"PRRT_fixed"}), nil)
+	planner.Changes = func(context.Context, string) ([]string, error) { return []string{"src/main/java/A.java"}, nil }
 	threads.threads = []externalreview.Thread{{ID: "PRRT_fixed", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous."}}
 	if out, e := planner.Step(context.Background(), subject); e != nil || len(forge.resolves) != 1 {
 		t.Fatal("bound evidence", out, e, forge.replies, forge.resolves)
+	}
+}
+
+// A published record of an ordinary candidate never carries a per-item
+// review: even a signed publication over a proof with such a section (which
+// the handoff never signs) is refused by the published proof check.
+func TestPublishedProofRefusesASectionWithoutAReference(t *testing.T) {
+	ctx := context.Background()
+	for _, tamper := range []bool{false, true} {
+		var rewrite func([]byte) []byte
+		if tamper {
+			rewrite = func(raw []byte) []byte {
+				var proof map[string]any
+				if json.Unmarshal(raw, &proof) != nil {
+					t.Fatal("proof")
+				}
+				proof["externalReview"] = externalreview.ItemReview{FeedbackSHA256: strings.Repeat("1", 64), Addressed: []string{"PRRT_a"}, Approved: []string{"PRRT_a"}}
+				out, _ := json.Marshal(proof)
+				return out
+			}
+		}
+		f := execution.NewPublishedMergeTestFixtureWithReviewProof(t, rewrite)
+		load := func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil }
+		review := func() (publicationflow.ReviewPolicy, error) {
+			return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+		}
+		_, _, e := publicationflow.CurrentPublishedProof(ctx, f.DB, load, review, f.PublicationID)
+		if tamper == (e == nil) {
+			t.Fatal("published proof", tamper, e)
+		}
 	}
 }

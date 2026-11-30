@@ -244,11 +244,11 @@ ITEM <thread>: addressed
 or
 ITEM <thread>: not_addressed
 Write "addressed" only when the candidate's code fixes the finding; when in
-doubt, write "not_addressed". Start no other line with the word "item". Judge
+doubt, write "not_addressed". Start no other line with "ITEM" and a thread. Judge
 the whole candidate as usual for the verdict line: an item you judge
 not_addressed alone does not require request_changes.`
 	if len(r.Addressed) == 0 {
-		instructions = `The generator declared no item, so write no line starting with the word "item".`
+		instructions = `The generator declared no item, so write no ITEM line.`
 	}
 	return `
 This candidate is an automatic repair of the third-party review threads below,

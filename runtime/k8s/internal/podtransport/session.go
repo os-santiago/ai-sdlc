@@ -54,7 +54,7 @@ func Bind(ctx context.Context, c *Client, b Binding) (*Session, error) {
 	if c == nil || c.http == nil || c.config == nil {
 		return nil, ErrTransport
 	}
-	if len(b.Assignment) == 0 || len(b.Assignment) > executor.MaxAssignmentBytes || len(b.Profile) == 0 || len(b.Profile) > executor.MaxProfileBytes || len(b.ADev) == 0 || len(b.ADev) > 64*1024 {
+	if len(b.Assignment) == 0 || len(b.Assignment) > executor.MaxWireAssignmentBytes || len(b.Profile) == 0 || len(b.Profile) > executor.MaxProfileBytes || len(b.ADev) == 0 || len(b.ADev) > 64*1024 {
 		return nil, ErrTransport
 	}
 	b.Assignment = append([]byte(nil), b.Assignment...)

@@ -115,27 +115,32 @@ func TestParseItemVerdictsIsStrict(t *testing.T) {
 		t.Fatal("no declared item", approved, e)
 	}
 	for name, message := range map[string]string{
-		"missing item":     "ITEM PRRT_a: addressed\nVERDICT: approve",
-		"repeated item":    "ITEM PRRT_a: addressed\nITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nVERDICT: approve",
-		"undeclared item":  "ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nITEM PRRT_c: addressed\nVERDICT: approve",
-		"swapped item":     "ITEM PRRT_a: addressed\nITEM PRRT_c: addressed\nVERDICT: approve",
-		"other value":      "ITEM PRRT_a: fixed\nITEM PRRT_b: addressed\nVERDICT: approve",
-		"lower case":       "item PRRT_a: addressed\nITEM PRRT_b: addressed\nVERDICT: approve",
-		"indented":         "  ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nVERDICT: approve",
-		"trailing text":    "ITEM PRRT_a: addressed, mostly\nITEM PRRT_b: addressed\nVERDICT: approve",
-		"prose item line":  "ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nItem two looks fine.\nVERDICT: approve",
-		"markdown":         "ITEM PRRT_a: **addressed**\nITEM PRRT_b: addressed\nVERDICT: approve",
-		"invalid UTF-8":    "ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\n\xff\nVERDICT: approve",
-		"none at all":      "VERDICT: approve",
-		"undeclared alone": "ITEM PRRT_a: addressed\nVERDICT: approve",
+		"missing item":    "ITEM PRRT_a: addressed\nVERDICT: approve",
+		"repeated item":   "ITEM PRRT_a: addressed\nITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nVERDICT: approve",
+		"undeclared item": "ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nITEM PRRT_c: addressed\nVERDICT: approve",
+		"swapped item":    "ITEM PRRT_a: addressed\nITEM PRRT_c: addressed\nVERDICT: approve",
+		"other value":     "ITEM PRRT_a: fixed\nITEM PRRT_b: addressed\nVERDICT: approve",
+		"lower case":      "item PRRT_a: addressed\nITEM PRRT_b: addressed\nVERDICT: approve",
+		"indented":        "  ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nVERDICT: approve",
+		"trailing text":   "ITEM PRRT_a: addressed, mostly\nITEM PRRT_b: addressed\nVERDICT: approve",
+		"prose item ID":   "ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\nItem PRRT_b looks fine.\nVERDICT: approve",
+		"markdown":        "ITEM PRRT_a: **addressed**\nITEM PRRT_b: addressed\nVERDICT: approve",
+		"invalid UTF-8":   "ITEM PRRT_a: addressed\nITEM PRRT_b: addressed\n\xff\nVERDICT: approve",
+		"none at all":     "VERDICT: approve",
 	} {
-		ids := declared
-		if name == "undeclared alone" {
-			ids = []string{}
-		}
-		if _, e := ParseItemVerdicts(message, ids); e == nil {
+		if _, e := ParseItemVerdicts(message, declared); e == nil {
 			t.Fatal("item verdicts accepted:", name)
 		}
+	}
+	// Prose and quoted code that merely start with "item" are not verdict
+	// lines, and fenced code is never read.
+	prose := "Item 2 of the list is fine.\n```\nitem = items[0]\nITEM PRRT_b: addressed\n```\nitem = items[0] in the loop.\nITEM PRRT_a: addressed\nITEM PRRT_b: not_addressed\nVERDICT: approve"
+	if approved, e := ParseItemVerdicts(prose, declared); e != nil || !slices.Equal(approved, []string{"PRRT_a"}) {
+		t.Fatal("prose refused", approved, e)
+	}
+	// Nothing declared: nothing is read, whatever the message says.
+	if approved, e := ParseItemVerdicts("ITEM PRRT_a: addressed\nVERDICT: approve", []string{}); e != nil || len(approved) != 0 {
+		t.Fatal("undeclared line read", approved, e)
 	}
 	if _, e := ParseItemVerdicts("ITEM PRRT_a: addressed\nITEM PRRT_a: addressed", []string{"PRRT_a", "PRRT_a"}); e == nil {
 		t.Fatal("a repeated declared ID was accepted")
@@ -153,6 +158,7 @@ func TestItemReviewBindsItemsAndDeclaration(t *testing.T) {
 		t.Fatal("approved set", set, e)
 	}
 	for name, bad := range map[string]ItemReview{
+		"declared twice":        {FeedbackSHA256: digest, Addressed: []string{"PRRT_a", "PRRT_a"}, Approved: []string{}},
 		"approved not declared": {FeedbackSHA256: digest, Addressed: []string{"PRRT_a"}, Approved: []string{"PRRT_b"}},
 		"approved out of order": {FeedbackSHA256: digest, Addressed: []string{"PRRT_a", "PRRT_b"}, Approved: []string{"PRRT_b", "PRRT_a"}},
 		"approved twice":        {FeedbackSHA256: digest, Addressed: []string{"PRRT_a", "PRRT_b"}, Approved: []string{"PRRT_a", "PRRT_a"}},
@@ -165,6 +171,9 @@ func TestItemReviewBindsItemsAndDeclaration(t *testing.T) {
 	} {
 		if _, e := bad.ApprovedSet(items); e == nil {
 			t.Fatal("item review accepted:", name)
+		}
+		if name == "declared twice" && bad.Shape() {
+			t.Fatal("shape accepted a repeated declared ID")
 		}
 	}
 }

@@ -7,19 +7,24 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // replyAddressed answers the items of every pushed round of the publication
 // whose thread is still unresolved, at most once per thread (journal, intent
 // first):
 //   - addressed, then resolved, when the round's generator declared the item
-//     addressed and the independent review of the repaired candidate
-//     approved it (roundApproved). The candidate as a whole also passed
-//     fresh verification and that review before the push;
-//   - not-reproduced otherwise (not declared, or declared but not approved),
-//     never resolved: a person decides.
+//     addressed, the independent review of the repaired candidate approved
+//     it (roundApproved), and the repaired candidate changed the item's file
+//     (roundChanges): the two model judgements never decide alone. The
+//     candidate as a whole also passed fresh verification and that review
+//     before the push;
+//   - not-reproduced otherwise (not declared, not approved, or its file
+//     untouched), never resolved: a person decides.
 //
 // A thread a person replied in gets neither (Triage's participant rule,
 // checked on the step's read and again right before each reply and each
@@ -75,6 +80,16 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 		if e != nil {
 			return nil, ErrPlanner
 		}
+		// The deterministic condition next to the two model judgements:
+		// the repaired candidate changed the item's file.
+		changes := p.roundChanges
+		if p.Changes != nil {
+			changes = p.Changes
+		}
+		changed, e := changes(ctx, r.ID)
+		if e != nil {
+			return nil, ErrPlanner
+		}
 		for _, it := range items {
 			if !unresolved[it.Thread] {
 				continue
@@ -88,7 +103,7 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			reply := store.ExternalReviewReply{PublicationID: s.PublicationID, ThreadID: it.Thread}
 			var body string
 			var ok bool
-			if approved[it.Thread] {
+			if approved[it.Thread] && slices.Contains(changed, it.Path) {
 				body, ok = externalreview.AddressedReply(r.ResultHead)
 				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true, "")
 			} else {
@@ -126,25 +141,31 @@ func (p Planner) roundApproved(ctx context.Context, r store.ExternalReviewRoundR
 	if e != nil {
 		return nil, ErrPlanner
 	}
-	var command struct {
-		CandidateID             string `json:"candidateId"`
-		IndependentReviewSHA256 string `json:"independentReviewSHA256"`
-		ExternalReview          *struct {
-			RoundID        string `json:"roundID"`
-			FeedbackSHA256 string `json:"feedbackSHA256"`
-		} `json:"externalReview"`
-	}
-	if json.Unmarshal(evidence.Publication, &command) != nil || command.CandidateID != evidence.ChildCandidateID || command.ExternalReview == nil ||
+	// Both documents are decoded strictly: the signed publication command
+	// and the persisted v1 review proof schema, no unknown or repeated key.
+	var command publication.Command
+	if authority.DecodeStrict(evidence.Publication, &command) != nil || command.CandidateID != evidence.ChildCandidateID || command.ExternalReview == nil ||
 		command.ExternalReview.RoundID != r.ID || command.ExternalReview.FeedbackSHA256 != r.FeedbackSHA256 || command.IndependentReviewSHA256 != authority.Digest(evidence.Proof) {
 		return nil, ErrPlanner
 	}
 	var proof struct {
-		Version        string                     `json:"version"`
-		CandidateID    string                     `json:"candidateID"`
-		Verdict        string                     `json:"verdict"`
-		ExternalReview *externalreview.ItemReview `json:"externalReview"`
+		Version               string                     `json:"version"`
+		ReviewID              string                     `json:"reviewID"`
+		VerificationID        string                     `json:"verificationID"`
+		CandidateID           string                     `json:"candidateID"`
+		BehaviorSHA256        string                     `json:"behaviorSHA256"`
+		ProfileSHA256         string                     `json:"profileSHA256"`
+		ConfigurationSHA256   string                     `json:"configurationSHA256"`
+		AssignmentSHA256      string                     `json:"assignmentSHA256"`
+		CandidateTreeSHA256   string                     `json:"candidateTreeSHA256"`
+		ModelEvidenceSHA256   string                     `json:"modelEvidenceSHA256"`
+		Verdict               string                     `json:"verdict"`
+		SourceUnchanged       bool                       `json:"sourceUnchanged"`
+		PublicationAuthorized bool                       `json:"publicationAuthorized"`
+		ExternalReview        *externalreview.ItemReview `json:"externalReview,omitempty"`
 	}
-	if json.Unmarshal(evidence.Proof, &proof) != nil || proof.Version != "ai-sdlc.independent-review-proof/v1" || proof.Verdict != "approve" || proof.CandidateID != evidence.ChildCandidateID {
+	if authority.DecodeStrict(evidence.Proof, &proof) != nil || proof.Version != "ai-sdlc.independent-review-proof/v1" || proof.Verdict != "approve" ||
+		proof.CandidateID != evidence.ChildCandidateID || proof.VerificationID != command.VerificationID || proof.PublicationAuthorized {
 		return nil, ErrPlanner
 	}
 	if proof.ExternalReview == nil {
@@ -212,4 +233,24 @@ func (p Planner) replyOnce(ctx context.Context, cfg externalreview.Config, s Sub
 		out.Resolved++
 	}
 	return nil
+}
+
+// roundChanges lists the files a pushed round's repaired candidate changed
+// relative to the candidate it started from.
+func (p Planner) roundChanges(ctx context.Context, roundID string) ([]string, error) {
+	start, child, e := p.DB.ExternalReviewRoundCandidates(ctx, roundID)
+	if e != nil {
+		return nil, e
+	}
+	deltas := make([]candidate.Delta, 2)
+	for i, id := range []string{start, child} {
+		c, e := p.DB.ReadPublicationCandidate(ctx, id)
+		if e != nil || workspacebundle.Digest(c.Delta) != c.Record.DeltaSHA256 {
+			return nil, ErrPlanner
+		}
+		if deltas[i], e = candidate.Decode(c.Delta); e != nil {
+			return nil, ErrPlanner
+		}
+	}
+	return externalreview.ChangedPaths(deltas[0], deltas[1])
 }

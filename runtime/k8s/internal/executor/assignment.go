@@ -24,7 +24,16 @@ const (
 	AssignmentVersion  = "ai-sdlc.executor-assignment/v1"
 	ProfileVersion     = "ai-sdlc.executor-profile/v1"
 	MaxAssignmentBytes = 64 * 1024
-	MaxProfileBytes    = 16 * 1024
+	// MaxReviewItemsBytes bounds the encoded ExternalReviewItems member of a
+	// review assignment: at most 16 KiB of fenced items plus at most ten
+	// declared IDs. A review assignment may exceed MaxAssignmentBytes by
+	// exactly that member, so the items never push an otherwise valid review
+	// over the bound; every other assignment keeps MaxAssignmentBytes.
+	MaxReviewItemsBytes = 20 * 1024
+	// MaxWireAssignmentBytes is the largest assignment any transport or
+	// reader accepts; ParseAssignment applies the precise bound.
+	MaxWireAssignmentBytes = MaxAssignmentBytes + MaxReviewItemsBytes
+	MaxProfileBytes        = 16 * 1024
 )
 
 var ErrInvalid = errors.New("invalid executor assignment or profile")
@@ -289,7 +298,7 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["externalReviewItems"] != nil {
 		keys = append(keys, "externalReviewItems")
 	}
-	if strictBound(raw, expected, MaxAssignmentBytes, keys, &a) != nil || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
+	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+reviewItemsBytes(fields["externalReviewItems"]) || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Repair != nil && (a.Attempt != 2 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
@@ -371,4 +380,18 @@ func budgetExitCode(p Profile, monotonic, wall time.Duration) int {
 		return StepBudgetExitCode
 	}
 	return 22
+}
+
+// reviewItemsBytes is the room an ExternalReviewItems member may take beyond
+// MaxAssignmentBytes: its encoded value and key, at most
+// MaxReviewItemsBytes; none without the member.
+func reviewItemsBytes(member json.RawMessage) int {
+	if member == nil {
+		return 0
+	}
+	n := len(member) + len(`,"externalReviewItems":`)
+	if len(member) > MaxReviewItemsBytes {
+		return 0
+	}
+	return n
 }

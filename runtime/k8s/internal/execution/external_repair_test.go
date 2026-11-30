@@ -381,6 +381,11 @@ func TestExternalRepairCaptureEnforcesScope(t *testing.T) {
 			}
 			edit(&bundle)
 			exported := exportExternal(t, l, pod, bundle)
+			// A declaration alone is no change for the step-budget outcome
+			// either.
+			if l.Unchanged(exported) != (name == "unchanged" || name == "declaration-only") {
+				t.Fatal("unchanged export misclassified", name)
+			}
 			if _, e := l.CaptureCandidate(context.Background(), exported); e == nil {
 				t.Fatal("external capture accepted", name)
 			}
@@ -510,4 +515,39 @@ func mustDecodeItems(t *testing.T, raw []byte) []externalreview.Item {
 		t.Fatal(e)
 	}
 	return items
+}
+
+// The store records a capture of an external repair child only with a
+// declaration, and only with the items its own round binds: a child
+// captured without one, or with another round's items, persists nothing.
+func TestExternalRepairCaptureRequiresTheRoundsDeclaration(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, false)
+	child := deriveExternalChild(t, f, 15*time.Minute, nil)
+	if e := deliverExecution(t, f, child.command); e != nil {
+		t.Fatal(e)
+	}
+	l, bundle, scope, pod := startExternalChild(t, f, child)
+	if reason := externalModelCall(t, f, scope, pod, 1); reason != "reserved" {
+		t.Fatal(reason)
+	}
+	bundle.Files = append(bundle.Files, workspacebundle.File{Path: externalAllowedPath, Mode: 0644, Data: []byte("export const repaired = true;\n")})
+	exported := exportExternal(t, l, pod, bundle)
+	other, _ := externalreview.EncodeItems([]externalreview.Item{{Thread: "PRRT_other", Path: externalAllowedPath, Text: "another round"}})
+	own, _ := externalreview.EncodeItems([]externalreview.Item{{Thread: "PRRT_fixture1", Path: externalAllowedPath, Line: 3, Text: "The assertion is vacuous."}})
+	for name, declaration := range map[string]*store.ExternalReviewDeclaration{
+		"no declaration":  nil,
+		"another round's": {Items: other, Addressed: `[]`},
+	} {
+		if e := execution.CaptureDeclaredForTest(t, l, exported, declaration); e == nil {
+			t.Fatal("external capture accepted:", name)
+		}
+	}
+	var n int
+	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM execution_candidates WHERE request_id=$1`, child.command.ID()).Scan(&n); e != nil || n != 0 {
+		t.Fatal("refused capture persisted", n, e)
+	}
+	// Control: the round's own items are accepted.
+	if e := execution.CaptureDeclaredForTest(t, l, exported, &store.ExternalReviewDeclaration{Items: own, Addressed: `["PRRT_fixture1"]`}); e != nil {
+		t.Fatal("the round's own declaration was refused", e)
+	}
 }

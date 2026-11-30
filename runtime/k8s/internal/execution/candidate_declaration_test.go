@@ -24,3 +24,12 @@ func TestCandidateDeclarationOnlyForExternalChildren(t *testing.T) {
 		t.Fatal("an ordinary candidate recorded a declaration")
 	}
 }
+
+// CaptureDeclaredForTest calls the store's declared capture for l's live
+// lifecycle with a delta of exported against the original source, bypassing
+// the lifecycle's own declaration, so tests can offer the store a wrong one.
+func CaptureDeclaredForTest(t *testing.T, l *Lifecycle, exported []byte, declaration *store.ExternalReviewDeclaration) error {
+	t.Helper()
+	_, err := l.db.CaptureLifecycleCandidateDeclared(context.Background(), l.durable, l.model.scope.AllocationID, exported, candidateDelta(t, l, exported), declaration)
+	return err
+}

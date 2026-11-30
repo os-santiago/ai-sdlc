@@ -3,6 +3,8 @@ package execution
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
@@ -135,8 +137,25 @@ func (l *Lifecycle) Unchanged(exported []byte) bool {
 	if err != nil {
 		return false
 	}
+	tree := result.TreeDigest
+	// An external review repair's declaration is not a change: capture takes
+	// it out before comparing trees, and so does this check, so a step-budget
+	// run that only wrote a declaration stops as the step-budget exit.
+	var assignment struct {
+		ExternalReview json.RawMessage `json:"externalReview"`
+	}
+	if json.Unmarshal(l.prepared.assignment, &assignment) == nil && assignment.ExternalReview != nil {
+		if decoded, e := workspacebundle.Decode(exported); e == nil {
+			if i := slices.IndexFunc(decoded.Files, func(f workspacebundle.File) bool { return f.Path == externalreview.DeclarationPath }); i >= 0 {
+				decoded.Files = slices.Delete(decoded.Files, i, i+1)
+				if stripped, e := decoded.TreeDigest(); e == nil {
+					tree = stripped
+				}
+			}
+		}
+	}
 	for _, raw := range [][]byte{l.prepared.originalSource, l.prepared.source} {
-		if base, e := workspacebundle.Inspect(raw); e == nil && base.TreeDigest == result.TreeDigest {
+		if base, e := workspacebundle.Inspect(raw); e == nil && base.TreeDigest == tree {
 			return true
 		}
 	}

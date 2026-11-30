@@ -263,6 +263,26 @@ func republishTarget(ctx context.Context, tx *sql.Tx, payload []byte) (branch st
 	return proof.Branch, proof.PullRequest, parent, true
 }
 
+// ExternalReviewRoundCandidates returns, for a pushed round, the candidate it
+// started from and the repaired candidate it republished.
+func (db *DB) ExternalReviewRoundCandidates(ctx context.Context, roundID string) (string, string, error) {
+	if !externalRoundID.MatchString(roundID) {
+		return "", "", ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return "", "", ErrExternalReview
+	}
+	var start, child string
+	if db.Pool.QueryRowContext(ctx, `SELECT x.start_candidate_id,x.child_request_id FROM external_review_rounds r
+ JOIN external_repair_executions x ON x.round_id=r.id JOIN publication_requests q ON q.id=r.republication_id AND q.candidate_id=x.child_request_id
+ WHERE r.id=$1 AND r.state='pushed' AND q.state='published'`, roundID).Scan(&start, &child) != nil {
+		return "", "", ErrExternalReview
+	}
+	return start, child, nil
+}
+
 // ExternalRepublishRecovery is a republication whose fast-forward the
 // journal shows applied (tree, commit and republish acknowledged, from the
 // write's response or by reconciliation) but whose round was never recorded

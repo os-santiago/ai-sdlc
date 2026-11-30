@@ -140,3 +140,102 @@ func TestExternalReviewItemsAreReviewOnlyContext(t *testing.T) {
 		}
 	}
 }
+
+// maximalItems returns MaxThreadsLimit items whose fenced JSON is as close to
+// MaxFeedbackBytes as the bound allows, with escaped characters.
+func maximalItems(t *testing.T) []externalreview.Item {
+	t.Helper()
+	items := make([]externalreview.Item, externalreview.MaxThreadsLimit)
+	for i := range items {
+		items[i] = externalreview.Item{Thread: "PRRT_" + strings.Repeat(string(rune('a'+i)), 96), Path: "src/" + strings.Repeat("p", 200) + ".java", Line: 99999, Text: "x"}
+	}
+	for {
+		grown := false
+		for i := range items {
+			items[i].Text += "<&>\""
+			if _, e := externalreview.FeedbackDigest(items); e != nil {
+				items[i].Text = items[i].Text[:len(items[i].Text)-4]
+				continue
+			}
+			grown = true
+		}
+		if !grown {
+			return items
+		}
+	}
+}
+
+// The review's per-item context never pushes a review assignment that is
+// valid without it over the bound: a review assignment may exceed
+// MaxAssignmentBytes by exactly its ExternalReviewItems member (at most
+// MaxReviewItemsBytes), while every other assignment keeps the bound.
+func TestReviewItemsFitAMaximalReviewAssignment(t *testing.T) {
+	now := time.Now()
+	a := assignmentFixture(now)
+	// Pad with escaped characters until the plain assignment is exactly
+	// at the bound.
+	a.AcceptanceCriteria = nil
+	for len(a.AcceptanceCriteria) < 8 {
+		a.AcceptanceCriteria = append(a.AcceptanceCriteria, strings.Repeat("<", 1200))
+	}
+	a.Body = strings.Repeat("\x01", 1)
+	for {
+		raw, _ := json.Marshal(a)
+		if len(raw) >= MaxAssignmentBytes {
+			break
+		}
+		a.Body += "a"
+	}
+	for {
+		raw, _ := json.Marshal(a)
+		if len(raw) <= MaxAssignmentBytes {
+			break
+		}
+		a.Body = a.Body[:len(a.Body)-1]
+	}
+	raw, _ := json.Marshal(a)
+	if len(raw) != MaxAssignmentBytes {
+		t.Fatal("fixture size", len(raw))
+	}
+	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e != nil {
+		t.Fatal("a maximal plain assignment was refused", e)
+	}
+	over := a
+	over.Body += "a"
+	raw, _ = json.Marshal(over)
+	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e == nil {
+		t.Fatal("a plain assignment over the bound was accepted")
+	}
+	items := maximalItems(t)
+	ids := make([]string, len(items))
+	for i := range items {
+		ids[i] = items[i].Thread
+	}
+	a.ExternalReviewItems = &externalreview.ReviewItems{Items: items, Addressed: ids}
+	raw, _ = json.Marshal(a)
+	member, _ := json.Marshal(a.ExternalReviewItems)
+	if len(member) > MaxReviewItemsBytes || len(raw) <= MaxAssignmentBytes || len(raw) > MaxWireAssignmentBytes {
+		t.Fatal("worst case outside the bounds", len(member), len(raw))
+	}
+	parsed, e := ParseAssignment(raw, workspacebundle.Digest(raw), now)
+	if e != nil || len(parsed.ExternalReviewItems.Addressed) != externalreview.MaxThreadsLimit {
+		t.Fatal("maximal review items pushed a valid review over the bound", len(raw), e)
+	}
+	// The room is the member's, not the rest's.
+	over.ExternalReviewItems = a.ExternalReviewItems
+	raw, _ = json.Marshal(over)
+	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e == nil {
+		t.Fatal("the items' room was spent on the rest of the assignment")
+	}
+}
+
+// The room beyond MaxAssignmentBytes is the member's own size, never more
+// than MaxReviewItemsBytes, and none without the member.
+func TestReviewItemsRoomIsBounded(t *testing.T) {
+	if reviewItemsBytes(nil) != 0 || reviewItemsBytes(json.RawMessage(strings.Repeat("x", MaxReviewItemsBytes+1))) != 0 {
+		t.Fatal("unbounded room")
+	}
+	if n := reviewItemsBytes(json.RawMessage(`{}`)); n != 2+len(`,"externalReviewItems":`) {
+		t.Fatal("room", n)
+	}
+}

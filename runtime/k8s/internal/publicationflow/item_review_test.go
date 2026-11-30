@@ -34,6 +34,7 @@ func TestMatchItemReviewFollowsTheReference(t *testing.T) {
 		"section without reference": {nil, proof(good)},
 		"another round":             {ref, proof(externalreview.ItemReview{FeedbackSHA256: strings.Repeat("2", 64), Addressed: []string{}, Approved: []string{}})},
 		"approved not declared":     {ref, proof(externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{"PRRT_a"}, Approved: []string{"PRRT_b"}})},
+		"repeated declared":         {ref, proof(externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{"PRRT_a", "PRRT_a"}, Approved: []string{}})},
 		"malformed ID":              {ref, proof(externalreview.ItemReview{FeedbackSHA256: digest, Addressed: []string{"x"}, Approved: []string{}})},
 		"unknown field":             {ref, []byte(`{"version":"ai-sdlc.independent-review-proof/v1","externalReview":{"feedbackSHA256":"` + digest + `","addressed":[],"approved":[],"extra":1}}`)},
 	} {

@@ -321,6 +321,9 @@ func TestExternalRepublishJournalPushesTheRoundOnce(t *testing.T) {
 	if _, e = f.DB.ReadExternalRepublishTarget(ctx, l.ID(), child); e == nil {
 		t.Fatal("a pushed round is still a target")
 	}
+	if start2, child2, e := f.DB.ExternalReviewRoundCandidates(ctx, l.ID()); e != nil || start2 != start || child2 != child {
+		t.Fatal("round candidates", start2, child2, e)
+	}
 }
 
 func TestExternalRepublishTargetRefusesStaleRounds(t *testing.T) {
@@ -366,9 +369,9 @@ func TestExternalRepublishTargetRefusesStaleRounds(t *testing.T) {
 }
 
 // After a push, each item of the round whose thread is still unresolved is
-// answered once: addressed and resolved when its generator declared it and
-// the independent review approved it, not-reproduced (never resolved)
-// otherwise. Triage never answers a thread a
+// answered once: addressed and resolved when its generator declared it, the
+// independent review approved it and the repair changed its file,
+// not-reproduced (never resolved) otherwise. Triage never answers a thread a
 // round owns, even when the push made it outdated.
 func TestExternalReviewAddressedRepliesAfterThePush(t *testing.T) {
 	cfg := enabledPolicy()
@@ -399,6 +402,12 @@ func TestExternalReviewAddressedRepliesAfterThePush(t *testing.T) {
 	// The round's republication and the passed review of its child: the
 	// generator declared PRRT_bot, and the review approved it.
 	insertRoundReview(t, f, l, "publication-"+strings.Repeat("9", 64), roundItemReview(t, items, []string{"PRRT_bot"}, []string{"PRRT_bot"}), nil)
+	planner.Changes = func(_ context.Context, id string) ([]string, error) {
+		if id != l.ID() {
+			return nil, errors.New("wrong round")
+		}
+		return []string{"src/main/java/A.java"}, nil
+	}
 	threads.threads = []externalreview.Thread{
 		{ID: "PRRT_bot", CommentID: 1, Author: "coderabbitai", Path: "src/main/java/A.java", Line: 3, Body: "The assertion is vacuous.", Outdated: true},
 		{ID: "PRRT_kept", CommentID: 2, Author: "coderabbitai", Path: "src/main/java/B.java", Body: "rename this"},
@@ -455,6 +464,7 @@ func pushedRound(t *testing.T, f execution.PublishedMergeTestFixture, planner *e
 	planner.Approved = func(context.Context, store.ExternalReviewRoundRecord, []externalreview.Item) (map[string]bool, error) {
 		return map[string]bool{items[0].Thread: true}, nil
 	}
+	planner.Changes = func(context.Context, string) ([]string, error) { return []string{items[0].Path}, nil }
 	return l
 }
 

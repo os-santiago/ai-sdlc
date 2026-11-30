@@ -22,6 +22,15 @@ func publicationJournalFixture(t *testing.T, configure ...func(*fixture)) (*life
 	t.Helper()
 	f, verifier, review := reviewProofFixture(t, true, configure...)
 	ctx := context.Background()
+	if f.reviewProofTamper != nil {
+		var proof []byte
+		if e := f.Admin.Pool.QueryRow(`SELECT proof FROM review_runs WHERE id=$1`, review.ID).Scan(&proof); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := f.Admin.Pool.Exec(`UPDATE review_runs SET proof=$2 WHERE id=$1`, review.ID, f.reviewProofTamper(proof)); e != nil {
+			t.Fatal(e)
+		}
+	}
 	if _, e := f.Admin.Pool.Exec(`GRANT SELECT,INSERT ON publication_handoffs TO aisdlc_verifier; GRANT SELECT ON publication_handoffs,review_runs,verification_requests TO aisdlc_release_manager; GRANT SELECT,INSERT,UPDATE ON publication_requests,publication_effects TO aisdlc_release_manager; GRANT SELECT ON published_records TO aisdlc_release_manager; GRANT INSERT(publication_id,payload_digest,payload,receipt,proof_digest,proof,effects_digest,effects,authority_expires_at) ON published_records TO aisdlc_release_manager`); e != nil {
 		t.Fatal(e)
 	}

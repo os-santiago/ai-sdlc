@@ -158,16 +158,18 @@ const (
 
 var (
 	itemLine   = regexp.MustCompile(`^ITEM (PRRT_[A-Za-z0-9_-]{1,96}): (addressed|not_addressed)$`)
-	itemMarker = regexp.MustCompile(`(?i)^\s*item\s`)
+	itemMarker = regexp.MustCompile(`(?i)^\s*item\s+prrt_`)
 )
 
 // ParseItemVerdicts reads the per-item verdicts from a reviewer's final
-// message. Every line that starts with the word "item" (any case, after
-// optional white space) must be exactly "ITEM <id>: addressed" or
-// "ITEM <id>: not_addressed"; there is exactly one such line for each
-// declared ID and none for any other ID. It returns the approved IDs in
-// round (declared) order. The message must already be bound to the provider
-// response; the caller checks that.
+// message. Outside fenced code blocks, every line that starts with the word
+// "item" followed by a thread ID (any case, after optional white space) must
+// be exactly "ITEM <id>: addressed" or "ITEM <id>: not_addressed"; there is
+// exactly one such line for each declared ID and none for any other ID.
+// Ordinary prose or quoted code ("item = items[0]", "Item 2 of 3") is not a
+// verdict line. With nothing declared there is nothing to read. It returns
+// the approved IDs in round (declared) order. The message must already be
+// bound to the provider response; the caller checks that.
 func ParseItemVerdicts(message string, addressed []string) ([]string, error) {
 	if len(addressed) > MaxThreadsLimit || !utf8.ValidString(message) {
 		return nil, ErrDeclaration
@@ -179,9 +181,18 @@ func ParseItemVerdicts(message string, addressed []string) ([]string, error) {
 		}
 		declared[id] = true
 	}
+	if len(addressed) == 0 {
+		return []string{}, nil
+	}
 	verdicts := map[string]string{}
+	fenced := false
 	for _, line := range strings.Split(message, "\n") {
-		if !itemMarker.MatchString(line) {
+		// The verdict parser already requires balanced whole-line fences.
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fenced = !fenced
+			continue
+		}
+		if fenced || !itemMarker.MatchString(line) {
 			continue
 		}
 		m := itemLine.FindStringSubmatch(line)

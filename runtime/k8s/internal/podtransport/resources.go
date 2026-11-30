@@ -35,7 +35,7 @@ type Resources struct {
 }
 
 func PlanResources(client *Client, b Binding) (*Resources, error) {
-	if client == nil || client.http == nil || client.config == nil || b.PodUID != "" || len(b.Assignment) == 0 || len(b.Assignment) > executor.MaxAssignmentBytes || len(b.Profile) == 0 || len(b.Profile) > executor.MaxProfileBytes || len(b.ADev) == 0 || len(b.ADev) > 64*1024 {
+	if client == nil || client.http == nil || client.config == nil || b.PodUID != "" || len(b.Assignment) == 0 || len(b.Assignment) > executor.MaxWireAssignmentBytes || len(b.Profile) == 0 || len(b.Profile) > executor.MaxProfileBytes || len(b.ADev) == 0 || len(b.ADev) > 64*1024 {
 		return nil, ErrTransport
 	}
 	b.Assignment = append([]byte(nil), b.Assignment...)

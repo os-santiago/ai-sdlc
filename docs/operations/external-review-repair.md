@@ -30,7 +30,7 @@ It also refuses any work item that has already published (`NOT EXISTS publicatio
 | Generator context | The executor `Assignment.ExternalReview` binds its items through `Lineage.FeedbackSHA256`. It cannot be combined with a review repair, and it is admitted only before the round's deadline |
 | Push | `Writer.FastForward` moves only the pull request branch, only forward, and only if the branch still points at the expected parent. It uses GraphQL `updateRefs` with `beforeOid` and `force: false`, so the server checks both in the same write. It re-reads the branch before and after. A branch that moved, even back to an ancestor in the window between read and write, writes nothing |
 | Replies | `AddressedReply` and `NotApplicableReply` are fixed templates, and `ValidReply` refuses anything else. No review text, path or model output is ever posted. Item IDs that the generator declares or the reviewer judges only select which template a round's own item gets |
-| Per-item addressing | The generator declares the items it addressed (`ParseDeclaration`), and the independent review judges each declared item (`ParseItemVerdicts`). Only an item that is both declared and approved counts as addressed (see [Per-item addressing](#per-item-addressing)) |
+| Per-item addressing | The generator declares the items it addressed (`ParseDeclaration`), and the independent review judges each declared item (`ParseItemVerdicts`). Only an item that is declared, approved, and whose file the repaired candidate changed counts as addressed (see [Per-item addressing](#per-item-addressing)) |
 | Resolution | An addressed thread is resolved. A not-applicable thread is resolved only when `resolveNotApplicable` is true (default false) **and** its code is resolvable; today only `outdated` is (see [Resolution](#resolution)). The journal's constraints enforce the same set |
 | Identity | The publication credential. The installer verifies `pull_requests: write` only when the feature is enabled (see below) |
 
@@ -149,7 +149,7 @@ Capture (`externalreview.TakeDeclaration`) removes the file from the exported wo
 - a listed ID is not the thread ID of an item of the round, is malformed, or is listed twice;
 - the start tree already holds the path.
 
-A missing file declares nothing. A declaration alone is not a change: an export that differs from the start tree only by the file is refused like an unchanged one.
+A missing file declares nothing. A declaration alone is not a change: an export that differs from the start tree only by the file is refused like an unchanged one, and a step-budget run that only wrote the file stops as the step-budget exit (`Lifecycle.Unchanged` takes the file out too).
 
 The capture transaction records, with the candidate, the round's sanitized items (the exact bytes the round's feedback digest binds) and the canonical declared IDs, in round order (`execution_candidates.external_review_items` and `external_review_addressed`, migration 0046). The store records them exactly for an external repair child (its committed `external_repair_executions` row) and only when the items are the ones its round binds. Every other candidate records neither.
 
@@ -159,7 +159,7 @@ The review of an external child gets the items and the declared IDs as review as
 - the items journaled with the candidate are the ones its signed generation's round reference binds (`FeedbackSHA256`);
 - the declaration is canonical for those items.
 
-The assignment digest, and so the review ID and the proof, bind both. The review prompt adds the items inside the same `<untrusted-external-review>` fence as the generator's, with the declared IDs. It asks for one line per declared item before the verdict line, in this form:
+The assignment digest, and so the review ID and the proof, bind both. A review assignment may exceed the 64 KiB assignment bound by exactly its `externalReviewItems` member (at most 20 KiB, `executor.MaxReviewItemsBytes`), so the items never push an otherwise valid review over the bound. Every other assignment keeps the 64 KiB bound. The review prompt adds the items inside the same `<untrusted-external-review>` fence as the generator's, with the declared IDs. It asks for one line per declared item before the verdict line, in this form:
 
 ```text
 ITEM PRRT_abc: addressed
@@ -169,7 +169,7 @@ VERDICT: approve
 
 After the model evidence check, an approved review of an external child is accepted only when both of the following hold:
 - the final message is exactly the provider's (its digest is the one the model evidence binds), so no text that SCC rewrote can decide an item;
-- the final message has exactly one well-formed line for each declared ID, and no other line starting with the word "item".
+- outside fenced code blocks, the final message has exactly one well-formed line for each declared ID, and no other line starting with the word "item" followed by a thread ID. Prose or quoted code such as `item = items[0]` or `Item 2 of 3` is not a verdict line. With nothing declared, no line is read.
 
 Otherwise the review stops at the bounded stage `item-verdicts` and is recorded as uncertain. The overall verdict still judges the whole candidate: an item judged `not_addressed` does not by itself reject it.
 
@@ -191,7 +191,9 @@ After the push, the release manager reads the round's evidence (`store.ExternalR
 - the proof approves the child;
 - the proof's per-item section reviews exactly the round's items.
 
-Any mismatch stops the step before any forge write. A proof without a per-item section approves no item.
+It decodes the command and the proof strictly. Any mismatch stops the step before any forge write. A proof without a per-item section approves no item.
+
+An approved item is answered as addressed and resolved only when the repaired candidate also changed the item's file (its start and repaired candidates' deltas). The two model judgements, which both saw untrusted thread text, never decide alone.
 
 
 ## Republish
@@ -219,14 +221,14 @@ The merge of the original publication expects the head the pushed chain ends at 
 ## Replies after a push
 
 On the next step after a push, each item of a pushed round whose thread is still unresolved is answered once, through the reply journal:
-- `addressed in <commit> after fresh verification and independent review.`, then resolved, when the round's generator declared the item addressed and the independent review approved it (see [Per-item addressing](#per-item-addressing)), and the participant rule still leaves the thread to ai-sdlc;
-- the `not-reproduced` template otherwise (the item was not declared, or was declared but not approved), never resolved: a person decides. Its text is `independent review did not confirm that the repair addressed this finding; a person should decide.`
+- `addressed in <commit> after fresh verification and independent review.`, then resolved, when the round's generator declared the item addressed, the independent review approved it (see [Per-item addressing](#per-item-addressing)), the repaired candidate changed the item's file, and the participant rule still leaves the thread to ai-sdlc;
+- the `not-reproduced` template otherwise (the item was not declared, not approved, or its file is untouched), never resolved: a person decides. Its text is `independent review did not confirm that the repair addressed this finding; a person should decide.`
 
 Threads that a planned or pushed round owns never go back to triage, so a thread the push made outdated is still answered as addressed. ai-sdlc resolves only threads it addressed with a verified and reviewed repair.
 
 A round's thread that a person replied in is never answered or resolved, whether the reply came before the round, during it, or between ai-sdlc's reply and its resolution: right before the reply and right before the resolution, the release manager re-reads the thread's comment authors and the reply journal and applies the participant rule above. The thread keeps holding the merge gate until a person resolves it.
 
-Items that share a file are answered one by one. When a round has two items on one file and the review approves only one of them, exactly that one is answered as addressed and resolved, and the other gets the `not-reproduced` reply and stays open.
+Items that share a file are answered one by one. When a round has two items on one file that the repair changed, and the review approves only one of them, exactly that one is answered as addressed and resolved, and the other gets the `not-reproduced` reply and stays open.
 
 ## Journal and upgrades
 

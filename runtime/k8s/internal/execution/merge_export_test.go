@@ -27,14 +27,31 @@ func NewPublishedMergeTestFixture(t *testing.T, lifetime ...time.Duration) Publi
 	return newPublishedMergeFixture(t, nil, lifetime...)
 }
 
+// NewPublishedMergeTestFixtureWithReviewProof rewrites the passed review
+// proof with rewrite (when set) before the publication is signed over it.
+func NewPublishedMergeTestFixtureWithReviewProof(t *testing.T, rewrite func([]byte) []byte) PublishedMergeTestFixture {
+	t.Helper()
+	return newPublishedMergeFixtureConfigured(t, nil, func(f *fixture) { f.reviewProofTamper = rewrite })
+}
+
 // newPublishedMergeFixture also hands the underlying lifecycle fixture to
 // observe, when set.
 func newPublishedMergeFixture(t *testing.T, observe func(*lifecycleFixture), lifetime ...time.Duration) PublishedMergeTestFixture {
+	t.Helper()
+	return newPublishedMergeFixtureConfigured(t, observe, nil, lifetime...)
+}
+
+// newPublishedMergeFixtureConfigured also applies configure to the
+// underlying fixture.
+func newPublishedMergeFixtureConfigured(t *testing.T, observe func(*lifecycleFixture), configure func(*fixture), lifetime ...time.Duration) PublishedMergeTestFixture {
 	t.Helper()
 	f, db, r := publicationJournalFixture(t, func(f *fixture) {
 		f.Material.Policy.Autonomy = "auto-merge-low"
 		if len(lifetime) == 1 {
 			f.command.ExpiresAt = time.Now().Add(lifetime[0]).UnixMilli()
+		}
+		if configure != nil {
+			configure(f)
 		}
 	})
 	ctx := context.Background()

@@ -115,7 +115,7 @@ func (db *DB) CaptureLifecycleCandidateDeclared(ctx context.Context, l Lifecycle
 		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions WHERE child_request_id=$1)`, l.Claim.ID).Scan(&child) != nil || child != (declaration != nil) {
 			return ErrExecution
 		}
-		if child {
+		if declaration != nil {
 			var bound bool
 			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions x JOIN external_review_rounds r ON r.id=x.round_id
  WHERE x.child_request_id=$1 AND r.feedback_sha256=encode(sha256($2::bytea),'hex'))`, l.Claim.ID, items).Scan(&bound) != nil || !bound {
