@@ -44,6 +44,15 @@ func TestToolProfileBounds(t *testing.T) {
 			t.Fatal("out-of-bounds tool profile accepted", q.Tools, q.MaxSeconds)
 		}
 	}
+	// The live-shaped installed profile (a 600 s model call window, 900 s
+	// generation and 4 calls of 300 s) always parses, so every component
+	// keeps loading it after an upgrade.
+	live := toolProfileFixture()
+	live.CallSeconds, live.Tools = 600, &ToolProfile{Calls: 4, Seconds: 300}
+	raw, _ = json.Marshal(live)
+	if got, err := ParseProfile(raw, workspacebundle.Digest(raw)); err != nil || *got.Tools != *live.Tools || got.CallSeconds != 600 {
+		t.Fatal("live-shaped tool profile refused", err)
+	}
 	review := toolProfileFixture()
 	review.Version = ReviewProfileVersion
 	raw, _ = json.Marshal(review)

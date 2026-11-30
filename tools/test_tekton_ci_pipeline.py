@@ -104,6 +104,8 @@ class ManifestTests(unittest.TestCase):
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-pipelinerun-labels'),
             ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-candidate-configmaps'),
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmaps'),
+            ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-candidate-configmap-deletes'),
+            ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmap-deletes'),
             ('NetworkPolicy', 'ai-sdlc-ci-fetch-dns'), ('NetworkPolicy', 'ai-sdlc-ci-fetch-https'),
             ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'),
             ('Task', 'source-checkout'), ('Task', 'apply-candidate'), ('Task', 'maven-build-test'), ('Task', 'maven-dependencies'),
@@ -144,13 +146,39 @@ class ManifestTests(unittest.TestCase):
         policy = by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-candidate-configmaps']['spec']
         self.assertEqual(policy['matchConstraints']['resourceRules'], [{'apiGroups': [''], 'apiVersions': ['*'],
                                                                         'operations': ['CREATE', 'UPDATE'], 'resources': ['configmaps']}])
-        self.assertEqual({c['name'] for c in policy['matchConditions']}, {'not-root-ca', 'not-cluster-admin'})
+        # The root CA bundle is exempt only for its publisher; the CEL verdicts
+        # are in runtime/k8s/internal/tektontasks/admission_cel_test.go.
+        self.assertEqual({c['name']: c['expression'] for c in policy['matchConditions']}, {
+            'not-root-ca-publisher': "!(object.metadata.name == 'kube-root-ca.crt' && request.userInfo.username in "
+                                     "['system:serviceaccount:kube-system:root-ca-cert-publisher', 'system:kube-controller-manager'])",
+            'not-cluster-admin': "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins'])"})
         rules = ' '.join(v['expression'] for v in policy['validations'])
         for required in ('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$', 'object.immutable == true', '!has(object.binaryData)',
                          'object.data.size() == 2', "'ai-sdlc.io/candidate'"):
             self.assertIn(required, rules)
         binding = by_kind('ValidatingAdmissionPolicyBinding')['ai-sdlc-ci-candidate-configmaps']['spec']
         self.assertEqual((binding['policyName'], binding['validationActions']), ('ai-sdlc-ci-candidate-configmaps', ['Deny']))
+        self.assertEqual(binding['matchResources'], {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-ci'}}})
+
+    def test_configmap_deletes_in_the_ci_namespace_remove_only_candidates(self):
+        # The execution controller's Role may delete ConfigMaps there; RBAC
+        # cannot name them in advance, so admission limits deletes to candidates.
+        policy = by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-candidate-configmap-deletes']['spec']
+        self.assertEqual(policy['failurePolicy'], 'Fail')
+        self.assertEqual(policy['matchConstraints']['resourceRules'], [{'apiGroups': [''], 'apiVersions': ['*'],
+                                                                        'operations': ['DELETE'], 'resources': ['configmaps']}])
+        # Exact expressions; their CEL verdicts are tested in
+        # runtime/k8s/internal/tektontasks/admission_cel_test.go.
+        self.assertEqual({c['name']: c['expression'] for c in policy['matchConditions']}, {
+            'not-kube-system-controller': "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:') && "
+                                          "request.userInfo.username != 'system:kube-controller-manager'",
+            'not-cluster-admin': "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins'])"})
+        self.assertEqual([v['expression'] for v in policy['validations']], [
+            "oldObject.metadata.name.matches('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$') && "
+            "has(oldObject.metadata.labels) && 'ai-sdlc.io/candidate' in oldObject.metadata.labels && "
+            "oldObject.metadata.labels['ai-sdlc.io/candidate'] == 'true'"])
+        binding = by_kind('ValidatingAdmissionPolicyBinding')['ai-sdlc-ci-candidate-configmap-deletes']['spec']
+        self.assertEqual((binding['policyName'], binding['validationActions']), ('ai-sdlc-ci-candidate-configmap-deletes', ['Deny']))
         self.assertEqual(binding['matchResources'], {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-ci'}}})
 
     def test_candidate_and_fetch_pods_fit_beside_the_measured_node_baseline(self):
@@ -873,13 +901,13 @@ class RunToolTests(unittest.TestCase):
     def test_catalog_gates_modules_directories_and_repository(self):
         project = runner.load_project(PROJECT)
         self.assertEqual(project['repository'], 'os-santiago/quarkus-super-heroes')
-        self.assertEqual({n for n, m in project['modules'].items() if m['status'] == 'supported'}, {'rest-villains'})
+        self.assertEqual({n for n, m in project['modules'].items() if m['status'] == 'supported'}, {'rest-villains', 'rest-heroes'})
         self.assertEqual(project['npmDirectories'], ['ui-super-heroes/src/main/webui'])
         base = ['maven-build-test', '--project', str(PROJECT), '--revision', SHA]
         with self.assertRaisesRegex(ValueError, 'pending'):
             runner.main(base + ['--module', 'rest-fights'])
         with self.assertRaisesRegex(ValueError, 'unverified'):
-            runner.main(base + ['--module', 'rest-heroes'])
+            runner.main(base + ['--module', 'rest-narration'])
         with self.assertRaisesRegex(ValueError, 'differs'):
             runner.main(base + ['--repository', 'a/b', '--module', 'rest-villains'])
         with self.assertRaisesRegex(ValueError, 'not in the project catalog'):

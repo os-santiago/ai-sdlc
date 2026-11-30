@@ -17,7 +17,7 @@
       "note": "Playwright UI tests are excluded: the pipeline provisions no browser. -Dtest and -Dit.test replace the plugins' include patterns, so each keeps its own class pattern."
     },
     "rest-heroes": {
-      "status": "unverified",
+      "status": "supported",
       "services": [
         "postgres"
       ],
@@ -27,7 +27,7 @@
         "-Dsurefire.failIfNoSpecifiedTests=false",
         "-Dfailsafe.failIfNoSpecifiedTests=false"
       ],
-      "note": "Reactive PostgreSQL client; same sidecar, not yet run in the pipeline."
+      "note": "Reactive PostgreSQL client on the same sidecar (port 5432, database ci). Passed 2026-11-30 on a gVisor kind worker: maven-build-test 85 tests, 0 failures, after maven-dependencies (85)."
     },
     "rest-narration": {
       "status": "unverified",

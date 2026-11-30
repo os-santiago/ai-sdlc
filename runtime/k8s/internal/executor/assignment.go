@@ -115,6 +115,10 @@ const (
 	MaxToolSeconds = 900
 )
 
+// validate keeps the runtime rule an installed profile always met: the tool
+// window within maxSeconds. The room the model needs around a tool call is an
+// installation rule (tools/candidate_install.py tool_room), so a profile that
+// is already installed keeps loading in every component after an upgrade.
 func (t ToolProfile) validate(maxSeconds int) error {
 	if t.Calls < 1 || t.Calls > MaxToolCalls || t.Seconds < MinToolSeconds || t.Seconds > MaxToolSeconds || t.Seconds > maxSeconds {
 		return ErrInvalid

@@ -93,26 +93,48 @@ def manifest_tools(manifest):
             and t.get('pipeline') in OFFERED_TOOL_PIPELINES]
 
 
+def tool_room(profile, seconds):
+    """The longest tool call a profile leaves room for: the generator waits for
+    a tool inside its own maxSeconds, so the tool window plus one model call
+    window must fit. Raises when seconds exceeds it. (The runtime itself only
+    requires the tool window within maxSeconds, so an installed profile always
+    loads.)"""
+    window = profile.get('callSeconds', DEFAULT_CALL_SECONDS)
+    room = profile['maxSeconds'] - window
+    if seconds > room:
+        raise ValueError('A generator tool call of ' + str(seconds) + ' s leaves no room for the model: the tool window plus '
+                         'one model call window (' + str(window) + ' s) must fit the generation time budget ('
+                         + str(profile['maxSeconds']) + ' s); lower --generation-tool-seconds to ' + str(room)
+                         + ' or raise --generation-seconds')
+    return room
+
+
+def tool_room_warning(profile, seconds):
+    """Advisory: a tool call also follows the model call that requested it.
+    When the tool window plus two model call windows exceed maxSeconds, a tool
+    result that arrives late may leave the generator no turn to read it."""
+    window = profile.get('callSeconds', DEFAULT_CALL_SECONDS)
+    if seconds + 2 * window <= profile['maxSeconds']:
+        return None
+    return ('A ' + str(seconds) + ' s generator tool call plus two ' + str(window) + ' s model call windows (one to request '
+            'the tool, one to read its result) exceeds the ' + str(profile['maxSeconds']) + ' s generation budget: when '
+            'the model and the tool both run long, the generator may not get a turn to read a late tool result. A shorter '
+            '--generation-tool-seconds or model call window avoids it.')
+
+
 def apply_generation_tools(values, calls, seconds):
     """Give the generator profile its tool budget and render the execution
     controller's Role in the Tekton CI namespace (candidate.generatorTools).
 
-    Call after apply_model_upstream: the per-call window and the model call
-    ledger it selects decide whether the budget leaves room. A tool call is an
-    SCC step and needs a model call to request it and another to read its
-    result, and the generator waits for the tool inside its own maxSeconds."""
+    Call after apply_model_upstream: the per-call window it selects decides
+    whether the budget leaves room (tool_room; tool_room_warning is the
+    advisory second window). Steps and model calls need no
+    check: each tool call is one SCC step and needs at least one more model
+    call, and the most calls allowed (8) stay within half of every reviewed
+    step budget (24-32) and call ledger (16, or one call per step)."""
     config = json.loads(values['candidate']['configJSON'])
     profile = config['profile']
-    window = profile.get('callSeconds', DEFAULT_CALL_SECONDS)
-    if seconds > profile['maxSeconds'] - window:
-        raise ValueError('--generation-tool-seconds ' + str(seconds) + ' leaves no room for a model call: one tool call '
-                         'plus one model call window (' + str(window) + ' s) must fit the generation time budget ('
-                         + str(profile['maxSeconds']) + ' s); lower it to ' + str(profile['maxSeconds'] - window)
-                         + ' or raise --generation-seconds')
-    if 2 * calls > profile['maxSteps'] or 2 * calls > config['model']['Limits']['Calls']:
-        raise ValueError('--generation-tool-calls ' + str(calls) + ' leaves too few steps or model calls: at most half of '
-                         'the generation steps (' + str(profile['maxSteps']) + ') and model calls ('
-                         + str(config['model']['Limits']['Calls']) + ') may go to tools')
+    tool_room(profile, seconds)
     profile['tools'] = {'calls': calls, 'seconds': seconds}
     values['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
     values['candidate']['generatorTools'] = True

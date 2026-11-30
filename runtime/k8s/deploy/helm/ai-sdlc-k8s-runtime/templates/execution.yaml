@@ -71,7 +71,11 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: execution-contr
        reads PipelineRuns and cancels them (patch spec.status), and creates
        the candidate ConfigMaps, makes the run own them (patch), and lists
        and deletes unowned ones. Admission there decides which runs and which
-       ConfigMaps (only immutable candidates) are allowed. */}}
+       ConfigMaps (only immutable candidates) are allowed, and that a delete
+       removes only a candidate (ai-sdlc-ci-candidate-configmap-deletes). The
+       installer applies those policies before this grant. List cannot be
+       narrowed: reads are not admitted, and the namespace holds only
+       candidates and the public root CA bundle. */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: ai-sdlc-generator-tools, namespace: ai-sdlc-ci}

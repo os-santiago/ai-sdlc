@@ -339,18 +339,37 @@ Tools are off by default. Enable them at installation:
   tool whose targets are the declared `tekton.modules`.
 - The installer also renders the execution controller's Role
   `ai-sdlc-generator-tools` in `ai-sdlc-ci` (create, get and patch
-  PipelineRuns; create, patch, delete and list candidate ConfigMaps). It
-  creates the owned `ai-sdlc-ci` namespace before the runtime chart, because
-  Tekton CI itself is installed after the runtime.
+  PipelineRuns; create, patch, delete and list candidate ConfigMaps). With
+  generator tools it installs Tekton CI before the runtime chart, so the
+  admission policies that bound that Role exist before the grant: runs are
+  only the catalog pipelines with build-test under `ai-sdlc-offline`,
+  ConfigMaps created or updated are only immutable candidates, and a delete
+  removes only a candidate (`ai-sdlc-ci-candidate-configmap-deletes`; the
+  Kubernetes controllers and cluster administrators are exempt; the root CA
+  bundle can be written only by its publisher). List cannot
+  be narrowed, because reads are not admitted; the namespace holds only
+  candidates and the public root CA bundle. Without generator tools Tekton CI
+  still follows the runtime, so a Tekton failure leaves the runtime intact.
 - **The budget leaves room for the model.** The generator waits for each
-  tool inside its own `maxSeconds`, so one tool call plus one model call
+  tool inside its own `maxSeconds`, so the tool window plus one model call
   window must fit the generation time: `S + callSeconds <= maxSeconds`
-  (`callSeconds` is 60 without a model upstream). With
-  `--generation-seconds 900` and a 600-second model call window that allows at
-  most 300 seconds per call. Each call is also an SCC step and needs a model
-  call to request it and one to read its result, so at most half of the steps
-  and model calls may go to tools; every reviewed step and call budget already
-  satisfies this for 8 calls.
+  (`callSeconds` is 60 without a model upstream). The installer refuses a
+  budget that breaks it, and the model-upstream runtime transition refuses a
+  new call window that would break a recorded one. With
+  `--generation-seconds 900` and a 600-second model call window (what hosted
+  and slower local models need) that allows at most 300 seconds per call.
+- **Advisory second window.** A tool call also follows the model call that
+  requested it. When `S + 2 x callSeconds` exceeds `maxSeconds` (for example
+  300 + 2 x 600 > 900), the plan and installation reports carry a
+  `generatorTools.warning`, also printed: if both the model and the tool run
+  long, the generator may not get a turn to read a late tool result. It is a
+  warning, not a refusal. The runtime itself only requires the tool window
+  within `maxSeconds`, so an installed profile always loads in every
+  component, whatever upgrade path follows.
+- Steps and model calls need no separate check: each tool call is one SCC
+  step and needs at least one more model call, and 8 calls stay within half of
+  every reviewed step budget (24-32) and call ledger (16, or one call per
+  step).
 - Fill the repository's offline Maven cache first
   (`tools/tekton_ci_run.py maven-dependencies`, see
   [Tekton CI](tekton-ci.md#run-it-for-quarkus-super-heroes)); a build that
@@ -377,15 +396,16 @@ The generator then sees `mcp__ai-sdlc__build_test` with the target enum
 `rest-heroes` and `rest-villains`. `-DskipITs=true` keeps a tool call to the
 unit tests, so it fits the per-call window; the independent verification still
 runs the manifest's full `verification` command. Each tool run is one module in
-its own pod, so the catalog's single `postgres` sidecar on port 5432 is meant
-to serve both modules: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
+its own pod, so the catalog's single `postgres` sidecar on port 5432 serves
+both modules: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
 `QUARKUS_DATASOURCE_REACTIVE_URL` to it (database and user `ci`, no password).
 The two-database layout of the `verification` section (rest-heroes on 5433)
 is needed only because verification runs both modules in one pod. The catalog
-cannot select another port, database name or credential, and rest-heroes has
-not been run in the pipeline yet (the module catalog lists it as unverified),
-so check one `tools/tekton_ci_run.py maven-build-test` run of it before
-relying on the tool there.
+cannot select another port, database name or credential, and does not need
+to: on 2026-11-30 `tools/tekton_ci_run.py maven-build-test` passed rest-heroes
+(85 tests, 0 failures) with that single sidecar on a gVisor worker, after
+`maven-dependencies` filled the cache for rest-villains (96 tests) and
+rest-heroes (85).
 
 Reinstall rules follow the other budget fields: repeat the recorded
 `--generation-tool-calls` and `--generation-tool-seconds` on every

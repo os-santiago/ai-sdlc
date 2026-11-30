@@ -103,8 +103,12 @@ func flagValue(t *testing.T, command []string, name string) int {
 // the controller admits the relayed call and renders the sandboxed catalog run.
 func TestInstalledGeneratorToolsAreOfferedAndAdmitted(t *testing.T) {
 	config, profileRaw, adev, policy := installedGeneratorTools(t)
-	if config.Profile.Tools == nil || *config.Profile.Tools != (executor.ToolProfile{Calls: 4, Seconds: 300}) {
-		t.Fatal("profile tool budget", config.Profile.Tools)
+	// The fixture is live-shaped: 600 s model call windows in 900 s with 4
+	// calls of 300 s (the installer warns that a second window does not fit).
+	// LoadRuntime, which every component runs, must keep accepting it.
+	if config.Profile.Tools == nil || *config.Profile.Tools != (executor.ToolProfile{Calls: 4, Seconds: 300}) ||
+		config.Profile.CallSeconds != 600 || config.Profile.MaxSeconds != 900 {
+		t.Fatal("profile tool budget", config.Profile.Tools, config.Profile.CallSeconds, config.Profile.MaxSeconds)
 	}
 	profileDigest := workspacebundle.Digest(profileRaw)
 
@@ -127,7 +131,7 @@ func TestInstalledGeneratorToolsAreOfferedAndAdmitted(t *testing.T) {
 	}
 
 	// Workload: the SCC configuration and the mailbox flags.
-	w, err := executor.Compile(config.Placement.Namespace, config.Placement.WorkerImage, config.Placement.MailboxImage, CIRuntimeClass,
+	w, err := executor.Compile(config.Placement.Namespace, config.Placement.WorkerImage, config.Placement.MailboxImage, "ai-sdlc-offline",
 		assignmentRaw, profileRaw, adev, time.Now())
 	if err != nil {
 		t.Fatal("workload", err)
@@ -246,10 +250,38 @@ func TestInstalledGeneratorToolsAreOfferedAndAdmitted(t *testing.T) {
 	}
 	encoded, _ := json.Marshal(cluster.runs[0])
 	for _, want := range []string{`"name":"ai-sdlc-maven-build-test"`, `"value":"rest-villains"`, `"value":"postgres"`,
-		`"runtimeClassName":"` + CIRuntimeClass + `"`, `"serviceAccountName":"ai-sdlc-ci-runner"`, `"ai-sdlc-candidate-`} {
+		`"serviceAccountName":"ai-sdlc-ci-runner"`, `"ai-sdlc-candidate-`} {
 		if !bytes.Contains(encoded, []byte(want)) {
 			t.Fatal("rendered run lacks", want, string(encoded))
 		}
+	}
+	// Candidate code runs only in build-test, under the literal class and
+	// priority the ai-sdlc-ci admission policy requires (not whatever a
+	// constant says).
+	var run struct {
+		Spec struct {
+			TaskRunSpecs []struct {
+				PipelineTaskName string `json:"pipelineTaskName"`
+				PodTemplate      struct {
+					RuntimeClassName  string `json:"runtimeClassName"`
+					PriorityClassName string `json:"priorityClassName"`
+				} `json:"podTemplate"`
+			} `json:"taskRunSpecs"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(encoded, &run); err != nil {
+		t.Fatal(err)
+	}
+	sandboxed := false
+	for _, spec := range run.Spec.TaskRunSpecs {
+		if spec.PipelineTaskName == "build-test" {
+			sandboxed = spec.PodTemplate.RuntimeClassName == "ai-sdlc-offline" && spec.PodTemplate.PriorityClassName == "ai-sdlc-ci-candidate"
+		} else if spec.PodTemplate.RuntimeClassName != "" {
+			t.Fatal("a fetch task got a runtime class", spec.PipelineTaskName)
+		}
+	}
+	if !sandboxed {
+		t.Fatal("build-test is not under ai-sdlc-offline with the candidate priority", string(encoded))
 	}
 	// The refused fixture run is answered with the fixed failure, through
 	// the real mailbox, to the waiting generator.

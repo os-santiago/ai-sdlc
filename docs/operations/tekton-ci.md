@@ -495,7 +495,7 @@ Logs: `kubectl -n ai-sdlc-ci logs <pipelinerun>-build-test-pod -c step-maven`.
 | Module | Status | Services | Notes |
 | --- | --- | --- | --- |
 | rest-villains | supported | postgres | Playwright UI tests excluded (no browser). |
-| rest-heroes | unverified | postgres | Reactive client; run with `--allow-unverified`. |
+| rest-heroes | supported | postgres | Reactive client on the same sidecar (5432); passed 85/85 on 2026-11-30 under gVisor. |
 | rest-narration | unverified | none | In-process WireMock Dev Services may be disabled by the Dev Services switch. |
 | event-statistics | pending | kafka | Needs a Kafka sidecar. |
 | rest-fights | pending | mongodb, kafka | Needs MongoDB and Kafka sidecars. |

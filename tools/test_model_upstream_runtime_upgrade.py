@@ -132,6 +132,24 @@ class Targets(unittest.TestCase):
         profile = json.loads(self.run_targets(source)['active']['values']['candidate']['configJSON'])['profile']
         self.assertEqual((profile['maxSeconds'], profile['maxSteps'], profile['callSeconds']), (900, 32, 330))
 
+    def test_a_recorded_tool_budget_must_keep_room_under_the_new_call_window(self):
+        # The live shape: a 600 s window in 900 s leaves 300 s for one tool
+        # call (tool + one window); the upgraded profile still parses in Go.
+        upstream = dict(GOOD, seconds=300, callSeconds=600)
+        for seconds, allowed in ((300, True), (301, False)):
+            source = self.source()
+            candidate = json.loads(source['values']['candidate']['configJSON'])
+            candidate['profile'].update(maxSeconds=900, tools={'calls': 4, 'seconds': seconds})
+            source['values']['candidate']['configJSON'] = json.dumps(candidate)
+            with self.subTest(seconds=seconds):
+                if allowed:
+                    profile = json.loads(self.run_targets(source, upstream=upstream)['active']['values']['candidate']['configJSON'])['profile']
+                    self.assertEqual((profile['tools'], profile['callSeconds'], profile['maxSeconds']),
+                                     ({'calls': 4, 'seconds': 300}, 600, 900))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'leaves no room for the model'):
+                        self.run_targets(source, upstream=upstream)
+
     def test_a_recorded_answer_bound_is_inherited_and_sizes_the_benchmark(self):
         self.assertEqual(self.run_targets()['active']['values']['modelGateway']['benchmark']['completionTokens'], 4096)
         source = self.source()

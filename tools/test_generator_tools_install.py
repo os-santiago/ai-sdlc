@@ -64,30 +64,41 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             self.assertEqual(config['profile'].pop('tools'), {'calls': 4, 'seconds': 300})
             self.assertEqual(json.dumps(config, sort_keys=True), default['candidate']['configJSON'])
 
-    def test_budget_leaves_room_for_model_calls(self):
-        # Default window (60 s) in 600 s: one tool call may take up to 540 s.
+    def test_budget_leaves_room_for_a_model_call_and_warns_without_two(self):
+        # Required: the tool window plus one model call window fits maxSeconds.
+        # Default window (60 s) in 600 s: up to 540 s.
         candidate_install.apply_generation_tools(self.values(), 8, 540)
-        with self.assertRaisesRegex(ValueError, 'lower it to 540'):
+        with self.assertRaisesRegex(ValueError, 'lower --generation-tool-seconds to 540'):
             candidate_install.apply_generation_tools(self.values(), 8, 541)
-        # A model upstream with a 600 s window in 900 s leaves 300 s per tool call.
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'upstream.json'
-            path.write_text(json.dumps(UPSTREAM))
-            def upstream():
+        def upstream(call_seconds):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'upstream.json'
+                path.write_text(json.dumps(dict(UPSTREAM, seconds=min(call_seconds - 20, 300), callSeconds=call_seconds)))
                 return candidate_install.apply_model_upstream(
                     self.values(generation_seconds=900, generation_steps=32, model_upstream=True), path)
-            candidate_install.apply_generation_tools(upstream(), 4, 300)
-            with self.assertRaisesRegex(ValueError, 'leaves no room for a model call.*lower it to 300'):
-                candidate_install.apply_generation_tools(upstream(), 4, 301)
-        # At most half the steps and model calls go to tools (each needs a
-        # model call to request it and another to read its result).
-        values = self.values()
-        config = json.loads(values['candidate']['configJSON'])
-        config['model']['Limits']['Calls'] = 6
-        values['candidate']['configJSON'] = json.dumps(config)
-        candidate_install.apply_generation_tools(copy_values(values), 3, 300)
-        with self.assertRaisesRegex(ValueError, 'too few steps or model calls'):
-            candidate_install.apply_generation_tools(copy_values(values), 4, 300)
+        # The live shape: a 600 s window in 900 s leaves exactly 300 s.
+        candidate_install.apply_generation_tools(upstream(600), 4, 300)
+        with self.assertRaisesRegex(ValueError, 'lower --generation-tool-seconds to 300'):
+            candidate_install.apply_generation_tools(upstream(600), 4, 301)
+        # Advisory: a second window (to read the result) that does not fit is
+        # reported, never refused.
+        warning = candidate_install.tool_room_warning
+        self.assertIsNone(warning({'maxSeconds': 600}, 480))
+        self.assertIsNone(warning({'maxSeconds': 900, 'callSeconds': 300}, 300))
+        self.assertIn('may not get a turn to read a late tool result', warning({'maxSeconds': 600}, 481))
+        self.assertIn('two 600 s model call windows', warning({'maxSeconds': 900, 'callSeconds': 600}, 300))
+        self.assertEqual(candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 600}, 300), 300)
+        with self.assertRaisesRegex(ValueError, 'leaves no room'):
+            candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 600}, 301)
+
+    def test_offered_tools_need_declared_modules(self):
+        manifest = json.loads(MANIFEST.read_text())
+        self.assertEqual(candidate_install.manifest_tools(manifest), ['build_test'])
+        tools = manifest['tekton']['tools']
+        for tekton in ({'tools': tools}, {'tools': tools, 'modules': {}}, {'tools': tools, 'modules': []},
+                       {'modules': manifest['tekton']['modules']}, {'modules': manifest['tekton']['modules'], 'tools': {}}):
+            with self.subTest(tekton=tekton):
+                self.assertEqual(candidate_install.manifest_tools(dict(manifest, tekton=tekton)), [])
 
     def test_option_requires_tekton_ci_and_a_manifest_with_tools(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -97,6 +108,8 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             npm_only = Path(directory) / 'npm.json'
             npm_only.write_text(json.dumps(dict(manifest, tekton={'npmDirectories': ['ui'], 'modules': manifest['tekton']['modules'],
                                                                  'tools': [{'name': 'lock', 'pipeline': 'npm-lock-update'}]})))
+            no_modules = Path(directory) / 'no-modules.json'
+            no_modules.write_text(json.dumps(dict(manifest, tekton={'tools': manifest['tekton']['tools']})))
             scope = ['--repository', REPOSITORY]
             full = ['plan', '--profile', 'verification', '--tekton-ci', '--project-manifest', str(MANIFEST)] + scope
             invalid = [
@@ -106,6 +119,8 @@ class GeneratorToolsInstallTests(unittest.TestCase):
                  'tekton.tools entry on maven-build-test'),
                 (['plan', '--profile', 'verification', '--tekton-ci', '--project-manifest', str(npm_only), '--generation-tool-calls', '4'] + scope,
                  'tekton.tools entry on maven-build-test'),
+                (['plan', '--profile', 'verification', '--tekton-ci', '--project-manifest', str(no_modules), '--generation-tool-calls', '4'] + scope,
+                 'tekton.tools entry on maven-build-test and its tekton.modules'),
                 (['plan', '--profile', 'candidate', '--tekton-ci', '--generation-tool-calls', '4'] + scope, 'requires --project-manifest'),
                 (['plan', '--profile', 'shadow', '--tekton-ci', '--generation-tool-calls', '4'] + scope, 'candidate or verification'),
                 (['plan', '--tekton-ci', '--generation-tool-calls', '4'] + scope, 'candidate or verification'),
@@ -158,33 +173,60 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             with self.subTest(tools=bad), installed(broken), self.assertRaisesRegex(ValueError, 'malformed'):
                 candidate_install.require_unchanged_tool_budget(['kubectl'], recorded)
 
-    def test_ci_namespace_is_prepared_owned_before_the_runtime_chart(self):
-        applied = []
-        def run(command, **kwargs):
-            argv = [str(v) for v in command]
-            if 'create' in argv and '--dry-run=client' in argv:
-                # kubectl's own conversion of the reviewed namespace manifest.
-                self.assertIn('kind: Namespace', kwargs['input'])
-                return subprocess.CompletedProcess(argv, 0, json.dumps(
-                    {'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-ci', 'labels': {'pod-security.kubernetes.io/enforce': 'restricted'}}}))
-            if 'get' in argv:
-                return subprocess.CompletedProcess(argv, 0, current)
-            if 'apply' in argv:
-                applied.append(json.loads(kwargs['input']))
+    def local_order(self, *options):
+        """The order of Tekton CI and the runtime chart in a local install.
+
+        Drives install.main through a first local verification install with
+        every cluster, credential and node effect faked, records the Tekton CI
+        install and the Helm upgrade, and stops at the Helm upgrade."""
+        class ChartApplied(Exception):
+            pass
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'ai-sdlc' / 'order-fixture'
+            def run(command, **kwargs):
+                argv = [str(v) for v in command]
+                if argv[:3] == ['kind', 'get', 'clusters']:
+                    return subprocess.CompletedProcess(argv, 0, '')
+                if argv[:3] == ['kind', 'export', 'kubeconfig']:
+                    (state / 'kubeconfig').write_text('fixture only\n')
+                if 'kube-system' in argv and 'jsonpath={.metadata.uid}' in argv:
+                    return subprocess.CompletedProcess(argv, 0, 'fixture-uid')
+                if argv[0] == 'helm' and 'upgrade' in argv:
+                    events.append('chart')
+                    raise ChartApplied()
                 return subprocess.CompletedProcess(argv, 0, '')
-            raise AssertionError(argv)
-        for current in ('', json.dumps({'metadata': {'annotations': {tekton_ci_install.OWNER_ANNOTATION: 'fixture-uid'}}})):
-            applied.clear()
-            self.assertEqual(tekton_ci_install.prepare_namespace(run, ['kubectl'], 'fixture-uid'), 'ai-sdlc-ci')
-            [document] = applied
-            [namespace] = document['items']
-            self.assertEqual(namespace['metadata']['annotations'], {tekton_ci_install.OWNER_ANNOTATION: 'fixture-uid'})
-            self.assertEqual(namespace['metadata']['labels'][tekton_ci_install.OWNER_LABEL], 'owned')
-        current = json.dumps({'metadata': {'annotations': {}}})
-        applied.clear()
-        with self.assertRaisesRegex(ValueError, 'not owned by this installation'):
-            tekton_ci_install.prepare_namespace(run, ['kubectl'], 'fixture-uid')
-        self.assertEqual(applied, [])
+            def tekton(*_args, **_kwargs):
+                events.append('tekton-ci')
+                return {'ready': True}
+            identities = {'authority': {'policyJSON': json.dumps({'repository': REPOSITORY})}}
+            with patch.dict(os.environ, XDG_STATE_HOME=directory), \
+                 patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
+                 patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
+                 patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
+                 patch.object(install.kind_nodes, 'validate_options', return_value=None), \
+                 patch.object(install, 'shadow_intake_config', return_value={}), \
+                 patch.object(install, 'configure_identities', return_value=identities), \
+                 patch.object(candidate_install, 'model_credentials', return_value='1'), \
+                 patch.object(candidate_install, 'review_credentials'), \
+                 patch.object(candidate_install, 'apply_source_credential'), \
+                 patch.object(candidate_install, 'api_cidrs', return_value=['10.96.0.1/32']), \
+                 patch('offline_runtime.install'), \
+                 patch.object(tekton_ci_install, 'install', side_effect=tekton), \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ChartApplied):
+                install.main(['local', '--cluster', 'order-fixture', '--provider', 'podman', '--profile', 'verification',
+                              '--repository', REPOSITORY, '--project-manifest', str(MANIFEST), '--tekton-ci',
+                              '--independent-review', *options])
+        return events
+
+    def test_tekton_ci_admission_precedes_the_chart_grant_with_generator_tools(self):
+        # The chart grants the execution controller its ai-sdlc-ci Role; with
+        # generator tools Tekton CI (namespace, quotas and the admission
+        # policies that bound the Role) is installed before that grant.
+        self.assertEqual(self.local_order('--generation-tool-calls', '4'), ['tekton-ci', 'chart'])
+        # Without tools the runtime still comes first, so a Tekton failure
+        # leaves it intact.
+        self.assertEqual(self.local_order(), ['chart'])
 
     def plan_render(self, *options):
         """The installer's own plan render through the real chart."""
@@ -213,6 +255,9 @@ class GeneratorToolsInstallTests(unittest.TestCase):
         if helm() is None:
             self.skipTest('helm required')
         docs, plan = self.plan_render('--generation-tool-calls', '4')
+        # The live shape (600 s windows in 900 s) is installed with a warning.
+        warning = plan['generatorTools'].pop('warning')
+        self.assertIn('may not get a turn to read a late tool result', warning)
         self.assertEqual(plan['generatorTools'], {'calls': 4, 'seconds': 300, 'tools': ['build_test']})
         execution = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-execution')
         config = json.loads(execution['data']['config.json'])
@@ -240,10 +285,6 @@ class GeneratorToolsInstallTests(unittest.TestCase):
         config = json.loads(next(d for d in plain if d['kind'] == 'ConfigMap'
                                  and d['metadata']['name'] == 'ai-sdlc-execution')['data']['config.json'])
         self.assertNotIn('tools', config['profile'])
-
-
-def copy_values(values):
-    return json.loads(json.dumps(values))
 
 
 if __name__ == '__main__':
