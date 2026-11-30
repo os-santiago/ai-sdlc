@@ -208,6 +208,9 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	prompt := stateDirectory + "/run/prompt.md"
 	promptText := BuildPrompt(a, policy)
+	if ToolsEnabled(p, a.Tools) {
+		promptText = BuildToolPrompt(a, policy, *p.Tools)
+	}
 	if p.Version == ReviewProfileVersion {
 		promptText = BuildReviewPrompt(a, policy, p.MaxSteps)
 	}
