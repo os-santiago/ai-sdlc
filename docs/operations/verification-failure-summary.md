@@ -79,7 +79,7 @@ are untrusted. They are restricted, not sanitized:
   and the behavior proof never carry it (a candidate that fails is never
   proven), and it is never logged, counted in a metric or added to a stop
   line, `DiagnosticStage` or `RefusalDetail`.
-- It is stored in `verification_failures` (migration `0047`), readable and
+- It is stored in `verification_failures` (migration `0048`), readable and
   insertable only by the verifier role. No role may update or delete a row.
 
 A future consumer must treat the summary like issue text: inside an
@@ -124,7 +124,7 @@ verification, are unchanged.
 | old | new, option off | Compatible: no `summarize` argument |
 | old | new, option on | Every verification fails: the old runner refuses the unknown `summarize` argument in the candidate pod |
 
-**Schema.** Migration `0047_verification_failure.sql` creates the empty
+**Schema.** Migration `0048_verification_failure.sql` creates the empty
 table on every installation, enabled or not. The configuration upgrade fence
 admits a source without it (the table is new and empty, and a recorded row is
 a finished verification, never in-flight work).

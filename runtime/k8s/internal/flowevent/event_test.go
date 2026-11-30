@@ -10,7 +10,7 @@ import (
 func valid() Event {
 	return Event{Version: Version, ID: NewID("x"), Time: time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC), Component: "worker",
 		Repository: "os-santiago/ai-sdlc-sample", Issue: 196, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 2,
-		Stage: "execution", Step: "stop", Kind: KindStoppedSafely, Diagnostic: "worker-exit-22", DurationMs: 1000,
+		Stage: "execution", Step: "stop", Kind: KindStoppedSafely, Work: WorkAutomated, Diagnostic: "worker-exit-22", DurationMs: 1000,
 		Attributes: map[string]string{"phase": "start-ready", "exitCode": "22"}}
 }
 
@@ -19,7 +19,12 @@ func TestValidateAcceptsTheContractAndRejectsEverythingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]func(*Event){
-		"version":         func(e *Event) { e.Version = "ai-sdlc.flow-event/v2" },
+		"version":         func(e *Event) { e.Version = "ai-sdlc.flow-event/v3" },
+		"legacy version":  func(e *Event) { e.Version = LegacyVersion },
+		"no work":         func(e *Event) { e.Work = "" },
+		"wrong work":      func(e *Event) { e.Work = WorkGenerative },
+		"unknown work":    func(e *Event) { e.Work = "manual" },
+		"automated call":  func(e *Event) { e.Step, e.Diagnostic = "model-call", "" },
 		"id":              func(e *Event) { e.ID = "not-an-id" },
 		"time":            func(e *Event) { e.Time = time.Time{} },
 		"stage":           func(e *Event) { e.Stage = "deploy" },
@@ -49,8 +54,60 @@ func TestValidateAcceptsTheContractAndRejectsEverythingElse(t *testing.T) {
 	}
 }
 
+// Generative work is exactly a model call of generation or review, or the
+// captured candidate; every other step, in every stage, is automated.
+func TestClassifyIsGenerativeOnlyForModelWork(t *testing.T) {
+	generative := map[string]bool{"execution/model-call": true, "review/model-call": true, "execution/candidate": true}
+	steps := []string{"model-call", "candidate", "tool-call", "claim", "queued", "pod", "config", "verdict", "stop", "cleanup", "lease", "round", "child", "reply", "resolve", "reconciled", "observed", "decision", "work-item", ""}
+	for _, stage := range Stages {
+		for _, step := range steps {
+			want := WorkAutomated
+			if generative[stage+"/"+step] {
+				want = WorkGenerative
+			}
+			if got := Classify(stage, step); got != want {
+				t.Errorf("Classify(%s, %s) = %s, want %s", stage, step, got, want)
+			}
+		}
+	}
+	if got := GenerativeSteps(); strings.Join(got, ",") != "execution/candidate,execution/model-call,review/model-call" {
+		t.Fatal("generative steps", got)
+	}
+	// The external review stage is v2 only and owned by the release manager.
+	e := valid()
+	e.Stage, e.Component, e.Step, e.Kind, e.Diagnostic, e.Attributes = "external-review", "release-manager", "round", KindStarted, "", map[string]string{"round": "1", "childAttempt": "2"}
+	if err := e.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A recorded v1 line decodes as the same fact in v2 form, classified on read;
+// a v1 line using anything v1 did not have is refused.
+func TestDecodeUpgradesLegacyEventsAndRefusesV2FieldsInThem(t *testing.T) {
+	call := `{"version":"ai-sdlc.flow-event/v1","id":"` + NewID("call") + `","time":"2026-11-25T12:00:01Z","component":"worker","issue":1,"stage":"execution","step":"model-call","kind":"progressed","attributes":{"sequence":"1"}}`
+	pod := `{"version":"ai-sdlc.flow-event/v1","id":"` + NewID("pod") + `","time":"2026-11-25T12:00:00Z","component":"worker","issue":1,"stage":"execution","step":"pod","kind":"progressed"}`
+	events, err := Decode(strings.NewReader(call + "\n" + pod + "\n"))
+	if err != nil || len(events) != 2 {
+		t.Fatal(events, err)
+	}
+	if events[0].Version != Version || events[0].Work != WorkAutomated || events[0].ID != NewID("pod") || events[1].Work != WorkGenerative || events[1].ID != NewID("call") {
+		t.Fatal("legacy events not upgraded", events)
+	}
+	for name, input := range map[string]string{
+		"work in v1":         strings.Replace(pod, `"kind"`, `"work":"automated","kind"`, 1),
+		"v2 stage in v1":     strings.Replace(strings.Replace(pod, `"execution"`, `"external-review"`, 1), `"worker"`, `"release-manager"`, 1),
+		"v2 attribute in v1": strings.Replace(call, `"sequence"`, `"round"`, 1),
+		"v2 without work":    strings.Replace(pod, "flow-event/v1", "flow-event/v2", 1),
+		"v2 wrong work":      strings.Replace(strings.Replace(call, "flow-event/v1", "flow-event/v2", 1), `"kind"`, `"work":"automated","kind"`, 1),
+	} {
+		if _, err := Decode(strings.NewReader(input)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
 func TestDecodeRejectsUnknownFieldsDuplicatesAndOversizedLines(t *testing.T) {
-	good := `{"version":"ai-sdlc.flow-event/v1","id":"` + NewID("a") + `","time":"2026-11-25T12:00:00Z","component":"intake","issue":1,"stage":"intake","kind":"completed"}`
+	good := `{"version":"ai-sdlc.flow-event/v2","id":"` + NewID("a") + `","time":"2026-11-25T12:00:00Z","component":"intake","issue":1,"stage":"intake","kind":"completed","work":"automated"}`
 	events, err := Decode(strings.NewReader("# comment\n\n" + good + "\n"))
 	if err != nil || len(events) != 1 {
 		t.Fatal(events, err)
@@ -70,6 +127,8 @@ func TestDecodeRejectsUnknownFieldsDuplicatesAndOversizedLines(t *testing.T) {
 	}
 }
 
+// The committed battery fixture is a v1 recording: it still decodes, and
+// every event comes back classified.
 func TestCommittedFixtureIsValidOrderedAndCoversEveryKind(t *testing.T) {
 	file, err := os.Open("../../components/flow-console/fixtures/evaluation-batteries-29-30.jsonl")
 	if err != nil {
@@ -83,6 +142,7 @@ func TestCommittedFixtureIsValidOrderedAndCoversEveryKind(t *testing.T) {
 	seen := map[string]bool{}
 	for i, e := range events {
 		seen[e.Kind] = true
+		seen[e.Work] = true
 		if i > 0 && e.Time.Before(events[i-1].Time) {
 			t.Fatal("fixture not ordered")
 		}
@@ -91,6 +151,9 @@ func TestCommittedFixtureIsValidOrderedAndCoversEveryKind(t *testing.T) {
 		if !seen[kind] {
 			t.Errorf("fixture lacks kind %s", kind)
 		}
+	}
+	if !seen[WorkGenerative] || !seen[WorkAutomated] {
+		t.Error("fixture not classified")
 	}
 }
 

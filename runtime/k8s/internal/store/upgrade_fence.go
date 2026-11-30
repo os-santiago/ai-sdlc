@@ -62,8 +62,10 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // (a partial unique index replacing the full one) and admits the not-sent
 // reason. 0041 widens the executor source and export size checks to the
 // larger workspace bundle bound. Every other migration needs its own bridge
-// (see ToolJournalMigrations for the one additive table it admits).
-var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql"}
+// (see ToolJournalMigrations for the one additive table it admits). 0047
+// adds the observer's inert SELECT policies on the tool call and external
+// review journals, exactly as 0039 did for the earlier ones.
+var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql"}
 
 // ToolJournalMigrations is NOT a relaxation: 0042 adds the tool_calls table,
 // its owner policy and (through role provisioning) worker grants. It is the
@@ -154,7 +156,7 @@ var ExternalReviewMigrations = []string{"0043_external_review.sql", "0044_extern
 //     still current.
 var AdmissionFeedbackMigrations = []string{"0045_admission_feedback.sql"}
 
-// VerificationFailureMigrations is NOT a relaxation either: 0047 adds the
+// VerificationFailureMigrations is NOT a relaxation either: 0048 adds the
 // verification_failures record, its owner policies and the verifier's
 // insert-only grant. The configuration fence admits a source missing it by
 // the same reviewed argument as the admission feedback journal:
@@ -166,8 +168,8 @@ var AdmissionFeedbackMigrations = []string{"0045_admission_feedback.sql"}
 //     no row is ever in-flight work;
 //   - a source without 0047 has no such table: the fence locks and
 //     inventories only the source tables (it is excluded below for sources
-//     older than 47), and the upgrade's own migrator Job creates it.
-var VerificationFailureMigrations = []string{"0047_verification_failure.sql"}
+//     older than 48), and the upgrade's own migrator Job creates it.
+var VerificationFailureMigrations = []string{"0048_verification_failure.sql"}
 
 var externalReviewTables = []string{"external_review_replies", "external_review_rounds"}
 
@@ -203,12 +205,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 47 || catalog[46].Filename != "0047_verification_failure.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 48 || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 47; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 47)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 48; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 48)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.
@@ -229,8 +231,8 @@ func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedbac
 	if len(source) < 45 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "admission_feedback" })
 	}
-	// Sources older than 0047 have no verification failure record.
-	if len(source) < 47 {
+	// Sources older than 0048 have no verification failure record.
+	if len(source) < 48 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "verification_failures" })
 	}
 	if len(source) < 36 {
@@ -478,7 +480,7 @@ func (db *DB) WithReviewFeedbackUpgradeFence(ctx context.Context, database strin
 // Feedback and all child ledgers must be empty: no historical work gains repair.
 func (db *DB) WithReviewRepairUpgradeFence(ctx context.Context, database string, source []MigrationIdentity, pause func(context.Context, *UpgradeFence) error) error {
 	// The shared table selection also serves the configuration protocol,
-	// which admits the 37- to 47-entry catalogs; this bridge admits only 36 and 37.
+	// which admits the 37- to 48-entry catalogs; this bridge admits only 36 and 37.
 	if len(source) != 36 && len(source) != 37 {
 		return ErrUpgradeFence
 	}

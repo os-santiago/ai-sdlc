@@ -19,7 +19,7 @@ import (
 
 func event(n int) flowevent.Event {
 	return flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("e", fmt.Sprint(n)), Time: time.Date(2026, 11, 25, 12, 0, n, 0, time.UTC),
-		Component: "intake", Repository: "example/app", Issue: 7, Stage: "intake", Step: "observed", Kind: flowevent.KindCompleted}
+		Component: "intake", Repository: "example/app", Issue: 7, Stage: "intake", Step: "observed", Kind: flowevent.KindCompleted, Work: flowevent.WorkAutomated}
 }
 
 type sseMessage struct{ id, event, data string }
@@ -219,7 +219,7 @@ func TestResumedStreamReplaysLongHistoryInBatches(t *testing.T) {
 	var events []flowevent.Event
 	for i := 1; i <= 2500; i++ {
 		events = append(events, flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("bulk", fmt.Sprint(i)), Time: time.Date(2026, 11, 25, 12, 0, 0, i, time.UTC),
-			Component: "intake", Repository: "example/app", Issue: 7, Stage: "intake", Kind: flowevent.KindCompleted})
+			Component: "intake", Repository: "example/app", Issue: 7, Stage: "intake", Kind: flowevent.KindCompleted, Work: flowevent.WorkAutomated})
 	}
 	hub.Publish(events)
 	server := httptest.NewServer((&Server{Hub: hub}).Handler())

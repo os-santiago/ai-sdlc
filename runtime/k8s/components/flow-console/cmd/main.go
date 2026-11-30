@@ -3,7 +3,7 @@
 // Journal mode (DATABASE_URL set) polls the authoritative PostgreSQL journal
 // as the dedicated aisdlc_flow_console role and refuses any other identity.
 // Fixture mode (-fixture or AI_SDLC_FLOW_CONSOLE_FIXTURE) replays recorded
-// ai-sdlc.flow-event/v1 JSON lines without any database, for development and
+// ai-sdlc.flow-event JSON lines (v2, or recorded v1) without any database, for development and
 // screenshots. See docs/operations/flow-console.md.
 package main
 
@@ -47,7 +47,7 @@ func main() {
 
 func run() error {
 	listen := flag.String("listen", env("AI_SDLC_HTTP_ADDRESS", ":8091"), "HTTP listen address")
-	fixture := flag.String("fixture", os.Getenv("AI_SDLC_FLOW_CONSOLE_FIXTURE"), "replay this ai-sdlc.flow-event/v1 JSON lines file instead of the journal")
+	fixture := flag.String("fixture", os.Getenv("AI_SDLC_FLOW_CONSOLE_FIXTURE"), "replay this ai-sdlc.flow-event (v2, or recorded v1) JSON lines file instead of the journal")
 	live := flag.Duration("fixture-live", duration("AI_SDLC_FLOW_CONSOLE_FIXTURE_LIVE", "0s"), "shift the fixture to end this long after start and release it live")
 	poll := flag.Duration("poll", duration("AI_SDLC_FLOW_CONSOLE_POLL", "3s"), "journal poll interval")
 	window := flag.Duration("window", duration("AI_SDLC_FLOW_CONSOLE_WINDOW", "24h"), "journal window: work started within this duration")

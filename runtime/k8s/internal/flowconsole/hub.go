@@ -111,6 +111,17 @@ func (h *Hub) Status() Status {
 	return h.status
 }
 
+// Events returns every retained event, oldest first.
+func (h *Hub) Events() []flowevent.Event {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]flowevent.Event, len(h.entries))
+	for i, e := range h.entries {
+		out[i] = e.Event
+	}
+	return out
+}
+
 // Since returns retained entries after cursor (at most limit), the current
 // cursor, and whether entries after cursor were already evicted (a gap).
 func (h *Hub) Since(cursor uint64, limit int) ([]Entry, uint64, bool) {
