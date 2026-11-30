@@ -215,6 +215,14 @@ func TestReactorSelectionWithAPerModuleCacheIsRefused(t *testing.T) {
 		"quoted concat":      {"/bin/bash", "-c", "mvn -o --pro'jects'=a test"},
 		"double concat":      {"sh", "-c", `mvn -o --pro"jects"=a test`},
 		"escaped":            {"sh", "-c", `mvn -o -\pl a test`},
+		"single-dash long":   {"mvn", "-o", "-projects", "a", "test"},
+		"single-dash equals": {"mvn", "-o", "-projects=a", "test"},
+		"resume short":       {"mvn", "-o", "-rf", ":a", "test"},
+		"resume attached":    {"mvn", "-o", "-rf:a", "test"},
+		"resume long":        {"mvn", "-o", "--resume-from", "a", "test"},
+		"resume long equals": {"mvn", "-o", "--resume-from=a", "test"},
+		"resume single dash": {"mvn", "-o", "-resume-from=a", "test"},
+		"env resume":         {"env", "MAVEN_ARGS=-rf :a", "mvn", "-o", "test"},
 	} {
 		m := withDependencies()
 		m.Verification.Command = command
@@ -259,6 +267,8 @@ func TestPerModuleAndNonMavenCommandsWithACacheAreAccepted(t *testing.T) {
 		"property value":     {"mvn", "-o", "-Dprojects.list=-plain", "test"},
 		"quoted module pom":  {"sh", "-c", "mvn -o -f 'a/pom.xml' test"},
 		"other env args":     {"env", "MAVEN_ARGS=-B", "MAVEN_OPTS=-Xmx1g", "mvn", "-f", "a/pom.xml", "test"},
+		"projects property":  {"mvn", "-o", "-Dprojects=a", "-Dresume-from=x", "test"},
+		"projects in value":  {"mvn", "-o", "-f", "projects/pom.xml", "test"},
 	} {
 		m := withDependencies()
 		m.Verification.Command = command

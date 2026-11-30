@@ -435,7 +435,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			if fence() != nil {
 				return proof, ControllerError{"authority"}
 			}
-			return proof, DecisionError{Reason: decision.Reason, Diagnostics: runDiagnostics(v, results)}
+			return proof, decisionRefusal(decision.Reason, v, results)
 		}
 		if fence() != nil {
 			return proof, ControllerError{"authority"}

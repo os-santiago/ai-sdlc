@@ -65,6 +65,26 @@ func TestRedactNamesTheVendorRule(t *testing.T) {
 	}
 }
 
+func TestRedactCredentialElementsOptionsURLsAndSchemes(t *testing.T) {
+	for line, want := range map[string]string{
+		"<server><id>central</id><password>s3cr3t value</password></server>": "<server><id>central</id><password>[redacted]</password></server>",
+		"<privateKey>abc":                              "<privateKey>[redacted]",
+		"run --password hunter2x --user bob":           "run --password [redacted] --user bob",
+		`login --token "amber meadow" --verbose`:       "login --token [redacted] --verbose",
+		"-passphrase hunter2x":                         "-passphrase [redacted]",
+		"get https://user:pa/ss@word@host/x done":      "get https://[redacted]@host/x done",
+		"clone https://tokenvalue@github.com/x":        "clone https://[redacted]@github.com/x",
+		"fetch https://registry.npmjs.org/@types/node": "fetch https://registry.npmjs.org/@types/node",
+		"sent Bearer abcdefgh12345 to host":            "sent Bearer [redacted] to host",
+		"header basic dXNlcjpwYXNz used":               "header basic [redacted] used",
+		"short bearer abc stays":                       "short bearer abc stays",
+	} {
+		if got := Redact(line); got != want {
+			t.Fatalf("Redact(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
 // Build output stays readable: coordinates, paths, class names and test
 // counts are not credentials.
 func TestRedactKeepsOrdinaryBuildOutput(t *testing.T) {

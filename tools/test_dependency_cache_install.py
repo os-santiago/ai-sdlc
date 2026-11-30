@@ -104,6 +104,11 @@ class DependencyKeyTests(unittest.TestCase):
             'quoted concat': ['bash', '-c', "mvn -o --pro'jects'=a test"],
             'double concat': ['sh', '-c', 'mvn -o --pro"jects"=rest-villains test'],
             'env MAVEN_ARGS': ['env', 'MAVEN_ARGS=--projects=rest-villains', 'mvn', '-o', 'test'],
+            'single-dash long': ['mvn', '-o', '-projects', 'a', 'test'],
+            'single-dash equals': ['mvn', '-o', '-projects=a', 'test'],
+            'resume short': ['mvn', '-o', '-rf', ':a', 'test'],
+            'resume long equals': ['mvn', '-o', '--resume-from=a', 'test'],
+            'resume single dash': ['mvn', '-o', '-resume-from', 'a', 'test'],
         }.items():
             manifest = copy.deepcopy(MANIFEST)
             manifest['verification']['command'] = command
@@ -121,6 +126,7 @@ class DependencyKeyTests(unittest.TestCase):
                               'per-module script': ['sh', '-c', 'mvn -o -f a/pom.xml test && mvn -o -f b/pom.xml test'],
                               'quoted module pom': ['sh', '-c', "mvn -o -f 'a/pom.xml' test"],
                               'env without selection': ['env', 'MAVEN_ARGS=-B', 'mvn', '-f', 'a/pom.xml', 'test'],
+                              'projects property': ['mvn', '-o', '-Dprojects=a', '-f', 'projects/pom.xml', 'test'],
                               'no maven': ['npm', 'test', '--', '-pl']}.items():
             manifest = copy.deepcopy(MANIFEST)
             manifest['verification']['command'] = command
@@ -128,6 +134,8 @@ class DependencyKeyTests(unittest.TestCase):
             deps.dependencies(manifest)
         with self.assertRaisesRegex(ValueError, 'maven.config'):
             deps.refuse_reactor_selection(MANIFEST['verification'], b'-B\n-pl\nrest-villains\n')
+        with self.assertRaisesRegex(ValueError, 'maven.config'):
+            deps.refuse_reactor_selection(MANIFEST['verification'], b'-rf\n:rest-villains\n')
         deps.refuse_reactor_selection(MANIFEST['verification'], b'-B\n-ntp\n')
 
     def test_a_selection_in_the_revision_maven_config_is_refused(self):

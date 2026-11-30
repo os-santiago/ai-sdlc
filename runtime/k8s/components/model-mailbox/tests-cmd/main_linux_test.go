@@ -322,3 +322,42 @@ func TestRepositoryTestsEntrypointWaitsForServices(t *testing.T) {
 		t.Fatal("repository code ran before the services were ready")
 	}
 }
+
+// Only the diagnose argument (the baseline and candidate pods) makes a failed
+// run's line carry the output excerpt; the cross pod's line never does.
+func TestDiagnoseArgumentAloneKeepsTheOutputExcerpt(t *testing.T) {
+	v := settings()
+	v.Command = []string{"/bin/sh", "-c", `echo "[ERROR] boom"; exit 7`}
+	run := func(extra ...string) repositorytests.Run {
+		t.Helper()
+		p := newTestsPod(t, v)
+		p.ready(t)
+		var out bytes.Buffer
+		if err := runRepositoryTests(context.Background(), append(p.args(), extra...), &out, p.parent, p.uidPath); err != nil {
+			t.Fatal(extra, err)
+		}
+		r, err := repositorytests.ParseRun([]byte(strings.TrimSuffix(out.String(), "\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if r := run(); r.ExitCode != 7 || r.Diagnostic != "" {
+		t.Fatalf("without diagnose: %+v", r)
+	}
+	if r := run(repositorytests.DiagnoseArgument); r.Diagnostic != "[ERROR] boom" {
+		t.Fatalf("with diagnose: %+v", r)
+	}
+	p := newTestsPod(t, v)
+	p.ready(t)
+	for _, bad := range [][]string{{repositorytests.DiagnoseArgument, repositorytests.DiagnoseArgument},
+		{repositorytests.DiagnoseArgument, repositorytests.AnalyzeArgument}, {"diagnose=1"}} {
+		if err := runRepositoryTests(context.Background(), append(p.args(), bad...), &bytes.Buffer{}, p.parent, p.uidPath); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	v.Analysis = &project.Analysis{Commands: [][]string{{"/bin/sh", "-c", "exit 0"}}, TimeoutSeconds: 30}
+	if r := run(repositorytests.AnalyzeArgument, repositorytests.DiagnoseArgument); r.Diagnostic != "[ERROR] boom" || len(r.Analysis) != 1 {
+		t.Fatalf("analyze and diagnose: %+v", r)
+	}
+}

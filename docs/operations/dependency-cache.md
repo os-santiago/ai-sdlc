@@ -144,14 +144,22 @@ verifier settings and rendered pods.
 - **Run Maven per module.** The `maven-dependencies` task fills the cache
   from one module's directory, so the cache holds what that module's build
   resolves. A command that runs Maven from the root with a reactor selection
-  (`-pl`/`--projects`) makes Maven read every module's model, including the
-  import BOMs of modules it never builds. Offline, those are missing, and
-  every run fails in seconds, the baseline too. Project validation therefore
-  refuses a manifest with `dependencies` whose test or analysis commands
-  (their arguments, a `sh -c` script, a `MAVEN_ARGS=...` assignment or the
-  manifest's `MAVEN_ARGS`) run Maven with `-pl` or `--projects`. The check is
+  (`-pl`/`--projects`, or resuming with `-rf`/`--resume-from`) makes Maven
+  read every module's model, including the import BOMs of modules it never
+  builds. Offline, those are missing, and every run fails in seconds, the
+  baseline too. Project validation therefore refuses a manifest with
+  `dependencies` whose test or analysis commands (their arguments, a `sh -c`
+  script, a `MAVEN_ARGS=...` assignment or the manifest's `MAVEN_ARGS`) run
+  Maven with `-pl`, `-projects`, `--projects`, `-rf`, `-resume-from` or
+  `--resume-from`, with or without an attached value. The check is
   deliberately conservative: a command that names Maven anywhere and a
   selection option anywhere is refused.
+
+  It is not a shell interpreter. Known false negatives: a selection reached
+  through indirection (a shell variable, `eval`, a script or wrapper the
+  command calls, an alias), and a module-local `.mvn/maven.config` (Maven
+  reads the one at the project base directory it detects; the installer
+  checks only the root one).
   Use the per-module form instead:
 
   ```json

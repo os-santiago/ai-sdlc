@@ -146,6 +146,19 @@ func Settings(v project.Verification) ([]byte, error) {
 // executes the manifest's analysis commands.
 const AnalyzeArgument = "analyze"
 
+// DiagnoseArgument is the runner's optional last argument for a run whose
+// failure refuses the candidate: only then does a failed run's result line
+// carry an operator-only output excerpt (Run.Diagnostic). The cross run is
+// expected to fail and runs the candidate's tests, so it never gets it: its
+// result line, and so CrossResultSHA256, stays free of candidate-written
+// text.
+const DiagnoseArgument = "diagnose"
+
+// Diagnoses reports whether a run keeps a failed command's output excerpt:
+// the baseline and the candidate (the runs that also execute any analysis),
+// never the cross run.
+func Diagnoses(run string) bool { return run == RunBaseline || run == RunCandidate }
+
 // Analyzes reports whether a run executes the manifest's analysis commands:
 // the baseline and the candidate do, so only new findings refuse; the cross
 // run (old code, new tests) does not.
@@ -215,6 +228,9 @@ func CompilePod(p Pod) (Workload, error) {
 		// Only manifests with analysis add the argument, so every other pod
 		// renders exactly as before.
 		command = append(command, AnalyzeArgument)
+	}
+	if Diagnoses(p.Run) {
+		command = append(command, DiagnoseArgument)
 	}
 	mounts := []any{workspace, identity,
 		map[string]any{"name": "scratch", "mountPath": ScratchDirectory},

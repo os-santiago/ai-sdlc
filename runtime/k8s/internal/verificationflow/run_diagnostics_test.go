@@ -14,11 +14,15 @@ func TestRunDiagnosticsKeepOnlyFailedRunsSanitizedAgain(t *testing.T) {
 	v := project.Verification{Env: map[string]string{"QUARKUS_DATASOURCE_PASSWORD": "superbad"}}
 	results := map[string][]repositorytests.Run{
 		repositorytests.RunBaseline: {{ExitCode: 1, Diagnostic: "[ERROR] Non-resolvable import POM\n[ERROR] login superbad"}},
-		// The cross run passed: a forged excerpt on it is ignored.
-		repositorytests.RunCross:     {{ExitCode: 0, Diagnostic: "forged"}},
-		repositorytests.RunCandidate: {{ExitCode: 1, Diagnostic: "[ERROR] first"}, {ExitCode: 0}, {ExitCode: 2, Diagnostic: "\x1b[2J[ERROR] third"}},
+		// The cross run is never diagnosed: an excerpt on it is ignored.
+		repositorytests.RunCross:     {{ExitCode: 1, Diagnostic: "candidate-written cross output"}},
+		repositorytests.RunCandidate: {{ExitCode: 1, Diagnostic: "[ERROR] first"}, {ExitCode: 0, Diagnostic: "passing run"}, {ExitCode: 2, Diagnostic: "\x1b[2J[ERROR] third"}},
 	}
-	got := runDiagnostics(v, results)
+	refusal := decisionRefusal("candidate-failed", v, results)
+	if refusal.Reason != "candidate-failed" {
+		t.Fatal("reason", refusal.Reason)
+	}
+	got := refusal.Diagnostics
 	want := []RunDiagnostic{
 		{Run: "baseline", Repetition: 1, ExitCode: 1, Text: "[ERROR] Non-resolvable import POM\n[ERROR] login [redacted]"},
 		{Run: "candidate", Repetition: 1, ExitCode: 1, Text: "[ERROR] first"},
@@ -55,6 +59,17 @@ func TestOperatorDiagnosticsAreOneQuotedLinePerRunAndNothingElseCarriesThem(t *t
 	for _, other := range []error{nil, errors.New("x"), ControllerError{"results"}, DecisionError{Reason: SecretRefusal}} {
 		if len(OperatorDiagnostics(other)) != 0 {
 			t.Fatal("diagnostics without a run excerpt", other)
+		}
+	}
+}
+
+// The stop phrase is rewritten whatever its case and spacing (several spaces,
+// a tab or a newline between the words).
+func TestOperatorDiagnosticsRewriteEveryStopPhrase(t *testing.T) {
+	for _, text := range []string{"stopped  safely", "Stopped\tSafely", "stopped\nsafely", "x stopped safely y"} {
+		lines := OperatorDiagnostics(DecisionError{Reason: "baseline-failing", Diagnostics: []RunDiagnostic{{Run: "baseline", Repetition: 1, ExitCode: 1, Text: text}}})
+		if len(lines) != 1 || stopMarker.MatchString(lines[0]) || !strings.Contains(lines[0], "stopped-safely") {
+			t.Fatalf("%q -> %q", text, lines)
 		}
 	}
 }

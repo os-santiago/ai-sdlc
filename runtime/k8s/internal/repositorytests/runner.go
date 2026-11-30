@@ -46,6 +46,9 @@ type Runner struct {
 	// started (even outside its process group) can still change it. Set only
 	// when the runner is the namespace's init process.
 	ReapAll bool
+	// Diagnose keeps a failed test run's output excerpt (Run.Diagnostic).
+	// Set only for the runs whose failure refuses the candidate (Diagnoses).
+	Diagnose bool
 }
 
 var errRunner = errors.New("repository test runner refused its input")
@@ -54,13 +57,16 @@ var errRunner = errors.New("repository test runner refused its input")
 // not an error; only an invalid setup or an unreadable report is an error.
 func (r Runner) Run(ctx context.Context) (Run, error) {
 	v := r.Verification
-	output := &outputTail{}
+	var output *outputTail
+	if r.Diagnose {
+		output = &outputTail{}
+	}
 	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
 	if err != nil {
 		return Run{}, err
 	}
 	result := Run{ExitCode: code}
-	if code != 0 {
+	if code != 0 && output != nil {
 		// Operator-only: see MaxDiagnosticBytes for the trust boundary.
 		result.Diagnostic = output.Diagnostic(SecretLiterals(v.Env))
 	}

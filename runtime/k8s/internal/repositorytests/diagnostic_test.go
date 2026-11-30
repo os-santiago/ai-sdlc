@@ -117,8 +117,8 @@ func TestSanitizeDiagnosticIsIdempotentAndBounded(t *testing.T) {
 
 func TestSecretLiteralsAreTheSecretNamedEnvValues(t *testing.T) {
 	got := SecretLiterals(map[string]string{"QUARKUS_DATASOURCE_PASSWORD": "superbad", "DB_PWD": "superbad-longer", "API_TOKEN": "abc",
-		"QUARKUS_DATASOURCE_USERNAME": "superbad-user", "CLIENT_SECRET": "s3cr3t-value"})
-	if strings.Join(got, ",") != "superbad-longer,s3cr3t-value,superbad" {
+		"QUARKUS_DATASOURCE_USERNAME": "superbad-user", "CLIENT_SECRET": "s3cr3t-value", "DB_PASS": "pass-value", "SIGNING_KEY": "key-value"})
+	if strings.Join(got, ",") != "superbad-longer,s3cr3t-value,pass-value,key-value,superbad" {
 		t.Fatal(got)
 	}
 }
@@ -181,6 +181,11 @@ func TestWorstCaseResultLineFitsTheBound(t *testing.T) {
 func TestRunnerKeepsAFailedRunsOutputOnly(t *testing.T) {
 	r, _ := runner(t, []string{"/bin/sh", "-c", `echo "[INFO] start"; echo "[ERROR] boom $DB_PASSWORD" >&2; echo "[INFO] BUILD FAILURE"; exit 1`}, "")
 	r.Verification.Env = map[string]string{"DB_PASSWORD": "superbad"}
+	// Without Diagnose (the cross run) the output stays discarded.
+	if got, err := r.Run(context.Background()); err != nil || got.ExitCode != 1 || got.Diagnostic != "" {
+		t.Fatalf("a run without Diagnose kept output: %+v %v", got, err)
+	}
+	r.Diagnose = true
 	got, err := r.Run(context.Background())
 	if err != nil || got.ExitCode != 1 || got.Diagnostic != "[ERROR] boom [redacted]\n...\n[INFO] start\n[INFO] BUILD FAILURE" {
 		t.Fatalf("failed run: %+v %v", got, err)
@@ -203,6 +208,7 @@ func TestRunnerKeepsAFailedRunsOutputOnly(t *testing.T) {
 func TestALeftoverProcessHoldingTheOutputKeepsTheExitCode(t *testing.T) {
 	for _, code := range []int{0, 3} {
 		r, _ := runner(t, []string{"/bin/sh", "-c", fmt.Sprintf(`setsid sleep 30 >&1 2>&1 & echo "[ERROR] x"; exit %d`, code)}, "")
+		r.Diagnose = true
 		started := time.Now()
 		got, err := r.Run(context.Background())
 		if err != nil || got.ExitCode != code || time.Since(started) > 20*time.Second {
@@ -261,6 +267,10 @@ func TestCutLinesKeepNoPrefixOfALiteral(t *testing.T) {
 			t.Fatalf("%s: %q", name, got)
 		}
 	}
+	// A literal split by control bytes is whole after the byte filter.
+	if got := diagnosticOf(t, "[ERROR] login super\x00b\x07ad\n", "superbad"); got != "[ERROR] login [redacted]" {
+		t.Fatalf("control-split literal: %q", got)
+	}
 	if got := diagnosticOf(t, "[ERROR] login failed for pässword\n", "pässword"); got != "[ERROR] login failed for [redacted]" {
 		t.Fatalf("non-ASCII literal: %q", got)
 	}
@@ -289,8 +299,30 @@ func TestComposeKeepsAnErrorLineTheHeadCouldNotShow(t *testing.T) {
 // leftover process holds the output past the deadline.
 func TestAnExitBeforeTheDeadlineIsNotATimeout(t *testing.T) {
 	r, _ := runner(t, []string{"/bin/sh", "-c", `setsid sleep 30 >&1 2>&1 & sleep 0.3; exit 3`}, "")
+	r.Diagnose = true
 	r.Verification.TimeoutSeconds = 1
 	if got, err := r.Run(context.Background()); err != nil || got.ExitCode != 3 {
 		t.Fatalf("got %+v %v", got, err)
+	}
+}
+
+// compose never exceeds the bound, whatever the lines: tail only, head only,
+// or both, and keeps the end of the tail.
+func TestComposeStaysWithinTheTotalBound(t *testing.T) {
+	var long []string
+	for i := 0; i < 100; i++ {
+		long = append(long, fmt.Sprintf("[INFO] %03d %s", i, strings.Repeat("z", 200)))
+	}
+	for name, got := range map[string]string{
+		"tail only": compose(nil, long),
+		"head only": compose(long, nil),
+		"both":      compose(long[:maxErrorLines], long),
+	} {
+		if len(got) > MaxDiagnosticBytes || got == "" {
+			t.Fatalf("%s: %d bytes", name, len(got))
+		}
+	}
+	if got := compose(nil, long); !strings.HasSuffix(got, long[99]) || strings.Contains(got, long[0]) {
+		t.Fatal("the tail must keep its end")
 	}
 }

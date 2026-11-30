@@ -95,7 +95,7 @@ func RefusalDetail(err error) string {
 // operators only: untrusted repository text, sanitized by the runner and
 // again by runDiagnostics.
 type RunDiagnostic struct {
-	Run        string // baseline, cross or candidate
+	Run        string // baseline or candidate
 	Repetition int    // 1-based, for the candidate's repeated runs
 	ExitCode   int
 	Text       string
@@ -104,16 +104,27 @@ type RunDiagnostic struct {
 // stopMarker is the phrase stop lines carry, in any case and spacing.
 var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
 
-// maxRunDiagnostics bounds the excerpts of one refusal: the baseline, the
-// cross run and every candidate repetition.
-const maxRunDiagnostics = 2 + 3
+// maxRunDiagnostics bounds the excerpts of one refusal: the baseline and
+// every candidate repetition.
+const maxRunDiagnostics = 1 + 3
+
+// decisionRefusal is the refusal of a failed decision, with the failed runs'
+// operator-only excerpts.
+func decisionRefusal(reason string, v project.Verification, results map[string][]repositorytests.Run) DecisionError {
+	return DecisionError{Reason: reason, Diagnostics: runDiagnostics(v, results)}
+}
 
 // runDiagnostics collects the excerpts of the runs that failed, in run order,
-// sanitized again with the manifest's secret-named env values.
+// sanitized again with the manifest's secret-named env values. Only the runs
+// the runner diagnoses count: the cross run never carries an excerpt, and
+// one there is ignored.
 func runDiagnostics(v project.Verification, results map[string][]repositorytests.Run) []RunDiagnostic {
 	literals := repositorytests.SecretLiterals(v.Env)
 	var out []RunDiagnostic
 	for _, name := range repositorytests.RunNames() {
+		if !repositorytests.Diagnoses(name) {
+			continue
+		}
 		for i, run := range results[name] {
 			if run.ExitCode == 0 || len(out) == maxRunDiagnostics {
 				continue

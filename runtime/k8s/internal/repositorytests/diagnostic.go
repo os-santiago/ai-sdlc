@@ -163,18 +163,20 @@ func compose(errors, last []string) string {
 var terminalEscape = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[@-Z\\\\-_])")
 
 // sanitizeLine keeps printable ASCII, redacts credentials and literals, and
-// bounds the line. Literals are replaced on the bytes the command printed,
-// after removing terminal escapes (which could split them) and before the
-// byte filter (which would change a non-ASCII value). A line cut at the
+// bounds the line. Literals are replaced after removing terminal escapes and
+// the byte filter, both of which could split them, in their filtered form,
+// so a non-ASCII value still matches. A line cut at the
 // capture bound loses its last, partial word and any trailing prefix of a
 // literal, because a cut credential (even one with spaces) no longer matches
 // its redaction.
 func sanitizeLine(line string, cut bool, literals []string) string {
-	line = terminalEscape.ReplaceAllString(line, "")
-	for _, literal := range literals {
+	line = printable(terminalEscape.ReplaceAllString(line, ""))
+	// After the filter, with the literals filtered the same way: a literal
+	// split by escapes or control bytes is whole only now, and a non-ASCII
+	// literal matches the bytes the filter kept of it.
+	for _, literal := range printableLiterals(literals) {
 		line = strings.ReplaceAll(line, literal, secretscan.Redacted)
 	}
-	line = printable(line)
 	if cut {
 		line = dropPartialWord(line)
 		line = redactLiteralPrefix(line, printableLiterals(literals))
@@ -261,10 +263,11 @@ func SanitizeDiagnostic(text string, literals []string) string {
 }
 
 // secretName matches env names whose values are credentials.
-var secretName = regexp.MustCompile(`(?i)passw(?:or)?d|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key`)
+var secretName = regexp.MustCompile(`(?i)pass|pwd|secret|token|credential|key`)
 
 // SecretLiterals are the manifest env values to redact from a diagnostic:
-// those of secret-named variables (QUARKUS_DATASOURCE_PASSWORD), at least
+// those of secret-named variables (QUARKUS_DATASOURCE_PASSWORD, DB_PASS,
+// SIGNING_KEY; over-matching such as KEYSTORE_TYPE only redacts more), at least
 // four characters long, longest first so a value inside another goes after it.
 func SecretLiterals(env map[string]string) []string {
 	var out []string

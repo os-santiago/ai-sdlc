@@ -63,7 +63,7 @@ var (
 // selection makes Maven read the model of every module in the reactor,
 // including the import BOMs of modules it never builds; offline, those are
 // missing and every run (the baseline too) fails before any test.
-var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis command selects Maven reactor projects (-pl/--projects), "+
+var ErrReactorSelection = fmt.Errorf("%w: verification.command or an analysis command selects Maven reactor projects (-pl/--projects or -rf/--resume-from), "+
 	"but the dependencies cache is filled per module, so offline Maven cannot read the other modules' import BOMs; "+
 	"run Maven on each module's POM instead, for example \"mvn -o -f <module>/pom.xml test\", or sh -c with one such command per module",
 	ErrManifest)
@@ -76,6 +76,10 @@ var mavenPrograms = map[string]bool{"mvn": true, "mvnw": true, "mvnd": true, "mv
 // their arguments, in a shell script they pass (sh -c '... mvn -pl a ...'),
 // in a MAVEN_ARGS=... assignment they make (env MAVEN_ARGS=-pl a mvn ...), or
 // in the manifest's MAVEN_ARGS, which Maven 3.9 prepends to its arguments.
+// Known false negatives: a selection reached through indirection (a shell
+// variable, eval, a script or wrapper the command calls, an alias) and a
+// module-local .mvn/maven.config are not seen. The check catches the
+// mismatch in the forms manifests use; it is not a shell interpreter.
 // It is deliberately conservative: a command that names a Maven launcher
 // anywhere and a selection option anywhere is refused (even "echo mvn -pl"),
 // because the per-module form is always available and a missed selection
@@ -116,12 +120,21 @@ func shellWords(text string) []string {
 	})
 }
 
-// reactorSelection reports whether token is Maven's -pl/--projects option,
-// with or without an attached value, or a MAVEN_ARGS assignment that starts
-// with one.
+// reactorSelection reports whether token is one of Maven's reactor selection
+// options, with or without an attached value, or a MAVEN_ARGS assignment that
+// starts with one: -pl, -projects or --projects, and -rf, -resume-from or
+// --resume-from (resuming also builds the whole reactor model).
 func reactorSelection(token string) bool {
 	token = strings.TrimPrefix(token, "MAVEN_ARGS=")
-	return strings.HasPrefix(token, "-pl") || token == "--projects" || strings.HasPrefix(token, "--projects=")
+	if strings.HasPrefix(token, "-pl") || strings.HasPrefix(token, "-rf") {
+		return true
+	}
+	for _, long := range []string{"-projects", "--projects", "-resume-from", "--resume-from"} {
+		if token == long || strings.HasPrefix(token, long+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 func (d Dependencies) validate() error {
