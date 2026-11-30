@@ -30,6 +30,12 @@
   --diag-text: #f2c4a0;
   --problem-text: #f6cfa8;
   --alt-row: rgba(255,255,255,.015);
+  /* Work classes: generative (the AI agent) and automated (pre-built
+     automation). Each also carries a glyph and a label in lists, and its
+     own mark on bars (bottom ticks, top-edge spans). */
+  --generative: #e8d36a;
+  --automated: #8f8e86;
+  --gen-tick: rgba(14,14,13,.75);
   --lane-h: 46px;
   --label-w: 232px;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -65,6 +71,8 @@
   --diag-text: #8f420f;
   --problem-text: #7f3c0d;
   --alt-row: rgba(0,0,0,.025);
+  --generative: #8a6d00;
+  --automated: #6b6a64;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -221,6 +229,23 @@ body.panel-open { padding-right: 420px; }
 .feed-list li.transition .what { color: var(--text-primary); }
 .feed-list li.problem { background: rgba(250,178,25,.06); }
 .feed-list li.problem .what { color: var(--problem-text); font-weight: 600; }
+/* Agent and automation: the generative share of working time. */
+.work { margin: -2px 24px 10px; display: grid; grid-template-columns: auto minmax(160px, 1fr); align-items: center; gap: 4px 14px; background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+.work h2 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
+.work-share { text-transform: none; letter-spacing: 0; color: var(--text-primary); font-size: 13px; margin-left: 6px; }
+.work-split .work-bar { height: 12px; }
+.work-sentence, .work-key { grid-column: 1 / -1; margin: 0; font-size: 12.5px; color: var(--text-secondary); }
+.work-key { color: var(--text-muted); font-size: 12px; }
+.work-bar { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--surface-3); min-width: 80px; }
+.work-seg { min-width: 2px; }
+.work-seg.generative { background: var(--generative); }
+.work-seg.automated { background: repeating-linear-gradient(135deg, var(--automated) 0 4px, var(--surface-3) 4px 6px); }
+.work-glyph { display: inline-block; width: 1.2em; text-align: center; font-weight: 700; }
+.work-glyph.generative { color: var(--generative); }
+.work-glyph.automated { color: var(--automated); font-size: 1.15em; line-height: 1; }
+.panel-work { display: flex; flex-direction: column; gap: 4px; }
+.gen-tick { stroke: var(--gen-tick); stroke-width: 1.5; }
+.tool-run { stroke: #f0efec; stroke-width: 2; stroke-linecap: round; opacity: .85; }
 .trend-table { margin: -4px 24px 10px; color: var(--text-secondary); font-size: 12.5px; }
 .trend-table summary { cursor: pointer; color: var(--text-muted); width: max-content; }
 .trend-table table { border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; }

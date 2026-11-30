@@ -96,7 +96,7 @@ func (g *synth) emit(stage, step, kind, diagnostic string, at time.Time, attempt
 	}
 	g.n++
 	e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("synthetic", g.item, strconv.Itoa(g.n)), Time: at.UTC().Truncate(time.Millisecond),
-		Component: flowevent.ComponentOf(stage), Repository: g.repository, Issue: g.issue, Attempt: attempt, Stage: stage, Step: step, Kind: kind,
+		Component: flowevent.ComponentOf(stage), Repository: g.repository, Issue: g.issue, Attempt: attempt, Stage: stage, Step: step, Kind: kind, Work: flowevent.Classify(stage, step),
 		Diagnostic: diagnostic, DurationMs: duration, LatencyMs: latency, Attributes: attributes}
 	if stage != "intake" && stage != "admission" {
 		e.WorkItem = g.item

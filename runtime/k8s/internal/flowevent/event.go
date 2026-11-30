@@ -1,5 +1,8 @@
-// Package flowevent defines ai-sdlc.flow-event/v1, the read-only timeline
-// contract of the flow console (docs/operations/flow-console.md).
+// Package flowevent defines ai-sdlc.flow-event/v2, the read-only timeline
+// contract of the flow console (docs/operations/flow-console.md). Version 2
+// adds the work class of every event (generative or automated), the
+// external-review stage and its attributes; recorded v1 events still decode,
+// classified on read.
 //
 // A flow event is a bounded, derived observation of the autonomous flow: when
 // a stage of one work item started, progressed, finished, stopped, waited or
@@ -25,8 +28,49 @@ import (
 	"time"
 )
 
-// Version is the only accepted value of Event.Version.
-const Version = "ai-sdlc.flow-event/v1"
+// Version is the version of every event this package produces and accepts
+// from Validate.
+const Version = "ai-sdlc.flow-event/v2"
+
+// LegacyVersion is the earlier contract. Decode still accepts its recorded
+// lines and returns them as Version events with their work class derived by
+// Classify, so a v1 fixture keeps replaying.
+const LegacyVersion = "ai-sdlc.flow-event/v1"
+
+// Work classes: whether an event is a step of the generative agent (a model
+// call or the capture of model output) or of the pre-built, deterministic
+// automation around it (intake, admission, planning, pods, verification
+// runs, Tekton tool and CI runs, publication, merge, replies, cleanup).
+const (
+	WorkGenerative = "generative"
+	WorkAutomated  = "automated"
+)
+
+// generativeSteps is the closed set of stage/step pairs that are generative
+// work. Every other event is automated. Generation and review call the model
+// (an external review round's child generation is an execution attempt, so
+// its calls are execution model calls), and the candidate is the captured
+// model output.
+var generativeSteps = map[string]bool{"execution/model-call": true, "review/model-call": true, "execution/candidate": true}
+
+// Classify returns the work class of a stage step. It is a pure function of
+// the stage and step, so a consumer can check or recompute it.
+func Classify(stage, step string) string {
+	if generativeSteps[stage+"/"+step] {
+		return WorkGenerative
+	}
+	return WorkAutomated
+}
+
+// GenerativeSteps returns the generative stage/step pairs, sorted.
+func GenerativeSteps() []string {
+	out := make([]string, 0, len(generativeSteps))
+	for k := range generativeSteps {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // Limits of one event and of one decoded stream.
 const (
@@ -49,14 +93,18 @@ const (
 	KindBlocked       = "blocked"        // the stage needs a person or its lease lapsed without a terminal state
 )
 
-// Stages, in flow order.
-var Stages = []string{"intake", "admission", "planning", "execution", "verification", "review", "publication", "merge"}
+// Stages, in flow order. An external review round follows the publication
+// it repairs and precedes the merge.
+var Stages = []string{"intake", "admission", "planning", "execution", "verification", "review", "publication", "external-review", "merge"}
+
+// legacyStages are the stages of LegacyVersion.
+var legacyStages = map[string]bool{"intake": true, "admission": true, "planning": true, "execution": true, "verification": true, "review": true, "publication": true, "merge": true}
 
 // Components that own each stage.
 var stageComponent = map[string]string{
 	"intake": "intake", "admission": "admission-controller", "planning": "orchestrator",
 	"execution": "worker", "verification": "verifier", "review": "verifier",
-	"publication": "release-manager", "merge": "release-manager",
+	"publication": "release-manager", "external-review": "release-manager", "merge": "release-manager",
 }
 
 var kinds = map[string]bool{KindStarted: true, KindProgressed: true, KindCompleted: true, KindFailed: true, KindStoppedSafely: true,
@@ -68,6 +116,26 @@ var attributeKeys = map[string]bool{
 	"changes": true, "modelCalls": true, "sequence": true, "inputBytes": true, "outputBytes": true,
 	"responseStatus": true, "cleanup": true, "cleanupAttempts": true, "generation": true,
 	"previousAttempt": true, "waitedMs": true, "effects": true, "source": true, "effect": true,
+	// v2: external review rounds and generator tool calls.
+	"round": true, "childAttempt": true, "reply": true,
+}
+
+// legacyAttributeKeys are the attribute keys of LegacyVersion.
+var legacyAttributeKeys = map[string]bool{
+	"phase": true, "exitCode": true, "reason": true, "decision": true, "risk": true, "status": true,
+	"changes": true, "modelCalls": true, "sequence": true, "inputBytes": true, "outputBytes": true,
+	"responseStatus": true, "cleanup": true, "cleanupAttempts": true, "generation": true,
+	"previousAttempt": true, "waitedMs": true, "effects": true, "source": true, "effect": true,
+}
+
+// AttributeKeys returns the closed attribute key set, sorted.
+func AttributeKeys() []string {
+	out := make([]string, 0, len(attributeKeys))
+	for k := range attributeKeys {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 var (
@@ -78,7 +146,7 @@ var (
 	valuePattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 )
 
-// Event is one ai-sdlc.flow-event/v1 record. Optional numbers are omitted
+// Event is one ai-sdlc.flow-event/v2 record. Optional numbers are omitted
 // when unknown; zero is never used to mean "instant".
 type Event struct {
 	Version    string            `json:"version"`
@@ -92,6 +160,7 @@ type Event struct {
 	Stage      string            `json:"stage"`
 	Step       string            `json:"step,omitempty"`
 	Kind       string            `json:"kind"`
+	Work       string            `json:"work"`
 	Diagnostic string            `json:"diagnostic,omitempty"`
 	DurationMs int64             `json:"durationMs,omitempty"`
 	LatencyMs  int64             `json:"latencyMs,omitempty"`
@@ -141,6 +210,8 @@ func (e Event) Validate() error {
 		return errors.New("flow event: component does not own stage")
 	case !kinds[e.Kind]:
 		return errors.New("flow event: unknown kind")
+	case e.Work != Classify(e.Stage, e.Step):
+		return errors.New("flow event: work class does not match stage and step")
 	case e.Repository != "" && !repositoryPattern.MatchString(e.Repository):
 		return errors.New("flow event: invalid repository")
 	case e.Issue < 0 || e.Issue > 1<<30:
@@ -206,6 +277,9 @@ func Sort(events []Event) {
 // Decode reads newline-delimited events (a recorded fixture). Blank lines and
 // lines starting with '#' are skipped. Unknown fields, oversized lines,
 // duplicate ids and invalid events are rejected with the line number only.
+// A LegacyVersion line must be a valid v1 event (v1 stages and attribute
+// keys, no work field); it is returned as a Version event classified by
+// Classify, with its id unchanged.
 func Decode(r io.Reader) ([]Event, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, MaxLineBytes), MaxLineBytes)
@@ -223,6 +297,11 @@ func Decode(r io.Reader) ([]Event, error) {
 		var e Event
 		if err := decoder.Decode(&e); err != nil || decoder.More() {
 			return nil, fmt.Errorf("flow event fixture line %d: malformed", line)
+		}
+		if e.Version == LegacyVersion {
+			if err := upgradeLegacy(&e); err != nil {
+				return nil, fmt.Errorf("flow event fixture line %d: %w", line, err)
+			}
 		}
 		if err := e.Validate(); err != nil {
 			return nil, fmt.Errorf("flow event fixture line %d: %w", line, err)
@@ -242,4 +321,22 @@ func Decode(r io.Reader) ([]Event, error) {
 	}
 	Sort(events)
 	return events, nil
+}
+
+// upgradeLegacy turns a v1 event into its v2 form: the same fact and id, with
+// the work class v1 left implicit.
+func upgradeLegacy(e *Event) error {
+	if e.Work != "" {
+		return errors.New("flow event: work class in a v1 event")
+	}
+	if !legacyStages[e.Stage] {
+		return errors.New("flow event: unknown stage")
+	}
+	for key := range e.Attributes {
+		if !legacyAttributeKeys[key] {
+			return errors.New("flow event: unknown attribute")
+		}
+	}
+	e.Version, e.Work = Version, Classify(e.Stage, e.Step)
+	return nil
 }

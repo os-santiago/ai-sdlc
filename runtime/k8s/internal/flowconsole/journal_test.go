@@ -428,3 +428,135 @@ func TestFlowConsoleRoleIsReadOnlyAndColumnScoped(t *testing.T) {
 		t.Fatal("disabled observer still reads the journal")
 	}
 }
+
+// Generator tool calls and the external review journal reach the console
+// through migration 0047's policies and the new column grants, and derive as
+// automated steps; nothing but states, counts and times is readable.
+func TestJournalDerivesToolCallsAndExternalReview(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	item := f.workItem(t, 551, "ready")
+	id, rows := split(t, f.execution(t, item, 1, "stopped", "candidate-captured", -58, ""))
+	allocation := store.NewID()
+	publication, republication := "publication-"+digest("p", item), "publication-"+digest("p2", item)
+	round, child := "external-repair-"+digest("round", item), "execution-"+digest(item, 2)
+	rows = append(rows, f.lifecycle(id, "candidate-captured", "complete", 1, -57.9),
+		fmt.Sprintf(`INSERT INTO model_allocations(id,work_item_uuid,attempt,pod_uid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at) VALUES('%s','%s',1,'%s',32,4194304,8388608,262144,%s)`, allocation, item, store.NewID(), f.at(10)),
+		fmt.Sprintf(`INSERT INTO execution_models(request_id,allocation_id,config_digest,created_at) VALUES('%s','%s','%s',%s)`, id, allocation, digest("cfg"), f.at(-57.5)),
+		fmt.Sprintf(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256,state,pipeline_run,revision,summary_sha256,created_at,finished_at) VALUES('%s',1,'%s','failed','maven-build-test-abc12','%s','%s',%s,%s)`,
+			allocation, digest("t1"), digest("rev")[:40], digest("s1"), f.at(-57), f.at(-55)),
+		fmt.Sprintf(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256,state,pipeline_run,revision,summary_sha256,created_at,finished_at) VALUES('%s',2,'%s','passed','maven-build-test-def34','%s','%s',%s,%s)`,
+			allocation, digest("t2"), digest("rev")[:40], digest("s2"), f.at(-54), f.at(-51.5)),
+		fmt.Sprintf(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256,state,created_at,finished_at) VALUES('%s',3,'%s','error',%s,%s)`, allocation, digest("t3"), f.at(-51), f.at(-50.9)),
+		fmt.Sprintf(`INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,proof,created_at)
+ VALUES('%s','review-%s','verification-%s','%s','%s','%s','\x01','\x01',%s,'published','%s',%s,'%s',%s,'\x01',%s)`, publication, digest("r", item), digest("v", item), id, f.repository, digest(9), f.at(30), store.NewID(), f.at(0), digest(10), f.at(-45), f.at(-46)),
+		fmt.Sprintf(`INSERT INTO published_records(publication_id,payload_digest,payload,receipt,proof_digest,proof,effects_digest,effects,authority_expires_at,published_at)
+ VALUES('%s','%s','\x01','\x01','%s','\x01','%s','\x01',%s,%s)`, publication, digest(13), digest(14), digest(15), f.at(30), f.at(-44)),
+		fmt.Sprintf(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,state,result_head,result_tree,handoff_id,republication_id,deadline_at,created_at,finished_at)
+ VALUES('%s','%s',1,'\x7b7d','%s','\x5b5d','%s','pushed','%s','%s','external-repair-command-%s','%s',%s,%s,%s)`,
+			round, publication, digest("lineage"), digest("feedback"), digest("head")[:40], digest("tree")[:40], digest("handoff"), republication, f.at(30), f.at(-40), f.at(-20)),
+		fmt.Sprintf(`INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at,created_at)
+ VALUES('%s','%s','%s','%s','%s',2,'%s','\x01',%s,%s)`, child, round, item, id, store.NewID(), digest("child"), f.at(30), f.at(-39)),
+		fmt.Sprintf(`INSERT INTO external_review_replies(publication_id,thread_id,kind,round_id,body_sha256,state,resolve,resolve_state,created_at,finished_at,resolve_started_at)
+ VALUES('%s','PRRT_one','addressed','%s','%s','sent',true,'resolved',%s,%s,%s)`, publication, round, digest("b1"), f.at(-19), f.at(-18.9), f.at(-18.8)),
+		fmt.Sprintf(`INSERT INTO external_review_replies(publication_id,thread_id,kind,code,body_sha256,state,resolve,created_at,finished_at)
+ VALUES('%s','PRRT_two','not-applicable','not-reproduced','%s','uncertain',false,%s,%s)`, publication, digest("b2"), f.at(-18), f.at(-17.9)))
+	f.seed(t, rows...)
+	events := f.derive(t)
+	var runs []flowevent.Event
+	for _, e := range events["execution"] {
+		if e.Step == "tool-call" && e.Kind == flowevent.KindProgressed {
+			runs = append(runs, e)
+		}
+	}
+	if len(runs) != 3 || runs[0].Attributes["status"] != "failed" || runs[0].DurationMs != 120000 || runs[1].Attributes["status"] != "passed" || runs[1].DurationMs != 150000 ||
+		runs[0].Work != flowevent.WorkAutomated || runs[0].Issue != 551 || runs[0].Attempt != 1 {
+		t.Fatalf("tool runs %+v", runs)
+	}
+	must(t, events["execution"], flowevent.KindDegraded, "tool-call", "tool-error")
+	review := events["external-review"]
+	if s := must(t, review, flowevent.KindStarted, "round", ""); s.Attributes["round"] != "1" || s.Issue != 551 || s.Component != "release-manager" {
+		t.Fatalf("round start %+v", s)
+	}
+	if c := must(t, review, flowevent.KindProgressed, "child", ""); c.Attributes["childAttempt"] != "2" {
+		t.Fatalf("child %+v", c)
+	}
+	if done := must(t, review, flowevent.KindCompleted, "round", ""); done.DurationMs != 20*60000 || done.Attributes["status"] != "pushed" {
+		t.Fatalf("pushed round %+v", done)
+	}
+	if r := must(t, review, flowevent.KindProgressed, "reply", ""); r.Attributes["reply"] != "addressed" || r.Attributes["round"] != "1" {
+		t.Fatalf("reply %+v", r)
+	}
+	must(t, review, flowevent.KindProgressed, "resolve", "")
+	if u := must(t, review, flowevent.KindDegraded, "reply", "reply-uncertain"); u.Attributes["reason"] != "not-reproduced" {
+		t.Fatalf("uncertain reply %+v", u)
+	}
+	for _, e := range review {
+		if e.Work != flowevent.WorkAutomated {
+			t.Fatalf("external review event classified generative %+v", e)
+		}
+	}
+	for _, statement := range []string{
+		`SELECT request_sha256 FROM tool_calls LIMIT 1`, `SELECT summary_sha256 FROM tool_calls LIMIT 1`, `SELECT pipeline_run FROM tool_calls LIMIT 1`,
+		`SELECT config_map FROM tool_calls LIMIT 1`, `SELECT * FROM tool_calls LIMIT 1`,
+		`SELECT items FROM external_review_rounds LIMIT 1`, `SELECT lineage FROM external_review_rounds LIMIT 1`, `SELECT result_head FROM external_review_rounds LIMIT 1`,
+		`SELECT kind, thread_id FROM external_review_replies WHERE false FOR UPDATE`, `SELECT body_sha256 FROM external_review_replies LIMIT 1`, `SELECT comment_id FROM external_review_replies LIMIT 1`,
+		`SELECT child_payload FROM external_repair_executions LIMIT 1`, `SELECT handoff_digest FROM external_repair_executions LIMIT 1`,
+		`UPDATE tool_calls SET state=state`, `DELETE FROM external_review_replies`,
+	} {
+		if _, err := f.console.Pool.ExecContext(ctx, statement); err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("console statement not denied: %s (%v)", statement, err)
+		}
+	}
+	// A round long after its attempt (work item and execution outside the
+	// read window) still lands on its issue's lane.
+	plan, old := store.NewID(), store.NewID()
+	oldID, oldRows := split(t, f.execution(t, old, 1, "stopped", "candidate-captured", -1900, ""))
+	oldPublication, oldRound := "publication-"+digest("p", old), "external-repair-"+digest("round", old)
+	f.seed(t, append([]string{
+		fmt.Sprintf(`INSERT INTO plans(id,repository,correlation_id,created_at,updated_at) VALUES('%s','%s','flow-test',%s,%s)`, plan, f.repository, f.at(-1950), f.at(-1950)),
+		fmt.Sprintf(`INSERT INTO work_items(plan_id,id,uuid,issue_numbers,acceptance_criteria,status,created_at,updated_at) VALUES('%s','item','%s','[552]','["criterion"]','completed',%s,%s)`, plan, old, f.at(-1940), f.at(-1940)),
+		fmt.Sprintf(`INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,proof,created_at)
+ VALUES('%s','review-%s','verification-%s','%s','%s','%s','\x01','\x01',%s,'published','%s',%s,'%s',%s,'\x01',%s)`, oldPublication, digest("r", old), digest("v", old), oldID, f.repository, digest(31), f.at(-1800), store.NewID(), f.at(-1850), digest(32), f.at(-1860), f.at(-1861)),
+		fmt.Sprintf(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,state,deadline_at,created_at)
+ VALUES('%s','%s',1,'\x7b7d','%s','\x5b5d','%s','planned',%s,%s)`, oldRound, oldPublication, digest("lineage2"), digest("feedback2"), f.at(30), f.at(-5)),
+	}, oldRows...)...)
+	found := false
+	for _, e := range f.derive(t)["external-review"] {
+		if e.Step == "round" && e.Kind == flowevent.KindStarted && e.WorkItem == old {
+			found = e.Issue == 552
+		}
+	}
+	if !found {
+		t.Fatal("late round lost its issue lane")
+	}
+	// Roles provisioned before these grants existed: the read skips the
+	// optional journals, says so, and still derives every other stage.
+	if _, err := f.admin.Pool.ExecContext(ctx, `REVOKE SELECT ON tool_calls FROM `+store.FlowConsoleRole); err != nil {
+		t.Fatal(err)
+	}
+	j, err := store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000)
+	if err != nil || !j.Partial || len(j.ToolCalls) != 0 || len(j.ReviewRounds) == 0 || len(j.Executions) == 0 {
+		t.Fatal("partial journal read", err, j.Partial, len(j.ToolCalls), len(j.ReviewRounds))
+	}
+	// A grant without the 0047 policy would read as an empty journal: the
+	// table is skipped and reported instead (grants restored first, so only
+	// the missing policy makes the read partial).
+	for _, grant := range store.FlowConsoleGrants() {
+		if _, err := f.admin.Pool.ExecContext(ctx, grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || j.Partial || len(j.ToolCalls) == 0 {
+		t.Fatal("restored grants", err, j.Partial)
+	}
+	if _, err := f.admin.Pool.ExecContext(ctx, `DROP POLICY flow_console_reader ON external_review_replies`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.ExecContext(context.Background(), `CREATE POLICY flow_console_reader ON external_review_replies FOR SELECT USING (current_user='aisdlc_flow_console')`)
+	})
+	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || !j.Partial || len(j.ReviewReplies) != 0 || len(j.ReviewRounds) == 0 {
+		t.Fatal("journal read without the reply policy", err, j.Partial, len(j.ReviewReplies), len(j.ReviewRounds))
+	}
+}

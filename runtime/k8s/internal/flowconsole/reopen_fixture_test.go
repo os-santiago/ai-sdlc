@@ -72,7 +72,7 @@ func reopenedIssueJournal() store.FlowJournal {
 func TestReopenedIssueFixture(t *testing.T) {
 	events := Derive(reopenedIssueJournal(), DeriveOptions{})
 	var buf bytes.Buffer
-	buf.WriteString("# ai-sdlc.flow-event/v1 events derived by TestReopenedIssueFixture: one issue delivered, reopened and refused at high risk, reopened and accepted, and delivered again\n")
+	buf.WriteString("# ai-sdlc.flow-event/v2 events derived by TestReopenedIssueFixture: one issue delivered, reopened and refused at high risk, reopened and accepted, and delivered again\n")
 	steps := map[string]int{}
 	for _, e := range events {
 		if err := e.Validate(); err != nil {

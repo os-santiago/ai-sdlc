@@ -23,8 +23,8 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // flowConsoleColumns is the closed timeline surface: identifiers, states,
 // bounded reasons, counts and timestamps. Payloads, receipts, proofs, digests,
 // claim tokens, pod/resource identities, deltas, model observations and issue
-// content are deliberately absent. Migration 0039 adds the matching SELECT
-// policies on tables with row security; this list is the column grant.
+// content are deliberately absent. Migrations 0039 and 0047 add the matching
+// SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
 	"work_items": {"plan_id", "uuid", "issue_numbers", "status", "created_at", "updated_at"},
@@ -50,7 +50,26 @@ var flowConsoleColumns = map[string][]string{
 	"published_records":     {"publication_id", "published_at"},
 	"merge_requests":        {"id", "publication_id", "state", "reason", "expires_at", "claim_until", "merged_at", "created_at"},
 	"merge_effects":         {"request_id", "created_at", "completed_at", "not_sent_at"},
+	// Generator tool calls (0042): state and times only. The request and
+	// summary digests, the PipelineRun and ConfigMap names, the revision and
+	// the tree are never granted.
+	"tool_calls": {"allocation_id", "sequence", "state", "created_at", "finished_at"},
+	// External review repair (0043, 0044): round numbers, states, lineage
+	// identifiers and times. The sanitized review items, lineage, feedback
+	// and reply body digests, the result head and tree, comment IDs and the
+	// IDs and the child payload are never granted.
+	"external_review_rounds": {"id", "publication_id", "round", "state", "deadline_at", "created_at", "finished_at", "republication_id"},
+	// The thread ID (an opaque forge node ID) only keys the reply's event id;
+	// it is never emitted.
+	"external_review_replies":    {"publication_id", "thread_id", "kind", "code", "round_id", "state", "resolve", "resolve_state", "created_at", "finished_at", "resolve_started_at"},
+	"external_repair_executions": {"child_request_id", "round_id", "attempt", "created_at"},
 }
+
+// flowConsoleOptionalTables are read only when the console holds their
+// column grants: an installation whose roles were provisioned before these
+// grants existed still shows every other stage (FlowJournal.Partial says
+// the rest is missing) instead of failing the whole read.
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -199,6 +218,52 @@ type FlowModelCall struct {
 	WindowStart         time.Time
 }
 
+// FlowToolCall is one generator tool run (tool_calls) of an execution: its
+// state and times. Parent is the execution request.
+type FlowToolCall struct {
+	Parent     string
+	Sequence   int
+	State      string
+	CreatedAt  time.Time
+	FinishedAt *time.Time
+}
+
+// FlowReviewRound is one external review repair round of a published
+// candidate, with its child generation when one was derived. The link is the
+// published candidate's work item and attempt.
+type FlowReviewRound struct {
+	ID string
+	FlowLink
+	Publication    string
+	Round          int
+	State          string
+	DeadlineAt     time.Time
+	CreatedAt      time.Time
+	FinishedAt     *time.Time
+	Republication  string
+	ChildAttempt   int
+	ChildCreatedAt *time.Time
+}
+
+// FlowReviewReply is one reply ai-sdlc posted (or intended to post) to a
+// review thread of a published candidate, and its resolution. Round is 0 for
+// a reply outside any round (a not-applicable thread). Thread is the opaque
+// thread ID, used only to key the event id. The thread's content and the
+// reply text are never read.
+type FlowReviewReply struct {
+	FlowLink
+	Publication      string
+	Thread           string
+	Round            int
+	Kind, Code       string
+	State            string
+	Resolve          bool
+	ResolveState     string
+	CreatedAt        time.Time
+	FinishedAt       *time.Time
+	ResolveStartedAt *time.Time
+}
+
 type FlowVerdict struct {
 	ID string
 	FlowLink
@@ -231,6 +296,12 @@ type FlowJournal struct {
 	PublicationEffects  []FlowEffect
 	Merges              []FlowVerdict
 	MergeEffects        []FlowEffect
+	ToolCalls           []FlowToolCall
+	ReviewRounds        []FlowReviewRound
+	ReviewReplies       []FlowReviewReply
+	// Partial says an optional journal (flowConsoleOptionalTables) was not
+	// readable with the console's current grants and was skipped.
+	Partial bool
 }
 
 var ErrFlowJournal = errors.New("flow journal unavailable")
@@ -263,7 +334,8 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	r := flowReader{ctx: ctx, tx: tx, since: since, limit: limit}
 	r.intake(&j)
 	r.admissions(&j)
-	r.workItems(&j)
+	readable := r.optionalTables()
+	r.workItems(&j, readable["external_review_rounds"], readable["external_review_replies"])
 	r.executions(&j)
 	r.effects(`SELECT e.request_id,e.kind,e.created_at,e.completed_at,NULL::timestamptz FROM execution_effects e JOIN execution_requests r ON r.id=e.request_id
  WHERE r.created_at>=$1 ORDER BY e.created_at DESC LIMIT $2`, &j.ExecutionEffects)
@@ -287,6 +359,16 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
  WHERE m.created_at>=$1 ORDER BY m.created_at DESC LIMIT $2`, &j.Merges)
 	r.effects(`SELECT e.request_id,'merge',e.created_at,e.completed_at,e.not_sent_at FROM merge_effects e JOIN merge_requests m ON m.id=e.request_id
  WHERE m.created_at>=$1 ORDER BY e.created_at DESC LIMIT $2`, &j.MergeEffects)
+	if readable["tool_calls"] {
+		r.toolCalls(&j)
+	}
+	if readable["external_review_rounds"] && readable["external_repair_executions"] {
+		r.reviewRounds(&j)
+		if readable["external_review_replies"] {
+			r.reviewReplies(&j)
+		}
+	}
+	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
 	}
@@ -371,10 +453,20 @@ func (r *flowReader) admissions(j *FlowJournal) {
 	})
 }
 
-func (r *flowReader) workItems(j *FlowJournal) {
-	// Include older work items still referenced by an attempt in the window.
+func (r *flowReader) workItems(j *FlowJournal, rounds, replies bool) {
+	// Include older work items still referenced by an attempt in the window,
+	// and, when those journals are readable, by an external review round or
+	// reply in the window (a round can come long after its attempt), so they
+	// stay on their issue's lane.
+	extra := ""
+	if rounds {
+		extra += ` OR w.uuid IN (SELECT q.work_item_uuid FROM external_review_rounds x JOIN publication_requests p ON p.id=x.publication_id JOIN execution_requests q ON q.id=p.candidate_id WHERE x.created_at>=$1)`
+	}
+	if replies {
+		extra += ` OR w.uuid IN (SELECT q.work_item_uuid FROM external_review_replies y JOIN publication_requests p ON p.id=y.publication_id JOIN execution_requests q ON q.id=p.candidate_id WHERE y.created_at>=$1)`
+	}
 	r.query(`SELECT w.uuid::text,p.repository,w.issue_numbers,w.status,w.created_at,w.updated_at FROM work_items w JOIN plans p ON p.id=w.plan_id
- WHERE w.updated_at>=$1 OR w.uuid IN (SELECT work_item_uuid FROM execution_requests WHERE created_at>=$1) ORDER BY w.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+ WHERE w.updated_at>=$1 OR w.uuid IN (SELECT work_item_uuid FROM execution_requests WHERE created_at>=$1)`+extra+` ORDER BY w.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowWorkItem
 		var issues []byte
 		if err := rows.Scan(&v.UUID, &v.Repository, &issues, &v.Status, &v.CreatedAt, &v.UpdatedAt); err != nil {
@@ -459,6 +551,80 @@ func (r *flowReader) verdicts(query string, target *[]FlowVerdict) {
 		}
 		v.ClaimUntil, v.CommitTime, v.FinishedAt = timePtr(claim), timePtr(commit), timePtr(finished)
 		*target = append(*target, v)
+		return nil
+	})
+}
+
+// optionalTables reports which optional journals the console may read: the
+// table exists, the role holds SELECT on every granted column, and the
+// observer's row-security policy exists.
+func (r *flowReader) optionalTables() map[string]bool {
+	out := map[string]bool{}
+	for _, table := range flowConsoleOptionalTables {
+		if r.err != nil {
+			return out
+		}
+		var ok bool
+		// The grant alone is not enough: without the 0047 policy, forced row
+		// security would hide every row and the journal would look empty.
+		err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(bool_and(has_column_privilege(to_regclass($1),c,'SELECT')),false)
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polrelid=to_regclass($1) AND polname='flow_console_reader') FROM unnest(string_to_array($2,',')) c`,
+			"public."+table, strings.Join(flowConsoleColumns[table], ",")).Scan(&ok)
+		if err != nil {
+			r.err = err
+			return out
+		}
+		if ok {
+			out[table] = true
+		}
+	}
+	return out
+}
+
+func (r *flowReader) toolCalls(j *FlowJournal) {
+	r.query(`SELECT m.request_id,t.sequence,t.state,t.created_at,t.finished_at FROM execution_models m JOIN tool_calls t ON t.allocation_id=m.allocation_id
+ WHERE m.created_at>=$1 ORDER BY t.created_at DESC,t.sequence LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowToolCall
+		var finished sql.NullTime
+		if err := rows.Scan(&v.Parent, &v.Sequence, &v.State, &v.CreatedAt, &finished); err != nil {
+			return err
+		}
+		v.FinishedAt = timePtr(finished)
+		j.ToolCalls = append(j.ToolCalls, v)
+		return nil
+	})
+}
+
+func (r *flowReader) reviewRounds(j *FlowJournal) {
+	r.query(`SELECT x.id,r.work_item_uuid::text,r.attempt,r.repository,x.publication_id,x.round,x.state,x.deadline_at,x.created_at,x.finished_at,
+ COALESCE(x.republication_id,''),COALESCE(c.attempt,0),c.created_at
+ FROM external_review_rounds x JOIN publication_requests p ON p.id=x.publication_id JOIN execution_requests r ON r.id=p.candidate_id
+ LEFT JOIN external_repair_executions c ON c.round_id=x.id WHERE x.created_at>=$1 ORDER BY x.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowReviewRound
+		var finished, child sql.NullTime
+		if err := rows.Scan(&v.ID, &v.WorkItem, &v.Attempt, &v.Repository, &v.Publication, &v.Round, &v.State, &v.DeadlineAt, &v.CreatedAt, &finished,
+			&v.Republication, &v.ChildAttempt, &child); err != nil {
+			return err
+		}
+		v.FinishedAt, v.ChildCreatedAt = timePtr(finished), timePtr(child)
+		j.ReviewRounds = append(j.ReviewRounds, v)
+		return nil
+	})
+}
+
+func (r *flowReader) reviewReplies(j *FlowJournal) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,y.publication_id,y.thread_id,COALESCE(x.round,0),y.kind,y.code,y.state,y.resolve,y.resolve_state,
+ y.created_at,y.finished_at,y.resolve_started_at
+ FROM external_review_replies y JOIN publication_requests p ON p.id=y.publication_id JOIN execution_requests r ON r.id=p.candidate_id
+ LEFT JOIN external_review_rounds x ON x.id=y.round_id WHERE y.created_at>=$1 ORDER BY y.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowReviewReply
+		var finished, resolved sql.NullTime
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.Publication, &v.Thread, &v.Round, &v.Kind, &v.Code, &v.State, &v.Resolve, &v.ResolveState,
+			&v.CreatedAt, &finished, &resolved); err != nil {
+			return err
+		}
+		v.FinishedAt, v.ResolveStartedAt = timePtr(finished), timePtr(resolved)
+		j.ReviewReplies = append(j.ReviewReplies, v)
 		return nil
 	})
 }
