@@ -62,37 +62,183 @@ func Decode(raw []byte) (Event, error) {
 	return event, nil
 }
 
-var acceptanceSectionHeading = regexp.MustCompile(`(?im)^#{1,6}\s*(acceptance criteria|ac)\s*$`)
+// canonicalHeading is the documented acceptance heading exactly as earlier
+// releases matched it (spec/definition-of-ready.md R2). It is kept unchanged,
+// including its quirks (no space needed after '#', no code-fence awareness),
+// so every issue those releases admitted keeps exactly the same criteria:
+// in-flight work compares its recorded criteria with a fresh extraction
+// (internal/execution readiness).
+var canonicalHeading = regexp.MustCompile(`(?im)^#{1,6}\s*(acceptance criteria|ac)\s*$`)
 var bulletLine = regexp.MustCompile(`^\s*(?:[-*]|\d+[.)])\s*(?:\[[ xX]\]\s*)?(.+?)\s*$`)
 var nextHeading = regexp.MustCompile(`(?m)^#{1,6}\s`)
 
-// ExtractAcceptanceCriteria pulls the checklist/bullet lines out of the
-// "## Acceptance criteria" (or "## AC") section of an issue body, per
-// spec/definition-of-ready.md rules R2/R3. Returns nil when the issue has no
-// such section (callers MUST treat that as DoR failure, not an empty-but-ok
-// list — spec/definition-of-ready.md: "The agent MUST NOT silently implement
-// a best-guess interpretation.").
-func ExtractAcceptanceCriteria(body string) []string {
-	loc := acceptanceSectionHeading.FindStringIndex(body)
-	if loc == nil {
-		return nil
-	}
-	rest := body[loc[1]:]
-	if end := nextHeading.FindStringIndex(rest); end != nil {
-		rest = rest[:end[0]]
-	}
+// toleratedHeading is a heading line of the tolerated tier: a space after
+// the '#' run is required, like the section terminator.
+var toleratedHeading = regexp.MustCompile(`^#{1,6}[ \t]+(.*?)[ \t#]*$`)
+var fenceOpen = regexp.MustCompile("^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 
+// FencedLines reports, per line of body, whether it is a fenced code block
+// delimiter or inside one (CommonMark: a block closes only with the same
+// character, at least as long as its opening, with nothing but spaces after
+// it; a backtick fence's info string has no backtick). An unclosed block runs
+// to the end of the body.
+func FencedLines(body string) []bool {
+	lines := strings.Split(body, "\n")
+	fenced := make([]bool, len(lines))
+	open := ""
+	for i, raw := range lines {
+		line := strings.TrimRight(raw, "\r")
+		m := fenceOpen.FindStringSubmatch(line)
+		switch {
+		case open == "" && m != nil && !(m[1][0] == '`' && strings.Contains(m[2], "`")):
+			open = m[1]
+			fenced[i] = true
+		case open != "":
+			fenced[i] = true
+			if m != nil && m[1][0] == open[0] && len(m[1]) >= len(open) && strings.TrimSpace(m[2]) == "" {
+				open = ""
+			}
+		}
+	}
+	return fenced
+}
+
+// acceptanceTitles are the normalized section titles that introduce the
+// acceptance criteria. "Acceptance criteria" and "AC" are the documented
+// form (spec/definition-of-ready.md R2); the rest are unambiguous
+// equivalents people write by hand. Only the heading is tolerant: the section
+// must still hold at least one bullet or numbered criterion, and a section
+// under a tolerated heading gets the stricter reviewability check (see
+// AcceptanceSection.Tolerated).
+//
+// Bare "Acceptance" is deliberately absent. Issue
+// os-santiago/quarkus-super-heroes#14 used it, but it also heads sign-off
+// notes ("Approval from the platform lead is required." / "Signed off by the
+// PO"), which no term list can tell apart from criteria. Such an issue is
+// decided needs-clarification, and admission feedback tells its author to
+// use "## Acceptance criteria".
+var acceptanceTitles = map[string]bool{
+	"acceptance criteria":     true,
+	"acceptance criterion":    true,
+	"ac":                      true,
+	"criterios de aceptación": true,
+	"criterios de aceptacion": true,
+	"criterio de aceptación":  true,
+	"criterio de aceptacion":  true,
+}
+
+// AcceptanceHeading reports whether a heading title introduces the
+// acceptance criteria. It ignores case, surrounding emphasis (** or __),
+// a trailing colon and repeated spaces, so "Acceptance Criteria:" and
+// "**Acceptance**" match; any other word, such as "Acceptance tests" or
+// "Notes on acceptance", does not.
+func AcceptanceHeading(title string) bool {
+	// A colon may sit outside the emphasis ("**Acceptance**:") or inside it
+	// ("**Acceptance:**"); it is removed on both sides.
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(title), ":"))
+	for _, mark := range []string{"**", "__"} {
+		if len(t) > 2*len(mark) && strings.HasPrefix(t, mark) && strings.HasSuffix(t, mark) {
+			t = strings.TrimSpace(t[len(mark) : len(t)-len(mark)])
+		}
+	}
+	t = strings.TrimSpace(strings.TrimSuffix(t, ":"))
+	t = strings.Join(strings.Fields(strings.ToLower(t)), " ")
+	return acceptanceTitles[t]
+}
+
+// AcceptanceSection is the one section an issue's criteria come from.
+type AcceptanceSection struct {
+	// Criteria are its bullet lines; nil when there is no section or it has
+	// no bullet.
+	Criteria []string
+	// Line is the 0-based line of its heading, or -1 when none was selected.
+	Line int
+	// Tolerated is true when the criteria come from a tolerated heading
+	// rather than the documented "## Acceptance criteria" or "## AC".
+	Tolerated bool
+	// Text is the tolerated section's text after its heading, up to the next
+	// heading outside a fence (empty for the documented heading).
+	Text string
+}
+
+// FindAcceptance selects the acceptance section of an issue body in two
+// tiers:
+//
+//  1. The documented heading, with exactly the earlier rule: the first line
+//     canonicalHeading matches. When it yields at least one criterion, that
+//     is the result, so an issue earlier releases admitted keeps the same
+//     criteria and section.
+//  2. Otherwise the first heading, outside fenced code blocks and with a
+//     space after '#', whose title AcceptanceHeading accepts but that is not
+//     the documented form (for example "## Acceptance Criteria:" or
+//     "## Criterios de aceptación"). Its bullets outside fenced code blocks, up to the next
+//     heading outside a fence, are the criteria.
+//
+// When neither tier yields a criterion, the result has no criteria and Line
+// -1: no section supplies criteria.
+func FindAcceptance(body string) AcceptanceSection {
+	if loc := canonicalHeading.FindStringIndex(body); loc != nil {
+		rest := body[loc[1]:]
+		if end := nextHeading.FindStringIndex(rest); end != nil {
+			rest = rest[:end[0]]
+		}
+		var criteria []string
+		for _, line := range strings.Split(rest, "\n") {
+			if match := bulletLine.FindStringSubmatch(line); match != nil {
+				if criterion := strings.TrimSpace(match[1]); criterion != "" {
+					criteria = append(criteria, criterion)
+				}
+			}
+		}
+		if len(criteria) > 0 {
+			return AcceptanceSection{Criteria: criteria, Line: strings.Count(body[:loc[0]], "\n")}
+		}
+	}
+	lines := strings.Split(body, "\n")
+	fenced := FencedLines(body)
+	start := -1
+	for i, raw := range lines {
+		line := strings.TrimRight(raw, "\r")
+		if fenced[i] {
+			continue
+		}
+		if m := toleratedHeading.FindStringSubmatch(line); m != nil && AcceptanceHeading(m[1]) && !canonicalHeading.MatchString(line) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return AcceptanceSection{Line: -1}
+	}
 	var criteria []string
-	for _, line := range strings.Split(rest, "\n") {
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if fenced[i] {
+			continue
+		}
+		if nextHeading.MatchString(line) {
+			end = i
+			break
+		}
 		if match := bulletLine.FindStringSubmatch(line); match != nil {
-			criterion := strings.TrimSpace(match[1])
-			if criterion != "" {
+			if criterion := strings.TrimSpace(match[1]); criterion != "" {
 				criteria = append(criteria, criterion)
 			}
 		}
 	}
-	return criteria
+	if len(criteria) == 0 {
+		return AcceptanceSection{Line: -1}
+	}
+	return AcceptanceSection{Criteria: criteria, Line: start, Tolerated: true, Text: strings.Join(lines[start+1:end], "\n")}
 }
+
+// ExtractAcceptanceCriteria returns the criteria of FindAcceptance, per
+// spec/definition-of-ready.md rules R2/R3. Returns nil when the issue has no
+// acceptance section with a bullet (callers MUST treat that as DoR failure,
+// not an empty-but-ok list — spec/definition-of-ready.md: "The agent MUST
+// NOT silently implement a best-guess interpretation.").
+func ExtractAcceptanceCriteria(body string) []string { return FindAcceptance(body).Criteria }
 
 // IssueView is the normalized-event projection consumed by the admission
 // component. It intentionally mirrors admission.Issue's field names so

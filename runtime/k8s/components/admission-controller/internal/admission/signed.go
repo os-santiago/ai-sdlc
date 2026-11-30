@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
+	"slices"
 	"strconv"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contract"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
@@ -50,6 +53,7 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		if !snapshot.Eligible {
 			result.Decision = Rejected
 			result.Reasons = []string{"Issue is closed or its current admission authorization was withdrawn."}
+			result.Codes = []string{string(admissionfeedback.Ineligible)}
 		}
 		decision := intake.Admission{Snapshot: snapshot, Decision: string(result.Decision), Risk: result.Risk, Reasons: result.Reasons, RequiredGates: result.RequiredGates, PolicyVersion: result.PolicyVersion}
 		if err := decision.Validate(config); err != nil {
@@ -57,6 +61,11 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		}
 		if err := store.UpsertAdmission(ctx, tx, store.AdmissionRecord{Repository: snapshot.Repository, IssueNumber: snapshot.Issue.Number, IssueRevision: snapshot.Revision + ":" + strconv.FormatInt(snapshot.Generation, 10), Decision: decision.Decision, Risk: decision.Risk, PolicyVersion: decision.PolicyVersion, Reasons: decision.Reasons, RequiredGates: decision.RequiredGates, CorrelationID: snapshot.ID()}); err != nil {
 			return nil, err
+		}
+		if feedbackEnabled() {
+			if err := recordFeedbackIsolated(ctx, tx, snapshot, result); err != nil {
+				return nil, err
+			}
 		}
 		payload, err := json.Marshal(decision)
 		if err != nil {
@@ -67,4 +76,46 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		}
 		return json.Marshal(map[string]any{"decision": decision.Decision, "generation": snapshot.Generation})
 	}
+}
+
+// feedbackEnabled is the installation option (a variable only so the signed
+// contract test can enable it without the full verification authority).
+var feedbackEnabled = bootstrap.AdmissionFeedbackEnabled
+
+// recordFeedbackIsolated records feedback under a savepoint: a journal
+// failure (for example grants not provisioned yet) is logged and rolled back
+// to the savepoint, so feedback never blocks or changes the admission
+// decision. Only a failure to manage the savepoint itself fails the
+// transaction.
+func recordFeedbackIsolated(ctx context.Context, tx *sql.Tx, snapshot intake.Snapshot, result Result) error {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT admission_feedback`); err != nil {
+		return err
+	}
+	if _, err := recordFeedback(ctx, tx, snapshot, result); err != nil {
+		log.Printf("admission feedback not recorded for issue %d", snapshot.Issue.Number)
+		_, err = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT admission_feedback`)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT admission_feedback`)
+	return err
+}
+
+// recordFeedback journals the issue comment for a decision the issue author
+// can act on, in the decision's own transaction (docs/operations/
+// admission-feedback.md). An ineligible snapshot (closed issue, withdrawn
+// label or authorization) is never commented. The journal keeps one comment
+// per issue content revision; it holds only the fixed codes.
+func recordFeedback(ctx context.Context, tx *sql.Tx, snapshot intake.Snapshot, result Result) (bool, error) {
+	if !snapshot.Eligible || !admissionfeedback.Commented(string(result.Decision)) {
+		return false, nil
+	}
+	codes, err := admissionfeedback.Normalize(result.Codes)
+	if err != nil || slices.Contains(codes, string(admissionfeedback.Ineligible)) {
+		return false, errors.New("invalid admission feedback")
+	}
+	if _, err := admissionfeedback.Body(string(result.Decision), codes); err != nil {
+		return false, errors.New("invalid admission feedback")
+	}
+	return store.RecordAdmissionFeedback(ctx, tx, store.AdmissionFeedback{Repository: snapshot.Repository, IssueNumber: snapshot.Issue.Number,
+		Revision: snapshot.Revision, Generation: snapshot.Generation, Decision: string(result.Decision), Codes: codes, Reasons: result.Reasons})
 }

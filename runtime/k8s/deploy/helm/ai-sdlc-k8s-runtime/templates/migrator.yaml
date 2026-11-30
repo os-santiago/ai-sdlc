@@ -40,6 +40,9 @@ spec:
             {{- if and .Values.merge.externalReviewJSON .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
             - {name: AI_SDLC_EXTERNAL_REVIEW, value: "true"}
             {{- end }}
+            {{- if and .Values.admissionFeedback.enabled .Values.publication.enabled }}
+            - {name: AI_SDLC_ADMISSION_FEEDBACK, value: "true"}
+            {{- end }}
             - {name: AI_SDLC_PUBLICATION, value: {{ .Values.publication.enabled | quote }}}
             - {name: AI_SDLC_INDEPENDENT_REVIEW, value: {{ .Values.review.enabled | quote }}}
             - {name: AI_SDLC_RUNTIME_MODE, value: {{ .Values.runtime.mode | quote }}}

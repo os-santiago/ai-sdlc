@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0044_external_review_repair.sql" {
+	if last != "0045_admission_feedback.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -181,10 +181,11 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.tool_calls') IS NOT NULL
  AND to_regclass('public.external_review_rounds') IS NOT NULL
  AND to_regclass('public.external_review_replies') IS NOT NULL
- AND to_regclass('public.external_repair_executions') IS NULL
- AND to_regclass('public.external_repair_model_budgets') IS NULL
- AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='external_review_rounds' AND column_name IN ('handoff_id','republication_id','result_tree'))
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='publication_effects_kind_check') NOT LIKE '%republish%'`).Scan(&finalTableAbsent); err != nil || !finalTableAbsent {
+ AND to_regclass('public.external_repair_executions') IS NOT NULL
+ AND to_regclass('public.external_repair_model_budgets') IS NOT NULL
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='external_review_rounds' AND column_name='result_tree')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='publication_effects_kind_check') LIKE '%republish%'
+ AND to_regclass('public.admission_feedback') IS NULL`).Scan(&finalTableAbsent); err != nil || !finalTableAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

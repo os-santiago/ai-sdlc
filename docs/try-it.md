@@ -38,7 +38,8 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
    `$XDG_STATE_HOME` instead of `~/.local/state` if you set it.)
 
 3. **File a small issue** in that repository, with an `## Acceptance criteria`
-   section, inside a package that already exists:
+   section, inside a package that already exists (see
+   [issue format](#issue-format)):
 
    ```markdown
    Report odd numbers.
@@ -56,6 +57,47 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
    In about 4 to 8 minutes with a hosted model (median under 5 in our runs),
    the row goes through generation, verification, review, publication and merge. A pull request
    opens and merges, and the issue closes.
+
+## Issue format
+
+Admission reads the issue before any work starts. It needs:
+
+- **A heading for the criteria.** Use `## Acceptance criteria` (or `## AC`),
+  at any level from `#` to `######`. When the issue has no such heading with
+  a list, these are accepted too: `## Acceptance criterion` and
+  `## Criterios de aceptación`, and either form in any case, in bold, or with
+  a trailing colon (`## Acceptance Criteria:`). `## Acceptance` alone is not
+  accepted, because it also heads sign-off notes. These need a space after the `#` run, and
+  headings inside fenced code blocks (```` ``` ````) are ignored. A bold line
+  or plain text such as `Acceptance criteria:` is not a heading and does not
+  count.
+- **A list under that heading**: at least one bullet (`- ...` or `* ...`), a
+  numbered item (`1. ...`) or a checkbox (`- [ ] ...`), one observable outcome
+  per item, before the next heading. A heading with only prose under it
+  counts as no criteria. Only the section that supplies the criteria is
+  exempt from the operational-notes rule below; any other section, even a
+  second `## Acceptance criteria`, is checked like the rest of the issue.
+- **Under a heading other than `## Acceptance criteria` or `## AC`, no
+  sign-off notes**: approvals, expiry, budget, authority or deadline notes in
+  the section or in an item ("Approval by the platform lead expires Friday",
+  or "Approval from the platform lead is required." followed by "The change
+  request expires Friday.") are refused (`criterion-operational-note`). If
+  they describe product behavior, use the heading `## Acceptance criteria`.
+- **A description of the change**: by default at least 120 characters
+  (`triggers.min_body_length` in the repository contract).
+- **Only reviewable criteria**: no delivery obligations (independent review,
+  required checks, signed build, provenance, deployment), no "byte-for-byte" or
+  "every other file unchanged" clauses, and no sections with approvals,
+  expiry, budget or deadline notes. See
+  [Definition of Ready](../spec/definition-of-ready.md).
+
+An issue that does not meet these is decided `needs-clarification` and never
+starts. With [admission feedback](operations/admission-feedback.md) enabled
+(`--admission-feedback`, off by default), ai-sdlc posts one comment on the
+issue that names each problem and how to fix it. Edit the issue to fix it;
+every edit is evaluated again, with no need to re-label. Without admission
+feedback the decision appears only in the console (stage `admission`,
+diagnostic `needs-clarification`).
 
 If it stops, the row's label names the stage and diagnostic (for example
 `verify · refused-candidate-failed`). Blocked or quarantined work also appears

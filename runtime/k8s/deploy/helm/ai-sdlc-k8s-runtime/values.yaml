@@ -273,6 +273,13 @@ publication:
   enabled: false
   credentialRevision: ""
 
+# Admission feedback (docs/operations/admission-feedback.md): post one
+# fixed-template comment on an issue that admission did not start (for example
+# a missing "## Acceptance criteria" list), once per issue revision, with the
+# publication credential. Off by default; requires publication.
+admissionFeedback:
+  enabled: false
+
 merge:
   enabled: false
   configJSON: ""

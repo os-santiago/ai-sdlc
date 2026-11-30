@@ -30,3 +30,18 @@ var publicationPrivileges = []string{
 var externalRepairReleaseManagerPrivileges = []string{
 	`GRANT UPDATE(handoff_id,republication_id,result_tree) ON external_review_rounds TO aisdlc_release_manager`,
 }
+
+// Admission feedback (only an installation that enables it): the admission
+// controller records a pending comment in its signed decision transaction;
+// the release manager, which already holds the publication credential and the
+// intake and admission reads above, moves it through intent to its outcome.
+// Neither can change a row's issue, revision, decision or codes.
+var admissionFeedbackRecorderPrivileges = []string{
+	`GRANT SELECT ON admission_feedback TO aisdlc_admission_controller`,
+	`GRANT INSERT(repository,issue_number,revision,generation,decision,codes,reasons) ON admission_feedback TO aisdlc_admission_controller`,
+}
+
+var admissionFeedbackSenderPrivileges = []string{
+	`GRANT SELECT ON admission_feedback TO aisdlc_release_manager`,
+	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON admission_feedback TO aisdlc_release_manager`,
+}

@@ -120,7 +120,8 @@ What you see:
 Write it like a small, reviewable task:
 
 - **An `## Acceptance criteria` section** of bullet points that a test can
-  check.
+  check. The accepted headings and the other admission rules are in
+  [issue format](try-it.md#issue-format).
 - **One small behavior** inside code that already exists: a function in an
   existing package or module. Issues that need a new top-level package
   (Python) are refused today. The check that the new test fails on the old
@@ -176,6 +177,7 @@ again; the new label event becomes a fresh work item.
 | You see | Meaning | What to do |
 |---|---|---|
 | Nothing happens | No label, or the label was added by an account the installation did not authorize | Check the label and the account |
+| Admission `needs-clarification` | The issue does not meet the [issue format](try-it.md#issue-format), for example its criteria heading has no bullet list | Edit the issue; every edit is evaluated again. With [admission feedback](operations/admission-feedback.md) enabled, a comment on the issue names each problem |
 | The row stays queued before generation | The gateways have not benchmarked yet | Wait for the `model-benchmark` line in both gateways |
 | Gateways never benchmark (`model-benchmark-failed`, reason `model unavailable`; the gateway restarts) | The model endpoint is unreachable or refuses the gateway | Check the endpoint's allowlist or token. With the [local model service](../tools/local_model_service/README.md), a recreated kind node gets a new address, and the service must come from the same revision as the cluster |
 | `refused-candidate-failed` | The candidate's own new tests failed verification | Re-label. Without a generation toolchain (e.g. Python), the generator cannot run tests and sometimes miscomputes an expected value |

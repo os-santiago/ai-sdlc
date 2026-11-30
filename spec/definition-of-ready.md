@@ -55,7 +55,9 @@ When an issue cannot satisfy DoR:
 
 - Missing/ambiguous criteria → label `scc:not-ready` + comment asking the
   specific clarifying question(s). The issue leaves the dispatch queue
-  until refined.
+  until refined. (`runtime/k8s` posts a fixed-template comment that names
+  each failed rule when [admission feedback](../docs/operations/admission-feedback.md)
+  is enabled; it adds no label.)
 - Non-atomic → label `epic` (or `needs-decomposition`) + comment
   proposing the split.
 - The agent MUST NOT silently implement a best-guess interpretation.
@@ -64,7 +66,12 @@ When an issue cannot satisfy DoR:
 
 ```
 R1  title matches ^(feat|fix|docs|chore|refactor|perf|test|build|ci|security)(\(.+\))?: .{5,}
-R2  body contains a non-empty "## Acceptance criteria" (or AC) section
+R2  body contains a non-empty "## Acceptance criteria" (or AC) section;
+    when there is none with a list, runtime/k8s also accepts the headings
+    "Acceptance criterion" and "Criterios de aceptación", ignoring case,
+    emphasis and a trailing colon, outside fenced code (R3 still applies, and
+    RV3 also applies to that section and each criterion). Bare "Acceptance"
+    is not accepted: it also heads sign-off notes
 R3  AC section contains ≥1 checkbox or bullet line
 R4  body length ≥ 120 chars (non-trivial description)
 R5  labels include ≤1 priority:P* and no skip-labels (epic/wontfix/…)

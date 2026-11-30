@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 )
 
 // The independent reviewer reads only the issue text, its acceptance criteria
@@ -26,6 +28,11 @@ const (
 	// OperationalSection carries authority or operations notes a reviewer
 	// would read as requirements.
 	OperationalSection FindingKind = "operational-section"
+	// OperationalCriterion is an operational or authority note in the
+	// acceptance section under a tolerated heading: one criterion (Criterion
+	// set), or the section as a whole when the note is split across criteria
+	// (Criterion 0).
+	OperationalCriterion FindingKind = "operational-criterion"
 )
 
 type Finding struct {
@@ -64,8 +71,24 @@ func operational(text string) bool {
 
 // ReviewabilityFindings returns every criterion or section that the read-only
 // independent reviewer cannot judge from the candidate.
+//
+// RV3 applies to every section except the one the criteria come from
+// (normalizedevent.FindAcceptance), identified by its heading line, not its
+// title: any other section, including a second "## Acceptance criteria", is
+// judged like the rest of the issue. This is stricter than earlier releases,
+// which exempted every acceptance-titled section.
+//
+// When the criteria come from a tolerated heading rather than the documented
+// "## Acceptance criteria" or "## AC", RV3 also applies to that section's
+// text and to each criterion, so a note split across bullets ("Approval from
+// the platform lead is required." / "The change request expires Friday.") is
+// refused too. Under the documented heading the author declared the list as
+// requirements, and a criterion such as "The approval expiry is shown before
+// the budget deadline" is product behavior, so it is not checked (and every
+// issue earlier releases admitted keeps its outcome).
 func ReviewabilityFindings(issue Issue) []Finding {
 	var findings []Finding
+	selected := normalizedevent.FindAcceptance(issue.Body)
 	for i, criterion := range issue.AcceptanceCriteria {
 		switch {
 		case deliveryObligation.MatchString(criterion):
@@ -74,15 +97,30 @@ func ReviewabilityFindings(issue Issue) []Finding {
 		case baselineComparison.MatchString(criterion):
 			findings = append(findings, Finding{Kind: BaselineComparison, Criterion: i + 1, Reason: fmt.Sprintf(
 				"Acceptance criterion %d requires comparing with the original source, which the read-only reviewer does not receive; state only the files and changes allowed.", i+1)})
+		case selected.Tolerated && operational(criterion):
+			findings = append(findings, Finding{Kind: OperationalCriterion, Criterion: i + 1, Reason: fmt.Sprintf(
+				"Acceptance criterion %d is an operational or authority note, not a property a reviewer can verify; remove it, or head the list \"## Acceptance criteria\" if it describes product behavior.", i+1)})
 		}
 	}
+	if selected.Tolerated && operational(selected.Text) && !hasKind(findings, OperationalCriterion) {
+		findings = append(findings, Finding{Kind: OperationalCriterion, Reason: "The acceptance section contains operational or authority notes, not properties a reviewer can verify; remove them, or head the list \"## Acceptance criteria\" if they describe product behavior."})
+	}
 	for _, section := range sections(issue.Body) {
-		if !acceptanceSection(section.title) && operational(section.text) {
+		if section.line != selected.Line && operational(section.text) {
 			findings = append(findings, Finding{Kind: OperationalSection, Section: section.title, Reason: fmt.Sprintf(
 				"Section %q contains operational or authority notes that reviewers would treat as requirements; remove it from the issue.", section.title)})
 		}
 	}
 	return findings
+}
+
+func hasKind(findings []Finding, kind FindingKind) bool {
+	for _, f := range findings {
+		if f.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // ProposeRevision returns a reviewable issue body: delivery obligations and
@@ -109,21 +147,36 @@ func ProposeRevision(issue Issue) (string, []Finding) {
 			} else {
 				unresolved = append(unresolved, f)
 			}
+		case OperationalCriterion:
+			// It may be product behavior under a sign-off heading: only the
+			// author can tell, so it is never removed automatically.
+			unresolved = append(unresolved, f)
 		}
+	}
+	// Operational sections are identified by heading line, not title, so a
+	// second section with the criteria section's title is never confused
+	// with it.
+	selected := normalizedevent.FindAcceptance(issue.Body)
+	skip := map[int]bool{}
+	for _, section := range sections(issue.Body) {
+		if section.line != selected.Line && operational(section.text) {
+			skip[section.line] = true
+		}
+	}
+	// Criteria from a tolerated heading were found ignoring fenced code, so a
+	// heading inside a fence (for example a shell comment) neither ends that
+	// section nor starts another here.
+	var fenced []bool
+	if selected.Tolerated {
+		fenced = normalizedevent.FencedLines(issue.Body)
 	}
 	var out []string
 	skipping := false
 	inAcceptance := false
-	for _, line := range strings.Split(issue.Body, "\n") {
-		if m := heading.FindStringSubmatch(line); m != nil && strings.HasPrefix(strings.TrimSpace(line), "#") {
-			title := strings.TrimSpace(m[1])
-			inAcceptance = acceptanceSection(title)
-			skipping = false
-			for _, f := range findings {
-				if f.Kind == OperationalSection && f.Section == title {
-					skipping = true
-				}
-			}
+	for index, line := range strings.Split(issue.Body, "\n") {
+		if m := heading.FindStringSubmatch(line); m != nil && strings.HasPrefix(strings.TrimSpace(line), "#") && (fenced == nil || !fenced[index]) {
+			inAcceptance = index == selected.Line
+			skipping = skip[index]
 		}
 		if skipping {
 			continue
@@ -169,7 +222,10 @@ func withoutBaselineClause(criterion string) (string, bool) {
 	return "", false
 }
 
-type section struct{ title, text string }
+type section struct {
+	title, text string
+	line        int // 0-based line of the heading
+}
 
 func sections(body string) []section {
 	var result []section
@@ -179,14 +235,9 @@ func sections(body string) []section {
 		if i+1 < len(indexes) {
 			end = indexes[i+1][0]
 		}
-		result = append(result, section{title: strings.TrimSpace(body[m[2]:m[3]]), text: body[m[1]:end]})
+		result = append(result, section{title: strings.TrimSpace(body[m[2]:m[3]]), text: body[m[1]:end], line: strings.Count(body[:m[0]], "\n")})
 	}
 	return result
-}
-
-func acceptanceSection(title string) bool {
-	title = strings.TrimSpace(title)
-	return strings.EqualFold(title, "acceptance criteria") || strings.EqualFold(title, "ac")
 }
 
 // Mirrors normalizedevent's acceptance bullet grammar exactly.
