@@ -53,16 +53,39 @@ In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); l
   deterministic automation: intake, admission, planning, pods, verification
   runs, Tekton tool and CI runs, publication, external review rounds and
   replies, merge, cleanup), so the agent's share is visible at a glance:
-  `28% of working time generative`, then `72 model calls, 29 min 23 s · 118
-  automated steps, 1 h 14 min incl. 9 Tekton builds`, and a two-part bar
+  `47% of working time generative`, then `72 model calls, 29 min 23 s · 118
+  automated steps, 33 min 29 s incl. 9 Tekton builds`, and a two-part bar
   (solid for generative, hatched for automated) with the same sentence as
   its text alternative. The detail panel shows the same line and bar for one
-  work item. Generative time is the model calls' latency; a generator call's
-  latency runs from the previous hand-off, so the Tekton tool runs of the
-  same attempt are subtracted from it. Automated time is the rest of the time
-  any stage was working (claim to end, queue waits excluded, overlapping
-  stages counted once). Steps count finished events (`progressed`,
-  `completed`, `failed`, `stopped-safely`).
+  work item. The server computes the split over its retained history and
+  serves it at `/api/work`; it measures time on intervals and never sums
+  event durations:
+  - A stage works from its first working event (its claim, or the start of
+    a progressed or terminal event's duration) to its last working event.
+    Queue waits, blocks, quarantines, lapsed leases, degradations and a stage
+    still waiting for a person after its last working event are not working
+    time. Overlapping stages count once. Intake, admission and planning
+    count as steps without time (an admission row's age spans every revision
+    of the issue). An external review round's life (planned to pushed or
+    expired) is not working time: its child attempt's stages count as
+    themselves, and only the round's own steps (child derivation, each
+    reply's forge call, each resolution) count.
+  - Generative time is the union of the model call intervals
+    `[time − latencyMs, time]`. A generator call's latency runs from the
+    previous hand-off (the first call from the model allocation, recorded
+    once the source is ready), so it also holds the executor's local work
+    and proxy queueing between calls, and any Tekton tool run of the same
+    attempt. Only the overlap of each tool run with each call is removed: a
+    run after the last call (for example when the agent exited) removes
+    nothing. Reviewer call latency is exact. The generative share is
+    therefore an upper bound for generator work.
+  - Automated time is working time minus generative time.
+  - The captured candidate is a generative event, but its duration (claim to
+    capture) spans automated work. It only bounds the stage and is never
+    counted as generative time. Do not sum the durations of generative
+    events to compute the split.
+  - Steps count finished events (`progressed`, `completed`, `failed`,
+    `stopped-safely`).
   [flow-console-work.png](flow-console-work.png) shows it on events derived
   from a read-only export of a live evaluation journal (public fork
   `os-santiago/quarkus-super-heroes`, 2026-11-30: 9 Tekton tool runs, one
@@ -288,7 +311,8 @@ The console accepts only `GET` and `HEAD`:
 | `/` | The embedded UI (HTML, CSS and vanilla JavaScript; no external requests). |
 | `/events` | Server-Sent Events. First a replay of the most recent history (up to 5,000 events, `-replay` to change it), then a `ready` event with the cursor, then live events. Events travel in `flows` messages: a JSON array of up to 250 `{cursor, event}` elements (the snapshot's element shape), whose SSE `id` is the cursor of its last element. Browsers dispatch every SSE message as a separate task, so batching keeps a 20,000-event replay under a second; a reconnecting client sends `Last-Event-ID` (or `?since=<cursor>`) and receives only later events. A `gap` event says events after the cursor were already evicted (also on a live stream that fell behind), and the page then keeps a warning that its view is incomplete; `status` events report the source state. Each write batch has a 10-second deadline, so a client that stops reading frees its slot. A resumed stream replays its backlog in batches of at most 1,000 events. At most 32 concurrent streams; a refused page reconnects with a growing delay from its last cursor. |
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
-| `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys and the `generative` stage/step pairs; every other event is automated. |
+| `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
+| `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;

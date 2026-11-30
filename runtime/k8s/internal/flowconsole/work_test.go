@@ -65,11 +65,14 @@ func workJournal(base time.Time) store.FlowJournal {
 			{ID: "external-repair-4", FlowLink: link, Publication: "publication-8", Round: 1, State: "planned", DeadlineAt: base.Add(4 * time.Hour), CreatedAt: *at(6200)},
 		},
 		ReviewReplies: []store.FlowReviewReply{
-			{FlowLink: link, Publication: "publication-1", Round: 1, Kind: "addressed", State: "sent", Resolve: true, ResolveState: "resolved", CreatedAt: *at(4430), FinishedAt: at(4431), ResolveStartedAt: at(4432)},
-			{FlowLink: link, Publication: "publication-1", Kind: "not-applicable", Code: "outdated", State: "sent", Resolve: true, ResolveState: "uncertain", CreatedAt: *at(4433), FinishedAt: at(4434), ResolveStartedAt: at(4435)},
-			{FlowLink: link, Publication: "publication-1", Kind: "not-applicable", Code: "not-reproduced", State: "uncertain", CreatedAt: *at(4436), FinishedAt: at(4437)},
+			{FlowLink: link, Publication: "publication-1", Thread: "PRRT_a", Round: 1, Kind: "addressed", State: "sent", Resolve: true, ResolveState: "resolved", CreatedAt: *at(4430), FinishedAt: at(4431), ResolveStartedAt: at(4432)},
+			// A second resolved thread of the same publication, journaled at the
+			// same instant: its reply and resolve keep their own ids.
+			{FlowLink: link, Publication: "publication-1", Thread: "PRRT_b", Round: 1, Kind: "addressed", State: "sent", Resolve: true, ResolveState: "resolved", CreatedAt: *at(4430), FinishedAt: at(4431), ResolveStartedAt: at(4432)},
+			{FlowLink: link, Publication: "publication-1", Thread: "PRRT_c", Kind: "not-applicable", Code: "outdated", State: "sent", Resolve: true, ResolveState: "uncertain", CreatedAt: *at(4433), FinishedAt: at(4434), ResolveStartedAt: at(4435)},
+			{FlowLink: link, Publication: "publication-1", Thread: "PRRT_d", Kind: "not-applicable", Code: "not-reproduced", State: "uncertain", CreatedAt: *at(4436), FinishedAt: at(4437)},
 			// Intent: the forge call's outcome is not recorded yet.
-			{FlowLink: link, Publication: "publication-1", Round: 1, Kind: "addressed", State: "intent", CreatedAt: *at(4438)},
+			{FlowLink: link, Publication: "publication-1", Thread: "PRRT_e", Round: 1, Kind: "addressed", State: "intent", CreatedAt: *at(4438)},
 		},
 		Merges: []store.FlowVerdict{{ID: "merge-1", FlowLink: child, State: "merged", CreatedAt: *at(4500), ExpiresAt: base.Add(2 * time.Hour), FinishedAt: at(4520), Candidate: "execution-2"}},
 	}
@@ -178,15 +181,15 @@ func TestExternalReviewRoundsRepliesAndResolutions(t *testing.T) {
 	if b := check("round/blocked", 1)[0]; b.Diagnostic != "deadline-passed" || !b.Time.Equal(base.Add(2*time.Hour)) {
 		t.Fatal("overdue round", b)
 	}
-	replies := check("reply/progressed", 2)
-	if replies[0].Attributes["reply"] != "addressed" || replies[0].Attributes["round"] != "1" || replies[1].Attributes["reply"] != "not-applicable" ||
-		replies[1].Attributes["reason"] != "outdated" || replies[1].Attributes["round"] != "" {
+	replies := check("reply/progressed", 3)
+	if replies[0].Attributes["reply"] != "addressed" || replies[0].Attributes["round"] != "1" || replies[2].Attributes["reply"] != "not-applicable" ||
+		replies[2].Attributes["reason"] != "outdated" || replies[2].Attributes["round"] != "" {
 		t.Fatal("replies", replies)
 	}
 	if u := check("reply/degraded", 1)[0]; u.Diagnostic != "reply-uncertain" || u.Attributes["reason"] != "not-reproduced" {
 		t.Fatal("uncertain reply", u)
 	}
-	if r := check("resolve/progressed", 1)[0]; !r.Time.Equal(base.Add(4432 * time.Second)) {
+	if r := check("resolve/progressed", 2)[0]; !r.Time.Equal(base.Add(4432 * time.Second)) {
 		t.Fatal("resolution", r)
 	}
 	if u := check("resolve/degraded", 1)[0]; u.Diagnostic != "resolve-uncertain" {

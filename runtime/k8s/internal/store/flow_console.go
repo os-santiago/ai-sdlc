@@ -556,7 +556,8 @@ func (r *flowReader) verdicts(query string, target *[]FlowVerdict) {
 }
 
 // optionalTables reports which optional journals the console may read: the
-// table exists and the role holds SELECT on every granted column.
+// table exists, the role holds SELECT on every granted column, and the
+// observer's row-security policy exists.
 func (r *flowReader) optionalTables() map[string]bool {
 	out := map[string]bool{}
 	for _, table := range flowConsoleOptionalTables {
@@ -564,7 +565,10 @@ func (r *flowReader) optionalTables() map[string]bool {
 			return out
 		}
 		var ok bool
-		err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(bool_and(has_column_privilege(to_regclass($1),c,'SELECT')),false) FROM unnest(string_to_array($2,',')) c`,
+		// The grant alone is not enough: without the 0047 policy, forced row
+		// security would hide every row and the journal would look empty.
+		err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(bool_and(has_column_privilege(to_regclass($1),c,'SELECT')),false)
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polrelid=to_regclass($1) AND polname='flow_console_reader') FROM unnest(string_to_array($2,',')) c`,
 			"public."+table, strings.Join(flowConsoleColumns[table], ",")).Scan(&ok)
 		if err != nil {
 			r.err = err

@@ -539,4 +539,24 @@ func TestJournalDerivesToolCallsAndExternalReview(t *testing.T) {
 	if err != nil || !j.Partial || len(j.ToolCalls) != 0 || len(j.ReviewRounds) == 0 || len(j.Executions) == 0 {
 		t.Fatal("partial journal read", err, j.Partial, len(j.ToolCalls), len(j.ReviewRounds))
 	}
+	// A grant without the 0047 policy would read as an empty journal: the
+	// table is skipped and reported instead (grants restored first, so only
+	// the missing policy makes the read partial).
+	for _, grant := range store.FlowConsoleGrants() {
+		if _, err := f.admin.Pool.ExecContext(ctx, grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || j.Partial || len(j.ToolCalls) == 0 {
+		t.Fatal("restored grants", err, j.Partial)
+	}
+	if _, err := f.admin.Pool.ExecContext(ctx, `DROP POLICY flow_console_reader ON external_review_replies`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.ExecContext(context.Background(), `CREATE POLICY flow_console_reader ON external_review_replies FOR SELECT USING (current_user='aisdlc_flow_console')`)
+	})
+	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || !j.Partial || len(j.ReviewReplies) != 0 || len(j.ReviewRounds) == 0 {
+		t.Fatal("journal read without the reply policy", err, j.Partial, len(j.ReviewReplies), len(j.ReviewRounds))
+	}
 }

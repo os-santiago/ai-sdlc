@@ -34,6 +34,9 @@ type ContractDocument struct {
 	// Generative lists the stage/step pairs classified generative; every
 	// other event is automated.
 	Generative []string `json:"generative"`
+	// WorkSplit says how the generative and automated split is computed;
+	// /api/work serves it. Event durations must not be summed for it.
+	WorkSplit string `json:"workSplit"`
 }
 
 // Contract returns the /api/contract document.
@@ -41,7 +44,12 @@ func Contract() ContractDocument {
 	return ContractDocument{Version: flowevent.Version, Accepts: []string{flowevent.Version, flowevent.LegacyVersion}, Stages: flowevent.Stages,
 		Kinds: []string{flowevent.KindStarted, flowevent.KindProgressed, flowevent.KindCompleted, flowevent.KindFailed, flowevent.KindStoppedSafely,
 			flowevent.KindWaiting, flowevent.KindRetried, flowevent.KindQuarantined, flowevent.KindDegraded, flowevent.KindBlocked},
-		Work: []string{flowevent.WorkGenerative, flowevent.WorkAutomated}, Attributes: flowevent.AttributeKeys(), Generative: flowevent.GenerativeSteps()}
+		Work: []string{flowevent.WorkGenerative, flowevent.WorkAutomated}, Attributes: flowevent.AttributeKeys(), Generative: flowevent.GenerativeSteps(),
+		WorkSplit: "served by /api/work (" + WorkVersion + "); computed on time intervals, never by summing event durations: " +
+			"generative time is the union of model call intervals [time-latencyMs, time] minus the overlap of generator calls with the same attempt's tool-call runs; " +
+			"working time is the union of each stage's span from its first to its last working event (started, progressed, completed, failed, stopped-safely; " +
+			"queue waits, blocks, quarantines and degradations excluded) and the generative intervals; automated time is working time minus generative time. " +
+			"The execution/candidate duration spans automated work and is not generative time."}
 }
 
 // Server serves the read-only console. It accepts only GET and HEAD.
@@ -128,6 +136,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/events", s.events)
 	mux.HandleFunc("/api/snapshot", s.snapshot)
+	mux.HandleFunc("/api/work", s.work)
 	mux.HandleFunc("/api/contract", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(Contract())
@@ -206,6 +215,22 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 	doc.More = doc.Next < current
 	w.Header().Set("Content-Type", "application/json")
 	// A client that stops reading must not hold a snapshot slot.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
+	json.NewEncoder(w).Encode(doc)
+}
+
+// work serves the generative and automated split of the retained history
+// (WorkDocument). It shares the snapshot concurrency bound.
+func (s *Server) work(w http.ResponseWriter, r *http.Request) {
+	select {
+	case s.snapshots <- struct{}{}:
+		defer func() { <-s.snapshots }()
+	default:
+		http.Error(w, "too many snapshot requests", http.StatusServiceUnavailable)
+		return
+	}
+	doc := Work(s.Hub.Events())
+	w.Header().Set("Content-Type", "application/json")
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
 	json.NewEncoder(w).Encode(doc)
 }

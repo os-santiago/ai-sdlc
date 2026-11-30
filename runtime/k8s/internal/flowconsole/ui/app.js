@@ -61,9 +61,9 @@
   // text label: the class is never told by colour alone).
   const WORK = ['generative', 'automated'];
   const WORK_GLYPH = { generative: '✦', automated: '⚙' };
-  const workOf = (e) => (e.work === 'generative' ? 'generative' : 'automated');
-  const workMatches = (e) => state.filter.work === 'all' || workOf(e) === state.filter.work;
-  const FINISHED = { progressed: true, completed: true, failed: true, 'stopped-safely': true };
+  const WORKS = window.FLOW_WORK;
+  const workOf = WORKS.workOf;
+  const workMatches = (e) => WORKS.workMatches(state.filter.work, e);
   const isToolRun = (e) => e.stage === 'execution' && e.step === 'tool-call' && e.kind === 'progressed';
   const MARKER_PRIORITY = { quarantined: 5, blocked: 4, degraded: 3, stale: 2, retried: 1 };
   const NS = 'http://www.w3.org/2000/svg';
@@ -313,68 +313,30 @@
     lane.delivery = merged ? merged.end - lane.first : null;
     lane.stopped = list.filter((s) => !s.postDelivery && !afterStop(s) && (s.outcome === 'failed' || s.outcome === 'stopped-safely')).length;
     lane.hasOpen = list.some((s) => s.open);
-    lane.work = workSplit(lane.events, list);
     lane.dirty = false;
   }
 
-  // Generative versus automated work of a set of events and their stage
-  // segments. Generative time is the model calls' latency; a generator call's
-  // latency runs from the previous hand-off, so it includes the Tekton tool
-  // runs the executor did in between, which are subtracted per attempt.
-  // Automated time is the rest of the time any stage was working (the union
-  // of claim-to-end intervals, queue waits excluded).
-  function workSplit(events, segments) {
-    const out = { calls: 0, genMs: 0, steps: 0, autoMs: 0, tools: 0, activeMs: 0 };
-    const generator = new Map();
-    for (const e of events) {
-      if (workOf(e) === 'generative') {
-        if (e.step !== 'model-call' || e.kind !== 'progressed') continue;
-        out.calls++;
-        if (e.stage === 'execution') {
-          const k = e.workItem + '/' + (e.attempt || 0), g = generator.get(k) || { calls: 0, tools: 0 };
-          g.calls += e.latencyMs || 0; generator.set(k, g);
-        } else out.genMs += e.latencyMs || 0;
-      } else if (FINISHED[e.kind]) {
-        out.steps++;
-        if (isToolRun(e)) {
-          out.tools++;
-          const k = e.workItem + '/' + (e.attempt || 0), g = generator.get(k) || { calls: 0, tools: 0 };
-          g.tools += e.durationMs || 0; generator.set(k, g);
-        }
-      }
-    }
-    for (const g of generator.values()) out.genMs += Math.max(0, g.calls - g.tools);
-    const spans = segments.filter((s) => !INSTANT[s.stage] && s.start !== null).map((s) => [s.start, s.drawEnd]).sort((a, b) => a[0] - b[0]);
-    let lo = -Infinity, hi = -Infinity;
-    for (const [a, b] of spans) {
-      if (a > hi) { if (hi > lo) out.activeMs += hi - lo; lo = a; hi = b; } else hi = Math.max(hi, b);
-    }
-    if (hi > lo) out.activeMs += hi - lo;
-    out.genMs = Math.min(out.genMs, out.activeMs || out.genMs);
-    out.autoMs = Math.max(0, out.activeMs - out.genMs);
-    return out;
-  }
-  function addSplit(a, b) {
-    const out = {};
-    for (const k in a) out[k] = a[k] + b[k];
-    return out;
-  }
-  function workSentence(w) {
-    const gen = t(w.calls === 1 ? 'work.calls.one' : 'work.calls', { n: w.calls, d: fmtDuration(w.genMs) });
-    const auto = t(w.steps === 1 ? 'work.steps.one' : 'work.steps', { n: w.steps, d: fmtDuration(w.autoMs) }) +
-      (w.tools ? t(w.tools === 1 ? 'work.tools.one' : 'work.tools', { n: w.tools }) : '');
-    return gen + ' · ' + auto;
+  const workSentence = (w) => WORKS.sentence(w, t, fmtDuration);
+  // The split is computed by the server on time intervals (/api/work);
+  // the page fetches it at most every few seconds while rendering.
+  let workFetched = 0, workPending = false;
+  function refreshWork() {
+    if (workPending || Date.now() - workFetched < 5000) return;
+    workPending = true;
+    fetch('api/work').then((r) => (r.ok ? r.json() : null)).then((doc) => {
+      if (doc && doc.overall && doc.lanes) { state.work = doc; workFetched = Date.now(); schedule(); }
+    }).catch(() => { /* keep the last split */ }).finally(() => { workPending = false; });
   }
   // A two-part bar of generative and automated time, with a text alternative.
   function splitBar(parent, w) {
-    const total = w.genMs + w.autoMs;
+    const total = w.generativeMs + w.automatedMs;
     const bar = html('div', 'work-bar', null, parent);
     bar.setAttribute('role', 'img');
-    const share = total > 0 ? Math.round(w.genMs / total * 100) : 0;
+    const share = WORKS.share(w);
     bar.setAttribute('aria-label', t('work.aria', { g: share, a: total > 0 ? 100 - share : 0, sentence: workSentence(w) }));
     if (total <= 0) return share;
     for (const k of WORK) {
-      const ms = k === 'generative' ? w.genMs : w.autoMs;
+      const ms = k === 'generative' ? w.generativeMs : w.automatedMs;
       if (ms <= 0) continue;
       const seg = html('span', 'work-seg ' + k, null, bar);
       seg.style.flexGrow = String(ms);
@@ -384,7 +346,8 @@
   }
   // Overall work strip: how small the agent's share of the flow is.
   function renderWork(all) {
-    const w = all.reduce((acc, l) => addSplit(acc, l.work), { calls: 0, genMs: 0, steps: 0, autoMs: 0, tools: 0, activeMs: 0 });
+    refreshWork();
+    const w = (state.work && state.work.overall) || WORKS.EMPTY;
     const box = $('work-split');
     box.textContent = '';
     const share = splitBar(box, w);
@@ -1235,11 +1198,12 @@
     add(t('panel.attempts'), String(Math.max(lane.attempts, 1)));
     if (lane.delivery !== null) add(t('panel.ttd'), fmtDuration(lane.delivery));
     add(t('panel.events'), String(lane.events.length));
-    if (lane.work) {
+    const laneWork = state.work && state.work.lanes[lane.key];
+    if (laneWork) {
       html('dt', null, t('panel.work'), meta);
       const dd = html('dd', 'panel-work', null, meta);
-      splitBar(dd, lane.work);
-      html('span', null, workSentence(lane.work), dd);
+      splitBar(dd, laneWork);
+      html('span', null, workSentence(laneWork), dd);
     }
     const list = $('panel-events');
     list.textContent = '';

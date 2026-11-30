@@ -615,10 +615,11 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog and a source missing
-// only the additive tool journal (0042), and refuses a started tool call.
+// The configuration protocol admits the current catalog (47), a source
+// missing only the flow console's policy relaxation (46), and a source
+// missing the additive tool journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42} {
+	for _, count := range []int{41, 42, 46, 47} {
 		db, name, connection, catalog := upgradeProtocolFixture(t, count)
 		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
 		if err != nil {
