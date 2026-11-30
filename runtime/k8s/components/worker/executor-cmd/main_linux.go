@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"os"
@@ -57,7 +58,9 @@ func toolsMCP(args []string) int {
 	flags.SetOutput(io.Discard)
 	rawSpec := flags.String("spec", "", "generator tool spec")
 	wait := flags.Int("wait-seconds", 0, "window for one tool call")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *wait < executor.MinToolSeconds || *wait > executor.MaxToolSeconds {
+	doneFile := flags.String("done-file", "", "SCC's run summary; the server exits once it exists")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *wait < executor.MinToolSeconds || *wait > executor.MaxToolSeconds ||
+		*doneFile != executor.SummaryFile(executor.WorkspaceDirectory) {
 		return 2
 	}
 	var spec generatortools.Spec
@@ -66,8 +69,13 @@ func toolsMCP(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// SCC keeps this server's stdin open, and itself alive, until the server
+	// exits: leave once SCC has written its summary.
+	ctx, stopWatch := generatortools.WatchDone(ctx, *doneFile, generatortools.DonePoll)
+	defer stopWatch()
 	candidate := generatortools.GitCandidate("/usr/bin/git", executor.WorkspaceDirectory+"/repository", executor.WorkspaceDirectory+"/tmp")
-	if generatortools.Serve(ctx, os.Stdin, os.Stdout, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second)) != nil {
+	err := generatortools.Serve(ctx, os.Stdin, os.Stdout, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second))
+	if err != nil && !errors.Is(context.Cause(ctx), generatortools.ErrGenerationDone) {
 		return 1
 	}
 	return 0

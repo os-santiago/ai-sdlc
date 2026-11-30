@@ -68,9 +68,11 @@ func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatorto
 	}
 	if enabled {
 		spec, _ := json.Marshal(toolSpec)
+		// The server exits once SCC writes its summary (generatortools.WatchDone):
+		// SCC itself never stops it, and would not exit while it runs.
 		config["mcp"] = map[string]any{"servers": map[string]any{ToolServerName: map[string]any{
 			"command":   "/executor",
-			"args":      []string{"tools-mcp", "--spec", string(spec), "--wait-seconds", fmt.Sprint(p.Tools.Seconds)},
+			"args":      []string{"tools-mcp", "--spec", string(spec), "--wait-seconds", fmt.Sprint(p.Tools.Seconds), "--done-file", SummaryFile(WorkspaceDirectory)},
 			"timeoutMs": (p.Tools.Seconds + 30) * 1000,
 		}}}
 	}
@@ -321,8 +323,12 @@ func prepareToolchain(toolchainDirectory, scratchDirectory string, t *Toolchain)
 	return nil
 }
 
+// SummaryFile is SCC's run summary under a state directory. Tools are offered
+// only to generations, whose state directory is WorkspaceDirectory.
+func SummaryFile(stateDirectory string) string { return stateDirectory + "/run/summary.json" }
+
 func sccArguments(p Profile, prompt, stateDirectory string) []string {
-	args := []string{"chat", "-yq", "--prompt-file", prompt, "--no-commit", "--audit-log", stateDirectory + "/run/audit.jsonl", "--summary-file", stateDirectory + "/run/summary.json", "--max-seconds", strconv.Itoa(SCCSeconds(p)), "--max-steps", strconv.Itoa(p.MaxSteps)}
+	args := []string{"chat", "-yq", "--prompt-file", prompt, "--no-commit", "--audit-log", stateDirectory + "/run/audit.jsonl", "--summary-file", SummaryFile(stateDirectory), "--max-seconds", strconv.Itoa(SCCSeconds(p)), "--max-steps", strconv.Itoa(p.MaxSteps)}
 	if p.Version == ReviewProfileVersion {
 		args[1] = "-q"
 		args = append(args, "--role", "reviewer")

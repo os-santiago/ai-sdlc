@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,8 +93,14 @@ func TestToolProfileConfiguresSCCAndMailbox(t *testing.T) {
 	if !ok || len(cfg.MCP.Servers) != 1 || server.Command != "/executor" || server.TimeoutMs != 630000 {
 		t.Fatal("mcp server", cfg.MCP)
 	}
-	if len(server.Args) != 5 || server.Args[0] != "tools-mcp" || server.Args[1] != "--spec" || server.Args[3] != "--wait-seconds" || server.Args[4] != "600" {
+	if len(server.Args) != 7 || server.Args[0] != "tools-mcp" || server.Args[1] != "--spec" || server.Args[3] != "--wait-seconds" || server.Args[4] != "600" {
 		t.Fatal("mcp arguments", server.Args)
+	}
+	// The server leaves once SCC writes the summary it is told to write;
+	// otherwise SCC never exits after its final answer.
+	if server.Args[5] != "--done-file" || server.Args[6] != "/workspaces/run/summary.json" ||
+		!slices.Contains(sccArguments(p, "/prompt", WorkspaceDirectory), server.Args[6]) {
+		t.Fatal("mcp done file", server.Args)
 	}
 	var spec generatortools.Spec
 	if json.Unmarshal([]byte(server.Args[2]), &spec) != nil || spec.Validate() != nil || spec.Tools[0].Name != "build_test" {
