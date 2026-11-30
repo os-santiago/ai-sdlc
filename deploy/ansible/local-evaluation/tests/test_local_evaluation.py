@@ -153,6 +153,15 @@ class CachedTools(unittest.TestCase):
         self.assertEqual(filters.cached_tools(lock, '/c'), {'kind': '/c/kind-0.33.0', 'kubectl': '/c/kubectl-1.35.8'})
 
 
+class MountsUnder(unittest.TestCase):
+    def test_finds_mounts_at_or_below_and_decodes_escapes(self):
+        table = ('1 0 0:1 / / rw - ext4 a rw\n2 1 0:1 / /data/claim rw - ext4 a rw\n'
+                 '3 1 0:1 / /data/claim\\040x/sub rw - ext4 a rw\n4 1 0:1 / /data/claimant rw - ext4 a rw\n')
+        self.assertEqual(filters.mounts_under(table, '/data/claim'), ['/data/claim'])
+        self.assertEqual(filters.mounts_under(table, '/data/claim x/'), ['/data/claim x/sub'])
+        self.assertEqual(filters.mounts_under(table, '/other'), [])
+
+
 class InstallArgv(unittest.TestCase):
     def test_renders_flags_in_order(self):
         argv = filters.install_argv({'workers': 2, 'shared-storage': True, 'merge': False, 'publication': None,

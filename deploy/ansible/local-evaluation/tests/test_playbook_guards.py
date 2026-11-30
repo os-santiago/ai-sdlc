@@ -59,7 +59,8 @@ class PlaybookGuards(unittest.TestCase):
         self.source = self.tmp / 'src'
         self.source.mkdir()
         installer = self.source / 'install.sh'
-        installer.write_text('#!/bin/sh\necho "$@" >> "$STUB_INSTALL_LOG"\n')
+        installer.write_text('#!/bin/sh\necho "$@" >> "$STUB_INSTALL_LOG"\necho installer-output\n'
+                             'if [ -n "$STUB_INSTALL_SLEEP" ]; then sleep "$STUB_INSTALL_SLEEP"; fi\n')
         installer.chmod(0o755)
         self.maas = self.tmp / 'maas.json'
         self.maas.write_text(json.dumps({'port': 1, 'environmentValues': {'X': 'path-only'},
@@ -111,7 +112,8 @@ class PlaybookGuards(unittest.TestCase):
         environment = dict(os.environ, ANSIBLE_CONFIG=str(ROOT / 'ansible.cfg'), ANSIBLE_NOCOLOR='1',
                            PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                            XDG_STATE_HOME=str(self.tmp / 'state'), STUB_SCENARIO=str(self.tmp / 'scenario.json'),
-                           STUB_CALLS=str(self.calls_file), STUB_INSTALL_LOG=str(self.install_log))
+                           STUB_CALLS=str(self.calls_file), STUB_INSTALL_LOG=str(self.install_log),
+                           STUB_INSTALL_SLEEP=getattr(self, 'install_sleep', ''))
         self.calls_file.write_text('')
         command = ['ansible-playbook', str(ROOT / playbook), '-e', '@' + str(self.tmp / 'vars.json')]
         result = subprocess.run(command + (['--check'] if check else []) + (['-vv'] if verbose else []), cwd=ROOT, env=environment,
@@ -220,6 +222,39 @@ class PlaybookGuards(unittest.TestCase):
         # A refused run never writes the PID file the running installer owns.
         self.assertFalse((self.tmp / 'work/install.pid').exists())
 
+    def test_rescue_reports_a_running_installer_and_never_signals_it(self):
+        # The allowlist wait fails (no node ever appears) while the installer runs.
+        self.scenario['containers'] = {}
+        self.install_sleep = '30'
+        self.assert_failed('cluster.yml', 'the installer is still running as PID', ai_sdlc_allowlist_during_install=True,
+                           ai_sdlc_allowlist_wait_retries=1)
+        self.assertIn('installer-output', self.output)
+        pid_file = self.tmp / 'work/install.pid'
+        pid = int(pid_file.read_text())
+        os.kill(pid, 0)  # still alive: the playbook did not stop it
+        # End the installer (the wrapper's child); the wrapper then removes the PID file.
+        children = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
+        self.assertTrue(children)
+        for child in children:
+            os.kill(int(child), 15)
+        for _ in range(100):
+            if not pid_file.exists():
+                break
+            subprocess.run(['sleep', '0.1'])
+        self.assertFalse(pid_file.exists(), 'the PID file outlived the installer')
+
+    def test_refused_run_never_signals_the_pid_file_process(self):
+        # Its command line even mentions install.sh, but not this PID file.
+        bystander = subprocess.Popen(['sh', '-c', 'sleep 60; :', 'install.sh'])
+        self.addCleanup(bystander.kill)
+        (self.tmp / 'work').mkdir()
+        (self.tmp / 'work/install.pid').write_text('%d\n' % bystander.pid)
+        with open(self.state / 'ansible-install.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_failed('cluster.yml', 'another install holds the lock')
+        self.assertIsNone(bystander.poll())
+        self.assertNotIn('PID %d' % bystander.pid, self.output)
+
     # -- allowlist -----------------------------------------------------------
 
     def test_allowlist_restarts_only_when_needed_and_keeps_the_mode(self):
@@ -299,6 +334,33 @@ class PlaybookGuards(unittest.TestCase):
         self.assertFalse((path / 'file').is_symlink())
         self.assertEqual((path / 'dir/inner').read_text(), 'cache')
 
+    def test_chown_changes_links_not_their_targets(self):
+        groups = [g for g in ([4242] if os.getuid() == 0 else os.getgroups()) if g != os.getgid()]
+        if not groups:
+            self.skipTest('no second group to hand the cache to')
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        victim = self.tmp / 'victim-file'
+        victim.write_text('outside')
+        backup = self.backup({'repository/a.jar': 'jar'})
+        (backup / 'repository/link').symlink_to(victim)
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                           ai_sdlc_tekton_cache_group=str(groups[0])), 0, self.output[-3000:])
+        self.assertEqual(victim.stat().st_gid, os.getgid())
+        self.assertEqual(os.lstat(path / 'repository/link').st_gid, groups[0])
+        self.assertEqual((path / 'repository/a.jar').stat().st_gid, groups[0])
+
+    def test_forced_restore_refuses_a_mount_below_the_cache(self):
+        path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        (path / 'mounted').mkdir()
+        (path / 'mounted/keep').write_text('x')
+        mountinfo = self.tmp / 'mountinfo'
+        mountinfo.write_text('22 1 0:21 / / rw - ext4 /dev/x rw\n'
+                             '90 22 0:21 /elsewhere %s rw - ext4 /dev/x rw\n' % (path / 'mounted'))
+        self.assert_failed('caches.yml', 'has mount points at or below it',
+                           ai_sdlc_tekton_cache_backup=str(self.backup({'a': 'b'})),
+                           ai_sdlc_cache_restore_force=True, ai_sdlc_mountinfo=str(mountinfo))
+        self.assertTrue((path / 'mounted/keep').exists())
+
     def test_an_interrupted_restore_is_redone(self):
         path = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
         (path / 'partial').write_text('half')
@@ -340,6 +402,20 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('rearm.yml', 'run with -e ai_sdlc_rearm=true to opt in',
                            ai_sdlc_rearm_repository='example/app', ai_sdlc_rearm_issues=[1])
         self.assertEqual(self.called('gh'), [])
+
+    def test_rearm_skips_removal_where_the_label_is_absent(self):
+        self.scenario['issueLabels'] = {'2': ['bug']}
+        self.assertEqual(self.run_playbook('rearm.yml', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                                           ai_sdlc_rearm_issues=[14, 2], ai_sdlc_rearm_pause_seconds=0), 0,
+                         self.output[-3000:])
+        edits = [(c['argv'][2], c['argv'][5]) for c in self.called('gh', 'issue', 'edit')]
+        self.assertEqual(edits, [('14', '--remove-label'), ('14', '--add-label'), ('2', '--add-label')])
+
+    def test_rearm_stops_when_a_removal_fails(self):
+        self.scenario['failRemove'] = ['14']
+        self.assertNotEqual(self.run_playbook('rearm.yml', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',
+                                              ai_sdlc_rearm_issues=[14], ai_sdlc_rearm_pause_seconds=0), 0)
+        self.assertEqual([c for c in self.called('gh', 'issue', 'edit') if '--add-label' in c['argv']], [])
 
     def test_rearm_refuses_issues_given_as_a_string(self):
         self.assert_failed('rearm.yml', 'as a list of numbers', ai_sdlc_rearm=True, ai_sdlc_rearm_repository='example/app',

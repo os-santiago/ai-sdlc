@@ -49,3 +49,5 @@ ai_sdlc_dependency_cache_seed_from_tekton: false
 ai_sdlc_dependency_cache_size: 8Gi
 ai_sdlc_dependency_cache_storage_class: ai-sdlc-shared
 ai_sdlc_dependency_cache_access_mode: ReadWriteMany
+# Mount table read before a forced restore deletes content.
+ai_sdlc_mountinfo: /proc/self/mountinfo

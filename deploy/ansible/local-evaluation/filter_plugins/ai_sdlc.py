@@ -39,6 +39,23 @@ def cached_tools(lock, cache):
             if isinstance(entry, dict) and re.fullmatch(r'[0-9A-Za-z.+-]+', str(entry.get('version', '')))}
 
 
+def mounts_under(mountinfo, directory):
+    """Mount points from /proc/self/mountinfo at or below directory. find
+    -xdev does not stop at a bind mount of the same file system, so a
+    deletion below a directory must first know there is none."""
+    root = directory.rstrip('/') or '/'
+    found = []
+    for line in str(mountinfo).splitlines():
+        fields = line.split(' ')
+        if len(fields) < 5:
+            continue
+        point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
+        if point == root or point.startswith(root + '/'):
+            found.append(point)
+    return found
+
+
 class FilterModule:
     def filters(self):
-        return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools}
+        return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools,
+                'ai_sdlc_mounts_under': mounts_under}

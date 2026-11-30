@@ -118,7 +118,12 @@ def gh(s):
         # Stands in for the session details gh prints; never shown by the playbook.
         print(SESSION_MARKER)
         print(SESSION_MARKER, file=sys.stderr)
-    elif ARGS[:2] != ['issue', 'edit']:
+    elif ARGS[:2] == ['issue', 'view']:
+        print('\n'.join(s.get('issueLabels', {}).get(ARGS[2], ['ai-sdlc:shadow'])))
+    elif ARGS[:2] == ['issue', 'edit']:
+        if '--remove-label' in ARGS and ARGS[2] in s.get('failRemove', []):
+            sys.exit(1)
+    else:
         sys.exit(2)
 
 

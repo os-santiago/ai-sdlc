@@ -87,7 +87,6 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_allowlist_backup`, `ai_sdlc_allowlist_backup_keep` | `true`, `5` | Backup copy before a change; only the newest copies are kept |
 | `ai_sdlc_allowlist_keep` | `[]` | Addresses never pruned (for example the bridge gateway) |
 | `ai_sdlc_allowlist_prune`, `ai_sdlc_allowlist_prune_network` | `false`, empty | Prune addresses inside this CIDR that no kind node (of any cluster), keep entry, network gateway or new address uses. Needs discovery (`ai_sdlc_allowlist_discover`, the default) |
-| `ai_sdlc_install_stop_on_failure` | `false` | When the playbook fails while the installer still runs, terminate it instead of only reporting its PID |
 | `ai_sdlc_cache_restore_force` | `false` | Replace a non-empty cache directory with the backup |
 | `ai_sdlc_tekton_cache_owner`, `ai_sdlc_dependency_cache_owner` (and `_group`) | `65532`, `1000` | Owners of restored files: the Tekton Maven steps' user, the verification pods' user |
 | `ai_sdlc_tekton_fill_modules` | `[]` | Catalog modules `maven-dependencies` fills, one run each |
@@ -126,8 +125,11 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   `<state>/ansible-install.lock`, so a rerun cannot start a second one while
   an earlier run is still going. If the playbook fails while the installer
   runs (for example while waiting for the nodes), it reports the installer's
-  PID and the end of its log. With `ai_sdlc_install_stop_on_failure=true` it
-  terminates the installer's process group instead.
+  PID, process group and the end of its log; a run refused by the lock says
+  that another install holds it. The playbook never signals the installer:
+  the PID file is written once the lock is held, removed when the installer
+  exits, and its PID is named only while that process is still this
+  cluster's installer.
 - **Volume identity.** A cache directory comes from the live claim's
   `spec.volumeName`, that volume's `claimRef` and its node path, mapped onto
   the host directory the nodes mount. It is never found by glob. A directory
@@ -138,7 +140,10 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   - a non-empty directory is left as is unless forced, or unless a marker
     file shows that an earlier restore stopped half way; a dependency cache
     with that marker is never sealed;
-  - a forced restore first deletes the content without following links;
+  - a forced restore first deletes the content without following links,
+    and refuses when the mount table shows a mount point at or below the
+    directory (`find -xdev` does not stop at a bind mount of the same file
+    system);
   - `cp` replaces entries instead of opening them;
   - `chown` changes links themselves, never their targets.
 - **Sealing.** The dependency cache is sealed only when it is not empty. A
@@ -167,7 +172,9 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   active or started before the configuration's last change, so a failed
   restart is retried.
 - **Outward actions.** Re-arming edits GitHub issues through the existing `gh`
-  session. It runs only with `ai_sdlc_rearm=true`. The session status is
+  session. It runs only with `ai_sdlc_rearm=true`. The label is removed only from issues
+  that carry it, and a failed removal stops the play before any label is
+  added. The session status is
   checked with its output hidden.
 - **Credentials.** No playbook file holds a credential. The installer reads
   credential files by path, for example `codex-auth-file` and

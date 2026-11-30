@@ -39,6 +39,23 @@
 - name: Replace the cache content
   when: ai_sdlc_cache_replace | bool
   block:
+    - name: Read the mount table
+      ansible.builtin.slurp:
+        src: "{{ ai_sdlc_mountinfo }}"
+      register: ai_sdlc_cache_mountinfo
+      when: not cache_empty
+
+    # find -xdev does not stop at a bind mount of the same file system.
+    - name: Refuse a cache directory with a mount below it
+      ansible.builtin.assert:
+        that: ai_sdlc_cache_mountinfo.content | b64decode | ai_sdlc_mounts_under(cache_directory) | length == 0
+        fail_msg: >-
+          {{ cache_directory }} has mount points at or below it
+          ({{ ai_sdlc_cache_mountinfo.content | b64decode | ai_sdlc_mounts_under(cache_directory) | join(', ') }});
+          refusing to delete its content.
+        quiet: true
+      when: not cache_empty
+
     - name: Delete the existing content without following links
       ansible.builtin.command:
         argv: [find, "{{ cache_directory }}", -xdev, -mindepth, "1", -delete]

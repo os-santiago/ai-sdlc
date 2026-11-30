@@ -46,10 +46,12 @@
     - name: Start ./install.sh local under the cluster lock
       ansible.builtin.shell:
         # The PID file is written only once the lock is held, so a refused
-        # run never replaces the running installer's PID.
+        # run never replaces the running installer's PID, and it is removed
+        # when the installer exits. It is only ever reported, never acted on.
         cmd: >-
           exec flock --nonblock --conflict-exit-code 75 {{ (ai_sdlc_state_dir + '/ansible-install.lock') | quote }}
-          sh -c 'echo $$ > "$1"; shift; exec "$@"' sh {{ ai_sdlc_install_pid_file | quote }}
+          sh -c 'echo $$ > "$1"; pidfile=$1; shift; trap "rm -f \"\$pidfile\"; exit 143" HUP INT TERM; "$@"; rc=$?; rm -f "$pidfile"; exit $rc'
+          sh {{ ai_sdlc_install_pid_file | quote }}
           {{ ai_sdlc_install_argv | map('quote') | join(' ') }} > {{ ai_sdlc_install_log_file | quote }} 2>&1
         chdir: "{{ ai_sdlc_run_dir }}"
       environment:
@@ -90,22 +92,19 @@
         msg: "./install.sh local exited {{ ai_sdlc_install_result.rc | default('without finishing') }}"
       when: ai_sdlc_install_result.rc | default(1) != 0
 
+  # Report only: the PID file is never used to signal anything. Its PID is
+  # named only when that process is still the installer wrapper of this
+  # cluster (its command line holds this PID file and install.sh).
   rescue:
-    - name: Read the installer process
+    - name: Read the installer holding the lock
       ansible.builtin.shell:
         cmd: >-
           pid=$(cat {{ ai_sdlc_install_pid_file | quote }} 2>/dev/null) &&
-          kill -0 "$pid" 2>/dev/null && echo "$pid $(ps -o pgid= -p "$pid")" || true
+          grep -qaF -e {{ ai_sdlc_install_pid_file | quote }} "/proc/$pid/cmdline" 2>/dev/null &&
+          grep -qaF -e install.sh "/proc/$pid/cmdline" &&
+          echo "$pid $(ps -o pgid= -p "$pid")" || true
       register: ai_sdlc_install_process
       changed_when: false
-
-    - name: Stop the installer
-      ansible.builtin.command:
-        argv: [kill, -TERM, --, "-{{ ai_sdlc_install_process.stdout.split()[1] }}"]
-      changed_when: true
-      when:
-        - ai_sdlc_install_stop_on_failure | bool
-        - ai_sdlc_install_process.stdout.split() | length == 2
 
     - name: Read the end of the installer log
       ansible.builtin.command:
@@ -113,16 +112,19 @@
       register: ai_sdlc_install_tail
       changed_when: false
       failed_when: false
+      when: ai_sdlc_install_result.rc | default(0) != 75
 
     - name: Report the failure
       ansible.builtin.fail:
         msg:
           - "{{ ansible_failed_result.msg | default('installation failed') }}"
           - >-
-            {{ ('installer still running as PID ' + ai_sdlc_install_process.stdout.split()[0]
-                + (' (stopped: process group terminated)' if ai_sdlc_install_stop_on_failure | bool
-                   else '; it holds the cluster lock; stop it with kill -TERM -- -' + ai_sdlc_install_process.stdout.split()[1]))
-               if ai_sdlc_install_process.stdout.split() | length == 2 else 'installer not running' }}
+            {{ ('another install holds the lock' if ai_sdlc_install_result.rc | default(0) == 75 else 'the installer is still running')
+               + ((' as PID ' + ai_sdlc_install_process.stdout.split()[0] + ', process group '
+                   + ai_sdlc_install_process.stdout.split()[1])
+                  if ai_sdlc_install_process.stdout.split() | length == 2 else '')
+               if ai_sdlc_install_result.rc | default(0) == 75 or ai_sdlc_install_process.stdout.split() | length == 2
+               else 'the installer is not running' }}
           - "log {{ ai_sdlc_install_log_file }}:"
           - "{{ ai_sdlc_install_tail.stdout_lines | default([]) }}"
 

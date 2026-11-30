@@ -33,10 +33,22 @@
       issues {{ ai_sdlc_rearm_issues | join(', ') }}
   when: ansible_check_mode
 
+- name: Read the issue labels
+  ansible.builtin.command:
+    argv: [gh, issue, view, "{{ item }}", -R, "{{ ai_sdlc_rearm_repository }}", --json, labels, --jq, ".labels[].name"]
+  loop: "{{ ai_sdlc_rearm_issues | map('string') | list }}"
+  register: ai_sdlc_rearm_labels
+  changed_when: false
+  check_mode: false
+
+# Only where the label is present; any error removing it stops the play.
 - name: Remove the intake label
   ansible.builtin.command:
-    argv: [gh, issue, edit, "{{ item }}", -R, "{{ ai_sdlc_rearm_repository }}", --remove-label, "{{ ai_sdlc_rearm_label }}"]
-  loop: "{{ ai_sdlc_rearm_issues | map('string') | list }}"
+    argv: [gh, issue, edit, "{{ item.item }}", -R, "{{ ai_sdlc_rearm_repository }}", --remove-label, "{{ ai_sdlc_rearm_label }}"]
+  loop: "{{ ai_sdlc_rearm_labels.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: ai_sdlc_rearm_label in item.stdout_lines
   changed_when: true
 
 - name: Let intake observe the removal
