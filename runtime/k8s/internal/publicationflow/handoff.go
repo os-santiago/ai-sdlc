@@ -54,7 +54,7 @@ func Handoff(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	// An external review repair candidate carries its round reference into
 	// the publication command, so the release manager republishes it to the
 	// round's pull request instead of opening a new one.
-	if c.ExternalReview, e = generatedReference(candidate); e != nil {
+	if c.ExternalReview, e = candidateReference(candidate, passed.Proof); e != nil {
 		return false, e
 	}
 	raw, _ := json.Marshal(c)

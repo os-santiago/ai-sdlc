@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 )
 
 func (db *DB) ReadBehaviorProof(ctx context.Context, id string) ([]byte, error) {
@@ -79,8 +80,13 @@ func (db *DB) FinishReview(ctx context.Context, c ReviewClaim, proof []byte) err
 		Verdict               string `json:"verdict"`
 		SourceUnchanged       bool   `json:"sourceUnchanged"`
 		PublicationAuthorized bool   `json:"publicationAuthorized"`
+		// Present exactly for an external review repair candidate.
+		ExternalReview *externalreview.ItemReview `json:"externalReview,omitempty"`
 	}
 	if authority.DecodeStrict(proof, &header) != nil || header.Version != "ai-sdlc.independent-review-proof/v1" || header.ReviewID != c.ID || header.Verdict != "approve" || !header.SourceUnchanged || header.PublicationAuthorized || !modelDigest.MatchString(header.ModelEvidenceSHA256) {
+		return ErrExecution
+	}
+	if header.ExternalReview != nil && !header.ExternalReview.Shape() {
 		return ErrExecution
 	}
 	return db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -104,8 +110,22 @@ func (db *DB) FinishReview(ctx context.Context, c ReviewClaim, proof []byte) err
 			return ErrExecution
 		}
 		var candidateTree string
-		if tx.QueryRowContext(ctx, `SELECT candidate_tree_sha256 FROM execution_candidates WHERE request_id=$1`, r.CandidateID).Scan(&candidateTree) != nil || candidateTree != imported {
+		var items []byte
+		var addressed sql.NullString
+		if tx.QueryRowContext(ctx, `SELECT candidate_tree_sha256,external_review_items,external_review_addressed FROM execution_candidates WHERE request_id=$1`, r.CandidateID).Scan(&candidateTree, &items, &addressed) != nil || candidateTree != imported {
 			return ErrExecution
+		}
+		// The per-item section is present exactly for a candidate that
+		// journaled a declaration, and it reviews exactly that round and
+		// that declaration.
+		if addressed.Valid != (header.ExternalReview != nil) {
+			return ErrExecution
+		}
+		if addressed.Valid {
+			round, e := externalreview.DecodeItems(items)
+			if e != nil || !header.ExternalReview.Binds(round) || externalreview.EncodeAddressed(header.ExternalReview.Addressed) != addressed.String {
+				return ErrExecution
+			}
 		}
 		rows, e := tx.QueryContext(ctx, `SELECT sequence,request_digest,response_digest,input_bytes,output_bytes,observation FROM review_model_calls WHERE run_id=$1 AND state='handed-off' ORDER BY sequence`, c.ID)
 		if e != nil {

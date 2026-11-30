@@ -369,7 +369,8 @@ func TestExternalRepublishTargetRefusesStaleRounds(t *testing.T) {
 }
 
 // After a push, each item of the round whose thread is still unresolved is
-// answered once: addressed and resolved when the repair changed its file,
+// answered once: addressed and resolved when its generator declared it, the
+// independent review approved it and the repair changed its file,
 // not-reproduced (never resolved) otherwise. Triage never answers a thread a
 // round owns, even when the push made it outdated.
 func TestExternalReviewAddressedRepliesAfterThePush(t *testing.T) {
@@ -398,6 +399,9 @@ func TestExternalReviewAddressedRepliesAfterThePush(t *testing.T) {
 	if e = tx.Commit(); e != nil {
 		t.Fatal(e)
 	}
+	// The round's republication and the passed review of its child: the
+	// generator declared PRRT_bot, and the review approved it.
+	insertRoundReview(t, f, l, "publication-"+strings.Repeat("9", 64), roundItemReview(t, items, []string{"PRRT_bot"}, []string{"PRRT_bot"}), nil)
 	planner.Changes = func(_ context.Context, id string) ([]string, error) {
 		if id != l.ID() {
 			return nil, errors.New("wrong round")
@@ -431,8 +435,8 @@ func TestExternalReviewAddressedRepliesAfterThePush(t *testing.T) {
 }
 
 // pushedRound records round 1 of the planner fixture's publication as pushed
-// with items, and makes the planner see items[0].Path as the file the repair
-// changed.
+// with items, and makes the planner see items[0] as the one item declared and
+// approved.
 func pushedRound(t *testing.T, f execution.PublishedMergeTestFixture, planner *externalreviewflow.Planner, subject externalreviewflow.Subject, items []externalreview.Item) externalreview.Lineage {
 	t.Helper()
 	itemsRaw, _ := json.Marshal(items)
@@ -457,6 +461,9 @@ func pushedRound(t *testing.T, f execution.PublishedMergeTestFixture, planner *e
 		t.Fatal(e)
 	}
 	execution.InsertRepublicationForTest(t, f.Admin, l.ID(), "execution-"+strings.Repeat("9", 64), subject.CandidateID, "published", '9')
+	planner.Approved = func(context.Context, store.ExternalReviewRoundRecord, []externalreview.Item) (map[string]bool, error) {
+		return map[string]bool{items[0].Thread: true}, nil
+	}
 	planner.Changes = func(context.Context, string) ([]string, error) { return []string{items[0].Path}, nil }
 	return l
 }
@@ -530,38 +537,5 @@ func TestExternalReviewAddressedNeverAnswersAThreadAPersonJoined(t *testing.T) {
 				t.Fatal("a later step wrote", e, forge.replies, forge.resolves)
 			}
 		})
-	}
-}
-
-// Until items are declared and reviewed one by one, a changed file does not
-// tell which of several items on it the repair fixed: two bot items on one
-// file both get the addressed reply, and neither is resolved.
-func TestExternalReviewAddressedLeavesSharedFileItemsUnresolved(t *testing.T) {
-	cfg := enabledPolicy()
-	f, threads, forge, planner, subject := plannerFixture(t, &cfg)
-	path := "src/main/java/A.java"
-	pushedRound(t, f, &planner, subject, []externalreview.Item{
-		{Thread: "PRRT_one", Path: path, Line: 3, Text: "The assertion is vacuous."},
-		{Thread: "PRRT_two", Path: path, Line: 9, Text: "This branch is never taken."},
-	})
-	threads.threads = []externalreview.Thread{
-		{ID: "PRRT_one", CommentID: 1, Author: "coderabbitai", Path: path, Line: 3, Body: "The assertion is vacuous."},
-		{ID: "PRRT_two", CommentID: 2, Author: "coderabbitai", Path: path, Line: 9, Body: "This branch is never taken."},
-	}
-	out, e := planner.Step(context.Background(), subject)
-	if e != nil || out.Replied != 2 || out.Resolved != 0 || len(forge.replies) != 2 || len(forge.resolves) != 0 {
-		t.Fatal("shared-file items", out, e, forge.replies, forge.resolves)
-	}
-	for _, thread := range []string{"PRRT_one", "PRRT_two"} {
-		var kind, state, resolveState string
-		var resolve bool
-		if e = f.Admin.Pool.QueryRow(`SELECT kind,state,resolve,resolve_state FROM external_review_replies WHERE thread_id=$1`, thread).Scan(&kind, &state, &resolve, &resolveState); e != nil ||
-			kind != "addressed" || state != "sent" || resolve || resolveState != "none" {
-			t.Fatal("journal", thread, kind, state, resolve, resolveState, e)
-		}
-	}
-	// A later step does not resolve them either.
-	if _, e = planner.Step(context.Background(), subject); e != nil || len(forge.resolves) != 0 {
-		t.Fatal("resolved later", e, forge.resolves)
 	}
 }

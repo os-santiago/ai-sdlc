@@ -10,9 +10,11 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
@@ -38,6 +40,38 @@ type Proof struct {
 	Verdict               string `json:"verdict"`
 	SourceUnchanged       bool   `json:"sourceUnchanged"`
 	PublicationAuthorized bool   `json:"publicationAuthorized"`
+	// ExternalReview is the per-item result of an external review repair
+	// candidate's review: the round's items, the declared IDs and the IDs
+	// the reviewer approved. Omitted for every other candidate, so its
+	// proof keeps the original bytes.
+	ExternalReview *externalreview.ItemReview `json:"externalReview,omitempty"`
+}
+
+// itemReview reads the per-item verdicts of an approved review of an
+// external review repair candidate. The final message must be exactly the
+// provider's (its digest is the one the model evidence binds), so no text
+// SCC rewrote can decide an item; every declared item needs exactly one
+// verdict line.
+func itemReview(items *externalreview.ReviewItems, result reviewresult.Result) (*externalreview.ItemReview, error) {
+	if items == nil {
+		return nil, nil
+	}
+	if authority.Digest([]byte(result.FinalMessage)) != result.BoundFinalSHA256() {
+		return nil, ErrReview
+	}
+	approved, e := externalreview.ParseItemVerdicts(result.FinalMessage, items.Addressed)
+	if e != nil {
+		return nil, ErrReview
+	}
+	digest, e := externalreview.FeedbackDigest(items.Items)
+	if e != nil {
+		return nil, ErrReview
+	}
+	r := externalreview.ItemReview{FeedbackSHA256: digest, Addressed: items.Addressed, Approved: approved}
+	if !r.Binds(items.Items) {
+		return nil, ErrReview
+	}
+	return &r, nil
 }
 
 // Sandbox is the reviewer RuntimeClass the caller verified, with what its
@@ -266,8 +300,13 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		}
 		return proof, ControllerError{Stage: "request-changes"}
 	}
+	stage = "item-verdicts"
+	items, e := itemReview(p.items, result)
+	if e != nil {
+		return proof, ControllerError{Stage: stage}
+	}
 	modelRaw, _ := json.Marshal(evidence)
-	proof = Proof{Version: "ai-sdlc.independent-review-proof/v1", ReviewID: p.run.ID, VerificationID: id, CandidateID: p.run.CandidateID, BehaviorSHA256: p.run.BehaviorDigest, ProfileSHA256: p.run.ProfileDigest, ConfigurationSHA256: p.run.ConfigurationDigest, AssignmentSHA256: p.run.AssignmentDigest, CandidateTreeSHA256: p.tree, ModelEvidenceSHA256: authority.Digest(modelRaw), Verdict: "approve", SourceUnchanged: true, PublicationAuthorized: false}
+	proof = Proof{ExternalReview: items, Version: "ai-sdlc.independent-review-proof/v1", ReviewID: p.run.ID, VerificationID: id, CandidateID: p.run.CandidateID, BehaviorSHA256: p.run.BehaviorDigest, ProfileSHA256: p.run.ProfileDigest, ConfigurationSHA256: p.run.ConfigurationDigest, AssignmentSHA256: p.run.AssignmentDigest, CandidateTreeSHA256: p.tree, ModelEvidenceSHA256: authority.Digest(modelRaw), Verdict: "approve", SourceUnchanged: true, PublicationAuthorized: false}
 	raw, _ := json.Marshal(proof)
 	stage = "commit"
 	if db.FinishReview(ctx, claim, raw) != nil {

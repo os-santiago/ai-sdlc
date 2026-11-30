@@ -89,6 +89,8 @@ func (p *plannerThreads) Current(context.Context, mergegate.Expected) error {
 
 type plannerForge struct {
 	replies, resolves []string
+	// bodies are the reply bodies sent, in order.
+	bodies            []string
 	fail, failResolve bool
 	// comment, when set, replaces the comment ID a reply returns.
 	comment     string
@@ -108,6 +110,7 @@ func (f *plannerForge) Reply(ctx context.Context, fence externalreview.WriteFenc
 		return "", errors.New("not a template")
 	}
 	f.replies = append(f.replies, thread)
+	f.bodies = append(f.bodies, body)
 	if f.fail {
 		return "", errors.New("lost response")
 	}

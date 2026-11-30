@@ -3,10 +3,13 @@ package execution
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -64,6 +67,7 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 			return record, ErrAuthority
 		}
 	}
+	var declaration *store.ExternalReviewDeclaration
 	if assignment.ExternalReview != nil {
 		// An external review repair must change the tree it started from,
 		// and only files the publication allows outside the test harness
@@ -73,6 +77,19 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 		if e != nil {
 			return record, ErrAuthority
 		}
+		// The generator's declaration of the items it addressed leaves the
+		// workspace first: it is journaled with the candidate, never part of
+		// its tree. A malformed declaration, or one naming an unknown or
+		// repeated item, refuses the capture.
+		var addressed []string
+		if result, addressed, e = externalreview.TakeDeclaration(start, result, assignment.ExternalReview.Items); e != nil {
+			return record, ErrAuthority
+		}
+		items, e := externalreview.EncodeItems(assignment.ExternalReview.Items)
+		if e != nil {
+			return record, ErrAuthority
+		}
+		declaration = &store.ExternalReviewDeclaration{Items: items, Addressed: externalreview.EncodeAddressed(addressed)}
 		tree, e := result.TreeDigest()
 		if e != nil || tree == assignment.TreeSHA256 || externalRepairDelta(assignment.Repository, l.prepared.projectSHA256, start, result) != nil {
 			return record, ErrAuthority
@@ -92,7 +109,7 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 	if _, phase, err = l.proofPhase(ctx); err != nil || phase != "export-ready" {
 		return record, ErrAuthority
 	}
-	record, err = l.db.CaptureLifecycleCandidate(ctx, l.durable, l.model.scope.AllocationID, raw, encoded)
+	record, err = l.db.CaptureLifecycleCandidateDeclared(ctx, l.durable, l.model.scope.AllocationID, raw, encoded, declaration)
 	if err != nil {
 		return record, ErrAuthority
 	}
@@ -120,8 +137,25 @@ func (l *Lifecycle) Unchanged(exported []byte) bool {
 	if err != nil {
 		return false
 	}
+	tree := result.TreeDigest
+	// An external review repair's declaration is not a change: capture takes
+	// it out before comparing trees, and so does this check, so a step-budget
+	// run that only wrote a declaration stops as the step-budget exit.
+	var assignment struct {
+		ExternalReview json.RawMessage `json:"externalReview"`
+	}
+	if json.Unmarshal(l.prepared.assignment, &assignment) == nil && assignment.ExternalReview != nil {
+		if decoded, e := workspacebundle.Decode(exported); e == nil {
+			if i := slices.IndexFunc(decoded.Files, func(f workspacebundle.File) bool { return f.Path == externalreview.DeclarationPath }); i >= 0 {
+				decoded.Files = slices.Delete(decoded.Files, i, i+1)
+				if stripped, e := decoded.TreeDigest(); e == nil {
+					tree = stripped
+				}
+			}
+		}
+	}
 	for _, raw := range [][]byte{l.prepared.originalSource, l.prepared.source} {
-		if base, e := workspacebundle.Inspect(raw); e == nil && base.TreeDigest == result.TreeDigest {
+		if base, e := workspacebundle.Inspect(raw); e == nil && base.TreeDigest == tree {
 			return true
 		}
 	}

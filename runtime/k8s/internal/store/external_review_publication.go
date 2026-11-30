@@ -487,3 +487,37 @@ func (db *DB) ExpireDeadRepublications(ctx context.Context) error {
 	}
 	return nil
 }
+
+// ExternalRoundReview is the evidence a pushed round's per-item replies rest
+// on: the signed publication command of the round's republication (its
+// payload), and the passed independent review proof of the round's child
+// candidate that the command names.
+type ExternalRoundReview struct {
+	ChildCandidateID string
+	Publication      []byte
+	Proof            []byte
+}
+
+// ExternalReviewRoundReview reads the evidence of a pushed round whose
+// republication published: the publication command and the passed review
+// of the round's own child candidate. The caller checks the bindings
+// (externalreview.ItemReview and the command's review digest).
+func (db *DB) ExternalReviewRoundReview(ctx context.Context, roundID string) (ExternalRoundReview, error) {
+	if !externalRoundID.MatchString(roundID) {
+		return ExternalRoundReview{}, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ExternalRoundReview{}, ErrExternalReview
+	}
+	var r ExternalRoundReview
+	if db.Pool.QueryRowContext(ctx, `SELECT x.child_request_id,q.payload,v.proof FROM external_review_rounds r
+ JOIN external_repair_executions x ON x.round_id=r.id JOIN publication_requests q ON q.id=r.republication_id AND q.candidate_id=x.child_request_id
+ JOIN review_runs v ON v.id=q.review_id AND v.candidate_id=x.child_request_id
+ WHERE r.id=$1 AND r.state='pushed' AND q.state='published' AND v.state='passed'`, roundID).Scan(&r.ChildCandidateID, &r.Publication, &r.Proof) != nil ||
+		len(r.Publication) < 2 || len(r.Publication) > 16384 || len(r.Proof) < 2 || len(r.Proof) > 65536 {
+		return ExternalRoundReview{}, ErrExternalReview
+	}
+	return r, nil
+}

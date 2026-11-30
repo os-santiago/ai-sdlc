@@ -86,6 +86,10 @@ type Planner struct {
 	// Changes, when set, replaces how the files a pushed round changed are
 	// read (default: the round's start and repaired candidates' deltas).
 	Changes func(context.Context, string) ([]string, error)
+	// Approved, when set, replaces how a pushed round's approved items are
+	// read (default: roundApproved, from the round's republication and the
+	// independent review of its child candidate).
+	Approved func(context.Context, store.ExternalReviewRoundRecord, []externalreview.Item) (map[string]bool, error)
 	// Identity signs the derivation command. Without it the planner stops at
 	// plan-ready and records no round.
 	Identity IdentityLoader

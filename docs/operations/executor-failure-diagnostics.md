@@ -265,6 +265,11 @@ change. Before this stop had its own name, it was reported as
 `model-request-binding` (battery 31, issue 227). Like every review stop, it
 fails the run without replay.
 
+An approved review of an external review repair candidate also needs one
+bounded verdict line per declared item, read from the provider's exact final
+message. Without them it stops as `independent review stopped safely:
+item-verdicts` (see [per-item addressing](external-review-repair.md#per-item-addressing)).
+
 ## Mailbox read stops
 
 The generator's drive (`candidate reconciliation stopped safely:

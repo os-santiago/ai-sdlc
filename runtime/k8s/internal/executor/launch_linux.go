@@ -102,7 +102,7 @@ func sccWaitMillis(p Profile) int64 {
 // assignmentDigest, and returns their ProcessSeconds. Any invalid input keeps
 // DefaultProcessSeconds; Run then rejects the same input.
 func ProjectedProcessSeconds(inputDirectory, assignmentDigest string, now time.Time) int {
-	raw, err := readProjected(inputDirectory+"/assignment.json", MaxAssignmentBytes)
+	raw, err := readProjected(inputDirectory+"/assignment.json", MaxWireAssignmentBytes)
 	if err != nil {
 		return DefaultProcessSeconds
 	}
@@ -146,7 +146,7 @@ func readProjected(path string, limit int) ([]byte, error) {
 // The caller exits immediately; external observation of container termination
 // is required before collecting a candidate, including on exit zero.
 func Run(ctx context.Context, assignmentDigest string) int {
-	raw, err := readProjected(InputDirectory+"/assignment.json", MaxAssignmentBytes)
+	raw, err := readProjected(InputDirectory+"/assignment.json", MaxWireAssignmentBytes)
 	if err != nil {
 		return 1
 	}

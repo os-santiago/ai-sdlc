@@ -22,13 +22,39 @@ type CandidateRecord struct {
 	GenerationEnded string
 }
 
+// ExternalReviewDeclaration is what an external review repair child
+// journals with its candidate: the round's sanitized items, exactly the bytes
+// externalreview.EncodeItems writes (and the round's feedback digest binds),
+// and the canonical IDs its generator declared addressed
+// (externalreview.EncodeAddressed). Every other candidate has none.
+type ExternalReviewDeclaration struct {
+	Items     []byte
+	Addressed string
+}
+
 // CaptureLifecycleCandidate serializes capture with every model reservation.
 // It closes the whole work budget, without refund, in the same transaction as
 // the immutable delta and lifecycle phase. No prior result is ever adopted.
 func (db *DB) CaptureLifecycleCandidate(ctx context.Context, l Lifecycle, allocationID string, export []byte, delta []byte) (CandidateRecord, error) {
+	return db.CaptureLifecycleCandidateDeclared(ctx, l, allocationID, export, delta, nil)
+}
+
+// CaptureLifecycleCandidateDeclared is CaptureLifecycleCandidate with the
+// declaration an external review repair child records. The declaration is
+// required exactly for such a child (its committed external_repair_executions
+// row) and its items must be the ones its round's feedback digest binds.
+func (db *DB) CaptureLifecycleCandidateDeclared(ctx context.Context, l Lifecycle, allocationID string, export []byte, delta []byte, declaration *ExternalReviewDeclaration) (CandidateRecord, error) {
 	d, err := candidate.Decode(delta)
 	if err != nil || len(export) < 1 || len(export) > workspacebundle.MaxWireBytes || !modelUUID.MatchString(allocationID) {
 		return CandidateRecord{}, ErrExecution
+	}
+	var items []byte
+	var addressed sql.NullString
+	if declaration != nil {
+		if len(declaration.Items) < 2 || len(declaration.Items) > 16384 || len(declaration.Addressed) < 2 || len(declaration.Addressed) > 2048 {
+			return CandidateRecord{}, ErrExecution
+		}
+		items, addressed = declaration.Items, sql.NullString{String: declaration.Addressed, Valid: true}
 	}
 	result := CandidateRecord{RequestID: l.Claim.ID, AllocationID: allocationID, SourceSHA: d.SourceSHA, SourceTreeSHA256: d.SourceTreeSHA256, CandidateTreeSHA256: d.CandidateTreeSHA256,
 		ExportSHA256: workspacebundle.Digest(export), ExportBytes: len(export), DeltaSHA256: workspacebundle.Digest(delta), Changes: len(d.Changes)}
@@ -81,8 +107,23 @@ func (db *DB) CaptureLifecycleCandidate(ctx context.Context, l Lifecycle, alloca
  AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id)))`, work, ledger.derived, allocationID).Scan(&result.ModelCalls, &pending) != nil || pending != 0 || result.ModelCalls < 1 || result.ModelCalls > 128 {
 			return ErrExecution
 		}
-		if _, e = tx.ExecContext(ctx, `INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, result.RequestID, result.AllocationID, result.PodUID, result.SourceSHA, result.SourceTreeSHA256, result.CandidateTreeSHA256, result.ExportSHA256, result.ExportBytes, result.DeltaSHA256, delta, result.Changes, result.ModelCalls); e != nil {
+		// An external review repair child, and only one, records its
+		// declaration, bound to its round's items.
+		// The round is read only for a child: without the feature the worker
+		// has no grant on it.
+		var child bool
+		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions WHERE child_request_id=$1)`, l.Claim.ID).Scan(&child) != nil || child != (declaration != nil) {
+			return ErrExecution
+		}
+		if declaration != nil {
+			var bound bool
+			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions x JOIN external_review_rounds r ON r.id=x.round_id
+ WHERE x.child_request_id=$1 AND r.feedback_sha256=encode(sha256($2::bytea),'hex'))`, l.Claim.ID, items).Scan(&bound) != nil || !bound {
+				return ErrExecution
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls,external_review_items,external_review_addressed)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, result.RequestID, result.AllocationID, result.PodUID, result.SourceSHA, result.SourceTreeSHA256, result.CandidateTreeSHA256, result.ExportSHA256, result.ExportBytes, result.DeltaSHA256, delta, result.Changes, result.ModelCalls, items, addressed); e != nil {
 			return ErrExecution
 		}
 		column, key := ledger.budgetKey()
