@@ -263,26 +263,6 @@ func republishTarget(ctx context.Context, tx *sql.Tx, payload []byte) (branch st
 	return proof.Branch, proof.PullRequest, parent, true
 }
 
-// ExternalReviewRoundCandidates returns, for a pushed round, the candidate it
-// started from and the repaired candidate it republished.
-func (db *DB) ExternalReviewRoundCandidates(ctx context.Context, roundID string) (string, string, error) {
-	if !externalRoundID.MatchString(roundID) {
-		return "", "", ErrExternalReview
-	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
-		return "", "", ErrExternalReview
-	}
-	var start, child string
-	if db.Pool.QueryRowContext(ctx, `SELECT x.start_candidate_id,x.child_request_id FROM external_review_rounds r
- JOIN external_repair_executions x ON x.round_id=r.id JOIN publication_requests q ON q.id=r.republication_id AND q.candidate_id=x.child_request_id
- WHERE r.id=$1 AND r.state='pushed' AND q.state='published'`, roundID).Scan(&start, &child) != nil {
-		return "", "", ErrExternalReview
-	}
-	return start, child, nil
-}
-
 // ExternalRepublishRecovery is a republication whose fast-forward the
 // journal shows applied (tree, commit and republish acknowledged, from the
 // write's response or by reconciliation) but whose round was never recorded
@@ -486,4 +466,38 @@ func (db *DB) ExpireDeadRepublications(ctx context.Context) error {
 		return ErrExternalReview
 	}
 	return nil
+}
+
+// ExternalRoundReview is the evidence a pushed round's per-item replies rest
+// on: the signed publication command of the round's republication (its
+// payload), and the passed independent review proof of the round's child
+// candidate that the command names.
+type ExternalRoundReview struct {
+	ChildCandidateID string
+	Publication      []byte
+	Proof            []byte
+}
+
+// ExternalReviewRoundReview reads the evidence of a pushed round whose
+// republication published: the publication command and the passed review
+// of the round's own child candidate. The caller checks the bindings
+// (externalreview.ItemReview and the command's review digest).
+func (db *DB) ExternalReviewRoundReview(ctx context.Context, roundID string) (ExternalRoundReview, error) {
+	if !externalRoundID.MatchString(roundID) {
+		return ExternalRoundReview{}, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ExternalRoundReview{}, ErrExternalReview
+	}
+	var r ExternalRoundReview
+	if db.Pool.QueryRowContext(ctx, `SELECT x.child_request_id,q.payload,v.proof FROM external_review_rounds r
+ JOIN external_repair_executions x ON x.round_id=r.id JOIN publication_requests q ON q.id=r.republication_id AND q.candidate_id=x.child_request_id
+ JOIN review_runs v ON v.id=q.review_id AND v.candidate_id=x.child_request_id
+ WHERE r.id=$1 AND r.state='pushed' AND q.state='published' AND v.state='passed'`, roundID).Scan(&r.ChildCandidateID, &r.Publication, &r.Proof) != nil ||
+		len(r.Publication) < 2 || len(r.Publication) > 16384 || len(r.Proof) < 2 || len(r.Proof) > 65536 {
+		return ExternalRoundReview{}, ErrExternalReview
+	}
+	return r, nil
 }

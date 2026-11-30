@@ -260,11 +260,32 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 	if reason := externalModelCall(t, f, scope, pod, child.maxCalls+1); reason != "budget-exhausted" {
 		t.Fatal("external allowance not enforced", reason)
 	}
-	bundle.Files = append(bundle.Files, workspacebundle.File{Path: externalAllowedPath, Mode: 0644, Data: []byte("export const repaired = true;\n")})
+	bundle.Files = append(bundle.Files, workspacebundle.File{Path: externalAllowedPath, Mode: 0644, Data: []byte("export const repaired = true;\n")},
+		workspacebundle.File{Path: externalreview.DeclarationPath, Mode: 0644, Data: []byte(`{"addressed":["PRRT_fixture1"]}`)})
 	exported := exportExternal(t, l, pod, bundle)
 	captured, e := l.CaptureCandidate(ctx, exported)
 	if e != nil || captured.ModelCalls != child.maxCalls || captured.SourceTreeSHA256 != child.command.ExternalReview.OriginalTreeSHA256 || captured.Changes != 2 {
 		t.Fatal("external capture", captured, e)
+	}
+	// The declaration left the candidate and was journaled with it, with
+	// the round's items.
+	var deltaRaw, itemsRaw []byte
+	var addressed string
+	if e = f.Admin.Pool.QueryRow(`SELECT delta,external_review_items,external_review_addressed FROM execution_candidates WHERE request_id=$1`, child.command.ID()).Scan(&deltaRaw, &itemsRaw, &addressed); e != nil || addressed != `["PRRT_fixture1"]` {
+		t.Fatal("declaration journal", addressed, e)
+	}
+	if digest, e := externalreview.FeedbackDigest(mustDecodeItems(t, itemsRaw)); e != nil || digest != child.command.ExternalReview.FeedbackSHA256 {
+		t.Fatal("journaled items are not the round's", e)
+	}
+	if strings.Contains(string(deltaRaw), externalreview.DeclarationPath) {
+		t.Fatal("the declaration entered the candidate delta")
+	}
+	// The columns repeat the bounds: a malformed declaration, or one
+	// without items, cannot be stored.
+	for _, update := range []string{`external_review_addressed='["src/a.js"]'`, `external_review_addressed='["PRRT_a","PRRT_a" ]'`, `external_review_items=NULL`, `external_review_addressed=NULL`} {
+		if _, e = f.Admin.Pool.Exec(`UPDATE execution_candidates SET `+update+` WHERE request_id=$1`, child.command.ID()); e == nil {
+			t.Fatal("constraint accepted", update)
+		}
 	}
 	var state, reason string
 	if e = f.Admin.Pool.QueryRow(`SELECT state,stop_reason FROM external_repair_model_budgets WHERE allocation_id=$1`, scope.AllocationID).Scan(&state, &reason); e != nil || state != "stopped" || reason != "candidate-captured" {
@@ -291,8 +312,8 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 		t.Fatal("original budget changed", e)
 	}
 	execution.CleanupRepairForTest(t, f, l, child.command.ID())
-	if _, e = f.Verifier.ReadVerificationCandidate(ctx, child.command.ID()); e != nil {
-		t.Fatal("verification refused the external candidate", e)
+	if read, e := f.Verifier.ReadVerificationCandidate(ctx, child.command.ID()); e != nil || read.ExternalReview == nil || read.ExternalReview.Addressed != `["PRRT_fixture1"]` || string(read.ExternalReview.Items) != string(itemsRaw) {
+		t.Fatal("verification refused the external candidate or its declaration", e)
 	}
 	sent, e := execution.HandoffCandidate(ctx, f.Worker, func() (authority.Policy, authority.Identity, intake.Config, string, error) {
 		return f.Policy, f.Identities["worker"], f.Config, authority.Digest(f.Profile), nil
@@ -327,10 +348,25 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 // Capture refuses an export that leaves the start tree unchanged, or that
 // changes a file outside the publication scope, before anything persists.
 func TestExternalRepairCaptureEnforcesScope(t *testing.T) {
+	declare := func(b *workspacebundle.Bundle, body string) {
+		b.Files = append(b.Files, workspacebundle.File{Path: externalAllowedPath, Mode: 0644, Data: []byte("export const repaired = true;\n")},
+			workspacebundle.File{Path: externalreview.DeclarationPath, Mode: 0644, Data: []byte(body)})
+	}
 	for name, edit := range map[string]func(*workspacebundle.Bundle){
 		"unchanged": func(*workspacebundle.Bundle) {},
 		"outside-scope": func(b *workspacebundle.Bundle) {
 			b.Files = append(b.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("x\n")})
+		},
+		// A declaration alone changes nothing once it is taken out.
+		"declaration-only": func(b *workspacebundle.Bundle) {
+			b.Files = append(b.Files, workspacebundle.File{Path: externalreview.DeclarationPath, Mode: 0644, Data: []byte(`{"addressed":["PRRT_fixture1"]}`)})
+		},
+		"unknown-item":  func(b *workspacebundle.Bundle) { declare(b, `{"addressed":["PRRT_other"]}`) },
+		"repeated-item": func(b *workspacebundle.Bundle) { declare(b, `{"addressed":["PRRT_fixture1","PRRT_fixture1"]}`) },
+		"malformed":     func(b *workspacebundle.Bundle) { declare(b, `{"addressed":"PRRT_fixture1"}`) },
+		"extra-field":   func(b *workspacebundle.Bundle) { declare(b, `{"addressed":[],"resolve":true}`) },
+		"oversized": func(b *workspacebundle.Bundle) {
+			declare(b, `{"addressed":[]}`+strings.Repeat(" ", externalreview.MaxDeclarationBytes))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -465,4 +501,13 @@ func TestExternalRepairPreparationRequiresBoundRound(t *testing.T) {
 			}
 		})
 	}
+}
+
+func mustDecodeItems(t *testing.T, raw []byte) []externalreview.Item {
+	t.Helper()
+	items, e := externalreview.DecodeItems(raw)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return items
 }

@@ -68,6 +68,12 @@ type Assignment struct {
 	// threads on the published pull request (externalreview). It excludes
 	// Repair. Omitted keeps the original assignment bytes.
 	ExternalReview *externalreview.Assignment `json:"externalReview,omitempty"`
+	// ExternalReviewItems is independent review context only: the sanitized
+	// items of the round an external review repair candidate addressed and
+	// the IDs its generator declared. The reviewer judges each declared item.
+	// It excludes Repair and ExternalReview. Omitted keeps the original
+	// assignment bytes, prompt and review.
+	ExternalReviewItems *externalreview.ReviewItems `json:"externalReviewItems,omitempty"`
 }
 
 // Verification is installation-controlled assignment context, never issue or
@@ -280,6 +286,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["externalReview"] != nil {
 		keys = append(keys, "externalReview")
 	}
+	if fields["externalReviewItems"] != nil {
+		keys = append(keys, "externalReviewItems")
+	}
 	if strictBound(raw, expected, MaxAssignmentBytes, keys, &a) != nil || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
 	}
@@ -289,6 +298,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	// An external review round is admitted only before its own deadline, not
 	// just before the assignment's expiry.
 	if a.ExternalReview != nil && (a.Repair != nil || a.Attempt < 2 || !a.ExternalReview.Valid() || now.UnixMilli() >= a.ExternalReview.Lineage.DeadlineAt) {
+		return Assignment{}, ErrInvalid
+	}
+	if a.ExternalReviewItems != nil && (a.Repair != nil || a.ExternalReview != nil || !a.ExternalReviewItems.Valid()) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Workspace != "" && a.Workspace != WorkspaceOfflineTests {

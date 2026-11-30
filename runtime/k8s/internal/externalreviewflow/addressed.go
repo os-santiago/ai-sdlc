@@ -7,21 +7,19 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // replyAddressed answers the items of every pushed round of the publication
 // whose thread is still unresolved, at most once per thread (journal, intent
 // first):
-//   - addressed, then resolved, when the pushed repair changed the item's
-//     file (the repaired candidate passed fresh verification and an
-//     independent review before the push), and only when the item is the
-//     round's only one on that file: items sharing a file are answered as
-//     addressed but left unresolved;
-//   - not-reproduced otherwise, never resolved: a person decides.
+//   - addressed, then resolved, when the round's generator declared the item
+//     addressed and the independent review of the repaired candidate
+//     approved it (roundApproved). The candidate as a whole also passed
+//     fresh verification and that review before the push;
+//   - not-reproduced otherwise (not declared, or declared but not approved),
+//     never resolved: a person decides.
 //
 // A thread a person replied in gets neither (Triage's participant rule,
 // checked on the step's read and again right before each reply and each
@@ -64,27 +62,18 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			*open = true
 			continue
 		}
-		// The repair's changes are read only when one of its threads is
+		// The round's evidence is read only when one of its threads is
 		// still unresolved.
 		if !slices.ContainsFunc(items, func(it externalreview.Item) bool { return unresolved[it.Thread] }) {
 			continue
 		}
-		changes := p.roundChanges
-		if p.Changes != nil {
-			changes = p.Changes
+		approvedItems := p.roundApproved
+		if p.Approved != nil {
+			approvedItems = p.Approved
 		}
-		changed, e := changes(ctx, r.ID)
+		approved, e := approvedItems(ctx, r, items)
 		if e != nil {
 			return nil, ErrPlanner
-		}
-		// Until items are declared and reviewed one by one (a follow-up),
-		// "addressed" only means the repair changed the item's file. When
-		// several items of the round share a path, that does not tell which
-		// of them was fixed, so their threads get the addressed reply but are
-		// left unresolved for a person.
-		perPath := map[string]int{}
-		for _, it := range items {
-			perPath[it.Path]++
 		}
 		for _, it := range items {
 			if !unresolved[it.Thread] {
@@ -99,9 +88,9 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 			reply := store.ExternalReviewReply{PublicationID: s.PublicationID, ThreadID: it.Thread}
 			var body string
 			var ok bool
-			if slices.Contains(changed, it.Path) {
+			if approved[it.Thread] {
 				body, ok = externalreview.AddressedReply(r.ResultHead)
-				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true, "") && perPath[it.Path] == 1
+				reply.Kind, reply.RoundID, reply.Resolve = "addressed", r.ID, externalreview.ShouldResolve(cfg, true, "")
 			} else {
 				body, ok = externalreview.NotApplicableReply(externalreview.CodeNotReproduced)
 				reply.Kind, reply.Code, reply.Resolve = "not-applicable", externalreview.CodeNotReproduced, false
@@ -118,24 +107,54 @@ func (p Planner) replyAddressed(ctx context.Context, cfg externalreview.Config, 
 	return owned, nil
 }
 
-// roundChanges lists the files a pushed round's repaired candidate changed
-// relative to the candidate it started from.
-func (p Planner) roundChanges(ctx context.Context, roundID string) ([]string, error) {
-	start, child, e := p.DB.ExternalReviewRoundCandidates(ctx, roundID)
+// roundApproved returns the items of a pushed round that are both declared
+// by its generator and approved by the independent review of its repaired
+// candidate. The evidence is the round's republication command and the
+// passed review of the round's own child that the command binds by digest:
+//   - the command names the child, this round and its items' digest;
+//   - its review digest is the digest of the proof read;
+//   - the proof approves the child, and its per-item section reviews exactly
+//     these items (externalreview.ItemReview.Binds), with the approved IDs a
+//     subset of the declared ones.
+//
+// No ID read here ever reaches a reply: an ID only selects which template a
+// round's own item gets. A proof without a per-item section (a round pushed
+// before per-item review) approves no item; any other mismatch stops the
+// step.
+func (p Planner) roundApproved(ctx context.Context, r store.ExternalReviewRoundRecord, items []externalreview.Item) (map[string]bool, error) {
+	evidence, e := p.DB.ExternalReviewRoundReview(ctx, r.ID)
 	if e != nil {
-		return nil, e
+		return nil, ErrPlanner
 	}
-	deltas := make([]candidate.Delta, 2)
-	for i, id := range []string{start, child} {
-		c, e := p.DB.ReadPublicationCandidate(ctx, id)
-		if e != nil || workspacebundle.Digest(c.Delta) != c.Record.DeltaSHA256 {
-			return nil, ErrPlanner
-		}
-		if deltas[i], e = candidate.Decode(c.Delta); e != nil {
-			return nil, ErrPlanner
-		}
+	var command struct {
+		CandidateID             string `json:"candidateId"`
+		IndependentReviewSHA256 string `json:"independentReviewSHA256"`
+		ExternalReview          *struct {
+			RoundID        string `json:"roundID"`
+			FeedbackSHA256 string `json:"feedbackSHA256"`
+		} `json:"externalReview"`
 	}
-	return externalreview.ChangedPaths(deltas[0], deltas[1])
+	if json.Unmarshal(evidence.Publication, &command) != nil || command.CandidateID != evidence.ChildCandidateID || command.ExternalReview == nil ||
+		command.ExternalReview.RoundID != r.ID || command.ExternalReview.FeedbackSHA256 != r.FeedbackSHA256 || command.IndependentReviewSHA256 != authority.Digest(evidence.Proof) {
+		return nil, ErrPlanner
+	}
+	var proof struct {
+		Version        string                     `json:"version"`
+		CandidateID    string                     `json:"candidateID"`
+		Verdict        string                     `json:"verdict"`
+		ExternalReview *externalreview.ItemReview `json:"externalReview"`
+	}
+	if json.Unmarshal(evidence.Proof, &proof) != nil || proof.Version != "ai-sdlc.independent-review-proof/v1" || proof.Verdict != "approve" || proof.CandidateID != evidence.ChildCandidateID {
+		return nil, ErrPlanner
+	}
+	if proof.ExternalReview == nil {
+		return map[string]bool{}, nil
+	}
+	approved, e := proof.ExternalReview.ApprovedSet(items)
+	if e != nil {
+		return nil, ErrPlanner
+	}
+	return approved, nil
 }
 
 // replyOnce posts one template reply, and the resolution it allows, through

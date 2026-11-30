@@ -35,6 +35,35 @@ type reviewProof struct {
 	Verdict               string `json:"verdict"`
 	SourceUnchanged       bool   `json:"sourceUnchanged"`
 	PublicationAuthorized bool   `json:"publicationAuthorized"`
+	// ExternalReview is the per-item section of an external review repair
+	// candidate's review (matchItemReview); absent for every other.
+	ExternalReview *externalreview.ItemReview `json:"externalReview,omitempty"`
+}
+
+// matchItemReview checks a passed review's per-item section against the
+// external review reference of the candidate's signed generation: present,
+// well formed and for the reference's round items when there is a
+// reference, absent otherwise. The proof digest the publication command
+// binds then carries the per-item verdicts to the release manager.
+func matchItemReview(ref *externalreview.Reference, proof []byte) error {
+	var p reviewProof
+	if authority.DecodeStrict(proof, &p) != nil || (ref == nil) != (p.ExternalReview == nil) {
+		return publication.ErrPublication
+	}
+	if ref != nil && (!p.ExternalReview.Shape() || p.ExternalReview.FeedbackSHA256 != ref.FeedbackSHA256) {
+		return publication.ErrPublication
+	}
+	return nil
+}
+
+// candidateReference is generatedReference with the passed review's
+// per-item section matched against it (matchItemReview).
+func candidateReference(candidate store.VerificationCandidate, proof []byte) (*externalreview.Reference, error) {
+	ref, e := generatedReference(candidate)
+	if e != nil || matchItemReview(ref, proof) != nil {
+		return nil, publication.ErrPublication
+	}
+	return ref, nil
 }
 
 // generatedReference returns the external review reference of a candidate's
@@ -153,7 +182,7 @@ func CurrentProof(ctx context.Context, db *store.DB, policy verificationflow.Pol
 	// The command's external review reference is exactly the one of the
 	// candidate's signed generation: present for an external review repair
 	// candidate, absent for every other.
-	if matched.ExternalReview, e = generatedReference(candidate); e != nil || matched.ID() != c.ID() {
+	if matched.ExternalReview, e = candidateReference(candidate, passed.Proof); e != nil || matched.ID() != c.ID() {
 		return reject()
 	}
 	step = "policy-changed"

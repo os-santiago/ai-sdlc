@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{45, 44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -34,19 +34,21 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-4].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-5].Filename}) {
 		t.Fatal("tool journal migration misclassified")
 	}
-	// 0043 and 0044 add tables too: admitted only by their own reviewed list.
+	// 0043 and 0044 add tables too, and 0046 extends the same journal:
+	// admitted only by their own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") ||
 		slices.Contains(RelaxationMigrations, "0044_external_review_repair.sql") || slices.Contains(ToolJournalMigrations, "0044_external_review_repair.sql") ||
-		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-3].Filename, catalog[len(catalog)-2].Filename}) {
+		slices.Contains(RelaxationMigrations, "0046_external_review_declaration.sql") || slices.Contains(AdmissionFeedbackMigrations, "0046_external_review_declaration.sql") ||
+		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-4].Filename, catalog[len(catalog)-3].Filename, catalog[len(catalog)-1].Filename}) {
 		t.Fatal("external review migration misclassified")
 	}
 	// 0045 adds a table too: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0045_admission_feedback.sql") || slices.Contains(ToolJournalMigrations, "0045_admission_feedback.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0045_admission_feedback.sql") ||
-		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-1].Filename}) {
+		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-2].Filename}) {
 		t.Fatal("admission feedback migration misclassified")
 	}
 	changed := slices.Clone(catalog)

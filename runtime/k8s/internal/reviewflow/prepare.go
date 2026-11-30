@@ -14,7 +14,9 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
@@ -89,6 +91,43 @@ type prepared struct {
 	source  []byte
 	tree    string
 	config  Configuration
+	// items is the round an external review repair candidate addressed,
+	// with its generator's declaration; nil for every other candidate.
+	items *externalreview.ReviewItems
+}
+
+// reviewItems returns the review context of an external review repair
+// candidate: the items its signed generation's round binds (journaled with
+// the candidate) and the IDs its generator declared. Every other candidate
+// has none, and must journal none. The caller has verified the generation's
+// receipt (verificationflow.CurrentProof); this decodes the bound payload.
+func reviewItems(c store.VerificationCandidate) (*externalreview.ReviewItems, error) {
+	var generated execution.Command
+	if authority.DecodeStrict(c.Payload, &generated) != nil || generated.ID() != c.Record.RequestID {
+		return nil, ErrReview
+	}
+	ref := generated.ExternalReview
+	if ref == nil {
+		if c.ExternalReview != nil {
+			return nil, ErrReview
+		}
+		return nil, nil
+	}
+	if !ref.Valid() || c.ExternalReview == nil {
+		return nil, ErrReview
+	}
+	items, e := externalreview.DecodeItems(c.ExternalReview.Items)
+	if e != nil {
+		return nil, ErrReview
+	}
+	if digest, e := externalreview.FeedbackDigest(items); e != nil || digest != ref.FeedbackSHA256 {
+		return nil, ErrReview
+	}
+	addressed, e := externalreview.DecodeAddressed(c.ExternalReview.Addressed, items)
+	if e != nil {
+		return nil, ErrReview
+	}
+	return &externalreview.ReviewItems{Items: items, Addressed: addressed}, nil
 }
 
 // errSourceRateLimited is a preparation stop caused by the forge's rate
@@ -191,7 +230,11 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if summary := verificationSummary(behavior); summary != "" {
 		reviewBody += "\n\n" + summary
 	}
-	a := executor.Assignment{Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt}
+	items, e := reviewItems(record)
+	if e != nil {
+		return prepared{}, e
+	}
+	a := executor.Assignment{ExternalReviewItems: items, Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt}
 	assignment, _ := json.Marshal(a)
 	if _, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now()); e != nil {
 		return prepared{}, ErrReview
@@ -209,7 +252,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 		return prepared{}, ErrReview
 	}
 	run := store.ReviewRun{ID: store.ReviewID(id, authority.Digest(raw), a.ProfileSHA256, config.Digest(), authority.Digest(assignment)), VerificationID: id, CandidateID: command.CandidateID, WorkItem: command.WorkItemID, BehaviorDigest: authority.Digest(raw), ProfileDigest: a.ProfileSHA256, ConfigurationDigest: config.Digest(), AssignmentDigest: authority.Digest(assignment), ExpiresAt: time.UnixMilli(command.ExpiresAt)}
-	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config}, nil
+	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items}, nil
 }
 
 type currentAuthority struct {

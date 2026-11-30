@@ -91,7 +91,7 @@ func publishedProof(ctx context.Context, db *store.DB, load verificationflow.Pol
 		return deny()
 	}
 	matched.ExternalReview = generated.ExternalReview
-	if matched.ID() != c.ID() {
+	if matchItemReview(generated.ExternalReview, passed.Proof) != nil || matched.ID() != c.ID() {
 		return deny()
 	}
 	if currentIssue {

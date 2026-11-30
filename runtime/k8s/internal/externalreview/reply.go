@@ -28,7 +28,7 @@ var notApplicable = map[string]string{
 	CodeOutsideScope:   "the file is outside what this installation may change.",
 	CodeHarness:        "the file is part of the test harness, which an automatic repair may not change.",
 	CodeUnreadable:     "the comment has no readable text after filtering.",
-	CodeNotReproduced:  "the repaired candidate did not change the commented code; a person should decide.",
+	CodeNotReproduced:  "independent review did not confirm that the repair addressed this finding; a person should decide.",
 	CodeOutsideRequest: "the finding is outside the issue's acceptance criteria; a person should decide.",
 }
 
