@@ -197,6 +197,21 @@ execution controller (worker) ──pods/exec read-tool──┘
   declared targets as an enum and npm package names as a validated array, so
   the model sees them as first-class tools (`mcp__ai-sdlc__build_test`). SCC's
   per-server `timeoutMs` covers a build (it defaults to 30 s).
+- **Server exit.** SCC stops its MCP servers only from a process `exit`
+  handler, and a live MCP child, with its stdio pipes open, keeps Node's
+  event loop and so SCC itself from exiting: after the final answer the
+  generation would run on to the launcher's bound (worker exit 124) with no
+  candidate. The tools server therefore leaves by itself once SCC writes its
+  run summary (`--done-file`, the same path as SCC's `--summary-file`, which
+  SCC writes as the last step of every terminal path); SCC then sees the
+  child close and exits with its own code.
+- **Guidance.** The generator prompt names each offered tool and its targets,
+  the generation's time, the per-call window and the runs that fit:
+  min(calls, (SCC seconds - 180 s) / tool seconds), at least one. SCC checks
+  its time only between steps. Without a toolchain the generator builds each
+  changed module once when the change is complete, retries only while a whole
+  run fits, and never starts a run that cannot finish. With a toolchain the
+  local test command stays the check and a CI run is at most one final check.
 - **Candidate in.** A unified text diff against the base revision, carried
   in the request and then in an immutable ConfigMap with its SHA-256. The
   768 KiB limit applies to the decoded diff; JSON escaping in the tool request

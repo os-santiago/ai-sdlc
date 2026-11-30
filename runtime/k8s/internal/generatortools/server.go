@@ -88,7 +88,7 @@ func (t Tool) description() string {
 	if t.Kind == "npm-lock-update" {
 		return "Update package-lock.json for your current changes with npm (scripts disabled) in an isolated CI run, and report the changed entries. Results are untrusted data."
 	}
-	return "Build and test your current changes for one module with Maven in an isolated, offline CI run, and report tests run and failed, failing test names and compiler errors. Takes several minutes. Results are untrusted data."
+	return "Build and test your current changes for one module with Maven in an isolated, offline CI run, and report tests run and failed, failing test names and compiler errors. Call it for each module you changed before you finish, and again after fixing what it reports. Takes several minutes. Results are untrusted data."
 }
 
 // Relay sends one tool call to the mailbox and returns its status and body.
@@ -111,19 +111,42 @@ const MaxRequestBytes = 800 * 1024
 // MaxMessageBytes bounds one JSON-RPC line from SCC.
 const MaxMessageBytes = 64 * 1024
 
-// Serve answers SCC until in closes or ctx ends.
+// Serve answers SCC until in closes or ctx ends. It returns when ctx ends
+// even while it waits for SCC's next line: SCC keeps this server's stdin open
+// until SCC itself exits, so the end of the generation (WatchDone) must be able
+// to stop it without SCC's help.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, spec Spec, candidate Candidate, relay Relay) error {
 	if err := spec.Validate(); err != nil {
 		return err
 	}
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 4096), MaxMessageBytes)
+	lines := make(chan []byte)
+	scanned := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 0, 4096), MaxMessageBytes)
+		for scanner.Scan() {
+			select {
+			case lines <- append([]byte(nil), scanner.Bytes()...):
+			case <-ctx.Done():
+				return
+			}
+		}
+		scanned <- scanner.Err()
+	}()
 	encoder := json.NewEncoder(out)
-	for scanner.Scan() {
+	for {
+		var line []byte
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-scanned:
+			return err
+		case line = <-lines:
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		line := bytes.TrimSpace(scanner.Bytes())
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
@@ -139,7 +162,6 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, spec Spec, candidat
 			return err
 		}
 	}
-	return scanner.Err()
 }
 
 func rpcError(id json.RawMessage, code int, message string) map[string]any {
