@@ -345,3 +345,37 @@ func TestDependenciesComposeWithServices(t *testing.T) {
 		}
 	}
 }
+
+// Summarize adds its argument to the candidate run only; without it every
+// pod renders exactly as before (the golden digests above).
+func TestSummarizeArgumentOnlyOnTheCandidate(t *testing.T) {
+	for _, run := range RunNames() {
+		p := testPod()
+		p.Run = run
+		plain, err := CompilePod(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Summarize = true
+		summarized, err := CompilePod(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := plain.Pod["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["command"].([]any)
+		after := summarized.Pod["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["command"].([]any)
+		if Summarizes(run) != (run == RunCandidate) {
+			t.Fatal(run, "summarizes")
+		}
+		if !Summarizes(run) {
+			a, _ := json.Marshal(plain)
+			b, _ := json.Marshal(summarized)
+			if string(a) != string(b) {
+				t.Fatal(run, "pod changed without summarizing")
+			}
+			continue
+		}
+		if len(after) != len(before)+1 || after[len(after)-1] != SummarizeArgument || after[len(after)-2] != DiagnoseArgument {
+			t.Fatal(run, "summarize argument", after)
+		}
+	}
+}

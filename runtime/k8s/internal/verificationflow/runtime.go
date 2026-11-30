@@ -27,6 +27,10 @@ type Runtime struct {
 	// installed reader authenticates with the repository-scoped read
 	// credential mounted only into this controller's container.
 	Source sourcefetch.Reader
+	// FailureSummary records the bounded failure summary of a
+	// "candidate-failed" refusal (AI_SDLC_VERIFICATION_FAILURE_SUMMARY; off
+	// by default, so pods and the journal stay as before).
+	FailureSummary bool
 }
 
 // SandboxUnavailable reports that a poll stopped only because the sandbox
@@ -116,7 +120,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source); err != nil {
+	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary); err != nil {
 		return "stopped", err
 	}
 	return "behavior-verified", nil

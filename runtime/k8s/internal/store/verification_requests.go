@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 )
 
 type VerificationRequest struct {
@@ -175,4 +178,63 @@ func verificationStopReason(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// VerificationFailureReason is the only refusal whose failure summary is
+// recorded.
+const VerificationFailureReason = "candidate-failed"
+
+// StopVerificationWithFailure records a refusal ("comparison-failed") and its
+// bounded failure record in one transaction, under the live claim, only for
+// the request whose signed payload digest is payloadDigest. The caller falls
+// back to StopVerification when it fails: a summary never blocks a refusal.
+func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if !modelDigest.MatchString(payloadDigest) || len(record) < 1 || len(record) > MaxVerificationFailureBytes || !json.Valid(record) {
+		return ErrExecution
+	}
+	return db.WithTx(ctx, func(tx *sql.Tx) error {
+		if AssertComponent(ctx, tx, "verifier") != nil {
+			return ErrExecution
+		}
+		var id string
+		if tx.QueryRowContext(ctx, `SELECT id FROM verification_requests WHERE id=$1 AND claim_token=$2 AND state='claimed' AND payload_digest=$3 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() FOR UPDATE`, c.ID, c.Token, payloadDigest).Scan(&id) != nil {
+			return ErrExecution
+		}
+		if _, e := tx.ExecContext(ctx, `INSERT INTO verification_failures(verification_id,payload_digest,reason,summary,summary_digest) VALUES($1,$2,$3,$4,$5)`, c.ID, payloadDigest, VerificationFailureReason, record, authority.Digest(record)); e != nil {
+			return ErrExecution
+		}
+		r, e := tx.ExecContext(ctx, `UPDATE verification_requests SET state='failed',reason='comparison-failed' WHERE id=$1 AND claim_token=$2 AND state='claimed'`, c.ID, c.Token)
+		if e != nil {
+			return ErrExecution
+		}
+		if n, e := r.RowsAffected(); e != nil || n != 1 {
+			return ErrExecution
+		}
+		return nil
+	})
+}
+
+// MaxVerificationFailureBytes bounds one recorded failure record.
+const MaxVerificationFailureBytes = 4096
+
+// ReadVerificationFailure returns a refused verification's failure record,
+// only when it is bound to payloadDigest, the verification ended as a
+// refusal and the record's digest still matches, with that digest. It is the
+// only read path for a future consumer, whose role needs its own reviewed
+// SELECT policy and grant: no role has one yet.
+func (db *DB) ReadVerificationFailure(ctx context.Context, id, payloadDigest string) ([]byte, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if !verificationIDPattern.MatchString(id) || !modelDigest.MatchString(payloadDigest) {
+		return nil, "", ErrExecution
+	}
+	var record []byte
+	var digest, state, reason string
+	if db.Pool.QueryRowContext(ctx, `SELECT f.summary,f.summary_digest,r.state,r.reason FROM verification_failures f JOIN verification_requests r ON r.id=f.verification_id WHERE f.verification_id=$1 AND f.payload_digest=$2 AND r.payload_digest=$2`, id, payloadDigest).Scan(&record, &digest, &state, &reason) != nil ||
+		state != "failed" || reason != "comparison-failed" || authority.Digest(record) != digest {
+		return nil, "", ErrExecution
+	}
+	return record, digest, nil
 }

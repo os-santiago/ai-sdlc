@@ -280,6 +280,14 @@ publication:
 admissionFeedback:
   enabled: false
 
+# Verification failure summaries (docs/operations/verification-failure-summary.md):
+# record the failing test names and compiler error locations of a
+# "candidate-failed" refusal, bound to the verification, for a later repair.
+# Off by default; verification mode only. Upgrade the mailbox image with, or
+# before, the verifier.
+verificationFailureSummary:
+  enabled: false
+
 merge:
   enabled: false
   configJSON: ""

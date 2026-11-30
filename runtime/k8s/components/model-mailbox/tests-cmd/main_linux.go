@@ -78,11 +78,16 @@ func main() {
 // output for operators (repositorytests.Run.Diagnostic); without it the
 // output is discarded.
 //
-//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose]
+// With the summarize argument (the candidate run of installations that enable
+// verification failure summaries) a failed run's result line also carries a
+// repositorytests.FailureSummary: failing test names and compiler error
+// locations only.
+//
+//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose] [summarize]
 func runRepositoryTests(ctx context.Context, args []string, out io.Writer, parent, uidPath string) error {
-	analyze, diagnose, ok := runFlags(args)
+	analyze, diagnose, summarize, ok := runFlags(args)
 	if !ok || len(args[4]) != 1 || args[4][0] < '1' || args[4][0] > '3' {
-		return errors.New("usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose]")
+		return errors.New("usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose] [summarize]")
 	}
 	runs := int(args[4][0] - '0')
 	f, err := os.Open(args[0])
@@ -151,7 +156,7 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	// results.
 	results := make([]repositorytests.Run, 0, len(workspaces))
 	for _, workspace := range workspaces {
-		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose}
+		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize}
 		result, err := runner.Run(ctx)
 		if err != nil {
 			return err
@@ -183,10 +188,10 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 }
 
 // runFlags reads the optional arguments after the five positional ones:
-// analyze, then diagnose, each at most once, in that order.
-func runFlags(args []string) (analyze, diagnose, ok bool) {
+// analyze, then diagnose, then summarize, each at most once, in that order.
+func runFlags(args []string) (analyze, diagnose, summarize, ok bool) {
 	if len(args) < 5 {
-		return false, false, false
+		return false, false, false, false
 	}
 	flags := args[5:]
 	if len(flags) > 0 && flags[0] == repositorytests.AnalyzeArgument {
@@ -195,7 +200,10 @@ func runFlags(args []string) (analyze, diagnose, ok bool) {
 	if len(flags) > 0 && flags[0] == repositorytests.DiagnoseArgument {
 		diagnose, flags = true, flags[1:]
 	}
-	return analyze, diagnose, len(flags) == 0
+	if len(flags) > 0 && flags[0] == repositorytests.SummarizeArgument {
+		summarize, flags = true, flags[1:]
+	}
+	return analyze, diagnose, summarize, len(flags) == 0
 }
 
 func readUID(path string) (string, error) {

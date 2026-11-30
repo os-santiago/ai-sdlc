@@ -514,7 +514,9 @@ included:
   in a metric, and never passed to a model or the independent reviewer.
   Feeding failures back to generation is a separate design
   ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)), and it would
-  need its own trust review.
+  need its own trust review. Its first slice records only names and
+  locations, never this excerpt: see
+  [verification failure summaries](verification-failure-summary.md).
 - The verifier's line never contains `stopped safely` (the phrase is
   rewritten inside the excerpt in any case or spacing), so tools that collect
   stop lines, such as the evaluation battery, do not copy repository output

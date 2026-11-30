@@ -64,6 +64,9 @@ type Run struct {
 	Tests      map[string]string `json:"tests,omitempty"`
 	Analysis   []int             `json:"analysis,omitempty"`
 	Diagnostic string            `json:"diagnostic,omitempty"`
+	// Failure is set only on a failed run of a runner given
+	// SummarizeArgument: see FailureSummary. Never evidence.
+	Failure *FailureSummary `json:"failure,omitempty"`
 }
 
 // ParseRun accepts exactly one bounded runner result; the exit code must be
@@ -78,6 +81,9 @@ func ParseRun(raw []byte) (Run, error) {
 	}
 	// Only a failed run explains itself, within the diagnostic's shape.
 	if r.Diagnostic != "" && (r.ExitCode == 0 || !validDiagnostic(r.Diagnostic)) {
+		return Run{}, ErrResult
+	}
+	if r.Failure != nil && (r.ExitCode == 0 || !ValidFailureSummary(*r.Failure)) {
 		return Run{}, ErrResult
 	}
 	for _, code := range r.Analysis {

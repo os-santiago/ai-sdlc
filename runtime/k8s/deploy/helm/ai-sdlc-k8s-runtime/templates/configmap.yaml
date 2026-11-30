@@ -24,6 +24,9 @@ data:
   {{- if and .Values.admissionFeedback.enabled .Values.publication.enabled }}
   AI_SDLC_ADMISSION_FEEDBACK: "true"
   {{- end }}
+  {{- if and (.Values.verificationFailureSummary).enabled (eq .Values.runtime.mode "verification") }}
+  AI_SDLC_VERIFICATION_FAILURE_SUMMARY: "true"
+  {{- end }}
   AI_SDLC_RUNTIME_MODE: {{ .Values.runtime.mode | quote }}
   {{- if .Values.openshift.enabled }}
   AI_SDLC_PLATFORM: openshift
