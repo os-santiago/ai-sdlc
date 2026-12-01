@@ -118,9 +118,11 @@ default), the broker re-asks such a turn once:
   `changes are needed`, `reject`,
   `deny`/`denied`, `block`, `not approve` and its contractions such as
   `don't approve` or `can’t approve`, `must fix`, `must be fixed`, `needs to
-  be fixed`, `do not merge`, `don't merge`), read with invisible format
+  be fixed`, `needs work` or `needs more`/`some work`, `do not merge`,
+  `don't merge`), read with invisible format
   characters and combining marks dropped and known look-alike letters
-  (Cyrillic, Greek, Latin small capitals) folded to ASCII, so `I rеject`
+  (Cyrillic, Greek such as `ε` and `ο`, Latin small capitals and modifier
+  letters such as `ᴿ`) folded to ASCII, so `I rеject`
   with a Cyrillic `е` refuses. A tool proposal never
   qualifies, whatever text accompanies it, and any strikethrough (`~~`) in
   the text refuses, because it can span lines. After any other refused
@@ -145,14 +147,19 @@ default), the broker re-asks such a turn once:
   then `Needs work.`, then the approval does not, and neither does `My
   verdict follows.` above it. Inside a fenced block a verdict statement
   counts wherever the word appears in the line (letters may follow it, as
-  in `verdicts`): the word, then a colon, `=`, a spaced `-` or a dash, and
-  a value, as in `VERDICT = approve`, `Overall verdict: needs work`,
-  `Verdict - needs work` or `{"verdict": "needs_work"}`. A colon always
+  in `verdicts`): the word, then a colon, `=`, a spaced `-`, a dash, an
+  arrow (`→`), a spaced `(` or `is`, and a value, as in `VERDICT =
+  approve`, `Overall verdict: needs work`, `Verdict - needs work`,
+  `Verdict → needs work`, `Verdict (needs work)`, `My verdict is: needs
+  work` or `{"verdict": "needs_work"}`. A colon always
   counts, even at the end of the line or as `::`, as before. Only
   code-shaped forms are excluded: the operators `:=`, `==`, `=>`, `->`,
-  `-=` and `--`, a joined `-` (`verdict-free`), and after `=` or a dash a
-  missing value, a call or parenthesis (`verdict = check(x)`, `Verdict
-  verdict = Verdict.of(x);`) or a single token closed by `;`. The non-ASCII rule reads the verdict line before lower-casing,
+  `-=` and `--`, a joined `-` (`verdict-free`) or `(` (a call such as
+  `verdict(x)`), a comparison after `is` (`verdict is None`, `if verdict
+  is x:`), and after anything but a colon a missing value, a call or
+  parenthesis (`verdict = check(x)`, `Verdict verdict = Verdict.of(x);`)
+  or a single token closed by `;`. The non-ASCII rule reads the verdict
+  line before lower-casing,
   which maps some letters to ASCII (`İ` to `i`, the Kelvin sign to `k`), so
   `VERDİCT: approve` refuses; it does not apply to other lines.
 - **Quoted code is not an opinion.** The negative wording scan, and only

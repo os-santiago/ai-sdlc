@@ -237,14 +237,14 @@ func TestFirstAnswerApprovesClosesReauditBypasses(t *testing.T) {
 	approves := map[string]bool{
 		// N1: inside a fence, any mention followed by a separator and a value
 		// is a verdict.
-		"```\nOverall verdict: needs work\n```\n**VERDICT: approve**":                                                                      false,
-		"```\nMy verdict: needs work\n```\nVERDICT: approve":                                                                               false,
-		"```\nVerdict - needs work\n```\nVERDICT: approve":                                                                                 false,
-		"```\nVerdict \u2014 needs work\n```\nVERDICT: approve":                                                                            false,
-		"```\nfinal verdict = needs_work\n```\nVERDICT: approve":                                                                           false,
-		"```json\n{\"verdict\": \"needs_work\"}\n```\nVERDICT: approve":                                                                    false,
-		"```\nverdicts: needs work\n```\nVERDICT: approve":                                                                                 false,
-		"```\nOverall verdict:\n  needs work\n```\nVERDICT: approve":                                                                       false,
+		"```\nOverall verdict: incomplete\n```\n**VERDICT: approve**":                                                                      false,
+		"```\nMy verdict: incomplete\n```\nVERDICT: approve":                                                                               false,
+		"```\nVerdict - incomplete\n```\nVERDICT: approve":                                                                                 false,
+		"```\nVerdict \u2014 incomplete\n```\nVERDICT: approve":                                                                            false,
+		"```\nfinal verdict = incomplete\n```\nVERDICT: approve":                                                                           false,
+		"```json\n{\"verdict\": \"incomplete\"}\n```\nVERDICT: approve":                                                                    false,
+		"```\nverdicts: incomplete\n```\nVERDICT: approve":                                                                                 false,
+		"```\nOverall verdict:\n  incomplete\n```\nVERDICT: approve":                                                                       false,
 		"```\nclass R { verdict: Verdict; }\n```\nVERDICT: approve":                                                                        false, // a colon always counts
 		"```\nlet v = Verdict::Approve;\n```\nVERDICT: approve":                                                                            false,
 		"```\nverdict = --\n```\nVERDICT: approve":                                                                                         false,
@@ -252,7 +252,7 @@ func TestFirstAnswerApprovesClosesReauditBypasses(t *testing.T) {
 		"```\nverdict = \u274c\n```\nVERDICT: approve":                                                                                     false,
 		"```\nVerdict - \u274c\n```\nVERDICT: approve":                                                                                     false,
 		"```\nverdict: check(x)\n```\nVERDICT: approve":                                                                                    false,
-		"```\nVerdict: needs work (minor)\n```\nVERDICT: approve":                                                                          false,
+		"```\nVerdict: incomplete (minor)\n```\nVERDICT: approve":                                                                          false,
 		// Code-shaped forms stay code.
 		"Checked.\n```go\nok := review.verdict == want\nv.verdict := x\n```\nVERDICT: approve":        true,
 		"Checked.\n```rust\nlet f = |v| verdict => v;\n```\nVERDICT: approve":                         true,
@@ -297,6 +297,63 @@ func TestFirstAnswerApprovesClosesReauditBypasses(t *testing.T) {
 	}
 	for line, want := range map[string]bool{"\u0475\u0435r\u0501\u0456\u0441\u0442": true, "\u03bd\u0435\u0280\u0501\u03b9\u03f2\u03c4": true,
 		"\u0475\u0435\u0433\u0501\u0456\u0441\u0442": true, "\u0475\u0435\u0433\u0434\u0456\u0441\u0442": false, "\u0432\u0435\u0440\u0434\u0438\u043a\u0442": false} {
+		if verdictMention(line) != want {
+			t.Errorf("verdictMention(%q) != %v", line, want)
+		}
+	}
+}
+
+// Follow-ups from the independent audit of the #895 fix: more fenced verdict
+// forms, more look-alikes, and cases that pin each guard on its own.
+func TestFirstAnswerApprovesAuditFollowUps(t *testing.T) {
+	approves := map[string]bool{
+		// " is", an arrow and a spaced "(" introduce a fenced verdict.
+		"```\nMy verdict is: needs changing\n```\nVERDICT: approve": false,
+		"```\nThe verdict is incomplete\n```\nVERDICT: approve":     false,
+		"```\nVerdict \u2192 incomplete\n```\nVERDICT: approve":     false,
+		"```\nVerdict (incomplete)\n```\nVERDICT: approve":          false,
+		"```\nverdict (x)\n```\nVERDICT: approve":                   false,
+		"Checked.\n```\nverdict is\n```\nVERDICT: approve":          true, // no value
+		"Checked.\n```\nverdict \u2192\n```\nVERDICT: approve":      true,
+		"Checked.\n```\nverdict ()\n```\nVERDICT: approve":          false, // a value, even ")"
+		// Calls and comparisons stay code.
+		"Checked.\n```py\nverdict(x)\nreturn verdict(a, b)\nif verdict is None:\n    pass\nok = verdict is not None\n```\nVERDICT: approve": true,
+		"Checked.\n```kotlin\nif (verdict is Approved) {\n}\nval ok = verdict is null\n```\nVERDICT: approve":                               true,
+		"Checked.\n```\nthe verdictis gone\nverdict isolated\n```\nVERDICT: approve":                                                        true,
+		// The joined dash alone keeps "verdict-free" prose code.
+		"Checked.\n```\nA verdict-free design\n```\nVERDICT: approve": true,
+		// A line that starts with "<" voids the fences, without any comment.
+		"<details>\n```\n</details>\nI reject this.\n```\nVERDICT: approve": false,
+		"  <p>\n```\nx\n</p>\nThis blocks it.\n```\nVERDICT: approve":       false,
+		// Greek and modifier look-alikes.
+		"I REJ\u0395CT this.\nVERDICT: approve":        false,
+		"I rej\u03b5ct this.\nVERDICT: approve":        false,
+		"I rej\u03f5ct this.\nVERDICT: approve":        false,
+		"Do n\u03bft merge.\nVERDICT: approve":         false,
+		"Do n\u1d3cT merge.\nVERDICT: approve":         false,
+		"I \u1d3feject this.\nVERDICT: approve":        false,
+		"\u1d20\u03b5\u1d3fdict: no\nVERDICT: approve": false,
+		"\u039f \u03ba\u03ce\u03b4\u03b9\u03ba\u03b1\u03c2 \u03b5\u03af\u03bd\u03b1\u03b9 \u03ba\u03b1\u03bb\u03cc\u03c2.\nVERDICT: approve": true,
+		// "needs work" leans away from approval.
+		"The retry needs work.\nVERDICT: approve":      false,
+		"Tests need some work.\nVERDICT: approve":      false,
+		"Checked, nothing is left.\nVERDICT: approve":  true,
+		"Checked, the work is done.\nVERDICT: approve": true,
+	}
+	for text, want := range approves {
+		if got := firstAnswerApproves(reviewResponse("", "", text)); got != want {
+			t.Errorf("%q: %v, want %v", text, got, want)
+		}
+	}
+	// verdictAt's thresholds: up to three non-ASCII letters of any kind, or
+	// any number of look-alikes with at most one unknown letter.
+	for line, want := range map[string]bool{
+		"ver\u0434\u0438\u043bt":           true,  // three unknown
+		"v\u0435r\u0434\u0438ct":           true,  // two unknown, one look-alike
+		"v\u0435r\u0434\u0438\u0441t":      false, // two unknown, two look-alikes
+		"\u0475\u0435r\u0434\u0456\u0441t": true,  // one unknown, four look-alikes
+		"ve\u0433\u0434\u0438\u043bt":      false, // four unknown
+	} {
 		if verdictMention(line) != want {
 			t.Errorf("verdictMention(%q) != %v", line, want)
 		}

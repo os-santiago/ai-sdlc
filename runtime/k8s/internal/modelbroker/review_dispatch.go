@@ -411,11 +411,15 @@ func verdictLines(lines []string, fenced []bool) []bool {
 
 // fencedVerdictStatement reports whether a fenced, lower-cased line states a
 // verdict: anywhere in it, a verdict mention (identifier letters may follow,
-// as in "verdicts" or "verdict_text") is followed by ":", "=", a spaced "-"
-// or a dash, and a value, as in "VERDICT: approve", "Overall verdict: needs
-// work" or "Verdict - needs work". Only code-shaped forms are excluded
-// (fencedVerdictCode): the operators ":=", "==", "=>", "->", "-=" and "--", a joined "-" ("verdict-free"), and after "=" or a dash a missing
-// value, a value that is a call or a parenthesis ("check(x)",
+// as in "verdicts" or "verdict_text") is followed by ":", "=", a spaced "-",
+// a dash, an arrow, a spaced "(" or " is", and a value, as in "VERDICT:
+// approve", "Overall verdict: needs work", "Verdict - needs work", "Verdict
+// → needs work", "Verdict (needs work)" or "My verdict is: needs work".
+// Only code-shaped forms are excluded (fencedVerdictCode): the operators
+// ":=", "==", "=>", "->", "-=" and "--"; a joined "-" ("verdict-free") or
+// "(" (a call such as "verdict(x)"); a comparison after "is" ("verdict is
+// None", "if verdict is x:"); and after "=", a dash, an arrow, "(" or "is" a
+// missing value, a value that is a call or a parenthesis ("check(x)",
 // "Verdict.of(x);") or a single token closed by ";" ("verdict = x;").
 // Whatever follows a colon counts, nothing and "::" included, as it always
 // did: "Overall verdict:" may introduce a value on the next line.
@@ -440,11 +444,13 @@ func fencedVerdictStatement(line string) bool {
 
 // fencedVerdictSeparator splits what follows a fenced verdict mention into
 // decoration, separator (longest operator first) and the rest of the line.
-var fencedVerdictSeparator = regexp.MustCompile("^([\\s*_`\"']*)(:=|==|=>|->|-=|--|:|=|-|—|–)(.*)$")
+var fencedVerdictSeparator = regexp.MustCompile("^([\\s*_`\"']*)(:=|==|=>|->|-=|--|:|=|-|—|–|→|\\(|is\\b[\\s*_`]*:?)(.*)$")
 
 var (
 	fencedValueCall  = regexp.MustCompile(`^(\(|[\w.$]+\s*\()`)
 	fencedValueToken = regexp.MustCompile("^[\\w.$\"'`<>\\[\\]]+\\s*;")
+	// fencedValueIsCode is what follows "is" in a comparison, not a value.
+	fencedValueIsCode = regexp.MustCompile(`^(not\s+)?(none|null|nil|true|false|undefined)\b|[:{]$`)
 )
 
 func fencedVerdictCode(before, separator, value string) bool {
@@ -454,6 +460,18 @@ func fencedVerdictCode(before, separator, value string) bool {
 	case "-":
 		// "verdict-free" is a word, "verdict - needs work" a statement.
 		if !strings.ContainsAny(before, " \t") && !strings.HasPrefix(value, " ") && !strings.HasPrefix(value, "\t") {
+			return true
+		}
+	case "(":
+		// "verdict(x)" is a call, "Verdict (needs work)" a statement.
+		if !strings.ContainsAny(before, " \t") {
+			return true
+		}
+	}
+	if strings.HasPrefix(separator, "is") {
+		// A comparison such as "verdict is None" or "if verdict is
+		// not null:" is code.
+		if fencedValueIsCode.MatchString(strings.TrimSpace(value)) {
 			return true
 		}
 	}
@@ -532,17 +550,17 @@ var confusables = map[rune]rune{
 	'а': 'a', 'α': 'a', 'ɑ': 'a', 'ᴀ': 'a',
 	'ϲ': 'c', 'с': 'c', 'ᴄ': 'c',
 	'ԁ': 'd',
-	'е': 'e', 'ҽ': 'e', 'ᴇ': 'e',
+	'е': 'e', 'ҽ': 'e', 'ᴇ': 'e', 'ε': 'e', 'ϵ': 'e', 'Ε': 'e',
 	'ɡ': 'g',
 	'һ': 'h',
 	'і': 'i', 'ı': 'i', 'ι': 'i', 'ɪ': 'i',
 	'ј': 'j',
 	'κ': 'k', 'к': 'k', 'ᴋ': 'k',
 	'ӏ': 'l',
-	'ο': 'o', 'о': 'o', 'ᴏ': 'o',
+	'ο': 'o', 'Ο': 'o', 'ό': 'o', 'ὸ': 'o', 'о': 'o', 'ᴏ': 'o', 'ᴼ': 'o', 'ᵒ': 'o',
 	'р': 'p', 'ρ': 'p', 'ᴘ': 'p',
 	'ԛ': 'q',
-	'ʀ': 'r',
+	'ʀ': 'r', 'ᴿ': 'r', 'ʳ': 'r',
 	'ѕ': 's',
 	'т': 't', 'τ': 't', 'ᴛ': 't',
 	'υ': 'u', 'ᴜ': 'u',
@@ -662,8 +680,8 @@ var (
 	// request(ed) change(s) with any separator, changes requested, changes
 	// (are) required or needed, reject, deny/denied, block, not approve(d) and its
 	// contractions (don't, can't, won't approve), must (be) fix(ed), need(s)
-	// to be fixed, and do not / don't merge.
-	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?(required|needed)|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix|needs?[\s_\-/]+to[\s_\-/]+be[\s_\-/]+fixed|do[\s_\-/]*not[\s_\-/]*merge|don['’]t[\s_\-/]*merge`)
+	// to be fixed, need(s) (more/some) work, and do not / don't merge.
+	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?(required|needed)|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix|needs?[\s_\-/]+to[\s_\-/]+be[\s_\-/]+fixed|needs?[\s_\-/]+(more[\s_\-/]+|some[\s_\-/]+)?work|do[\s_\-/]*not[\s_\-/]*merge|don['’]t[\s_\-/]*merge`)
 	// approvalLine is a verdict line whose value is approve, with optional
 	// emphasis around the value and a trailing period.
 	approvalLine = regexp.MustCompile(`^verdict[\s*_]*[:=][\s*_` + "`" + `]*approved?[\s*_` + "`" + `.]*$`)
