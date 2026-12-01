@@ -3,6 +3,7 @@ package reviewflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -33,6 +34,10 @@ func TestIndependentQueueScheduling(t *testing.T) {
 		{"cleanup-uncertain", ControllerError{Stage: "cleanup", CleanupPending: true}, false},
 		{"stopped", ControllerError{Stage: "gateway-unavailable", CleanupPending: true}, false},
 		{"", errors.New("unclassified"), false},
+		// Only the exact stop counts: the same stage wrapped any other way
+		// could come from a step after a claim.
+		{"stopped", fmt.Errorf("later: %w", ControllerError{Stage: "gateway-unavailable"}), false},
+		{"stopped", fmt.Errorf("later: %w", ControllerError{Stage: "sandbox-runtime-class"}), false},
 	} {
 		if got := VerificationMayProceed(test.state, test.err); got != test.want {
 			t.Fatalf("state %q error %v: may proceed = %t", test.state, test.err, got)

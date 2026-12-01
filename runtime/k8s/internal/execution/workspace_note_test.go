@@ -103,6 +103,43 @@ func TestToolchainRelocatesPathsUnderTheRootForGeneration(t *testing.T) {
 	}
 }
 
+// Every manifest that installs yields a relocated command and toolchain
+// variables the executor accepts: at the largest relocated length, the
+// assignment's toolchain passes the same checks the executor applies to it.
+func TestToolchainAtTheRelocatedBoundPassesTheExecutorChecks(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	image := "registry.example/go@sha256:" + strings.Repeat("a", 64)
+	root := "/go"
+	grown := len(executor.ToolchainDirectory) - len(root)
+	command := root + "/" + strings.Repeat("b", project.MaxCommandArgBytes-len(root)-1-grown)
+	gopath := strings.Repeat(root+"/x:", 200)
+	for len(gopath)+grown*strings.Count(gopath, root) > project.MaxEnvValueBytes {
+		gopath = gopath[len(root+"/x:"):]
+	}
+	gopath = strings.TrimSuffix(gopath, ":")
+	m := project.Manifest{Version: project.ManifestVersion, Repository: "example/service", BaseBranch: "main",
+		Verification: &project.Verification{Image: image, Command: []string{command, "test"},
+			TimeoutSeconds: 60, CPU: "1", Memory: "1Gi", EphemeralStorage: "1Gi", Network: "none", Result: project.Result{ExitCode: true},
+			Repeat: 1, TestGlobs: []string{"**/*_test.go"}, Env: map[string]string{"GOPATH": gopath}},
+		Generation:  &project.Generation{Toolchain: &project.Toolchain{Root: root, Path: []string{"bin"}}},
+		Publication: project.Publication{Allow: []string{"**/*.go"}, MaxChangedFiles: 10, MaxChangedBytes: 65536, MaxFileBytes: 32768},
+		Merge:       project.Merge{RulesetID: 1, Required: []project.Check{{Context: "ci", AppID: 15368}}, StrictChecks: true, ResolveThreads: true}}
+	if _, err := project.ParseManifest(m.Canonical()); err != nil {
+		t.Fatal("boundary manifest refused", err)
+	}
+	project.SetInstalled(&m)
+	got := ToolchainFor("example/service", m.Digest())
+	if got == nil || len(got.Command[0]) != project.MaxCommandArgBytes || len(got.Env["GOPATH"]) > project.MaxEnvValueBytes ||
+		!project.ValidCommand(got.Command, got.WorkingDir) || !project.ValidEnv(got.Env) || !executor.ToolchainEnvValueAllowed(got.Env["GOPATH"]) {
+		t.Fatalf("relocated toolchain outside the executor's bounds %+v", got)
+	}
+	// One more byte of command no longer installs.
+	m.Verification.Command[0] += "b"
+	if _, err := project.ParseManifest(m.Canonical()); !errors.Is(err, project.ErrGenerationLength) {
+		t.Fatal("command beyond the relocated bound installed", err)
+	}
+}
+
 // Preparation names the verification command only in an offline assignment
 // without a toolchain; a toolchain carries the command itself.
 func TestPreparationAddsVerificationOnlyWithoutAToolchain(t *testing.T) {

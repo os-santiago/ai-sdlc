@@ -23,8 +23,9 @@ func TestChildExpiry(t *testing.T) {
 	spec := &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"m"}}}}
 	full := execution.RepairExpiry(now, 900, 0)
 	at := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
-	// 120 s of start plus 420 s for one 240 s run and the 180 s reserve.
-	room := 540 * time.Second
+	// The claim's 260 s overhead (readiness, launcher start and the capture
+	// margin) plus 420 s for one 240 s run and the 180 s reserve.
+	room := 680 * time.Second
 	for _, c := range []struct {
 		name     string
 		profile  executor.Profile

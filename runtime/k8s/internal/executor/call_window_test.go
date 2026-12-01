@@ -121,8 +121,10 @@ func TestSCCTimeBudgetEndsBeforeTheLauncherKill(t *testing.T) {
 
 // The Pod deadline and the launcher's absolute bound keep their original
 // values at the default budget and grow second for second above it, so the
-// Pod keeps 300 s beyond the lifecycle claim and the launcher keeps 380 s
-// beyond maxSeconds for preparation, ending 40 s before the Pod deadline.
+// Pod keeps 160 s beyond the lifecycle claim (maxSeconds + 260 s: readiness,
+// launcher start and capture margin, store.ClaimOverheadSeconds) and the
+// launcher keeps 380 s beyond maxSeconds for preparation, ending 40 s before
+// the Pod deadline.
 func TestExecutorBoundsGrowWithTheGenerationBudget(t *testing.T) {
 	for _, tc := range []struct{ maxSeconds, pod, process int }{
 		{45, 1020, 980}, {180, 1020, 980}, {600, 1020, 980}, {750, 1170, 1130}, {900, 1320, 1280},
@@ -133,7 +135,7 @@ func TestExecutorBoundsGrowWithTheGenerationBudget(t *testing.T) {
 		if pod != tc.pod || process != tc.process {
 			t.Fatal("bounds", tc, pod, process)
 		}
-		if tc.maxSeconds >= BaseSeconds && (pod-(p.MaxSeconds+120) != 300 || process-p.MaxSeconds != 380) || pod-process != 40 {
+		if tc.maxSeconds >= BaseSeconds && (pod-(p.MaxSeconds+260) != 160 || process-p.MaxSeconds != 380) || pod-process != 40 {
 			t.Fatal("margins", tc)
 		}
 	}

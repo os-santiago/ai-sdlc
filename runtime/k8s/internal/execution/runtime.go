@@ -161,21 +161,22 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			return "verification-dispatched", nil
 		}
 	}
+	// Cleanup and handoff above always run; only claiming new work and
+	// creating pods require the sandbox class, checked with this poll's
+	// sealed configuration and client so the verified class is the one used.
+	// An unknown class (a transient API failure) refuses the claim too; it
+	// is only named differently. The class is checked before the model
+	// gateway and its benchmark, so a missing class costs no gateway probes.
+	admission, e := client.CheckRuntimeClass(ctx, config.Placement.SandboxRuntimeClass())
+	if e != nil {
+		return sandboxState(e), podtransport.WithRuntimeClassReason(ControllerError{"sandbox-runtime-class"}, e)
+	}
 	provider, e := r.gateway()
 	if e != nil || provider.CheckGateway(ctx) != nil {
 		return "", ErrAuthority
 	}
 	if provider, e = r.benchmarked(ctx, provider, config.Profile.CallWindow()); e != nil {
 		return "model-gateway-profile-unavailable-or-unfit", ErrAuthority
-	}
-	// Cleanup and handoff above always run; only claiming new work and
-	// creating pods require the sandbox class, checked with this poll's
-	// sealed configuration and client so the verified class is the one used.
-	// An unknown class (a transient API failure) refuses the claim too; it
-	// is only named differently.
-	admission, e := client.CheckRuntimeClass(ctx, config.Placement.SandboxRuntimeClass())
-	if e != nil {
-		return sandboxState(e), podtransport.WithRuntimeClassReason(ControllerError{"sandbox-runtime-class"}, e)
 	}
 	id, e := r.Component.DB.NextExecution(ctx)
 	if e != nil || id == "" {

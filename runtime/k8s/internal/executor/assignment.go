@@ -189,6 +189,33 @@ func (p Profile) CallWindow() time.Duration {
 // were sized for. Every bound below equals its original value at or below it.
 const BaseSeconds = 600
 
+// The launcher's bounds before it starts the generation's clock: the start
+// wait for the worker's start marker (which covers the source import) and the
+// baseline. The lifecycle claim reserves both (store.ClaimLauncherSeconds).
+const (
+	StartWait     = 60 * time.Second
+	BaselineBound = 20 * time.Second
+)
+
+// CaptureSeconds is the time kept after a generation for SCC's exit, export
+// and candidate capture: the lifecycle claim's capture margin
+// (store.ClaimCaptureSeconds).
+const CaptureSeconds = 60
+
+// RepairGenerationSeconds is a repair child's generation budget at now: its
+// profile's maxSeconds, cut so that the generation ends CaptureSeconds before
+// the command expires. A child's expiry can be cut (for example by an
+// external review round's deadline), and its lifecycle claim ends no later
+// than that expiry, so without the margin export and capture would have no
+// time left. ok is false when no second of generation remains.
+func RepairGenerationSeconds(maxSeconds int, expiresAt int64, now time.Time) (int, bool) {
+	remaining := int(time.UnixMilli(expiresAt).Sub(now)/time.Second) - CaptureSeconds
+	if remaining < 1 {
+		return 0, false
+	}
+	return min(maxSeconds, remaining), true
+}
+
 // extraSeconds is the reviewed generation time above BaseSeconds (0-300).
 func (p Profile) extraSeconds() int {
 	return max(0, min(p.MaxSeconds, 900)-BaseSeconds)
@@ -213,8 +240,10 @@ func SCCSeconds(p Profile) int {
 
 // PodDeadlineSeconds is the executor Pod's activeDeadlineSeconds: the original
 // 1,020 s plus the generation seconds above 600 (at most 1,320 s at 900). The
-// Pod therefore keeps the same 300 s beyond the lifecycle claim (MaxSeconds
-// plus 120 s) at every reviewed budget, and the default workload is unchanged.
+// Pod therefore keeps the same 160 s beyond the lifecycle claim (MaxSeconds
+// plus store.ClaimOverheadSeconds, 260 s) at every reviewed budget, and the
+// default workload is unchanged. The Pod is created after the claim starts,
+// so it always outlives the claim by at least that much.
 func PodDeadlineSeconds(p Profile) int {
 	return 1020 + p.extraSeconds()
 }

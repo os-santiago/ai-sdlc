@@ -143,9 +143,20 @@ class CandidateInstallTests(unittest.TestCase):
             with self.subTest(spelled=spelled), installed(spelled), self.assertRaisesRegex(ValueError, 'pass --runtime-class kata'):
                 candidate_install.require_runtime_class(['kubectl'], None)
         for bad in ([], {'placement': []}, {'placement': {'RuntimeClass': 7}},
-                    {'placement': {'RuntimeClass': 'kata', 'runtimeClass': 'kata'}}, {'placement': {}, 'Placement': {}}):
+                    {'placement': {'RuntimeClass': 'kata', 'runtimeClass': 'kata'}}, {'placement': {}, 'Placement': {}},
+                    # Go's encoding/json folds U+017F and U+212A onto "s" and "k":
+                    # such a key is refused, never read as another field or ignored.
+                    {'placement': {'RuntimeClaſs': 'kata'}}, {'placement': {'runtimeclaſs': 'ai-sdlc-offline'}},
+                    {'placement': {'RuntimeClass': 'kata', 'RuntimeClasſ': 'gvisor'}}):
             with self.subTest(bad=bad), installed(bad), self.assertRaisesRegex(ValueError, 'malformed'):
                 candidate_install.require_runtime_class(['kubectl'], None)
+        # The fold set is exactly Go's: Kelvin sign folds to "k", other
+        # non-ASCII keys match no field (as in Go) and are left alone.
+        with self.assertRaisesRegex(ValueError, 'malformed'):
+            candidate_install._field({'\u212aind': 'x'}, 'kind', None)
+        self.assertIsNone(candidate_install._field({'RuntimeClasś': 'kata', 'İnd': 1, 'runtİmeClass': 'kata'}, 'RuntimeClass', None))
+        with installed({'placement': {'RuntimeClasś': 'kata'}}):
+            candidate_install.require_runtime_class(['kubectl'], None)
 
     def test_generation_budget_defaults_are_the_reviewed_profile(self):
         lock_path = install.LOCAL / 'images.lock.json'

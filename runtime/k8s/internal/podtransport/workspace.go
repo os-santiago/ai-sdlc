@@ -18,6 +18,13 @@ type Candidate struct {
 	exitCode int32
 }
 
+// ExportBound bounds the candidate export: the 30 s export and the
+// after-inspect keep their time (the reserve), and a quick failure of the
+// first inspect can still be retried for about 5 s instead of losing a
+// finished candidate (battery 30). It fits the lifecycle claim's capture
+// margin (store.ClaimCaptureSeconds).
+const ExportBound = 46 * time.Second
+
 func (c Candidate) Bytes() []byte         { return append([]byte(nil), c.raw...) }
 func (c Candidate) WorkerExitCode() int32 { return c.exitCode }
 
@@ -135,10 +142,7 @@ func (s *Session) ExportCandidate(ctx context.Context) (Candidate, error) {
 	if s == nil {
 		return Candidate{}, ErrTransport
 	}
-	// 46 s: the 30 s export and the after-inspect keep their time (the
-	// reserve), and a quick failure of the first inspect can still be retried
-	// for about 5 s instead of losing a finished candidate (battery 30).
-	ctx, cancel := context.WithTimeout(ctx, 46*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, ExportBound)
 	defer cancel()
 	before, err := s.inspect(withReadReserve(ctx, 30*time.Second+readAttemptBound), true)
 	if err != nil {

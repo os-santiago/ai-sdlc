@@ -282,11 +282,11 @@ The worker then runs with:
   allowlisted for `run_shell`. Each `:`-separated entry at or under `root`
   is relocated to the copy (for example `GOROOT=/usr/local/go` becomes
   `/toolchain/root`); a value that names `root` in any other way (for example
-  inside a flag) is refused at installation. Other variables stay
-  verification-only;
+  inside a flag) is refused at installation, and so is a value longer than
+  1,024 bytes after relocation. Other variables stay verification-only;
 - the test command with an absolute executable under `root` (for example
   `/usr/local/go/bin/go`) relocated the same way, in the command and the
-  prompt. A relative command such as `go test ./...` is unchanged, and the
+  prompt; it too must stay within 1,024 bytes after relocation. A relative command such as `go test ./...` is unchanged, and the
   verifier always runs the manifest's own command and environment;
 - 512 MiB more memory (a 1,280 MiB limit) and a 3,072 MiB ephemeral-storage
   limit, which covers the three disk volumes (1,280 + 1,024 + 128 MiB) and
@@ -348,6 +348,29 @@ digest, which the installation policy binds. The installer refuses a
 different manifest for an installed policy, so changing the toolchain of an
 installed repository requires a reinstall. A new `verification.image` digest
 also changes the generator's toolchain.
+
+#### Upgrading an installation with a toolchain
+
+The runtime re-parses the installed manifest with the current rules every
+time it loads it, so a rule added after installation also applies to an
+installed manifest. Two rules refuse toolchain values that earlier releases
+installed:
+
+- A toolchain variable that names `root` other than as a whole
+  `:`-separated entry cannot be relocated to the copy. Examples:
+  `GOFLAGS=-toolexec=/usr/local/go/x`, `CGO_CFLAGS=-I/usr/local/go/include`,
+  a quoted path, a `;`-separated part or a `file://` URL (added with the
+  relocation, #773).
+- A toolchain variable, or an absolute test command, longer than 1,024 bytes
+  once its entries under `root` are relocated to `/toolchain/root`. A short
+  `root` such as `/go` grows by 12 bytes in every entry. Earlier releases
+  installed such a manifest, and the executor then refused every assignment
+  (#776).
+
+No known installation has either. If one does, the upgraded runtime stops
+loading its manifest, and a reinstall names the error. Remove or shorten the
+value in `verification.env` (or use a relative command) and reinstall with the
+corrected manifest, as for any other [toolchain change](#rotation).
 
 ## 2. Install
 

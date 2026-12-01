@@ -24,7 +24,7 @@ tools on a tool-enabled installation keeps the one-call floor.
 The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.
 The child then runs in its own window: a full generation lifetime from the
-derivation (`execution.RepairExpiry`, 25 minutes for a 900 s generation, at most
+derivation (`execution.RepairExpiry`, 27 minutes 20 seconds for a 900 s generation, at most
 55 minutes), like an external review repair child. Earlier the child inherited
 what was left of the first attempt's pod claim, which a 900 s generation,
 its verification and its review had mostly spent: on 2026-11-30 a child was

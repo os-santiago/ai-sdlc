@@ -480,3 +480,56 @@ func TestInvalidAnalysisSectionsAreRefused(t *testing.T) {
 		t.Fatal("refused the longest single command", err)
 	}
 }
+
+// A short root grows to ToolchainDirectory in every relocated entry; the
+// executor rechecks the relocated command and variables against the same
+// bounds, so validation refuses at installation what every assignment would
+// otherwise fail on.
+func TestGenerationToolchainBoundsTheRelocatedLength(t *testing.T) {
+	root := "/go"
+	growth := len(ToolchainDirectory) - len(root)
+	entry := root + "/bin"
+	list := func(n int) string { return strings.TrimSuffix(strings.Repeat(entry+":", n), ":") }
+	// The largest list whose relocated form still fits, and one more entry.
+	n := (MaxEnvValueBytes + 1) / (len(entry) + growth + 1)
+	m := generic()
+	m.Generation = &Generation{Toolchain: &Toolchain{Root: root, Path: []string{"bin"}}}
+	v := *m.Verification
+	m.Verification = &v
+	v.Env = map[string]string{"GOPATH": list(n)}
+	if len(v.Env["GOPATH"]) > MaxEnvValueBytes {
+		t.Fatal("fixture")
+	}
+	if _, err := ParseManifest(m.Canonical()); err != nil {
+		t.Fatal("relocated value within the bound refused", err)
+	}
+	v.Env = map[string]string{"GOPATH": list(n + 1)}
+	if len(v.Env["GOPATH"]) > MaxEnvValueBytes {
+		t.Fatal("fixture: the original value must fit", len(v.Env["GOPATH"]))
+	}
+	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrGenerationLength) || !errors.Is(err, ErrManifest) {
+		t.Fatal("relocated value beyond the bound accepted", err)
+	}
+	// Verification-only variables are never relocated or refused for it.
+	v.Env = map[string]string{"SOMETHING": list(n + 1)}
+	if _, err := ParseManifest(m.Canonical()); err != nil {
+		t.Fatal(err)
+	}
+	// An absolute command under the root grows the same way.
+	v.Env = nil
+	command := root + "/" + strings.Repeat("b", MaxCommandArgBytes-len(root)-1)
+	v.Command = []string{command, "test"}
+	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrGenerationLength) {
+		t.Fatal("relocated command beyond the bound accepted", err)
+	}
+	v.Command = []string{command[:len(command)-growth], "test"}
+	if _, err := ParseManifest(m.Canonical()); err != nil {
+		t.Fatal("relocated command within the bound refused", err)
+	}
+	// Without generation.toolchain nothing is relocated.
+	m.Generation = nil
+	v.Command = []string{command, "test"}
+	if _, err := ParseManifest(m.Canonical()); err != nil {
+		t.Fatal(err)
+	}
+}

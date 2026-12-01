@@ -162,6 +162,10 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 			}
 		}
 	}()
+	// The claim reserves the readiness budget from its own start, so the
+	// readiness wait below counts the time the reservation and the config
+	// and pod effects take. This instant precedes the reservation.
+	claimed := controllerNow()
 	l, err = OpenLifecycle(ctx, db, load, prepared)
 	if err != nil {
 		return record, ControllerError{stage}
@@ -190,7 +194,9 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 		return record, ControllerError{stage}
 	}
 	stage = "readiness"
-	session, err := resources.WaitRunning(ctx, podUID)
+	readyCtx, stopReady := context.WithDeadline(ctx, readinessDeadline(claimed, resources.ReadinessBudget()))
+	session, err := resources.WaitRunning(readyCtx, podUID)
+	stopReady()
 	if err != nil {
 		// A refused toolchain copy is named, for example
 		// readiness-toolchain-dynamic for a dynamically linked toolchain.
@@ -436,4 +442,16 @@ func pauseDrive(ctx context.Context) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+// controllerNow is the controller's clock; tests replace it.
+var controllerNow = time.Now
+
+// readinessDeadline ends the Pod's readiness wait the readiness budget after
+// the lifecycle claim was opened, not after the Pod was created: the claim
+// reserves exactly that budget (store.ClaimReadinessSeconds, plus a
+// toolchain's start), so the time the reservation, the config and the pod
+// effects took is deducted and the capture margin stays whole.
+func readinessDeadline(claimed time.Time, budget time.Duration) time.Time {
+	return claimed.Add(budget)
 }

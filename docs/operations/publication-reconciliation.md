@@ -48,13 +48,22 @@ journaled before the POST. Otherwise the outcome is `unplanned`.
 
 For a tree or a commit it first rebuilds the plan as the controller did: the
 candidate delta applied to the pinned source, under the manifest bound by the
-policy that authorized the command (`PrepareTree` with that policy's
-`ProjectSHA256`). The installed policy's revision must equal the command's
-`authorityRevision`. If no policy can be read, the outcome is `unavailable`. If
-another policy is now installed, the outcome is `unplanned`, because the
-authorizing manifest can no longer be bound. The rebuilt plan's digest must
-equal the claim's plan digest. That digest binds the plan's recorded commit
-identity, so a reconfigured identity cannot change what is observed.
+installed policy (`PrepareTree` with that policy's `ProjectSHA256`). The
+rebuild binds only the inputs that determine the plan, not the whole policy
+revision. An unrelated policy edit made after the claim, such as setting a
+freeze during an incident, does not leave a tree or commit effect stranded.
+This rebuild only names what to observe; it authorizes no write.
+
+A manifest change that alters any planned byte, or no longer allows the
+change, is refused. If no policy can be read, the outcome is
+`unavailable`. If the installed policy names another repository, or binds a
+manifest that is not the one installed, the outcome is `unplanned`. Otherwise
+the rebuilt plan's digest must equal the claim's plan digest. That digest binds
+the whole plan: the tree entries, the branch, the commit message and the
+recorded commit identity. Such a change therefore gives `unplanned`, and a reconfigured
+identity cannot change what is observed. The original `ProjectSHA256` is not
+journaled, so a manifest edit that leaves every planned byte unchanged is
+accepted: the observed effect is still exactly the journaled request.
 
 | Effect | Planned from | Planned identity |
 | --- | --- | --- |
