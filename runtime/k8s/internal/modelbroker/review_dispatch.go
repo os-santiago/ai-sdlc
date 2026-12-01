@@ -328,18 +328,25 @@ func firstAnswerApproves(raw []byte) bool {
 	if json.Unmarshal(raw, &answer) != nil || len(answer.Choices) != 1 || answer.Choices[0].Message.Content == nil {
 		return false
 	}
-	text := strings.ToLower(*answer.Choices[0].Message.Content)
+	original := *answer.Choices[0].Message.Content
+	text := strings.ToLower(original)
 	// Strikethrough can span lines, so any ~~ refuses.
 	if strings.Contains(text, "~~") {
 		return false
 	}
-	lines := strings.Split(text, "\n")
+	// Lower-casing keeps every line (and maps some non-ASCII letters, such
+	// as U+0130 or the Kelvin sign, to ASCII), so non-ASCII letters are
+	// checked on the original line.
+	lines, originals := strings.Split(text, "\n"), strings.Split(original, "\n")
+	if len(lines) != len(originals) {
+		return false
+	}
 	verdicts := 0
-	for _, line := range lines {
+	for i, line := range lines {
 		if !verdictLike(line) {
 			continue
 		}
-		if verdicts++; verdicts > 1 || hasNonASCIILetter(line) {
+		if verdicts++; verdicts > 1 || hasNonASCIILetter(originals[i]) {
 			return false
 		}
 	}
@@ -396,9 +403,10 @@ func hasNonASCIILetter(line string) bool {
 // block opens with a line of at most three spaces of indentation and three or
 // more backticks, followed by an info string without backticks, and closes
 // with a line of at most three spaces and at least as many backticks and
-// nothing else. Fence lines themselves, an unclosed block, an indented or
-// quoted fence, and a block holding a verdict-like line are kept: the scan
-// stays strict wherever the code is not unambiguously quoted code.
+// nothing else. Fence lines themselves, an unclosed block and an indented or
+// quoted fence are kept, and when any block holds a verdict-like line nothing
+// is skipped: the scan stays strict wherever the code is not unambiguously
+// quoted code apart from the verdict.
 func proseOutsideCodeFences(lines []string) string {
 	kept := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
@@ -420,7 +428,9 @@ func proseOutsideCodeFences(lines []string) string {
 			return strings.Join(append(kept, lines[i+1:]...), "\n")
 		}
 		if verdict {
-			kept = append(kept, lines[i+1:end]...)
+			// A fenced verdict: no block is skipped, so negative code in
+			// another block still counts.
+			return strings.Join(lines, "\n")
 		}
 		kept = append(kept, lines[end])
 		i = end

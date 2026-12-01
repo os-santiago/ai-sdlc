@@ -117,6 +117,8 @@ func TestFirstAnswerApprovesRefusesSecondVerdictsAndNegations(t *testing.T) {
 		"ver\u200bdict: r\u0435quest_changes\nVERDICT: approve":             false,
 		"\uff56\uff45\uff52\uff44\uff49\uff43\uff54: no\nVERDICT: approve":  false,
 		"Checked.\nVERDICT: \u0430pprove":                                   false,
+		"Checked.\nVERD\u0130CT: approve":                                   false,
+		"Checked.\n```\nVERD\u0130CT: approve\n```":                         false,
 		"Checked.\nVERDICT: approve\u0301":                                  false,
 		"I don't approve of the naming.\nVERDICT: approve":                  false,
 		"I can\u2019t approve the retry loop yet.\nVERDICT: approve":        false,
@@ -163,6 +165,8 @@ func TestFirstAnswerApprovesIgnoresNegativesOnlyInProperFences(t *testing.T) {
 		"Checked.\n\t```\n" + code + "\n\t```\nVERDICT: approve":                        false,
 		"Checked.\n> ```\n> " + code + "\n> ```\nVERDICT: approve":                      false, // quoted fence
 		"Checked.\n```reject\nx\n```\nVERDICT: approve":                                 false, // the fence line itself is scanned
+		"Changes needed.\n```\nreject\n```\n```\nVERDICT: approve\n```":                 false, // a fenced verdict skips no block
+		"Checked.\n```java\n" + code + "\n```\n```\nVERDICT: approve\n```":              false,
 		"```\nI reject this.\nVERDICT: approve\n```":                                    false, // a block with the verdict is scanned
 		"This blocks the release.\n```java\nx\n```\nVERDICT: approve":                   false, // prose outside the block
 		"Checked.\n```java\n" + code + "\n```\nI won't approve this.\nVERDICT: approve": false,
@@ -173,10 +177,10 @@ func TestFirstAnswerApprovesIgnoresNegativesOnlyInProperFences(t *testing.T) {
 			t.Errorf("%q: %v, want %v", text, got, want)
 		}
 	}
-	// A block holding a verdict-like line is scanned whole, so its closing
-	// fence never opens a block that would hide the prose after it.
-	lines := strings.Split("```\nverdict: x\n```\ni reject this.\n```\ncode\n```", "\n")
-	if got := proseOutsideCodeFences(lines); !strings.Contains(got, "i reject this.") || strings.Contains(got, "code") {
+	// When a block holds a verdict-like line nothing is skipped, so no
+	// closing fence can open a block that would hide the prose after it.
+	text := "```\nverdict: x\n```\ni reject this.\n```\ncode\n```"
+	if got := proseOutsideCodeFences(strings.Split(text, "\n")); got != text {
 		t.Errorf("fence pairing: %q", got)
 	}
 }

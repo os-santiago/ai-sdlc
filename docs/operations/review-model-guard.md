@@ -122,8 +122,9 @@ default), the broker re-asks such a turn once:
   possibly replaced by a non-ASCII letter (a homoglyph such as Cyrillic `е`,
   or a full-width letter) and invisible format characters or combining
   marks ignored; a second such line, or any non-ASCII letter on the verdict
-  line, refuses. The non-ASCII rule is defence in depth: the approval
-  pattern itself only matches ASCII. A prose line such as `My verdict
+  line, refuses. The non-ASCII rule reads the line before lower-casing,
+  which maps some letters to ASCII (`İ` to `i`, the Kelvin sign to `k`), so
+  `VERDİCT: approve` refuses. A prose line such as `My verdict
   follows.` therefore also refuses the approval, and so does non-Latin text
   that resembles the word; both only leave `request_changes` to the re-ask.
   After any other refused
@@ -138,8 +139,9 @@ default), the broker re-asks such a turn once:
   info string without backticks, and a closing line with at most three
   spaces, at least as many backticks and nothing else. Everything else stays
   strict: the fence lines themselves, an unclosed block (everything after it
-  is scanned), indented, tab-indented or quoted (`>`) fences, inline
-  code, and a block that holds a verdict-like line. The verdict-line,
+  is scanned), indented, tab-indented or quoted (`>`) fences and inline
+  code; and when any block holds a verdict-like line no block is skipped,
+  so a fenced verdict never hides negative code in another block. The verdict-line,
   strikethrough and last-line rules still read the whole text. Why: Quarkus
   reviews quote code such as `@Blocking`, `BlockingQueue`, `reject()` or
   `"access denied"`, which matched the scan and made the re-ask of a
