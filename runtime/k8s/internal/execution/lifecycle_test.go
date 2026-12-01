@@ -54,7 +54,7 @@ func (f *lifecycleFixture) open(t *testing.T) *Lifecycle {
 func TestLifecycleTransfersClaimOnceAndRevokesOldOwner(t *testing.T) {
 	f := newLifecycleFixture(t)
 	l := f.open(t)
-	if l.durable.Claim.Token == f.claim.Token || !l.durable.Claim.Until.After(f.claim.Until) || l.durable.Claim.Until.After(time.Now().Add(150*time.Second)) {
+	if l.durable.Claim.Token == f.claim.Token || !l.durable.Claim.Until.After(f.claim.Until) || l.durable.Claim.Until.After(time.Now().Add(time.Duration(l.durable.Binding.MaxSeconds+store.ClaimOverheadSeconds+1)*time.Second)) {
 		t.Fatal("unbounded or unrotated claim transfer")
 	}
 	if _, err := f.db.ReadClaimedExecution(context.Background(), f.claim); err == nil {
