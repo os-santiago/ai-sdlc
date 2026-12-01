@@ -28,8 +28,10 @@ type Toolchain struct {
 const (
 	// ToolchainMount is where the worker mounts the toolchain volume
 	// read-only; the copy is the directory ToolchainDirectory inside it.
-	ToolchainMount     = "/toolchain"
-	ToolchainDirectory = ToolchainMount + "/root"
+	ToolchainMount = "/toolchain"
+	// ToolchainDirectory is project.ToolchainDirectory, the destination
+	// manifest validation relocates (and bounds) the toolchain inputs to.
+	ToolchainDirectory = project.ToolchainDirectory
 	// ScratchDirectory is the worker's disk-backed scratch volume: TMPDIR
 	// and the build cache, outside the workspace.
 	ScratchDirectory = "/scratch"

@@ -67,7 +67,7 @@ def verify(kubectl, worker, mailbox, binary, source_sha, scenario="success", ver
             result = subprocess.run([str(Path(binary).resolve()), '-test.run', test, '-test.v'],
                 env=child_env, capture_output=True, timeout=420 if verification else 210)
             if scenario == 'crash-after-model-start' and result.returncode == 91:
-                result = subprocess.run([str(Path(binary).resolve()), '-test.run', '^TestRealCandidateRecoveryFixture$', '-test.v'], env=child_env, capture_output=True, timeout=210)
+                result = subprocess.run([str(Path(binary).resolve()), '-test.run', '^TestRealCandidateRecoveryFixture$', '-test.v'], env=child_env, capture_output=True, timeout=360)
             if result.returncode:
                 raise ValueError('Candidate runtime fixture failed: ' + (result.stdout + result.stderr)[-4096:].decode(errors='replace'))
             result = json.loads(report.read_bytes())

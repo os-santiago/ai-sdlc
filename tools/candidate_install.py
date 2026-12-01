@@ -8,7 +8,7 @@ import secrets
 
 # Generation budget bounds selectable at installation. The defaults are the
 # reviewed profile; the maxima stay within the runtime's own limits (32 steps,
-# 900 s) and the lifecycle's 1,020 s ceiling (maxSeconds + 120 s).
+# 900 s) and the lifecycle's 1,160 s ceiling (maxSeconds + 260 s).
 DEFAULT_GENERATION_SECONDS, MIN_GENERATION_SECONDS, MAX_GENERATION_SECONDS = 600, 600, 900
 DEFAULT_GENERATION_STEPS, MIN_GENERATION_STEPS, MAX_GENERATION_STEPS = 24, 24, 32
 # Requested output tokens per model answer (the profile's maxTokens). The
@@ -168,9 +168,26 @@ def installed_execution_config(kubectl):
     return config
 
 
+# Go's encoding/json folds these non-ASCII runes onto ASCII letters when it
+# matches a field name (U+017F LONG S to "s", U+212A KELVIN SIGN to "k"); no
+# other rune folds onto ASCII.
+_JSON_FOLD = str.maketrans({'\u017f': 's', '\u212a': 'k'})
+
+
 def _field(document, name, default):
-    """A field matched case-insensitively; more than one spelling is malformed."""
-    values = [value for key, value in document.items() if key.lower() == name.lower()]
+    """A field matched case-insensitively, as Go's encoding/json matches it;
+    more than one spelling, or a non-ASCII spelling that folds to the name, is
+    malformed."""
+    values = []
+    for key, value in document.items():
+        folded = key.translate(_JSON_FOLD).lower()
+        if folded != name.lower() and key.lower() != name.lower():
+            continue
+        # The chart and this guard must read exactly the key the runtime
+        # decodes; a non-ASCII spelling is refused rather than interpreted.
+        if not key.isascii():
+            raise ValueError('Installed execution configuration is malformed; preserve it for review')
+        values.append(value)
     if len(values) > 1:
         raise ValueError('Installed execution configuration is malformed; preserve it for review')
     return values[0] if values else default

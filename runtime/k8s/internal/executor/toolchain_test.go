@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -431,5 +432,13 @@ func TestToolchainExecutorQuotaGrowsByTheToolchainAdditions(t *testing.T) {
 		if quota.Cmp(need) < 0 {
 			t.Fatal("quota does not fit four toolchain pods", key)
 		}
+	}
+}
+
+// The manifest relocates and bounds the toolchain inputs for the directory
+// the worker mounts the copy at.
+func TestToolchainDirectoryIsTheManifestRelocationTarget(t *testing.T) {
+	if mounted := ToolchainMount + "/root"; mounted != project.ToolchainDirectory {
+		t.Fatal("toolchain copy and manifest relocation disagree", mounted, project.ToolchainDirectory)
 	}
 }

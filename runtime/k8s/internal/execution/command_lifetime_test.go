@@ -6,24 +6,28 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
-// The default generation budget keeps the original 20-minute command; a
-// larger reviewed budget extends it second for second, bounded at 900 s.
+// The default generation budget gets 22 minutes 20 seconds: the original
+// 20-minute command plus the lifecycle claim's launcher and capture margins
+// (140 s). A larger reviewed budget extends it second for second, bounded at
+// 900 s.
 func TestCommandLifetimeKeepsHandoffRoomForLongerGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		seconds int
 		want    time.Duration
-	}{{1, 20 * time.Minute}, {180, 20 * time.Minute}, {600, 20 * time.Minute}, {750, 22*time.Minute + 30*time.Second}, {900, 25 * time.Minute}, {5000, 25 * time.Minute}} {
+	}{{1, 22*time.Minute + 20*time.Second}, {180, 22*time.Minute + 20*time.Second}, {600, 22*time.Minute + 20*time.Second},
+		{750, 24*time.Minute + 50*time.Second}, {900, 27*time.Minute + 20*time.Second}, {5000, 27*time.Minute + 20*time.Second}} {
 		got := CommandLifetime(tc.seconds, 0)
 		if got != tc.want {
 			t.Fatal("lifetime", tc.seconds, got)
 		}
 		// Queueing, preparation and handoff keep at least the original 480 s
-		// beyond the lifecycle claim (maxSeconds + 120 s, at most 1,020 s).
-		if claim := time.Duration(min(tc.seconds, 900)+120) * time.Second; got-claim < 480*time.Second {
+		// beyond the lifecycle claim (maxSeconds + 260 s, at most 1,160 s).
+		if claim := time.Duration(min(tc.seconds, 900)+store.ClaimOverheadSeconds) * time.Second; got-claim < 480*time.Second {
 			t.Fatal("handoff room", tc.seconds, got-claim)
 		}
 		if got > time.Hour {
@@ -33,7 +37,7 @@ func TestCommandLifetimeKeepsHandoffRoomForLongerGeneration(t *testing.T) {
 }
 
 // A generation toolchain extends the lifecycle claim by its start
-// (maxSeconds + 120 s + 180 s); the command grows by exactly as much, so the
+// (maxSeconds + 260 s + 180 s); the command grows by exactly as much, so the
 // handoff keeps 480 s, and the longest command stays under the one-hour
 // bound of every command verifier (execution, repair and assignment).
 func TestCommandLifetimeCoversTheToolchainStart(t *testing.T) {
@@ -41,21 +45,45 @@ func TestCommandLifetimeCoversTheToolchainStart(t *testing.T) {
 		seconds, start int
 		want           time.Duration
 	}{
-		{600, 0, 20 * time.Minute},
-		{600, executor.ToolchainStartSeconds, 23 * time.Minute},
-		{900, 0, 25 * time.Minute},
-		{900, executor.ToolchainStartSeconds, 28 * time.Minute},
-		{900, store.MaxStartSeconds + 600, 30 * time.Minute},
-		{600, -5, 20 * time.Minute},
+		{600, 0, 22*time.Minute + 20*time.Second},
+		{600, executor.ToolchainStartSeconds, 25*time.Minute + 20*time.Second},
+		{900, 0, 27*time.Minute + 20*time.Second},
+		{900, executor.ToolchainStartSeconds, 30*time.Minute + 20*time.Second},
+		{900, store.MaxStartSeconds + 600, 32*time.Minute + 20*time.Second},
+		{600, -5, 22*time.Minute + 20*time.Second},
 	} {
 		got := CommandLifetime(tc.seconds, tc.start)
 		if got != tc.want {
 			t.Fatal("lifetime", tc.seconds, tc.start, got)
 		}
 		start := max(0, min(tc.start, store.MaxStartSeconds))
-		claim := time.Duration(min(tc.seconds, 900)+120+start) * time.Second
+		claim := time.Duration(min(tc.seconds, 900)+store.ClaimOverheadSeconds+start) * time.Second
 		if got-claim != 480*time.Second || got > time.Hour {
 			t.Fatal("handoff room or verifier bound", tc.seconds, tc.start, got-claim)
+		}
+	}
+}
+
+// The worst case the claim must cover: a Pod that uses its whole readiness
+// budget, the launcher's whole start wait and baseline and the whole
+// generation budget still leaves an explicit capture margin before the claim
+// ends (#775).
+func TestLifecycleClaimKeepsACaptureMarginInTheWorstCase(t *testing.T) {
+	if store.ClaimOverheadSeconds != 260 || time.Duration(store.ClaimCaptureSeconds)*time.Second < podtransport.ExportBound+10*time.Second {
+		t.Fatal("claim overhead", store.ClaimOverheadSeconds, store.ClaimCaptureSeconds)
+	}
+	for _, seconds := range []int{180, 600, 750, 900} {
+		for _, start := range []int{0, executor.ToolchainStartSeconds} {
+			claim := seconds + store.ClaimOverheadSeconds + start
+			worst := store.ClaimReadinessSeconds + start + store.ClaimLauncherSeconds + seconds
+			if claim-worst != store.ClaimCaptureSeconds {
+				t.Fatal("capture margin", seconds, start, claim-worst)
+			}
+			p := executor.Profile{Version: executor.ProfileVersion, MaxSeconds: seconds}
+			// The Pod outlives the claim, and the command outlives it by the handoff.
+			if executor.PodDeadlineSeconds(p)+start-claim < 160 || int(CommandLifetime(seconds, start)/time.Second)-claim < HandoffSeconds {
+				t.Fatal("pod or command inside the claim", seconds, start)
+			}
 		}
 	}
 }

@@ -275,6 +275,21 @@ func namesRoot(root, s string) bool {
 // /scratch, the generator's writable volumes.
 var ErrGenerationEnv = fmt.Errorf("%w: a verification.env variable passed to generation.toolchain (GO*, CGO_*, CARGO_*, RUST*) names /workspaces or /scratch, uses a non-canonical path, or names the toolchain root other than as a whole ':'-separated path entry", ErrManifest)
 
+// ToolchainDirectory is where the generation worker mounts its copy of
+// Toolchain.Root (executor.ToolchainDirectory). An absolute command and every
+// toolchain variable entry under Root are relocated there.
+const ToolchainDirectory = "/toolchain/root"
+
+// MaxCommandArgBytes bounds one Verification.Command argument.
+const MaxCommandArgBytes = 1024
+
+// ErrGenerationLength refuses a manifest whose verification command or
+// toolchain variable outgrows its bound once relocated to the worker's copy:
+// a short root such as /go grows to /toolchain/root in every entry, and the
+// executor rechecks the relocated values, so it would refuse every
+// assignment while the manifest itself installed.
+var ErrGenerationLength = fmt.Errorf("%w: the verification command or a verification.env variable passed to generation.toolchain exceeds its bound (%d bytes) once the toolchain root is relocated to %s", ErrManifest, MaxEnvValueBytes, ToolchainDirectory)
+
 // underRoot reports whether p is root or a path below it.
 func underRoot(root, p string) bool {
 	return p == root || strings.HasPrefix(p, root+"/")
@@ -333,7 +348,7 @@ func ValidCommand(command []string, workingDir string) bool {
 		return false
 	}
 	for _, arg := range command {
-		if arg == "" || len(arg) > 1024 || strings.IndexFunc(arg, hiddenRune) >= 0 {
+		if arg == "" || len(arg) > MaxCommandArgBytes || strings.IndexFunc(arg, hiddenRune) >= 0 {
 			return false
 		}
 	}
@@ -481,6 +496,9 @@ func ParseManifest(raw []byte) (Manifest, error) {
 		if errors.Is(err, ErrGenerationEnv) {
 			return Manifest{}, ErrGenerationEnv
 		}
+		if errors.Is(err, ErrGenerationLength) {
+			return Manifest{}, ErrGenerationLength
+		}
 		if errors.Is(err, ErrServiceBudget) {
 			return Manifest{}, ErrServiceBudget
 		}
@@ -572,13 +590,22 @@ func (m Manifest) Validate() error {
 		return ErrManifest
 	}
 	if m.Generation != nil {
+		root := m.Generation.Toolchain.Root
 		for name, value := range m.Verification.Env {
 			if !GenerationEnvName(name) {
 				continue
 			}
-			if _, ok := RelocateToolchainValue(m.Generation.Toolchain.Root, "/", value); !GenerationEnvValue(value) || !ok {
+			relocated, ok := RelocateToolchainValue(root, ToolchainDirectory, value)
+			if !GenerationEnvValue(value) || !ok || !GenerationEnvValue(relocated) {
 				return ErrGenerationEnv
 			}
+			// The executor rechecks the relocated value against the same bound.
+			if len(relocated) > MaxEnvValueBytes {
+				return ErrGenerationLength
+			}
+		}
+		if len(RelocateToolchainPath(root, ToolchainDirectory, m.Verification.Command[0])) > MaxCommandArgBytes {
+			return ErrGenerationLength
 		}
 	}
 	if m.Tekton != nil && m.Tekton.validate(m) != nil {

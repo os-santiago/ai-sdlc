@@ -209,6 +209,15 @@ func (r *Resources) CreatePodObserved(ctx context.Context, configUID string) (st
 // assignment's expiry.
 const StartBudget = 120 * time.Second
 
+// ReadinessBudget is the start budget WaitRunning allows this Pod: StartBudget,
+// plus the toolchain start for a Pod with the compiled init sequence.
+func (r *Resources) ReadinessBudget() time.Duration {
+	if r == nil {
+		return 0
+	}
+	return startBudget(r.pod)
+}
+
 // WaitRunning polls only the compiled Pod name and exact returned UID. Pending
 // scheduling is bounded; mutations, replacement and terminal states fail.
 func (r *Resources) WaitRunning(ctx context.Context, uid string) (*Session, error) {

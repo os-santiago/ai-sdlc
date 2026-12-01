@@ -228,7 +228,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 1
 	}
 	start := Start{"ai-sdlc.executor-start/v1", strings.TrimSpace(string(uid)), assignmentDigest, a.TreeSHA256}
-	waitCtx, stopWait := context.WithTimeout(ctx, 60*time.Second)
+	waitCtx, stopWait := context.WithTimeout(ctx, StartWait)
 	err = WaitStart(waitCtx, WorkspaceDirectory, start)
 	stopWait()
 	if err != nil {
@@ -249,7 +249,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return 1
 		}
 	}
-	baselineCtx, stopBaseline := context.WithTimeout(ctx, 20*time.Second)
+	baselineCtx, stopBaseline := context.WithTimeout(ctx, BaselineBound)
 	if p.Version != ReviewProfileVersion {
 		err = InitializeBaseline(baselineCtx, WorkspaceDirectory, "/opt/ai-sdlc/empty-git-template")
 	}
@@ -263,11 +263,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		}
 		// Tool steps and model calls are independent. The durable derived ledger
 		// enforces RemainingCalls; do not reduce the original SCC tool ceiling.
-		remaining := int(time.Until(time.UnixMilli(a.ExpiresAt)).Seconds())
-		if remaining < 1 {
+		// The generation ends CaptureSeconds before the command expires, so
+		// a child whose expiry was cut still has time to export.
+		seconds, ok := RepairGenerationSeconds(p.MaxSeconds, a.ExpiresAt, time.Now())
+		if !ok {
 			return 1
 		}
-		p.MaxSeconds = min(p.MaxSeconds, remaining)
+		p.MaxSeconds = seconds
 	}
 	// After the repair cut: the tool guidance counts the runs that fit p.
 	prompt := stateDirectory + "/run/prompt.md"

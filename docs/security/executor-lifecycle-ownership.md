@@ -17,16 +17,22 @@ digest/length and resource names to one durable lifecycle.
 One PostgreSQL transaction locks the preparation claim, checks actual database
 time after the lock, rotates its token and creates the unique lifecycle row.
 The new deadline is the earlier of the signed request expiry and database time
-plus the reviewed profile's `maxSeconds` plus a fixed 120-second setup/collection
-allowance: 720 seconds by default, at most 1,020 seconds at the 900-second
-maximum. The executor Pod's `activeDeadlineSeconds` (1,020 seconds by default)
+plus the reviewed profile's `maxSeconds` plus a fixed 260-second allowance
+(`store.ClaimOverheadSeconds`): the executor Pod's 120-second readiness
+budget, the launcher's 60-second start wait and 20-second baseline before the
+generation's clock starts, and an explicit 60-second margin for export and
+candidate capture after it ends. That is 860 seconds by default and at most
+1,160 seconds at the 900-second maximum, so a Pod that uses its whole
+readiness budget and then its whole generation budget still keeps the capture
+margin. The executor Pod's `activeDeadlineSeconds` (1,020 seconds by default)
 and the launcher's absolute bound (980 seconds) grow by the profile seconds
-above 600, to 1,320 and 1,280 seconds at 900. The Pod therefore still outlives
-the claim by 300 seconds and the launcher keeps 380 seconds beyond `maxSeconds`
-for its start wait, baseline and verification; neither extends the claim. The
-signed request lives 20 minutes for the default profile, plus the profile
-seconds above 600 (25 minutes at 900), so queueing, preparation and the
-verification handoff keep 480 seconds beyond the claim at any reviewed budget. A unique request reservation prevents renewal;
+above 600, to 1,320 and 1,280 seconds at 900. The Pod, created after the claim
+starts, therefore still outlives the claim by 160 seconds, and the launcher
+keeps 380 seconds beyond `maxSeconds` for its start wait, baseline and
+verification; neither extends the claim. The signed request lives 22 minutes
+20 seconds for the default profile, plus the profile seconds above 600
+(27 minutes 20 seconds at 900), so queueing, preparation and the verification
+handoff keep 480 seconds beyond the claim at any reviewed budget. A unique request reservation prevents renewal;
 transaction rollback restores the original claim on conflicts.
 
 The old preparation token cannot read, stop or extend the new owner's claim.
