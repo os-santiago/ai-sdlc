@@ -1,0 +1,313 @@
+// Factory view of the flow console: the autonomous flow seen as a factory
+// (yield, failures by origin and cause, workstations, bottleneck, delivered
+// lots and andon incidents). Every figure comes from /api/factory
+// (ai-sdlc.flow-factory/v1), computed by the server from the retained
+// events; the page only formats it. All values are inserted with
+// textContent or SVG text nodes, never as HTML.
+//
+// The pure helpers at the top are shared with the node unit test
+// (scripts/flow-console-factory.test.js).
+(function (root) {
+  'use strict';
+
+  const STATIONS = ['intake', 'admission', 'generation', 'verification', 'review', 'publication', 'external-review', 'repair', 'merge'];
+
+  // A fraction in [0, 1] as a whole percent, or a dash when undefined.
+  function pct(rate) {
+    return rate === null || rate === undefined || !isFinite(rate) ? '–' : Math.round(rate * 100) + '%';
+  }
+  // "verification-refused" -> "Verification refused"; the review's refusal
+  // is a request for changes.
+  function categoryLabel(category, t) {
+    if (category === 'delivered' || category === 'in-progress' || category === 'quarantined' || category === 'unclassified' || category === 'review-refused') {
+      return t('fx.cat.' + category);
+    }
+    const m = /^(.*)-(refused|stopped)$/.exec(category || '');
+    if (m && STATIONS.indexOf(m[1]) >= 0) return t('fx.cat.' + m[2], { station: t('fx.st.' + m[1]) });
+    return t('fx.cat.unclassified');
+  }
+  // Causes are contract values and stay untranslated, except the two that
+  // say the events named none.
+  function causeLabel(cause, t) {
+    if (cause === 'reason-not-recorded') return t('fx.cause.not-recorded');
+    if (cause === 'unknown' || !cause) return t('fx.cause.unknown');
+    return cause;
+  }
+  function stationLabel(station, t) { return STATIONS.indexOf(station) >= 0 ? t('fx.st.' + station) : station; }
+
+  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel };
+  if (typeof module === 'object' && module.exports) { module.exports = api; return; }
+  root.FLOW_FACTORY = api;
+  if (typeof document === 'undefined') return;
+
+  // ---------- page ----------
+  const STRINGS = root.FLOW_I18N || { en: {} };
+  const NS = 'http://www.w3.org/2000/svg';
+  const $ = (id) => document.getElementById(id);
+  function t(key, vars) {
+    const table = STRINGS[document.documentElement.lang] || STRINGS.en;
+    let value = table[key] !== undefined ? table[key] : (STRINGS.en[key] !== undefined ? STRINGS.en[key] : key);
+    if (vars) value = value.replace(/\{(\w+)\}/g, (m, k) => (vars[k] !== undefined ? String(vars[k]) : m));
+    return value;
+  }
+  function el(tag, cls, value, parent) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (value !== undefined && value !== null) node.textContent = value;
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+  function svg(tag, attrs, parent) {
+    const node = document.createElementNS(NS, tag);
+    for (const k in attrs) node.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+  function dur(ms) {
+    if (ms === undefined || ms === null || !isFinite(ms)) return '–';
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    const s = ms / 1000;
+    if (s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + ' s';
+    const m = Math.floor(s / 60), rs = Math.round(s % 60);
+    if (m < 60) return m + ' min' + (rs ? ' ' + rs + ' s' : '');
+    const h = Math.floor(m / 60);
+    return h + ' h ' + (m % 60) + ' min';
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  function clock(iso) { const d = new Date(iso); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  function day(iso) { const d = new Date(iso); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function stamp(iso) { return day(iso) + ' ' + clock(iso); }
+  function laneName(lane, issue) { return issue ? '#' + issue : lane; }
+  function outcomeChip(f) {
+    if (f.outcome === 'delivered') return ['delivered', t('fx.out.delivered')];
+    if (f.outcome === 'failed') return ['failed', t('fx.out.failed')];
+    return [f.state === 'blocked' ? 'blocked' : 'inflight', t('fx.out.inprogress')];
+  }
+
+  let doc = null, timer = null, pending = false;
+  const FLOW_ROWS = 200;
+
+  function tile(parent, label, value, note, help) {
+    const box = el('div', 'tile', null, parent);
+    const head = el('div', 'tile-label', label, box);
+    head.title = help;
+    el('div', 'tile-value', value, box);
+    el('div', 'tile-note', note, box).title = note;
+    box.title = help;
+    return box;
+  }
+
+  function renderSummary(d) {
+    const y = d.yield, box = $('fx-tiles');
+    box.textContent = '';
+    tile(box, t('fx.success'), pct(y.successRate), t('fx.success.note', { n: y.delivered, m: y.terminal }), t('fx.success.help'));
+    tile(box, t('fx.fpy'), pct(y.firstPassYield), t('fx.fpy.note', { n: y.firstPass, m: y.terminal }), t('fx.fpy.help'));
+    tile(box, t('fx.recovery'), pct(y.repairRecovery), t('fx.recovery.note', { n: y.repairedDelivered, m: y.repairedTerminal }), t('fx.recovery.help'));
+    tile(box, t('fx.inprogress'), String(y.inProgress), t('fx.inprogress.note', { b: y.blocked, n: y.flows }), t('fx.inprogress.help'));
+    tile(box, t('fx.lead'), dur(d.lots.leadP50Ms), d.lots.count ? t('fx.lead.note', { p90: dur(d.lots.leadP90Ms), n: d.lots.count }) : t('fx.lead.none'), t('fx.lead.help'));
+    tile(box, t('fx.andon'), String(d.incidents.open), t('fx.andon.note', { n: d.incidents.total }), t('fx.andon.help'));
+    // Outcome bar: delivered, failed, in progress, with the counts as text.
+    const bar = $('fx-outcomes');
+    bar.textContent = '';
+    const parts = [['delivered', y.delivered], ['failed', y.failed], ['inflight', y.inProgress]];
+    const total = y.flows || 1;
+    for (const [cls, n] of parts) {
+      if (!n) continue;
+      const seg = el('span', 'fx-seg ' + cls, null, bar);
+      seg.style.flexGrow = String(n / total);
+      seg.title = t('fx.seg.' + cls, { n });
+    }
+    bar.setAttribute('aria-label', t('fx.outcomes.aria', { d: y.delivered, f: y.failed, p: y.inProgress, n: y.flows }));
+    $('fx-outcomes-text').textContent = t('fx.outcomes.aria', { d: y.delivered, f: y.failed, p: y.inProgress, n: y.flows });
+  }
+
+  function renderWindow(d) {
+    const w = d.window;
+    let text = w.from ? t('fx.window', { from: stamp(w.from), to: stamp(w.to), n: w.events }) : t('fx.window.empty');
+    if (w.span) text += t('fx.window.span', { span: w.span });
+    text += t('fx.window.read', { t: stamp(w.now) });
+    if (w.truncated) text += t('fx.window.truncated');
+    $('fx-window').textContent = text;
+  }
+
+  function renderFailures(d) {
+    const list = $('fx-failures');
+    list.textContent = '';
+    $('fx-failures-empty').hidden = d.failures.length > 0;
+    const max = Math.max(1, ...d.failures.map((f) => f.count));
+    for (const f of d.failures) {
+      const li = el('li', null, null, list);
+      const name = el('span', 'fx-fail-name', categoryLabel(f.category, t), li);
+      name.title = t('fx.origin', { station: stationLabel(f.station, t) });
+      el('span', 'fx-fail-cause', causeLabel(f.cause, t), li);
+      const track = el('span', 'fx-fail-track', null, li);
+      el('span', 'fx-fail-bar', null, track).style.width = (f.count / max * 100) + '%';
+      el('span', 'fx-fail-count', String(f.count), li);
+    }
+  }
+
+  function renderStations(d) {
+    const body = $('fx-stations');
+    body.textContent = '';
+    const b = d.bottleneck;
+    let totalLoad = 0;
+    for (const s of d.stations) totalLoad += s.queueTotalMs + s.processingTotalMs;
+    for (const s of d.stations) {
+      const tr = el('tr', b && b.station === s.station ? 'fx-bottleneck' : '', null, body);
+      const th = el('th', null, null, tr);
+      th.scope = 'row';
+      el('span', null, stationLabel(s.station, t), th);
+      if (b && b.station === s.station) el('span', 'chip blocked fx-bn-chip', t('fx.bn.chip'), th);
+      const work = el('td', 'fx-work', null, tr);
+      const glyph = el('span', 'work-glyph ' + s.work, s.work === 'generative' ? '✦' : '⚙', work);
+      glyph.setAttribute('aria-hidden', 'true');
+      el('span', null, ' ' + t('w.' + s.work), work);
+      el('td', 'num', String(s.completed), tr);
+      el('td', 'num', String(s.wip), tr);
+      el('td', 'num', s.waits || s.waiting ? dur(s.queueP50Ms) + ' / ' + dur(s.queueP90Ms) + (s.waiting ? ' · ' + t('fx.waiting', { n: s.waiting }) : '') : '–', tr);
+      const proc = el('td', 'num', s.measured ? (s.runs ? dur(s.processingP50Ms) + ' / ' + dur(s.processingP90Ms) : '–') : t('fx.notmeasured'), tr);
+      if (!s.measured) proc.title = t('fx.notmeasured.help');
+      el('td', 'num', s.refused + s.stopped ? t('fx.stops', { r: s.refused, s: s.stopped }) : '0', tr);
+      const share = totalLoad > 0 ? (s.queueTotalMs + s.processingTotalMs) / totalLoad : 0;
+      const cell = el('td', 'fx-share', null, tr);
+      const track = el('span', 'fx-share-track', null, cell);
+      el('span', 'fx-share-bar', null, track).style.width = (share * 100) + '%';
+      el('span', 'fx-share-text', pct(totalLoad > 0 ? share : null), cell);
+      cell.title = t('fx.share.help', { q: dur(s.queueTotalMs), p: dur(s.processingTotalMs) });
+    }
+    const line = $('fx-bottleneck');
+    if (!b) line.textContent = t('fx.bn.none');
+    else if (b.metric === 'load-share') line.textContent = t('fx.bn.load', { station: stationLabel(b.station, t), p: pct(b.share), d: dur(b.loadMs), wip: b.wip });
+    else line.textContent = t('fx.bn.wip', { station: stationLabel(b.station, t), wip: b.wip });
+  }
+
+  function renderLots(d) {
+    const chart = $('fx-lots');
+    chart.textContent = '';
+    const l = d.lots, buckets = l.buckets;
+    $('fx-lots-title').textContent = t(l.bucket === 'day' ? 'fx.lots.day' : 'fx.lots.hour');
+    const width = Math.max(chart.clientWidth || 640, 320), height = 120, left = 28, bottom = 20;
+    chart.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+    const max = Math.max(1, ...buckets.map((b) => b.count));
+    const step = buckets.length ? (width - left) / buckets.length : 0;
+    const barW = Math.max(2, Math.min(28, step - 2));
+    const y = (n) => (height - bottom) - (n / max) * (height - bottom - 8);
+    svg('line', { x1: left, x2: width, y1: height - bottom, y2: height - bottom, class: 'fx-axis' }, chart);
+    const top = svg('text', { x: left - 6, y: y(max) + 4, 'text-anchor': 'end', class: 'fx-tick' }, chart);
+    top.textContent = String(max);
+    const zero = svg('text', { x: left - 6, y: height - bottom + 4, 'text-anchor': 'end', class: 'fx-tick' }, chart);
+    zero.textContent = '0';
+    const every = Math.max(1, Math.ceil(buckets.length / 8));
+    buckets.forEach((b, i) => {
+      const x = left + i * step + (step - barW) / 2;
+      const label = (l.bucket === 'day' ? day(b.start) : clock(b.start));
+      // A hit target the full height of the bucket, so empty buckets have a tooltip too.
+      const hit = svg('rect', { x: left + i * step, y: 0, width: step, height: height - bottom, class: 'fx-hit' }, chart);
+      svg('title', {}, hit).textContent = t('fx.lots.tip', { t: label, n: b.count });
+      if (b.count) {
+        const bar = svg('rect', { x, y: y(b.count), width: barW, height: (height - bottom) - y(b.count), rx: Math.min(4, barW / 2), class: 'fx-lot' }, chart);
+        svg('title', {}, bar).textContent = t('fx.lots.tip', { t: label, n: b.count });
+      }
+      if (i % every === 0) {
+        const cx = left + i * step + step / 2;
+        const tick = svg('text', { x: Math.min(cx, width - 2), y: height - 5, 'text-anchor': cx > width - 24 ? 'end' : 'middle', class: 'fx-tick' }, chart);
+        tick.textContent = label;
+      }
+    });
+    chart.setAttribute('aria-label', t('fx.lots.aria', { n: l.count, b: buckets.length }));
+    $('fx-lots-note').textContent = l.count ? t('fx.lots.note', { n: l.count, p50: dur(l.leadP50Ms), p90: dur(l.leadP90Ms) }) : t('fx.lead.none');
+    const body = $('fx-deliveries');
+    body.textContent = '';
+    for (const x of l.deliveries) {
+      const tr = el('tr', null, null, body);
+      el('td', null, stamp(x.time), tr);
+      el('td', null, laneName(x.lane, x.issue), tr).title = x.lane;
+      el('td', 'num', String(x.attempt || 1), tr);
+      el('td', 'num', dur(x.leadTimeMs), tr);
+    }
+  }
+
+  function renderIncidents(d) {
+    const list = $('fx-incidents');
+    list.textContent = '';
+    $('fx-incidents-empty').hidden = d.incidents.items.length > 0;
+    $('fx-incidents-count').textContent = t('fx.andon.count', { o: d.incidents.open, n: d.incidents.total });
+    for (const i of d.incidents.items) {
+      const li = el('li', i.resolved ? 'resolved' : 'open', null, list);
+      el('span', 'time', stamp(i.time), li);
+      el('span', 'chip ' + (i.resolved ? 'delivered' : 'failed'), i.resolved ? t('fx.resolved') : t('fx.open'), li);
+      el('span', 'fx-inc-what', laneName(i.lane, i.issue) + (i.attempt ? ' · ' + t('fx.attempt', { n: i.attempt }) : '') + ' · ' + stationLabel(i.station, t), li).title = i.lane;
+      el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic, li);
+      if (i.resolved && i.resolvedAt) el('span', 'fx-inc-note', t('fx.resolved.at', { t: stamp(i.resolvedAt) }), li);
+    }
+  }
+
+  function renderFlows(d) {
+    const list = $('fx-flows');
+    list.textContent = '';
+    const flows = d.flows.slice(0, FLOW_ROWS);
+    $('fx-flows-count').textContent = t('fx.flows.count', { n: flows.length, m: d.yield.flows });
+    for (const f of flows) {
+      const item = el('details', 'fx-flow', null, list);
+      const sum = el('summary', null, null, item);
+      el('span', 'fx-flow-lane', laneName(f.lane, f.issue), sum).title = f.lane;
+      const [cls, text] = outcomeChip(f);
+      el('span', 'chip ' + cls, text, sum);
+      let what = categoryLabel(f.category, t);
+      if (f.outcome === 'in-progress') what = t('fx.at', { station: stationLabel(f.station, t), state: t('fx.state.' + (f.state || 'queued')) });
+      else if (f.outcome === 'failed') what += ' · ' + causeLabel(f.cause, t);
+      el('span', 'fx-flow-what', what, sum);
+      el('span', 'fx-flow-meta', (f.repaired ? t('fx.repaired') + ' · ' : '') + ((f.attempts || 1) === 1 ? t('fx.attempts.one') : t('fx.attempts', { n: f.attempts })) + (f.leadTimeMs !== undefined && f.leadTimeMs !== null ? ' · ' + t('fx.leadof', { d: dur(f.leadTimeMs) }) : ''), sum);
+      const dl = el('dl', 'fx-flow-detail', null, item);
+      const row = (k, v) => { el('dt', null, k, dl); el('dd', null, v, dl); };
+      row(t('fx.d.path'), f.path.map((s) => stationLabel(s, t)).join(' → '));
+      if (f.outcome === 'failed') row(t('fx.d.origin'), stationLabel(f.station, t) + ' · ' + causeLabel(f.cause, t));
+      if (f.trigger) row(t('fx.d.trigger'), stationLabel(f.trigger.station, t) + ' · ' + causeLabel(f.trigger.cause, t));
+      if (f.repairOrigins && f.repairOrigins.length) row(t('fx.d.repairs'), f.repairOrigins.join(', '));
+      if (f.interruptions) row(t('fx.d.interruptions'), String(f.interruptions));
+      const e = f.decided;
+      row(f.outcome === 'in-progress' ? t('fx.d.last') : t('fx.d.decided'),
+        stamp(e.time) + ' · ' + [e.stage, e.step, e.kind, e.diagnostic].filter(Boolean).join(' / ') + (e.attempt ? ' · ' + t('fx.attempt', { n: e.attempt }) : ''));
+      row(t('fx.d.span'), stamp(f.first) + ' – ' + stamp(f.last));
+    }
+  }
+
+  function render() {
+    if (!doc || $('factory').hidden) return;
+    renderWindow(doc);
+    renderSummary(doc);
+    renderFailures(doc);
+    renderStations(doc);
+    renderLots(doc);
+    renderIncidents(doc);
+    renderFlows(doc);
+  }
+
+  function load() {
+    if (pending) return;
+    pending = true;
+    fetch('api/factory', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+      pending = false;
+      if (d && d.version === 'ai-sdlc.flow-factory/v1') { doc = d; $('fx-error').hidden = true; render(); }
+    }).catch(() => { pending = false; $('fx-error').hidden = false; });
+  }
+
+  function setView(view, save) {
+    const factory = view === 'factory';
+    document.body.dataset.view = factory ? 'factory' : 'timeline';
+    $('factory').hidden = !factory;
+    document.querySelectorAll('#view-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === (factory ? 'factory' : 'timeline'))));
+    if (save) { try { localStorage.setItem('flow-console-view', factory ? 'factory' : 'timeline'); } catch (_) { /* storage unavailable */ } }
+    clearInterval(timer);
+    if (factory) { load(); timer = setInterval(load, 10000); render(); }
+    // The timeline sizes itself on resize.
+    else window.dispatchEvent(new Event('resize'));
+  }
+
+  document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view, true)));
+  // Re-render in the page's language when the language toggle changes it.
+  new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+  let wanted = new URLSearchParams(location.search).get('view');
+  if (!wanted) { try { wanted = localStorage.getItem('flow-console-view'); } catch (_) { wanted = null; } }
+  setView(wanted === 'factory' ? 'factory' : 'timeline', false);
+})(this);

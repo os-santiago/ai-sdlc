@@ -19,12 +19,94 @@
       <span class="dot" id="source-dot" aria-hidden="true"></span>
       <span id="source-text">…</span>
     </div>
+    <div class="seg" role="group" id="view-switch" data-i18n-aria-label="view.aria">
+      <button type="button" data-view="timeline" aria-pressed="true" data-i18n="view.timeline">Timeline</button>
+      <button type="button" data-view="factory" aria-pressed="false" data-i18n="view.factory" data-i18n-title="view.factory.title">Factory</button>
+    </div>
     <button type="button" id="lang" class="toggle compact" data-i18n-title="lang.title" lang="">ES</button>
     <button type="button" id="theme" class="toggle compact"></button>
     <button type="button" id="motion" class="toggle" aria-pressed="false" data-i18n="motion" data-i18n-title="motion.title">Reduce motion</button>
     <button type="button" id="feed-toggle" class="toggle" aria-pressed="false" aria-controls="feed" data-i18n="feed.toggle">Live events</button>
   </div>
 </header>
+
+<!-- Factory view (factory.js): every figure from /api/factory. -->
+<section class="factory" id="factory" hidden aria-labelledby="fx-title">
+  <div class="fx-head">
+    <h2 id="fx-title" data-i18n="fx.title"></h2>
+    <p class="fx-window muted" id="fx-window" data-i18n="fx.loading"></p>
+    <p class="fx-error" id="fx-error" hidden data-i18n="fx.error"></p>
+  </div>
+  <div class="tiles fx-tiles" id="fx-tiles" data-i18n-aria-label="fx.tiles"></div>
+  <div class="fx-outcomes-row">
+    <div class="fx-outcomes" id="fx-outcomes" role="img"></div>
+    <p class="fx-outcomes-text muted" id="fx-outcomes-text"></p>
+  </div>
+  <div class="fx-grid">
+    <section class="fx-card fx-wide" aria-labelledby="fx-stations-title">
+      <h3 id="fx-stations-title" data-i18n="fx.stations"></h3>
+      <p class="fx-bn" id="fx-bottleneck"></p>
+      <div class="fx-scroll">
+        <table class="fx-table">
+          <thead><tr>
+            <th scope="col" data-i18n="fx.col.station"></th><th scope="col" data-i18n="fx.col.work" data-i18n-title="fx.col.work.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.completed" data-i18n-title="fx.col.completed.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.wip" data-i18n-title="fx.col.wip.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.queue" data-i18n-title="fx.col.queue.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.processing" data-i18n-title="fx.col.processing.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.stops" data-i18n-title="fx.col.stops.help"></th>
+            <th scope="col" data-i18n="fx.col.share" data-i18n-title="fx.col.share.help"></th>
+          </tr></thead>
+          <tbody id="fx-stations"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-failures-title">
+      <h3 id="fx-failures-title" data-i18n="fx.failures"></h3>
+      <p class="muted fx-sub" data-i18n="fx.failures.sub"></p>
+      <ul class="fx-failures" id="fx-failures"></ul>
+      <p class="muted" id="fx-failures-empty" hidden data-i18n="fx.failures.none"></p>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-lots-title">
+      <h3 id="fx-lots-title"></h3>
+      <svg class="fx-lots" id="fx-lots" role="img"></svg>
+      <p class="muted fx-sub" id="fx-lots-note"></p>
+      <details class="fx-more">
+        <summary data-i18n="fx.lots.table"></summary>
+        <table class="fx-table">
+          <thead><tr><th scope="col" data-i18n="fx.col.merged"></th><th scope="col" data-i18n="fx.col.flow"></th><th scope="col" class="num" data-i18n="fx.col.attempt"></th><th scope="col" class="num" data-i18n="fx.col.lead"></th></tr></thead>
+          <tbody id="fx-deliveries"></tbody>
+        </table>
+      </details>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-incidents-title">
+      <h3 id="fx-incidents-title"><span data-i18n="fx.incidents"></span> <span class="muted" id="fx-incidents-count"></span></h3>
+      <p class="muted fx-sub" data-i18n="fx.incidents.sub"></p>
+      <ol class="fx-incidents" id="fx-incidents"></ol>
+      <p class="muted" id="fx-incidents-empty" hidden data-i18n="fx.incidents.none"></p>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-flows-title">
+      <h3 id="fx-flows-title"><span data-i18n="fx.flows"></span> <span class="muted" id="fx-flows-count"></span></h3>
+      <p class="muted fx-sub" data-i18n="fx.flows.sub"></p>
+      <div class="fx-flows" id="fx-flows"></div>
+    </section>
+  </div>
+  <details class="fx-card fx-defs">
+    <summary data-i18n="fx.defs"></summary>
+    <ul>
+      <li data-i18n="fx.def.flow"></li>
+      <li data-i18n="fx.def.outcome"></li>
+      <li data-i18n="fx.def.rates"></li>
+      <li data-i18n="fx.def.cause"></li>
+      <li data-i18n="fx.def.stations"></li>
+      <li data-i18n="fx.def.times"></li>
+      <li data-i18n="fx.def.bottleneck"></li>
+      <li data-i18n="fx.def.lots"></li>
+      <li data-i18n="fx.def.incidents"></li>
+      <li data-i18n="fx.def.window"></li>
+    </ul>
+  </details>
+</section>
 
 <section class="tiles" data-i18n-aria-label="tiles">
   <div class="tile"><div class="tile-label" data-i18n="tile.inflight"></div><div class="tile-value" id="t-inflight">–</div><div class="tile-note" id="t-inflight-note"></div></div>
@@ -148,5 +230,6 @@
 <script src="i18n.js"></script>
 <script src="work.js"></script>
 <script src="app.js"></script>
+<script src="factory.js"></script>
 </body>
 </html>

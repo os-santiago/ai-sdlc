@@ -10,6 +10,10 @@ no workflow authority. It is off by default.
 
 ![Flow console with the evaluation-battery fixture](flow-console.png)
 
+The [factory view](#factory-view) shows the same events as a factory: yield,
+failures by origin and cause, stations, bottleneck, delivered lots and
+incidents.
+
 In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); light theme at 1280×800: [English](flow-console-1280.png), [Spanish](flow-console-es-1280.png).
 
 ## What it shows
@@ -218,6 +222,145 @@ The view is shareable: `?range=<hours>`, `?status=inflight|delivered|failed|bloc
 `?issue=<text>`, `?sort=problems`, `?lang=es|en`, `?theme=light|dark`, `?now=queued|execution|verification|review|publication|external-review|merge|blocked`, `?work=automated|generative`, `?feed=1` and `?open=<owner>/<repository>%23<issue>` set the initial
 window, filters and detail panel.
 
+## Factory view
+
+The **Factory** button in the header (or `?view=factory` in a link) shows
+the flow as a factory, the way a production line is monitored: how many work
+items come out delivered, why the others stopped and where, the stations
+and their queues, the bottleneck, the delivered lots and the incidents. It
+presents AI-SDLC as an autonomous trusted development factory, but every
+figure is derived on the server from the same retained events as the
+timeline and served at `/api/factory` (`ai-sdlc.flow-factory/v1`). Nothing
+is estimated or sampled, and no new data is read: the view adds no journal
+column, role, grant or policy.
+
+![Factory view on the synthetic load fixture](flow-console-factory.png)
+
+In Spanish: [flow-console-factory-es.png](flow-console-factory-es.png);
+light theme at 1280 px: [English](flow-console-factory-1280.png),
+[Spanish](flow-console-factory-es-1280.png). The screenshots use
+`-fixture-synthetic 160` (generated events, not a real journal).
+
+The page states the window and every definition below (tile and column
+tooltips and the *Definitions* panel).
+
+### Definitions
+
+- **Window.** The figures cover the events the console retains: in journal
+  mode, the work started within the journal window (`-window`, default 24 h)
+  as read at the source's last observation. The page shows the first and
+  newest event time, the event count, the journal window and the read time.
+  A flow that started before the window is only partly visible, so its lead
+  time is shorter than the real one.
+- **Flow.** One work item: a `repository#issue` lane across its work items,
+  attempts and repair children (verification, review and external review
+  repair).
+- **Outcome.** Exactly one per flow:
+  - **delivered**: its merge verdict completed (a reopened issue whose work
+    started again is in progress again until its next merge);
+  - **failed**: its newest stop (a `failed` or `stopped-safely` event) is not
+    followed by more work (a queued, claimed or retried stage, an accepted
+    admission, a planned work item, a forwarded repair or an external
+    review round or child) and no other work item of the flow is still
+    running. A stop of one work item while another runs, for example an
+    authority revocation of a superseded work item, interrupts the flow but
+    does not end it;
+  - **in progress**: anything else, with its current station and state
+    (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
+    passed deadline, a person needed or a quarantine). In-progress flows
+    are never counted as failures.
+
+  Admission labels after the work ended (`issue-closed`,
+  `after-issue-closed`, `after-work-stopped`) neither decide nor resume a
+  flow.
+- **Category and cause.** A failed flow's category is its origin station and
+  the kind of its deciding event: `<station>-refused` (a verdict against the
+  work, kind `failed`) or `<station>-stopped` (`stopped-safely`), for
+  example `verification-refused`, `review-refused` (shown as *Review
+  requested changes*), `repair-stopped`, `external-review-stopped`,
+  `admission-refused`, `generation-stopped`, `publication-refused` or
+  `merge-stopped`. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
+  that no later reconciliation or work followed makes the flow
+  `quarantined`, with the stop before it as its trigger. A stop at a step
+  that is not a stage's terminal step is `unclassified`. The cause is taken
+  only from the deciding event: for a verification refusal its decide reason
+  (attribute `decision`, for example `candidate-failed` or
+  `no-test-change`), else `reason-not-recorded` when the event carries only
+  `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
+  attribute, else `unknown`. A failed repair names the refusal it was
+  repairing (its trigger), for example *Repair refused ·
+  terminal-rejection*, repairing *Verification refused · candidate-failed*.
+  Each flow keeps its station path and the deciding event (time, stage,
+  step, kind, diagnostic and attempt); the page opens it as a drill-down.
+- **Rates.** *Finished* = delivered + failed.
+  - success rate = delivered / finished;
+  - first-pass yield = flows delivered without any repair child / finished;
+  - repair recovery = flows with a repair child that were delivered /
+    finished flows with a repair child.
+
+  A rate whose denominator is zero is shown as a dash (`null` in the API).
+- **Stations.** Intake; admission (with planning, the work item it
+  creates); generation (execution); verification (the deterministic
+  Tekton runs); independent review; publication; external review; repair
+  (verification repair decisions and the start of every repair child); merge.
+  For each:
+  - *Work*: generative when the station holds a generative step of the
+    event contract (`/api/contract` `generative`: generation and review),
+    otherwise automated;
+  - *Completed*: units finished: observed revisions, accepted admissions,
+    captured candidates, passed verdicts, pushed rounds, repair children
+    started, merges;
+  - *WIP*: flows in progress whose current station it is;
+  - *Queue p50 / p90*: finished waits, from the `queued` event to the claim
+    of the same work item, attempt and stage (attribute `waitedMs` when the
+    event has it). A wait that ended in a stop without a claim lasts until
+    the stop. Waits still open in flows in progress are counted apart
+    (*waiting*); their age counts in the queue total, not in the
+    percentiles;
+  - *Processing p50 / p90*: claim to the run's terminal event (candidate,
+    verdict or stop), cut at the first block or quarantine inside the run,
+    so waiting and blocked time are never processing time. It is not
+    measured for intake, admission and repair (decisions without a run) nor
+    for an external review round, whose span is the child attempt's own
+    stages plus waiting;
+  - *Refused / stopped*: the station's `failed` and `stopped-safely` events.
+
+  Percentiles are nearest-rank, like the timeline's.
+- **Bottleneck.** The station with the largest share of all queue plus
+  processing time in the window (`load-share`, shown with its share and
+  total). When no station has any, the station with the largest WIP
+  (`wip`). Ties keep the earlier station in flow order.
+- **Delivered lots.** Merges per hour, or per day when the window spans more
+  than 48 hours (at most 400 buckets, up to the read time), and each
+  delivery's lead time from the first event of its flow (after the flow's
+  previous delivery, for an issue delivered again) to the merge, with its
+  p50 and p90.
+- **Incidents (andon).** Events of an abnormal situation: quarantines,
+  blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
+  stops whose diagnostic is uncertain, `tool-error` and `tool-abandoned`,
+  `reply-uncertain` and `resolve-uncertain`, stale waits, `model-status-5xx`
+  and uncertain or ambiguous model calls. Each is listed with its time,
+  station, flow and attempt. It is *resolved* once a later event of the same
+  flow shows work moving again (started, progressed or completed outside
+  intake and admission labels) or the flow was delivered; *Open incidents*
+  counts the others. Resolution says the flow recovered, not that, for
+  example, an uncertain cleanup was cleaned up. Cleanup retries and other
+  degradations the stage absorbed are not incidents.
+
+### Limits of the factory view
+
+- A verification refusal whose repair decision is not recorded yet counts
+  as a failed flow until the decision arrives (a forwarded repair resumes
+  it); the console cannot tell from the events whether a repair route is
+  enabled.
+- Verification refusals carry the decide reason only when the journal
+  records it; older events show `reason-not-recorded`.
+- An outbox whose delivery attempts were exhausted has no flow event, so it
+  is not an incident here.
+- The document lists at most 1,000 flows, 500 incidents and 1,000 deliveries
+  (newest first); every count, rate and percentile covers all retained
+  events.
+
 ## Event contract: `ai-sdlc.flow-event/v2`
 
 The console consumes and serves events in one bounded format, defined by
@@ -314,6 +457,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with lead time, lead p50/p90) and `incidents` (total, open, at most 500 items). Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -498,8 +642,10 @@ behave as in production. Without it, the fixture is shown at its recorded
 times.
 
 For load testing, `-fixture-synthetic N` generates N work items over the last
-day instead of reading a file (deterministic, with the batteries' outcome mix
-and `source=synthetic` on terminal events), and `-replay` raises how many
+day instead of reading a file (deterministic, with the batteries' outcome mix,
+verification refusals with their decide reason, verification repairs that
+deliver or end in a terminal rejection, review change requests, and
+`source=synthetic` on terminal events), and `-replay` raises how many
 events a new page receives:
 
 ```bash
@@ -526,6 +672,19 @@ them (for example a log's `model-provider` stop appears as `uncertain` at phase
 `source=illustrative` (issues 223–228) add states the batteries did not reach:
 a quarantined publication, a stale queue wait with uncertain cleanup, a
 person-blocked admission and in-flight work.
+
+The fixture `components/flow-console/fixtures/factory-live-2026-12-01.jsonl`
+is the live console's snapshot of the evaluation cluster on 2026-12-01: 182
+events for issues 1, 2 and 14 of the public fork
+`os-santiago/quarkus-super-heroes`, with only the contract's fields.
+`TestFactoryLiveFixture` checks its factory view: #14 delivered; #2
+published, its external review repair child refused at verification and the
+verification repair ended in `terminal-rejection` (category
+`repair-refused`, trigger the verification refusal); #1 refused at
+verification. Both refusals carry only `reason=comparison-failed`, so their
+cause is `reason-not-recorded`; `TestFactoryVerificationDecision` shows the
+same flows with the decide reason (`candidate-failed`, `no-test-change`) once
+events carry it.
 
 The fixture `components/flow-console/fixtures/live-battery-35.jsonl` is the
 live console's own snapshot (`/api/snapshot?limit=5000`) during evaluation
