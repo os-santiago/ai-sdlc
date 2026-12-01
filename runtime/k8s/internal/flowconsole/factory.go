@@ -242,7 +242,9 @@ type FactoryDelivery struct {
 // FactoryIncidents are the andon signals: events of an abnormal situation.
 // An incident is resolved once a later event of the same flow shows work
 // moving again (started, progressed or completed outside intake and
-// admission labels) or the flow was delivered; Open counts the others.
+// admission labels) or a retained merge of the flow came at or after it;
+// Open counts the others. Items list open incidents first, newest first
+// within each group, then the bound applies; Total and Open are not bounded.
 type FactoryIncidents struct {
 	Total int               `json:"total"`
 	Open  int               `json:"open"`
@@ -474,7 +476,12 @@ func birth(e flowevent.Event) bool {
 func classify(lane string, events []flowevent.Event) FactoryFlow {
 	ctx := newLaneContext(events)
 	f := FactoryFlow{Lane: lane, First: events[0].Time, Last: events[len(events)-1].Time}
-	var delivered, stop, trigger, quarantine, blocked *flowevent.Event
+	var delivered, stop, trigger, quarantine *flowevent.Event
+	// laneBlock is the newest block no later work or stop resolved; it
+	// matters for a block of the lane itself (a person needed at
+	// admission), as a work item's own block is also its position's state.
+	// Late events of a replaced work item never reach it.
+	var laneBlock *flowevent.Event
 	open := map[string]bool{}       // work items with work running
 	superseded := map[string]bool{} // work items a newer work item replaced
 	born := map[string]bool{}       // work items seen at their birth
@@ -517,9 +524,6 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		if origin, ok := ctx.child(*e); ok && e.Stage == "execution" {
 			f.Repaired, origins[origin] = true, true
 		}
-		if e.Stage == "verification" && e.Step == "repair" && e.Kind == flowevent.KindProgressed {
-			f.Repaired, origins["verification"] = true, true
-		}
 		if birth(*e) && !born[e.WorkItem] {
 			// A newer work item of the flow replaces the older ones (a new
 			// revision admitted again): an older one whose stop never
@@ -532,11 +536,19 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				}
 			}
 		}
+		if superseded[e.WorkItem] && !(e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted) {
+			// A late event of a replaced work item neither resumes, blocks
+			// nor ends the flow; its stop is an interruption.
+			if stopKind(e.Kind) {
+				f.Interruptions++
+			}
+			continue
+		}
 		if quarantine != nil && moving(*e) && !e.Time.Before(quarantine.Time) {
 			quarantine = nil
 		}
-		if blocked != nil && (moving(*e) || stopKind(e.Kind)) && e.Time.After(blocked.Time) {
-			blocked = nil
+		if laneBlock != nil && (moving(*e) || stopKind(e.Kind)) && e.Time.After(laneBlock.Time) {
+			laneBlock = nil
 		}
 		switch {
 		case start(*e):
@@ -581,7 +593,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				quarantine = e
 			}
 		case e.Kind == flowevent.KindBlocked:
-			blocked = e
+			laneBlock = e
 		}
 		// Where the work item is now.
 		p := positions[e.WorkItem]
@@ -633,18 +645,25 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		}
 	default:
 		f.Outcome, f.Category, f.Decided = OutcomeInProgress, CategoryInProgress, ref(events[len(events)-1])
-		// The newest running work item, else intake and admission.
+		// The newest running work item, else intake and admission, else the
+		// newest other work item; ties keep the first work item in key
+		// order, so the same history always gives the same station.
+		items := make([]string, 0, len(positions))
+		for item := range positions {
+			items = append(items, item)
+		}
+		sort.Strings(items)
 		var p position
 		found := false
-		for item := range open {
-			if q, ok := positions[item]; ok && (!found || q.at.After(p.at) || (q.at.Equal(p.at) && q.station > p.station)) {
+		for _, item := range items {
+			if q := positions[item]; open[item] && (!found || q.at.After(p.at)) {
 				p, found = q, true
 			}
 		}
 		if !found {
 			p = positions[""]
-			for item, q := range positions {
-				if item != "" && q.at.After(p.at) && q.state != "stopped" {
+			for _, item := range items {
+				if q := positions[item]; item != "" && q.at.After(p.at) && q.state != "stopped" {
 					p = q
 				}
 			}
@@ -656,7 +675,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			p.state = "queued"
 		}
 		f.Station, f.State = p.station, p.state
-		if blocked != nil {
+		if laneBlock != nil {
 			f.State = "blocked"
 		}
 	}
@@ -795,7 +814,7 @@ func FactoryWith(events []flowevent.Event, status Status, now time.Time, staleWa
 	doc.Stations = stations(byLane, lanes, wip, running, now, staleWait)
 	doc.Bottleneck = bottleneck(doc.Stations)
 	doc.Lots = lots(doc.Lots.Deliveries, leads, doc.Window)
-	doc.Incidents = incidents(byLane, lanes, flows)
+	doc.Incidents = incidents(byLane, lanes)
 	if len(flows) > MaxFactoryFlows {
 		flows = flows[:MaxFactoryFlows]
 	}
@@ -850,6 +869,7 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 		queued := map[string]flowevent.Event{} // run -> open queued event
 		stale := map[string]time.Time{}        // run -> its stale-wait marker
 		born := map[string]bool{}
+		replaced := map[string]bool{}
 		claims := map[string]time.Time{} // run -> claim
 		cut := map[string]time.Time{}    // run -> first block after its claim
 		for _, e := range lane {
@@ -863,6 +883,11 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 				// A newer work item replaces the older ones: an open wait of
 				// theirs ends when it was replaced.
 				born[e.WorkItem] = true
+				for item := range born {
+					if item != e.WorkItem {
+						replaced[item] = true
+					}
+				}
 				for run, q := range queued {
 					if q.WorkItem != e.WorkItem {
 						w := ms(e.Time.Sub(q.Time))
@@ -875,6 +900,12 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 			}
 			if e.Kind == flowevent.KindWaiting && e.Diagnostic == "stale-wait" {
 				stale[r] = e.Time
+			}
+			if e.Kind == flowevent.KindStarted || (e.Kind == flowevent.KindWaiting && e.Diagnostic != "stale-wait") || stopKind(e.Kind) ||
+				e.Kind == flowevent.KindCompleted {
+				// A marker belongs to the wait it marked: a claim, a new
+				// queue or the run's end retires it.
+				delete(stale, r)
 			}
 			if completes(e, s.Station, child) {
 				s.Completed++
@@ -891,7 +922,8 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 				if w, err := strconv.ParseInt(e.Attributes["waitedMs"], 10, 64); err == nil && w >= 0 {
 					waits[s.Station] = append(waits[s.Station], w)
 					s.QueueTotalMs += w
-				} else {
+				} else if !replaced[e.WorkItem] {
+					// A replaced work item's late queue is not an open wait.
 					queued[r] = e
 				}
 			case e.Kind == flowevent.KindStarted && e.Step == "claim":
@@ -1013,13 +1045,7 @@ func lots(deliveries []FactoryDelivery, leads []int64, w FactoryWindow) FactoryL
 	return out
 }
 
-func incidents(byLane map[string][]flowevent.Event, lanes []string, flows []FactoryFlow) FactoryIncidents {
-	delivered := map[string]time.Time{}
-	for _, f := range flows {
-		if f.Outcome == OutcomeDelivered {
-			delivered[f.Lane] = f.Decided.Time
-		}
-	}
+func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncidents {
 	out := FactoryIncidents{Items: []FactoryIncident{}}
 	for _, k := range lanes {
 		lane := byLane[k]
@@ -1043,6 +1069,12 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string, flows []Fact
 			}
 			j = g - 1
 		}
+		var merges []time.Time
+		for _, e := range lane {
+			if e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted {
+				merges = append(merges, e.Time)
+			}
+		}
 		for i, e := range lane {
 			if !andon(e) {
 				continue
@@ -1051,12 +1083,20 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string, flows []Fact
 			if item.Diagnostic == "" {
 				item.Diagnostic = CauseUnknown
 			}
-			if at := next[i]; !at.IsZero() {
-				item.Resolved, item.ResolvedAt = true, &at
+			// Resolved by the earliest of: the next moving event strictly
+			// after it, or a retained merge at or after its own instant (for
+			// example a cleanup quarantine recorded at the merge verdict),
+			// even if the issue was reopened since.
+			at := next[i]
+			for _, m := range merges {
+				if !m.Before(e.Time) {
+					if at.IsZero() || m.Before(at) {
+						at = m
+					}
+					break
+				}
 			}
-			// A delivery resolves every incident up to its own instant (for
-			// example a cleanup quarantine recorded at the merge verdict).
-			if at, ok := delivered[k]; ok && !item.Resolved && !e.Time.After(at) {
+			if !at.IsZero() {
 				item.Resolved, item.ResolvedAt = true, &at
 			}
 			out.Total++

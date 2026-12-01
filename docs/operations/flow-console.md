@@ -303,7 +303,9 @@ tooltips and the *Definitions* panel).
   - success rate = delivered / finished;
   - first-pass yield = flows delivered without any repair child / finished;
   - repair recovery = flows with a repair child that were delivered /
-    finished flows with a repair child.
+    finished flows with a repair child. A flow has a repair child once a
+    child attempt started (its `execution` events); a forwarded repair
+    decision whose child never started does not count.
 
   A rate whose denominator is zero is shown as a dash (`null` in the API).
 - **Stations.** Intake; admission (with planning, the work item it
@@ -349,9 +351,11 @@ tooltips and the *Definitions* panel).
   for it, or simply because most work passes through it.
 - **Delivered lots.** Merges per hour, or per day when the window spans more
   than 48 hours (at most 400 buckets, up to the read time), and each
-  delivery's lead time from the first event of its flow (after the flow's
-  previous delivery, for an issue delivered again; or its own work item's
-  first event when that is earlier) to the merge, with its p50 and p90.
+  delivery's lead time to the merge, with its p50 and p90, from the
+  earlier of: the first event of its flow (for an issue delivered again,
+  the first event after the previous delivery that starts or resumes work,
+  such as the new admission, not the new intake observation), or its own
+  work item's first event.
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
   blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
   stops whose diagnostic is uncertain, `tool-error` and `tool-abandoned`,
@@ -359,8 +363,11 @@ tooltips and the *Definitions* panel).
   and uncertain or ambiguous model calls. Each is listed with its time,
   station, flow and attempt. It is *resolved* once a later event of the same
   flow shows work moving again (started, progressed or completed outside
-  intake and admission labels) or the flow was delivered at or after it; *Open incidents*
-  counts the others. Resolution says the flow recovered, not that, for
+  intake and admission labels) or a retained merge of the flow came at or
+  after it (even if the issue was reopened since); *Open incidents*
+  counts the others. The list shows open incidents first, newest first
+  within each group, and is bounded after that order (at most 500); the
+  total and open counts cover every incident. Resolution says the flow recovered, not that, for
   example, an uncertain cleanup was cleaned up. Cleanup retries and other
   degradations the stage absorbed are not incidents.
 

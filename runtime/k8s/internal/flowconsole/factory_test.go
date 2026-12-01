@@ -935,3 +935,139 @@ func TestFactoryAdmissionRefusalWhileWorkRuns(t *testing.T) {
 		t.Fatalf("%+v", f)
 	}
 }
+
+// A forwarded repair whose child never started does not make the flow
+// repaired.
+func TestFactoryForwardedRepairWithoutChildIsNotARepair(t *testing.T) {
+	b := newFB(t, 36).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "candidate-failed").
+		add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "status", "forwarded").
+		add(time.Hour, 1, "verification", "repair", flowevent.KindStoppedSafely, "expired", "status", "expired")
+	f := classifyOne(t, b)
+	if f.Repaired || f.Category != "repair-stopped" || f.Cause != "expired" {
+		t.Fatalf("%+v", f)
+	}
+}
+
+// Late events of a replaced work item neither reopen, block nor unblock the
+// flow, and are not open waits.
+func TestFactoryLateEventsOfAReplacedWorkItem(t *testing.T) {
+	b := newFB(t, 37).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	older := b.item
+	b.item = "00000000-0000-4000-8000-000000003737"
+	newer := b.item
+	b.add(time.Minute, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	b.item = older
+	b.add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Second, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed").
+		add(time.Second, 1, "verification", "queued", flowevent.KindWaiting, "")
+	if f := classifyOne(t, b); f.Outcome != OutcomeInProgress || f.State != "queued" || f.Station != "generation" {
+		t.Fatalf("late block of the replaced item: %+v", f)
+	}
+	doc := Factory(b.events, Status{}, b.at.Add(time.Minute))
+	if v := doc.Stations[3]; v.Waiting != 0 {
+		t.Fatalf("replaced item's late queue counted %+v", v)
+	}
+	b.item = newer
+	b.add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed")
+	b.item = older
+	b.add(time.Second, 1, "execution", "stop", flowevent.KindStoppedSafely, "expired")
+	if f := classifyOne(t, b); f.Outcome != OutcomeInProgress || f.State != "blocked" {
+		t.Fatalf("replaced item's stop cleared the newer block: %+v", f)
+	}
+	b.item = newer
+	b.add(time.Minute, 1, "execution", "stop", flowevent.KindStoppedSafely, "expired")
+	if f := classifyOne(t, b); f.Outcome != OutcomeFailed || f.Category != "generation-stopped" {
+		t.Fatalf("newer item's stop did not decide: %+v", f)
+	}
+}
+
+// The same history always gives the same station, whatever the map order.
+func TestFactoryInProgressStationIsDeterministic(t *testing.T) {
+	b := newFB(t, 38).add(0, 0, "intake", "observed", flowevent.KindCompleted, "")
+	at := b.at.Add(time.Minute)
+	for i, stage := range []string{"verification", "review", "publication"} {
+		b.item = "00000000-0000-4000-8000-00000000383" + strconv.Itoa(i)
+		b.at = at
+		b.add(0, 1, stage, "verdict", flowevent.KindCompleted, "")
+	}
+	first := classifyOne(t, b)
+	for i := 0; i < 50; i++ {
+		if f := classifyOne(t, b); f.Station != first.Station || f.State != first.State {
+			t.Fatalf("%s/%s then %s/%s", first.Station, first.State, f.Station, f.State)
+		}
+	}
+}
+
+// A stale-wait marker belongs to its own wait: a new queue of the same run
+// is measured against the threshold again.
+func TestFactoryStaleMarkerBelongsToItsWait(t *testing.T) {
+	b := newFB(t, 39).admitted().stage(1, "execution", C(), "").
+		add(time.Second, 1, "verification", "queued", flowevent.KindWaiting, "").
+		add(15*time.Minute, 1, "verification", "queued", flowevent.KindWaiting, "stale-wait").
+		add(5*time.Minute, 1, "verification", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 1, "verification", "queued", flowevent.KindWaiting, "")
+	doc := FactoryWith(b.events, Status{}, b.at.Add(time.Minute), 10*time.Minute)
+	if v := doc.Stations[3]; v.Waiting != 1 || v.StaleWaiting != 0 || v.QueueTotalMs != 20*60000+60000 {
+		t.Fatalf("%+v", v)
+	}
+}
+
+// A merge resolves an incident at its own instant even after the issue was
+// reopened, and never one that came after it.
+func TestFactoryRetainedMergeResolvesIncidentsAfterReopen(t *testing.T) {
+	b := newFB(t, 52).admitted().stage(1, "execution", C(), "").delivered(1)
+	merged := b.at
+	b.add(0, 1, "merge", "cleanup", flowevent.KindQuarantined, "cleanup-uncertain")
+	b.item = "00000000-0000-4000-8000-000000005252"
+	b.add(time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "stale-wait")
+	doc := Factory(b.events, Status{}, b.at)
+	if doc.Flows[0].Outcome != OutcomeInProgress || doc.Incidents.Total != 2 || doc.Incidents.Open != 1 {
+		t.Fatalf("%+v", doc.Incidents)
+	}
+	for _, i := range doc.Incidents.Items {
+		if i.Diagnostic == "cleanup-uncertain" && (!i.Resolved || !i.ResolvedAt.Equal(merged)) {
+			t.Fatalf("%+v", i)
+		}
+	}
+}
+
+// A block belongs to its work item: a replaced item's earlier block does not
+// block the newer one, and a lane event (a new admission) does not unblock a
+// work item.
+func TestFactoryBlocksBelongToTheirWorkItem(t *testing.T) {
+	b := newFB(t, 53).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed").
+		add(time.Minute, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted")
+	if f := classifyOne(t, b); f.State != "blocked" {
+		t.Fatalf("a new admission unblocked the work item: %+v", f)
+	}
+	b.item = "00000000-0000-4000-8000-000000005353"
+	b.add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	if f := classifyOne(t, b); f.State != "queued" || f.Station != "generation" {
+		t.Fatalf("the replaced item's block blocks the newer one: %+v", f)
+	}
+}
+
+// A person needed at admission blocks the flow until work moves again.
+func TestFactoryLaneBlockEndsWithLaterWork(t *testing.T) {
+	b := newFB(t, 54).add(0, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+	if f := classifyOne(t, b); f.State != "blocked" || f.Station != "admission" {
+		t.Fatalf("%+v", f)
+	}
+	b.add(time.Hour, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	if f := classifyOne(t, b); f.State != "queued" || f.Station != "generation" {
+		t.Fatalf("%+v", f)
+	}
+}

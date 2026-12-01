@@ -245,8 +245,12 @@
 
   function renderFlows(d) {
     const list = $('fx-flows');
-    // Keep the flows a reader opened across refreshes.
+    // Keep the flows a reader opened, and the keyboard focus inside the
+    // list, across refreshes.
     const opened = new Set(Array.from(list.querySelectorAll('details[open]'), (d) => d.dataset.lane));
+    const active = document.activeElement;
+    const focusedLane = active && list.contains(active) && active.closest('details') ? active.closest('details').dataset.lane : null;
+    let refocus = null;
     list.textContent = '';
     const flows = d.flows.slice(0, FLOW_ROWS);
     $('fx-flows-count').textContent = t('fx.flows.count', { n: flows.length, m: d.yield.flows });
@@ -255,6 +259,7 @@
       item.dataset.lane = f.lane;
       item.open = opened.has(f.lane);
       const sum = el('summary', null, null, item);
+      if (f.lane === focusedLane) refocus = sum;
       el('span', 'fx-flow-lane', laneName(f.lane, f.issue), sum).title = f.lane;
       const [cls, text] = outcomeChip(f);
       el('span', 'chip ' + cls, text, sum);
@@ -275,6 +280,7 @@
         stamp(e.time) + ' · ' + [e.stage, e.step, e.kind, e.diagnostic].filter(Boolean).join(' / ') + (e.attempt ? ' · ' + t('fx.attempt', { n: e.attempt }) : ''));
       row(t('fx.d.span'), stamp(f.first) + ' – ' + stamp(f.last));
     }
+    if (refocus) refocus.focus({ preventScroll: true });
   }
 
   function render() {
