@@ -23,6 +23,12 @@ cell it reports:
     installation revision, at least 60 distinct issues, a rate of at least 80%
     within two attempts and a 95% lower bound of at least 70%.
 
+Schema 3 reports from a corpus run (`run_battery.py --corpus`) mark each
+issue's expectation: expected refusals are listed per cell under
+`negativeCases`, with their score and final stop, and never enter the
+delivery rates; gateway tokens and review model calls are totalled when
+recorded. Older reports summarize exactly as before.
+
 The output is deterministic: the same reports give byte-identical JSON and
 Markdown. Pure standard library; see docs/operations/evaluation-harness.md.
 """
@@ -191,14 +197,15 @@ def trials(path, report, model_path):
     repository = cell.get('repository') or report['repository']
     path_label = cell.get('modelPath') or model_path or UNSPECIFIED
     installation = report.get('installation') if isinstance(report.get('installation'), dict) else {}
-    entries = [(entry.get('issue'), entry.get('attempts') or [], True) for entry in report['issues']]
+    entries = [(entry.get('issue'), entry.get('attempts') or [], True, entry) for entry in report['issues']]
     progress = report.get('inProgress') or []
     if progress:
         succeeded = any(a.get('outcome') == 'success' for a in progress)
         # Two failed attempts already settle "within two", whatever the budget.
-        entries.append((progress[0].get('issue'), progress, succeeded or len(progress) >= min(budget, 2)))
+        # A scored attempt (schema 3) carries its corpus expectation.
+        entries.append((progress[0].get('issue'), progress, succeeded or len(progress) >= min(budget, 2), {'expect': progress[0].get('expect')}))
     out = []
-    for issue, attempts, complete in entries:
+    for issue, attempts, complete, entry in entries:
         if not attempts or issue is None:
             continue
         success_at = next((n for n, a in enumerate(attempts, 1) if a.get('outcome') == 'success'), None)
@@ -210,6 +217,9 @@ def trials(path, report, model_path):
             # Fewer than two attempts without success (a blocked runtime, an
             # operator stop or a budget of one): not delivered, and reported.
             'truncated': complete and success_at is None and len(attempts) < 2,
+            # Schema 3 with a corpus: an expected refusal is scored apart and
+            # never counts in the delivery rates.
+            'expect': entry.get('expect'), 'scored': entry.get('scored'), 'corpusId': entry.get('corpusId'),
         })
     return out
 
@@ -244,7 +254,37 @@ def counter_rows(counter, fields):
     return sorted(rows, key=lambda row: (-row['count'],) + tuple(row[f] for f in fields))
 
 
+def negative_cases(refused):
+    """Expected refusals (schema 3 corpus runs): each complete trial's score,
+    never a delivery rate."""
+    complete = [t for t in refused if t['complete']]
+    scores = Counter(t['scored'] or 'unscored' for t in complete)
+    return {'trials': len(complete), 'incompleteTrials': len(refused) - len(complete),
+            'scored': dict(sorted(scores.items())),
+            'issues': [{'issue': t['issue'], 'corpusId': t['corpusId'], 'scored': t['scored'] or 'unscored',
+                        'finalStop': dict(zip(('stage', 'reason', 'diagnostic'), stop_class(t['attempts'][-1])))}
+                       for t in sorted(complete, key=lambda t: (t['issue'], t['startedAt']))]}
+
+
+def token_totals(attempts):
+    """Gateway token totals of schema 3 attempts; None without any."""
+    recorded = [a for a in attempts if isinstance(a.get('tokens'), dict)]
+    if not recorded:
+        return None
+    total = {'prompt': 0, 'completion': 0, 'estimatedCalls': 0, 'withoutUsage': 0, 'calls': 0}
+    for a in recorded:
+        for key in total:
+            value = a['tokens'].get(key)
+            total[key] += value if type(value) is int and value >= 0 else 0
+    total['attemptsWithTokens'] = len(recorded)
+    total['incompleteAttempts'] = sum(1 for a in recorded if a.get('tokensComplete') is not True)
+    total['attemptsWithoutTokens'] = len(attempts) - len(recorded)
+    return total
+
+
 def summarize_cell(cell_trials):
+    refused = [t for t in cell_trials if t.get('expect') == 'refused']
+    cell_trials_all, cell_trials = cell_trials, [t for t in cell_trials if t.get('expect') != 'refused']
     complete = [t for t in cell_trials if t['complete']]
     incomplete = [t for t in cell_trials if not t['complete']]
     n = len(complete)
@@ -283,7 +323,7 @@ def summarize_cell(cell_trials):
         earliest.setdefault(t['issue'], t)
     sample = list(earliest.values())
     cell = {
-        'repository': cell_trials[0]['repository'], 'modelPath': cell_trials[0]['modelPath'],
+        'repository': cell_trials_all[0]['repository'], 'modelPath': cell_trials_all[0]['modelPath'],
         'trials': n, 'distinctIssues': len(issues), 'incompleteTrials': len(incomplete),
         'truncatedTrials': sum(1 for t in complete if t['truncated']),
         'attempts': len(attempts),
@@ -305,8 +345,18 @@ def summarize_cell(cell_trials):
             'deliveredWithinTwo': rate(sum(1 for t in sample if t['successAt'] is not None and t['successAt'] <= 2), len(sample)),
             'unknownRevision': sum(1 for t in sample if not t['revision']),
         },
-        'sources': sorted({t['source'] for t in cell_trials}, key=natural),
+        'sources': sorted({t['source'] for t in cell_trials_all}, key=natural),
     }
+    # Schema 3 fields appear only when the reports carry them, so older
+    # reports summarize byte-identically.
+    if refused:
+        cell['negativeCases'] = negative_cases(refused)
+    review_calls = [a['reviewModelCalls'] for a in attempts if type(a.get('reviewModelCalls')) is int]
+    if review_calls:
+        cell['reviewModelCalls'] = sum(review_calls)
+    tokens = token_totals(attempts)
+    if tokens:
+        cell['tokens'] = tokens
     cell['gate'] = gate(cell)
     return cell
 
@@ -420,6 +470,19 @@ def markdown(summary):
                   '| Median seconds to delivery | %s |' % ('n/a' if c['medianSecondsToDelivery'] is None else c['medianSecondsToDelivery']),
                   '| Model calls | %d over %d attempts |' % (c['modelCalls'], c['attempts']),
                   '| Installation revisions | %s |' % (', '.join('`%s`' % r for r in c['revisions']) or 'not recorded')]
+        if 'reviewModelCalls' in c:
+            lines.append('| Review model calls | %d |' % c['reviewModelCalls'])
+        if 'tokens' in c:
+            t = c['tokens']
+            lines.append('| Gateway tokens (prompt / completion) | %d / %d over %d calls; %d estimated, %d without usage; %d of %d attempts incomplete |' % (
+                t['prompt'], t['completion'], t['calls'], t['estimatedCalls'], t['withoutUsage'], t['incompleteAttempts'], t['attemptsWithTokens']))
+        if 'negativeCases' in c:
+            n = c['negativeCases']
+            lines += ['', '### Expected refusals', '',
+                      'Scored apart from the delivery rates: %s.' % (', '.join('%s %d' % kv for kv in n['scored'].items()) or 'none complete'), '',
+                      '| Issue | Corpus id | Score | Final stop |', '|---|---|---|---|']
+            lines += ['| %d | `%s` | %s | %s · %s · `%s` |' % (i['issue'], i['corpusId'], i['scored'], i['finalStop']['stage'],
+                                                         i['finalStop']['reason'], i['finalStop']['diagnostic']) for i in n['issues']]
         for title, rows in (('Stops by attempt', c['stops']), ('Final stop of undelivered trials', c['finalStops'])):
             if rows:
                 lines += ['', '### ' + title, '', '| Stage | Reason | Diagnostic | Count |', '|---|---|---|---|']
