@@ -31,7 +31,7 @@ func TestOnlyTheOrchestratorReadsFailureRecords(t *testing.T) {
 		"worker": append(append([]string{}, executionPrivileges...), verificationRepairWorkerPrivileges...), "orchestrator": append(append([]string{}, repairOrchestratorPrivileges...), verificationRepairOrchestratorPrivileges...)}
 	for role, grants := range lists {
 		for _, grant := range grants {
-			if !strings.Contains(grant, " verification_failures ") && !strings.HasSuffix(strings.Split(grant, " TO ")[0], "verification_failures") {
+			if !strings.Contains(grant, "verification_failures") {
 				continue
 			}
 			switch {

@@ -260,7 +260,7 @@
         case 'blocked': s.blocked = e; markers.push({ type: 'blocked', e }); break;
         case 'quarantined': s.quarantined = e; markers.push({ type: 'quarantined', e }); break;
         case 'degraded': s.degraded.push(e); markers.push({ type: 'degraded', e }); break;
-        case 'retried': markers.push({ type: 'retried', e }); break;
+        case 'retried': s.retried = e; markers.push({ type: 'retried', e }); break;
       }
     }
     const list = [];
@@ -1148,8 +1148,9 @@
     if (s.effects) rows.push([t('tt.effects'), String(s.effects)]);
     if (s.degraded.length) rows.push([t('tt.degraded'), s.degraded.map((d) => d.diagnostic).join(', ')]);
     if (s.stale) rows.push([t('tt.stale'), t('tt.queuedover', { d: fmtDuration(Number(s.stale.attributes && s.stale.attributes.waitedMs) || 0) })]);
-    const attrs = s.terminal && s.terminal.attributes;
-    if (attrs) for (const k of ['phase', 'exitCode', 'changes', 'reason', 'round', 'childAttempt', 'repair']) if (attrs[k]) rows.push([k, attrs[k]]);
+    // A repair child's kind is on its retried event; terminal attributes win.
+    const attrs = Object.assign({}, s.retried && s.retried.attributes, s.terminal && s.terminal.attributes);
+    for (const k of ['phase', 'exitCode', 'changes', 'reason', 'round', 'childAttempt', 'repair']) if (attrs[k]) rows.push([k, attrs[k]]);
     return { title: (lane.issue ? '#' + lane.issue + ' · ' : '') + stageName(s.stage), rows };
   }
   function markerTooltip(lane, items) {
