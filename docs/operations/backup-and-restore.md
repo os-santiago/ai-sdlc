@@ -333,14 +333,21 @@ into a newer installation's schema, or into an older chart, is not supported.
 3. **Put the file on the backup volume.** Skip this step if the new
    installation uses the old backup claim (`backup.storage.existingClaim`).
    Otherwise create the inspect pod above without `readOnly` (in both places)
-   and copy the file and its checksum in. Keep their names:
+   and copy the file and its checksum in. Keep their names. Check the copy
+   before you delete the pod:
 
    ```bash
    file=ai-sdlc-20261125T021700Z.dump
-   kubectl -n ai-sdlc-runtime exec -i ai-sdlc-backup-inspect -- sh -c "cat > /backup/$file" < "$file"
-   kubectl -n ai-sdlc-runtime exec -i ai-sdlc-backup-inspect -- sh -c "cat > /backup/$file.sha256" < "$file.sha256"
+   kubectl -n ai-sdlc-runtime cp "$file" "ai-sdlc-backup-inspect:/backup/$file"
+   kubectl -n ai-sdlc-runtime cp "$file.sha256" "ai-sdlc-backup-inspect:/backup/$file.sha256"
+   kubectl -n ai-sdlc-runtime exec ai-sdlc-backup-inspect -- sh -c "cd /backup && sha256sum -c $file.sha256"
    kubectl -n ai-sdlc-runtime delete pod ai-sdlc-backup-inspect
    ```
+
+   `kubectl cp` needs `tar` in the pod; the PostgreSQL image has it. Do not
+   pipe the file into `kubectl exec -i ... -- sh -c "cat > ..."`: on a kind
+   cluster that cut a 320691-byte backup to 196608 bytes without an error.
+   If the check fails, copy the file again.
 
 4. **Restore.** Set `file` to the backup to restore and check it. Then create
    a Job from the CronJob with `BACKUP_MODE=restore` and `RESTORE_FILE`. The
@@ -427,6 +434,9 @@ into a newer installation's schema, or into an older chart, is not supported.
    Do not scale every Deployment to 1: that would start an intake the
    values pause.
 
+   The next backups count the restored file toward `backup.retention` like
+   any other, so they may prune it. Keep the copy you restored from.
+
 ### What restore does with roles and row-level security
 
 - **Roles.** Login roles belong to the PostgreSQL server, not to one
@@ -458,8 +468,10 @@ The backup holds only the runtime database. It does not hold:
 - **Kubernetes objects.** Secrets, ConfigMaps, Helm values, the authority
   policy and the identity Secrets are not in the dump. Keep a secured copy
   of the values and of the Secrets in the
-  [Secret contract](helm-chart-secret-contract.md). Restoring with new
-  identities or a new authority policy has not been tested.
+  [Secret contract](helm-chart-secret-contract.md). A restore into an
+  installation with newly generated identity Secrets was tested (see
+  [Test the restore](#test-the-restore)). A restore with a new authority
+  policy has not been tested.
 - **In-flight pods and workspaces.** Sandbox pods, their workspaces and
   model gateway state are not backed up. Work that was running at backup
   time comes back only as its database records. How each loop recovers
@@ -512,4 +524,36 @@ image, with a table that forces row-level security:
   back every row, the forced row-level security, the policy and the grant.
   The role then saw only its own rows.
 
-A restore on a live cluster has not been recorded yet.
+Observed on 2026-12-01 on two disposable single-node kind clusters (Podman),
+each installed with `./install.sh local` in maintenance mode. The namespace
+enforces the Kubernetes Pod Security `restricted` level, which the installer
+sets:
+
+- Backups ran on the schedule (`*/2 * * * *`, retention 2). Three scheduled
+  runs each took 4 to 6 seconds and wrote a 320691-byte archive; the third
+  pruned the oldest. Each file had mode `0640`, passed `sha256sum -c` and
+  `pg_restore --file=/dev/null`, and listed 77 `TABLE DATA`, 228 `POLICY`
+  and 61 `ROW SECURITY` entries.
+- A lock with a deadline 400 seconds past was refused while another process
+  held the `flock` on `.ai-sdlc-backup.reclaim`, then removed by the next
+  run once it was released.
+- The first cluster held 25 synthetic rows in `intake_cursors` and 37
+  `schema_migrations` rows. Its backup was copied off the cluster and the
+  cluster was deleted.
+- A second, fresh cluster had newly generated database and identity
+  Secrets. The restore followed steps 1 to 5 above in one shell. The first
+  copy into the volume, piped through `kubectl exec -i`, was cut short; the
+  restore Job refused it with `does not match its checksum` and the
+  database was not touched. After copying with `kubectl cp`, the restore
+  completed. The row counts of every table, a hash of the synthetic rows,
+  the 61 tables with forced row-level security, the 228 policies, the 638
+  table grants and the nine component roles matched the first cluster.
+- After step 5, the six components became ready with no restart and no
+  error in their logs, and connected with the new Secrets. A migrator re-run
+  applied nothing. The next scheduled backup completed.
+- A backup Job run with an arbitrary UID (1000680000), group 0 and that
+  `fsGroup`, as OpenShift's `restricted-v2` SCC would assign, also
+  completed.
+
+OpenShift itself was not available: admission by the `restricted-v2` SCC
+and OpenShift storage remain untested beyond the rendered pod spec.
