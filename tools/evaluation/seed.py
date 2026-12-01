@@ -11,8 +11,9 @@ and that carries the corpus label (for example `ai-sdlc-eval:v1`):
     runtime's trigger label is never added: the battery runner adds it when
     it starts an attempt;
   * found more than once, or found by title without the label: reported as a
-    conflict and nothing is created, so a second run never duplicates an
-    issue and a hand-edited issue is never shadowed.
+    conflict. Every repository is planned read-only before anything is
+    written, so a conflict anywhere creates nothing at all: a second run never
+    duplicates an issue and a hand-edited issue is never shadowed.
 
 `--check` makes no GitHub writes: it reports what a run would create
 (including the corpus label when the repository lacks it) and exits 1 when
@@ -82,9 +83,9 @@ class Gh:
         self._write()
         self.run(['label', 'create', label, '--repo', repository, '--color', LABEL_COLOR, '--description', description])
 
-    def create_issue(self, repository, title, body, label):
+    def create_issue(self, repository, title, body, label, trigger_label=evalcorpus.TRIGGER_LABEL):
         self._write()
-        if label == evalcorpus.TRIGGER_LABEL:
+        if label in (trigger_label, evalcorpus.TRIGGER_LABEL):
             raise GhError('refusing to add the trigger label')
         out = self.run(['issue', 'create', '--repo', repository, '--title', title, '--label', label, '--body-file', '-'], stdin=body)
         url = out.strip().splitlines()[-1] if out.strip() else ''
@@ -109,7 +110,7 @@ def label_names(issue):
     return {label.get('name') for label in issue.get('labels') or [] if isinstance(label, dict)}
 
 
-def plan_repository(gh, corpus, repository, definitions):
+def plan_repository(gh, corpus, repository, definitions, trigger_label=evalcorpus.TRIGGER_LABEL):
     """Matches definitions to existing issues in one repository, read-only."""
     label = corpus['label']
     labelled = gh.issues(repository, label=label)
@@ -134,7 +135,7 @@ def plan_repository(gh, corpus, repository, definitions):
                      if current != wanted]
             if drift:
                 row['drift'] = drift
-            if evalcorpus.TRIGGER_LABEL in label_names(found):
+            if trigger_label in label_names(found):
                 row['triggerLabel'] = True
         elif strays:
             row.update(action='conflict', reason='unlabelled', numbers=sorted(i['number'] for i in strays))
@@ -144,9 +145,12 @@ def plan_repository(gh, corpus, repository, definitions):
     return rows
 
 
-def seed(gh, corpus, repositories, only=None, check=False, out=None):
-    """Plans, and unless `check`, applies the seeding. Returns the exit code."""
+def seed(gh, corpus, repositories, only=None, check=False, out=None, trigger_label=evalcorpus.TRIGGER_LABEL):
+    """Plans every repository read-only, then, unless `check` or a conflict
+    was found anywhere, applies the plan. Returns the exit code."""
     out = out or sys.stdout
+    if corpus['label'] == trigger_label:
+        raise GhError('the corpus label must differ from the trigger label %s' % trigger_label)
     definitions = [d for d in corpus['issues'] if not only or d['id'] in only]
     unknown = sorted(set(only or ()) - {d['id'] for d in definitions})
     if unknown:
@@ -154,36 +158,41 @@ def seed(gh, corpus, repositories, only=None, check=False, out=None):
     groups = {}
     for definition in definitions:
         groups.setdefault(repositories[definition['repository']], []).append(definition)
-    changes = conflicts = 0
-    summary = {}
+    # Phase 1: read everything. Nothing is written until every repository
+    # is planned, so a conflict anywhere creates nothing at all.
+    plans = []
     for repository in sorted(groups):
         group = groups[repository]
-        labels = gh.labels(repository)
-        if corpus['label'] not in labels:
-            changes += 1
-            if check:
-                print(json.dumps({'repository': repository, 'label': corpus['label'], 'action': 'create-label'}), file=out)
-            else:
+        missing_label = corpus['label'] not in gh.labels(repository)
+        missing_tags = [tag for tag in sorted({d['baseline'] for d in group}) if not gh.has_tag(repository, tag)]
+        rows = plan_repository(gh, corpus, repository, group, trigger_label)
+        plans.append((repository, group, missing_label, missing_tags, rows))
+    conflicts = sum(1 for plan in plans for row in plan[4] if row['action'] == 'conflict')
+    changes = sum(plan[2] + sum(1 for row in plan[4] if row['action'] == 'create') for plan in plans)
+    apply = not check and not conflicts
+    # Phase 2: report, and write only when the whole plan is clean.
+    summary = {}
+    for repository, group, missing_label, missing_tags, rows in plans:
+        if missing_label:
+            action = 'create-label'
+            if apply:
                 gh.create_label(repository, corpus['label'], 'ai-sdlc evaluation corpus %s (not a trigger)' % corpus['name'])
-                print(json.dumps({'repository': repository, 'label': corpus['label'], 'action': 'created-label'}), file=out)
-        for tag in sorted({d['baseline'] for d in group}):
-            if not gh.has_tag(repository, tag):
-                print(json.dumps({'repository': repository, 'baseline': tag, 'warning': 'baseline tag missing'}), file=out)
-        for row, definition in zip(plan_repository(gh, corpus, repository, group), group):
-            if row['action'] == 'conflict':
-                conflicts += 1
-            elif row['action'] == 'create':
-                changes += 1
-                if check:
-                    row['action'] = 'would-create'
-                else:
-                    row['number'] = gh.create_issue(repository, row['title'], definition['bodyText'], corpus['label'])
+                action = 'created-label'
+            print(json.dumps({'repository': repository, 'label': corpus['label'], 'action': action}), file=out)
+        for tag in missing_tags:
+            print(json.dumps({'repository': repository, 'baseline': tag, 'warning': 'baseline tag missing'}), file=out)
+        for row, definition in zip(rows, group):
+            if row['action'] == 'create':
+                if apply:
+                    row['number'] = gh.create_issue(repository, row['title'], definition['bodyText'], corpus['label'], trigger_label)
                     row['action'] = 'created'
+                else:
+                    row['action'] = 'would-create' if check else 'not-created'
             if 'number' in row:
                 summary.setdefault(repository, []).append(row['number'])
             print(json.dumps(row, sort_keys=True), file=out)
     print(json.dumps({'summary': {r: ','.join(str(n) for n in sorted(ns)) for r, ns in sorted(summary.items())},
-                      'changes': changes, 'conflicts': conflicts, 'check': check}, sort_keys=True), file=out)
+                      'changes': changes, 'conflicts': conflicts, 'check': check, 'applied': apply}, sort_keys=True), file=out)
     if conflicts:
         return 2
     return 1 if check and changes else 0
@@ -196,6 +205,8 @@ def main(argv=None):
                         help='Repository for a role instead of the corpus default (repeatable), for example go=me/ai-sdlc-sample')
     parser.add_argument('--only', help='Comma-separated corpus ids to seed (default: all)')
     parser.add_argument('--check', action='store_true', help='Report what would change; make no GitHub writes')
+    parser.add_argument('--trigger-label', default=evalcorpus.TRIGGER_LABEL,
+                        help="The installation's trigger label (intake triggerLabel; default %(default)s): never added")
     parser.add_argument('--gh', default='gh', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -206,7 +217,7 @@ def main(argv=None):
     repositories.update(dict(args.repository))
     only = [i for i in args.only.split(',') if i] if args.only else None
     try:
-        return seed(Gh(args.gh, writes=not args.check), corpus, repositories, only, args.check)
+        return seed(Gh(args.gh, writes=not args.check), corpus, repositories, only, args.check, trigger_label=args.trigger_label)
     except (GhError, ValueError) as error:
         print('seed: %s' % error, file=sys.stderr)
         return 3

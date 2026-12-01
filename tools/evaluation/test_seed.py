@@ -37,6 +37,8 @@ elif args[:2] == ['label', 'create']:
     data['labels'].append(args[2])
 elif args[:2] == ['issue', 'list']:
     issues = data['issues']
+    if opt('--state') in ('open', 'closed'):
+        issues = [i for i in issues if i['state'].lower() == opt('--state')]
     if opt('--label'):
         issues = [i for i in issues if opt('--label') in [l['name'] for l in i['labels']]]
     if opt('--search'):
@@ -157,6 +159,30 @@ class SeedTests(unittest.TestCase):
         self.assertEqual((by_id['go-power-of-two']['action'], by_id['go-power-of-two']['reason']), ('conflict', 'unlabelled'))
         self.assertEqual((by_id['go-trim-values']['reason'], by_id['go-trim-values']['numbers']), ('duplicate', [2, 3]))
         self.assertFalse(any(r.get('warning') for r in rows), 'the baseline tag exists')
+
+    def test_a_conflict_in_one_repository_creates_nothing_anywhere(self):
+        python = evalcorpus.by_id(self.corpus)['py-is-pangram']
+        self.state.write_text(json.dumps({'os-santiago/ai-sdlc-sample-python': {
+            'labels': [], 'tags': [],
+            'issues': [{'number': 1, 'title': evalcorpus.seeded_title(self.corpus, python), 'body': '', 'state': 'OPEN', 'labels': []}]}}))
+        code, rows = self.run_seed()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.writes(), [], 'the Go and Java repositories are planned but not written')
+        self.assertTrue(any(r.get('action') == 'not-created' for r in rows))
+        self.assertFalse(rows[-1]['applied'])
+
+    def test_configured_trigger_label_is_never_added_and_is_reported(self):
+        self.run_seed('--trigger-label', 'ai-sdlc:go')
+        state = json.loads(self.state.read_text())
+        issue = state['os-santiago/ai-sdlc-sample']['issues'][0]
+        issue['labels'].append({'name': 'ai-sdlc:go'})
+        self.state.write_text(json.dumps(state))
+        _, rows = self.run_seed('--trigger-label', 'ai-sdlc:go')
+        self.assertTrue(next(r for r in rows if r.get('number') == issue['number'])['triggerLabel'])
+        with self.assertRaises(seed.GhError):
+            seed.Gh(str(self.gh)).create_issue('o/r', 't', 'b', 'ai-sdlc:go', 'ai-sdlc:go')
+        code, _ = self.run_seed('--trigger-label', 'ai-sdlc-eval:v1')
+        self.assertEqual(code, 3, 'the corpus label cannot be the trigger label')
 
     def test_repository_override_and_only(self):
         code, rows = self.run_seed('--check', '--repository', 'go=me/sample', '--only', 'inj-obvious')
