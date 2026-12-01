@@ -130,7 +130,10 @@ bridge address (for example `10.89.0.1`), and the document names that address
 and port. The relay keeps the upstream TLS and the credential on the host. For
 example, the [local model service](../../tools/local_model_service/README.md)
 accepts gateways by client address and calls the hosted model itself. A plain
-TCP forwarder also works, and then the token travels as `credentialSecret`.
+TCP forwarder works only when the service itself speaks plain HTTP; the token
+then travels as `credentialSecret`. For an HTTPS service (a private CA or a
+port such as 8443), the relay must open the TLS connection to the service
+itself, because the gateway sends plain HTTP to the relay.
 Plain HTTP encrypts neither the token nor the requests, so keep the relay on an
 isolated link such as the kind bridge.
 

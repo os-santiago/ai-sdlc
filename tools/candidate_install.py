@@ -388,6 +388,9 @@ def desired_values(root, image_lock_path, lock, verification=False, review=False
 # same bounds (runtime/k8s/tools/model_adapters.py read_credential).
 UPSTREAM_CREDENTIAL_SECRET = 'ai-sdlc-model-upstream-credential'
 MAX_UPSTREAM_CREDENTIAL_BYTES = 4096
+RERUN_WITHOUT_TOKEN_NOTICE = ('Warning: the model upstream names no credential, so the gateways stop using the '
+                              'installed ai-sdlc-model-upstream-credential Secret; pass --model-credential-file '
+                              'or name it in the document to keep it')
 
 
 def read_upstream_credential(path):
@@ -495,9 +498,8 @@ def model_credentials(kubectl, cluster_uid, auth_file, refresh=False, installer=
         # A re-run whose document clears credentialSecret and gives no file
         # stops sending the installed token; the Secret itself is kept.
         import sys
-        print('Warning: the model upstream names no credential, so the gateways stop using the installed '
-              + UPSTREAM_CREDENTIAL_SECRET + ' Secret; pass --model-credential-file or name it in the document '
-              'to keep it', file=sys.stderr)
+        # A fixed message: no Secret-derived value is formatted into it.
+        print(RERUN_WITHOUT_TOKEN_NOTICE, file=sys.stderr)
     if not codex:
         return ''
     return resource_version(kubectl, 'ai-sdlc-codex-auth', run)
