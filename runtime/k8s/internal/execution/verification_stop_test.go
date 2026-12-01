@@ -1,0 +1,135 @@
+package execution
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// Issue #898: a decision refusal records, in its own transaction, the
+// database time of the stop and the enumerated decide reason
+// (verification_stops, 0050). The verifier is insert-only, never chooses the
+// time, and can name a decision only for a decision refusal.
+func TestVerificationRefusalRecordsItsDecisionAndStopTime(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	// The verifier's grant, exactly as role provisioning gives it.
+	if _, err := f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := func() (s string) {
+		if f.Admin.Pool.QueryRow(`SELECT state||':'||reason FROM verification_requests WHERE id=$1`, r.ID).Scan(&s) != nil {
+			t.Fatal("state")
+		}
+		return s
+	}
+	stop := func() (decision string, at time.Time, n int) {
+		if f.Admin.Pool.QueryRow(`SELECT count(*),COALESCE(max(decision),''),COALESCE(max(stopped_at),'epoch') FROM verification_stops WHERE verification_id=$1`, r.ID).Scan(&n, &decision, &at) != nil {
+			t.Fatal("stop")
+		}
+		return decision, at, n
+	}
+	// A decision on a stop that is not a decision refusal, or outside the
+	// closed set, changes nothing.
+	for _, bad := range [][2]string{{"uncertain", "regression"}, {"comparison-failed", "made-up"}, {"comparison-failed", "Regression"}} {
+		if db.StopVerificationWithDecision(ctx, c, bad[0], bad[1]) == nil {
+			t.Fatal("an invalid decision was recorded", bad)
+		}
+	}
+	if _, _, n := stop(); n != 0 || state() != "claimed:" {
+		t.Fatal("a refused decision changed the journal", n, state())
+	}
+	var before time.Time
+	if err = f.Admin.Pool.QueryRow(`SELECT clock_timestamp()`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.StopVerificationWithDecision(ctx, c, "comparison-failed", "no-test-change"); err != nil {
+		t.Fatal(err)
+	}
+	decision, at, n := stop()
+	if n != 1 || decision != "no-test-change" || at.Before(before) || state() != "failed:comparison-failed" {
+		t.Fatal("refusal and its stop record not committed together", n, decision, at, before, state())
+	}
+	// Immutable and insert-only for the verifier: no rewrite, removal, read
+	// or second record.
+	for _, statement := range []string{`UPDATE verification_stops SET decision='regression'`, `DELETE FROM verification_stops`, `SELECT count(*) FROM verification_stops`,
+		`INSERT INTO verification_stops(verification_id,decision,stopped_at) VALUES('` + r.ID + `','',clock_timestamp())`} {
+		if _, err = db.Pool.ExecContext(ctx, statement); err == nil {
+			t.Fatal("the verifier escaped insert-only", statement)
+		}
+	}
+	if db.StopVerificationWithDecision(ctx, c, "comparison-failed", "regression") == nil {
+		t.Fatal("a stopped verification stopped again")
+	}
+	// The database refuses a decision outside the set, and the verifier's
+	// policy refuses a decision on a stop that is not a decision refusal.
+	if _, err = f.Admin.Pool.Exec(`DELETE FROM verification_stops WHERE verification_id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Admin.Pool.Exec(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,'made-up')`, r.ID); err == nil {
+		t.Fatal("the schema admitted an unknown decision")
+	}
+	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET reason='uncertain' WHERE id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id,decision) VALUES($1,'regression')`, r.ID); err == nil {
+		t.Fatal("a decision was recorded on an uncertain stop")
+	}
+	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id) VALUES($1)`, r.ID); err != nil {
+		t.Fatal("an uncertain stop could not record its time", err)
+	}
+	for _, statement := range []string{`UPDATE verification_requests SET reason='expired' WHERE id=$1`, `DELETE FROM verification_stops WHERE verification_id=$1`} {
+		if _, err = f.Admin.Pool.Exec(statement, r.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id) VALUES($1)`, r.ID); err == nil {
+		t.Fatal("a stop record was written for an expiry, which is not the verifier's stop")
+	}
+}
+
+// Recording the stop never blocks the stop: a verifier without the 0050
+// grant still records its refusal (readers fall back to the request's
+// times), and the failure-summary refusal records candidate-failed.
+func TestVerificationStopRecordNeverBlocksTheStop(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	if _, err := f.Admin.Pool.Exec(`REVOKE ALL ON verification_stops FROM aisdlc_verifier`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.StopVerificationWithDecision(ctx, c, "comparison-failed", "regression"); err != nil {
+		t.Fatal("a missing stop grant blocked the refusal", err)
+	}
+	var n int
+	var s string
+	if err = f.Admin.Pool.QueryRow(`SELECT (SELECT count(*) FROM verification_stops),state||':'||reason FROM verification_requests WHERE id=$1`, r.ID).Scan(&n, &s); err != nil || n != 0 || s != "failed:comparison-failed" {
+		t.Fatal("refusal without its record", n, s, err)
+	}
+
+	f, db, r = verificationClaimFixture(t)
+	for _, grant := range []string{store.VerificationFailureGrant, store.VerificationStopGrant} {
+		if _, err = f.Admin.Pool.Exec(grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c, err = db.ClaimVerification(ctx, r.ID, r.PayloadDigest); err != nil {
+		t.Fatal(err)
+	}
+	record := []byte(`{"version":"ai-sdlc.verification-failure/v1","summary":{"failingTests":["a.B.c"]}}`)
+	if err = db.StopVerificationWithFailure(ctx, c, r.PayloadDigest, record); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Admin.Pool.QueryRow(`SELECT decision FROM verification_stops WHERE verification_id=$1`, r.ID).Scan(&s); err != nil || s != store.VerificationFailureReason {
+		t.Fatal("failure-summary refusal without its decision", s, err)
+	}
+}

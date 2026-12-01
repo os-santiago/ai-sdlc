@@ -1,6 +1,7 @@
 package verificationflow
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strconv"
@@ -79,6 +80,33 @@ func refusalReason(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// stopDecision is the decide reason recorded with a stop (store
+// StopVerificationWithDecision): the refusal's reason when the stop is a
+// decision refusal ("comparison-failed") and the reason is a known constant,
+// otherwise none. An uncertain stop never names a decision, even when a
+// refusal preceded it (its claim lapsed before the refusal was recorded).
+func stopDecision(reason string, refused DecisionError) string {
+	if reason != "comparison-failed" || !refusalReason(refused.Reason) {
+		return ""
+	}
+	return refused.Reason
+}
+
+// verificationStopper records a plain stop (store.DB).
+type verificationStopper interface {
+	StopVerificationWithDecision(ctx context.Context, c store.VerificationClaim, reason, decision string) error
+}
+
+// stopVerification records a stop without a failure record: a decision
+// refusal with its decide reason, or any other stop. A refusal that can no
+// longer be recorded (the claim lapsed between the check and the update) is
+// recorded as uncertain, without a decision.
+func stopVerification(ctx context.Context, db verificationStopper, claim store.VerificationClaim, reason string, refused DecisionError) {
+	if db.StopVerificationWithDecision(ctx, claim, reason, stopDecision(reason, refused)) != nil && reason != "uncertain" {
+		_ = db.StopVerificationWithDecision(ctx, claim, "uncertain", "")
+	}
 }
 
 // RefusalDetail is the bounded detail of a secret refusal for the stop log,
