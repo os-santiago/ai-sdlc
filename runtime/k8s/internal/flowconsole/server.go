@@ -137,6 +137,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/events", s.events)
 	mux.HandleFunc("/api/snapshot", s.snapshot)
 	mux.HandleFunc("/api/work", s.work)
+	mux.HandleFunc("/api/factory", s.factory)
 	mux.HandleFunc("/api/contract", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(Contract())
@@ -230,6 +231,28 @@ func (s *Server) work(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	doc := Work(s.Hub.Events())
+	w.Header().Set("Content-Type", "application/json")
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
+	json.NewEncoder(w).Encode(doc)
+}
+
+// factory serves the factory view of the retained history
+// (FactoryDocument), read at the source's last observation. It shares the
+// snapshot concurrency bound.
+func (s *Server) factory(w http.ResponseWriter, r *http.Request) {
+	select {
+	case s.snapshots <- struct{}{}:
+		defer func() { <-s.snapshots }()
+	default:
+		http.Error(w, "too many snapshot requests", http.StatusServiceUnavailable)
+		return
+	}
+	status := s.Hub.Status()
+	now := status.ObservedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	doc := Factory(s.Hub.Events(), status, now)
 	w.Header().Set("Content-Type", "application/json")
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
 	json.NewEncoder(w).Encode(doc)

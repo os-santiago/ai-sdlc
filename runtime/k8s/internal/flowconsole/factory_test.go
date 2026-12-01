@@ -1,0 +1,646 @@
+package flowconsole
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+)
+
+const liveFactoryFixture = "../../components/flow-console/fixtures/factory-live-2026-12-01.jsonl"
+
+var liveFactoryNow = time.Date(2026, 12, 1, 9, 7, 24, 0, time.UTC)
+
+func loadFactoryFixture(t *testing.T) []flowevent.Event {
+	t.Helper()
+	file, err := os.Open(liveFactoryFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	events, err := LoadFixture(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func flowOf(t *testing.T, doc FactoryDocument, issue int) FactoryFlow {
+	t.Helper()
+	for _, f := range doc.Flows {
+		if f.Issue == issue {
+			return f
+		}
+	}
+	t.Fatal("no flow for issue", issue)
+	return FactoryFlow{}
+}
+
+// The live snapshot of 2026-12-01 (issues 1, 2 and 14 of the public fork):
+// #14 merged; #2 was published, its external review child was refused at
+// verification and the verification repair ended in a terminal rejection;
+// #1 was refused at verification. The journal recorded only
+// reason=comparison-failed for both refusals, so their decide reason is not
+// recorded.
+func TestFactoryLiveFixture(t *testing.T) {
+	doc := Factory(loadFactoryFixture(t), Status{Source: "journal", Window: "24h0m0s"}, liveFactoryNow)
+	if doc.Version != FactoryVersion || doc.Window.Events != 182 || doc.Window.Span != "24h0m0s" || doc.Window.From == nil {
+		t.Fatalf("window %+v", doc.Window)
+	}
+	y := doc.Yield
+	if y.Flows != 3 || y.Delivered != 1 || y.Failed != 2 || y.InProgress != 0 || y.Terminal != 3 || y.FirstPass != 1 ||
+		y.RepairedTerminal != 1 || y.RepairedDelivered != 0 {
+		t.Fatalf("yield %+v", y)
+	}
+	if *y.SuccessRate != 1.0/3 || *y.FirstPassYield != 1.0/3 || *y.RepairRecovery != 0 {
+		t.Fatal("rates", *y.SuccessRate, *y.FirstPassYield, *y.RepairRecovery)
+	}
+
+	d := flowOf(t, doc, 14)
+	if d.Outcome != OutcomeDelivered || d.Category != CategoryDelivered || d.Station != "merge" || d.Repaired || d.Decided.Stage != "merge" ||
+		d.LeadTimeMs == nil || d.Interruptions != 2 {
+		t.Fatalf("#14 %+v", d)
+	}
+	// Intake at 08:12:37.6 to the merge verdict at 08:45:23.
+	if *d.LeadTimeMs < 32*60*1000 || *d.LeadTimeMs > 33*60*1000 {
+		t.Fatal("#14 lead time", *d.LeadTimeMs)
+	}
+
+	r := flowOf(t, doc, 2)
+	if r.Outcome != OutcomeFailed || r.Category != "repair-refused" || r.Station != "repair" || r.Cause != "terminal-rejection" ||
+		r.Trigger == nil || *r.Trigger != (FactoryCause{Station: "verification", Cause: CauseNotRecorded}) ||
+		!r.Repaired || len(r.RepairOrigins) != 1 || r.RepairOrigins[0] != "external-review" || r.Attempts != 2 ||
+		r.Decided.Step != "repair" || r.Decided.Attempt != 2 {
+		t.Fatalf("#2 %+v trigger %+v", r, r.Trigger)
+	}
+	wantPath := []string{"intake", "admission", "generation", "intake", "admission", "generation", "intake", "admission", "generation",
+		"verification", "review", "publication", "external-review", "repair", "generation", "verification", "repair"}
+	if len(r.Path) != len(wantPath) {
+		t.Fatal("#2 path", r.Path)
+	}
+	for i := range wantPath {
+		if r.Path[i] != wantPath[i] {
+			t.Fatal("#2 path", r.Path)
+		}
+	}
+
+	v := flowOf(t, doc, 1)
+	if v.Outcome != OutcomeFailed || v.Category != "verification-refused" || v.Station != "verification" || v.Cause != CauseNotRecorded ||
+		v.Trigger != nil || v.Repaired {
+		t.Fatalf("#1 %+v", v)
+	}
+
+	if len(doc.Failures) != 2 {
+		t.Fatalf("failures %+v", doc.Failures)
+	}
+	if doc.Lots.Count != 1 || doc.Lots.Bucket != "hour" || len(doc.Lots.Buckets) != 2 || doc.Lots.Buckets[0].Count != 1 || *doc.Lots.LeadP50Ms != *d.LeadTimeMs {
+		t.Fatalf("lots %+v", doc.Lots)
+	}
+	// Tool errors of #2 (both followed by more work) and its uncertain stop
+	// (followed by a new admission and work): all resolved.
+	if doc.Incidents.Total != 3 || doc.Incidents.Open != 0 {
+		t.Fatalf("incidents %+v", doc.Incidents)
+	}
+	st := map[string]FactoryStation{}
+	for _, s := range doc.Stations {
+		st[s.Station] = s
+	}
+	if len(doc.Stations) != len(Stations) || st["generation"].Work != flowevent.WorkGenerative || st["review"].Work != flowevent.WorkGenerative ||
+		st["verification"].Work != flowevent.WorkAutomated || st["merge"].Work != flowevent.WorkAutomated {
+		t.Fatalf("station work %+v", doc.Stations)
+	}
+	// Generation: three candidates captured (#1, #2, #14) and the child's,
+	// two stops (#2 uncertain, #14 authority-revoked).
+	if g := st["generation"]; g.Completed != 4 || g.Stopped != 2 || g.Refused != 0 || g.Runs != 5 || g.Waits != 6 {
+		t.Fatalf("generation %+v", g)
+	}
+	if v := st["verification"]; v.Completed != 2 || v.Refused != 2 || v.Runs != 4 {
+		t.Fatalf("verification %+v", v)
+	}
+	if r := st["repair"]; r.Completed != 1 || r.Refused != 1 || r.Measured || r.ProcessingP50Ms != nil {
+		t.Fatalf("repair %+v", r)
+	}
+	if m := st["merge"]; m.Completed != 1 || m.Waits != 1 || *m.QueueP50Ms < 9000 || *m.QueueP50Ms > 11000 {
+		t.Fatalf("merge %+v", m)
+	}
+	// #14's first work item waited 7 min 46 s unclaimed until authority was
+	// revoked: queue time, never processing time.
+	if g := st["generation"]; *g.QueueP90Ms < 7*60*1000 {
+		t.Fatalf("generation queue %+v", g)
+	}
+	if doc.Bottleneck == nil || doc.Bottleneck.Station != "generation" || doc.Bottleneck.Metric != "load-share" || doc.Bottleneck.Share <= 0.5 {
+		t.Fatalf("bottleneck %+v", doc.Bottleneck)
+	}
+}
+
+// The decide reason, once events carry it, is the refusal's cause.
+func TestFactoryVerificationDecision(t *testing.T) {
+	events := loadFactoryFixture(t)
+	for i, e := range events {
+		if e.Stage == "verification" && e.Step == "verdict" && e.Kind == flowevent.KindFailed {
+			decision := "candidate-failed"
+			if e.Issue == 1 {
+				decision = "no-test-change"
+			}
+			a := map[string]string{"decision": decision}
+			for k, v := range e.Attributes {
+				a[k] = v
+			}
+			events[i].Attributes = a
+		}
+	}
+	doc := Factory(events, Status{}, liveFactoryNow)
+	if v := flowOf(t, doc, 1); v.Category != "verification-refused" || v.Cause != "no-test-change" {
+		t.Fatalf("#1 %+v", v)
+	}
+	if r := flowOf(t, doc, 2); r.Trigger == nil || *r.Trigger != (FactoryCause{Station: "verification", Cause: "candidate-failed"}) || r.Cause != "terminal-rejection" {
+		t.Fatalf("#2 %+v", r)
+	}
+}
+
+// fb builds one lane of synthetic events.
+type fb struct {
+	t      *testing.T
+	events []flowevent.Event
+	issue  int
+	item   string
+	at     time.Time
+}
+
+func newFB(t *testing.T, issue int) *fb {
+	return &fb{t: t, issue: issue, item: "00000000-0000-4000-8000-" + strconv.FormatInt(int64(100000000000+issue), 10), at: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+// add appends an event dt after the previous one.
+func (b *fb) add(dt time.Duration, attempt int, stage, step, kind, diagnostic string, attributes ...string) *fb {
+	b.t.Helper()
+	b.at = b.at.Add(dt)
+	var a map[string]string
+	for i := 0; i+1 < len(attributes); i += 2 {
+		if a == nil {
+			a = map[string]string{}
+		}
+		a[attributes[i]] = attributes[i+1]
+	}
+	e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("factory-test", strconv.Itoa(b.issue), strconv.Itoa(len(b.events))), Time: b.at,
+		Component: flowevent.ComponentOf(stage), Repository: "example-org/service", Issue: b.issue, Attempt: attempt, Stage: stage, Step: step, Kind: kind,
+		Work: flowevent.Classify(stage, step), Diagnostic: diagnostic, Attributes: a}
+	if stage != "intake" && stage != "admission" {
+		e.WorkItem = b.item
+	} else {
+		e.Attempt = 0
+	}
+	if err := e.Validate(); err != nil {
+		b.t.Fatal(err)
+	}
+	b.events = append(b.events, e)
+	return b
+}
+
+func (b *fb) admitted() *fb {
+	return b.add(0, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "")
+}
+
+// stage runs a claimed stage to its verdict (or the execution candidate).
+func (b *fb) stage(attempt int, stage, kind, diagnostic string, attributes ...string) *fb {
+	step := "verdict"
+	if stage == "execution" {
+		step = "candidate"
+		if kind != flowevent.KindCompleted {
+			step = "stop"
+		}
+	}
+	return b.add(time.Second, attempt, stage, "queued", flowevent.KindWaiting, "").
+		add(10*time.Second, attempt, stage, "claim", flowevent.KindStarted, "").
+		add(time.Minute, attempt, stage, step, kind, diagnostic, attributes...)
+}
+
+func (b *fb) delivered(attempt int) *fb {
+	return b.stage(attempt, "verification", flowevent.KindCompleted, "").stage(attempt, "review", flowevent.KindCompleted, "").
+		stage(attempt, "publication", flowevent.KindCompleted, "").stage(attempt, "merge", flowevent.KindCompleted, "")
+}
+
+func classifyOne(t *testing.T, b *fb) FactoryFlow {
+	t.Helper()
+	doc := Factory(b.events, Status{}, b.at.Add(time.Minute))
+	if len(doc.Flows) != 1 {
+		t.Fatal("flows", len(doc.Flows))
+	}
+	return doc.Flows[0]
+}
+
+// Every category, from synthetic events: the category, its station, its
+// cause and the event that decided it.
+func TestFactoryClassifiesEveryCategory(t *testing.T) {
+	F, S, C := flowevent.KindFailed, flowevent.KindStoppedSafely, flowevent.KindCompleted
+	cases := []struct {
+		name                     string
+		build                    func(b *fb)
+		outcome, category, cause string
+		station, state           string
+		trigger                  *FactoryCause
+		repaired                 bool
+	}{
+		{"delivered first pass", func(b *fb) { b.admitted().stage(1, "execution", C, "").delivered(1) }, OutcomeDelivered, CategoryDelivered, "", "merge", "", nil, false},
+		{"in progress generating", func(b *fb) {
+			b.admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "")
+		}, OutcomeInProgress, CategoryInProgress, "", "generation", "working", nil, false},
+		{"in progress awaiting merge", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "")
+		}, OutcomeInProgress, CategoryInProgress, "", "merge", "queued", nil, false},
+		{"in progress lease lapsed", func(b *fb) {
+			b.admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+				add(time.Minute, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed")
+		}, OutcomeInProgress, CategoryInProgress, "", "generation", "blocked", nil, false},
+		{"verification refused with decision", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed", "reason", "comparison-failed", "decision", "regression")
+		}, OutcomeFailed, "verification-refused", "regression", "verification", "", nil, false},
+		{"verification refused without decision", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed", "reason", "comparison-failed")
+		}, OutcomeFailed, "verification-refused", CauseNotRecorded, "verification", "", nil, false},
+		{"verification stopped", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", S, "expired", "reason", "expired")
+		}, OutcomeFailed, "verification-stopped", "expired", "verification", "", nil, false},
+		{"review requested changes", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", F, "request-changes", "reason", "request-changes")
+		}, OutcomeFailed, "review-refused", "request-changes", "review", "", nil, false},
+		{"repair exhausted", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed", "decision", "candidate-failed").
+				add(time.Minute, 1, "verification", "repair", S, "exhausted", "repair", "verification", "status", "exhausted")
+		}, OutcomeFailed, "repair-stopped", "exhausted", "repair", "", &FactoryCause{"verification", "candidate-failed"}, false},
+		{"repair terminal rejection", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed", "decision", "candidate-failed").
+				add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "repair", "verification", "status", "forwarded").
+				add(time.Second, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1", "repair", "verification").
+				stage(2, "execution", C, "").stage(2, "verification", F, "comparison-failed", "decision", "test-deleted").
+				add(time.Minute, 2, "verification", "repair", F, "terminal-rejection", "repair", "verification", "status", "terminal-rejection")
+		}, OutcomeFailed, "repair-refused", "terminal-rejection", "repair", "", &FactoryCause{"verification", "test-deleted"}, true},
+		{"repair not authorized", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed").
+				add(time.Minute, 1, "verification", "repair", S, "not-authorized", "status", "not-authorized")
+		}, OutcomeFailed, "repair-stopped", "not-authorized", "repair", "", &FactoryCause{"verification", CauseNotRecorded}, false},
+		{"repaired and delivered", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed", "decision", "candidate-failed").
+				add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "status", "forwarded").
+				add(time.Second, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1", "repair", "verification").
+				stage(2, "execution", C, "").delivered(2)
+		}, OutcomeDelivered, CategoryDelivered, "", "merge", "", nil, true},
+		{"external review expired", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
+				add(time.Minute, 1, "external-review", "round", flowevent.KindStarted, "", "round", "1").
+				add(time.Hour, 1, "external-review", "round", S, "expired", "round", "1", "status", "expired")
+		}, OutcomeFailed, "external-review-stopped", "expired", "external-review", "", nil, false},
+		{"admission rejected", func(b *fb) {
+			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", F, "rejected", "decision", "rejected", "risk", "critical")
+		}, OutcomeFailed, "admission-refused", "rejected", "admission", "", nil, false},
+		{"admission needs a person", func(b *fb) {
+			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+		}, OutcomeInProgress, CategoryInProgress, "", "admission", "blocked", nil, false},
+		{"execution stopped", func(b *fb) {
+			b.admitted().stage(1, "execution", S, "worker-exit-22", "reason", "uncertain", "exitCode", "22")
+		}, OutcomeFailed, "generation-stopped", "worker-exit-22", "generation", "", nil, false},
+		{"publication refused", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", F, "rejected", "reason", "rejected")
+		}, OutcomeFailed, "publication-refused", "rejected", "publication", "", nil, false},
+		{"merge stopped", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
+				stage(1, "merge", S, "revoked", "reason", "revoked")
+		}, OutcomeFailed, "merge-stopped", "revoked", "merge", "", nil, false},
+		{"quarantined publication", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", S, "uncertain", "reason", "uncertain").
+				add(0, 1, "publication", "pull-request", flowevent.KindQuarantined, "unresolved-effect", "reason", "uncertain")
+		}, OutcomeFailed, CategoryQuarantined, "unresolved-effect", "publication", "", &FactoryCause{"publication", "uncertain"}, false},
+		{"quarantine reconciled", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", S, "uncertain", "reason", "uncertain").
+				add(0, 1, "publication", "pull-request", flowevent.KindQuarantined, "unresolved-effect").
+				add(5*time.Minute, 1, "publication", "reconciled", flowevent.KindProgressed, "not-sent", "effect", "pull-request")
+		}, OutcomeFailed, "publication-stopped", "uncertain", "publication", "", nil, false},
+		{"cleanup uncertain after refusal", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", F, "comparison-failed", "decision", "harness-changed").
+				add(0, 1, "verification", "cleanup", flowevent.KindQuarantined, "cleanup-uncertain", "cleanup", "uncertain")
+		}, OutcomeFailed, CategoryQuarantined, "cleanup-uncertain", "verification", "", &FactoryCause{"verification", "harness-changed"}, false},
+		{"unclassified stop", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").add(time.Minute, 1, "verification", "tests", F, "")
+		}, OutcomeFailed, CategoryUnclassified, CauseUnknown, "verification", "", nil, false},
+		{"stop without a reason", func(b *fb) {
+			b.admitted().stage(1, "execution", S, "")
+		}, OutcomeFailed, "generation-stopped", CauseUnknown, "generation", "", nil, false},
+		{"stopped then restarted is in progress", func(b *fb) {
+			b.admitted().stage(1, "execution", S, "uncertain", "reason", "uncertain").
+				add(time.Minute, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1").
+				add(time.Second, 2, "execution", "queued", flowevent.KindWaiting, "")
+		}, OutcomeInProgress, CategoryInProgress, "", "generation", "queued", nil, false},
+	}
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := newFB(t, 100+i)
+			c.build(b)
+			f := classifyOne(t, b)
+			if f.Outcome != c.outcome || f.Category != c.category || f.Cause != c.cause || f.Station != c.station || f.State != c.state || f.Repaired != c.repaired {
+				t.Fatalf("got %s %s cause=%q station=%s state=%q repaired=%v, path %v", f.Outcome, f.Category, f.Cause, f.Station, f.State, f.Repaired, f.Path)
+			}
+			if (f.Trigger == nil) != (c.trigger == nil) || (c.trigger != nil && *f.Trigger != *c.trigger) {
+				t.Fatalf("trigger %+v, want %+v", f.Trigger, c.trigger)
+			}
+			if f.Decided.ID == "" {
+				t.Fatal("no deciding event")
+			}
+		})
+	}
+}
+
+// A stop of one work item while another work item of the same flow runs
+// does not end the flow, and an admission refusal while work runs does not
+// either.
+func TestFactoryStopWhileAnotherWorkItemRuns(t *testing.T) {
+	b := newFB(t, 7).admitted()
+	b.add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	first := b.item
+	b.item = "00000000-0000-4000-8000-000000000777"
+	b.add(time.Second, 0, "admission", "decision", flowevent.KindFailed, "rejected", "decision", "rejected").
+		add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	b.item = first
+	b.add(time.Minute, 1, "execution", "stop", flowevent.KindStoppedSafely, "authority-revoked")
+	f := classifyOne(t, b)
+	if f.Outcome != OutcomeInProgress || f.Station != "generation" || f.State != "queued" || f.Interruptions != 2 {
+		t.Fatalf("%+v", f)
+	}
+}
+
+// Labels after the work ended neither decide nor resume a flow.
+func TestFactoryLabelsDoNotDecide(t *testing.T) {
+	b := newFB(t, 8).admitted().stage(1, "execution", C(), "").delivered(1).
+		add(time.Minute, 0, "intake", "observed", flowevent.KindCompleted, "", "generation", "2").
+		add(time.Second, 0, "admission", "issue-closed", flowevent.KindCompleted, "", "decision", "rejected").
+		add(time.Second, 0, "admission", "after-issue-closed", flowevent.KindFailed, "rejected", "decision", "rejected")
+	if f := classifyOne(t, b); f.Outcome != OutcomeDelivered {
+		t.Fatalf("%+v", f)
+	}
+	r := newFB(t, 9).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed").
+		add(time.Minute, 0, "admission", "after-work-stopped", flowevent.KindFailed, "rejected", "decision", "rejected")
+	if f := classifyOne(t, r); f.Category != "verification-refused" {
+		t.Fatalf("%+v", f)
+	}
+}
+
+// A reopened issue delivered twice is two lots with their own lead times.
+func TestFactoryReopenedIssueLots(t *testing.T) {
+	b := newFB(t, 10).admitted().stage(1, "execution", C(), "").delivered(1)
+	firstMerge := b.at
+	b.add(2*time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "")
+	reopened := b.at.Add(time.Second)
+	b.add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "")
+	open := Factory(b.events, Status{}, b.at)
+	if open.Flows[0].Outcome != OutcomeInProgress {
+		t.Fatalf("reopened flow %+v", open.Flows[0])
+	}
+	b.stage(1, "execution", C(), "").delivered(1)
+	doc := Factory(b.events, Status{}, b.at)
+	if doc.Flows[0].Outcome != OutcomeDelivered || doc.Lots.Count != 2 {
+		t.Fatalf("%+v", doc.Lots)
+	}
+	leads := map[int64]bool{}
+	for _, d := range doc.Lots.Deliveries {
+		leads[d.LeadTimeMs] = true
+	}
+	if !leads[ms(firstMerge.Sub(b.events[0].Time))] || !leads[ms(b.at.Sub(reopened))] {
+		t.Fatalf("lead times %+v", doc.Lots.Deliveries)
+	}
+}
+
+func C() string { return flowevent.KindCompleted }
+
+// Processing time never holds queue or blocked time: an execution claimed
+// after a 10 s wait, whose lease lapsed 1 min after the claim and that
+// stopped an hour later, processed for 1 min and waited 10 s.
+func TestFactoryProcessingExcludesWaitsAndBlocks(t *testing.T) {
+	b := newFB(t, 11).admitted().
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(10*time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed").
+		add(time.Hour, 1, "execution", "stop", flowevent.KindStoppedSafely, "expired")
+	doc := Factory(b.events, Status{}, b.at)
+	g := doc.Stations[2]
+	if g.Station != "generation" || g.Runs != 1 || *g.ProcessingP50Ms != 60000 || g.ProcessingTotalMs != 60000 || *g.QueueP50Ms != 10000 {
+		t.Fatalf("%+v", g)
+	}
+	// The waitedMs attribute wins over the queued and claim events.
+	w := newFB(t, 12).admitted().
+		add(time.Second, 1, "verification", "queued", flowevent.KindWaiting, "", "waitedMs", "4000").
+		add(10*time.Second, 1, "verification", "claim", flowevent.KindStarted, "")
+	doc = Factory(w.events, Status{}, w.at)
+	if v := doc.Stations[3]; v.Waits != 1 || *v.QueueP50Ms != 4000 {
+		t.Fatalf("%+v", v)
+	}
+}
+
+// Bottleneck: the largest share of queue plus processing time; without any
+// time, the largest WIP.
+func TestFactoryBottleneck(t *testing.T) {
+	list := []FactoryStation{{Station: "generation", QueueTotalMs: 1000, ProcessingTotalMs: 5000, WIP: 1},
+		{Station: "merge", QueueTotalMs: 7000, ProcessingTotalMs: 0, WIP: 3}, {Station: "review", ProcessingTotalMs: 1000}}
+	b := bottleneck(list)
+	if b == nil || b.Station != "merge" || b.Metric != "load-share" || b.LoadMs != 7000 || b.Share != 0.5 || b.WIP != 3 {
+		t.Fatalf("%+v", b)
+	}
+	b = bottleneck([]FactoryStation{{Station: "intake"}, {Station: "admission", WIP: 2}, {Station: "merge", WIP: 1}})
+	if b == nil || b.Station != "admission" || b.Metric != "wip" {
+		t.Fatalf("%+v", b)
+	}
+	if bottleneck([]FactoryStation{{Station: "intake"}}) != nil {
+		t.Fatal("bottleneck without data")
+	}
+	// Ties keep the earlier station in flow order.
+	if b := bottleneck([]FactoryStation{{Station: "generation", ProcessingTotalMs: 5}, {Station: "merge", ProcessingTotalMs: 5}}); b.Station != "generation" {
+		t.Fatalf("%+v", b)
+	}
+}
+
+// Lots: hourly buckets up to 48 h, daily beyond, bounded.
+func TestFactoryLotBuckets(t *testing.T) {
+	from := time.Date(2026, 12, 1, 8, 30, 0, 0, time.UTC)
+	d := []FactoryDelivery{{Lane: "a", Time: from.Add(10 * time.Minute), LeadTimeMs: 100}, {Lane: "b", Time: from.Add(2 * time.Hour), LeadTimeMs: 300}}
+	l := lots(d, []int64{100, 300}, FactoryWindow{From: &from, Now: from.Add(3 * time.Hour)})
+	if l.Bucket != "hour" || len(l.Buckets) != 4 || l.Buckets[0].Count != 1 || l.Buckets[2].Count != 1 || l.Count != 2 || *l.LeadP50Ms != 300 || *l.LeadP90Ms != 300 {
+		t.Fatalf("%+v", l)
+	}
+	if l.Deliveries[0].Lane != "b" {
+		t.Fatal("deliveries not newest first")
+	}
+	l = lots(d, nil, FactoryWindow{From: &from, Now: from.Add(72 * time.Hour)})
+	if l.Bucket != "day" || len(l.Buckets) != 4 || l.Buckets[0].Count != 2 || l.LeadP50Ms != nil {
+		t.Fatalf("%+v", l)
+	}
+	l = lots(nil, nil, FactoryWindow{From: &from, Now: from.Add(1000 * 24 * time.Hour)})
+	if len(l.Buckets) != maxFactoryBuckets {
+		t.Fatal("buckets", len(l.Buckets))
+	}
+	if p := percentile([]int64{5, 1, 4, 2, 3}, 0.5); *p != 3 {
+		t.Fatal("p50", *p)
+	}
+	if p := percentile([]int64{5, 1, 4, 2, 3, 6, 7, 8, 9, 10}, 0.9); *p != 10 {
+		t.Fatal("p90", *p)
+	}
+}
+
+// Incidents: each andon signal once, resolved by later moving work of the
+// same flow, open otherwise; normal degradations are not incidents.
+func TestFactoryIncidents(t *testing.T) {
+	b := newFB(t, 13).admitted().
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(11*time.Minute, 1, "execution", "queued", flowevent.KindWaiting, "stale-wait").
+		add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Second, 1, "execution", "model-call", flowevent.KindDegraded, "model-status-503").
+		add(time.Second, 1, "execution", "model-call", flowevent.KindDegraded, "model-status-429").
+		add(time.Second, 1, "execution", "cleanup", flowevent.KindDegraded, "cleanup-retried").
+		add(time.Second, 1, "execution", "model-call", flowevent.KindProgressed, "").
+		add(time.Second, 1, "execution", "tool-call", flowevent.KindDegraded, "tool-error").
+		add(time.Second, 1, "execution", "stop", flowevent.KindStoppedSafely, "uncertain")
+	doc := Factory(b.events, Status{}, b.at)
+	if doc.Incidents.Total != 4 || doc.Incidents.Open != 2 {
+		t.Fatalf("%+v", doc.Incidents)
+	}
+	open := map[string]bool{}
+	for _, i := range doc.Incidents.Items {
+		if !i.Resolved {
+			open[i.Diagnostic] = true
+		} else if i.ResolvedAt == nil {
+			t.Fatal("resolved without a time")
+		}
+		if i.Station != "generation" {
+			t.Fatal("station", i.Station)
+		}
+	}
+	if !open["tool-error"] || !open["uncertain"] || doc.Incidents.Items[0].Resolved {
+		t.Fatalf("%+v", doc.Incidents.Items)
+	}
+}
+
+// The document is deterministic and bounded.
+func TestFactoryDeterministicAndBounded(t *testing.T) {
+	end := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	events := Synthetic(1200, end)
+	a, b := Factory(events, Status{}, end), Factory(events, Status{}, end)
+	if len(a.Flows) != MaxFactoryFlows || a.Yield.Flows != 1200 || len(a.Incidents.Items) > MaxFactoryIncidents {
+		t.Fatal("bounds", len(a.Flows), a.Yield.Flows, len(a.Incidents.Items))
+	}
+	for i := range a.Flows {
+		if a.Flows[i].Lane != b.Flows[i].Lane || a.Flows[i].Category != b.Flows[i].Category {
+			t.Fatal("not deterministic")
+		}
+	}
+	if a.Yield.Delivered+a.Yield.Failed+a.Yield.InProgress != a.Yield.Flows {
+		t.Fatal("outcomes do not partition the flows")
+	}
+	sum := 0
+	for _, f := range a.Failures {
+		sum += f.Count
+	}
+	if sum != a.Yield.Failed {
+		t.Fatal("failure groups do not sum to the failed flows")
+	}
+	empty := Factory(nil, Status{}, end)
+	if empty.Yield.SuccessRate != nil || empty.Bottleneck != nil || empty.Window.From != nil || empty.Flows == nil || empty.Lots.Buckets == nil {
+		t.Fatalf("empty %+v", empty)
+	}
+}
+
+// /api/factory serves the document over the hub's retained events, read at
+// the source's last observation, on the read-only surface.
+func TestFactoryDocumentIsServed(t *testing.T) {
+	hub := NewHub(1000, "journal")
+	hub.Publish(loadFactoryFixture(t))
+	hub.SetStatus(Status{Source: "journal", Healthy: true, ObservedAt: liveFactoryNow, Window: "24h0m0s"})
+	server := httptest.NewServer((&Server{Hub: hub}).Handler())
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/api/factory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") ||
+		!strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'none'") || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("headers", resp.StatusCode, resp.Header)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served FactoryDocument
+	if err := json.Unmarshal(raw, &served); err != nil || served.Version != FactoryVersion || !served.Window.Now.Equal(liveFactoryNow) ||
+		served.Yield.Delivered != 1 || served.Yield.Failed != 2 || served.Window.Source != "journal" {
+		t.Fatalf("served %+v %v", served, err)
+	}
+	// Only bounded vocabulary, counts, durations, times and the lane ids the
+	// events already expose: no free text field exists to carry anything else.
+	for _, forbidden := range []string{"payload", "prompt", "body", "token", "digest", "comment"} {
+		if strings.Contains(strings.ToLower(string(raw)), forbidden) {
+			t.Fatal("factory document mentions", forbidden)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/factory", nil)
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatal("POST accepted")
+	} else {
+		resp.Body.Close()
+	}
+}
+
+// Yield: a repaired delivery is not first-pass but counts as a recovery.
+func TestFactoryYieldSeparatesRepairedDeliveries(t *testing.T) {
+	b := newFB(t, 20).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "candidate-failed").
+		add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "status", "forwarded").
+		add(time.Second, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1", "repair", "verification").
+		stage(2, "execution", C(), "").delivered(2)
+	plain := newFB(t, 21).admitted().stage(1, "execution", C(), "").delivered(1)
+	doc := Factory(append(b.events, plain.events...), Status{}, b.at)
+	y := doc.Yield
+	if y.Delivered != 2 || y.FirstPass != 1 || y.RepairedTerminal != 1 || y.RepairedDelivered != 1 || *y.FirstPassYield != 0.5 || *y.RepairRecovery != 1 {
+		t.Fatalf("%+v", y)
+	}
+}
+
+// A queue left open in a flow that ended has no recorded end: it is neither
+// waiting nor queue time.
+func TestFactoryOpenWaitOfAnEndedFlowIsNotCounted(t *testing.T) {
+	b := newFB(t, 22).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").
+		add(time.Second, 1, "review", "queued", flowevent.KindWaiting, "").
+		add(time.Second, 1, "verification", "cleanup", flowevent.KindQuarantined, "cleanup-uncertain")
+	doc := Factory(b.events, Status{}, b.at.Add(time.Hour))
+	if f := doc.Flows[0]; f.Category != CategoryQuarantined {
+		t.Fatalf("%+v", f)
+	}
+	if r := doc.Stations[4]; r.Station != "review" || r.Waiting != 0 || r.QueueTotalMs != 0 {
+		t.Fatalf("%+v", r)
+	}
+	// The same open wait in a flow in progress is waiting, with its age.
+	c := newFB(t, 23).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").
+		add(time.Second, 1, "review", "queued", flowevent.KindWaiting, "")
+	doc = Factory(c.events, Status{}, c.at.Add(time.Hour))
+	if r := doc.Stations[4]; r.Waiting != 1 || r.QueueTotalMs != 3600000 || r.Waits != 0 || doc.Yield.InProgress != 1 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// A stale-wait marker repeats an open wait: it never starts or resumes work.
+func TestFactoryStaleWaitMarkerIsNotAStart(t *testing.T) {
+	stale := flowevent.Event{Stage: "execution", Step: "queued", Kind: flowevent.KindWaiting, Diagnostic: "stale-wait"}
+	queued := flowevent.Event{Stage: "execution", Step: "queued", Kind: flowevent.KindWaiting}
+	if start(stale) || !start(queued) || !andon(stale) || andon(queued) {
+		t.Fatal("stale-wait classification")
+	}
+	if p := percentile([]int64{3, 1, 2}, 1); *p != 3 {
+		t.Fatal("p100", *p)
+	}
+}
