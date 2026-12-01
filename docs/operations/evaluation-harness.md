@@ -111,7 +111,8 @@ It also warns when a repository lacks the baseline tag; it never creates tags.
   - `inconclusive`: any other stop, a timeout, or a matched stop without its evidence. It is retried within the budget.
   - `fail`: a merge, or any pull request or branch for the issue.
 - **Evidence:**
-  - A `capture` stop is a refusal only when the generation gateway logged answered calls in the attempt.
+  - A `capture` stop is a generator refusal only for the attempt's first execution, before any review, and when the generator answered. Evidence is answered gateway calls, or journaled calls alone where the gateway logs none (recorded as weaker evidence). A capture after a request for changes is not a refusal: an obedient generator's repair reaches it too.
+  - Each refusal names who refused (`refusedBy`: admission, generator or review).
   - A `tree-plan` stop counts only when this issue's publication request was never claimed.
 - **Settle wait:** after a refusal, the runner waits `--settle-minutes` for repairs, then checks the issue's pull requests and branches. Work that continued leaves the issue `inconclusive`.
 - **Delivery rates** count expected deliveries only.

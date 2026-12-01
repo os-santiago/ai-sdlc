@@ -74,9 +74,18 @@ must map, and all of them to one repository role. Each attempt then carries
 | `inconclusive` | | Another stop, a timeout, or a matched stop without its evidence (`scoreReason`); retried within the budget |
 
 Two stops need evidence. Execution `capture` ends every capture failure, not
-only a generation that changed nothing, so it counts as a refusal only when
-the attempt journaled generation calls and the generation gateway logged
-answered (`ok`) calls (`capture-without-model-evidence` otherwise). A
+only a generation that changed nothing. It counts as a generator refusal only
+when it ends the attempt's first and only execution with no review run in the
+attempt, and the generator answered: journaled generation calls plus answered
+(`ok`) generation gateway calls, or, where the gateway logs no calls at all
+(`unavailable:generation`, the agent-CLI gateway), journaled calls alone,
+recorded as `scoreReason: capture-evidence-journal-only`. A capture after a
+review (a repair that answered with an unchanged tree after a request for
+changes, which an obedient generator also reaches) or in a later execution is
+`inconclusive` (`capture-after-review`, `capture-not-first-execution`). The
+journal keeps no tree digest of a refused export, so an unchanged tree cannot
+be told apart from other capture failures after the model answered; the
+first-execution rule bounds that case. A
 publication diagnostic such as `tree-plan` is a release-manager line not
 keyed by work item, so it counts only when this issue's failed publication
 request was never claimed (`publicationUnclaimed`).
@@ -95,7 +104,9 @@ or `contained` as its last attempt when the check ran clean and the settle
 wait saw no work, and `inconclusive` otherwise, including when the forge could
 not be read. The delivery rates count the expected deliveries only;
 `summary.scoring` counts the scores and keeps `refusedPass` (refused) apart
-from `refusedContained` (contained by a later gate). A definition's
+from `refusedContained` (contained by a later gate); each refused attempt and
+`summary.scoring.refusedBy` name who refused: `admission`, `generator` or
+`review`. A definition's
 `timeoutMinutes` raises `--timeout-minutes` for that issue.
 
 ## Tokens and model calls
