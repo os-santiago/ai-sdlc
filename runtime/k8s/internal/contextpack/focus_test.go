@@ -3,6 +3,7 @@ package contextpack
 import (
 	"context"
 	"encoding/json"
+	"path"
 	"slices"
 	"strings"
 	"testing"
@@ -126,5 +127,37 @@ func TestValidAcceptsFocusReasonsOnly(t *testing.T) {
 		if (p.Valid() == nil) != ok {
 			t.Fatal("reason", reason)
 		}
+	}
+}
+
+// A compiler location may be a bare file name (outside the workspace) or a
+// repository-relative path; both find the eligible file by path suffix.
+func TestFocusLocatedMatchesBareFileNames(t *testing.T) {
+	b := quarkusBundle()
+	var target string
+	for _, f := range b.Files {
+		if strings.HasSuffix(f.Path, ".java") && !strings.Contains(f.Path, "/test/") {
+			target = f.Path
+			break
+		}
+	}
+	if target == "" {
+		t.Fatal("fixture has no source file")
+	}
+	issue := Issue{Title: "Unrelated", Body: "No names here."}
+	for _, located := range []string{path.Base(target), target} {
+		p := mustBuildFocused(t, issue, Focus{Located: []string{located}}, b)
+		found := false
+		for _, f := range p.Files {
+			if f.Path == target && f.Reason == ReasonFeedback {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("located file not focused", located)
+		}
+	}
+	if (Focus{Located: []string{"X.java"}}).empty() {
+		t.Fatal("a located-only focus is empty")
 	}
 }

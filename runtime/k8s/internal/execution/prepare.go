@@ -354,10 +354,11 @@ func repairFocus(a executor.Assignment, delta candidate.Delta) contextpack.Focus
 	if a.Repair != nil {
 		f.Text = a.Repair.Feedback
 		// A verification repair's failure summary: compiler error locations
-		// name paths, failing tests ("class.name") name test classes.
+		// name repository-relative paths or bare file names (matched by
+		// suffix), failing tests ("class.name") name test classes.
 		if s := a.Repair.VerificationFailure; s != nil {
 			for _, l := range s.CompilerErrors {
-				f.Paths = append(f.Paths, l.Path)
+				f.Located = append(f.Located, l.Path)
 			}
 			f.Text = strings.Join(s.FailingTests, "\n")
 		}
