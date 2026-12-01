@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 )
 
@@ -15,38 +16,25 @@ import (
 // verification-failure-summary.md): which tests failed, where the compiler
 // stopped, and whether a dependency was missing from the offline cache. It
 // holds names and locations only, never messages, assertion text or output.
+// The shape and its validation live in the leaf package failuresummary, so
+// the repair derivation and the worker share them.
 //
 // Trust boundary: test names and paths are repository data (the candidate's
 // included). They are bounded, restricted to a strict identifier charset
 // (an entry with any other byte is dropped, never rewritten) and validated
 // again by ParseRun and by the verifier. The summary is never evidence:
 // Decide ignores it.
-type FailureSummary struct {
-	FailingTests        []string         `json:"failingTests"`
-	CompilerErrors      []SourceLocation `json:"compilerErrors"`
-	MissingDependencies bool             `json:"missingDependencies"`
-	// Truncated reports that an entry was dropped: beyond a count bound, or
-	// with a byte outside the allowed charset or length.
-	Truncated bool `json:"truncated"`
-}
+type FailureSummary = failuresummary.Summary
 
 // SourceLocation is a compiler error's file and position, without its
-// message. Path is relative to the repository root when the compiler named a
-// file inside the workspace, and the bare file name otherwise. Column is 0
-// when the compiler gave none.
-type SourceLocation struct {
-	Path   string `json:"path"`
-	Line   int    `json:"line"`
-	Column int    `json:"column"`
-}
+// message (failuresummary.Location).
+type SourceLocation = failuresummary.Location
 
 // Bounds of a FailureSummary.
 const (
-	MaxFailingTests   = 8
-	MaxCompilerErrors = 5
-	MaxFailureName    = 200
-	maxSourceLine     = 10_000_000
-	maxSourceColumn   = 100_000
+	MaxFailingTests   = failuresummary.MaxFailingTests
+	MaxCompilerErrors = failuresummary.MaxCompilerErrors
+	MaxFailureName    = failuresummary.MaxName
 )
 
 // SummarizeArgument is the runner's optional last argument (after analyze and
@@ -61,12 +49,6 @@ const SummarizeArgument = "summarize"
 func Summarizes(run string) bool { return run == RunCandidate }
 
 var (
-	// failureName is a fully qualified test name: identifiers, separators
-	// and the brackets of parameterized cases. No spaces, quotes or angle
-	// brackets, so a name cannot carry prose or markup.
-	failureName = regexp.MustCompile(`^[A-Za-z0-9_.$:/\[\](){},#=+-]{1,200}$`)
-	// sourcePath is a clean relative path or file name.
-	sourcePath = regexp.MustCompile(`^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$`)
 	// Compiler error lines: Maven's javac/kotlinc/scalac form, Go's, and
 	// TypeScript's.
 	mavenCompile = regexp.MustCompile(`^\[ERROR\] (\S+\.(?:java|kt|scala|groovy)):\[([0-9]{1,8})(?:,([0-9]{1,6}))?\]`)
@@ -81,36 +63,9 @@ const missingDependency = "has not been downloaded from it before"
 // ValidFailureSummary checks a summary's shape: bounded, sorted, unique and
 // charset-restricted entries without a credential-shaped part, and non-nil
 // lists.
-func ValidFailureSummary(s FailureSummary) bool {
-	if s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > MaxFailingTests || len(s.CompilerErrors) > MaxCompilerErrors {
-		return false
-	}
-	for i, name := range s.FailingTests {
-		if !failureName.MatchString(name) || (i > 0 && s.FailingTests[i-1] >= name) || SensitiveFailureEntry(name, nil) {
-			return false
-		}
-	}
-	seen := map[SourceLocation]bool{}
-	for _, l := range s.CompilerErrors {
-		if !validLocation(l) || seen[l] || SensitiveFailureEntry(l.Path, nil) {
-			return false
-		}
-		seen[l] = true
-	}
-	return true
-}
+func ValidFailureSummary(s FailureSummary) bool { return failuresummary.Valid(s) }
 
-func validLocation(l SourceLocation) bool {
-	if len(l.Path) == 0 || len(l.Path) > MaxFailureName || !sourcePath.MatchString(l.Path) || l.Line < 1 || l.Line > maxSourceLine || l.Column < 0 || l.Column > maxSourceColumn {
-		return false
-	}
-	for _, part := range strings.Split(l.Path, "/") {
-		if part == "." || part == ".." {
-			return false
-		}
-	}
-	return true
-}
+func validLocation(l SourceLocation) bool { return failuresummary.ValidLocation(l) }
 
 // SensitiveFailureEntry reports whether a summary entry (a test name or a
 // path) contains one of literals (SecretLiterals of the manifest's env) or
@@ -211,7 +166,7 @@ func (f *failureCollector) failingCase(classname, name string) {
 	if classname != "" {
 		full = classname + "." + name
 	}
-	if !failureName.MatchString(full) || SensitiveFailureEntry(full, f.literals) {
+	if !failuresummary.ValidName(full) || SensitiveFailureEntry(full, f.literals) {
 		f.truncated = true
 		return
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
@@ -42,7 +43,7 @@ func TestFailureCollectorKeepsLocationsOnly(t *testing.T) {
 		"[ERROR] Failed to execute goal: The following artifacts could not be resolved: x:y:jar:1 was cached in the local repository, resolution will not be reattempted until the update interval of central has elapsed or updates are forced. Original error: has not been downloaded from it before.",
 	)
 	// A path that leaves the workspace (after cleaning) keeps only its name.
-	want := []SourceLocation{{"rest-villains/src/main/java/io/V.java", 12, 5}, {"Gen.kt", 3, 0}, {"pkg/a.go", 7, 2}, {"src/app.ts", 4, 9}, {"X.java", 1, 1}}
+	want := []SourceLocation{{Path: "rest-villains/src/main/java/io/V.java", Line: 12, Column: 5}, {Path: "Gen.kt", Line: 3, Column: 0}, {Path: "pkg/a.go", Line: 7, Column: 2}, {Path: "src/app.ts", Line: 4, Column: 9}, {Path: "X.java", Line: 1, Column: 1}}
 	if !reflect.DeepEqual(s.CompilerErrors, want) || !s.MissingDependencies || !s.Truncated || len(s.FailingTests) != 0 || !ValidFailureSummary(*s) {
 		t.Fatalf("summary %+v", s)
 	}
@@ -92,7 +93,7 @@ func TestFailingTestNamesAreBoundedAndCharsetRestricted(t *testing.T) {
 }
 
 func TestValidFailureSummaryRefusesEveryOutOfShapeField(t *testing.T) {
-	good := FailureSummary{FailingTests: []string{"a.B.c", "a.B.d"}, CompilerErrors: []SourceLocation{{"a/B.java", 1, 0}}}
+	good := FailureSummary{FailingTests: []string{"a.B.c", "a.B.d"}, CompilerErrors: []SourceLocation{{Path: "a/B.java", Line: 1, Column: 0}}}
 	if !ValidFailureSummary(good) {
 		t.Fatal("valid summary refused")
 	}
@@ -152,7 +153,7 @@ func TestRunnerSummarizesAFailedRunOnlyWhenAsked(t *testing.T) {
 	if err != nil || got.Failure == nil || got.Diagnostic != "" {
 		t.Fatalf("summarized run: %+v %v", got, err)
 	}
-	want := FailureSummary{FailingTests: []string{"io.V.VillainTest.testHello"}, CompilerErrors: []SourceLocation{{"src/V.java", 12, 5}}}
+	want := FailureSummary{FailingTests: []string{"io.V.VillainTest.testHello"}, CompilerErrors: []SourceLocation{{Path: "src/V.java", Line: 12, Column: 5}}}
 	if !reflect.DeepEqual(*got.Failure, want) || !reflect.DeepEqual(got.Tests, plain.Tests) {
 		t.Fatalf("summary %+v", got.Failure)
 	}
@@ -192,7 +193,7 @@ func TestWorstCaseResultLineWithAFailureSummaryFitsTheBound(t *testing.T) {
 		r.Failure.FailingTests = append(r.Failure.FailingTests, fmt.Sprintf("%d%s", i, strings.Repeat("x", MaxFailureName-1)))
 	}
 	for i := 0; i < MaxCompilerErrors; i++ {
-		r.Failure.CompilerErrors = append(r.Failure.CompilerErrors, SourceLocation{fmt.Sprintf("%d%s", i, strings.Repeat("y", MaxFailureName-1)), maxSourceLine, maxSourceColumn})
+		r.Failure.CompilerErrors = append(r.Failure.CompilerErrors, SourceLocation{Path: fmt.Sprintf("%d%s", i, strings.Repeat("y", MaxFailureName-1)), Line: failuresummary.MaxSourceLine, Column: failuresummary.MaxSourceColumn})
 	}
 	raw := r.Encode()
 	if len(raw) > MaxResultBytes {
@@ -221,18 +222,18 @@ func TestSummaryEntriesWithSecretsAreDropped(t *testing.T) {
 	_, _ = tail.Write([]byte("[ERROR] /w/src/Sup3rS3cretValue/A.java:[1,1] x\n[ERROR] /w/src/B.java:[2,3] y\n"))
 	tail.flush()
 	s := f.summary()
-	if !reflect.DeepEqual(s.FailingTests, []string{"io.V.PlainTest.testHello"}) || !reflect.DeepEqual(s.CompilerErrors, []SourceLocation{{"src/B.java", 2, 3}}) || !s.Truncated {
+	if !reflect.DeepEqual(s.FailingTests, []string{"io.V.PlainTest.testHello"}) || !reflect.DeepEqual(s.CompilerErrors, []SourceLocation{{Path: "src/B.java", Line: 2, Column: 3}}) || !s.Truncated {
 		t.Fatalf("secrets kept: %+v", s)
 	}
 	// Validation refuses a token-shaped entry outright.
 	if ValidFailureSummary(FailureSummary{FailingTests: []string{"io.V.T." + token}, CompilerErrors: []SourceLocation{}}) {
 		t.Fatal("a token-shaped name was valid")
 	}
-	if ValidFailureSummary(FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{{"src/" + token + ".java", 1, 0}}}) {
+	if ValidFailureSummary(FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{{Path: "src/" + token + ".java", Line: 1, Column: 0}}}) {
 		t.Fatal("a token-shaped path was valid")
 	}
 	// The verifier's filter drops an entry with a manifest secret.
-	filtered := FilterFailureSummary(FailureSummary{FailingTests: []string{"a.B.testSup3rS3cretValue", "a.B.ok"}, CompilerErrors: []SourceLocation{{"Sup3rS3cretValue.go", 1, 1}}}, literals)
+	filtered := FilterFailureSummary(FailureSummary{FailingTests: []string{"a.B.testSup3rS3cretValue", "a.B.ok"}, CompilerErrors: []SourceLocation{{Path: "Sup3rS3cretValue.go", Line: 1, Column: 1}}}, literals)
 	if !reflect.DeepEqual(filtered.FailingTests, []string{"a.B.ok"}) || len(filtered.CompilerErrors) != 0 || !filtered.Truncated || !ValidFailureSummary(filtered) {
 		t.Fatalf("filter: %+v", filtered)
 	}

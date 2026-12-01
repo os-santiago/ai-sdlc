@@ -258,7 +258,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 1
 	}
 	if a.Repair != nil || a.ExternalReview != nil {
-		if p.Version != ProfileVersion || (a.Repair != nil && p.MaxRepairs != 1) {
+		if p.Version != ProfileVersion || (a.Repair != nil && (p.MaxRepairs != 1 || (a.Repair.Reference.Verification() && !p.VerificationRepair))) {
 			return 1
 		}
 		// Tool steps and model calls are independent. The durable derived ledger

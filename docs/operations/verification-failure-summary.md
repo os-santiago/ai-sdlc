@@ -166,9 +166,15 @@ and need the maintainer decisions listed there:
    authority, claim and deadlines; one repair). The existing review-repair
    path cannot consume a verification refusal: it requires a passed proof and
    an authenticated request for changes.
-2. **Assignment and prompt.** A `verificationFailure` assignment member and
-   an `<untrusted-verification-failure>` prompt block carrying the summary
-   read through `ReadVerificationFailure` and `ParseFailureRecord`, with the
+2. **Assignment and prompt.** The contract is in place: a verification
+   repair reference (`repair.Reference` with `failureSHA256` and no review
+   members), the `verificationFailure` assignment member (the summary shape
+   moved to the leaf package `failuresummary`, shared by the runner, the
+   orchestrator and the worker), the `verificationRepair` generation-profile
+   opt-in (only with `maxRepairs: 1`) and the
+   `<untrusted-verification-failure>` prompt block, one JSON-quoted entry per
+   line after fixed framing. Nothing derives such a repair yet: the worker
+   refuses a verification repair child until the derivation lands, with the
    orchestrator's read policy and grant on `verification_failures`.
 3. **Decisions** from #837: whether one repair is shared with review repair,
    which other refusal reasons qualify, whether repair requires a JUnit
