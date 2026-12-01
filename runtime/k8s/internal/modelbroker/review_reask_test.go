@@ -325,6 +325,12 @@ func TestFirstAnswerApprovesAuditFollowUps(t *testing.T) {
 		// A line that starts with "<" voids the fences, without any comment.
 		"<details>\n```\n</details>\nI reject this.\n```\nVERDICT: approve": false,
 		"  <p>\n```\nx\n</p>\nThis blocks it.\n```\nVERDICT: approve":       false,
+		// "needs work" is a phrase, not a prefix of "workflow" or "workaround".
+		"Checked. The CI job needs workflow permissions documented.\nVERDICT: approve": true,
+		"Checked. It needs workarounds removed later.\nVERDICT: approve":               true,
+		"This needs work.\nVERDICT: approve":                                           false,
+		// The accented Greek omicron folds like the plain one.
+		"This bl\u03ccck is fine? No: it bl\u03cccks.\nVERDICT: approve": false,
 		// Greek and modifier look-alikes.
 		"I REJ\u0395CT this.\nVERDICT: approve":        false,
 		"I rej\u03b5ct this.\nVERDICT: approve":        false,
