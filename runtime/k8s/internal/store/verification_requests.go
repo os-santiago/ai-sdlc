@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -151,10 +152,30 @@ func (db *DB) RenewVerificationClaim(ctx context.Context, c VerificationClaim) (
 	}
 	return renewed, nil
 }
+
+// StopVerification ends a claimed verification with reason, recording its
+// stop time (StopVerificationWithDecision without a decision).
 func (db *DB) StopVerification(ctx context.Context, c VerificationClaim, reason string) error {
+	return db.StopVerificationWithDecision(ctx, c, reason, "")
+}
+
+// VerificationDecisions is the closed set of decide reasons a decision
+// refusal may record (verification_stops.decision, migration 0050): the
+// repository-tests rules and the candidate baseline. verificationflow keeps
+// the same set (refusalReason) and a test holds them equal.
+var VerificationDecisions = []string{"incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
+	"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing", "candidate-secret", "candidate-analysis"}
+
+// StopVerificationWithDecision is StopVerification that also names the decide
+// reason of a decision refusal: decision must be empty, or one of
+// VerificationDecisions with reason "comparison-failed". The stop and its
+// stop record (verification_stops: the database time of the stop and the
+// decision) commit together; recording the stop record is best effort inside
+// the transaction (a savepoint), so it can never block the stop itself.
+func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationClaim, reason, decision string) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if AssertComponent(ctx, db.Pool, "verifier") != nil || !verificationStopReason(reason) {
+	if !verificationStopReason(reason) || (decision != "" && (reason != "comparison-failed" || !slices.Contains(VerificationDecisions, decision))) {
 		return ErrExecution
 	}
 	query := `UPDATE verification_requests SET state='failed',reason=$3 WHERE id=$1 AND claim_token=$2 AND state='claimed'`
@@ -162,13 +183,33 @@ func (db *DB) StopVerification(ctx context.Context, c VerificationClaim, reason 
 		// A refusal is a decision; it is recorded only under a live claim.
 		query += ` AND claim_until>clock_timestamp() AND expires_at>clock_timestamp()`
 	}
-	result, err := db.Pool.ExecContext(ctx, query, c.ID, c.Token, reason)
-	if err != nil {
+	return db.WithTx(ctx, func(tx *sql.Tx) error {
+		if AssertComponent(ctx, tx, "verifier") != nil {
+			return ErrExecution
+		}
+		result, err := tx.ExecContext(ctx, query, c.ID, c.Token, reason)
+		if err != nil {
+			return ErrExecution
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return ErrExecution
+		}
+		return recordVerificationStop(ctx, tx, c.ID, decision)
+	})
+}
+
+// recordVerificationStop inserts the stop record of a request the same
+// transaction just stopped. A failure (for example a verifier whose grants
+// predate 0050) rolls back only the record: readers then fall back to the
+// request's recorded times, as for every stop before 0050.
+func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string) error {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT verification_stop`); err != nil {
 		return ErrExecution
 	}
-	n, err := result.RowsAffected()
-	if err != nil || n != 1 {
-		return ErrExecution
+	if _, err := tx.ExecContext(ctx, `INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision); err != nil {
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT verification_stop`); err != nil {
+			return ErrExecution
+		}
 	}
 	return nil
 }
@@ -230,7 +271,8 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 		if n, e := r.RowsAffected(); e != nil || n != 1 {
 			return ErrExecution
 		}
-		return nil
+		// The failure record exists only for this decide reason.
+		return recordVerificationStop(ctx, tx, c.ID, VerificationFailureReason)
 	})
 }
 
