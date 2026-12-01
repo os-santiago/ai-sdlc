@@ -413,11 +413,20 @@ into a newer installation's schema, or into an older chart, is not supported.
    `backup.activeDeadlineSeconds`, so this loop ends. A failed read is
    retried; after six in a row (about a minute) the loop stops with
    `restored: no` and asks you to check the Job, which may still be running.
-   It also stops if the Job does not exist:
+   The first read is retried the same way, and only an API answer of
+   `NotFound` counts as a Job that does not exist:
 
    ```bash
    restored=no
-   if kubectl -n ai-sdlc-runtime get job ai-sdlc-restore > /dev/null; then
+   exists=unknown
+   for attempt in 1 2 3 4 5 6; do
+     if out="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore -o name 2>&1)"; then
+       exists=yes; break
+     fi
+     case "$out" in *NotFound*) exists=no; break ;; esac
+     sleep 10
+   done
+   if [ "$exists" = yes ]; then
      errors=0
      while [ "$errors" -lt 6 ]; do
        if state="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore \
@@ -434,8 +443,10 @@ into a newer installation's schema, or into an older chart, is not supported.
      done
      [ "$errors" -lt 6 ] || echo "cannot read the restore Job; check it before you go on" >&2
      kubectl -n ai-sdlc-runtime logs job/ai-sdlc-restore
-   else
+   elif [ "$exists" = no ]; then
      echo "the restore Job does not exist; check the create command above" >&2
+   else
+     echo "cannot read the restore Job; check it before you go on" >&2
    fi
    echo "restored: $restored"
    ```
