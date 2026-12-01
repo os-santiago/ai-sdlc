@@ -257,19 +257,9 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if err != nil {
 		return 1
 	}
-	if a.Repair != nil || a.ExternalReview != nil {
-		if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {
-			return 1
-		}
-		// Tool steps and model calls are independent. The durable derived ledger
-		// enforces RemainingCalls; do not reduce the original SCC tool ceiling.
-		// The generation ends CaptureSeconds before the command expires, so
-		// a child whose expiry was cut still has time to export.
-		seconds, ok := RepairGenerationSeconds(p.MaxSeconds, a.ExpiresAt, time.Now())
-		if !ok {
-			return 1
-		}
-		p.MaxSeconds = seconds
+	p, ok := generationProfile(a, p, time.Now())
+	if !ok {
+		return 1
 	}
 	// After the repair cut: the tool guidance counts the runs that fit p.
 	prompt := stateDirectory + "/run/prompt.md"
@@ -314,6 +304,28 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 124
 	}
 	return 1
+}
+
+// generationProfile is the profile Run starts SCC with at now. A repair or
+// external review child must be authorized for its profile, and its
+// generation is cut by RepairGenerationSeconds: it ends CaptureSeconds before
+// the command expires, so a child whose expiry was cut still has time to
+// export. Tool steps and model calls are independent: the durable derived
+// ledger enforces RemainingCalls, and the original SCC tool ceiling is not
+// reduced. Any other generation keeps its profile.
+func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
+	if a.Repair == nil && a.ExternalReview == nil {
+		return p, true
+	}
+	if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {
+		return Profile{}, false
+	}
+	seconds, ok := RepairGenerationSeconds(p.MaxSeconds, a.ExpiresAt, now)
+	if !ok {
+		return Profile{}, false
+	}
+	p.MaxSeconds = seconds
+	return p, true
 }
 
 // launchEnvironment is SCC's complete, explicit environment. With a
