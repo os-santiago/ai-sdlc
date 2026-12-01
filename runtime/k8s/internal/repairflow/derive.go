@@ -12,6 +12,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -51,10 +52,12 @@ func feedbackReference(f store.ReviewFeedbackRecord, sourceTree string) repair.R
 }
 
 // enoughCalls reports whether the parent's unused calls leave a repair room
-// to finish (executor.MinRepairCalls): with CI tools, an edit, one tool run and
-// the final answer. A smaller remainder is exhaustion, not a doomed child.
-func enoughCalls(profile executor.Profile, a store.RepairAllowance) bool {
-	return a.Limits.Calls >= executor.MinRepairCalls(profile)
+// to finish (executor.MinRepairCalls): when the repair is offered CI tools, an
+// edit, one tool run and the final answer. tools is the spec the repair's
+// assignment carries (execution.ToolsFor). A smaller remainder is exhaustion,
+// not a doomed child.
+func enoughCalls(profile executor.Profile, tools *generatortools.Spec, a store.RepairAllowance) bool {
+	return a.Limits.Calls >= executor.MinRepairCalls(profile, tools)
 }
 
 // Effect is reachable only through the signed orchestrator inbox. It validates
@@ -122,8 +125,9 @@ func Effect(load Loader) delivery.Effect {
 			return nil, e
 		}
 		model, _ := json.Marshal(in.Runtime.Model)
-		if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
-			!enoughCalls(in.Runtime.Profile, allowance) {
+		tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
+		if !ok || allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
+			!enoughCalls(in.Runtime.Profile, tools, allowance) {
 			return nil, repair.ErrRepair
 		}
 		snapshot, e := execution.RepairSnapshot(ctx, tx, in.Policy, in.Intake, original)

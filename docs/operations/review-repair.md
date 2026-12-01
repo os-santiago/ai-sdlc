@@ -15,8 +15,11 @@ it derives a single child allowance and appends the signed worker request.
 Calls and bytes come from the minimum remaining capacity of the original budget
 and allocation. No refund is possible, and the original budget, allocation and
 request deadlines never change; they remain historical facts with the candidate
-and review. With a CI tool budget, fewer than three remaining calls (an edit,
-one tool run and the final answer) is exhaustion, not a child.
+and review. When the repair is offered CI tools (the profile has a tool budget
+and the repository's bound manifest declares an offered tool, so the child's
+assignment carries it), fewer than three remaining calls (an edit, one tool
+run and the final answer) is exhaustion, not a child. A repository without CI
+tools on a tool-enabled installation keeps the one-call floor.
 
 The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.

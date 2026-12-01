@@ -513,6 +513,23 @@ func TestConnectedVerificationRepairCallFloor(t *testing.T) {
 			t.Fatal("child reserved")
 		}
 	})
+	// A repository that declares no CI tools gets an assignment without
+	// tools on a tool-enabled installation: one remaining call derives.
+	t.Run("repository-without-tools", func(t *testing.T) {
+		f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{Tools: true, NoRepositoryTools: true})
+		if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET reserved_calls=max_calls-1 WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+		if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+			t.Fatal("handoff with one call and no repository tools", sent, e)
+		}
+		if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+			t.Fatal("derive", e)
+		}
+		if _, children := workStatus(t, f); children != 1 {
+			t.Fatal("child not reserved")
+		}
+	})
 }
 
 // A refused child whose work already has a publication is left to the

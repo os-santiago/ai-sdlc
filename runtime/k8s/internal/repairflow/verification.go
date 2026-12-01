@@ -142,8 +142,12 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		}
 		return false, e
 	}
+	tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
+	if !ok {
+		return terminal("stale")
+	}
 	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
-	if e != nil || !enoughCalls(profile, allowance) {
+	if e != nil || !enoughCalls(profile, tools, allowance) {
 		return terminal("exhausted")
 	}
 	c := repair.Command{Version: repair.VerificationVersion, Repository: original.Repository, WorkItemID: original.WorkItemID, AuthorityRevision: in.Policy.Revision(),
@@ -294,8 +298,9 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 		return nil, e
 	}
 	model, _ := json.Marshal(in.Runtime.Model)
-	if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
-		!enoughCalls(in.Runtime.Profile, allowance) {
+	tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
+	if !ok || allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
+		!enoughCalls(in.Runtime.Profile, tools, allowance) {
 		return nil, repair.ErrRepair
 	}
 	snapshot, e := execution.RepairSnapshot(ctx, tx, in.Policy, in.Intake, original)

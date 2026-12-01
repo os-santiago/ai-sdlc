@@ -306,14 +306,17 @@ func TestConnectedRepairDerivationLostCommitAcknowledgement(t *testing.T) {
 
 // With CI tools a repair needs an edit, one tool run and the final answer:
 // two remaining calls are exhaustion, never a child that cannot finish; three
-// derive one.
+// derive one. A repository that declares no CI tools on a tool-enabled
+// installation gets an assignment without tools, so one call is enough.
 func TestConnectedToolRepairNeedsRoomForOneToolRun(t *testing.T) {
 	for _, c := range []struct {
+		name      string
+		tools     bool
 		remaining int
 		outcome   string
-	}{{2, "exhausted"}, {3, "forwarded"}} {
-		t.Run(c.outcome, func(t *testing.T) {
-			f := execution.NewToolRepairFixtureForTest(t)
+	}{{"exhausted", true, 2, "exhausted"}, {"forwarded", true, 3, "forwarded"}, {"repository-without-tools", false, 1, "forwarded"}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := execution.NewToolRepairFixtureForTest(t, c.tools)
 			if _, e := f.Admin.Pool.Exec(`UPDATE model_allocations SET reserved_calls=max_calls-$2 WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID, c.remaining); e != nil {
 				t.Fatal(e)
 			}
@@ -323,6 +326,18 @@ func TestConnectedToolRepairNeedsRoomForOneToolRun(t *testing.T) {
 			var outcome string
 			if e := f.Admin.Pool.QueryRow(`SELECT outcome FROM review_repair_handoffs WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&outcome); e != nil || outcome != c.outcome {
 				t.Fatal("handoff outcome", outcome, e)
+			}
+			if c.tools {
+				return
+			}
+			// The orchestrator applies the same floor when it derives (the
+			// verification repair's call floor test covers it with tools).
+			if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+				t.Fatal("derive", e)
+			}
+			var calls int
+			if e := f.Admin.Pool.QueryRow(`SELECT max_calls FROM repair_model_budgets WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&calls); e != nil || calls != c.remaining {
+				t.Fatal("child allowance", calls, e)
 			}
 		})
 	}
@@ -422,6 +437,85 @@ func TestConnectedRepairAllowanceBeyondAnHourIsRefused(t *testing.T) {
 	}
 	if _, _, e := f.Worker.RepairModelReservation(ctx, child, authority.Digest(model)); e == nil {
 		t.Fatal("an allowance beyond an hour was accepted")
+	}
+}
+
+// The worker activates a child allowance only for a lineage derived before
+// its original request expired (the derivation deadline): a child recorded at
+// or after that instant is refused, whatever its own window.
+func TestConnectedRepairChildDerivedAtOrAfterOriginalExpiryIsRefused(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	model, _ := json.Marshal(f.Runtime.Model)
+	for _, c := range []struct {
+		name     string
+		offset   string
+		accepted bool
+	}{{"just before", "-1 millisecond", true}, {"at", "0", false}, {"after", "1 second", false}} {
+		if _, e := f.Admin.Pool.Exec(`UPDATE execution_repairs r SET created_at=o.expires_at+$2::interval FROM execution_requests o WHERE o.id=$1 AND r.parent_candidate_id=o.id`, f.Command.ID(), c.offset); e != nil {
+			t.Fatal(c.name, e)
+		}
+		if _, _, e := f.Worker.RepairModelReservation(ctx, child, authority.Digest(model)); (e == nil) != c.accepted {
+			t.Fatal("child created_at relative to original expiry", c.name, e)
+		}
+	}
+}
+
+// Without a child, a forwarded repair becomes unreachable when the original
+// request expires (no derivation verifies after it), not when its model
+// budget does: an expired budget alone stops nothing, and an expired request
+// stops the repair as expired with no unstarted child, under a live budget.
+func TestConnectedRepairWithoutChildExpiresWithTheOriginalRequest(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	stops := func() (n int) {
+		if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM review_repair_stops`).Scan(&n); e != nil {
+			t.Fatal(e)
+		}
+		return n
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp() WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx); e != nil || review != "" {
+		t.Fatal("an expired budget stopped a repair whose request is live", review, e)
+	}
+	if _, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || stops() != 0 {
+		t.Fatal("stop recorded before the request expired", e, stops())
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp()+interval '1 hour' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=clock_timestamp() WHERE id=$1`, f.Command.ID()); e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx); e != nil || review == "" || reason != "expired" || unstarted != "" {
+		t.Fatal("an expired request did not stop the repair", review, reason, unstarted, e)
+	}
+	if _, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || stops() != 1 {
+		t.Fatal("expired stop not recorded", e, stops())
+	}
+	if _, e := relayRepair(t, f, "stop-rejected-work", nil); e != nil {
+		t.Fatal("stop fact", e)
+	}
+	var state string
+	if e := f.Admin.Pool.QueryRow(`SELECT status FROM work_items WHERE uuid=$1`, f.Command.WorkItemID).Scan(&state); e != nil || state != "failed" {
+		t.Fatal("expired repair not closed", state, e)
 	}
 }
 

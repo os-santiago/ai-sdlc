@@ -77,7 +77,9 @@ matching component and mailbox images are required.
    and the signed handoff are valid. The child then runs in its own window, a
    full generation lifetime from the derivation (`execution.RepairExpiry`, at
    most 55 minutes); only its calls and bytes are bounded by the parent, and
-   with a CI tool budget fewer than three remaining calls is `exhausted`. No
+   when the repair is offered CI tools (a tool budget and an offered tool in
+   the repository's bound manifest) fewer than three remaining calls is
+   `exhausted`; a repository without CI tools keeps the one-call floor. No
    refund is possible, and the original budget, allocation and request
    deadlines never change.
 4. **Worker.** The worker starts from the refused candidate's tree. It reads

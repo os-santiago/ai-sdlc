@@ -104,7 +104,11 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 		}
 		return false, e
 	}
-	if !enoughCalls(profile, allowance) {
+	tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
+	if !ok {
+		return terminal("stale")
+	}
+	if !enoughCalls(profile, tools, allowance) {
 		return terminal("exhausted")
 	}
 	c := repair.Command{Version: repair.Version, Repository: original.Repository, WorkItemID: original.WorkItemID,

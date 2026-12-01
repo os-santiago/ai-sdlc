@@ -339,9 +339,13 @@ const toolPromptReserve = 180
 const RepairToolCalls = 3
 
 // MinRepairCalls is the fewest model calls worth starting a repair generation
-// with: RepairToolCalls with a tool budget, otherwise one, as before.
-func MinRepairCalls(p Profile) int {
-	if p.Tools != nil {
+// with: RepairToolCalls when the generation is offered CI tools (ToolsEnabled:
+// the profile has a tool budget and the assignment carries the manifest's
+// tools), otherwise one, as before. tools is the spec the repair's assignment
+// carries (execution.ToolsFor); a repository without CI tools on a
+// tool-enabled installation keeps the one-call floor.
+func MinRepairCalls(p Profile, tools *generatortools.Spec) int {
+	if ToolsEnabled(p, tools) {
 		return RepairToolCalls
 	}
 	return 1
@@ -351,10 +355,11 @@ func MinRepairCalls(p Profile) int {
 // its generation starts fits one whole CI tool run plus the reserve ToolRuns
 // keeps for reading, editing and the final answer, after the launcher's cut
 // to those seconds. The uncut budget always fits: the installation sized it
-// for its tools. Without a tool budget there is no tool room to keep, and the
-// caller's own expiry checks are unchanged.
-func RepairRoom(p Profile, seconds int) bool {
-	if p.Tools == nil || seconds >= p.MaxSeconds {
+// for its tools. A generation offered no CI tools (no tool budget, or an
+// assignment without tools: see MinRepairCalls) has no tool room to keep, and
+// the caller's own expiry checks are unchanged.
+func RepairRoom(p Profile, tools *generatortools.Spec, seconds int) bool {
+	if !ToolsEnabled(p, tools) || seconds >= p.MaxSeconds {
 		return true
 	}
 	if seconds < 1 {

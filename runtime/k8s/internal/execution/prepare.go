@@ -431,6 +431,22 @@ func toolsForProfile(profile []byte, digest string, spec *generatortools.Spec) *
 	return spec
 }
 
+// ToolsFor is the CI tool spec a generation of repository carries under the
+// manifest the policy with projectSHA256 binds (ToolSpecOf; prepare adds it
+// when the profile has a tool budget, toolsForProfile). Nil when that manifest
+// declares no usable tools or the policy binds none; false when the installed
+// manifest is not the one the policy binds (a concurrent reload), where
+// prepare refuses at "manifest" too. The repair gates (executor.MinRepairCalls,
+// executor.RepairRoom) read it so that a repository without CI tools on a
+// tool-enabled installation is not held to the tool floor.
+func ToolsFor(repository, projectSHA256 string) (*generatortools.Spec, bool) {
+	m, ok := project.BoundOrNone(repository, projectSHA256)
+	if !ok {
+		return nil, false
+	}
+	return ToolSpecOf(m), true
+}
+
 // ToolSpecOf renders the manifest's tekton.tools as the generator tool spec:
 // each tool with the targets its pipeline accepts (the declared Maven
 // modules). Nil when the manifest declares no usable tools. npm tools are not
