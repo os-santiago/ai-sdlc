@@ -168,6 +168,17 @@ func CloseRejectedVerificationWork(ctx context.Context, tx *sql.Tx, s repair.Ver
 	if tx.QueryRowContext(ctx, `SELECT payload FROM verification_repair_stops WHERE verification_id=$1 AND work_item_uuid=$2 AND payload_digest=$3`, s.VerificationID, s.WorkItemID, authority.Digest(raw)).Scan(&stored) != nil || !bytes.Equal(stored, raw) {
 		return "", ErrExecution
 	}
+	// A refused child whose work already has a publication (an external
+	// review repair child of a published candidate) is never closed here:
+	// the publication and merge flow owns that work. The stop is then a
+	// no-op instead of a closure the outbox would retry.
+	var published bool
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM publication_handoffs p JOIN review_runs r ON r.id=p.review_id WHERE r.work_item_uuid=$1)`, s.WorkItemID).Scan(&published) != nil {
+		return "", ErrExecution
+	}
+	if published {
+		return "published", nil
+	}
 	return closeRejectedWork(ctx, tx, s.WorkItemID, s.Repository, candidate, s.UnstartedChildID, issue, generation)
 }
 
