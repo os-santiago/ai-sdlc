@@ -1,10 +1,13 @@
 package project
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -321,5 +324,121 @@ func TestShellCommandsSplitOnNewlines(t *testing.T) {
 	}
 	if got := shellCommands("mvn -o \\\n-pl b"); fmt.Sprint(got) != "[[mvn -o -pl b]]" {
 		t.Fatal("an escaped newline continues the command:", got)
+	}
+}
+
+// Issue #882: the shell forms the first parity guard missed. Compound
+// commands, wrapper options that take a value (getopt clusters, unique long
+// prefixes), redirections, shell option clusters, MAVEN_ARGS set by an
+// earlier command, nested shells and eval are read; a program the check
+// cannot read (an expansion, a command substitution, env -S, xargs, shells
+// nested too deep) is refused rather than guessed. The vectors are shared
+// with the installer's tests (tools/test_dependency_cache_install.py).
+// Without a cache, all of them are accepted.
+func TestReactorSelectionVectorsSharedWithTheInstaller(t *testing.T) {
+	raw, err := os.ReadFile("testdata/reactor-selection-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []struct {
+		Name, Result, Found string
+		Command             []string
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil || len(vectors) < 100 {
+		t.Fatal("vectors", err, len(vectors))
+	}
+	for _, c := range vectors {
+		m := withDependencies()
+		m.Verification.Command = c.Command
+		err := m.Validate()
+		switch c.Result {
+		case "selection":
+			if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || strings.Contains(err.Error(), "check cannot read") ||
+				(c.Found != "" && !strings.Contains(err.Error(), fmt.Sprintf("(found %q)", c.Found))) {
+				t.Fatalf("%s: got %v", c.Name, err)
+			}
+		case "unreadable":
+			if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || !strings.Contains(err.Error(), fmt.Sprintf("(found %q: ", c.Found)) ||
+				!strings.Contains(err.Error(), "check cannot read") || strings.Contains(err.Error(), "selects Maven reactor projects") {
+				t.Fatalf("%s: got %v", c.Name, err)
+			}
+		case "accepted":
+			if err != nil {
+				t.Fatalf("%s: %v", c.Name, err)
+			}
+			continue
+		default:
+			t.Fatal("unknown result", c.Name)
+		}
+		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
+			t.Fatalf("%s: ParseManifest got %v", c.Name, err)
+		}
+		m.Verification.Dependencies = nil
+		if err := m.Validate(); err != nil {
+			t.Fatalf("%s without a cache: %v", c.Name, err)
+		}
+	}
+}
+
+// The nesting bound: one level less is still read, and analysis commands are
+// read the same way.
+func TestShellNestingBoundAndAnalysisCommands(t *testing.T) {
+	m := withDependencies()
+	shallow := "mvn -o -f a/pom.xml test"
+	for i := 0; i < maxShellDepth-1; i++ {
+		shallow = "sh -c " + strconv.Quote(shallow)
+	}
+	m.Verification.Command = []string{"sh", "-c", shallow}
+	if err := m.Validate(); err != nil {
+		t.Fatal("nesting within the bound:", err)
+	}
+	m.Verification.Command = []string{"sh", "-c", strings.Replace(shallow, "-f a/pom.xml", "-pl a", 1)}
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), "check cannot read") {
+		t.Fatal("a selection within the bound:", err)
+	}
+	m.Verification.Command = []string{"sh", "-c", "sh -c " + strconv.Quote(shallow)}
+	if err := m.Validate(); !strings.Contains(err.Error(), "check cannot read") {
+		t.Fatal("nesting past the bound:", err)
+	}
+	m = withDependencies()
+	m.Verification.Analysis = &Analysis{Commands: [][]string{{"sh", "-c", "$LINT"}}, TimeoutSeconds: 60}
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) {
+		t.Fatal("an unreadable analysis command was accepted:", err)
+	}
+}
+
+// Random words drawn from the parser's own vocabulary never make it panic
+// (the installer's test does the same for its parser).
+func TestReactorSelectionParserNeverPanics(t *testing.T) {
+	vocabulary := []string{"sh", "bash", "-c", "-ec", "-euo", "pipefail", "--", "-", "+e", "-o", "--rcfile", "eval", "env", "-S", "-iu", "--spl",
+		"--unse", "nice", "-n", "timeout", "600", "-s", "--sig=KILL", "time", "--f", "stdbuf", "-oL", "xargs", "exec", "-a", "mvn", "./mvnw", "-pl",
+		"--projects=a", "-rf", "a", "MAVEN_ARGS=-pl a", "MAVEN_ARGS+=x", "x=1", "if", "then", "fi", "do", "{", "!", ">", ">log", "2>&1", "&>f",
+		"$M", "`", "$(", "'", "\"", "\\", ";", "&", "|", "#", "\n", "(", ")", "-f", "a/pom.xml", "test"}
+	random := rand.New(rand.NewPCG(904, 882))
+	for i := 0; i < 20000; i++ {
+		argv := make([]string, 1+random.IntN(8))
+		for j := range argv {
+			argv[j] = vocabulary[random.IntN(len(vocabulary))]
+		}
+		if random.IntN(2) == 0 {
+			script := make([]string, random.IntN(10))
+			for j := range script {
+				script[j] = vocabulary[random.IntN(len(vocabulary))]
+			}
+			argv = append([]string{"sh", "-c", strings.Join(script, " ")}, argv...)
+		}
+		selectsReactorProjects(Verification{Command: argv})
+	}
+}
+
+// A comment runs to the end of its line, and only a # that starts a word
+// opens one.
+func TestShellCommandsSkipComments(t *testing.T) {
+	got := shellCommands("# uses `date`\nmvn -o -pl a test # x; mvn -o -pl b\necho a#b")
+	if fmt.Sprint(got) != "[[mvn -o -pl a test] [echo a#b]]" {
+		t.Fatal(got)
+	}
+	if got := shellCommands(`echo '#' "#" \# x`); fmt.Sprint(got) != "[[echo # # # x]]" {
+		t.Fatal("a quoted or escaped # is a word:", got)
 	}
 }

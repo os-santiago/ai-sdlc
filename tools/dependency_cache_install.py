@@ -81,10 +81,72 @@ def selection(words):
 
 
 SHELL_PROGRAMS = frozenset(('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'))
-COMMAND_WRAPPERS = frozenset(('env', 'exec', 'command', 'time', 'nice', 'nohup', 'timeout'))
-ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
-SHELL_C_FLAG = re.compile(r'-[A-Za-z]*c[A-Za-z]*')
+# project.commandWrappers: each wrapper's short options that take a value,
+# and its long options by kind: f(lag), v(alued) or s(plit, env
+# --split-string). A long option matches exactly or by a unique prefix.
+COMMAND_WRAPPERS = {
+    'env': ('uCa', {'argv0': 'v', 'ignore-environment': 'f', 'null': 'f', 'unset': 'v', 'chdir': 'v', 'split-string': 's',
+                   'block-signal': 'f', 'default-signal': 'f', 'ignore-signal': 'f', 'list-signal-handling': 'f',
+                   'debug': 'f', 'help': 'f', 'version': 'f'}),
+    'exec': ('a', {}),
+    'command': ('', {}),
+    'time': ('fo', {'format': 'v', 'portability': 'f', 'output': 'v', 'append': 'f', 'verbose': 'f', 'quiet': 'f',
+                    'help': 'f', 'version': 'f'}),
+    'nice': ('n', {'adjustment': 'v', 'help': 'f', 'version': 'f'}),
+    'nohup': ('', {'help': 'f', 'version': 'f'}),
+    'timeout': ('sk', {'foreground': 'f', 'kill-after': 'v', 'preserve-status': 'f', 'signal': 'v', 'verbose': 'f',
+                       'help': 'f', 'version': 'f'}),
+    'stdbuf': ('ioe', {'input': 'v', 'output': 'v', 'error': 'v', 'help': 'f', 'version': 'f'}),
+}
+# project.argumentInjectors: xargs adds arguments from its input.
+ARGUMENT_INJECTORS = frozenset(('xargs',))
+# project.shellLongValued: the shell's long invocation options that take a value.
+SHELL_LONG_VALUED = frozenset(('--rcfile', '--init-file'))
+SHELL_RESERVED = frozenset(('!', '{', '}', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until'))
+ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\+?=')
+# project.redirection: an operator with an optional descriptor, and its target.
+REDIRECTION = re.compile(r'[0-9]*(>\||&>>?|>>?&?|<<<|<<-?|<>|<&?)(.*)')
+MAX_SHELL_DEPTH = 4
+UNREADABLE = ('verification.command or an analysis command runs a program the Maven reactor-selection check cannot read '
+              '(%r: a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep). With a '
+              'dependencies cache, a program that might run Maven with a selection is refused: name the program '
+              'literally, with its arguments as separate words.')
 
+
+def wrapper_option(wrapper, word):
+    """project.wrapperOption: (valued, split) for one wrapper option word;
+    a short cluster is read letter by letter, and a letter that takes a value
+    takes the rest of the word, or the next word when it is the last; a long
+    option matches exactly or by a unique prefix, and =value attaches."""
+    short, long = COMMAND_WRAPPERS.get(wrapper, ('', {}))
+    if word.startswith('--'):
+        name, attached, _ = word[2:].partition('=')
+        kind = long_option(long, name)
+        if kind == 's':
+            return False, True
+        return kind == 'v' and not attached, False
+    for i, letter in enumerate(word[1:], 1):
+        if wrapper == 'env' and letter == 'S':
+            return False, True
+        if letter in short:
+            return i == len(word) - 1, False
+    return False, False
+
+
+def long_option(options, name):
+    """project.longOption: the kind of the option name names, exactly or by a
+    unique prefix, or None."""
+    if name in options or not name:
+        return options.get(name)
+    matches = [kind for option, kind in options.items() if option.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+class Unreadable(ValueError):
+    """project.unreadableCommandError: a program the check cannot read."""
+
+    def __init__(self, word):
+        super().__init__(UNREADABLE % (word, MAX_SHELL_DEPTH))
 
 def base(word):
     return word.rsplit('/', 1)[-1]
@@ -92,11 +154,30 @@ def base(word):
 
 def shell_commands(script):
     """project.shellCommands: a shell script's commands as word lists.
-    Unquoted whitespace separates words, unquoted operators end a command,
-    single quotes keep everything, double quotes keep all but a backslash
+    Unquoted whitespace separates words, unquoted operators end a command
+    (but the & or | of a redirection stays in its word, and a # that starts
+    a word starts a comment), single quotes keep everything, double quotes keep all but a backslash
     escape, a backslash elsewhere escapes the next character; quotes are
-    removed and adjacent parts concatenate."""
+    removed and adjacent parts concatenate. A command substitution ($( or a
+    backquote outside single quotes), or an unquoted $'...' or $"...", adds a
+    last, unreadable command."""
     commands, current, word, in_word, quote, i = [], [], [], False, '', 0
+    substitution = ''
+
+    def substitute(i):
+        nonlocal substitution
+        if not substitution:
+            if script[i] == '`':
+                substitution = '`'
+            elif script.startswith('$(', i):
+                substitution = '$('
+
+    def redirected(i):
+        previous = script[i - 1] if in_word and i > 0 else ''
+        if script[i] == '&':
+            return previous in ('>', '<') or script.startswith('>', i + 1)
+        return script[i] == '|' and previous == '>'
+
 
     def end_word():
         nonlocal word, in_word
@@ -118,6 +199,7 @@ def shell_commands(script):
                 i += 1
                 word.append(script[i])
             else:
+                substitute(i)
                 word.append(c)
         elif c in '\'"':
             quote, in_word = c, True
@@ -129,60 +211,130 @@ def shell_commands(script):
                     in_word = True
         elif c in ' \t':
             end_word()
+        elif c == '#' and not in_word:
+            # A comment runs to the end of the line.
+            while i + 1 < len(script) and script[i + 1] != '\n':
+                i += 1
+        elif c in '&|' and redirected(i):
+            word.append(c)
+            in_word = True
         elif c in ';&|()`\n\r':
+            substitute(i)
             end_word()
             if current:
                 commands.append(current)
                 current = []
         else:
+            substitute(i)
+            # ANSI-C ($'...') and locale ($"...") quoting rewrite their text.
+            if c == '$' and script[i + 1:i + 2] in ("'", '"') and not substitution:
+                substitution = script[i:i + 2]
             word.append(c)
             in_word = True
         i += 1
     end_word()
     if current:
         commands.append(current)
+    if substitution:
+        # A command substitution stands as an unreadable command.
+        commands.append([substitution])
     return commands
 
 
-def argv_commands(argv):
-    """project.argvCommands: the commands an argv runs. Arguments are words
-    as they are, except the script a shell runs with -c (also combined flags
-    such as -ec); the script's own arguments start another command."""
-    commands, current, shell, i = [], [], False, 0
+def argv_commands(argv, depth=0):
+    """project.argvCommands: the commands an argv runs, at most
+    MAX_SHELL_DEPTH scripts deep. Words are taken as they are, except the
+    script a shell runs with -c (also combined flags such as -ec, and after a
+    '--') or eval runs (its arguments joined by spaces), whose commands are
+    split again; a shell's arguments after the script start another command.
+    Raises Unreadable for a program the check cannot read."""
+    program, _ = command_program(argv)
+    if program is None:
+        return [argv]
+    name = base(argv[program])
+    if name in SHELL_PROGRAMS:
+        at = shell_script(argv, program)
+        if at is None:
+            return [argv]
+        own, script, rest = argv[:at], argv[at], argv[at + 1:]
+    elif name == 'eval':
+        own, script, rest = argv[:program + 1], ' '.join(argv[program + 1:]), []
+    else:
+        return [argv]
+    if depth == MAX_SHELL_DEPTH:
+        raise Unreadable(argv[program])
+    commands = [own]
+    for words in shell_commands(script):
+        commands += argv_commands(words, depth + 1)
+    if rest:
+        commands += argv_commands(rest, depth)
+    return commands
+
+
+def shell_script(argv, program):
+    """project.shellScript: the index of the script a shell's -c runs, read
+    from its invocation options (clusters where each o or O takes the next
+    word, long options) up to '--', '-' or the first other word; None for a
+    script file or no script."""
+    c, i = False, program + 1
     while i < len(argv):
-        arg = argv[i]
-        if shell and SHELL_C_FLAG.fullmatch(arg) and i + 1 < len(argv):
-            commands.append(current + [arg])
-            commands += shell_commands(argv[i + 1])
-            current, shell = [], False
-            i += 2
-            continue
-        if not current or base(current[-1]) in COMMAND_WRAPPERS or ASSIGNMENT.match(current[-1]):
-            shell = shell or base(arg) in SHELL_PROGRAMS
-        current.append(arg)
-        i += 1
-    if current:
-        commands.append(current)
-    return commands
+        word = argv[i]
+        if word in ('--', '-'):
+            return i + 1 if c and i + 1 < len(argv) else None
+        if word.startswith('--'):
+            i += 2 if word in SHELL_LONG_VALUED else 1
+        elif len(word) > 1 and word[0] in '-+':
+            for letter in word[1:]:
+                if letter == 'c':
+                    c = c or word[0] == '-'
+                elif letter in 'oO':
+                    i += 1
+            i += 1
+        else:
+            return i if c else None
+    return None
 
 
-def maven_launcher(words):
-    """project.mavenLauncher: the index of the Maven launcher a command runs
-    (its first word after assignments and the wrappers, with their options
-    and timeout's duration), or None, and the assignments before it."""
-    prefix, wrapper = [], ''
+def command_program(words):
+    """project.commandProgram: the index of the program a command runs (its
+    first word after assignments, the reserved words that may start a command
+    and the wrappers, with their options and a '--' that ends them, the
+    values of those that take one and timeout's duration), or None, and the
+    assignments before it. Raises Unreadable for a shell expansion ($ or a
+    backquote) as the program, env -S, or xargs."""
+    prefix, wrapper, valued = [], '', False
     for i, word in enumerate(words):
-        if ASSIGNMENT.match(word):
+        if valued:
+            valued = False
+        elif ASSIGNMENT.match(word):
             prefix.append(word)
-        elif wrapper and word.startswith('-'):
+        elif REDIRECTION.fullmatch(word):
+            # A redirection before the program; without an attached target,
+            # the next word is the target.
+            valued = REDIRECTION.fullmatch(word).group(2) == ''
+        elif not wrapper and not prefix and word in SHELL_RESERVED:
             continue
+        elif wrapper and word.startswith('-'):
+            valued, split = wrapper_option(wrapper, word)
+            if split:
+                raise Unreadable(word)
         elif wrapper == 'timeout':
             wrapper = 'timeout-duration'
         elif base(word) in COMMAND_WRAPPERS:
             wrapper = base(word)
+        elif '$' in word or '`' in word or base(word) in ARGUMENT_INJECTORS:
+            raise Unreadable(word)
         else:
-            return (i, prefix) if base(word) in MAVEN_PROGRAMS else (None, [])
+            return i, prefix
     return None, []
+
+
+def maven_args_assignment(word):
+    """project.mavenArgsAssignment: the value of MAVEN_ARGS=v or +=v, or None."""
+    for name in ('MAVEN_ARGS=', 'MAVEN_ARGS+='):
+        if word.startswith(name):
+            return word[len(name):]
+    return None
 
 
 def refuse_reactor_selection(verification, maven_config=None):
@@ -194,22 +346,25 @@ def refuse_reactor_selection(verification, maven_config=None):
         raise ValueError('verification.command must list its arguments')
     # Analysis commands run offline against the same cache.
     analysis = verification.get('analysis') if isinstance(verification.get('analysis'), dict) else {}
-    commands = [command] + [c for c in analysis.get('commands') or [] if isinstance(c, list)]
+    argvs = [command] + [c for c in analysis.get('commands') or [] if isinstance(c, list)]
+    commands = [words for argv in argvs for words in argv_commands([a for a in argv if isinstance(a, str)])]
     maven = False
-    for argv in commands:
-        for words in argv_commands([a for a in argv if isinstance(a, str)]):
-            launcher, prefix = maven_launcher(words)
-            if launcher is None:
-                continue
-            maven = True
-            found = selection(words[launcher + 1:])
-            for w in prefix:
-                if not found and w.startswith('MAVEN_ARGS='):
-                    found = selection(w[len('MAVEN_ARGS='):].split())
-            if found:
-                raise ValueError(REACTOR_SELECTION % (found, 'the command'))
+    for words in commands:
+        launcher, _ = command_program(words)
+        if launcher is None or base(words[launcher]) not in MAVEN_PROGRAMS:
+            continue
+        maven = True
+        found = selection(words[launcher + 1:])
+        if found:
+            raise ValueError(REACTOR_SELECTION % (found, 'the command'))
     if not maven:
         return
+    for words in commands:
+        for w in words:
+            value = maven_args_assignment(w)
+            found = selection(value.split()) if value is not None else None
+            if found:
+                raise ValueError(REACTOR_SELECTION % (found, 'a MAVEN_ARGS assignment of the command'))
     env = verification.get('env') if isinstance(verification.get('env'), dict) else {}
     for where, text in (('MAVEN_ARGS', str(env.get('MAVEN_ARGS', ''))),
                         (MAVEN_CONFIG, maven_config.decode('utf-8', 'replace') if maven_config else '')):

@@ -83,6 +83,23 @@ are untrusted. They are restricted, not sanitized:
   credential-shaped entry, and the verifier filters again with the manifest's
   values before recording. A long mixed-case identifier with digits can be
   dropped as a false positive.
+
+  This filter guards against **accidental** leaks, not against a candidate
+  that sets out to exfiltrate a secret through test names. Known misses:
+  - a value split across entries (part in one test name, the rest in another
+    or in a path), since each entry is checked on its own;
+  - short encoded values (base64 or hex below the long-run threshold) and
+    values in a form the vendor rules do not match;
+  - a manifest secret whose case was changed, or that was otherwise
+    transformed (reversed, escaped, interleaved), since secret literals are
+    matched exactly;
+  - a secret that is not a manifest `env` value and has no vendor or
+    credential shape.
+
+  The summary is therefore treated as untrusted data a determined candidate
+  can shape (see the consumer obligations below), and it only reaches an
+  installation's own repair generation, which already had the candidate's
+  code.
 - The runner applies these bounds inside the sandboxed test pod; `ParseRun`
   checks them again (a summary only on a failed run, strict fields), and the
   verifier checks them a third time before recording.
@@ -153,6 +170,23 @@ verification, are unchanged.
 | new | old | Compatible: the old verifier never passes `summarize` |
 | old | new, option off | Compatible: no `summarize` argument |
 | old | new, option on | Every verification fails: the old runner refuses the unknown `summarize` argument in the candidate pod |
+
+**Same secret rules in both images.** The runner (mailbox image) drops
+credential-shaped entries with `secretscan.Redact`, and the verifier's
+`ParseRun` refuses a result line whose summary still has one
+(`ValidFailureSummary` runs the same rules). `secretscan.Version` names the
+scan rule set only, not `Redact`, and the result line carries no rule
+version. The skew matters only when the verifier's `Redact` is stricter
+than the runner's (for example, a newer verifier with an added rule): an
+entry the older runner kept can then make the verifier refuse the candidate
+result line, so that verification stops as `uncertain` instead of being
+refused as `candidate-failed`, and records no summary. A verifier whose rules
+are the same or looser accepts every entry the runner kept. It fails closed (no unchecked
+entry is ever recorded), but it hides the refusal reason. Install the
+mailbox and verifier images from the same release (the installation's
+placement pins the mailbox image by digest, so it changes only when the
+installation is updated), and treat a change to `secretscan.Redact` like any
+other runner protocol change: upgrade the two images together.
 
 **Schema.** Migration `0048_verification_failure.sql` creates the empty
 table on every installation, enabled or not. The configuration upgrade fence

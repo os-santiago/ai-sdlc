@@ -166,7 +166,7 @@ var AdmissionFeedbackMigrations = []string{"0045_admission_feedback.sql"}
 //     gains or loses meaning;
 //   - a row is immutable and describes a finished (failed) verification, so
 //     no row is ever in-flight work;
-//   - a source without 0047 has no such table: the fence locks and
+//   - a source without 0048 has no such table: the fence locks and
 //     inventories only the source tables (it is excluded below for sources
 //     older than 48), and the upgrade's own migrator Job creates it.
 var VerificationFailureMigrations = []string{"0048_verification_failure.sql"}

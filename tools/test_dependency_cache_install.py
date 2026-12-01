@@ -1,5 +1,6 @@
 import copy
 import json
+import random
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 
 import dependency_cache_install as deps
 
+VECTORS = Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/project/testdata/reactor-selection-vectors.json'
 IMAGE = 'docker.io/library/maven@sha256:' + 'b' * 64
 SECTION = {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml', '.mvn/**', 'mvnw']}
 MANIFEST = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'baseBranch': 'main',
@@ -162,6 +164,74 @@ class DependencyKeyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'maven.config'):
             deps.refuse_reactor_selection(MANIFEST['verification'], b'-rf\n:rest-villains\n')
         deps.refuse_reactor_selection(MANIFEST['verification'], b'-B\n-ntp\n')
+
+    def test_reactor_selection_vectors_shared_with_the_runtime(self):
+        """project.TestReactorSelectionVectorsSharedWithTheInstaller and
+        TestShellNestingBoundAndAnalysisCommands (issue #882): the same
+        vectors file, read by both parsers."""
+        vectors = json.loads(VECTORS.read_text())
+        self.assertGreaterEqual(len(vectors), 100)
+        for vector in vectors:
+            name, result = vector['name'], vector['result']
+            manifest = copy.deepcopy(MANIFEST)
+            manifest['verification']['command'] = vector['command']
+            if result == 'accepted':
+                try:
+                    deps.dependencies(manifest)
+                except ValueError as e:
+                    self.fail('%s: %s' % (name, e))
+            elif result == 'unreadable':
+                with self.assertRaises(deps.Unreadable, msg=name) as caught:
+                    deps.dependencies(manifest)
+                self.assertIn('(%r: ' % vector['found'], str(caught.exception), name)
+                self.assertNotIn('selects Maven reactor projects', str(caught.exception), name)
+            else:
+                self.assertEqual(result, 'selection', name)
+                with self.assertRaisesRegex(ValueError, r'-f <module>/pom\.xml', msg=name) as caught:
+                    deps.dependencies(manifest)
+                self.assertNotIsInstance(caught.exception, deps.Unreadable, name)
+                if vector.get('found'):
+                    self.assertIn('%r in' % vector['found'], str(caught.exception), name)
+        shallow = 'mvn -o -f a/pom.xml test'
+        for _ in range(deps.MAX_SHELL_DEPTH - 1):
+            shallow = 'sh -c ' + json.dumps(shallow)
+        manifest = copy.deepcopy(MANIFEST)
+        manifest['verification']['command'] = ['sh', '-c', shallow]
+        deps.dependencies(manifest)
+        manifest['verification']['command'] = ['sh', '-c', shallow.replace('-f a/pom.xml', '-pl a')]
+        with self.assertRaisesRegex(ValueError, r"'-pl' in the command"):
+            deps.dependencies(manifest)
+        manifest['verification']['command'] = ['sh', '-c', 'sh -c ' + json.dumps(shallow)]
+        with self.assertRaises(deps.Unreadable):
+            deps.dependencies(manifest)
+        manifest = copy.deepcopy(MANIFEST)
+        manifest['verification']['analysis'] = {'commands': [['sh', '-c', '$LINT']], 'timeoutSeconds': 60}
+        with self.assertRaises(deps.Unreadable):
+            deps.dependencies(manifest)
+
+    def test_reactor_selection_parser_never_crashes(self):
+        """project.TestReactorSelectionParserNeverPanics: random words from
+        the parser's vocabulary only ever raise its ValueError."""
+        vocabulary = ['sh', 'bash', '-c', '-ec', '-euo', 'pipefail', '--', '-', '+e', '-o', '--rcfile', 'eval', 'env', '-S',
+                      '-iu', '--spl', '--unse', 'nice', '-n', 'timeout', '600', '-s', '--sig=KILL', 'time', '--f', 'stdbuf',
+                      '-oL', 'xargs', 'exec', '-a', 'mvn', './mvnw', '-pl', '--projects=a', '-rf', 'a', 'MAVEN_ARGS=-pl a',
+                      'MAVEN_ARGS+=x', 'x=1', 'if', 'then', 'fi', 'do', '{', '!', '>', '>log', '2>&1', '&>f', '$M', '`', '$(',
+                      "'", '"', '\\', ';', '&', '|', '#', '\n', '(', ')', '-f', 'a/pom.xml', 'test']
+        rng = random.Random(904882)
+        for _ in range(20000):
+            argv = [rng.choice(vocabulary) for _ in range(rng.randint(1, 8))]
+            if rng.randint(0, 1):
+                argv = ['sh', '-c', ' '.join(rng.choice(vocabulary) for _ in range(rng.randint(0, 9)))] + argv
+            try:
+                deps.refuse_reactor_selection({'command': argv})
+            except ValueError:
+                pass
+
+    def test_shell_comments(self):
+        # project.TestShellCommandsSkipComments
+        self.assertEqual(deps.shell_commands('# uses `date`\nmvn -o -pl a test # x; mvn -o -pl b\necho a#b'),
+                         [['mvn', '-o', '-pl', 'a', 'test'], ['echo', 'a#b']])
+        self.assertEqual(deps.shell_commands('echo \'#\' "#" \\# x'), [['echo', '#', '#', '#', 'x']])
 
     def test_a_selection_in_the_revision_maven_config_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:

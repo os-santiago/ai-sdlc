@@ -1,0 +1,185 @@
+package verificationflow
+
+import (
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"strconv"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+)
+
+// runWithMailbox needs a signed verification chain, a database and a
+// Kubernetes API with pod exec to reach its repository-tests stages, so its
+// wiring is checked on the source instead (issues #882 and #889): the
+// installation's summarize option, not a literal, reaches the pod plan and
+// the recording decision, and a compareRuns error (a DecisionError refusal)
+// is returned unchanged, so the deferred stop records it as
+// "comparison-failed". The summarize parameter is never assigned, shadowed
+// or addressed in the body, so the name carries the option's value; and the
+// deferred stop turns a DecisionError under the live claim into
+// "comparison-failed" (from "uncertain") and gives failureToRecord that
+// reason and refusal. The helpers themselves are tested in failure_test.go,
+// diagnostic_test.go and stop_decision_test.go.
+func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "controller.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "runWithMailbox" {
+			run = fn
+		}
+	}
+	if run == nil {
+		t.Fatal("runWithMailbox not found")
+	}
+	isIdent := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	var param *ast.Field
+	for _, field := range run.Type.Params.List {
+		for _, name := range field.Names {
+			if name.Name == "summarize" {
+				param = field
+			}
+		}
+	}
+	if param == nil {
+		t.Fatal("runWithMailbox has no summarize parameter")
+	}
+	isString := func(e ast.Expr, value string) bool {
+		lit, ok := e.(*ast.BasicLit)
+		return ok && lit.Kind == token.STRING && lit.Value == strconv.Quote(value)
+	}
+	calls := map[string]int{}
+	forwarded, stopped, uncertain := 0, 0, 0
+	ast.Inspect(run.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.Ident:
+			if n.Name == "summarize" && (n.Obj == nil || n.Obj.Decl != param) {
+				t.Error("summarize must be the parameter, not a shadowing variable")
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && isIdent(n.X, "summarize") {
+				t.Error("summarize must not be addressed")
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				if isIdent(lhs, "summarize") {
+					t.Error("summarize must not be assigned")
+				}
+			}
+			if n.Tok == token.DEFINE && len(n.Lhs) == 1 && isIdent(n.Lhs[0], "reason") && len(n.Rhs) == 1 && isString(n.Rhs[0], "uncertain") {
+				uncertain++
+			}
+		case *ast.IfStmt:
+			// if errors.As(err, &refused) && <claim check> { reason = "comparison-failed" }
+			cond, ok := n.Cond.(*ast.BinaryExpr)
+			if !ok || cond.Op != token.LAND || len(n.Body.List) != 1 {
+				return true
+			}
+			as, ok := cond.X.(*ast.CallExpr)
+			if !ok || len(as.Args) != 2 {
+				return true
+			}
+			sel, ok := as.Fun.(*ast.SelectorExpr)
+			target, isAddress := as.Args[1].(*ast.UnaryExpr)
+			if !ok || !isIdent(sel.X, "errors") || sel.Sel.Name != "As" || !isIdent(as.Args[0], "err") || !isAddress || target.Op != token.AND || !isIdent(target.X, "refused") {
+				return true
+			}
+			set, ok := n.Body.List[0].(*ast.AssignStmt)
+			if ok && set.Tok == token.ASSIGN && len(set.Lhs) == 1 && isIdent(set.Lhs[0], "reason") && isString(set.Rhs[0], "comparison-failed") {
+				stopped++
+			} else {
+				t.Error("a DecisionError must set the reason to comparison-failed")
+			}
+		case *ast.CallExpr:
+			fun, ok := n.Fun.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch fun.Name {
+			case "testsPod":
+				calls[fun.Name]++
+				if len(n.Args) != 8 || !isIdent(n.Args[7], "summarize") {
+					t.Error("testsPod must receive the summarize option as its last argument")
+				}
+			case "failureToRecord":
+				calls[fun.Name]++
+				if len(n.Args) != 6 || !isIdent(n.Args[0], "summarize") || !isIdent(n.Args[1], "reason") || !isIdent(n.Args[2], "refused") {
+					t.Error("failureToRecord must receive the summarize option, the stop reason and the refusal")
+				}
+			}
+		case *ast.BlockStmt:
+			for i, stmt := range n.List {
+				assign, ok := stmt.(*ast.AssignStmt)
+				if !ok || len(assign.Rhs) != 1 || len(assign.Lhs) != 3 {
+					continue
+				}
+				call, ok := assign.Rhs[0].(*ast.CallExpr)
+				if !ok || !isIdent(call.Fun, "compareRuns") {
+					continue
+				}
+				calls["compareRuns"]++
+				errName, _ := assign.Lhs[2].(*ast.Ident)
+				if errName == nil || i+1 == len(n.List) {
+					t.Error("compareRuns' error must be checked right after the call")
+					continue
+				}
+				check, ok := n.List[i+1].(*ast.IfStmt)
+				if !ok || check.Init != nil || len(check.Body.List) != 1 {
+					t.Error("compareRuns' error must be checked right after the call")
+					continue
+				}
+				cond, ok := check.Cond.(*ast.BinaryExpr)
+				ret, isReturn := check.Body.List[0].(*ast.ReturnStmt)
+				if ok && cond.Op == token.NEQ && isIdent(cond.X, errName.Name) && isIdent(cond.Y, "nil") &&
+					isReturn && len(ret.Results) == 2 && isIdent(ret.Results[1], errName.Name) {
+					forwarded++
+				} else {
+					t.Error("compareRuns' error must be returned unchanged")
+				}
+			}
+		}
+		return true
+	})
+	if calls["testsPod"] != 1 || calls["failureToRecord"] != 1 || calls["compareRuns"] != 1 || forwarded != 1 || stopped != 1 || uncertain != 1 {
+		t.Fatalf("calls %v, forwarded %d, refusal reasons %d, uncertain defaults %d", calls, forwarded, stopped, uncertain)
+	}
+}
+
+// End to end through the decision the controller wires: a candidate failure
+// that compareRuns returns, forwarded unchanged and stopped under the live
+// claim, records its summary only with the option on.
+func TestCandidateFailureFromCompareRunsRecordsItsSummaryOnlyWithTheOption(t *testing.T) {
+	summary := &repositorytests.FailureSummary{FailingTests: []string{"io.V.VillainTest.testHello"}, CompilerErrors: []repositorytests.SourceLocation{}}
+	lines := map[string]repositorytests.Run{repositorytests.RunBaseline: {ExitCode: 0}, repositorytests.RunCross: {ExitCode: 1}, repositorytests.RunCandidate: {ExitCode: 1, Failure: summary}}
+	collect := func(run string) ([]repositorytests.Run, []byte, error) {
+		return []repositorytests.Run{lines[run]}, lines[run].Encode(), nil
+	}
+	_, _, err := compareRuns(project.Verification{Repeat: 1, TestGlobs: []string{"src/test/**"}}, []repositorytests.Change{{Path: "src/test/A.java"}}, collect,
+		func() error { return nil }, func(string) {})
+	var refused DecisionError
+	if !errors.As(err, &refused) {
+		t.Fatal("not refused", err)
+	}
+	r := failureRecordFixture()
+	if _, ok := failureToRecord(false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
+		t.Fatal("recorded with the option off")
+	}
+	raw, ok := failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	if !ok {
+		t.Fatal("not recorded with the option on")
+	}
+	got, err := ParseFailureRecord(raw, r.VerificationID, r.PayloadDigest)
+	if err != nil || got.Summary.FailingTests[0] != summary.FailingTests[0] || got.CandidateResultSHA256 != authority.Digest(lines[repositorytests.RunCandidate].Encode()) {
+		t.Fatal(got, err)
+	}
+}
