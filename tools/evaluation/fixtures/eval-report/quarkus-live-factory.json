@@ -1,0 +1,399 @@
+{
+  "version": "ai-sdlc.flow-factory/v1",
+  "window": {
+    "from": "2026-12-01T08:12:34.132786Z",
+    "to": "2026-12-01T08:46:30.762544Z",
+    "now": "2026-12-01T09:07:24Z",
+    "events": 182,
+    "source": "fixture"
+  },
+  "yield": {
+    "flows": 3,
+    "delivered": 1,
+    "failed": 2,
+    "inProgress": 0,
+    "blocked": 0,
+    "terminal": 3,
+    "firstPass": 1,
+    "repairedTerminal": 1,
+    "repairedDelivered": 0,
+    "successRate": 0.3333333333333333,
+    "firstPassYield": 0.3333333333333333,
+    "repairRecovery": 0
+  },
+  "failures": [
+    {
+      "category": "repair-refused",
+      "station": "repair",
+      "cause": "terminal-rejection",
+      "count": 1
+    },
+    {
+      "category": "verification-refused",
+      "station": "verification",
+      "cause": "reason-not-recorded",
+      "count": 1
+    }
+  ],
+  "flows": [
+    {
+      "lane": "os-santiago/quarkus-super-heroes#14",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 14,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "interruptions": 2,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge",
+        "intake"
+      ],
+      "decided": {
+        "id": "c47c57f9bcd9f854cd081556",
+        "time": "2026-12-01T08:45:23.143299Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-12-01T08:12:37.59434Z",
+      "last": "2026-12-01T08:46:30.762544Z",
+      "leadTimeMs": 1965548
+    },
+    {
+      "lane": "os-santiago/quarkus-super-heroes#2",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 2,
+      "outcome": "failed",
+      "category": "repair-refused",
+      "station": "repair",
+      "cause": "terminal-rejection",
+      "trigger": {
+        "station": "verification",
+        "cause": "reason-not-recorded"
+      },
+      "attempts": 2,
+      "repaired": true,
+      "repairOrigins": [
+        "external-review"
+      ],
+      "interruptions": 2,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "external-review",
+        "repair",
+        "generation",
+        "verification",
+        "repair"
+      ],
+      "decided": {
+        "id": "636ddf4d60d84bddbe975c26",
+        "time": "2026-12-01T08:42:17.154688Z",
+        "stage": "verification",
+        "step": "repair",
+        "kind": "failed",
+        "diagnostic": "terminal-rejection",
+        "attempt": 2
+      },
+      "first": "2026-12-01T08:12:34.132786Z",
+      "last": "2026-12-01T08:42:17.154688Z"
+    },
+    {
+      "lane": "os-santiago/quarkus-super-heroes#1",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 1,
+      "outcome": "failed",
+      "category": "verification-refused",
+      "station": "verification",
+      "cause": "reason-not-recorded",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification"
+      ],
+      "decided": {
+        "id": "6b90874ce200dbf4fdde28cf",
+        "time": "2026-12-01T08:20:38.452483Z",
+        "stage": "verification",
+        "step": "verdict",
+        "kind": "failed",
+        "diagnostic": "comparison-failed",
+        "attempt": 1
+      },
+      "first": "2026-12-01T08:12:35.850378Z",
+      "last": "2026-12-01T08:20:38.452483Z"
+    }
+  ],
+  "stations": [
+    {
+      "station": "intake",
+      "work": "automated",
+      "measured": false,
+      "completed": 8,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "admission",
+      "work": "automated",
+      "measured": false,
+      "completed": 5,
+      "refused": 2,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "generation",
+      "work": "generative",
+      "measured": true,
+      "completed": 4,
+      "refused": 0,
+      "stopped": 2,
+      "wip": 0,
+      "waits": 6,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 144014,
+      "queueP90Ms": 546477,
+      "queueTotalMs": 1176217,
+      "runs": 5,
+      "processingP50Ms": 268395,
+      "processingP90Ms": 546211,
+      "processingTotalMs": 1517235
+    },
+    {
+      "station": "verification",
+      "work": "automated",
+      "measured": true,
+      "completed": 2,
+      "refused": 2,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 4,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 3388,
+      "queueP90Ms": 5221,
+      "queueTotalMs": 13160,
+      "runs": 4,
+      "processingP50Ms": 343,
+      "processingP90Ms": 378,
+      "processingTotalMs": 1397
+    },
+    {
+      "station": "review",
+      "work": "generative",
+      "measured": true,
+      "completed": 2,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 2,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 7,
+      "queueP90Ms": 8,
+      "queueTotalMs": 15,
+      "runs": 2,
+      "processingP50Ms": 51747,
+      "processingP90Ms": 67411,
+      "processingTotalMs": 119158
+    },
+    {
+      "station": "publication",
+      "work": "automated",
+      "measured": true,
+      "completed": 2,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 2,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 4614,
+      "queueP90Ms": 5778,
+      "queueTotalMs": 10392,
+      "runs": 2,
+      "processingP50Ms": 5208,
+      "processingP90Ms": 5371,
+      "processingTotalMs": 10579
+    },
+    {
+      "station": "external-review",
+      "work": "automated",
+      "measured": false,
+      "completed": 0,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "repair",
+      "work": "automated",
+      "measured": false,
+      "completed": 1,
+      "refused": 1,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "merge",
+      "work": "automated",
+      "measured": true,
+      "completed": 1,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 1,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 10156,
+      "queueP90Ms": 10156,
+      "queueTotalMs": 10156,
+      "runs": 1,
+      "processingP50Ms": 4350,
+      "processingP90Ms": 4350,
+      "processingTotalMs": 4350
+    }
+  ],
+  "bottleneck": {
+    "station": "generation",
+    "metric": "load-share",
+    "share": 0.940891667502137,
+    "loadMs": 2693452,
+    "wip": 0
+  },
+  "lots": {
+    "bucket": "hour",
+    "buckets": [
+      {
+        "start": "2026-12-01T08:00:00Z",
+        "count": 1
+      },
+      {
+        "start": "2026-12-01T09:00:00Z",
+        "count": 0
+      }
+    ],
+    "deliveries": [
+      {
+        "lane": "os-santiago/quarkus-super-heroes#14",
+        "issue": 14,
+        "time": "2026-12-01T08:45:23.143299Z",
+        "leadTimeMs": 1965548,
+        "attempt": 1
+      }
+    ],
+    "count": 1,
+    "leadP50Ms": 1965548,
+    "leadP90Ms": 1965548
+  },
+  "incidents": {
+    "total": 3,
+    "open": 0,
+    "items": [
+      {
+        "id": "e208329519308ddb82d8eabe",
+        "time": "2026-12-01T08:38:16.615318Z",
+        "lane": "os-santiago/quarkus-super-heroes#2",
+        "issue": 2,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "tool-error",
+        "resolved": true,
+        "resolvedAt": "2026-12-01T08:38:40.394812Z"
+      },
+      {
+        "id": "da11eac9b31fa35863fa73ae",
+        "time": "2026-12-01T08:15:09.56169Z",
+        "lane": "os-santiago/quarkus-super-heroes#2",
+        "issue": 2,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-12-01T08:16:09.20044Z"
+      },
+      {
+        "id": "ff835dab5ecc36bd85a1226f",
+        "time": "2026-12-01T08:15:08.580923Z",
+        "lane": "os-santiago/quarkus-super-heroes#2",
+        "issue": 2,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "tool-error",
+        "resolved": true,
+        "resolvedAt": "2026-12-01T08:16:09.20044Z"
+      }
+    ]
+  }
+}

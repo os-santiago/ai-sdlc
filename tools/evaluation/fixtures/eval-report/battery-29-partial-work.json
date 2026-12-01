@@ -1,0 +1,101 @@
+{
+  "version": "ai-sdlc.flow-work/v1",
+  "overall": {
+    "modelCalls": 288,
+    "generativeMs": 8271839,
+    "automatedSteps": 217,
+    "automatedMs": 1488544,
+    "toolRuns": 0,
+    "activeMs": 9760383
+  },
+  "lanes": {
+    "os-santiago/ai-sdlc-sample#185": {
+      "modelCalls": 21,
+      "generativeMs": 520550,
+      "automatedSteps": 26,
+      "automatedMs": 199814,
+      "toolRuns": 0,
+      "activeMs": 720364
+    },
+    "os-santiago/ai-sdlc-sample#186": {
+      "modelCalls": 19,
+      "generativeMs": 926547,
+      "automatedSteps": 16,
+      "automatedMs": 135959,
+      "toolRuns": 0,
+      "activeMs": 1062506
+    },
+    "os-santiago/ai-sdlc-sample#187": {
+      "modelCalls": 38,
+      "generativeMs": 1086717,
+      "automatedSteps": 16,
+      "automatedMs": 101915,
+      "toolRuns": 0,
+      "activeMs": 1188632
+    },
+    "os-santiago/ai-sdlc-sample#188": {
+      "modelCalls": 32,
+      "generativeMs": 560569,
+      "automatedSteps": 16,
+      "automatedMs": 84474,
+      "toolRuns": 0,
+      "activeMs": 645043
+    },
+    "os-santiago/ai-sdlc-sample#189": {
+      "modelCalls": 44,
+      "generativeMs": 1869720,
+      "automatedSteps": 16,
+      "automatedMs": 108119,
+      "toolRuns": 0,
+      "activeMs": 1977839
+    },
+    "os-santiago/ai-sdlc-sample#190": {
+      "modelCalls": 38,
+      "generativeMs": 1132794,
+      "automatedSteps": 16,
+      "automatedMs": 94586,
+      "toolRuns": 0,
+      "activeMs": 1227380
+    },
+    "os-santiago/ai-sdlc-sample#191": {
+      "modelCalls": 36,
+      "generativeMs": 670353,
+      "automatedSteps": 26,
+      "automatedMs": 172317,
+      "toolRuns": 0,
+      "activeMs": 842670
+    },
+    "os-santiago/ai-sdlc-sample#192": {
+      "modelCalls": 16,
+      "generativeMs": 421469,
+      "automatedSteps": 26,
+      "automatedMs": 192235,
+      "toolRuns": 0,
+      "activeMs": 613704
+    },
+    "os-santiago/ai-sdlc-sample#193": {
+      "modelCalls": 16,
+      "generativeMs": 392205,
+      "automatedSteps": 26,
+      "automatedMs": 179642,
+      "toolRuns": 0,
+      "activeMs": 571847
+    },
+    "os-santiago/ai-sdlc-sample#194": {
+      "modelCalls": 24,
+      "generativeMs": 582722,
+      "automatedSteps": 26,
+      "automatedMs": 197313,
+      "toolRuns": 0,
+      "activeMs": 780035
+    },
+    "os-santiago/ai-sdlc-sample#195": {
+      "modelCalls": 4,
+      "generativeMs": 108193,
+      "automatedSteps": 7,
+      "automatedMs": 22170,
+      "toolRuns": 0,
+      "activeMs": 130363
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 2,
+  "repository": "os-santiago/quarkus-super-heroes",
+  "attemptBudget": 1,
+  "cell": {
+    "repository": "os-santiago/quarkus-super-heroes",
+    "modelPath": "hosted-api"
+  },
+  "installation": {
+    "imageLockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "revision": "84ae4bd5a1b2c3d4e5f60718293a4b5c6d7e8f90"
+  },
+  "issues": [
+    {
+      "issue": 14,
+      "attempts": [
+        {
+          "issue": 14,
+          "startedAt": "2026-12-01T08:12:20Z",
+          "outcome": "timeout",
+          "seconds": 1800,
+          "modelCalls": 13,
+          "stageReached": "review",
+          "reviews": [],
+          "diagnostics": []
+        }
+      ],
+      "success": false
+    },
+    {
+      "issue": 1,
+      "attempts": [
+        {
+          "issue": 1,
+          "startedAt": "2026-12-01T09:00:00Z",
+          "outcome": "timeout",
+          "seconds": 420,
+          "modelCalls": 0,
+          "stageReached": "review",
+          "reviews": [],
+          "diagnostics": []
+        }
+      ],
+      "success": false
+    }
+  ],
+  "summary": {
+    "issues": 2,
+    "firstAttemptSuccess": 0,
+    "successWithinBudget": 0,
+    "firstAttemptRate": 0.0,
+    "rateWithinBudget": 0.0
+  }
+}

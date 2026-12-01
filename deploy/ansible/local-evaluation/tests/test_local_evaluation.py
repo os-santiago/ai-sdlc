@@ -229,7 +229,8 @@ class MeasurementReport(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-2000:])
             report = Path(output, 'report.md').read_text()
         for expected in ('- Pull requests created: 1', '## Review runs\n\nNone.', '| failed | comparison-failed | 1 |',
-                         '| execution-b | example/app | 1 | claimed | - | - | - |', '| claimed | - | 1 |',
+                         '| execution-a | example/app | 14 | 1 | stopped | candidate-captured | 6 | 2 |',
+                         '| execution-b | example/app | - | 1 | claimed | - | - | - |', '| claimed | - | 1 |',
                          '## Tool calls\n\nNot recorded by this schema.', '- Tables absent from this schema: tool_calls'):
             self.assertIn(expected, report)
 

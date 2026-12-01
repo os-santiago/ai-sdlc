@@ -37,9 +37,9 @@ Not recorded by this schema.
 {% elif ai_sdlc_measurement.executionList | length == 0 %}
 None.
 {% else %}
-| Execution | Repository | Attempt | State | Stop reason | Model calls | Changes | Created |
-| --- | --- | ---: | --- | --- | ---: | ---: | --- |
+| Execution | Repository | Issue | Attempt | State | Stop reason | Model calls | Changes | Created |
+| --- | --- | ---: | ---: | --- | --- | ---: | ---: | --- |
 {% for e in ai_sdlc_measurement.executionList %}
-| {{ e.id }} | {{ e.repository }} | {{ e.attempt }} | {{ e.state }} | {{ e.stop_reason or '-' }} | {{ e.model_calls if e.model_calls is not none else '-' }} | {{ e.changes if e.changes is not none else '-' }} | {{ e.created_at }} |
+| {{ e.id }} | {{ e.repository }} | {{ e.issueNumber if e.issueNumber is defined and e.issueNumber is not none else '-' }} | {{ e.attempt }} | {{ e.state }} | {{ e.stop_reason or '-' }} | {{ e.model_calls if e.model_calls is not none else '-' }} | {{ e.changes if e.changes is not none else '-' }} | {{ e.created_at }} |
 {% endfor %}
 {% endif %}

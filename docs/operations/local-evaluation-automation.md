@@ -193,12 +193,16 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 - verification outcomes by state and reason;
 - generator tool calls by state;
 - executions by state and stop reason, and one row per execution with its
-  model calls and changes;
+  issue (`issueNumber`, from the request payload), model calls and changes;
 - review runs, publications and merges by state and reason;
 - the numbers of pull requests created (published records) and merged
   (merged records).
 
 All counts cover records created at or after `ai_sdlc_measure_since`.
+
+`tools/evaluation/eval_report.py` joins this report with the battery reports
+and the flow console's factory and work documents on `repository#issue`; see
+[the evaluation tools](../../tools/evaluation/README.md#joined-evaluation-report).
 
 ## Limits and manual steps
 
