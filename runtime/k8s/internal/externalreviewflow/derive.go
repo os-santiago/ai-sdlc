@@ -12,6 +12,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -85,18 +86,31 @@ func startCommand(p authority.Policy, receipt, payload []byte) (execution.Comman
 
 // childExpiry is the expiry of a child derived at now for a round with
 // deadline (milliseconds): a full generation lifetime (execution.RepairExpiry),
-// cut by the deadline. It refuses a window that has ended, and, with a CI tool
-// budget, one the deadline cuts below one whole tool run plus the reserve for
-// editing and the final answer once the child's generation starts
-// (executor.RepairRoom after execution.RepairStartSeconds): such a child
-// cannot finish.
-func childExpiry(now time.Time, deadline int64, profile executor.Profile, startSeconds int) (int64, bool) {
+// cut by the deadline. It refuses a window that has ended, and, when the child
+// is offered CI tools (a tool budget and tools, the spec its assignment
+// carries: execution.ToolsFor), one the deadline cuts below one whole tool run
+// plus the reserve for editing and the final answer once the child's
+// generation starts (executor.RepairRoom after execution.RepairStartSeconds):
+// such a child cannot finish.
+func childExpiry(now time.Time, deadline int64, profile executor.Profile, tools *generatortools.Spec, startSeconds int) (int64, bool) {
 	expires := min(deadline, execution.RepairExpiry(now, profile.MaxSeconds, startSeconds))
 	window := time.UnixMilli(expires).Sub(now)
-	if window <= 0 || !executor.RepairRoom(profile, int(window/time.Second)-execution.RepairStartSeconds(startSeconds)) {
+	if window <= 0 || !executor.RepairRoom(profile, tools, int(window/time.Second)-execution.RepairStartSeconds(startSeconds)) {
 		return 0, false
 	}
 	return expires, true
+}
+
+// deriveExpiry is childExpiry for a child of repository under the manifest
+// the policy with projectSHA256 binds: the tools its assignment carries
+// (execution.ToolsFor) and its start time (execution.StartSecondsFor). A
+// manifest the policy does not bind refuses, as prepare would.
+func deriveExpiry(now time.Time, deadline int64, profile executor.Profile, repository, projectSHA256 string) (int64, bool) {
+	tools, ok := execution.ToolsFor(repository, projectSHA256)
+	if !ok {
+		return 0, false
+	}
+	return childExpiry(now, deadline, profile, tools, execution.StartSecondsFor(repository, projectSHA256))
 }
 
 // DeriveEffect is reachable only through the orchestrator's signed inbox. It
@@ -171,7 +185,7 @@ func DeriveEffect(load DeriveLoader) delivery.Effect {
 		child.Repair = nil
 		child.ExternalReview = &ref
 		var ok bool
-		if child.ExpiresAt, ok = childExpiry(time.Now(), ref.DeadlineAt, in.Runtime.Profile, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256)); !ok {
+		if child.ExpiresAt, ok = deriveExpiry(time.Now(), ref.DeadlineAt, in.Runtime.Profile, c.Repository, in.Policy.ProjectSHA256); !ok {
 			return nil, ErrDerive
 		}
 		payload, _ := json.Marshal(child)

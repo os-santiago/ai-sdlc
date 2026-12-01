@@ -24,9 +24,12 @@ type VerificationRepairOptionsForTest struct {
 	Disabled bool
 	// NoTestReport installs a manifest whose verification has no JUnit report.
 	NoTestReport bool
-	// Tools gives the generation profile CI tools, so a repair needs
-	// executor.MinRepairCalls (3) remaining calls.
+	// Tools gives the generation profile CI tools and the manifest a CI
+	// tool, so a repair needs executor.MinRepairCalls (3) remaining calls.
 	Tools bool
+	// NoRepositoryTools, with Tools, keeps the manifest without CI tools: the
+	// repair's assignment carries none, so one remaining call is enough.
+	NoRepositoryTools bool
 	// Summary replaces the recorded failure summary.
 	Summary *failuresummary.Summary
 }
@@ -45,6 +48,10 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 			Verification: &project.Verification{Command: []string{"pytest", "-q"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}, Env: map[string]string{"API_TOKEN": VerificationRepairSecretForTest}, Repeat: 1}}
 		if o.NoTestReport {
 			m.Verification.Result.JUnitPath = ""
+		}
+		if o.Tools && !o.NoRepositoryTools {
+			m.Tekton = &project.Tekton{Modules: map[string]project.TektonModule{"src": {Services: []string{}}},
+				Tools: []project.TektonTool{{Name: "build_test", Pipeline: project.TektonMavenBuildTest}}}
 		}
 		project.SetInstalled(&m)
 		t.Cleanup(func() { project.SetInstalled(nil) })

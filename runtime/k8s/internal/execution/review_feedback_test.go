@@ -232,7 +232,14 @@ func TestReviewFeedbackLostCommitAndInsertDenial(t *testing.T) {
 func TestReviewFeedbackExpiryDuringInsertRollsBackDecision(t *testing.T) {
 	f, db, r, c, s := reviewFeedbackFixture(t, 3*time.Second)
 	ctx := context.Background()
-	if _, e := f.Admin.Pool.Exec(`CREATE FUNCTION public.feedback_record_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(81927832); RETURN NEW; END $$; CREATE TRIGGER feedback_record_pause AFTER INSERT ON review_feedback FOR EACH ROW EXECUTE FUNCTION public.feedback_record_pause()`); e != nil {
+	// The fixture reset truncates tables but keeps functions and triggers:
+	// replace any left by an earlier run and drop both afterwards, so that
+	// multi-test runs on one database neither fail here nor pause later
+	// feedback inserts.
+	t.Cleanup(func() {
+		_, _ = f.Admin.Pool.Exec(`DROP TRIGGER IF EXISTS feedback_record_pause ON review_feedback; DROP FUNCTION IF EXISTS public.feedback_record_pause()`)
+	})
+	if _, e := f.Admin.Pool.Exec(`CREATE OR REPLACE FUNCTION public.feedback_record_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(81927832); RETURN NEW; END $$; DROP TRIGGER IF EXISTS feedback_record_pause ON review_feedback; CREATE TRIGGER feedback_record_pause AFTER INSERT ON review_feedback FOR EACH ROW EXECUTE FUNCTION public.feedback_record_pause()`); e != nil {
 		t.Fatal(e)
 	}
 	lock, e := f.Admin.Pool.BeginTx(ctx, nil)

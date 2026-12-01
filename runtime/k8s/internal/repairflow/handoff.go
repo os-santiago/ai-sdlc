@@ -104,7 +104,16 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 		}
 		return false, e
 	}
-	if !enoughCalls(profile, allowance) {
+	// A manifest the policy does not bind (a reload in progress) decides
+	// nothing: like CurrentProof above (BoundManifest), it is unavailable
+	// evidence, so the handoff stays pending and the next reconcile retries
+	// it. CurrentProof already refuses a stable mismatch; this read only
+	// closes a reload between the two.
+	tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
+	if !ok {
+		return false, store.ErrObservationUnavailable
+	}
+	if !enoughCalls(profile, tools, allowance) {
 		return terminal("exhausted")
 	}
 	c := repair.Command{Version: repair.Version, Repository: original.Repository, WorkItemID: original.WorkItemID,

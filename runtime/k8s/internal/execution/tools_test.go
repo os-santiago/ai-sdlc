@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -253,6 +254,33 @@ func TestGeneratorToolsRecheckTheBoundManifest(t *testing.T) {
 	digest = changed.Digest()
 	if _, err := generatorTools(context.Background(), prepared(profile, spec), load, &fakeToolSession{}, cluster, journal, nil); !errors.Is(err, ErrAuthority) {
 		t.Fatal("assignment tools differing from the bound manifest accepted", err)
+	}
+}
+
+// ToolsFor is the spec a generation's assignment carries under the bound
+// manifest: the manifest's tools, none for a repository that declares none,
+// and a refusal when the installed manifest is not the one the policy binds.
+func TestToolsForReadsTheBoundManifest(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	m := project.Manifest{Version: project.ManifestVersion, Repository: "fixture/product", BaseBranch: "main", Tekton: &project.Tekton{
+		Modules: map[string]project.TektonModule{"rest-villains": {Services: []string{"none"}}},
+		Tools:   []project.TektonTool{{Name: "build_test", Pipeline: project.TektonMavenBuildTest}}}}
+	project.SetInstalled(&m)
+	if spec, ok := ToolsFor(m.Repository, m.Digest()); !ok || !reflect.DeepEqual(spec, ToolSpecOf(m)) || spec == nil {
+		t.Fatal("bound manifest tools", spec, ok)
+	}
+	if spec, ok := ToolsFor(m.Repository, strings.Repeat("0", 64)); ok || spec != nil {
+		t.Fatal("tools of a manifest the policy does not bind", spec, ok)
+	}
+	plain := m
+	plain.Tekton = nil
+	project.SetInstalled(&plain)
+	if spec, ok := ToolsFor(plain.Repository, plain.Digest()); !ok || spec != nil {
+		t.Fatal("repository without tools", spec, ok)
+	}
+	project.SetInstalled(nil)
+	if spec, ok := ToolsFor(project.Homedir, ""); !ok || spec != nil {
+		t.Fatal("built-in reference without tools", spec, ok)
 	}
 }
 
