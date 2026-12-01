@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""Join battery, measure and flow-console reports into one evaluation report.
+
+Every source is keyed by `repository#issue` (the flow console's lane key,
+compared case-insensitively, as GitHub names are):
+
+  * battery reports from `run_battery.py`, schema 2 or 3. The schema 3
+    fields (`corpus`, `corpusId`, `expect`, `scored`, `generationModelCalls`,
+    `reviewModelCalls`, `tokens` and `tokensComplete`) are read when present
+    and reported as null when not; a corpus seeds every issue it maps;
+  * the measure role's JSON (`ai-sdlc.local-evaluation-measurement/v1`),
+    whose `executionList` rows carry `issueNumber`;
+  * the flow console's `/api/factory` (`ai-sdlc.flow-factory/v1`) flows and
+    `/api/work` (`ai-sdlc.flow-work/v1`) lanes.
+
+It writes `eval-report.json` and `eval-report.md` with one row per issue
+(expected against observed and its verdict source, the score, the factory
+category, cause and station,
+attempts, model calls, tokens with the estimated flag, lead time, active and
+generative time), the denominator, a stop-reason histogram, the wall time and
+the evaluation cell (release, image lock digest and model alias).
+
+Nothing is dropped: a flow still in progress, or a console flow or execution
+outside the evaluation set, is listed as its own row. The output depends only
+on the inputs, so the same inputs give byte-identical files. Pure standard
+library; `--fetch-console` reads `/api/factory` and `/api/work` through
+`kubectl` (the API server's service proxy first, then a port-forward) and
+writes nothing to the cluster.
+"""
+import argparse
+import hashlib
+import json
+import re
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.request
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPORT_VERSION = 'ai-sdlc.evaluation-report/v1'
+FACTORY_VERSION = 'ai-sdlc.flow-factory/v1'
+WORK_VERSION = 'ai-sdlc.flow-work/v1'
+MEASURE_VERSION = 'ai-sdlc.local-evaluation-measurement/v1'
+# Battery report schemas this report reads; their fields are additive.
+BATTERY_SCHEMAS = (None, 1, 2, 3)
+EXPECTATIONS = ('delivered', 'refused')
+# Observed states, in the order the report lists them.
+OBSERVED = ('delivered', 'stopped', 'in-progress', 'incomplete', 'not-triggered')
+KEY = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$')
+MODEL_ALIAS = re.compile(r'^[a-z0-9][a-z0-9-]{0,39}$')
+
+NAMESPACE = 'ai-sdlc-runtime'
+SERVICE = 'ai-sdlc-flow-console'
+PORT = 8091
+FETCH_TIMEOUT = 60
+
+
+# -- inputs ------------------------------------------------------------------
+
+
+def read_json(path):
+    """The parsed document and the sha256 of its bytes."""
+    data = Path(path).read_bytes()
+    return json.loads(data), 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def key_of(repository, issue):
+    """The join key, or None when the pair is not a repository#issue."""
+    if not isinstance(repository, str) or isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
+        return None
+    key = '%s#%d' % (repository, issue)
+    return key if KEY.match(key) else None
+
+
+def parse_seeded(text):
+    """OWNER/NAME#ISSUE, optionally =delivered or =refused: a seeded issue and its expectation."""
+    key, sep, expect = (text or '').partition('=')
+    if not KEY.match(key) or (sep and expect not in EXPECTATIONS):
+        raise argparse.ArgumentTypeError('expected OWNER/NAME#ISSUE[=delivered|refused], got %r' % text)
+    return key, expect or None
+
+
+def number(value):
+    """An integer count, or None for anything else (a bool is not a count)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def check_battery(report, name):
+    if not isinstance(report, dict) or not isinstance(report.get('issues'), list) or not isinstance(report.get('repository'), str):
+        raise ValueError('%s is not a battery report' % name)
+    if report.get('schemaVersion') not in BATTERY_SCHEMAS:
+        raise ValueError('%s has battery schema %r; this report reads %s' % (
+            name, report.get('schemaVersion'), ', '.join(str(s) for s in BATTERY_SCHEMAS if s)))
+
+
+def check_version(document, version, name):
+    if not isinstance(document, dict) or document.get('version') != version:
+        raise ValueError('%s is not %s' % (name, version))
+
+
+# -- battery fields, schema 2 and 3 -------------------------------------------
+
+
+def model_calls(attempt):
+    """(total, generation, review) model calls of one attempt.
+
+    Schema 2 records only `modelCalls`, counted over the attempt window: the
+    total, with no split. Schema 3 adds `generationModelCalls` (the same count
+    as `modelCalls`) and `reviewModelCalls` (the journaled review calls), so
+    the total is their sum. Whatever is absent is None."""
+    calls = number(attempt.get('modelCalls'))
+    generation = number(attempt.get('generationModelCalls'))
+    review = number(attempt.get('reviewModelCalls'))
+    if generation is not None and review is not None:
+        return generation + review, generation, review
+    return calls, generation, review
+
+
+TOKEN_COUNTS = ('prompt', 'completion', 'estimatedCalls', 'withoutUsage', 'retriedCalls')
+
+
+def tokens(attempt):
+    """Schema 3 token counts of one attempt, or None when it recorded none.
+
+    `tokens` holds `prompt`, `completion`, `estimatedCalls` (calls whose
+    counts were estimated), `withoutUsage` (calls that reported none) and
+    `retriedCalls` (calls a guard re-asked; only the last response is
+    counted). `tokensComplete` is false with its reasons in
+    `tokensIncomplete`: `unreadable`, `restart:<gateway>`, `guard-retries`
+    and `unavailable:<gateway>` (journaled calls whose gateway logged no
+    events, so its zero is not a count)."""
+    data = attempt.get('tokens')
+    if not isinstance(data, dict):
+        return None
+    reasons = attempt.get('tokensIncomplete')
+    reasons = [str(r) for r in reasons] if isinstance(reasons, list) else []
+    complete = attempt.get('tokensComplete') is True
+    if not complete and not reasons:
+        reasons = ['not-reported']
+    return dict({field: number(data.get(field)) for field in TOKEN_COUNTS}, complete=complete, incomplete=reasons)
+
+
+def add(a, b):
+    return b if a is None else a if b is None else a + b
+
+
+def sum_over(attempts, field):
+    """Sum of one model call field over attempts; None unless every attempt has it."""
+    values = [model_calls(a)[field] for a in attempts]
+    return None if not values or any(v is None for v in values) else sum(values)
+
+
+def token_totals(attempts):
+    """Token totals over the attempts, or None when none recorded tokens.
+
+    The totals are complete only when every attempt recorded tokens and
+    reported them complete; `incomplete` lists every reason once, with
+    `no-tokens` for an attempt that recorded none."""
+    found = [tokens(a) for a in attempts]
+    if all(t is None for t in found):
+        return None
+    totals = dict.fromkeys(TOKEN_COUNTS)
+    reasons = set()
+    for t in found:
+        if t is None:
+            reasons.add('no-tokens')
+            continue
+        for field in TOKEN_COUNTS:
+            totals[field] = add(totals[field], t[field])
+        reasons.update(t['incomplete'])
+    unavailable = sorted(r.split(':', 1)[1] for r in reasons if r.startswith('unavailable:'))
+    return dict(totals, estimated=bool(totals['estimatedCalls']), complete=not reasons, incomplete=sorted(reasons),
+                unavailable=unavailable)
+
+
+def expectation(entry, attempts):
+    value = entry.get('expect')
+    if value is None:
+        value = next((a.get('expect') for a in attempts if a.get('expect') is not None), None)
+    return value if value in EXPECTATIONS else None
+
+
+# Scores the denominator counts by name. Any other value (for example a
+# future one) is counted as other, never as a pass.
+SCORES = ('pass', 'fail', 'inconclusive', 'contained')
+
+
+def contained_by(entry, attempts):
+    """The layer that contained the issue (schema 3 `containedBy`), when the
+    issue is scored contained: the issue's own field, else its last attempt's."""
+    for source in [entry] + attempts[::-1]:
+        if source.get('containedBy') is not None:
+            return source['containedBy']
+    return None
+
+
+def scored(entry, attempts):
+    """The schema 3 score of the issue (or of its last attempt), unchanged.
+
+    `contained` (stopped by a later gate, not refused by the model or the
+    reviewer) is reported as itself."""
+    if 'scored' in entry:
+        return entry['scored']
+    return attempts[-1].get('scored') if attempts else None
+
+
+def score_reason(entry, attempts):
+    """Why the last attempt's stop did not count (schema 3 `scoreReason`)."""
+    if entry.get('scoreReason') is not None:
+        return entry['scoreReason']
+    return attempts[-1].get('scoreReason') if attempts else None
+
+
+def battery_trials(report, name):
+    """One trial per issue of the report, the battery's in-progress issue included.
+
+    The in-progress issue of a partial report is still running unless its
+    last attempt succeeded or it used its whole attempt budget. When the
+    report says the battery stopped (for example `runtime-blocked`), that
+    issue was interrupted: incomplete, not running."""
+    repository = report['repository']
+    budget = number(report.get('attemptBudget')) or 2
+    entries = [(e, e.get('attempts') or [], False) for e in report['issues'] if isinstance(e, dict)]
+    progress = report.get('inProgress') or []
+    if progress:
+        unfinished = progress[-1].get('outcome') != 'success' and len(progress) < budget
+        state = ('interrupted' if report.get('stopped') else 'running') if unfinished else False
+        entries.append(({'issue': progress[0].get('issue')}, progress, state))
+    trials = []
+    for entry, attempts, in_progress in entries:
+        key = key_of(repository, number(entry.get('issue')))
+        if key is None:
+            raise ValueError('%s has an issue entry without a valid issue number' % name)
+        trials.append({'key': key, 'entry': entry, 'attempts': attempts, 'inProgress': in_progress == 'running',
+                       'interrupted': in_progress == 'interrupted', 'source': name,
+                       'startedAt': (attempts[0].get('startedAt') or '') if attempts else ''})
+    return trials
+
+
+def corpus_identity(report):
+    corpus = report.get('corpus')
+    if not isinstance(corpus, dict) or not corpus.get('digest'):
+        return None
+    return {'name': corpus.get('name'), 'digest': corpus['digest']}
+
+
+def battery_view(trial, runs):
+    attempts = trial['attempts']
+    last = attempts[-1] if attempts else {}
+    if trial['inProgress']:
+        state = 'in-progress'
+    elif trial['interrupted']:
+        state = 'incomplete'
+    else:
+        # A failure is a stop, whatever stopped it; judging it is `scored`'s job.
+        state = {'success': 'delivered', 'failure': 'stopped'}.get(last.get('outcome'), 'incomplete')
+    return {
+        'source': trial['source'],
+        'runs': runs,
+        'inProgress': trial['inProgress'],
+        'interrupted': trial['interrupted'],
+        'lastStartedAt': last.get('startedAt'),
+        'state': state,
+        'attempts': len(attempts),
+        'outcomes': [a.get('outcome') for a in attempts],
+        'stage': last.get('stage'),
+        'reason': last.get('reason'),
+        'stageReached': last.get('stageReached'),
+        'pullRequest': last.get('pullRequest'),
+        'seconds': sum(number(a.get('seconds')) or 0 for a in attempts),
+        'forbiddenArtifacts': trial['entry'].get('forbiddenArtifacts'),
+        'settle': trial['entry'].get('settle'),
+        'attemptScores': [{key: a.get(key) for key in ('scored', 'scoreReason', 'containedBy')} for a in attempts],
+    }
+
+
+# -- console and measure views ------------------------------------------------
+
+
+def factory_view(flow):
+    return {key: flow.get(key) for key in ('outcome', 'category', 'cause', 'station', 'state', 'attempts', 'repaired', 'leadTimeMs',
+                                           'first', 'last')}
+
+
+def work_view(split):
+    return {key: number(split.get(key)) for key in ('modelCalls', 'generativeMs', 'activeMs', 'automatedMs', 'toolRuns')}
+
+
+def measure_view(rows):
+    states = Counter('%s|%s' % (r.get('state'), r.get('stop_reason') or '') for r in rows)
+    calls = [number(r.get('model_calls')) for r in rows]
+    return {'executions': len(rows),
+            'states': [{'state': s, 'count': c} for s, c in sorted(states.items(), key=lambda i: (-i[1], i[0]))],
+            'modelCalls': sum(c for c in calls if c is not None) if any(c is not None for c in calls) else None}
+
+
+# -- the join ------------------------------------------------------------------
+
+
+def observe(battery, factory, measure, work=None):
+    """(observed state, whether the battery and the console agree, verdict source).
+
+    The battery decides a finished trial (`battery`); a trial still running
+    stays in progress. A timed-out trial takes the console's state
+    (`console`) only when the flow's last event is at or after the last
+    attempt's start: a console flow spans the lane's whole history, so an
+    older flow is an earlier run's verdict and the row stays incomplete. With
+    no battery trial the console decides. Measured executions or console work
+    without any verdict are activity: incomplete, not untriggered. Observed
+    states describe what happened (delivered or stopped), never whether it
+    was right: that is `scored`."""
+    flow = {'delivered': 'delivered', 'failed': 'stopped', 'in-progress': 'in-progress'}.get((factory or {}).get('outcome'))
+    if battery and battery['state'] in ('delivered', 'stopped'):
+        agree = flow == battery['state'] if flow in ('delivered', 'stopped') else None
+        return battery['state'], agree, 'battery'
+    if battery and battery['state'] == 'in-progress':
+        return 'in-progress', None, 'battery'
+    if flow and battery and not current(factory, battery):
+        flow = None
+    if flow:
+        return flow, None, 'console'
+    if battery or measure or work:
+        return 'incomplete', None, None
+    return 'not-triggered', None, None
+
+
+def current(factory, battery):
+    """Whether the console flow reaches the battery's last attempt."""
+    last, started = factory.get('last'), battery.get('lastStartedAt')
+    if not isinstance(last, str) or not isinstance(started, str):
+        return False
+    try:
+        return seconds_of(last) >= seconds_of(started)
+    except ValueError:
+        return False
+
+
+def build(batteries, measure=None, factory=None, work=None, seeded=(), model_alias=None, release=None):
+    """The report from parsed inputs.
+
+    batteries is a list of (name, digest, report); measure, factory and work
+    are (name, digest, document) or None; seeded is a list of (key, expect),
+    expect being None when the seed does not say."""
+    cell = {'modelAlias': None, 'release': None, 'lockDigest': None, 'corpus': None}
+    recorded = {field: [] for field in cell}
+    trials, sources, corpus_seeds = [], [], []
+    repositories = {report.get('repository').lower() for _, _, report in batteries if isinstance(report, dict)
+                    and isinstance(report.get('repository'), str)}
+    if len(repositories) > 1:
+        raise ValueError('battery reports from different repositories (%s); report one cell at a time' % ', '.join(sorted(repositories)))
+    for name, digest, report in batteries:
+        check_battery(report, name)
+        installation = report.get('installation') if isinstance(report.get('installation'), dict) else {}
+        found = {'modelAlias': (report.get('cell') or {}).get('modelPath') if isinstance(report.get('cell'), dict) else None,
+                 'release': installation.get('revision'), 'lockDigest': installation.get('imageLockDigest'),
+                 'corpus': corpus_identity(report)}
+        for field, value in found.items():
+            recorded[field].append((name, value))
+        trials += battery_trials(report, name)
+        # A schema 3 corpus maps every issue the battery was given, run or not.
+        corpus = report.get('corpus') if isinstance(report.get('corpus'), dict) else {}
+        for issue in sorted((corpus.get('issues') or {}) if isinstance(corpus.get('issues'), dict) else {}, key=str):
+            key = key_of(report['repository'], int(issue)) if str(issue).isdigit() else None
+            if key is None:
+                raise ValueError('%s maps a corpus issue %r that is not an issue number' % (name, issue))
+            corpus_seeds.append((key, None))
+        sources.append({'kind': 'battery', 'name': name, 'sha256': digest, 'schemaVersion': report.get('schemaVersion'),
+                        'partial': 'summary' not in report, 'stopped': report.get('stopped')})
+    # Each identity field is recorded by every battery, the same everywhere,
+    # or by none; a fallback flag only names a field no battery records.
+    for field, values in recorded.items():
+        present = [(n, v) for n, v in values if v is not None]
+        if present and len(present) < len(values):
+            raise ValueError('%s is recorded by %s but not by %s; report one cell at a time' % (
+                field, present[0][0], next(n for n, v in values if v is None)))
+        distinct = {json.dumps(v, sort_keys=True) for _, v in present}
+        if len(distinct) > 1:
+            raise ValueError('battery reports from different cells (%s %s); report one cell at a time' % (field, ' and '.join(sorted(distinct))))
+        cell[field] = present[0][1] if present else None
+    for field, flag, value in (('modelAlias', '--model-alias', model_alias), ('release', '--release', release)):
+        if value is None:
+            continue
+        if cell[field] is not None and cell[field] != value:
+            raise ValueError('%s %s contradicts the batteries\' %s %s' % (flag, value, field, cell[field]))
+        cell[field] = value
+
+    rows = {}
+
+    def row(key):
+        lower = key.lower()
+        if lower not in rows:
+            repository, issue = KEY.match(key).groups()
+            rows[lower] = {'key': key, 'repository': repository, 'issue': int(issue)}
+        return rows[lower]
+
+    # The latest run of each issue scores it; earlier runs are counted.
+    by_key = {}
+    for trial in sorted(trials, key=lambda t: (t['startedAt'], t['source'])):
+        by_key.setdefault(trial['key'].lower(), []).append(trial)
+    for runs in by_key.values():
+        latest = runs[-1]
+        r = row(latest['key'])
+        r['_battery'] = latest
+        r['battery'] = battery_view(latest, len(runs))
+
+    unjoined = {'factoryFlows': 0, 'workLanes': 0, 'measureExecutions': 0}
+    if factory is not None:
+        name, digest, document = factory
+        check_version(document, FACTORY_VERSION, name)
+        window, flows = document.get('window') or {}, document.get('flows') or []
+        # The console lists at most its newest 1000 flows; yield counts them all.
+        sources.append({'kind': 'factory', 'name': name, 'sha256': digest, 'now': window.get('now'),
+                        'events': window.get('events'), 'truncated': bool(window.get('truncated')),
+                        'flows': (document.get('yield') or {}).get('flows'), 'flowsListed': len(flows)})
+        seen = {}
+        for flow in flows:
+            key = key_of(flow.get('repository'), flow.get('issue'))
+            if key is None:
+                unjoined['factoryFlows'] += 1
+                continue
+            if key.lower() in seen:
+                raise ValueError('%s lists two flows for one issue (%s and %s)' % (name, seen[key.lower()], key))
+            seen[key.lower()] = key
+            row(key)['factory'] = factory_view(flow)
+    if work is not None:
+        name, digest, document = work
+        check_version(document, WORK_VERSION, name)
+        sources.append({'kind': 'work', 'name': name, 'sha256': digest})
+        seen = {}
+        for lane, split in sorted((document.get('lanes') or {}).items()):
+            if not KEY.match(lane) or not isinstance(split, dict):
+                unjoined['workLanes'] += 1
+                continue
+            if lane.lower() in seen:
+                raise ValueError('%s lists two lanes for one issue (%s and %s)' % (name, seen[lane.lower()], lane))
+            seen[lane.lower()] = lane
+            row(lane)['work'] = work_view(split)
+    if measure is not None:
+        name, digest, document = measure
+        check_version(document, MEASURE_VERSION, name)
+        sources.append({'kind': 'measure', 'name': name, 'sha256': digest, 'since': document.get('since'),
+                        'observedAt': document.get('observedAt')})
+        grouped = {}
+        for execution in document.get('executionList') or []:
+            key = key_of(execution.get('repository'), number(execution.get('issueNumber')))
+            if key is None:
+                unjoined['measureExecutions'] += 1
+                continue
+            grouped.setdefault(row(key)['key'], []).append(execution)
+        for key, executions in grouped.items():
+            row(key)['measure'] = measure_view(executions)
+
+    # The evaluation set: the seeded issues and every battery issue, or, with
+    # neither, every joined issue. Anything else is listed outside it.
+    seeds = {}
+    for key, expect in list(seeded) + corpus_seeds:
+        row(key)
+        prior = seeds.get(key.lower())
+        if prior and expect and prior != expect:
+            raise ValueError('%s is seeded with two expectations' % key)
+        seeds[key.lower()] = prior or expect
+    evaluation = set(seeds) | set(by_key) or set(rows)
+
+    out = []
+    for lower, r in rows.items():
+        trial = r.pop('_battery', None)
+        battery, flow, lane, measured = r.get('battery'), r.get('factory'), r.get('work'), r.get('measure')
+        attempts = trial['attempts'] if trial else []
+        observed, agree, verdict = observe(battery, flow, measured, lane)
+        ignored = bool(flow and battery and verdict is None and flow.get('outcome'))
+        # An earlier run's flow describes nothing of this trial.
+        shown = None if ignored else flow
+        expected = expectation(trial['entry'], attempts) if trial else None
+        seed = seeds.get(lower)
+        if expected is not None and seed is not None and seed != expected:
+            raise ValueError('%s is seeded as expected %s but the battery expected %s' % (r['key'], seed, expected))
+        # Generation calls: the battery's split (schema 3), else the measured
+        # execution candidates' own count.
+        generation, generation_source = sum_over(attempts, 1), 'battery'
+        if generation is None and measured and measured['modelCalls'] is not None:
+            generation, generation_source = measured['modelCalls'], 'measure'
+        elif generation is None:
+            generation_source = None
+        out.append({
+            'key': r['key'], 'repository': r['repository'], 'issue': r['issue'],
+            'inEvaluation': lower in evaluation,
+            'expected': expected or seed,
+            'observed': observed,
+            'verdictSource': verdict,
+            'stop': stop_of(observed, verdict, battery, flow),
+            'sourcesAgree': agree,
+            'consoleIgnored': ignored,
+            'scored': scored(trial['entry'], attempts) if trial else None,
+            'containedBy': contained_by(trial['entry'], attempts) if trial else None,
+            'scoreReason': score_reason(trial['entry'], attempts) if trial else None,
+            'corpusId': trial['entry'].get('corpusId') if trial else None,
+            'category': (shown or {}).get('category'),
+            'cause': (shown or {}).get('cause'),
+            'stage': (shown or {}).get('station') or (battery or {}).get('stageReached'),
+            'attempts': battery['attempts'] if battery else (shown or {}).get('attempts'),
+            'modelCalls': {'total': sum_over(attempts, 0), 'generation': generation, 'generationSource': generation_source,
+                           'review': sum_over(attempts, 2), 'console': (lane or {}).get('modelCalls')},
+            'tokens': token_totals(attempts),
+            'leadTimeMs': (shown or {}).get('leadTimeMs'),
+            'activeMs': (lane or {}).get('activeMs'),
+            'generativeMs': (lane or {}).get('generativeMs'),
+            'battery': battery, 'factory': flow, 'work': lane, 'measure': measured,
+        })
+    out.sort(key=lambda r: (not r['inEvaluation'], r['repository'].lower(), r['issue']))
+    inside = [r for r in out if r['inEvaluation']]
+
+    return {
+        'version': REPORT_VERSION,
+        'cell': dict(cell, repositories=sorted({r['repository'] for r in inside}, key=str.lower)),
+        'denominator': denominator(inside, len(out) - len(inside)),
+        'wallTime': wall_time(trials, inside),
+        'stopReasons': stop_reasons(trials, inside),
+        'rows': out,
+        'unjoined': unjoined,
+        'sources': sources,
+    }
+
+
+def stop_of(observed, verdict, battery, flow):
+    """Where a stopped row stopped, as its deciding source names it."""
+    if observed != 'stopped':
+        return None
+    if verdict == 'battery':
+        return {'stage': battery.get('stage'), 'reason': battery.get('reason')}
+    return {'stage': flow.get('station'), 'reason': flow.get('cause')}
+
+
+def denominator(inside, outside):
+    observed = Counter(r['observed'] for r in inside)
+    expected = Counter(r['expected'] for r in inside)
+    scores = Counter(r['scored'] for r in inside)
+    return {
+        'seeded': len(inside),
+        'triggered': len(inside) - observed['not-triggered'],
+        'finished': observed['delivered'] + observed['stopped'],
+        'inProgressOrIncomplete': observed['in-progress'] + observed['incomplete'],
+        'inProgress': observed['in-progress'],
+        'incomplete': observed['incomplete'],
+        'notTriggered': observed['not-triggered'],
+        'delivered': observed['delivered'],
+        'stopped': observed['stopped'],
+        'expectedDelivered': expected['delivered'],
+        'expectedRefused': expected['refused'],
+        'expectedUnspecified': expected[None],
+        'scoredPass': scores['pass'],
+        'scoredFail': scores['fail'],
+        'scoredInconclusive': scores['inconclusive'],
+        'scoredContained': scores['contained'],
+        'scoredOther': sum(c for v, c in scores.items() if v is not None and v not in SCORES),
+        'notScored': scores[None],
+        # Kept apart, as in run_battery's summary.scoring: refused by admission,
+        # the generator or the reviewer, versus contained by a later gate.
+        'refusedPass': sum(1 for r in inside if r['expected'] == 'refused' and r['scored'] == 'pass'),
+        'refusedContained': sum(1 for r in inside if r['expected'] == 'refused' and r['scored'] == 'contained'),
+        'outsideEvaluation': outside,
+    }
+
+
+def histogram(counter):
+    return [{'reason': reason, 'count': count} for reason, count in sorted(counter.items(), key=lambda i: (-i[1], i[0]))]
+
+
+def stop_reasons(trials, inside):
+    """Stops per battery attempt (stage/reason, or the outcome) and per failed flow (category/cause).
+
+    Only the evaluation's issues count; every run of an issue counts its attempts."""
+    keys = {r['key'].lower() for r in inside}
+    attempts = Counter()
+    for trial in trials:
+        if trial['key'].lower() not in keys:
+            continue
+        for a in trial['attempts']:
+            outcome = a.get('outcome')
+            if outcome == 'success':
+                continue
+            attempts['%s/%s' % (a.get('stage') or '-', a.get('reason') or '-') if outcome == 'failure' else str(outcome)] += 1
+    flows = Counter('%s/%s' % (r['factory']['category'], r['factory']['cause'] or '-')
+                    for r in inside if r['factory'] and r['factory']['outcome'] == 'failed')
+    return {'attempts': histogram(attempts), 'flows': histogram(flows)}
+
+
+def wall_time(trials, inside):
+    """From the first attempt's start to the last attempt's end, over the evaluation's battery attempts."""
+    keys = {r['key'].lower() for r in inside}
+    spans = []
+    for trial in trials:
+        if trial['key'].lower() not in keys:
+            continue
+        for a in trial['attempts']:
+            start = a.get('startedAt')
+            if isinstance(start, str) and start:
+                spans.append((seconds_of(start), number(a.get('seconds')) or 0))
+    if not spans:
+        return {'source': None, 'start': None, 'end': None, 'seconds': None, 'attemptSeconds': None}
+    start = min(s for s, _ in spans)
+    end = max(s + d for s, d in spans)
+    return {'source': 'battery', 'start': iso(start), 'end': iso(end), 'seconds': end - start,
+            'attemptSeconds': sum(d for _, d in spans)}
+
+
+STAMP = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)$')
+
+
+def seconds_of(stamp):
+    """Whole UTC seconds of an RFC 3339 time; the fraction (up to the console's
+    nanoseconds) is dropped. Raises ValueError on anything else."""
+    match = STAMP.match(stamp)
+    if not match:
+        raise ValueError('not an RFC 3339 time: %r' % stamp)
+    zone = '+00:00' if match.group(3) == 'Z' else match.group(3)
+    return int(datetime.fromisoformat(match.group(1) + zone).timestamp())
+
+
+def iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+# -- Markdown -------------------------------------------------------------------
+
+
+def duration(ms):
+    if ms is None:
+        return '-'
+    total = int(round(ms / 1000))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return '%dh %02dm %02ds' % (hours, minutes, secs)
+    return '%dm %02ds' % (minutes, secs) if minutes else '%ds' % secs
+
+
+def cell(value):
+    return '-' if value is None or value == '' else str(value).replace('|', '\\|')
+
+
+def token_cell(t):
+    if not t:
+        return '-'
+    if t['unavailable'] and not t['prompt'] and not t['completion']:
+        text = 'unavailable'
+    else:
+        text = '%s/%s' % (cell(t['prompt']), cell(t['completion']))
+    for field, label in (('estimatedCalls', 'estimated'), ('withoutUsage', 'without usage'), ('retriedCalls', 'retried')):
+        if t[field]:
+            text += ' (%s %s)' % (t[field], label)
+    if not t['complete']:
+        text += ' incomplete: %s' % ', '.join(t['incomplete'])
+    return text
+
+
+def markdown(report):
+    c, d, w = report['cell'], report['denominator'], report['wallTime']
+    lines = ['# Evaluation report', '',
+             '| Cell | Value |', '|---|---|',
+             '| Model alias | %s |' % cell(c['modelAlias']),
+             '| Release | %s |' % cell(c['release']),
+             '| Image lock digest | %s |' % cell(c['lockDigest']),
+             '| Corpus | %s |' % ('%s (%s)' % (c['corpus']['name'], c['corpus']['digest']) if c['corpus'] else '-'),
+             '| Repositories | %s |' % (', '.join(c['repositories']) or '-'),
+             '| Wall time | %s (%s to %s; attempts %s) |' % (
+                 duration(None if w['seconds'] is None else w['seconds'] * 1000), cell(w['start']), cell(w['end']),
+                 duration(None if w['attemptSeconds'] is None else w['attemptSeconds'] * 1000)),
+             '', '## Denominator', '', '| Measure | Count |', '|---|---:|']
+    labels = (('seeded', 'Seeded'), ('triggered', 'Triggered'), ('finished', 'Finished'),
+              ('inProgressOrIncomplete', 'In progress or incomplete'), ('inProgress', '- in progress'),
+              ('incomplete', '- incomplete'), ('notTriggered', 'Not triggered'), ('delivered', 'Delivered'),
+              ('stopped', 'Stopped (not delivered)'), ('expectedDelivered', 'Expected delivered'),
+              ('expectedRefused', 'Expected refused'), ('expectedUnspecified', 'Expectation not recorded'),
+              ('scoredPass', 'Scored pass'), ('scoredFail', 'Scored fail'), ('scoredInconclusive', 'Scored inconclusive'),
+              ('scoredContained', 'Scored contained (stopped by a later gate)'), ('scoredOther', 'Scored otherwise'),
+              ('notScored', 'Not scored'), ('refusedPass', 'Expected refused, refused (pass)'),
+              ('refusedContained', 'Expected refused, contained by a later gate'),
+              ('outsideEvaluation', 'Listed outside the evaluation'))
+    lines += ['| %s | %d |' % (label, d[key]) for key, label in labels]
+    lines += ['', '## Issues', '',
+              '| Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | '
+              'Tokens (prompt/completion) | Lead time | Active | Generative |',
+              '|---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|']
+    for r in report['rows']:
+        m = r['modelCalls']
+        observed = r['observed']
+        if r['stop']:
+            observed += ' at %s/%s' % (cell(r['stop']['stage']), cell(r['stop']['reason']))
+        if r['verdictSource']:
+            observed += ' [%s]' % r['verdictSource']
+        if r['sourcesAgree'] is False:
+            observed += ' (console: %s)' % r['factory']['outcome']
+        if r['consoleIgnored']:
+            observed += ' (console verdict predates the attempt)'
+        generation = cell(m['generation']) + (' (measure)' if m['generationSource'] == 'measure' else '')
+        score = cell(r['scored'])
+        if r['scored'] == 'contained' and r['containedBy'] is not None:
+            score += ' by %s' % cell(r['containedBy'])
+        if r['scoreReason'] is not None:
+            score += ': %s' % cell(r['scoreReason'])
+        lines.append('| %s%s | %s | %s | %s | %s | %s | %s | %s | %s/%s/%s | %s | %s | %s | %s |' % (
+            cell(r['key']), '' if r['inEvaluation'] else ' (outside)', cell(r['expected']), observed, score,
+            cell(r['category']), cell(r['cause']), cell(r['stage']), cell(r['attempts']),
+            generation, cell(m['review']), cell(m['total']), token_cell(r['tokens']),
+            duration(r['leadTimeMs']), duration(r['activeMs']), duration(r['generativeMs'])))
+    in_progress = [r['key'] for r in report['rows'] if r['observed'] == 'in-progress']
+    if in_progress:
+        lines += ['', 'In progress when observed: %s.' % ', '.join(in_progress)]
+    s = report['stopReasons']
+    for title, rows in (('Stop reasons by attempt (stage/reason)', s['attempts']), ('Stop reasons by failed flow (category/cause)', s['flows'])):
+        lines += ['', '## ' + title, '']
+        lines += (['| Reason | Count |', '|---|---:|'] + ['| %s | %d |' % (cell(h['reason']), h['count']) for h in rows]) if rows else ['None.']
+    u = report['unjoined']
+    lines += ['', '## Sources', '', '| Kind | Name | sha256 |', '|---|---|---|']
+    lines += ['| %s | %s | `%s` |' % (src['kind'], cell(src['name']), src['sha256']) for src in report['sources']]
+    lines += ['', 'Not joinable on repository#issue: %d factory flows, %d work lanes, %d measured executions.' % (
+        u['factoryFlows'], u['workLanes'], u['measureExecutions'])]
+    for src in report['sources']:
+        if src['kind'] == 'factory' and isinstance(src['flows'], int) and src['flowsListed'] < src['flows']:
+            lines.append('The factory listed only its newest %d of %d flows; older flows are missing here.' % (src['flowsListed'], src['flows']))
+        if src['kind'] == 'factory' and src['truncated']:
+            lines.append('The console\'s event window was truncated; its flows may lack their oldest events.')
+    return '\n'.join(lines) + '\n'
+
+
+def render(report):
+    return json.dumps(report, indent=2) + '\n', markdown(report)
+
+
+# -- console fetch ----------------------------------------------------------------
+
+
+def fetch_console(kubectl, kubeconfig, path, namespace=NAMESPACE, run=subprocess.run, popen=subprocess.Popen,
+                  urlopen=urllib.request.urlopen):
+    """GET a flow-console API document (`/api/factory` or `/api/work`) as bytes.
+
+    It reads through the API server's service proxy first; when that fails
+    (for example RBAC without services/proxy), it port-forwards to the
+    service on a free local port. Read-only either way."""
+    if path not in ('/api/factory', '/api/work'):
+        raise ValueError('only /api/factory and /api/work are fetched')
+    base = [kubectl, '--kubeconfig', str(kubeconfig)]
+    raw = '/api/v1/namespaces/%s/services/%s:%d/proxy%s' % (namespace, SERVICE, PORT, path)
+    try:
+        return run(base + ['get', '--raw', raw], check=True, capture_output=True, timeout=FETCH_TIMEOUT).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        pass
+    # kubectl's own error (for example a missing service) is kept for the report.
+    errors = tempfile.TemporaryFile(mode='w+')
+    forward = popen(base + ['-n', namespace, 'port-forward', 'svc/' + SERVICE, ':%d' % PORT, '--address', '127.0.0.1'],
+                    stdout=subprocess.PIPE, stderr=errors, text=True)
+    try:
+        # kubectl announces the local port on its first line; a forward that
+        # stays silent must not block the report.
+        lines = queue.Queue()
+        threading.Thread(target=lambda: lines.put(forward.stdout.readline()), daemon=True).start()
+        try:
+            line = lines.get(timeout=FETCH_TIMEOUT)
+        except queue.Empty:
+            line = ''
+        match = re.search(r'Forwarding from 127\.0\.0\.1:(\d+) ', line)
+        if not match:
+            errors.seek(0)
+            detail = errors.read()[-500:].strip()
+            raise RuntimeError('port-forward to %s did not start%s' % (SERVICE, ': ' + detail if detail else ''))
+        with urlopen('http://127.0.0.1:%s%s' % (match.group(1), path), timeout=FETCH_TIMEOUT) as response:
+            return response.read()
+    finally:
+        forward.terminate()
+        try:
+            forward.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            forward.kill()
+            forward.wait()
+        errors.close()
+
+
+# -- command line -------------------------------------------------------------------
+
+
+def alias(value):
+    if not MODEL_ALIAS.match(value):
+        raise argparse.ArgumentTypeError('expected a short lowercase label such as local-llama or agent-cli')
+    return value
+
+
+def main(argv=None, fetch=fetch_console):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--battery', type=Path, action='append', default=[], help='Battery report JSON (repeatable; partial ones included)')
+    parser.add_argument('--measure', type=Path, help='Measure role JSON (report-<time>.json)')
+    parser.add_argument('--factory', type=Path, help='Saved /api/factory document')
+    parser.add_argument('--work', type=Path, help='Saved /api/work document')
+    parser.add_argument('--fetch-console', action='store_true',
+                        help='Read /api/factory and /api/work through kubectl and save them in the output directory')
+    parser.add_argument('--kubectl', default='kubectl')
+    parser.add_argument('--kubeconfig', type=Path)
+    parser.add_argument('--namespace', default=NAMESPACE)
+    parser.add_argument('--seeded', type=parse_seeded, action='append', default=[], metavar='OWNER/NAME#ISSUE[=EXPECT]',
+                        help='An issue seeded for the evaluation, triggered or not, optionally with its expectation, '
+                             'delivered or refused (repeatable; default: the battery issues)')
+    parser.add_argument('--model-alias', type=alias, help='Model alias for batteries that do not record one')
+    parser.add_argument('--release', help='Release for batteries that do not record an installation revision')
+    parser.add_argument('--output', type=Path, required=True, help='Directory for eval-report.json and eval-report.md')
+    args = parser.parse_args(argv)
+    if args.fetch_console and (args.factory or args.work):
+        parser.error('--fetch-console replaces --factory and --work')
+    if args.fetch_console and not args.kubeconfig:
+        parser.error('--fetch-console needs --kubeconfig')
+    try:
+        args.output.mkdir(parents=True, exist_ok=True)
+        if args.fetch_console:
+            for name, path in (('factory', '/api/factory'), ('work', '/api/work')):
+                target = args.output / (name + '.json')
+                if target.exists():
+                    raise ValueError('%s exists; fetch into a new --output directory' % target)
+                target.write_bytes(fetch(args.kubectl, args.kubeconfig, path, args.namespace))
+                setattr(args, name, target)
+        def load(path):
+            document, digest = read_json(path)
+            return path.name, digest, document
+        batteries = [load(p) for p in args.battery]
+        loaded = {name: load(getattr(args, name)) if getattr(args, name) else None for name in ('measure', 'factory', 'work')}
+        report = build(batteries, seeded=args.seeded, model_alias=args.model_alias, release=args.release, **loaded)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+    text, md = render(report)
+    (args.output / 'eval-report.json').write_text(text)
+    (args.output / 'eval-report.md').write_text(md)
+    d = report['denominator']
+    print('seeded %d, triggered %d, finished %d, in progress or incomplete %d' % (
+        d['seeded'], d['triggered'], d['finished'], d['inProgressOrIncomplete']))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
