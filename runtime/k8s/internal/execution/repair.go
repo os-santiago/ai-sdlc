@@ -43,12 +43,8 @@ func repairPreparation(ctx context.Context, db *store.DB, p authority.Policy, c 
 	if !a.Valid() {
 		return deny()
 	}
-	var receipt authority.Receipt
-	if authority.DecodeStrict(parent.Receipt, &receipt) != nil {
-		return deny()
-	}
-	original, e := Verify(p, receipt, parent.Payload, time.Now())
-	if e != nil || original.Attempt != 1 || original.Repair != nil || original.ID() != c.Repair.ParentCandidateID || original.ExpiresAt < c.ExpiresAt {
+	original, e := issuedCommand(p, parent.Receipt, parent.Payload)
+	if e != nil || original.Attempt != 1 || original.Repair != nil || original.ID() != c.Repair.ParentCandidateID {
 		return deny()
 	}
 	expected := original
@@ -59,6 +55,20 @@ func repairPreparation(ctx context.Context, db *store.DB, p authority.Policy, c 
 		return deny()
 	}
 	return a, parent, nil
+}
+
+// issuedCommand verifies a parent's signed generation as it was issued:
+// signature, shape and authority revision under the current policy, at its
+// own validity instant. A repair child runs in its own window, which the
+// orchestrator derived while the original was still valid and which may end
+// after it; a policy change since the original refuses it.
+func issuedCommand(p authority.Policy, receipt, payload []byte) (Command, error) {
+	var signed authority.Receipt
+	var issued Command
+	if authority.DecodeStrict(receipt, &signed) != nil || authority.DecodeStrict(payload, &issued) != nil || issued.ExpiresAt < 1 {
+		return Command{}, ErrAuthority
+	}
+	return Verify(p, signed, payload, time.UnixMilli(issued.ExpiresAt-1))
 }
 
 func repairInputs(ctx context.Context, db *store.DB, in PreparationInputs, c Command) error {

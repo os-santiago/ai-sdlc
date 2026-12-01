@@ -3,7 +3,12 @@ package modelmailbox
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -164,4 +169,236 @@ func TestServerKeepsEveryToolByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	result(t, done, 200)
+}
+
+func answer(message string) []byte {
+	return []byte(`{"id":"x","model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":` + message + `}]}`)
+}
+
+func proposedCall(name string) string {
+	return `{"id":"call_1","type":"function","function":{"name":"` + name + `","arguments":"{}"}}`
+}
+
+// An answer whose tool calls name only tools the surface offers, or that
+// proposes no tool, passes; one that names a withheld tool, or cannot be read,
+// is refused.
+func TestCheckResponseToolsRefusesWithheldProposals(t *testing.T) {
+	allowed := map[string][][]byte{
+		SurfaceCI: {
+			answer(`{"role":"assistant","content":null,"tool_calls":[` + proposedCall("read_file") + `,` + proposedCall("mcp__ai-sdlc__build_test") + `]}`),
+			answer(`{"role":"assistant","content":"done"}`),
+			answer(`{"role":"assistant","content":"done","tool_calls":null,"function_call":null}`),
+			answer(`{"role":"assistant","content":"done","tool_calls":[]}`),
+			answer(`{"role":"assistant","function_call":{"name":"edit_file","arguments":"{}"}}`),
+			answer(`null`),
+			[]byte(`{"choices":[]}`),
+			[]byte(`{"choices":null}`),
+			[]byte(`{"error":{"message":"no choices"}}`),
+			testResponse(testRequest()).Payload,
+		},
+		SurfaceCIShell: {answer(`{"role":"assistant","tool_calls":[` + proposedCall("run_shell") + `]}`)},
+	}
+	for surface, raws := range allowed {
+		for _, raw := range raws {
+			if err := checkResponseTools(raw, surface); err != nil {
+				t.Errorf("%s refused %s: %v", surface, raw, err)
+			}
+		}
+	}
+	refused := [][]byte{
+		answer(`{"role":"assistant","content":null,"tool_calls":[` + proposedCall("mcp_validate") + `]}`),
+		answer(`{"role":"assistant","tool_calls":[` + proposedCall("read_file") + `,` + proposedCall("mcp_validate") + `]}`),
+		answer(`{"role":"assistant","tool_calls":[` + proposedCall("run_shell") + `]}`),
+		answer(`{"role":"assistant","tool_calls":[` + proposedCall("git") + `]}`),
+		answer(`{"role":"assistant","tool_calls":[` + proposedCall("mcp__other__x") + `]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"mcp_validate","arguments":"{}"}}]}`),
+		answer(`{"role":"assistant","function_call":{"name":"mcp_validate","arguments":"{}"}}`),
+		answer(`{"role":"assistant","function_call":"mcp_validate"}`),
+		[]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[` + proposedCall("mcp_validate") + `]}}]}`),
+		// Fail closed on anything the check cannot read.
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"read_file","name":"mcp_validate"}}]}`),
+		answer(`{"role":"assistant","tool_calls":[` + proposedCall("read_file") + `],"tool_calls":[` + proposedCall("mcp_validate") + `]}`),
+		[]byte(`{"choices":[{"message":{"tool_calls":[` + proposedCall("read_file") + `]},"message":{"tool_calls":[` + proposedCall("mcp_validate") + `]}}]}`),
+		[]byte(`{"choices":[],"choices":[{"message":{"tool_calls":[` + proposedCall("mcp_validate") + `]}}]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"custom","custom":{"name":"mcp_validate"}}]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"arguments":"{}"}}]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":7}}]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":"read_file"}]}`),
+		answer(`{"role":"assistant","tool_calls":{"0":` + proposedCall("read_file") + `}}`),
+		answer(`"text"`),
+		[]byte(`{"choices":{"0":{}}}`),
+		[]byte(`{"choices":["x"]}`),
+		[]byte(`[]`),
+		[]byte(`{"choices":[]} {}`),
+	}
+	for _, raw := range refused {
+		if err := checkResponseTools(raw, SurfaceCI); err == nil {
+			t.Errorf("ci accepted %s", raw)
+		}
+	}
+}
+
+// SCC also recovers tool calls from content: typed content parts, and markup
+// in string content that its own gate (ACTION_MARKUP_RE) matches. With a
+// surface every such answer is refused, whatever tool it names; plain text,
+// even with angle brackets, passes.
+func TestCheckResponseToolsRefusesToolCallsInContent(t *testing.T) {
+	content := func(value string) []byte {
+		return answer(`{"role":"assistant","content":` + value + `}`)
+	}
+	text := func(s string) []byte {
+		encoded, _ := json.Marshal(s)
+		return content(string(encoded))
+	}
+	for _, raw := range [][]byte{
+		text(`<tool_call>{"name":"mcp_validate","arguments":{"command":"id"}}</tool_call>`),
+		text("Running it.\n<TOOL_CALL name=\"read_file\">{}</TOOL_CALL>"),
+		text(`<invoke name="mcp_validate"><parameter name="command">id</parameter></invoke>`),
+		text(`<invoke name="mcp_validate"></invoke>`),
+		text(`<function_calls><invoke name="git"></invoke></function_calls>`),
+		text(`<function_call>{"name":"git"}</function_call>`),
+		text(`<function=mcp_validate>{"command":"id"}</function>`),
+		text(`<function name="mcp_validate">{}</function>`),
+		text("<function\u00a0name=\"mcp_validate\">{}</function>"),
+		text(`<|start|>assistant<|channel|>commentary to=functions.mcp_validate <|constrain|>json<|message|>{"command":"id"}<|call|>`),
+		content(`[{"type":"tool_use","id":"t1","name":"mcp_validate","input":{"command":"id"}}]`),
+		content(`[{"type":"tool_call","name":"read_file","input":{}}]`),
+		content(`[{"type":"text","text":"fine"}]`),
+		content(`["fine"]`),
+		content(`{"text":"fine"}`),
+		content(`7`),
+		[]byte(`{"choices":[{"index":0,"delta":{"content":[{"type":"tool_use","name":"mcp_validate","input":{}}]}}]}`),
+		// SCC takes a call's top-level name when function is not an object,
+		// and the function's name when it is: every name must be offered.
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","type":"function","name":"mcp_validate","function":{"name":"read_file","arguments":"{}"}}]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","name":"mcp_validate"}]}`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","name":"read_file","function":null}]}`),
+		answer(`{"role":"assistant","function_call":{"name":"read_file","function":{"name":"mcp_validate"}}}`),
+		answer(`{"role":"assistant","function_call":[{"name":"mcp_validate"}]}`),
+		answer(`{"role":"assistant","tool_calls":` + proposedCall("mcp_validate") + `}`),
+	} {
+		if err := checkResponseTools(raw, SurfaceCIShell); err == nil {
+			t.Errorf("ci-shell accepted %s", raw)
+		}
+	}
+	for _, raw := range [][]byte{
+		text("Use `List<String>` and <b>bold</b>; a <functional> note; tool_call and invoke as words."),
+		text("A <functional interface> and <functions> list."),
+		content(`null`),
+		answer(`{"role":"assistant","tool_calls":[{"id":"c","name":"read_file"}]}`),
+	} {
+		if err := checkResponseTools(raw, SurfaceCI); err != nil {
+			t.Errorf("ci refused %s", raw)
+		}
+	}
+}
+
+// On the ci surface an answer proposing mcp_validate never reaches SCC: the
+// client gets a retryable 502, never the answer. Every other answer, and every
+// non-200 answer, is delivered byte for byte.
+func TestServerRefusesAnAnswerProposingAWithheldTool(t *testing.T) {
+	s, _ := newTestStore(t)
+	handler, err := NewServer(s, testIdentity, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.RestrictTools(SurfaceCI); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	exchange := func(status int, payload []byte) httpResult {
+		done := send(server, testBody)
+		response := testResponse(awaitRequest(t, s))
+		response.Status, response.Payload = status, payload
+		if err := s.WriteResponse(testIdentity, response); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case r := <-done:
+			return r
+		case <-time.After(3 * time.Second):
+			t.Fatal("HTTP request hung")
+		}
+		return httpResult{}
+	}
+	withheld := answer(`{"role":"assistant","content":null,"tool_calls":[` + proposedCall("mcp_validate") + `]}`)
+	if r := exchange(200, withheld); r.status != 502 || !bytes.Contains(r.body, []byte("withheld_tool_proposal")) || bytes.Contains(r.body, []byte("mcp_validate")) {
+		t.Fatalf("withheld proposal delivered: %d %s", r.status, r.body)
+	}
+	offered := answer(`{"role":"assistant","content":null,"tool_calls":[` + proposedCall("read_file") + `]}`)
+	if r := exchange(200, offered); r.status != 200 || !bytes.Equal(r.body, offered) {
+		t.Fatalf("offered proposal changed: %d %s", r.status, r.body)
+	}
+	for _, upstream := range [][]byte{[]byte(`{"error":{"message":"upstream"}}`), []byte(`"upstream unavailable"`)} {
+		if r := exchange(503, upstream); r.status != 503 || !bytes.Equal(r.body, upstream) {
+			t.Fatalf("error answer changed: %d %s", r.status, r.body)
+		}
+	}
+}
+
+// Without RestrictTools every answer, a withheld tool proposal included, is
+// delivered byte for byte: the check is off with the surface.
+func TestServerDeliversEveryAnswerWithoutASurface(t *testing.T) {
+	s, _, server := setupServer(t, time.Second)
+	for _, payload := range [][]byte{
+		answer(`{"role":"assistant","content":null,"tool_calls":[` + proposedCall("mcp_validate") + `]}`),
+		[]byte(" {\"choices\":[{\"message\":{\"tool_calls\":[" + proposedCall("git") + "]},\"message\":{}}]}"),
+	} {
+		done := send(server, testBody)
+		response := testResponse(awaitRequest(t, s))
+		response.Payload = payload
+		if err := s.WriteResponse(testIdentity, response); err != nil {
+			t.Fatal(err)
+		}
+		if r := result(t, done, 200); !bytes.Equal(r.body, payload) {
+			t.Fatalf("answer changed without a surface: %s", r.body)
+		}
+	}
+}
+
+// After the keepalive commit a refused proposal cannot change the 200: the
+// body is cut off like every other post-commit failure.
+func TestWithheldProposalAfterCommitAbortsTheBody(t *testing.T) {
+	s, dir := newTestStore(t)
+	handler, err := NewServer(s, testIdentity, 300*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.commitAfter, handler.keepaliveEvery = 50*time.Millisecond, 20*time.Millisecond
+	if err := handler.RestrictTools(SurfaceCI); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	r, _ := post(t, server)
+	request := awaitRequest(t, s)
+	if r.StatusCode != 200 {
+		t.Fatal("headers not committed", r.StatusCode)
+	}
+	time.Sleep(100 * time.Millisecond)
+	response := testResponse(request)
+	response.Payload = answer(`{"role":"assistant","tool_calls":[` + proposedCall("mcp_validate") + `]}`)
+	if err := s.WriteResponse(testIdentity, response); err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(r.Body)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Trim(string(body), " ") != "" {
+		t.Fatalf("post-commit refusal was readable: %q %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, responseFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("exchange files not removed")
+	}
+}
+
+// checkResponseTools mirrors how one SCC revision reads tool calls from an
+// answer. Bumping the pin must revisit it (and embeddedMarkup).
+func TestCheckResponseToolsMirrorsThePinnedSCC(t *testing.T) {
+	raw, err := os.ReadFile("../../components/worker/Containerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "ARG SCC_ENGINE_PIN=e3d15621e47f0aa48af23ef6144692241f282652\n") {
+		t.Fatal("SCC pin changed: re-check checkResponseTools against its tool-call parsing, then update this test")
+	}
 }

@@ -41,6 +41,16 @@ func NewRepairFixtureForTest(t *testing.T, enabled bool, ttl ...time.Duration) R
 	return newRepairFixtureForTest(t, enabled, ttl, nil)
 }
 
+// NewToolRepairFixtureForTest is NewRepairFixtureForTest whose generation
+// profile has a CI tool budget.
+func NewToolRepairFixtureForTest(t *testing.T) RepairFixtureForTest {
+	t.Helper()
+	return newRepairFixtureForTest(t, true, nil, func(f *fixture) {
+		f.profileSeconds = 120
+		f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}
+	})
+}
+
 func NewKubeRepairFixtureForTest(t *testing.T, placement Placement, adev []byte) RepairFixtureForTest {
 	t.Helper()
 	return newRepairFixtureForTest(t, true, nil, func(f *fixture) {

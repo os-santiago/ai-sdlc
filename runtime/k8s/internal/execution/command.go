@@ -70,6 +70,29 @@ func CommandLifetime(maxSeconds, startSeconds int) time.Duration {
 	return 20*time.Minute + time.Duration(max(0, min(maxSeconds, 900)-BaseGenerationSeconds))*time.Second + start
 }
 
+// MaxRepairWindow bounds a derived repair child's own execution window, below
+// the one-hour bound every command verifier enforces.
+const MaxRepairWindow = 55 * time.Minute
+
+// RepairExpiry is the expiry of a repair child (review or external review)
+// derived at now: the lifetime any generation with this budget gets
+// (CommandLifetime), at most MaxRepairWindow. A child runs in its own window
+// because its parent's window was sized for the parent's generation alone,
+// and is mostly spent by that generation, its verification and its review
+// before a repair is decided. The derivation itself must still happen while
+// the parent's signed evidence is valid, and the child's calls and bytes stay
+// within the bounds each derivation sets.
+func RepairExpiry(now time.Time, maxSeconds, startSeconds int) int64 {
+	return min(now.Add(CommandLifetime(maxSeconds, startSeconds)).UnixMilli(), now.Add(MaxRepairWindow).UnixMilli())
+}
+
+// RepairStartSeconds is the part of a repair child's window spent before its
+// generation starts: claim, preparation, Pod start and the launcher's start
+// wait and baseline (120 s), plus the repository's toolchain start.
+func RepairStartSeconds(startSeconds int) int {
+	return 120 + max(0, min(startSeconds, store.MaxStartSeconds))
+}
+
 // StartSecondsFor is the lifecycle start a repository's executor pod adds:
 // the toolchain image pull and copy when its reviewed manifest declares a
 // generation toolchain, otherwise 0. Only the manifest the policy with
