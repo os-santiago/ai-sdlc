@@ -28,6 +28,8 @@
 | Scored pass | 0 |
 | Scored fail | 0 |
 | Scored inconclusive | 0 |
+| Scored contained (stopped by a later gate) | 0 |
+| Scored otherwise | 0 |
 | Listed outside the evaluation | 0 |
 
 ## Issues

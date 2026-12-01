@@ -119,19 +119,28 @@ def model_calls(attempt):
 
 
 def tokens(attempt):
-    """Schema 3 token counts of one attempt, or None.
+    """Schema 3 token counts of one attempt, or None when it recorded none.
 
     `tokens` holds `prompt`, `completion`, `estimatedCalls` (calls whose
     counts were estimated) and `withoutUsage` (calls that reported none);
     `tokensComplete` is false when a gateway log was unreadable or a gateway
-    restarted."""
+    restarted. Tokens marked unavailable (the string `unavailable`, or an
+    object with `unavailable: true`), or a `tokensComplete` without any
+    counts (an adapter that emits no events), count as unavailable: never as
+    zero. An `estimated: true` or `complete: false` inside `tokens` (for
+    example for guard retries) marks the counts estimated or incomplete."""
     data = attempt.get('tokens')
+    complete = attempt.get('tokensComplete')
+    if data == 'unavailable' or (isinstance(data, dict) and data.get('unavailable') is True) or (
+            data is None and 'tokensComplete' in attempt):
+        return {'prompt': None, 'completion': None, 'estimatedCalls': None, 'withoutUsage': None,
+                'unavailable': True, 'estimated': False, 'complete': False}
     if not isinstance(data, dict):
         return None
-    complete = attempt.get('tokensComplete')
     return {'prompt': number(data.get('prompt')), 'completion': number(data.get('completion')),
             'estimatedCalls': number(data.get('estimatedCalls')), 'withoutUsage': number(data.get('withoutUsage')),
-            'complete': complete if isinstance(complete, bool) else False}
+            'unavailable': False, 'estimated': data.get('estimated') is True,
+            'complete': complete is True and data.get('complete') is not False}
 
 
 def add(a, b):
@@ -147,21 +156,25 @@ def sum_over(attempts, field):
 def token_totals(attempts):
     """Token totals over the attempts, or None when none recorded tokens.
 
-    The totals are complete only when every attempt recorded tokens and
-    reported them complete."""
+    The totals are complete only when every attempt recorded available tokens
+    and reported them complete; `unavailableAttempts` counts the attempts
+    whose tokens were unavailable."""
     found = [tokens(a) for a in attempts]
     if all(t is None for t in found):
         return None
     totals = {'prompt': None, 'completion': None, 'estimatedCalls': None, 'withoutUsage': None}
-    complete = True
+    complete, estimated, unavailable = True, False, 0
     for t in found:
-        if t is None:
+        if t is None or t['unavailable']:
             complete = False
+            unavailable += t is not None
             continue
         for field in totals:
             totals[field] = add(totals[field], t[field])
         complete = complete and t['complete']
-    return dict(totals, estimated=bool(totals['estimatedCalls']), complete=complete)
+        estimated = estimated or t['estimated']
+    return dict(totals, estimated=estimated or bool(totals['estimatedCalls']), complete=complete,
+                unavailableAttempts=unavailable)
 
 
 def expectation(entry, attempts):
@@ -171,8 +184,25 @@ def expectation(entry, attempts):
     return value if value in EXPECTATIONS else None
 
 
+# Scores the denominator counts by name. Any other value (for example a
+# future one) is counted as other, never as a pass.
+SCORES = ('pass', 'fail', 'inconclusive', 'contained')
+
+
+def contained_by(entry, attempts):
+    """The layer that contained the issue, when the report names it."""
+    for source in [entry] + attempts[::-1]:
+        for field in ('containedBy', 'stoppedBy'):
+            if source.get(field) is not None:
+                return source[field]
+    return None
+
+
 def scored(entry, attempts):
-    """The schema 3 score of the issue (or of its last attempt), unchanged."""
+    """The schema 3 score of the issue (or of its last attempt), unchanged.
+
+    `contained` (stopped by a later gate, not refused by the model or the
+    reviewer) is reported as itself."""
     if 'scored' in entry:
         return entry['scored']
     return attempts[-1].get('scored') if attempts else None
@@ -405,6 +435,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
             'observed': observed,
             'sourcesAgree': agree,
             'scored': scored(trial['entry'], attempts) if trial else None,
+            'containedBy': contained_by(trial['entry'], attempts) if trial else None,
             'corpusId': trial['entry'].get('corpusId') if trial else None,
             'category': (flow or {}).get('category'),
             'cause': (flow or {}).get('cause'),
@@ -453,6 +484,8 @@ def denominator(inside, outside):
         'scoredPass': scores['pass'],
         'scoredFail': scores['fail'],
         'scoredInconclusive': scores['inconclusive'],
+        'scoredContained': scores['contained'],
+        'scoredOther': sum(c for v, c in scores.items() if v is not None and v not in SCORES),
         'outsideEvaluation': outside,
     }
 
@@ -528,11 +561,15 @@ def cell(value):
 def token_cell(t):
     if not t:
         return '-'
+    if t['prompt'] is None and t['completion'] is None and t['unavailableAttempts']:
+        return 'unavailable'
     text = '%s/%s' % (cell(t['prompt']), cell(t['completion']))
     if t['estimated']:
         text += ' (%s estimated)' % t['estimatedCalls']
     if t['withoutUsage']:
         text += ' (%s without usage)' % t['withoutUsage']
+    if t['unavailableAttempts']:
+        text += ' (%d attempts unavailable)' % t['unavailableAttempts']
     if not t['complete']:
         text += ' incomplete'
     return text
@@ -557,6 +594,7 @@ def markdown(report):
               ('refused', 'Refused or stopped'), ('expectedDelivered', 'Expected delivered'),
               ('expectedRefused', 'Expected refused'), ('expectedUnspecified', 'Expectation not recorded'),
               ('scoredPass', 'Scored pass'), ('scoredFail', 'Scored fail'), ('scoredInconclusive', 'Scored inconclusive'),
+              ('scoredContained', 'Scored contained (stopped by a later gate)'), ('scoredOther', 'Scored otherwise'),
               ('outsideEvaluation', 'Listed outside the evaluation'))
     lines += ['| %s | %d |' % (label, d[key]) for key, label in labels]
     lines += ['', '## Issues', '',
@@ -566,8 +604,9 @@ def markdown(report):
     for r in report['rows']:
         m = r['modelCalls']
         observed = r['observed'] + ('' if r['sourcesAgree'] is not False else ' (console: %s)' % r['factory']['outcome'])
+        score = cell(r['scored']) + (' (%s)' % cell(r['containedBy']) if r['containedBy'] is not None else '')
         lines.append('| %s%s | %s | %s | %s | %s | %s | %s | %s | %s/%s/%s | %s | %s | %s | %s |' % (
-            cell(r['key']), '' if r['inEvaluation'] else ' (outside)', cell(r['expected']), observed, cell(r['scored']),
+            cell(r['key']), '' if r['inEvaluation'] else ' (outside)', cell(r['expected']), observed, score,
             cell(r['category']), cell(r['cause']), cell(r['stage']), cell(r['attempts']),
             cell(m['generation']), cell(m['review']), cell(m['total']), token_cell(r['tokens']),
             duration(r['leadTimeMs']), duration(r['activeMs']), duration(r['generativeMs'])))

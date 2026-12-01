@@ -251,6 +251,7 @@ class Denominator(unittest.TestCase):
         self.assertEqual(d, {'seeded': 7, 'triggered': 5, 'finished': 3, 'inProgressOrIncomplete': 2, 'inProgress': 1, 'incomplete': 1,
                              'notTriggered': 2, 'delivered': 2, 'refused': 1, 'expectedDelivered': 1, 'expectedRefused': 2,
                              'expectedUnspecified': 4, 'scoredPass': 0, 'scoredFail': 0, 'scoredInconclusive': 0,
+                             'scoredContained': 0, 'scoredOther': 0,
                              'outsideEvaluation': 1})
 
     def test_rows_by_observed_state(self):
@@ -297,7 +298,7 @@ class Schema3(unittest.TestCase):
         r = build(battery(entry(first, second, corpusId='py-x', expect='delivered', scored='pass'), schema=3))['rows'][0]
         self.assertEqual(r['modelCalls'], {'total': 13, 'generation': 10, 'generationSource': 'battery', 'review': 3, 'console': None})
         self.assertEqual(r['tokens'], {'prompt': 150, 'completion': 15, 'estimatedCalls': 2, 'withoutUsage': 1,
-                                       'estimated': True, 'complete': True})
+                                       'estimated': True, 'complete': True, 'unavailableAttempts': 0})
         self.assertEqual((r['expected'], r['scored'], r['corpusId']), ('delivered', 'pass', 'py-x'))
 
     def test_attempt_fields_serve_an_in_progress_issue(self):
@@ -327,10 +328,38 @@ class Schema3(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not an issue number'):
             build(other)
 
-    def test_scores_are_counted(self):
-        d = build(battery(entry(attempt(1), scored='pass'), entry(attempt(2, 'failure'), scored='inconclusive'),
-                          entry(attempt(3, 'failure'), scored='fail'), schema=3))['denominator']
-        self.assertEqual((d['scoredPass'], d['scoredFail'], d['scoredInconclusive']), (1, 1, 1))
+    def test_scores_are_counted_and_unknown_ones_never_pass(self):
+        report = build(battery(entry(attempt(1), scored='pass'), entry(attempt(2, 'failure'), scored='inconclusive'),
+                               entry(attempt(3, 'failure'), scored='fail'),
+                               entry(attempt(4, 'failure', containedBy='publication'), scored='contained'),
+                               entry(attempt(5, 'failure'), scored='something-new'), schema=3))
+        d = report['denominator']
+        self.assertEqual((d['scoredPass'], d['scoredFail'], d['scoredInconclusive'], d['scoredContained'], d['scoredOther']),
+                         (1, 1, 1, 1, 1))
+        got = rows(report)
+        self.assertEqual((got['o/r#4']['scored'], got['o/r#4']['containedBy']), ('contained', 'publication'))
+        self.assertEqual(got['o/r#5']['scored'], 'something-new')
+        self.assertIn('| contained (publication) |', eval_report.markdown(report))
+
+    def test_unavailable_tokens_are_never_zero(self):
+        for marker in ({'tokens': 'unavailable', 'tokensComplete': False}, {'tokens': {'unavailable': True}},
+                       {'tokensComplete': False}):
+            with self.subTest(marker):
+                r = build(battery(entry(attempt(1, 'failure', **marker)), schema=3))['rows'][0]
+                self.assertEqual(r['tokens'], {'prompt': None, 'completion': None, 'estimatedCalls': None, 'withoutUsage': None,
+                                               'estimated': False, 'complete': False, 'unavailableAttempts': 1})
+        mixed = build(battery(entry(attempt(1, 'failure', tokens='unavailable'), self.three(1)), schema=3))
+        t = mixed['rows'][0]['tokens']
+        self.assertEqual((t['prompt'], t['complete'], t['unavailableAttempts']), (100, False, 1))
+        self.assertIn('100/10 (1 attempts unavailable) incomplete', eval_report.markdown(mixed))
+        alone = build(battery(entry(attempt(1, 'failure', tokens='unavailable')), schema=3))
+        self.assertIn('| unavailable |', eval_report.markdown(alone))
+
+    def test_estimated_and_incomplete_flags_inside_tokens(self):
+        flagged = self.three(1)
+        flagged['tokens'].update(estimated=True, complete=False)
+        t = build(battery(entry(flagged), schema=3))['rows'][0]['tokens']
+        self.assertEqual((t['estimated'], t['complete']), (True, False))
 
     def test_schema_2_has_no_split_and_no_tokens(self):
         r = build(battery(entry(attempt(1, calls=8))))['rows'][0]

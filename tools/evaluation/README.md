@@ -85,7 +85,10 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   and station, attempts, model calls (generation, review and total), tokens
   with the estimated flag, lead time, and active and generative time;
 - the denominator: seeded, triggered, finished, in progress or incomplete,
-  expected delivered and expected refused, and the schema 3 scores;
+  expected delivered and expected refused, and the schema 3 scores. A
+  `contained` score (stopped by a later gate, not refused by the model or the
+  reviewer) is counted as itself, and any unknown score as other, never as a
+  pass. Tokens marked unavailable are reported as unavailable, never as zero;
 - stop reasons per battery attempt (`stage/reason`) and per failed flow
   (`category/cause`);
 - the wall time, from the first attempt's start to the last attempt's end;
