@@ -479,6 +479,11 @@ only. The tool surface is therefore decided at the mailbox:
   The guarantee holds for the SCC revision the worker pins
   (`SCC_ENGINE_PIN` in its Containerfile); a new SCC
   revision that reads tool calls from another place must be mirrored here.
+  A worker built with another `--build-arg SCC_ENGINE_PIN` is outside it:
+  `make containers` warns about such a pin, and
+  `TestCheckResponseToolsMirrorsThePinnedSCC` fails on any literal pin
+  committed anywhere in the repository (Makefile, workflow, script) that
+  differs from the mirrored revision.
   The model's output, tool names included, is never logged.
 - Without a toolchain SCC also denies every command
   (`permissions.denyCommands: ["*"]`), and SCC's `autoApprove` lists the
