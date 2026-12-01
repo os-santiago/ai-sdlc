@@ -642,7 +642,11 @@ func (v Verification) validate() error {
 		return ErrManifest
 	}
 	if v.Dependencies != nil {
-		if option := selectsReactorProjects(v); option != "" {
+		option, unreadable := selectsReactorProjects(v)
+		if unreadable != "" {
+			return unreadableCommandError(unreadable)
+		}
+		if option != "" {
 			return reactorSelectionError(option)
 		}
 	}

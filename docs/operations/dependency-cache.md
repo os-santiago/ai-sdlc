@@ -152,25 +152,45 @@ verifier settings and rendered pods.
   `projects`, `rf` or `resume-from`, by exact option name, with one or two
   dashes (Maven accepts both for any option), and with an optional `=value`
   or a following value. The refusal names the option it found.
-  Only Maven's own words count. A command's executable is its first word
-  after `NAME=value` assignments and the wrappers `env`, `exec`, `command`,
-  `time`, `nice`, `nohup` and `timeout` (with their options). When that
-  executable is a Maven launcher (`mvn`, `mvnw`, `mvnd`), its arguments are
-  checked, and so is a `MAVEN_ARGS=...` assignment before it. The manifest's
-  `MAVEN_ARGS` is checked when any command runs Maven. Direct arguments are
-  taken as they are. The script a shell runs (`sh -c`, also `bash -ec`) is
-  split into commands at unquoted, unescaped separators (`;`, `&`, `|`, `(`,
-  `)`, a backquote, a newline), and its quotes and escapes are handled the
-  way the shell handles them. So:
-  - accepted: `sh -c "rm -rf target && mvn -o -f a/pom.xml test"`, `printf '%s' mvn -pl`;
-  - refused: `mvn -o -rf :b`, `mvn --pl a` and `sh -c "mvn '-Dlabel=a;b' -pl a"`.
+  Only Maven's own words count. A command's program is its first word after
+  `NAME=value` assignments, the shell reserved words that may start a
+  command (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`
+  and so on), and the wrappers `env`, `exec`, `command`, `time`, `nice`,
+  `nohup`, `timeout`, `stdbuf` and `xargs`, with their options and the values
+  of the options that take one (`nice -n 10`, `timeout -s KILL 600`,
+  `env -u X`, `xargs -I {}`). When that program is a Maven launcher (`mvn`,
+  `mvnw`, `mvnd`), its arguments are checked. When any command runs Maven,
+  every `MAVEN_ARGS=...` (or `+=`) word is checked too, wherever it is
+  (`env MAVEN_ARGS=... mvn`, `export MAVEN_ARGS=...; mvn`), and so is the
+  manifest's `MAVEN_ARGS`. Direct arguments are taken as they are. The
+  script a shell runs (`sh -c`, also `bash -ec` or `bash -c -- '...'`) or
+  `eval` runs is split into commands at unquoted, unescaped separators (`;`,
+  `&`, `|`, `(`, `)`, a newline), and its quotes and escapes are handled the
+  way the shell handles them. Each of its commands is read again, so a
+  nested `sh -c` or `eval` is read too, up to 4 scripts deep. So:
+  - accepted: `sh -c "rm -rf target && mvn -o -f a/pom.xml test"`,
+    `sh -c "for m in a b; do mvn -o -f $m/pom.xml test || exit 1; done"`,
+    `printf '%s' mvn -pl`;
+  - refused: `mvn -o -rf :b`, `mvn --pl a`, `sh -c "mvn '-Dlabel=a;b' -pl a"`,
+    `sh -c "if true; then mvn -pl a; fi"`, `nice -n 10 mvn -pl a`,
+    `sh -c "export MAVEN_ARGS='-pl a'; mvn test"` and
+    `sh -c "sh -c 'mvn -pl a'"`.
+
+  **A program the check cannot read is refused.** With `dependencies`, a
+  command whose program is a shell expansion (`$MVN test`,
+  `"${MVN:-mvn}" test`, `$(command -v mvn) test`), any unquoted backquote
+  command substitution, `env -S`/`--split-string`, or shells nested more
+  than 4 deep is refused, because it might run Maven with a selection. Name
+  the program literally and give its arguments as separate words. A
+  variable used as an argument (`-f "$m/pom.xml"`, `exit $v`) is fine.
 
   It is not a shell interpreter. Known false negatives: a selection reached
-  through indirection (a shell variable, `eval`, a script or wrapper the
-  command calls, an alias, a wrapper other than those listed), a short
-  option with its value attached (`-plrest-villains`), and a module-local
-  `.mvn/maven.config` (Maven reads the one at the project base directory it
-  detects; the installer checks only the root one).
+  through a script, function, alias or program the command calls (a wrapper
+  script, `make`, `find -exec`), a short option with its value attached
+  (`-plrest-villains`), and a module-local `.mvn/maven.config` (Maven reads
+  the one at the project base directory it detects; the installer checks
+  only the root one). A word such as `echo MAVEN_ARGS=-pl` also counts as a
+  `MAVEN_ARGS` assignment.
 
   Use the per-module form instead:
 
