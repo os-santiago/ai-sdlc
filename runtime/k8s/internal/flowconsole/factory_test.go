@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
 const liveFactoryFixture = "../../components/flow-console/fixtures/factory-live-2026-12-01.jsonl"
@@ -833,4 +834,35 @@ func TestFactoryLateStopBeforeTheNewerWorkItemQueuesAndSameInstantIncidents(t *t
 		return
 	}
 	t.Fatal("no ordering with the moving event after the incident")
+}
+
+// End to end since migration 0050: a journal refusal with its stop record
+// derives a verdict whose decide reason is the factory cause, ended at the
+// stop time; a refusal recorded before 0050 stays reason-not-recorded.
+func TestFactoryCauseFromDerivedStopRecord(t *testing.T) {
+	base := time.Date(2026, 12, 1, 8, 20, 32, 0, time.UTC)
+	stopped := base.Add(3*time.Minute + 40*time.Second)
+	done := base.Add(6 * time.Second)
+	j := store.FlowJournal{ObservedAt: base.Add(time.Hour)}
+	for i, decision := range []string{"no-test-change", ""} {
+		item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2" + strconv.Itoa(i)
+		v := store.FlowVerdict{ID: "v" + strconv.Itoa(i), FlowLink: store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}, State: "failed",
+			Reason: "comparison-failed", Cleanup: "complete", CreatedAt: base, ExpiresAt: base.Add(30 * time.Minute), Candidate: "execution-" + strconv.Itoa(i), Decision: decision}
+		if decision != "" {
+			v.StoppedAt = &stopped
+		}
+		j.Verifications = append(j.Verifications, v)
+		j.VerificationEffects = append(j.VerificationEffects, store.FlowEffect{Parent: v.ID, Kind: "tests", CreatedAt: base.Add(time.Second), CompletedAt: &done})
+	}
+	doc := Factory(Derive(j, DeriveOptions{}), Status{}, j.ObservedAt)
+	causes := map[string]FactoryFlow{}
+	for _, f := range doc.Flows {
+		causes[f.Cause] = f
+	}
+	if f, ok := causes["no-test-change"]; !ok || f.Category != "verification-refused" || !f.Decided.Time.Equal(stopped) {
+		t.Fatalf("%+v", doc.Flows)
+	}
+	if f, ok := causes[CauseNotRecorded]; !ok || !f.Decided.Time.Equal(done) {
+		t.Fatalf("%+v", doc.Flows)
+	}
 }

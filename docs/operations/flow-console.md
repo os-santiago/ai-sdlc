@@ -364,7 +364,8 @@ tooltips and the *Definitions* panel).
   it); the console cannot tell from the events whether a repair route is
   enabled.
 - Verification refusals carry the decide reason only when the journal
-  records it; older events show `reason-not-recorded`.
+  records it (a stop record, migration 0050); refusals recorded earlier, and
+  the committed live fixture, show `reason-not-recorded`.
 - An outbox whose delivery attempts were exhausted has no flow event, so it
   is not an incident here.
 - The document lists at most 1,000 flows, 500 incidents and 1,000 deliveries
