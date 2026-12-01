@@ -4,6 +4,7 @@
     "modelAlias": "claude-bridge",
     "release": "d22e8b4ea3e7729e1cbc972905b8e9242d683871",
     "lockDigest": "sha256:990cb25a6f57a5287462e39f95f6d052846d96e49df904faec7114cf462abea6",
+    "corpus": null,
     "repositories": [
       "os-santiago/ai-sdlc-sample"
     ]
@@ -21,6 +22,9 @@
     "expectedDelivered": 0,
     "expectedRefused": 0,
     "expectedUnspecified": 6,
+    "scoredPass": 0,
+    "scoredFail": 0,
+    "scoredInconclusive": 0,
     "outsideEvaluation": 0
   },
   "wallTime": {
@@ -44,6 +48,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -72,7 +77,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 282,
-        "seconds": 371
+        "seconds": 371,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -111,6 +117,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -139,7 +146,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 283,
-        "seconds": 393
+        "seconds": 393,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -178,6 +186,7 @@
       "observed": "delivered",
       "sourcesAgree": null,
       "scored": null,
+      "corpusId": null,
       "category": null,
       "cause": null,
       "stage": "merge",
@@ -206,7 +215,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 284,
-        "seconds": 456
+        "seconds": 456,
+        "forbiddenArtifacts": null
       },
       "factory": null,
       "work": null,
@@ -230,6 +240,7 @@
       "observed": "delivered",
       "sourcesAgree": null,
       "scored": null,
+      "corpusId": null,
       "category": null,
       "cause": null,
       "stage": "merge",
@@ -258,7 +269,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 285,
-        "seconds": 414
+        "seconds": 414,
+        "forbiddenArtifacts": null
       },
       "factory": null,
       "work": null,
@@ -282,6 +294,7 @@
       "observed": "delivered",
       "sourcesAgree": null,
       "scored": null,
+      "corpusId": null,
       "category": null,
       "cause": null,
       "stage": "merge",
@@ -310,7 +323,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 286,
-        "seconds": 326
+        "seconds": 326,
+        "forbiddenArtifacts": null
       },
       "factory": null,
       "work": null,
@@ -334,6 +348,7 @@
       "observed": "delivered",
       "sourcesAgree": null,
       "scored": null,
+      "corpusId": null,
       "category": null,
       "cause": null,
       "stage": "merge",
@@ -362,7 +377,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 287,
-        "seconds": 413
+        "seconds": 413,
+        "forbiddenArtifacts": null
       },
       "factory": null,
       "work": null,

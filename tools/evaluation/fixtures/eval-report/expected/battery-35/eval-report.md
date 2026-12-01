@@ -5,6 +5,7 @@
 | Model alias | claude-bridge |
 | Release | d22e8b4ea3e7729e1cbc972905b8e9242d683871 |
 | Image lock digest | sha256:990cb25a6f57a5287462e39f95f6d052846d96e49df904faec7114cf462abea6 |
+| Corpus | - |
 | Repositories | os-santiago/ai-sdlc-sample |
 | Wall time | 43m 27s (2026-11-26T07:40:13Z to 2026-11-26T08:23:40Z; attempts 39m 33s) |
 
@@ -24,18 +25,21 @@
 | Expected delivered | 0 |
 | Expected refused | 0 |
 | Expectation not recorded | 6 |
+| Scored pass | 0 |
+| Scored fail | 0 |
+| Scored inconclusive | 0 |
 | Listed outside the evaluation | 0 |
 
 ## Issues
 
-| Issue | Expected | Observed | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
-|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
-| os-santiago/ai-sdlc-sample#276 | - | delivered | delivered | - | merge | 1 | 4/-/5 | - | 5m 40s | 4m 06s | 2m 34s |
-| os-santiago/ai-sdlc-sample#277 | - | delivered | delivered | - | merge | 1 | 4/-/5 | - | 6m 17s | 4m 10s | 2m 52s |
-| os-santiago/ai-sdlc-sample#278 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
-| os-santiago/ai-sdlc-sample#279 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
-| os-santiago/ai-sdlc-sample#280 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
-| os-santiago/ai-sdlc-sample#281 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
+|---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
+| os-santiago/ai-sdlc-sample#276 | - | delivered | - | delivered | - | merge | 1 | 4/-/5 | - | 5m 40s | 4m 06s | 2m 34s |
+| os-santiago/ai-sdlc-sample#277 | - | delivered | - | delivered | - | merge | 1 | 4/-/5 | - | 6m 17s | 4m 10s | 2m 52s |
+| os-santiago/ai-sdlc-sample#278 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#279 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#280 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#281 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
 
 ## Stop reasons by attempt (stage/reason)
 

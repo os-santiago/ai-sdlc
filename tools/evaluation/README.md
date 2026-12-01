@@ -74,9 +74,10 @@ The cells, dedupe rules, statistics and gate are described in the
 ## Joined evaluation report
 
 `eval_report.py` joins one evaluation run's sources on `repository#issue`:
-battery reports (partial ones included; the schema 3 fields `expect`,
-`scored`, generation and review model calls, tokens and `tokensComplete` are
-optional), the measure role's JSON (its `executionList` rows carry
+battery reports (partial ones included; the schema 3 fields `corpus`,
+`corpusId`, `expect`, `scored`, `generationModelCalls`, `reviewModelCalls`,
+`tokens` and `tokensComplete` are optional, and a corpus seeds every issue it
+maps), the measure role's JSON (its `executionList` rows carry
 `issueNumber`), and the flow console's `/api/factory` and `/api/work`
 documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 
@@ -84,12 +85,12 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   and station, attempts, model calls (generation, review and total), tokens
   with the estimated flag, lead time, and active and generative time;
 - the denominator: seeded, triggered, finished, in progress or incomplete,
-  expected delivered and expected refused;
+  expected delivered and expected refused, and the schema 3 scores;
 - stop reasons per battery attempt (`stage/reason`) and per failed flow
   (`category/cause`);
 - the wall time, from the first attempt's start to the last attempt's end;
-- the cell: release, image lock digest and model alias. Batteries from
-  different cells are refused.
+- the cell: release, image lock digest, model alias and corpus. Batteries
+  from different cells are refused.
 
 The battery scores a finished trial; a timed-out trial takes the console's
 verdict when the flow ended. A flow still in progress is never dropped, and a

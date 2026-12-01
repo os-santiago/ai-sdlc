@@ -4,6 +4,7 @@
     "modelAlias": "local-llama",
     "release": "b7c12ae66409ecccc37696f8342a30d6e5774da4",
     "lockDigest": "sha256:600d4c30e65c65eacc296d3f7edcf39154162bdbbb74d0aade71c423606b6e30",
+    "corpus": null,
     "repositories": [
       "os-santiago/ai-sdlc-sample"
     ]
@@ -21,6 +22,9 @@
     "expectedDelivered": 0,
     "expectedRefused": 0,
     "expectedUnspecified": 11,
+    "scoredPass": 0,
+    "scoredFail": 0,
+    "scoredInconclusive": 0,
     "outsideEvaluation": 0
   },
   "wallTime": {
@@ -58,6 +62,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -86,7 +91,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 201,
-        "seconds": 730
+        "seconds": 730,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -116,6 +122,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "generation-stopped",
       "cause": "uncertain",
       "stage": "generation",
@@ -145,7 +152,8 @@
         "reason": "uncertain",
         "stageReached": "execution",
         "pullRequest": null,
-        "seconds": 1072
+        "seconds": 1072,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "failed",
@@ -175,6 +183,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "generation-stopped",
       "cause": "worker-exit-22",
       "stage": "generation",
@@ -204,7 +213,8 @@
         "reason": "uncertain",
         "stageReached": "execution",
         "pullRequest": null,
-        "seconds": 1195
+        "seconds": 1195,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "failed",
@@ -234,6 +244,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "generation-stopped",
       "cause": "uncertain",
       "stage": "generation",
@@ -263,7 +274,8 @@
         "reason": "uncertain",
         "stageReached": "execution",
         "pullRequest": null,
-        "seconds": 650
+        "seconds": 650,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "failed",
@@ -293,6 +305,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "generation-stopped",
       "cause": "worker-exit-22",
       "stage": "generation",
@@ -322,7 +335,8 @@
         "reason": "uncertain",
         "stageReached": "execution",
         "pullRequest": null,
-        "seconds": 1987
+        "seconds": 1987,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "failed",
@@ -352,6 +366,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "generation-stopped",
       "cause": "worker-exit-22",
       "stage": "generation",
@@ -381,7 +396,8 @@
         "reason": "uncertain",
         "stageReached": "execution",
         "pullRequest": null,
-        "seconds": 1232
+        "seconds": 1232,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "failed",
@@ -411,6 +427,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -439,7 +456,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 202,
-        "seconds": 774
+        "seconds": 774,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -469,6 +487,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -497,7 +516,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 203,
-        "seconds": 475
+        "seconds": 475,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -527,6 +547,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -555,7 +576,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 204,
-        "seconds": 517
+        "seconds": 517,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -585,6 +607,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": null,
+      "corpusId": null,
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -613,7 +636,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 205,
-        "seconds": 841
+        "seconds": 841,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -643,6 +667,7 @@
       "observed": "in-progress",
       "sourcesAgree": null,
       "scored": null,
+      "corpusId": null,
       "category": "in-progress",
       "cause": null,
       "stage": "generation",
@@ -671,7 +696,8 @@
         "reason": "uncertain",
         "stageReached": "execution",
         "pullRequest": null,
-        "seconds": 72
+        "seconds": 72,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "in-progress",

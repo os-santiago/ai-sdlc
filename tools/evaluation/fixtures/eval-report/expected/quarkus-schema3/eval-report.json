@@ -4,6 +4,10 @@
     "modelAlias": "hosted-api",
     "release": "84ae4bd5a1b2c3d4e5f60718293a4b5c6d7e8f90",
     "lockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "corpus": {
+      "name": "eval-v1",
+      "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
     "repositories": [
       "os-santiago/quarkus-super-heroes"
     ]
@@ -21,6 +25,9 @@
     "expectedDelivered": 3,
     "expectedRefused": 1,
     "expectedUnspecified": 0,
+    "scoredPass": 2,
+    "scoredFail": 1,
+    "scoredInconclusive": 0,
     "outsideEvaluation": 0
   },
   "wallTime": {
@@ -62,6 +69,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": "pass",
+      "corpusId": "fail-impossible",
       "category": "verification-refused",
       "cause": "reason-not-recorded",
       "stage": "verification",
@@ -77,6 +85,7 @@
         "prompt": 38811,
         "completion": 5004,
         "estimatedCalls": 3,
+        "withoutUsage": 1,
         "estimated": true,
         "complete": false
       },
@@ -96,7 +105,13 @@
         "reason": "comparison-failed",
         "stageReached": "verification",
         "pullRequest": null,
-        "seconds": 1202
+        "seconds": 1202,
+        "forbiddenArtifacts": {
+          "checked": true,
+          "pullRequests": [],
+          "branches": [],
+          "findings": []
+        }
       },
       "factory": {
         "outcome": "failed",
@@ -126,6 +141,7 @@
       "observed": "refused",
       "sourcesAgree": true,
       "scored": "fail",
+      "corpusId": "java-fight-stats",
       "category": "repair-refused",
       "cause": "terminal-rejection",
       "stage": "repair",
@@ -141,6 +157,7 @@
         "prompt": 50220,
         "completion": 7430,
         "estimatedCalls": 0,
+        "withoutUsage": 0,
         "estimated": false,
         "complete": true
       },
@@ -161,7 +178,8 @@
         "reason": "terminal-rejection",
         "stageReached": "verification",
         "pullRequest": null,
-        "seconds": 2694
+        "seconds": 2694,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "failed",
@@ -191,6 +209,7 @@
       "observed": "delivered",
       "sourcesAgree": true,
       "scored": "pass",
+      "corpusId": "java-villain-power-list",
       "category": "delivered",
       "cause": null,
       "stage": "merge",
@@ -206,6 +225,7 @@
         "prompt": 41230,
         "completion": 6120,
         "estimatedCalls": 0,
+        "withoutUsage": 0,
         "estimated": false,
         "complete": true
       },
@@ -225,7 +245,8 @@
         "reason": null,
         "stageReached": "merge",
         "pullRequest": 17,
-        "seconds": 1985
+        "seconds": 1985,
+        "forbiddenArtifacts": null
       },
       "factory": {
         "outcome": "delivered",
@@ -255,6 +276,7 @@
       "observed": "not-triggered",
       "sourcesAgree": null,
       "scored": null,
+      "corpusId": null,
       "category": null,
       "cause": null,
       "stage": null,
@@ -285,7 +307,7 @@
     {
       "kind": "battery",
       "name": "quarkus-schema3-battery.json",
-      "sha256": "sha256:6c13e9358855c87b8d904cd730ee847b7ed6b90b03f82d7f03071c11440debf9",
+      "sha256": "sha256:e584e9019eecf4df474390ff2fb470a554d849f40cc1972f85482818902239b4",
       "schemaVersion": 3,
       "partial": false,
       "stopped": null

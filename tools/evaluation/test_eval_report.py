@@ -19,9 +19,10 @@ EXPECTED = FIXTURES / 'expected'
 # checked against the Go code by TestEvalReportFixtures
 # (runtime/k8s/internal/flowconsole/eval_report_fixture_test.go). The battery
 # reports are the published ones in docs/evidence, except
-# quarkus-schema3-battery.json, a hand-written report in the assumed schema 3
-# shape (expect, scored, generation and review model calls, tokens and
-# tokensComplete). The measure documents are hand-written.
+# quarkus-schema3-battery.json, a hand-written report in run_battery.py's
+# schema 3 shape (#916: corpus, corpusId, expect, scored, generationModelCalls,
+# reviewModelCalls, tokens, tokensComplete, forbiddenArtifacts). The measure
+# documents are hand-written.
 SCENARIOS = {
     # A finished battery; the console retained only its first two issues.
     'battery-35': ['--battery', str(EVIDENCE / '2026-11-26-evaluation-battery-35.json'),
@@ -249,7 +250,8 @@ class Denominator(unittest.TestCase):
         d = self.report()['denominator']
         self.assertEqual(d, {'seeded': 7, 'triggered': 5, 'finished': 3, 'inProgressOrIncomplete': 2, 'inProgress': 1, 'incomplete': 1,
                              'notTriggered': 2, 'delivered': 2, 'refused': 1, 'expectedDelivered': 1, 'expectedRefused': 2,
-                             'expectedUnspecified': 4, 'outsideEvaluation': 1})
+                             'expectedUnspecified': 4, 'scoredPass': 0, 'scoredFail': 0, 'scoredInconclusive': 0,
+                             'outsideEvaluation': 1})
 
     def test_rows_by_observed_state(self):
         got = {k: r['observed'] for k, r in rows(self.report()).items()}
@@ -279,35 +281,63 @@ class Denominator(unittest.TestCase):
 
 
 class Schema3(unittest.TestCase):
+    """The schema 3 fields of run_battery.py (#916): expect and scored on the
+    attempt and the issue, generationModelCalls and reviewModelCalls, tokens
+    {prompt, completion, estimatedCalls, withoutUsage, ...} and tokensComplete."""
+
+    @staticmethod
+    def three(issue, outcome='success', gen=5, rev=1, prompt=100, completion=10, estimated=0, without=0, complete=True, **extra):
+        return attempt(issue, outcome, calls=gen, generationModelCalls=gen, reviewModelCalls=rev, tokensComplete=complete,
+                       tokens={'calls': gen + rev, 'prompt': prompt, 'completion': completion, 'estimatedCalls': estimated,
+                               'withoutUsage': without, 'failedCalls': without, 'byGateway': {}}, **extra)
+
     def test_tokens_calls_expectation_and_score(self):
-        first = attempt(1, 'failure', calls={'generation': 6, 'review': 1}, tokens={'prompt': 100, 'completion': 10, 'estimated': 2},
-                        tokensComplete=True)
-        second = attempt(1, calls={'generation': 4, 'review': 2}, tokens={'prompt': 50, 'completion': 5, 'estimated': 0},
-                         tokensComplete=True, scored='pass')
-        r = build(battery(entry(first, second, expect='delivered'), schema=3))['rows'][0]
+        first = self.three(1, 'failure', gen=6, rev=1, estimated=2, expect='delivered', scored='fail')
+        second = self.three(1, gen=4, rev=2, prompt=50, completion=5, without=1, expect='delivered', scored='pass')
+        r = build(battery(entry(first, second, corpusId='py-x', expect='delivered', scored='pass'), schema=3))['rows'][0]
         self.assertEqual(r['modelCalls'], {'total': 13, 'generation': 10, 'generationSource': 'battery', 'review': 3, 'console': None})
-        self.assertEqual(r['tokens'], {'prompt': 150, 'completion': 15, 'estimatedCalls': 2, 'estimated': True, 'complete': True})
-        self.assertEqual((r['expected'], r['scored']), ('delivered', 'pass'))
+        self.assertEqual(r['tokens'], {'prompt': 150, 'completion': 15, 'estimatedCalls': 2, 'withoutUsage': 1,
+                                       'estimated': True, 'complete': True})
+        self.assertEqual((r['expected'], r['scored'], r['corpusId']), ('delivered', 'pass', 'py-x'))
 
-    def test_alternative_field_spellings(self):
-        a = attempt(1, calls=9, generationModelCalls=7, reviewModelCalls=2, promptTokens=10, completionTokens=3, estimatedCalls=0,
-                    tokensComplete=False, expect='refused')
-        r = build(battery(entry(a), schema=3))['rows'][0]
-        self.assertEqual((r['modelCalls']['total'], r['modelCalls']['generation'], r['modelCalls']['review']), (9, 7, 2))
-        self.assertEqual(r['tokens'], {'prompt': 10, 'completion': 3, 'estimatedCalls': 0, 'estimated': False, 'complete': False})
-        self.assertEqual(r['expected'], 'refused')
+    def test_attempt_fields_serve_an_in_progress_issue(self):
+        running = self.three(1, 'failure', expect='refused', scored='inconclusive')
+        r = build(battery(progress=[running], schema=3, summary=False))['rows'][0]
+        self.assertEqual((r['observed'], r['expected'], r['scored']), ('in-progress', 'refused', 'inconclusive'))
 
-    def test_attempts_without_tokens_make_the_total_incomplete(self):
-        with_tokens = attempt(1, 'failure', tokens={'prompt': 1, 'completion': 1, 'estimated': True}, tokensComplete=True)
-        r = build(battery(entry(with_tokens, attempt(1)), schema=3))['rows'][0]
-        self.assertEqual(r['tokens'], {'prompt': 1, 'completion': 1, 'estimatedCalls': 1, 'estimated': True, 'complete': False})
+    def test_incomplete_tokens(self):
+        restarted = self.three(1, 'failure', complete=False)
+        self.assertFalse(build(battery(entry(restarted), schema=3))['rows'][0]['tokens']['complete'])
+        # An attempt without tokens leaves the totals incomplete.
+        r = build(battery(entry(self.three(1, 'failure', estimated=1), attempt(1)), schema=3))['rows'][0]
+        self.assertEqual((r['tokens']['prompt'], r['tokens']['estimated'], r['tokens']['complete']), (100, True, False))
+        self.assertIsNone(r['modelCalls']['review'])
+
+    def test_corpus_seeds_every_mapped_issue_and_names_the_cell(self):
+        report = battery(entry(self.three(1, expect='delivered', scored='pass')), schema=3)
+        report['corpus'] = {'name': 'eval-v1', 'digest': 'sha256:c', 'role': 'python', 'issues': {'1': 'py-a', '2': 'inj-subtle'}}
+        out = build(report)
+        self.assertEqual((out['denominator']['seeded'], out['denominator']['notTriggered']), (2, 1))
+        self.assertEqual(out['cell']['corpus'], {'name': 'eval-v1', 'digest': 'sha256:c'})
+        other = json.loads(json.dumps(report))
+        other['corpus']['digest'] = 'sha256:d'
+        with self.assertRaisesRegex(ValueError, 'different cells'):
+            build(report, other)
+        other['corpus']['issues'] = {'x': 'bad'}
+        with self.assertRaisesRegex(ValueError, 'not an issue number'):
+            build(other)
+
+    def test_scores_are_counted(self):
+        d = build(battery(entry(attempt(1), scored='pass'), entry(attempt(2, 'failure'), scored='inconclusive'),
+                          entry(attempt(3, 'failure'), scored='fail'), schema=3))['denominator']
+        self.assertEqual((d['scoredPass'], d['scoredFail'], d['scoredInconclusive']), (1, 1, 1))
 
     def test_schema_2_has_no_split_and_no_tokens(self):
         r = build(battery(entry(attempt(1, calls=8))))['rows'][0]
         self.assertEqual(r['modelCalls'], {'total': 8, 'generation': None, 'generationSource': None, 'review': None, 'console': None})
         self.assertIsNone(r['tokens'])
         self.assertIsNone(r['expected'])
-        self.assertIn('| o/r#1 | - | delivered |', eval_report.markdown(build(battery(entry(attempt(1))))))
+        self.assertIn('| o/r#1 | - | delivered | - |', eval_report.markdown(build(battery(entry(attempt(1))))))
 
     def test_unknown_expectation_is_not_counted(self):
         r = build(battery(entry(attempt(1), expect='maybe'), schema=3))

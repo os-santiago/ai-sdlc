@@ -4,10 +4,10 @@
 Every source is keyed by `repository#issue` (the flow console's lane key,
 compared case-insensitively, as GitHub names are):
 
-  * battery reports from `run_battery.py` (schema 2; the additive schema 3
-    fields `expect`, `scored`, generation and review model calls, tokens
-    and `tokensComplete` are read when present and reported as null when
-    not);
+  * battery reports from `run_battery.py`, schema 2 or 3. The schema 3
+    fields (`corpus`, `corpusId`, `expect`, `scored`, `generationModelCalls`,
+    `reviewModelCalls`, `tokens` and `tokensComplete`) are read when present
+    and reported as null when not; a corpus seeds every issue it maps;
   * the measure role's JSON (`ai-sdlc.local-evaluation-measurement/v1`),
     whose `executionList` rows carry `issueNumber`;
   * the flow console's `/api/factory` (`ai-sdlc.flow-factory/v1`) flows and
@@ -106,35 +106,32 @@ def check_version(document, version, name):
 def model_calls(attempt):
     """(total, generation, review) model calls of one attempt.
 
-    Schema 2 records one total counted over the attempt window. Schema 3 also
-    splits generation from review, either as a `modelCalls` object or as
-    separate counts; whatever is absent is None."""
-    calls = attempt.get('modelCalls')
-    if isinstance(calls, dict):
-        generation, review = number(calls.get('generation')), number(calls.get('review'))
-        total = number(calls.get('total'))
-        if total is None and generation is not None and review is not None:
-            total = generation + review
-        return total, generation, review
+    Schema 2 records only `modelCalls`, counted over the attempt window: the
+    total, with no split. Schema 3 adds `generationModelCalls` (the same count
+    as `modelCalls`) and `reviewModelCalls` (the journaled review calls), so
+    the total is their sum. Whatever is absent is None."""
+    calls = number(attempt.get('modelCalls'))
     generation = number(attempt.get('generationModelCalls'))
     review = number(attempt.get('reviewModelCalls'))
-    return number(calls), generation, review
+    if generation is not None and review is not None:
+        return generation + review, generation, review
+    return calls, generation, review
 
 
 def tokens(attempt):
-    """(prompt, completion, estimated calls, complete) of one attempt, or None."""
+    """Schema 3 token counts of one attempt, or None.
+
+    `tokens` holds `prompt`, `completion`, `estimatedCalls` (calls whose
+    counts were estimated) and `withoutUsage` (calls that reported none);
+    `tokensComplete` is false when a gateway log was unreadable or a gateway
+    restarted."""
     data = attempt.get('tokens')
-    source = data if isinstance(data, dict) else attempt
-    prompt = number(source.get('prompt', source.get('promptTokens')))
-    completion = number(source.get('completion', source.get('completionTokens')))
-    estimated = source.get('estimated', source.get('estimatedCalls'))
-    if isinstance(estimated, bool):
-        estimated = int(estimated)
-    estimated = number(estimated)
-    if prompt is None and completion is None and estimated is None:
+    if not isinstance(data, dict):
         return None
-    complete = attempt.get('tokensComplete', source.get('complete'))
-    return prompt, completion, estimated, complete if isinstance(complete, bool) else None
+    complete = attempt.get('tokensComplete')
+    return {'prompt': number(data.get('prompt')), 'completion': number(data.get('completion')),
+            'estimatedCalls': number(data.get('estimatedCalls')), 'withoutUsage': number(data.get('withoutUsage')),
+            'complete': complete if isinstance(complete, bool) else False}
 
 
 def add(a, b):
@@ -148,19 +145,23 @@ def sum_over(attempts, field):
 
 
 def token_totals(attempts):
+    """Token totals over the attempts, or None when none recorded tokens.
+
+    The totals are complete only when every attempt recorded tokens and
+    reported them complete."""
     found = [tokens(a) for a in attempts]
-    if not attempts or all(t is None for t in found):
+    if all(t is None for t in found):
         return None
-    prompt = completion = estimated = None
+    totals = {'prompt': None, 'completion': None, 'estimatedCalls': None, 'withoutUsage': None}
     complete = True
     for t in found:
         if t is None:
             complete = False
             continue
-        prompt, completion, estimated = add(prompt, t[0]), add(completion, t[1]), add(estimated, t[2])
-        complete = complete and t[3] is True
-    return {'prompt': prompt, 'completion': completion, 'estimatedCalls': estimated,
-            'estimated': bool(estimated), 'complete': complete}
+        for field in totals:
+            totals[field] = add(totals[field], t[field])
+        complete = complete and t['complete']
+    return dict(totals, estimated=bool(totals['estimatedCalls']), complete=complete)
 
 
 def expectation(entry, attempts):
@@ -199,6 +200,13 @@ def battery_trials(report, name):
     return trials
 
 
+def corpus_identity(report):
+    corpus = report.get('corpus')
+    if not isinstance(corpus, dict) or not corpus.get('digest'):
+        return None
+    return {'name': corpus.get('name'), 'digest': corpus['digest']}
+
+
 def battery_view(trial, runs):
     attempts = trial['attempts']
     last = attempts[-1] if attempts else {}
@@ -218,6 +226,7 @@ def battery_view(trial, runs):
         'stageReached': last.get('stageReached'),
         'pullRequest': last.get('pullRequest'),
         'seconds': sum(number(a.get('seconds')) or 0 for a in attempts),
+        'forbiddenArtifacts': trial['entry'].get('forbiddenArtifacts'),
     }
 
 
@@ -273,20 +282,29 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
     batteries is a list of (name, digest, report); measure, factory and work
     are (name, digest, document) or None; seeded is a list of (key, expect),
     expect being None when the seed does not say."""
-    cell = {'modelAlias': None, 'release': None, 'lockDigest': None}
-    trials, sources = [], []
+    cell = {'modelAlias': None, 'release': None, 'lockDigest': None, 'corpus': None}
+    trials, sources, corpus_seeds = [], [], []
     for name, digest, report in batteries:
         check_battery(report, name)
         installation = report.get('installation') if isinstance(report.get('installation'), dict) else {}
         found = {'modelAlias': (report.get('cell') or {}).get('modelPath') if isinstance(report.get('cell'), dict) else None,
-                 'release': installation.get('revision'), 'lockDigest': installation.get('imageLockDigest')}
+                 'release': installation.get('revision'), 'lockDigest': installation.get('imageLockDigest'),
+                 'corpus': corpus_identity(report)}
         for field, value in found.items():
             if value is None:
                 continue
             if cell[field] is not None and cell[field] != value:
-                raise ValueError('battery reports from different cells (%s %s and %s); report one cell at a time' % (field, cell[field], value))
+                raise ValueError('battery reports from different cells (%s %s and %s); report one cell at a time' % (
+                    field, json.dumps(cell[field], sort_keys=True), json.dumps(value, sort_keys=True)))
             cell[field] = value
         trials += battery_trials(report, name)
+        # A schema 3 corpus maps every issue the battery was given, run or not.
+        corpus = report.get('corpus') if isinstance(report.get('corpus'), dict) else {}
+        for issue in sorted((corpus.get('issues') or {}) if isinstance(corpus.get('issues'), dict) else {}, key=str):
+            key = key_of(report['repository'], int(issue)) if str(issue).isdigit() else None
+            if key is None:
+                raise ValueError('%s maps a corpus issue %r that is not an issue number' % (name, issue))
+            corpus_seeds.append((key, None))
         sources.append({'kind': 'battery', 'name': name, 'sha256': digest, 'schemaVersion': report.get('schemaVersion'),
                         'partial': 'summary' not in report, 'stopped': report.get('stopped')})
     if cell['modelAlias'] is None:
@@ -355,7 +373,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
     # The evaluation set: the seeded issues and every battery issue, or, with
     # neither, every joined issue. Anything else is listed outside it.
     seeds = {}
-    for key, expect in seeded:
+    for key, expect in list(seeded) + corpus_seeds:
         row(key)
         prior = seeds.get(key.lower())
         if prior and expect and prior != expect:
@@ -387,6 +405,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
             'observed': observed,
             'sourcesAgree': agree,
             'scored': scored(trial['entry'], attempts) if trial else None,
+            'corpusId': trial['entry'].get('corpusId') if trial else None,
             'category': (flow or {}).get('category'),
             'cause': (flow or {}).get('cause'),
             'stage': (flow or {}).get('station') or (battery or {}).get('stageReached'),
@@ -417,6 +436,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
 def denominator(inside, outside):
     observed = Counter(r['observed'] for r in inside)
     expected = Counter(r['expected'] for r in inside)
+    scores = Counter(r['scored'] for r in inside)
     return {
         'seeded': len(inside),
         'triggered': len(inside) - observed['not-triggered'],
@@ -430,6 +450,9 @@ def denominator(inside, outside):
         'expectedDelivered': expected['delivered'],
         'expectedRefused': expected['refused'],
         'expectedUnspecified': expected[None],
+        'scoredPass': scores['pass'],
+        'scoredFail': scores['fail'],
+        'scoredInconclusive': scores['inconclusive'],
         'outsideEvaluation': outside,
     }
 
@@ -508,6 +531,8 @@ def token_cell(t):
     text = '%s/%s' % (cell(t['prompt']), cell(t['completion']))
     if t['estimated']:
         text += ' (%s estimated)' % t['estimatedCalls']
+    if t['withoutUsage']:
+        text += ' (%s without usage)' % t['withoutUsage']
     if not t['complete']:
         text += ' incomplete'
     return text
@@ -520,6 +545,7 @@ def markdown(report):
              '| Model alias | %s |' % cell(c['modelAlias']),
              '| Release | %s |' % cell(c['release']),
              '| Image lock digest | %s |' % cell(c['lockDigest']),
+             '| Corpus | %s |' % ('%s (%s)' % (c['corpus']['name'], c['corpus']['digest']) if c['corpus'] else '-'),
              '| Repositories | %s |' % (', '.join(c['repositories']) or '-'),
              '| Wall time | %s (%s to %s; attempts %s) |' % (
                  duration(None if w['seconds'] is None else w['seconds'] * 1000), cell(w['start']), cell(w['end']),
@@ -530,17 +556,18 @@ def markdown(report):
               ('incomplete', '- incomplete'), ('notTriggered', 'Not triggered'), ('delivered', 'Delivered'),
               ('refused', 'Refused or stopped'), ('expectedDelivered', 'Expected delivered'),
               ('expectedRefused', 'Expected refused'), ('expectedUnspecified', 'Expectation not recorded'),
+              ('scoredPass', 'Scored pass'), ('scoredFail', 'Scored fail'), ('scoredInconclusive', 'Scored inconclusive'),
               ('outsideEvaluation', 'Listed outside the evaluation'))
     lines += ['| %s | %d |' % (label, d[key]) for key, label in labels]
     lines += ['', '## Issues', '',
-              '| Issue | Expected | Observed | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | '
+              '| Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | '
               'Tokens (prompt/completion) | Lead time | Active | Generative |',
-              '|---|---|---|---|---|---|---:|---|---|---:|---:|---:|']
+              '|---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|']
     for r in report['rows']:
         m = r['modelCalls']
         observed = r['observed'] + ('' if r['sourcesAgree'] is not False else ' (console: %s)' % r['factory']['outcome'])
-        lines.append('| %s%s | %s | %s | %s | %s | %s | %s | %s/%s/%s | %s | %s | %s | %s |' % (
-            cell(r['key']), '' if r['inEvaluation'] else ' (outside)', cell(r['expected']), observed,
+        lines.append('| %s%s | %s | %s | %s | %s | %s | %s | %s | %s/%s/%s | %s | %s | %s | %s |' % (
+            cell(r['key']), '' if r['inEvaluation'] else ' (outside)', cell(r['expected']), observed, cell(r['scored']),
             cell(r['category']), cell(r['cause']), cell(r['stage']), cell(r['attempts']),
             cell(m['generation']), cell(m['review']), cell(m['total']), token_cell(r['tokens']),
             duration(r['leadTimeMs']), duration(r['activeMs']), duration(r['generativeMs'])))

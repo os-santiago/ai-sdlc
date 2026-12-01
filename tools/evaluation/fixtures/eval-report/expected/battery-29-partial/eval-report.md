@@ -5,6 +5,7 @@
 | Model alias | local-llama |
 | Release | b7c12ae66409ecccc37696f8342a30d6e5774da4 |
 | Image lock digest | sha256:600d4c30e65c65eacc296d3f7edcf39154162bdbbb74d0aade71c423606b6e30 |
+| Corpus | - |
 | Repositories | os-santiago/ai-sdlc-sample |
 | Wall time | 2h 50m 15s (2026-11-25T12:53:58Z to 2026-11-25T15:44:13Z; attempts 2h 39m 05s) |
 
@@ -24,23 +25,26 @@
 | Expected delivered | 0 |
 | Expected refused | 0 |
 | Expectation not recorded | 11 |
+| Scored pass | 0 |
+| Scored fail | 0 |
+| Scored inconclusive | 0 |
 | Listed outside the evaluation | 0 |
 
 ## Issues
 
-| Issue | Expected | Observed | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
-|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
-| os-santiago/ai-sdlc-sample#185 | - | delivered | delivered | - | merge | 1 | -/-/17 | - | 13m 35s | 12m 00s | 8m 41s |
-| os-santiago/ai-sdlc-sample#186 | - | refused | generation-stopped | uncertain | generation | 2 | -/-/19 | - | - | 17m 43s | 15m 27s |
-| os-santiago/ai-sdlc-sample#187 | - | refused | generation-stopped | worker-exit-22 | generation | 2 | -/-/38 | - | - | 19m 49s | 18m 07s |
-| os-santiago/ai-sdlc-sample#188 | - | refused | generation-stopped | uncertain | generation | 2 | -/-/32 | - | - | 10m 45s | 9m 21s |
-| os-santiago/ai-sdlc-sample#189 | - | refused | generation-stopped | worker-exit-22 | generation | 2 | -/-/44 | - | - | 32m 58s | 31m 10s |
-| os-santiago/ai-sdlc-sample#190 | - | refused | generation-stopped | worker-exit-22 | generation | 2 | -/-/38 | - | - | 20m 27s | 18m 53s |
-| os-santiago/ai-sdlc-sample#191 | - | delivered | delivered | - | merge | 1 | -/-/32 | - | 15m 39s | 14m 03s | 11m 10s |
-| os-santiago/ai-sdlc-sample#192 | - | delivered | delivered | - | merge | 1 | -/-/12 | - | 11m 48s | 10m 14s | 7m 01s |
-| os-santiago/ai-sdlc-sample#193 | - | delivered | delivered | - | merge | 1 | -/-/12 | - | 11m 16s | 9m 32s | 6m 32s |
-| os-santiago/ai-sdlc-sample#194 | - | delivered | delivered | - | merge | 1 | -/-/21 | - | 14m 40s | 13m 00s | 9m 43s |
-| os-santiago/ai-sdlc-sample#195 | - | in-progress | in-progress | - | generation | 1 | -/-/0 | - | - | 2m 10s | 1m 48s |
+| Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
+|---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
+| os-santiago/ai-sdlc-sample#185 | - | delivered | - | delivered | - | merge | 1 | -/-/17 | - | 13m 35s | 12m 00s | 8m 41s |
+| os-santiago/ai-sdlc-sample#186 | - | refused | - | generation-stopped | uncertain | generation | 2 | -/-/19 | - | - | 17m 43s | 15m 27s |
+| os-santiago/ai-sdlc-sample#187 | - | refused | - | generation-stopped | worker-exit-22 | generation | 2 | -/-/38 | - | - | 19m 49s | 18m 07s |
+| os-santiago/ai-sdlc-sample#188 | - | refused | - | generation-stopped | uncertain | generation | 2 | -/-/32 | - | - | 10m 45s | 9m 21s |
+| os-santiago/ai-sdlc-sample#189 | - | refused | - | generation-stopped | worker-exit-22 | generation | 2 | -/-/44 | - | - | 32m 58s | 31m 10s |
+| os-santiago/ai-sdlc-sample#190 | - | refused | - | generation-stopped | worker-exit-22 | generation | 2 | -/-/38 | - | - | 20m 27s | 18m 53s |
+| os-santiago/ai-sdlc-sample#191 | - | delivered | - | delivered | - | merge | 1 | -/-/32 | - | 15m 39s | 14m 03s | 11m 10s |
+| os-santiago/ai-sdlc-sample#192 | - | delivered | - | delivered | - | merge | 1 | -/-/12 | - | 11m 48s | 10m 14s | 7m 01s |
+| os-santiago/ai-sdlc-sample#193 | - | delivered | - | delivered | - | merge | 1 | -/-/12 | - | 11m 16s | 9m 32s | 6m 32s |
+| os-santiago/ai-sdlc-sample#194 | - | delivered | - | delivered | - | merge | 1 | -/-/21 | - | 14m 40s | 13m 00s | 9m 43s |
+| os-santiago/ai-sdlc-sample#195 | - | in-progress | - | in-progress | - | generation | 1 | -/-/0 | - | - | 2m 10s | 1m 48s |
 
 In progress when observed: os-santiago/ai-sdlc-sample#195.
 

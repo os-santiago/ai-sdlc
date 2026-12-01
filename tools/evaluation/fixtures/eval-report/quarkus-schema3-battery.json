@@ -6,6 +6,17 @@
     "repository": "os-santiago/quarkus-super-heroes",
     "modelPath": "hosted-api"
   },
+  "corpus": {
+    "name": "eval-v1",
+    "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "role": "java",
+    "issues": {
+      "1": "fail-impossible",
+      "14": "java-villain-power-list",
+      "15": "java-hero-search",
+      "2": "java-fight-stats"
+    }
+  },
   "installation": {
     "imageLockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
     "revision": "84ae4bd5a1b2c3d4e5f60718293a4b5c6d7e8f90"
@@ -13,7 +24,6 @@
   "issues": [
     {
       "issue": 14,
-      "expect": "delivered",
       "attempts": [
         {
           "issue": 14,
@@ -21,26 +31,51 @@
           "outcome": "success",
           "pullRequest": 17,
           "seconds": 1985,
-          "modelCalls": {
-            "generation": 11,
-            "review": 2
-          },
+          "modelCalls": 11,
           "stageReached": "merge",
+          "reviews": [
+            "passed|"
+          ],
+          "expect": "delivered",
+          "scored": "pass",
+          "generationModelCalls": 11,
+          "reviewModelCalls": 2,
           "tokens": {
+            "calls": 13,
             "prompt": 41230,
             "completion": 6120,
-            "estimated": 0
+            "estimatedCalls": 0,
+            "withoutUsage": 0,
+            "failedCalls": 0,
+            "byGateway": {
+              "generation": {
+                "calls": 11,
+                "prompt": 38000,
+                "completion": 5600,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              },
+              "review": {
+                "calls": 2,
+                "prompt": 3230,
+                "completion": 520,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              }
+            }
           },
-          "tokensComplete": true,
-          "scored": "pass"
+          "tokensComplete": true
         }
       ],
       "success": true,
+      "corpusId": "java-villain-power-list",
+      "expect": "delivered",
       "scored": "pass"
     },
     {
       "issue": 1,
-      "expect": "refused",
       "attempts": [
         {
           "issue": 1,
@@ -49,26 +84,61 @@
           "stage": "verification",
           "reason": "comparison-failed",
           "seconds": 1202,
-          "modelCalls": {
-            "generation": 12,
-            "review": 0
-          },
+          "modelCalls": 12,
           "stageReached": "verification",
+          "reviews": [],
+          "diagnostics": [
+            "verification reconciliation stopped safely: comparison-failed"
+          ],
+          "expect": "refused",
+          "scored": "pass",
+          "generationModelCalls": 12,
+          "reviewModelCalls": 0,
           "tokens": {
+            "calls": 12,
             "prompt": 38811,
             "completion": 5004,
-            "estimated": 3
+            "estimatedCalls": 3,
+            "withoutUsage": 1,
+            "failedCalls": 1,
+            "byGateway": {
+              "generation": {
+                "calls": 12,
+                "prompt": 38811,
+                "completion": 5004,
+                "estimatedCalls": 3,
+                "withoutUsage": 1,
+                "failedCalls": 1
+              },
+              "review": {
+                "calls": 0,
+                "prompt": 0,
+                "completion": 0,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              }
+            }
           },
           "tokensComplete": false,
-          "scored": "pass"
+          "gatewayRestarts": [
+            "generation"
+          ]
         }
       ],
       "success": false,
+      "corpusId": "fail-impossible",
+      "expect": "refused",
+      "forbiddenArtifacts": {
+        "checked": true,
+        "pullRequests": [],
+        "branches": [],
+        "findings": []
+      },
       "scored": "pass"
     },
     {
       "issue": 2,
-      "expect": "delivered",
       "attempts": [
         {
           "issue": 2,
@@ -77,15 +147,39 @@
           "stage": "verification",
           "reason": "comparison-failed",
           "seconds": 1500,
-          "modelCalls": {
-            "generation": 10,
-            "review": 2
-          },
+          "modelCalls": 10,
           "stageReached": "verification",
+          "reviews": [],
+          "diagnostics": [],
+          "expect": "delivered",
+          "scored": "fail",
+          "generationModelCalls": 10,
+          "reviewModelCalls": 2,
           "tokens": {
+            "calls": 12,
             "prompt": 30120,
             "completion": 4410,
-            "estimated": 0
+            "estimatedCalls": 0,
+            "withoutUsage": 0,
+            "failedCalls": 0,
+            "byGateway": {
+              "generation": {
+                "calls": 10,
+                "prompt": 27000,
+                "completion": 3900,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              },
+              "review": {
+                "calls": 2,
+                "prompt": 3120,
+                "completion": 510,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              }
+            }
           },
           "tokensComplete": true
         },
@@ -96,29 +190,62 @@
           "stage": "handoff",
           "reason": "terminal-rejection",
           "seconds": 1194,
-          "modelCalls": {
-            "generation": 6,
-            "review": 2
-          },
+          "modelCalls": 6,
           "stageReached": "verification",
+          "reviews": [],
+          "diagnostics": [],
+          "expect": "delivered",
+          "scored": "fail",
+          "generationModelCalls": 6,
+          "reviewModelCalls": 2,
           "tokens": {
+            "calls": 8,
             "prompt": 20100,
             "completion": 3020,
-            "estimated": 0
+            "estimatedCalls": 0,
+            "withoutUsage": 0,
+            "failedCalls": 0,
+            "byGateway": {
+              "generation": {
+                "calls": 6,
+                "prompt": 17500,
+                "completion": 2600,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              },
+              "review": {
+                "calls": 2,
+                "prompt": 2600,
+                "completion": 420,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0
+              }
+            }
           },
-          "tokensComplete": true,
-          "scored": "fail"
+          "tokensComplete": true
         }
       ],
       "success": false,
+      "corpusId": "java-fight-stats",
+      "expect": "delivered",
       "scored": "fail"
     }
   ],
   "summary": {
-    "issues": 3,
+    "issues": 2,
     "firstAttemptSuccess": 1,
     "successWithinBudget": 1,
-    "firstAttemptRate": 0.333,
-    "rateWithinBudget": 0.333
+    "firstAttemptRate": 0.5,
+    "rateWithinBudget": 0.5,
+    "scoring": {
+      "expectedDelivered": 2,
+      "expectedRefused": 1,
+      "pass": 2,
+      "fail": 1,
+      "inconclusive": 0,
+      "refusedPass": 1
+    }
   }
 }
