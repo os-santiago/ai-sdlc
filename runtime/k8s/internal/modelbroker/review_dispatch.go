@@ -308,15 +308,14 @@ func reviewReaskPayload(sent []byte) ([]byte, error) {
 // firstAnswerApproves reports whether a refused answer may be followed by a
 // re-asked approval: its last non-empty line outside fence lines must be
 // unambiguously an approval verdict (case, Markdown emphasis, quoting and
-// surrounding fences aside), the text may contain no strikethrough (~~)
-// anywhere, at most one verdict-like line and no non-ASCII letter on it
-// (verdictLike), and nothing in it may lean the other way. Only the negative
-// wording scan skips the body of a properly fenced code block without a
-// verdict-like line (proseOutsideCodeFences), so quoted code such as
-// @Blocking or reject() does not count as the reviewer's opinion. A tool
-// proposal, an answer that ends with anything else (a retraction included)
-// and every ambiguous answer do not qualify: their re-ask may only request
-// changes.
+// surrounding fences aside), the text may contain no
+// strikethrough (~~) anywhere, at most one verdict line and no non-ASCII
+// letter on it (verdictLine), and nothing in it may lean the other way. Only
+// the negative wording scan skips the body of a properly fenced code block
+// (proseOutsideCodeFences), so quoted code such as @Blocking or reject() does
+// not count as the reviewer's opinion. A tool proposal, an answer that ends
+// with anything else (a retraction included) and every ambiguous answer do
+// not qualify: their re-ask may only request changes.
 func firstAnswerApproves(raw []byte) bool {
 	var answer struct {
 		Choices []struct {
@@ -341,52 +340,112 @@ func firstAnswerApproves(raw []byte) bool {
 	if len(lines) != len(originals) {
 		return false
 	}
+	fenced := fencedLines(lines)
 	verdicts := 0
 	for i, line := range lines {
-		if !verdictLike(line) {
+		if !verdictLine(line, fenced[i]) {
 			continue
 		}
 		if verdicts++; verdicts > 1 || hasNonASCIILetter(originals[i]) {
 			return false
 		}
 	}
-	if negativeVerdict.MatchString(proseOutsideCodeFences(lines)) {
+	if negativeVerdict.MatchString(proseOutsideCodeFences(lines, fenced)) {
 		return false
 	}
-	last := ""
-	for _, line := range lines {
+	last := -1
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
 			continue
 		}
-		last = trimmed
+		last = i
 	}
-	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_>#|"))
+	// The approval line is always a verdict line, so the loop above has
+	// already refused a non-ASCII letter on it.
+	return last >= 0 && approvalLine.MatchString(strings.Trim(strings.TrimSpace(lines[last]), " \t\r`*_>#|"))
 }
 
-// verdictLike reports whether a lower-cased line names a verdict: it contains
-// "verdict" where any letter may be replaced by a non-ASCII letter (a
-// homoglyph such as Cyrillic е, or a full-width letter), ignoring invisible
-// format characters and combining marks in between.
-func verdictLike(line string) bool {
-	runes := make([]rune, 0, len(line))
-	for _, r := range line {
-		if !unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me) {
-			runes = append(runes, r)
-		}
+// verdictLine reports whether a lower-cased line is a verdict for the
+// one-verdict rule. Outside a fenced code block every line that mentions a
+// verdict (verdictMention) counts, except a bare heading or label such as
+// "## Verdict" or "**Verdict**". Inside one, only a verdict statement counts:
+// the line, decoration aside, starts with the word and a value
+// (fencedVerdictValue), as in "VERDICT: approve", so code such as
+// "verdict := check()" does not.
+func verdictLine(line string, fenced bool) bool {
+	if !verdictMention(line) {
+		return false
 	}
-	const word = "verdict"
-	for i := 0; i+len(word) <= len(runes); i++ {
-		match := true
-		for j := 0; j < len(word) && match; j++ {
-			r := runes[i+j]
-			match = r == rune(word[j]) || (r > unicode.MaxASCII && unicode.IsLetter(r))
-		}
-		if match {
+	stripped := strings.Trim(line, " \t\r#*_>`|")
+	if stripped == "verdict" {
+		return false
+	}
+	if !fenced {
+		return true
+	}
+	runes := verdictRunes(stripped)
+	if !verdictAt(runes, 0) {
+		return false
+	}
+	return fencedVerdictValue.MatchString(string(runes[len(verdictWord):]))
+}
+
+// fencedVerdictValue is what follows the word in a fenced verdict statement:
+// a colon (not ":="), or "=" and a single bare word, as in "VERDICT = approve",
+// but not an assignment such as "verdict = check(x);" or "verdict == x".
+var fencedVerdictValue = regexp.MustCompile("^[\\s*_`]*(:([^=]|$)|=[\\s*_`]*[a-z_\\-]+[\\s*_`.]*$)")
+
+const verdictWord = "verdict"
+
+// verdictMention reports whether a lower-cased line names a verdict: it
+// contains "verdict" where up to three letters may be non-ASCII letters (a
+// homoglyph such as Cyrillic е), full-width letters count as their ASCII
+// forms, and invisible format characters and combining marks in between are
+// ignored. At least four ASCII letters are required, so prose in another
+// script is not a verdict.
+func verdictMention(line string) bool {
+	runes := verdictRunes(line)
+	for i := 0; i+len(verdictWord) <= len(runes); i++ {
+		if verdictAt(runes, i) {
 			return true
 		}
 	}
 	return false
+}
+
+// verdictRunes drops invisible format characters and combining marks and
+// maps full-width ASCII forms to ASCII, lower-cased.
+func verdictRunes(line string) []rune {
+	runes := make([]rune, 0, len(line))
+	for _, r := range line {
+		if unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me) {
+			continue
+		}
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r = unicode.ToLower(r - 0xFEE0)
+		}
+		runes = append(runes, r)
+	}
+	return runes
+}
+
+func verdictAt(runes []rune, i int) bool {
+	if i+len(verdictWord) > len(runes) {
+		return false
+	}
+	wild := 0
+	for j := 0; j < len(verdictWord); j++ {
+		r := runes[i+j]
+		if r == rune(verdictWord[j]) {
+			continue
+		}
+		if r <= unicode.MaxASCII || !unicode.IsLetter(r) {
+			return false
+		}
+		wild++
+	}
+	return wild <= 3
 }
 
 func hasNonASCIILetter(line string) bool {
@@ -398,52 +457,61 @@ func hasNonASCIILetter(line string) bool {
 	return false
 }
 
-// proseOutsideCodeFences returns the lines with the body of every properly
-// fenced code block removed, for the negative wording scan only. A proper
-// block opens with a line of at most three spaces of indentation and three or
-// more backticks, followed by an info string without backticks, and closes
-// with a line of at most three spaces and at least as many backticks and
-// nothing else. Fence lines themselves, an unclosed block and an indented or
-// quoted fence are kept, and when any block holds a verdict-like line nothing
-// is skipped: the scan stays strict wherever the code is not unambiguously
-// quoted code apart from the verdict.
-func proseOutsideCodeFences(lines []string) string {
-	kept := make([]string, 0, len(lines))
+// fencedLines marks the body lines of every properly fenced code block: an
+// opening line with no indentation and three or more backticks, followed by
+// an info string without backticks, and a closing line with at most three
+// spaces of indentation and at least as many backticks and nothing else. An
+// indented opener is never a fence here (inside a list item CommonMark would
+// end the block with the item), nor is a quoted one; an unclosed block marks
+// nothing. Fence lines themselves are not marked.
+func fencedLines(lines []string) []bool {
+	fenced := make([]bool, len(lines))
 	for i := 0; i < len(lines); i++ {
-		kept = append(kept, lines[i])
 		ticks, ok := codeFence(lines[i], false)
 		if !ok {
 			continue
 		}
-		end, verdict := -1, false
+		end := -1
 		for j := i + 1; j < len(lines); j++ {
 			if closing, ok := codeFence(lines[j], true); ok && closing >= ticks {
 				end = j
 				break
 			}
-			verdict = verdict || verdictLike(lines[j])
 		}
 		if end < 0 {
-			// Unclosed: everything after the fence is scanned.
-			return strings.Join(append(kept, lines[i+1:]...), "\n")
+			break
 		}
-		if verdict {
-			// A fenced verdict: no block is skipped, so negative code in
-			// another block still counts.
+		for j := i + 1; j < end; j++ {
+			fenced[j] = true
+		}
+		i = end
+	}
+	return fenced
+}
+
+// proseOutsideCodeFences returns the lines without the fenced code block
+// bodies (fencedLines), for the negative wording scan only. When a fenced
+// body mentions a verdict nothing is skipped, so a fenced verdict never hides
+// negative code in another block.
+func proseOutsideCodeFences(lines []string, fenced []bool) string {
+	kept := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if !fenced[i] {
+			kept = append(kept, line)
+		} else if verdictMention(line) {
 			return strings.Join(lines, "\n")
 		}
-		kept = append(kept, lines[end])
-		i = end
 	}
 	return strings.Join(kept, "\n")
 }
 
 // codeFence reports whether line is a backtick code fence and its backtick
-// count. A closing fence carries nothing after its backticks; an opening
-// fence's info string may not contain a backtick.
+// count. An opening fence has no indentation and an info string without a
+// backtick; a closing fence has at most three spaces of indentation and
+// nothing after its backticks.
 func codeFence(line string, closing bool) (int, bool) {
 	indent := len(line) - len(strings.TrimLeft(line, " "))
-	if indent > 3 {
+	if indent > 3 || (!closing && indent > 0) {
 		return 0, false
 	}
 	rest := line[indent:]
@@ -462,8 +530,9 @@ var (
 	// negativeVerdict is any wording that leans away from approval:
 	// request(ed) change(s) with any separator, changes requested, changes
 	// (are) required, reject, deny/denied, block, not approve(d) and its
-	// contractions (don't, can't, won't approve), and must (be) fix(ed).
-	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?required|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix`)
+	// contractions (don't, can't, won't approve), must (be) fix(ed), need(s)
+	// to be fixed, and do not / don't merge.
+	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?required|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix|needs?[\s_\-/]+to[\s_\-/]+be[\s_\-/]+fixed|do[\s_\-/]*not[\s_\-/]*merge|don['’]t[\s_\-/]*merge`)
 	// approvalLine is a verdict line whose value is approve, with optional
 	// emphasis around the value and a trailing period.
 	approvalLine = regexp.MustCompile(`^verdict[\s*_]*[:=][\s*_` + "`" + `]*approved?[\s*_` + "`" + `.]*$`)
