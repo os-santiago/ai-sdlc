@@ -482,7 +482,8 @@ only. The tool surface is therefore decided at the mailbox:
   A worker built with another `--build-arg SCC_ENGINE_PIN` is outside it:
   `make containers` warns about such a pin, and
   `TestCheckResponseToolsMirrorsThePinnedSCC` fails on a literal pin
-  committed anywhere in the repository that differs from the mirrored
+  committed in the repository's text files (outside `.git`, `vendor` and
+  `node_modules`, and up to 4 MiB each) that differs from the mirrored
   revision, in the forms it recognizes: a Containerfile `ARG`, a
   `--build-arg`, a make or shell assignment, or a YAML/JSON key with the
   value on the same line or after a YAML block scalar indicator. A pin
