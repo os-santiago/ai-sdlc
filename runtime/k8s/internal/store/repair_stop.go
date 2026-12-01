@@ -12,8 +12,10 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 )
 
-// NextRejectedStop also covers a forwarded repair whose original deadline
-// expired before the child reached its inbox. No execution is manufactured.
+// NextRejectedStop also covers a forwarded repair whose child can no longer
+// reach its inbox: its derived window ended without an execution request, or
+// no child was derived before the original request's expiry (the derivation
+// deadline). No execution is manufactured.
 func (db *DB) NextRejectedStop(ctx context.Context) (review, reason, child string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -24,7 +26,7 @@ func (db *DB) NextRejectedStop(ctx context.Context) (review, reason, child strin
  FROM review_repair_handoffs h JOIN model_budgets b ON b.work_item_uuid=h.work_item_uuid
  LEFT JOIN execution_repairs r ON r.work_item_uuid=h.work_item_uuid
  WHERE NOT EXISTS(SELECT 1 FROM review_repair_stops s WHERE s.review_id=h.review_id)
- AND (h.outcome<>'forwarded' OR (b.expires_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
+ AND (h.outcome<>'forwarded' OR (`+repairUnreachable+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
  ORDER BY h.created_at,h.review_id LIMIT 1`).Scan(&review, &reason, &child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil
@@ -37,6 +39,13 @@ func (db *DB) NextRejectedStop(ctx context.Context) (review, reason, child strin
 	}
 	return
 }
+
+// repairUnreachable is true, for the work item of model budget b and its
+// repair lineage r (absent before derivation), once no child execution
+// request can be inserted any more: the child's own window ended, or, without
+// a child, the original attempt's request expired (no derivation verifies
+// after it). It is a constant SQL fragment; no input enters it.
+const repairUnreachable = `COALESCE(r.expires_at,(SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=b.work_item_uuid AND o.attempt=1))<=clock_timestamp()`
 
 func RecordRejectedStop(ctx context.Context, tx *sql.Tx, s repair.Stop, raw []byte) error {
 	if AssertComponent(ctx, tx, "verifier") != nil || !repair.TerminalReason(s.Reason) {
@@ -56,7 +65,7 @@ func RecordRejectedStop(ctx context.Context, tx *sql.Tx, s repair.Stop, raw []by
 			return ErrExecution
 		}
 		var eligible bool
-		if tx.QueryRowContext(ctx, `SELECT b.expires_at<=clock_timestamp() AND COALESCE(r.child_request_id,'')=$2
+		if tx.QueryRowContext(ctx, `SELECT `+repairUnreachable+` AND COALESCE(r.child_request_id,'')=$2
  AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)
  FROM model_budgets b LEFT JOIN execution_repairs r ON r.work_item_uuid=b.work_item_uuid WHERE b.work_item_uuid=$1`, s.WorkItemID, s.UnstartedChildID).Scan(&eligible) != nil || !eligible {
 			return ErrExecution

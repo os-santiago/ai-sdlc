@@ -50,6 +50,13 @@ func feedbackReference(f store.ReviewFeedbackRecord, sourceTree string) repair.R
 		FeedbackSHA256: f.Digest, BehaviorSHA256: d.BehaviorSHA256, ParentTreeSHA256: d.CandidateTreeSHA256, OriginalTreeSHA256: sourceTree}
 }
 
+// enoughCalls reports whether the parent's unused calls leave a repair room
+// to finish (executor.MinRepairCalls): with CI tools, an edit, one tool run and
+// the final answer. A smaller remainder is exhaustion, not a doomed child.
+func enoughCalls(profile executor.Profile, a store.RepairAllowance) bool {
+	return a.Limits.Calls >= executor.MinRepairCalls(profile)
+}
+
 // Effect is reachable only through the signed orchestrator inbox. It validates
 // the original signed generation and verification, then locks unused capacity.
 func Effect(load Loader) delivery.Effect {
@@ -110,18 +117,24 @@ func Effect(load Loader) delivery.Effect {
 			return nil, e
 		}
 		model, _ := json.Marshal(in.Runtime.Model)
-		if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit {
+		if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
+			!enoughCalls(in.Runtime.Profile, allowance) {
 			return nil, repair.ErrRepair
 		}
-		allowance.ExpiresAt = time.UnixMilli(min(allowance.ExpiresAt.UnixMilli(), c.ExpiresAt))
 		snapshot, e := execution.RepairSnapshot(ctx, tx, in.Policy, in.Intake, original)
 		if e != nil || snapshot.Revision != verified.IssueRevision {
 			return nil, repair.ErrRepair
 		}
+		// The child runs in its own window (execution.RepairExpiry), with the
+		// parent's unused calls and bytes: the parent's window was sized for
+		// its own generation and is mostly spent by then. Deriving still
+		// requires the original, its verification and this signed command to
+		// be valid now and after every wait below.
 		child := original
 		child.Attempt = 2
 		child.Repair = &c.Reference
-		child.ExpiresAt = allowance.ExpiresAt.UnixMilli()
+		child.ExpiresAt = execution.RepairExpiry(time.Now(), in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256))
+		allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 		payload, _ := json.Marshal(child)
 		if e = store.InsertRepairReservation(ctx, tx, c.WorkItemID, c.Reference.ParentReviewID, original.ID(), parent.Record.AllocationID, child.ID(), store.NewID(), authority.Digest(raw), payload, allowance); e != nil {
 			return nil, e

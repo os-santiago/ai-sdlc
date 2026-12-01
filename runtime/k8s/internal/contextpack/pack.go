@@ -7,11 +7,15 @@
 // name it contains is only compared, as a string, against the paths of the
 // verified bundle, and only files the reviewed publication scope allows, that
 // the generator's own deny rules would let it read, and that are UTF-8 text
-// are eligible. No model output chooses files; for a repair, file contents
-// can be the previous candidate's, written by a model, and the prompt fences
-// them as untrusted data. The same issue and bundle always
-// give the same pack, so it is bound by the digest of the assignment that
-// carries it.
+// are eligible. No output of the generation that receives the pack chooses
+// files. A repair generation's pack (BuildFocused) starts from its Focus:
+// recorded, authenticated facts the controller already holds (the paths its
+// review items name, the names in its recorded review feedback, and the paths
+// its parent candidate changed), compared against bundle paths by the same
+// rules. For a repair, file contents can be the previous candidate's, written
+// by a model, and the prompt fences them as untrusted data. The same inputs
+// and bundle always give the same pack, so it is bound by the digest of the
+// assignment that carries it.
 package contextpack
 
 import (
@@ -59,7 +63,19 @@ const (
 	ReasonNamed  = "named"  // the issue names its path or file name
 	ReasonSymbol = "symbol" // the issue names a class, type or function it declares
 	ReasonTest   = "test"   // a test next to, or named after, a selected file
+	// A repair generation's Focus (BuildFocused) only.
+	ReasonFeedback = "feedback" // its review items or review feedback name the file
+	ReasonChanged  = "changed"  // its parent candidate changed the file
 )
+
+// validReason reports a reason a pack may carry.
+func validReason(reason string) bool {
+	switch reason {
+	case ReasonNamed, ReasonSymbol, ReasonTest, ReasonFeedback, ReasonChanged:
+		return true
+	}
+	return false
+}
 
 // Pack is the bounded repository context. Files come first in priority order;
 // Modules lists the modules of the selected files with their test files.
@@ -107,7 +123,7 @@ func (p Pack) Valid() error {
 	}
 	seen := map[string]bool{}
 	for _, f := range p.Files {
-		if !workspacebundle.ValidPath(f.Path) || seen[f.Path] || (f.Reason != ReasonNamed && f.Reason != ReasonSymbol && f.Reason != ReasonTest) ||
+		if !workspacebundle.ValidPath(f.Path) || seen[f.Path] || !validReason(f.Reason) ||
 			len(f.Content) > MaxExcerptBytes || f.Bytes < len(f.Content) || f.Bytes > workspacebundle.MaxFileBytes ||
 			!utf8.ValidString(f.Content) || f.Truncated != (len(f.Content) < f.Bytes) {
 			return ErrInvalid
@@ -133,19 +149,41 @@ func (p Pack) Valid() error {
 	return nil
 }
 
+// Focus is what a repair generation's pack starts from, before the issue's
+// names. Every entry is compared with bundle paths only; none is opened.
+type Focus struct {
+	// Paths are exact repository paths that review items name.
+	Paths []string
+	// Text is recorded review feedback; its names are matched like issue text.
+	Text string
+	// Changed are the paths the parent candidate changed, in delta order.
+	Changed []string
+}
+
+func (f Focus) empty() bool { return len(f.Paths) == 0 && f.Text == "" && len(f.Changed) == 0 }
+
 // Build selects the pack for an issue from the verified bundle, within the
 // scope of the reviewed manifest. It returns nil when nothing matches, and
 // ctx's error when ctx ends first. Its work is bounded by the bundle's own
 // bounds: indexes are built once, and every name is looked up in them.
 func Build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
-	p := build(ctx, issue, bundle, m)
+	return BuildFocused(ctx, issue, Focus{}, bundle, m)
+}
+
+// BuildFocused is Build for a repair generation: the files its focus names
+// come first (the paths its review items name, then the files its review
+// feedback names, then the files its parent changed), followed by the issue's
+// names and the nearby tests of every selected file, within the same bounds.
+// An empty focus gives exactly Build's pack.
+func BuildFocused(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
+	p := build(ctx, issue, focus, bundle, m)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return p, nil
 }
 
-func build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
+func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
 	s := newSelector(ctx, bundle, m)
 	text := issue.Title + "\n" + issue.Body + "\n" + strings.Join(issue.AcceptanceCriteria, "\n")
 	paths, idents, modules := names(text)
@@ -159,6 +197,9 @@ func build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m pr
 		chosen[file] = true
 		picked = append(picked, pick{file, reason})
 		return true
+	}
+	if !focus.empty() {
+		s.focus(focus, add)
 	}
 	for _, name := range paths {
 		for _, file := range s.byPath(name) {
@@ -213,6 +254,47 @@ func build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m pr
 }
 
 type pick struct{ path, reason string }
+
+// maxFocusEntries bounds the focus paths considered, as maxTokens bounds the
+// issue's words.
+const maxFocusEntries = 256
+
+// focus adds a repair's focus files: the exact eligible paths its review items
+// name, the files and symbols its feedback text names (as issue text does),
+// then the eligible files its parent changed. A path the bundle does not hold
+// (a deleted file) or that is not eligible adds nothing.
+func (s *selector) focus(f Focus, add func(file, reason string) bool) {
+	exact := func(list []string, reason string) {
+		for _, file := range list[:min(len(list), maxFocusEntries)] {
+			if _, ok := s.files[file]; ok {
+				add(file, reason)
+			}
+		}
+	}
+	exact(f.Paths, ReasonFeedback)
+	if f.Text != "" {
+		paths, idents, _ := names(f.Text)
+		for _, name := range paths {
+			for _, file := range s.byPath(name) {
+				add(file, ReasonFeedback)
+			}
+		}
+		var unmatched []string
+		for _, name := range idents {
+			files := s.byStem(name)
+			for _, file := range files {
+				add(file, ReasonFeedback)
+			}
+			if len(files) == 0 && isMethodName(name) {
+				unmatched = append(unmatched, name)
+			}
+		}
+		for _, file := range s.bySymbol(unmatched) {
+			add(file, ReasonFeedback)
+		}
+	}
+	exact(f.Changed, ReasonChanged)
+}
 
 type selector struct {
 	ctx      context.Context

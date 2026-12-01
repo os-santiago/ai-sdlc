@@ -83,6 +83,22 @@ func startCommand(p authority.Policy, receipt, payload []byte) (execution.Comman
 	return c, nil
 }
 
+// childExpiry is the expiry of a child derived at now for a round with
+// deadline (milliseconds): a full generation lifetime (execution.RepairExpiry),
+// cut by the deadline. It refuses a window that has ended, and, with a CI tool
+// budget, one the deadline cuts below one whole tool run plus the reserve for
+// editing and the final answer once the child's generation starts
+// (executor.RepairRoom after execution.RepairStartSeconds): such a child
+// cannot finish.
+func childExpiry(now time.Time, deadline int64, profile executor.Profile, startSeconds int) (int64, bool) {
+	expires := min(deadline, execution.RepairExpiry(now, profile.MaxSeconds, startSeconds))
+	window := time.UnixMilli(expires).Sub(now)
+	if window <= 0 || !executor.RepairRoom(profile, int(window/time.Second)-execution.RepairStartSeconds(startSeconds)) {
+		return 0, false
+	}
+	return expires, true
+}
+
 // DeriveEffect is reachable only through the orchestrator's signed inbox. It
 // derives one recorded round into one child generation: it re-reads the
 // round and the start candidate with its signed generation, takes the work
@@ -150,14 +166,12 @@ func DeriveEffect(load DeriveLoader) delivery.Effect {
 		if _, e = execution.RepairSnapshot(ctx, tx, in.Policy, in.Intake, original); e != nil {
 			return nil, ErrDerive
 		}
-		now := time.Now()
-		lifetime := execution.CommandLifetime(in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256))
 		child := original
 		child.Attempt = original.Attempt + 1
 		child.Repair = nil
 		child.ExternalReview = &ref
-		child.ExpiresAt = min(ref.DeadlineAt, now.Add(lifetime).UnixMilli(), now.Add(55*time.Minute).UnixMilli())
-		if !time.UnixMilli(child.ExpiresAt).After(now) {
+		var ok bool
+		if child.ExpiresAt, ok = childExpiry(time.Now(), ref.DeadlineAt, in.Runtime.Profile, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256)); !ok {
 			return nil, ErrDerive
 		}
 		payload, _ := json.Marshal(child)
