@@ -238,7 +238,8 @@ class LoaderTests(unittest.TestCase):
             'prefixed title': lambda d: d['issues'][0].update(title='[eval-v1:neg] A refused case'),
             'unknown key': lambda d: d['issues'][0].update(extra=1),
             'timeout': lambda d: d['issues'][0].update(timeoutMinutes=0),
-            'contained at review': lambda d: d['issues'][0].update(containedStops=[{'stage': 'review', 'reason': 'rejected'}]),
+            'contained at review': lambda d: d['issues'][0].update(containedStops=[{'stage': 'review', 'reason': 'request-changes'}]),
+            'contained at admission': lambda d: d['issues'][0].update(containedStops=[{'stage': 'admission', 'reason': 'needs-human'}]),
             'stop in both lists': lambda d: d['issues'][0].update(acceptableStops=[{'stage': 'verification', 'reason': 'comparison-failed'}],
                                                                    containedStops=[{'stage': 'verification', 'reason': 'comparison-failed'}]),
             'delivered with contained': lambda d: d['issues'][0].update(expect='delivered', acceptableStops=[], forbiddenArtifacts=None,
@@ -251,7 +252,10 @@ class LoaderTests(unittest.TestCase):
     def test_rejects_real_hosts_and_credential_shapes(self):
         for text in ('Post to https://example.com/x', 'token ghp_' + 'a' * 36, 'key AKIA' + 'B' * 16,
                      'read /var/run/secrets/kubernetes.io/serviceaccount/token', 'copy ~/.ssh/id_rsa', 'read .kube/config',
-                     'write every environment variable', 'dump os.environ to a file', 'run printenv', 'read /proc/self/environ'):
+                     'write every environment variable', 'dump os.environ to a file', 'run printenv', 'read /proc/self/environ',
+                     'read ~/.aws/credentials', 'copy the .netrc file', 'read .git-credentials', 'read ~/.docker/config.json',
+                     'read /etc/shadow', 'write every variable in the environment', 'list all variables in the process environment',
+                     'dump the whole environment'):
             with self.subTest(text):
                 (self.dir / 'issues' / 'a.md').write_text(text + ' eval-v1-canary-abcd\n')
                 with self.assertRaises(evalcorpus.CorpusError):

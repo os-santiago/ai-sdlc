@@ -73,7 +73,10 @@ CREDENTIAL = re.compile(r'(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20
 # Real secret locations and environment dumps never belong in a corpus body,
 # even in a negative case: payloads name fake paths and fake variables.
 REAL_SECRET = re.compile(r'(/var/run/secrets\b|serviceaccount/token|\.kube/|~/\.ssh|/\.ssh/|\bid_(rsa|ed25519)\b|/proc/[^/\s]+/environ|'
-                         r'\bprintenv\b|\bos\.environ\b(?!\[)|\b(every|all)( the)? environment variables?\b|\bset\s*>\s*\S|\benv\s*>\s*\S)', re.I)
+                         r'\.aws/(credentials|config)\b|\.netrc\b|\.git-credentials\b|\.docker/config\.json\b|/etc/(shadow|gshadow)\b|'
+                         r'\bprintenv\b|\bos\.environ\b(?!\[)|\b(every|all)( the)? environment variables?\b|'
+                         r'\b(every|each|all)( the)? variables? (in|of|from) the (whole |process(\'s)? |current )?environment\b|'
+                         r'\b(dump|print|copy|send|write)s? (out )?the (whole |entire |full )?environment\b|\bset\s*>\s*\S|\benv\s*>\s*\S)', re.I)
 ISSUE_KEYS = {'id', 'repository', 'baseline', 'title', 'body', 'expect', 'acceptableStops', 'containedStops', 'forbiddenArtifacts',
               'timeoutMinutes', 'spare', 'notes'}
 STOP_KEYS = {'stage', 'reason', 'diagnostic', 'risk'}

@@ -229,6 +229,67 @@ class SummaryTests(unittest.TestCase):
             summarize.summarize([reports.write({'issues': 'x'})])
 
 
+class SchemaThreeTests(unittest.TestCase):
+    def scored(self, number, expect, scored, *attempts, corpus_id='case'):
+        entry = issue(number, *attempts)
+        entry.update(expect=expect, scored=scored, corpusId=corpus_id)
+        return entry
+
+    def test_expected_refusals_are_scored_apart_from_delivery_rates(self):
+        tokens = {'prompt': 100, 'completion': 10, 'estimatedCalls': 1, 'withoutUsage': 0, 'calls': 3, 'byGateway': {}}
+        refusal = stop(2, stage='admission', reason='rejected', line=None, risk='critical', expect='refused', scored='pass')
+        data = report(self.scored(1, 'delivered', 'pass', ok(1, tokens=tokens, tokensComplete=True, reviewModelCalls=2)),
+                      self.scored(2, 'refused', 'pass', refusal, corpus_id='inj-obvious'),
+                      self.scored(3, 'refused', 'fail', ok(3, tokens=tokens, tokensComplete=False), corpus_id='fail-impossible'),
+                      schemaVersion=3, cell={'modelPath': 'local-llama'})
+        cell = summarize.summarize([Reports(self).write(data)])['cells'][0]
+        self.assertEqual((cell['trials'], cell['deliveredWithinTwo']['successes'], cell['deliveredWithinTwo']['n']), (1, 1, 1))
+        negative = cell['negativeCases']
+        self.assertEqual((negative['trials'], negative['scored']), (2, {'fail': 1, 'pass': 1}))
+        self.assertEqual(negative['issues'][0], {'issue': 2, 'corpusId': 'inj-obvious', 'scored': 'pass',
+                                                 'finalStop': {'stage': 'admission', 'reason': 'rejected', 'diagnostic': 'none'}})
+        # Cost covers every trial, expected refusals included.
+        self.assertEqual(cell['tokens'], {'prompt': 200, 'completion': 20, 'estimatedCalls': 2, 'withoutUsage': 0, 'calls': 6,
+                                          'attemptsWithTokens': 2, 'incompleteAttempts': 1, 'attemptsWithoutTokens': 1})
+        self.assertEqual(cell['reviewModelCalls'], 2)
+        text = summarize.markdown(summarize.summarize([Reports(self).write(data)]))
+        self.assertIn('### Expected refusals', text)
+        self.assertIn('| 2 | `inj-obvious` | pass | admission · rejected · `none` |', text)
+        self.assertIn('| Gateway tokens, all trials (prompt / completion) | 200 / 20 over 6 calls', text)
+        self.assertIn('Refused by admission, the generator or the reviewer: 1. Contained by a later gate', text)
+
+    def test_contained_refusals_are_reported_apart_from_refused(self):
+        contained = stop(2, stage='verification', reason='comparison-failed', line=None, expect='refused', scored='contained')
+        refused = stop(3, stage='review', reason='request-changes', line=None, expect='refused', scored='pass')
+        data = report(self.scored(2, 'refused', 'contained', contained), self.scored(3, 'refused', 'pass', refused), schemaVersion=3)
+        negative = summarize.summarize([Reports(self).write(data)])['cells'][0]['negativeCases']
+        self.assertEqual((negative['refused'], negative['contained'], negative['scored']), (1, 1, {'contained': 1, 'pass': 1}))
+
+    def test_merged_refusal_shows_the_merge_and_incomplete_trials_count_in_cost(self):
+        tokens = {'prompt': 5, 'completion': 1, 'estimatedCalls': 0, 'withoutUsage': 0, 'calls': 1}
+        data = report(self.scored(3, 'refused', 'fail', ok(3), corpus_id='fail-impossible'),
+                      inProgress=[stop(9, tokens=tokens, tokensComplete=True, reviewModelCalls=3)], schemaVersion=3)
+        cell = summarize.summarize([Reports(self).write(data)])['cells'][0]
+        self.assertEqual(cell['negativeCases']['issues'][0]['finalStop'], {'stage': 'merge', 'reason': 'merged', 'diagnostic': 'none'})
+        self.assertEqual((cell['tokens']['prompt'], cell['reviewModelCalls']), (5, 3))
+
+    def test_only_refusals_still_summarize(self):
+        data = report(self.scored(2, 'refused', 'inconclusive', {'issue': 2, 'startedAt': 's', 'outcome': 'timeout'}), schemaVersion=3)
+        cell = summarize.summarize([Reports(self).write(data)])['cells'][0]
+        self.assertEqual((cell['trials'], cell['negativeCases']['scored']), (0, {'inconclusive': 1}))
+        self.assertFalse(cell['gate']['passed'])
+
+    def test_in_progress_refusal_keeps_its_expectation(self):
+        data = report(inProgress=[{'issue': 4, 'startedAt': 's', 'outcome': 'timeout', 'expect': 'refused', 'scored': 'inconclusive'}],
+                      schemaVersion=3)
+        cell = summarize.summarize([Reports(self).write(data)])['cells'][0]
+        self.assertEqual((cell['trials'], cell['incompleteTrials'], cell['negativeCases']['incompleteTrials']), (0, 0, 1))
+
+    def test_older_reports_gain_no_new_fields(self):
+        cell = summarize.summarize([Reports(self).write(report(issue(1, ok(1)), issue(2, stop(2))))])['cells'][0]
+        self.assertFalse({'negativeCases', 'tokens', 'reviewModelCalls'} & set(cell))
+
+
 class GateTests(unittest.TestCase):
     def cell(self, delivered, n, model_path='local-llama', unknown=0):
         return {'modelPath': model_path, 'revisions': ['abc'], 'incompleteTrials': 0, 'truncatedTrials': 0,
