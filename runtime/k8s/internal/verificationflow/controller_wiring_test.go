@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strconv"
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -18,8 +19,12 @@ import (
 // installation's summarize option, not a literal, reaches the pod plan and
 // the recording decision, and a compareRuns error (a DecisionError refusal)
 // is returned unchanged, so the deferred stop records it as
-// "comparison-failed". The helpers themselves are tested in failure_test.go
-// and diagnostic_test.go.
+// "comparison-failed". The summarize parameter is never assigned, shadowed
+// or addressed in the body, so the name carries the option's value; and the
+// deferred stop turns a DecisionError under the live claim into
+// "comparison-failed" (from "uncertain") and gives failureToRecord that
+// reason and refusal. The helpers themselves are tested in failure_test.go,
+// diagnostic_test.go and stop_decision_test.go.
 func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "controller.go", nil, 0)
 	if err != nil {
@@ -38,10 +43,63 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 		id, ok := e.(*ast.Ident)
 		return ok && id.Name == name
 	}
+	var param *ast.Field
+	for _, field := range run.Type.Params.List {
+		for _, name := range field.Names {
+			if name.Name == "summarize" {
+				param = field
+			}
+		}
+	}
+	if param == nil {
+		t.Fatal("runWithMailbox has no summarize parameter")
+	}
+	isString := func(e ast.Expr, value string) bool {
+		lit, ok := e.(*ast.BasicLit)
+		return ok && lit.Kind == token.STRING && lit.Value == strconv.Quote(value)
+	}
 	calls := map[string]int{}
-	forwarded := 0
+	forwarded, stopped, uncertain := 0, 0, 0
 	ast.Inspect(run.Body, func(n ast.Node) bool {
 		switch n := n.(type) {
+		case *ast.Ident:
+			if n.Name == "summarize" && (n.Obj == nil || n.Obj.Decl != param) {
+				t.Error("summarize must be the parameter, not a shadowing variable")
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && isIdent(n.X, "summarize") {
+				t.Error("summarize must not be addressed")
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				if isIdent(lhs, "summarize") {
+					t.Error("summarize must not be assigned")
+				}
+			}
+			if n.Tok == token.DEFINE && len(n.Lhs) == 1 && isIdent(n.Lhs[0], "reason") && len(n.Rhs) == 1 && isString(n.Rhs[0], "uncertain") {
+				uncertain++
+			}
+		case *ast.IfStmt:
+			// if errors.As(err, &refused) && <claim check> { reason = "comparison-failed" }
+			cond, ok := n.Cond.(*ast.BinaryExpr)
+			if !ok || cond.Op != token.LAND || len(n.Body.List) != 1 {
+				return true
+			}
+			as, ok := cond.X.(*ast.CallExpr)
+			if !ok || len(as.Args) != 2 {
+				return true
+			}
+			sel, ok := as.Fun.(*ast.SelectorExpr)
+			target, isAddress := as.Args[1].(*ast.UnaryExpr)
+			if !ok || !isIdent(sel.X, "errors") || sel.Sel.Name != "As" || !isIdent(as.Args[0], "err") || !isAddress || target.Op != token.AND || !isIdent(target.X, "refused") {
+				return true
+			}
+			set, ok := n.Body.List[0].(*ast.AssignStmt)
+			if ok && set.Tok == token.ASSIGN && len(set.Lhs) == 1 && isIdent(set.Lhs[0], "reason") && isString(set.Rhs[0], "comparison-failed") {
+				stopped++
+			} else {
+				t.Error("a DecisionError must set the reason to comparison-failed")
+			}
 		case *ast.CallExpr:
 			fun, ok := n.Fun.(*ast.Ident)
 			if !ok {
@@ -55,8 +113,8 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 				}
 			case "failureToRecord":
 				calls[fun.Name]++
-				if len(n.Args) == 0 || !isIdent(n.Args[0], "summarize") {
-					t.Error("failureToRecord must receive the summarize option as its first argument")
+				if len(n.Args) != 6 || !isIdent(n.Args[0], "summarize") || !isIdent(n.Args[1], "reason") || !isIdent(n.Args[2], "refused") {
+					t.Error("failureToRecord must receive the summarize option, the stop reason and the refusal")
 				}
 			}
 		case *ast.BlockStmt:
@@ -92,8 +150,8 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 		}
 		return true
 	})
-	if calls["testsPod"] != 1 || calls["failureToRecord"] != 1 || calls["compareRuns"] != 1 || forwarded != 1 {
-		t.Fatalf("calls %v, forwarded %d", calls, forwarded)
+	if calls["testsPod"] != 1 || calls["failureToRecord"] != 1 || calls["compareRuns"] != 1 || forwarded != 1 || stopped != 1 || uncertain != 1 {
+		t.Fatalf("calls %v, forwarded %d, refusal reasons %d, uncertain defaults %d", calls, forwarded, stopped, uncertain)
 	}
 }
 

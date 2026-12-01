@@ -81,25 +81,31 @@ def selection(words):
 
 
 SHELL_PROGRAMS = frozenset(('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'))
-# project.commandWrappers: the wrappers and their options that take a value.
+# project.commandWrappers: each wrapper's short options that take a value,
+# and its long options by kind: f(lag), v(alued) or s(plit, env
+# --split-string). A long option matches exactly or by a unique prefix.
 COMMAND_WRAPPERS = {
-    'env': frozenset(('-u', '--unset', '-C', '--chdir')),
-    'exec': frozenset(('-a',)),
-    'command': frozenset(),
-    'time': frozenset(('-f', '--format', '-o', '--output')),
-    'nice': frozenset(('-n', '--adjustment')),
-    'nohup': frozenset(),
-    'timeout': frozenset(('-s', '--signal', '-k', '--kill-after')),
-    'stdbuf': frozenset(('-i', '--input', '-o', '--output', '-e', '--error')),
+    'env': ('uC', {'ignore-environment': 'f', 'null': 'f', 'unset': 'v', 'chdir': 'v', 'split-string': 's',
+                   'block-signal': 'f', 'default-signal': 'f', 'ignore-signal': 'f', 'list-signal-handling': 'f',
+                   'debug': 'f', 'help': 'f', 'version': 'f'}),
+    'exec': ('a', {}),
+    'command': ('', {}),
+    'time': ('fo', {'format': 'v', 'portability': 'f', 'output': 'v', 'append': 'f', 'verbose': 'f', 'quiet': 'f',
+                    'help': 'f', 'version': 'f'}),
+    'nice': ('n', {'adjustment': 'v', 'help': 'f', 'version': 'f'}),
+    'nohup': ('', {'help': 'f', 'version': 'f'}),
+    'timeout': ('sk', {'foreground': 'f', 'kill-after': 'v', 'preserve-status': 'f', 'signal': 'v', 'verbose': 'f',
+                       'help': 'f', 'version': 'f'}),
+    'stdbuf': ('ioe', {'input': 'v', 'output': 'v', 'error': 'v', 'help': 'f', 'version': 'f'}),
 }
 # project.argumentInjectors: xargs adds arguments from its input.
 ARGUMENT_INJECTORS = frozenset(('xargs',))
-# project.shellValued: the shell's invocation options that take a value.
-SHELL_VALUED = frozenset(('-o', '+o', '-O', '+O', '--rcfile', '--init-file'))
+# project.shellLongValued: the shell's long invocation options that take a value.
+SHELL_LONG_VALUED = frozenset(('--rcfile', '--init-file'))
 SHELL_RESERVED = frozenset(('!', '{', '}', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until'))
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\+?=')
-SHELL_C_FLAG = re.compile(r'-[A-Za-z]*c[A-Za-z]*')
-ENV_SPLIT_STRING = re.compile(r'--split-string(=|$)')
+# project.redirection: an operator with an optional descriptor, and its target.
+REDIRECTION = re.compile(r'[0-9]*(&>>?|>>?&?|>\||<<<|<<-?|<>|<&?)(.*)')
 MAX_SHELL_DEPTH = 4
 UNREADABLE = ('verification.command or an analysis command runs a program the Maven reactor-selection check cannot read '
               '(%r: a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep). With a '
@@ -110,17 +116,30 @@ UNREADABLE = ('verification.command or an analysis command runs a program the Ma
 def wrapper_option(wrapper, word):
     """project.wrapperOption: (valued, split) for one wrapper option word;
     a short cluster is read letter by letter, and a letter that takes a value
-    takes the rest of the word, or the next word when it is the last."""
+    takes the rest of the word, or the next word when it is the last; a long
+    option matches exactly or by a unique prefix, and =value attaches."""
+    short, long = COMMAND_WRAPPERS.get(wrapper, ('', {}))
     if word.startswith('--'):
-        if wrapper == 'env' and ENV_SPLIT_STRING.match(word):
+        name, attached, _ = word[2:].partition('=')
+        kind = long_option(long, name)
+        if kind == 's':
             return False, True
-        return word in COMMAND_WRAPPERS[wrapper], False
+        return kind == 'v' and not attached, False
     for i, letter in enumerate(word[1:], 1):
         if wrapper == 'env' and letter == 'S':
             return False, True
-        if '-' + letter in COMMAND_WRAPPERS[wrapper]:
+        if letter in short:
             return i == len(word) - 1, False
     return False, False
+
+
+def long_option(options, name):
+    """project.longOption: the kind of the option name names, exactly or by a
+    unique prefix, or None."""
+    if name in options or not name:
+        return options.get(name)
+    matches = [kind for option, kind in options.items() if option.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
 
 
 class Unreadable(ValueError):
@@ -136,12 +155,28 @@ def base(word):
 def shell_commands(script):
     """project.shellCommands: a shell script's commands as word lists.
     Unquoted whitespace separates words, unquoted operators end a command
-    (a backquote also stands as a command of its own, and a # that starts a
-    word starts a comment),
-    single quotes keep everything, double quotes keep all but a backslash
+    (but the & or | of a redirection stays in its word, and a # that starts
+    a word starts a comment), single quotes keep everything, double quotes keep all but a backslash
     escape, a backslash elsewhere escapes the next character; quotes are
-    removed and adjacent parts concatenate."""
+    removed and adjacent parts concatenate. A command substitution ($( or a
+    backquote outside single quotes) adds a last, unreadable command."""
     commands, current, word, in_word, quote, i = [], [], [], False, '', 0
+    substitution = ''
+
+    def substitute(i):
+        nonlocal substitution
+        if not substitution:
+            if script[i] == '`':
+                substitution = '`'
+            elif script.startswith('$(', i):
+                substitution = '$('
+
+    def redirected(i):
+        previous = script[i - 1] if in_word and i > 0 else ''
+        if script[i] == '&':
+            return previous in ('>', '<') or script.startswith('>', i + 1)
+        return script[i] == '|' and previous == '>'
+
 
     def end_word():
         nonlocal word, in_word
@@ -163,6 +198,7 @@ def shell_commands(script):
                 i += 1
                 word.append(script[i])
             else:
+                substitute(i)
                 word.append(c)
         elif c in '\'"':
             quote, in_word = c, True
@@ -178,21 +214,26 @@ def shell_commands(script):
             # A comment runs to the end of the line.
             while i + 1 < len(script) and script[i + 1] != '\n':
                 i += 1
+        elif c in '&|' and redirected(i):
+            word.append(c)
+            in_word = True
         elif c in ';&|()`\n\r':
+            substitute(i)
             end_word()
             if current:
                 commands.append(current)
                 current = []
-            if c == '`':
-                # A command substitution stands as an unreadable command.
-                commands.append(['`'])
         else:
+            substitute(i)
             word.append(c)
             in_word = True
         i += 1
     end_word()
     if current:
         commands.append(current)
+    if substitution:
+        # A command substitution stands as an unreadable command.
+        commands.append([substitution])
     return commands
 
 
@@ -208,17 +249,8 @@ def argv_commands(argv, depth=0):
         return [argv]
     name = base(argv[program])
     if name in SHELL_PROGRAMS:
-        # Only the shell's invocation options can hold -c.
-        flag = program + 1
-        while flag < len(argv) and not SHELL_C_FLAG.fullmatch(argv[flag]):
-            word = argv[flag]
-            if word in ('--', '-') or not word.startswith(('-', '+')):
-                return [argv]
-            flag += 2 if word in SHELL_VALUED else 1
-        at = flag + 1
-        if at < len(argv) and argv[at] == '--':
-            at += 1
-        if at >= len(argv):
+        at = shell_script(argv, program)
+        if at is None:
             return [argv]
         own, script, rest = argv[:at], argv[at], argv[at + 1:]
     elif name == 'eval':
@@ -235,6 +267,30 @@ def argv_commands(argv, depth=0):
     return commands
 
 
+def shell_script(argv, program):
+    """project.shellScript: the index of the script a shell's -c runs, read
+    from its invocation options (clusters where each o or O takes the next
+    word, long options) up to '--', '-' or the first other word; None for a
+    script file or no script."""
+    c, i = False, program + 1
+    while i < len(argv):
+        word = argv[i]
+        if word in ('--', '-'):
+            return i + 1 if c and i + 1 < len(argv) else None
+        if word.startswith('--'):
+            i += 2 if word in SHELL_LONG_VALUED else 1
+        elif len(word) > 1 and word[0] in '-+':
+            for letter in word[1:]:
+                if letter == 'c':
+                    c = c or word[0] == '-'
+                elif letter in 'oO':
+                    i += 1
+            i += 1
+        else:
+            return i if c else None
+    return None
+
+
 def command_program(words):
     """project.commandProgram: the index of the program a command runs (its
     first word after assignments, the reserved words that may start a command
@@ -248,6 +304,10 @@ def command_program(words):
             valued = False
         elif ASSIGNMENT.match(word):
             prefix.append(word)
+        elif REDIRECTION.fullmatch(word):
+            # A redirection before the program; without an attached target,
+            # the next word is the target.
+            valued = REDIRECTION.fullmatch(word).group(2) == ''
         elif not wrapper and not prefix and word in SHELL_RESERVED:
             continue
         elif wrapper and word.startswith('-'):

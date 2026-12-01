@@ -1,8 +1,10 @@
 package project
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strconv"
@@ -326,110 +328,61 @@ func TestShellCommandsSplitOnNewlines(t *testing.T) {
 }
 
 // Issue #882: the shell forms the first parity guard missed. Compound
-// commands, wrapper options that take a value, MAVEN_ARGS set by an earlier
-// command, nested shells, eval and more launchers are read; a program the
-// check cannot read (an expansion, a command substitution, env -S, shells
-// nested too deep) is refused rather than guessed. Without a cache, all of
-// them are accepted.
-func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
-	for name, command := range map[string][]string{
-		"if body":            {"sh", "-c", "if test -d a; then mvn -o -pl a test; fi"},
-		"if condition":       {"sh", "-c", "if mvn -o -pl a test; then echo ok; fi"},
-		"else body":          {"sh", "-c", "if false; then :; else mvn -o -pl a test; fi"},
-		"for body":           {"sh", "-c", "for m in a b; do mvn -o -pl $m test; done"},
-		"while condition":    {"sh", "-c", "while mvn -o -pl a test; do :; done"},
-		"until body":         {"sh", "-c", "until false; do mvn -o -pl a test; done"},
-		"group":              {"sh", "-c", "{ mvn -o -pl a test; }"},
-		"negation":           {"sh", "-c", "! mvn -o -pl a test"},
-		"nice value":         {"nice", "-n", "10", "mvn", "-o", "-pl", "a", "test"},
-		"nice long value":    {"nice", "--adjustment", "10", "mvn", "-o", "-pl", "a", "test"},
-		"timeout signal":     {"timeout", "-s", "KILL", "600", "mvn", "-o", "-pl", "a", "test"},
-		"timeout kill after": {"timeout", "-k", "5", "600", "mvn", "-o", "-pl", "a", "test"},
-		"env unset":          {"env", "-u", "X", "mvn", "-o", "-pl", "a", "test"},
-		"env chdir":          {"env", "-C", "/workspaces", "mvn", "-o", "-pl", "a", "test"},
-		"env end of options": {"env", "--", "mvn", "-o", "-pl", "a", "test"},
-		"exec name":          {"sh", "-c", "exec -a maven mvn -o -pl a test"},
-		"stdbuf value":       {"stdbuf", "-o", "L", "mvn", "-o", "-pl", "a", "test"},
-		"stdbuf attached":    {"stdbuf", "-oL", "mvn", "-o", "-pl", "a", "test"},
-		"env cluster value":  {"env", "-iu", "SHELL", "mvn", "-o", "-pl", "a", "test"},
-		"env attached value": {"env", "-uSHELL", "mvn", "-o", "-pl", "a", "test"},
-		"nice attached":      {"nice", "-n10", "mvn", "-o", "-pl", "a", "test"},
-		"comment after":      {"sh", "-c", "mvn -o -pl a test # per module"},
-		"hash inside a word": {"sh", "-c", "echo a#b; mvn -o -pl a test"},
-		"options before -c":  {"bash", "--norc", "-c", "mvn -o -pl a test"},
-		"export MAVEN_ARGS":  {"sh", "-c", "export MAVEN_ARGS='-pl a'; mvn -o test"},
-		"assign MAVEN_ARGS":  {"sh", "-c", "MAVEN_ARGS='-rf :a'; export MAVEN_ARGS; mvn -o test"},
-		"append MAVEN_ARGS":  {"sh", "-c", "MAVEN_ARGS+=' --projects=a'; mvn -o test"},
-		"MAVEN_ARGS to sh":   {"env", "MAVEN_ARGS=-pl a", "sh", "-c", "mvn -o test"},
-		"nested shell":       {"sh", "-c", `sh -c "sh -c 'mvn -o -pl a test'"`},
-		"bash -c --":         {"bash", "-c", "--", "mvn -o -pl a test"},
-		"separate flags":     {"bash", "-e", "-o", "pipefail", "-c", "mvn -o -pl a test"},
-		"eval":               {"sh", "-c", "eval mvn -o -pl a test"},
-		"eval quoted":        {"sh", "-c", `eval "mvn -o -pl a test"`},
-		"nested eval":        {"sh", "-c", `eval "sh -c 'mvn -o -pl a test'"`},
-		"analysis-like argv": {"/usr/bin/env", "-u", "HOME", "./mvnw", "-o", "-rf", ":a", "test"},
-	} {
+// commands, wrapper options that take a value (getopt clusters, unique long
+// prefixes), redirections, shell option clusters, MAVEN_ARGS set by an
+// earlier command, nested shells and eval are read; a program the check
+// cannot read (an expansion, a command substitution, env -S, xargs, shells
+// nested too deep) is refused rather than guessed. The vectors are shared
+// with the installer's tests (tools/test_dependency_cache_install.py).
+// Without a cache, all of them are accepted.
+func TestReactorSelectionVectorsSharedWithTheInstaller(t *testing.T) {
+	raw, err := os.ReadFile("testdata/reactor-selection-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []struct {
+		Name, Result, Found string
+		Command             []string
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil || len(vectors) < 100 {
+		t.Fatal("vectors", err, len(vectors))
+	}
+	for _, c := range vectors {
 		m := withDependencies()
-		m.Verification.Command = command
+		m.Verification.Command = c.Command
 		err := m.Validate()
-		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || strings.Contains(err.Error(), "check cannot read") {
-			t.Fatalf("%s: got %v", name, err)
+		switch c.Result {
+		case "selection":
+			if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || strings.Contains(err.Error(), "check cannot read") ||
+				(c.Found != "" && !strings.Contains(err.Error(), fmt.Sprintf("(found %q)", c.Found))) {
+				t.Fatalf("%s: got %v", c.Name, err)
+			}
+		case "unreadable":
+			if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || !strings.Contains(err.Error(), fmt.Sprintf("(found %q: ", c.Found)) ||
+				!strings.Contains(err.Error(), "check cannot read") || strings.Contains(err.Error(), "selects Maven reactor projects") {
+				t.Fatalf("%s: got %v", c.Name, err)
+			}
+		case "accepted":
+			if err != nil {
+				t.Fatalf("%s: %v", c.Name, err)
+			}
+			continue
+		default:
+			t.Fatal("unknown result", c.Name)
 		}
 		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
-			t.Fatalf("%s: ParseManifest got %v", name, err)
+			t.Fatalf("%s: ParseManifest got %v", c.Name, err)
 		}
 		m.Verification.Dependencies = nil
 		if err := m.Validate(); err != nil {
-			t.Fatalf("%s without a cache: %v", name, err)
+			t.Fatalf("%s without a cache: %v", c.Name, err)
 		}
 	}
-	deep := "mvn -o -pl a test"
-	for i := 0; i < maxShellDepth; i++ {
-		deep = "sh -c " + strconv.Quote(deep)
-	}
-	for name, c := range map[string]struct {
-		command []string
-		found   string
-	}{
-		"variable launcher":     {[]string{"sh", "-c", "M=mvn; $M -o -pl a test"}, "$M"},
-		"braced launcher":       {[]string{"sh", "-c", `"${MVN:-mvn}" -o test`}, "${MVN:-mvn}"},
-		"substituted launcher":  {[]string{"sh", "-c", "$(command -v mvn) -o -pl a test"}, "$"},
-		"backquoted launcher":   {[]string{"sh", "-c", "`command -v mvn` -o -pl a test"}, "`"},
-		"backquote anywhere":    {[]string{"sh", "-c", "echo `date`; mvn -o test"}, "`"},
-		"wrapped variable":      {[]string{"sh", "-c", "nice -n 5 $MVN -o test"}, "$MVN"},
-		"argv variable":         {[]string{"env", "$MVN", "test"}, "$MVN"},
-		"env split string":      {[]string{"env", "-S", "mvn -o -pl a test"}, "-S"},
-		"env split attached":    {[]string{"env", "-iSmvn -o -pl a"}, "-iSmvn -o -pl a"},
-		"env split long":        {[]string{"env", "--split-string=mvn -o -pl a"}, "--split-string=mvn -o -pl a"},
-		"env split long value":  {[]string{"env", "--split-string", "mvn -o -pl a"}, "--split-string"},
-		"nested too deep":       {[]string{"sh", "-c", deep}, "sh"},
-		"unreadable, no maven":  {[]string{"sh", "-c", "$RUN_TESTS"}, "$RUN_TESTS"},
-		"unreadable in eval":    {[]string{"sh", "-c", "eval '$M test'"}, "$M"},
-		"unreadable after args": {[]string{"sh", "-c", "mvn -o test", "sh", "-c", "$M"}, "$M"},
-		"xargs appends":         {[]string{"sh", "-c", "echo -pl a | xargs mvn -o test"}, "xargs"},
-		"xargs substitutes":     {[]string{"sh", "-c", "printf '%s\\n' -pl | xargs -I OPT mvn -o OPT a test"}, "xargs"},
-		"xargs argv":            {[]string{"xargs", "-n", "1", "mvn", "-o", "-pl"}, "xargs"},
-		"xargs into shell":      {[]string{"xargs", "-I", "{}", "sh", "-c", "mvn -o -pl {} test"}, "xargs"},
-		"xargs other tool":      {[]string{"xargs", "-n", "1", "echo", "-pl"}, "xargs"},
-		"wrapped xargs":         {[]string{"nice", "xargs", "mvn"}, "xargs"},
-		"env split in cluster":  {[]string{"env", "-iS", "mvn -o -pl a"}, "-iS"},
-	} {
-		m := withDependencies()
-		m.Verification.Command = c.command
-		err := m.Validate()
-		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || !strings.Contains(err.Error(), fmt.Sprintf("(found %q: ", c.found)) ||
-			!strings.Contains(err.Error(), "check cannot read") || strings.Contains(err.Error(), "selects Maven reactor projects") {
-			t.Fatalf("%s: got %v", name, err)
-		}
-		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
-			t.Fatalf("%s: ParseManifest got %v", name, err)
-		}
-		m.Verification.Dependencies = nil
-		if err := m.Validate(); err != nil {
-			t.Fatalf("%s without a cache: %v", name, err)
-		}
-	}
-	// One level less than the bound is still read.
+}
+
+// The nesting bound: one level less is still read, and analysis commands are
+// read the same way.
+func TestShellNestingBoundAndAnalysisCommands(t *testing.T) {
 	m := withDependencies()
 	shallow := "mvn -o -f a/pom.xml test"
 	for i := 0; i < maxShellDepth-1; i++ {
@@ -443,7 +396,10 @@ func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
 	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), "check cannot read") {
 		t.Fatal("a selection within the bound:", err)
 	}
-	// Analysis commands are read the same way.
+	m.Verification.Command = []string{"sh", "-c", "sh -c " + strconv.Quote(shallow)}
+	if err := m.Validate(); !strings.Contains(err.Error(), "check cannot read") {
+		t.Fatal("nesting past the bound:", err)
+	}
 	m = withDependencies()
 	m.Verification.Analysis = &Analysis{Commands: [][]string{{"sh", "-c", "$LINT"}}, TimeoutSeconds: 60}
 	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) {
@@ -451,40 +407,27 @@ func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
 	}
 }
 
-func TestReadableShellFormsWithACacheAreAccepted(t *testing.T) {
-	for name, command := range map[string][]string{
-		// The two-module form an installed manifest uses.
-		"exit status script": {"sh", "-c", "mvn -B -o -f rest-villains/pom.xml test; v=$?; mvn -B -o -f rest-heroes/pom.xml test || exit 1; exit $v"},
-		"if per module":      {"sh", "-c", "if [ -d a ]; then mvn -o -f a/pom.xml test; fi"},
-		"for per module":     {"sh", "-c", "for m in a b; do mvn -o -f $m/pom.xml test || exit 1; done"},
-		"group per module":   {"sh", "-c", "{ mvn -o -f a/pom.xml test; } && ! false"},
-		"nice value":         {"nice", "-n", "10", "mvn", "-o", "-f", "a/pom.xml", "test"},
-		"timeout signal":     {"timeout", "-s", "KILL", "600", "mvn", "-o", "-f", "a/pom.xml", "test"},
-		"env unset":          {"env", "-u", "X", "mvn", "-o", "-f", "a/pom.xml", "test"},
-		"stdbuf":             {"stdbuf", "-o", "L", "mvn", "-o", "test"},
-		"export other args":  {"sh", "-c", "export MAVEN_ARGS=-B; mvn -o test"},
-		"MAVEN_ARGS no mvn":  {"sh", "-c", "export MAVEN_ARGS='-pl a'; npm test"},
-		"bash -c --":         {"bash", "-c", "--", "mvn -o -f a/pom.xml test"},
-		"nested shell":       {"sh", "-c", `sh -c "mvn -o -f 'a/pom.xml' test"`},
-		"eval":               {"sh", "-c", "eval mvn -o -f a/pom.xml test"},
-		"expansion argument": {"sh", "-c", `echo "$HOME" && mvn -o -f "$PWD/a/pom.xml" test`},
-		"substituted value":  {"sh", "-c", "d=$(date +%s); mvn -o test"},
-		"quoted substitute":  {"sh", "-c", "echo \"`date`\"; mvn -o test"},
-		"env attached value": {"env", "-uSHELL", "mvn", "-o", "-f", "a/pom.xml", "test"},
-		"env cluster value":  {"env", "-iu", "SHELL", "mvn", "-o", "-f", "a/pom.xml", "test"},
-		"comment backquote":  {"sh", "-c", "mvn -o -f a/pom.xml test # uses `date`"},
-		"comment selection":  {"sh", "-c", "mvn -o -f a/pom.xml test # not -pl a"},
-		"script file args":   {"bash", "--", "run-tests.sh", "-c", "mvn -o -pl a test"},
-		"script file -c":     {"bash", "run-tests.sh", "-c", "mvn -o -pl a test"},
-		"valued shell opt":   {"bash", "-o", "-c", "run-tests.sh"},
-		"selection as value": {"timeout", "-s", "-pl", "600", "mvn", "-o", "test"},
-		"plain shell":        {"sh", "-e", "run-tests.sh"},
-	} {
-		m := withDependencies()
-		m.Verification.Command = command
-		if err := m.Validate(); err != nil {
-			t.Fatalf("%s: %v", name, err)
+// Random words drawn from the parser's own vocabulary never make it panic
+// (the installer's test does the same for its parser).
+func TestReactorSelectionParserNeverPanics(t *testing.T) {
+	vocabulary := []string{"sh", "bash", "-c", "-ec", "-euo", "pipefail", "--", "-", "+e", "-o", "--rcfile", "eval", "env", "-S", "-iu", "--spl",
+		"--unse", "nice", "-n", "timeout", "600", "-s", "--sig=KILL", "time", "--f", "stdbuf", "-oL", "xargs", "exec", "-a", "mvn", "./mvnw", "-pl",
+		"--projects=a", "-rf", "a", "MAVEN_ARGS=-pl a", "MAVEN_ARGS+=x", "x=1", "if", "then", "fi", "do", "{", "!", ">", ">log", "2>&1", "&>f",
+		"$M", "`", "$(", "'", "\"", "\\", ";", "&", "|", "#", "\n", "(", ")", "-f", "a/pom.xml", "test"}
+	random := rand.New(rand.NewPCG(904, 882))
+	for i := 0; i < 20000; i++ {
+		argv := make([]string, 1+random.IntN(8))
+		for j := range argv {
+			argv[j] = vocabulary[random.IntN(len(vocabulary))]
 		}
+		if random.IntN(2) == 0 {
+			script := make([]string, random.IntN(10))
+			for j := range script {
+				script[j] = vocabulary[random.IntN(len(vocabulary))]
+			}
+			argv = append([]string{"sh", "-c", strings.Join(script, " ")}, argv...)
+		}
+		selectsReactorProjects(Verification{Command: argv})
 	}
 }
 

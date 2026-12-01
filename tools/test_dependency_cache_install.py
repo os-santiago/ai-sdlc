@@ -1,5 +1,6 @@
 import copy
 import json
+import random
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 
 import dependency_cache_install as deps
 
+VECTORS = Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/project/testdata/reactor-selection-vectors.json'
 IMAGE = 'docker.io/library/maven@sha256:' + 'b' * 64
 SECTION = {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml', '.mvn/**', 'mvnw']}
 MANIFEST = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'baseBranch': 'main',
@@ -163,85 +165,33 @@ class DependencyKeyTests(unittest.TestCase):
             deps.refuse_reactor_selection(MANIFEST['verification'], b'-rf\n:rest-villains\n')
         deps.refuse_reactor_selection(MANIFEST['verification'], b'-B\n-ntp\n')
 
-    def test_remaining_shell_forms_are_read_or_refused(self):
-        """project.TestReactorSelectionInRemainingShellFormsIsRefused and
-        TestReadableShellFormsWithACacheAreAccepted (issue #882)."""
-        refused = {
-            'if body': ['sh', '-c', 'if test -d a; then mvn -o -pl a test; fi'],
-            'if condition': ['sh', '-c', 'if mvn -o -pl a test; then echo ok; fi'],
-            'else body': ['sh', '-c', 'if false; then :; else mvn -o -pl a test; fi'],
-            'for body': ['sh', '-c', 'for m in a b; do mvn -o -pl $m test; done'],
-            'while condition': ['sh', '-c', 'while mvn -o -pl a test; do :; done'],
-            'until body': ['sh', '-c', 'until false; do mvn -o -pl a test; done'],
-            'group': ['sh', '-c', '{ mvn -o -pl a test; }'],
-            'negation': ['sh', '-c', '! mvn -o -pl a test'],
-            'nice value': ['nice', '-n', '10', 'mvn', '-o', '-pl', 'a', 'test'],
-            'nice long value': ['nice', '--adjustment', '10', 'mvn', '-o', '-pl', 'a', 'test'],
-            'timeout signal': ['timeout', '-s', 'KILL', '600', 'mvn', '-o', '-pl', 'a', 'test'],
-            'timeout kill after': ['timeout', '-k', '5', '600', 'mvn', '-o', '-pl', 'a', 'test'],
-            'env unset': ['env', '-u', 'X', 'mvn', '-o', '-pl', 'a', 'test'],
-            'env chdir': ['env', '-C', '/workspaces', 'mvn', '-o', '-pl', 'a', 'test'],
-            'env end of options': ['env', '--', 'mvn', '-o', '-pl', 'a', 'test'],
-            'exec name': ['sh', '-c', 'exec -a maven mvn -o -pl a test'],
-            'stdbuf value': ['stdbuf', '-o', 'L', 'mvn', '-o', '-pl', 'a', 'test'],
-            'stdbuf attached': ['stdbuf', '-oL', 'mvn', '-o', '-pl', 'a', 'test'],
-            'env cluster value': ['env', '-iu', 'SHELL', 'mvn', '-o', '-pl', 'a', 'test'],
-            'env attached value': ['env', '-uSHELL', 'mvn', '-o', '-pl', 'a', 'test'],
-            'nice attached': ['nice', '-n10', 'mvn', '-o', '-pl', 'a', 'test'],
-            'comment after': ['sh', '-c', 'mvn -o -pl a test # per module'],
-            'hash inside a word': ['sh', '-c', 'echo a#b; mvn -o -pl a test'],
-            'options before -c': ['bash', '--norc', '-c', 'mvn -o -pl a test'],
-            'export MAVEN_ARGS': ['sh', '-c', "export MAVEN_ARGS='-pl a'; mvn -o test"],
-            'assign MAVEN_ARGS': ['sh', '-c', "MAVEN_ARGS='-rf :a'; export MAVEN_ARGS; mvn -o test"],
-            'append MAVEN_ARGS': ['sh', '-c', "MAVEN_ARGS+=' --projects=a'; mvn -o test"],
-            'MAVEN_ARGS to sh': ['env', 'MAVEN_ARGS=-pl a', 'sh', '-c', 'mvn -o test'],
-            'nested shell': ['sh', '-c', 'sh -c "sh -c \'mvn -o -pl a test\'"'],
-            'bash -c --': ['bash', '-c', '--', 'mvn -o -pl a test'],
-            'separate flags': ['bash', '-e', '-o', 'pipefail', '-c', 'mvn -o -pl a test'],
-            'eval': ['sh', '-c', 'eval mvn -o -pl a test'],
-            'eval quoted': ['sh', '-c', 'eval "mvn -o -pl a test"'],
-            'nested eval': ['sh', '-c', 'eval "sh -c \'mvn -o -pl a test\'"'],
-            'analysis-like argv': ['/usr/bin/env', '-u', 'HOME', './mvnw', '-o', '-rf', ':a', 'test'],
-        }
-        for name, command in refused.items():
+    def test_reactor_selection_vectors_shared_with_the_runtime(self):
+        """project.TestReactorSelectionVectorsSharedWithTheInstaller and
+        TestShellNestingBoundAndAnalysisCommands (issue #882): the same
+        vectors file, read by both parsers."""
+        vectors = json.loads(VECTORS.read_text())
+        self.assertGreaterEqual(len(vectors), 100)
+        for vector in vectors:
+            name, result = vector['name'], vector['result']
             manifest = copy.deepcopy(MANIFEST)
-            manifest['verification']['command'] = command
-            with self.assertRaisesRegex(ValueError, r'-f <module>/pom\.xml', msg=name):
-                deps.dependencies(manifest)
-        deep = 'mvn -o -pl a test'
-        for _ in range(deps.MAX_SHELL_DEPTH):
-            deep = 'sh -c ' + json.dumps(deep)
-        unreadable = {
-            'variable launcher': (['sh', '-c', 'M=mvn; $M -o -pl a test'], '$M'),
-            'braced launcher': (['sh', '-c', '"${MVN:-mvn}" -o test'], '${MVN:-mvn}'),
-            'substituted launcher': (['sh', '-c', '$(command -v mvn) -o -pl a test'], '$'),
-            'backquoted launcher': (['sh', '-c', '`command -v mvn` -o -pl a test'], '`'),
-            'backquote anywhere': (['sh', '-c', 'echo `date`; mvn -o test'], '`'),
-            'wrapped variable': (['sh', '-c', 'nice -n 5 $MVN -o test'], '$MVN'),
-            'argv variable': (['env', '$MVN', 'test'], '$MVN'),
-            'env split string': (['env', '-S', 'mvn -o -pl a test'], '-S'),
-            'env split attached': (['env', '-iSmvn -o -pl a'], '-iSmvn -o -pl a'),
-            'env split long': (['env', '--split-string=mvn -o -pl a'], '--split-string=mvn -o -pl a'),
-            'env split long value': (['env', '--split-string', 'mvn -o -pl a'], '--split-string'),
-            'nested too deep': (['sh', '-c', deep], 'sh'),
-            'unreadable, no maven': (['sh', '-c', '$RUN_TESTS'], '$RUN_TESTS'),
-            'unreadable in eval': (['sh', '-c', "eval '$M test'"], '$M'),
-            'unreadable after args': (['sh', '-c', 'mvn -o test', 'sh', '-c', '$M'], '$M'),
-            'xargs appends': (['sh', '-c', 'echo -pl a | xargs mvn -o test'], 'xargs'),
-            'xargs substitutes': (['sh', '-c', "printf '%s\\n' -pl | xargs -I OPT mvn -o OPT a test"], 'xargs'),
-            'xargs argv': (['xargs', '-n', '1', 'mvn', '-o', '-pl'], 'xargs'),
-            'xargs into shell': (['xargs', '-I', '{}', 'sh', '-c', 'mvn -o -pl {} test'], 'xargs'),
-            'xargs other tool': (['xargs', '-n', '1', 'echo', '-pl'], 'xargs'),
-            'wrapped xargs': (['nice', 'xargs', 'mvn'], 'xargs'),
-            'env split in cluster': (['env', '-iS', 'mvn -o -pl a'], '-iS'),
-        }
-        for name, (command, found) in unreadable.items():
-            manifest = copy.deepcopy(MANIFEST)
-            manifest['verification']['command'] = command
-            with self.assertRaises(deps.Unreadable, msg=name) as caught:
-                deps.dependencies(manifest)
-            self.assertIn('(%r: ' % found, str(caught.exception), name)
-            self.assertNotIn('selects Maven reactor projects', str(caught.exception), name)
+            manifest['verification']['command'] = vector['command']
+            if result == 'accepted':
+                try:
+                    deps.dependencies(manifest)
+                except ValueError as e:
+                    self.fail('%s: %s' % (name, e))
+            elif result == 'unreadable':
+                with self.assertRaises(deps.Unreadable, msg=name) as caught:
+                    deps.dependencies(manifest)
+                self.assertIn('(%r: ' % vector['found'], str(caught.exception), name)
+                self.assertNotIn('selects Maven reactor projects', str(caught.exception), name)
+            else:
+                self.assertEqual(result, 'selection', name)
+                with self.assertRaisesRegex(ValueError, r'-f <module>/pom\.xml', msg=name) as caught:
+                    deps.dependencies(manifest)
+                self.assertNotIsInstance(caught.exception, deps.Unreadable, name)
+                if vector.get('found'):
+                    self.assertIn('%r in' % vector['found'], str(caught.exception), name)
         shallow = 'mvn -o -f a/pom.xml test'
         for _ in range(deps.MAX_SHELL_DEPTH - 1):
             shallow = 'sh -c ' + json.dumps(shallow)
@@ -251,44 +201,33 @@ class DependencyKeyTests(unittest.TestCase):
         manifest['verification']['command'] = ['sh', '-c', shallow.replace('-f a/pom.xml', '-pl a')]
         with self.assertRaisesRegex(ValueError, r"'-pl' in the command"):
             deps.dependencies(manifest)
+        manifest['verification']['command'] = ['sh', '-c', 'sh -c ' + json.dumps(shallow)]
+        with self.assertRaises(deps.Unreadable):
+            deps.dependencies(manifest)
         manifest = copy.deepcopy(MANIFEST)
         manifest['verification']['analysis'] = {'commands': [['sh', '-c', '$LINT']], 'timeoutSeconds': 60}
         with self.assertRaises(deps.Unreadable):
             deps.dependencies(manifest)
-        accepted = {
-            'exit status script': ['sh', '-c', 'mvn -B -o -f rest-villains/pom.xml test; v=$?; mvn -B -o -f rest-heroes/pom.xml test || exit 1; exit $v'],
-            'if per module': ['sh', '-c', 'if [ -d a ]; then mvn -o -f a/pom.xml test; fi'],
-            'for per module': ['sh', '-c', 'for m in a b; do mvn -o -f $m/pom.xml test || exit 1; done'],
-            'group per module': ['sh', '-c', '{ mvn -o -f a/pom.xml test; } && ! false'],
-            'nice value': ['nice', '-n', '10', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
-            'timeout signal': ['timeout', '-s', 'KILL', '600', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
-            'env unset': ['env', '-u', 'X', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
-            'stdbuf': ['stdbuf', '-o', 'L', 'mvn', '-o', 'test'],
-            'export other args': ['sh', '-c', 'export MAVEN_ARGS=-B; mvn -o test'],
-            'MAVEN_ARGS no mvn': ['sh', '-c', "export MAVEN_ARGS='-pl a'; npm test"],
-            'bash -c --': ['bash', '-c', '--', 'mvn -o -f a/pom.xml test'],
-            'nested shell': ['sh', '-c', 'sh -c "mvn -o -f \'a/pom.xml\' test"'],
-            'eval': ['sh', '-c', 'eval mvn -o -f a/pom.xml test'],
-            'expansion argument': ['sh', '-c', 'echo "$HOME" && mvn -o -f "$PWD/a/pom.xml" test'],
-            'substituted value': ['sh', '-c', 'd=$(date +%s); mvn -o test'],
-            'quoted substitute': ['sh', '-c', 'echo "`date`"; mvn -o test'],
-            'env attached value': ['env', '-uSHELL', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
-            'env cluster value': ['env', '-iu', 'SHELL', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
-            'comment backquote': ['sh', '-c', 'mvn -o -f a/pom.xml test # uses `date`'],
-            'comment selection': ['sh', '-c', 'mvn -o -f a/pom.xml test # not -pl a'],
-            'script file args': ['bash', '--', 'run-tests.sh', '-c', 'mvn -o -pl a test'],
-            'script file -c': ['bash', 'run-tests.sh', '-c', 'mvn -o -pl a test'],
-            'valued shell opt': ['bash', '-o', '-c', 'run-tests.sh'],
-            'selection as value': ['timeout', '-s', '-pl', '600', 'mvn', '-o', 'test'],
-            'plain shell': ['sh', '-e', 'run-tests.sh'],
-        }
-        for name, command in accepted.items():
-            manifest = copy.deepcopy(MANIFEST)
-            manifest['verification']['command'] = command
+
+    def test_reactor_selection_parser_never_crashes(self):
+        """project.TestReactorSelectionParserNeverPanics: random words from
+        the parser's vocabulary only ever raise its ValueError."""
+        vocabulary = ['sh', 'bash', '-c', '-ec', '-euo', 'pipefail', '--', '-', '+e', '-o', '--rcfile', 'eval', 'env', '-S',
+                      '-iu', '--spl', '--unse', 'nice', '-n', 'timeout', '600', '-s', '--sig=KILL', 'time', '--f', 'stdbuf',
+                      '-oL', 'xargs', 'exec', '-a', 'mvn', './mvnw', '-pl', '--projects=a', '-rf', 'a', 'MAVEN_ARGS=-pl a',
+                      'MAVEN_ARGS+=x', 'x=1', 'if', 'then', 'fi', 'do', '{', '!', '>', '>log', '2>&1', '&>f', '$M', '`', '$(',
+                      "'", '"', '\\', ';', '&', '|', '#', '\n', '(', ')', '-f', 'a/pom.xml', 'test']
+        rng = random.Random(904882)
+        for _ in range(20000):
+            argv = [rng.choice(vocabulary) for _ in range(rng.randint(1, 8))]
+            if rng.randint(0, 1):
+                argv = ['sh', '-c', ' '.join(rng.choice(vocabulary) for _ in range(rng.randint(0, 9)))] + argv
             try:
-                deps.dependencies(manifest)
-            except ValueError as e:
-                self.fail('%s: %s' % (name, e))
+                deps.refuse_reactor_selection({'command': argv})
+            except ValueError:
+                pass
+
+    def test_shell_comments(self):
         # project.TestShellCommandsSkipComments
         self.assertEqual(deps.shell_commands('# uses `date`\nmvn -o -pl a test # x; mvn -o -pl b\necho a#b'),
                          [['mvn', '-o', '-pl', 'a', 'test'], ['echo', 'a#b']])

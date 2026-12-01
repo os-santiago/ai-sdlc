@@ -176,10 +176,12 @@ credential-shaped entries with `secretscan.Redact`, and the verifier's
 `ParseRun` refuses a result line whose summary still has one
 (`ValidFailureSummary` runs the same rules). `secretscan.Version` names the
 scan rule set only, not `Redact`, and the result line carries no rule
-version. So if the two images are built from revisions whose `Redact` rules
-differ, an entry the runner kept can make the verifier refuse the candidate
-result line: that verification stops as `uncertain` instead of being refused
-as `candidate-failed`, and records no summary. It fails closed (no unchecked
+version. The skew matters only when the verifier's `Redact` is stricter
+than the runner's (for example, a newer verifier with an added rule): an
+entry the older runner kept can then make the verifier refuse the candidate
+result line, so that verification stops as `uncertain` instead of being
+refused as `candidate-failed`, and records no summary. A verifier whose rules
+are the same or looser accepts every entry the runner kept. It fails closed (no unchecked
 entry is ever recorded), but it hides the refusal reason. Install the
 mailbox and verifier images from the same release (the installation's
 placement pins the mailbox image by digest, so it changes only when the

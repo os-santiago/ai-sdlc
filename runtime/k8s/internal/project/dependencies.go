@@ -106,8 +106,10 @@ func unreadableCommandError(word string) error { return unreadableCommand{word} 
 // commandProgram): the check then refuses rather than guesses.
 //
 // Known false negatives: a selection reached through a script or program the
-// command calls (a wrapper script, make, find -exec, an alias or function), a
-// short option with its value attached (-plrest-villains) and a module-local
+// command calls (a wrapper script, make, find -exec, parallel, sudo, su -c,
+// busybox sh, source, an alias or function), a script a shell reads from
+// stdin (printf ... | sh, sh <<<..., a here-document), a selection in a
+// variable used as an argument (mvn $OPTS, ${IFS} tricks) and a module-local
 // .mvn/maven.config are not seen. The check catches the mismatch in the forms
 // manifests use; it is not a shell interpreter.
 func selectsReactorProjects(v Verification) (option, unreadable string) {
@@ -161,59 +163,101 @@ func mavenArgsAssignment(word string) (string, bool) {
 	return strings.CutPrefix(word, "MAVEN_ARGS+=")
 }
 
-// Programs that only start the command after them, with the options of each
-// that take a separate value; and the shell's reserved words that may start
-// a command before its program (if mvn ...; then mvn ...; fi, { mvn ...; },
+// Programs that only start the command after them, with the short options
+// of each that take a value, and its long options (GNU getopt_long accepts a
+// unique prefix of one); and the shell's reserved words that may start a
+// command before its program (if mvn ...; then mvn ...; fi, { mvn ...; },
 // ! mvn ..., while/until, for ...; do mvn ...; done).
+type wrapperSpec struct {
+	shortValued string
+	// long maps each long option to its kind: optionFlag, optionValued, or
+	// optionSplit (env --split-string, which splits a string into the
+	// program and its arguments itself, as -S does).
+	long map[string]byte
+}
+
+const (
+	optionFlag   = 'f'
+	optionValued = 'v'
+	optionSplit  = 's'
+)
+
 var (
 	shellPrograms   = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true, "zsh": true}
-	commandWrappers = map[string]map[string]bool{
-		"env":     {"-u": true, "--unset": true, "-C": true, "--chdir": true},
-		"exec":    {"-a": true},
-		"command": {},
-		"time":    {"-f": true, "--format": true, "-o": true, "--output": true},
-		"nice":    {"-n": true, "--adjustment": true},
-		"nohup":   {},
-		"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
-		"stdbuf":  {"-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true},
+	commandWrappers = map[string]wrapperSpec{
+		"env": {"uC", map[string]byte{"ignore-environment": optionFlag, "null": optionFlag, "unset": optionValued, "chdir": optionValued,
+			"split-string": optionSplit, "block-signal": optionFlag, "default-signal": optionFlag, "ignore-signal": optionFlag,
+			"list-signal-handling": optionFlag, "debug": optionFlag, "help": optionFlag, "version": optionFlag}},
+		"exec":    {"a", nil},
+		"command": {"", nil},
+		"time": {"fo", map[string]byte{"format": optionValued, "portability": optionFlag, "output": optionValued, "append": optionFlag,
+			"verbose": optionFlag, "quiet": optionFlag, "help": optionFlag, "version": optionFlag}},
+		"nice":  {"n", map[string]byte{"adjustment": optionValued, "help": optionFlag, "version": optionFlag}},
+		"nohup": {"", map[string]byte{"help": optionFlag, "version": optionFlag}},
+		"timeout": {"sk", map[string]byte{"foreground": optionFlag, "kill-after": optionValued, "preserve-status": optionFlag,
+			"signal": optionValued, "verbose": optionFlag, "help": optionFlag, "version": optionFlag}},
+		"stdbuf": {"ioe", map[string]byte{"input": optionValued, "output": optionValued, "error": optionValued, "help": optionFlag, "version": optionFlag}},
 	}
 	// Programs that add arguments the check cannot read: xargs appends its
 	// input to the command, or substitutes it (-I) anywhere, the program
 	// included.
 	argumentInjectors = map[string]bool{"xargs": true}
-	// The shell's own invocation options that take a value.
-	shellValued   = map[string]bool{"-o": true, "+o": true, "-O": true, "+O": true, "--rcfile": true, "--init-file": true}
-	shellReserved = map[string]bool{"!": true, "{": true, "}": true, "if": true, "then": true, "elif": true, "else": true, "fi": true,
+	// The shell's own long invocation options that take a value.
+	shellLongValued = map[string]bool{"--rcfile": true, "--init-file": true}
+	shellReserved   = map[string]bool{"!": true, "{": true, "}": true, "if": true, "then": true, "elif": true, "else": true, "fi": true,
 		"do": true, "done": true, "while": true, "until": true}
 	assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
-	shellCFlag = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
-	// env --split-string splits a string into the program and its arguments
-	// itself (as -S does, also in a cluster: see wrapperOption).
-	envSplitString = regexp.MustCompile(`^--split-string(=|$)`)
+	// A redirection operator with an optional file descriptor, and its
+	// target when attached (2>&1, >log, &>/dev/null, <<<x, >|f).
+	redirection = regexp.MustCompile(`^[0-9]*(&>>?|>>?&?|>\||<<<|<<-?|<>|<&?)(.*)$`)
 )
 
 // wrapperOption reads one option word of a wrapper: whether the next word is
 // its value, and whether it is env's -S/--split-string. A short cluster
 // (-iu X, -uSHELL, -n10) is read letter by letter, as getopt does: a letter
 // that takes a value takes the rest of the word, or the next word when it
-// is the last letter.
+// is the last letter. A long option is matched exactly or by a unique
+// prefix, as getopt_long does (env --spl is --split-string); one with an
+// attached =value takes no next word.
 func wrapperOption(wrapper, word string) (valued, split bool) {
-	if strings.HasPrefix(word, "--") {
-		if wrapper == "env" && envSplitString.MatchString(word) {
+	spec := commandWrappers[wrapper]
+	if name, ok := strings.CutPrefix(word, "--"); ok {
+		name, _, attached := strings.Cut(name, "=")
+		kind := longOption(spec.long, name)
+		if kind == optionSplit {
 			return false, true
 		}
-		return commandWrappers[wrapper][word], false
+		return kind == optionValued && !attached, false
 	}
 	for i := 1; i < len(word); i++ {
 		letter := word[i]
 		if wrapper == "env" && letter == 'S' {
 			return false, true
 		}
-		if commandWrappers[wrapper]["-"+string(letter)] {
+		if strings.IndexByte(spec.shortValued, letter) >= 0 {
 			return i == len(word)-1, false
 		}
 	}
 	return false, false
+}
+
+// longOption returns the kind of the long option name names, exactly or by a
+// unique prefix, or 0.
+func longOption(options map[string]byte, name string) byte {
+	if kind, ok := options[name]; ok || name == "" {
+		return kind
+	}
+	var kind byte
+	matches := 0
+	for option, k := range options {
+		if strings.HasPrefix(option, name) {
+			kind, matches = k, matches+1
+		}
+	}
+	if matches != 1 {
+		return 0
+	}
+	return kind
 }
 
 // maxShellDepth bounds nested shell and eval scripts. A deeper one is
@@ -222,8 +266,8 @@ const maxShellDepth = 4
 
 // commandProgram returns the index of the program a command runs, or -1, and
 // the assignments before it. The program is the command's first word after
-// NAME=value assignments, the reserved words that may start a command, and
-// the wrappers (env, exec, command, time, nice, nohup, timeout and stdbuf)
+// NAME=value assignments, redirections (>log, 2>&1, or > and its target),
+// the reserved words that may start a command, and the wrappers (env, exec, command, time, nice, nohup, timeout and stdbuf)
 // with their options (and a "--" that ends them), the values of the options
 // that take one (wrapperOption) and timeout's duration. So a Maven name that
 // is only an argument (printf '%s' mvn -pl) does not count.
@@ -241,6 +285,10 @@ func commandProgram(words []string) (int, []string, string) {
 			valued = false
 		case assignment.MatchString(word):
 			prefix = append(prefix, word)
+		case redirection.MatchString(word):
+			// A redirection before the program (>log mvn ..., 2>&1 mvn ...);
+			// without an attached target, the next word is the target.
+			valued = redirection.FindStringSubmatch(word)[2] == ""
 		case wrapper == "" && len(prefix) == 0 && shellReserved[word]:
 		case wrapper != "" && strings.HasPrefix(word, "-"):
 			var split bool
@@ -249,7 +297,7 @@ func commandProgram(words []string) (int, []string, string) {
 			}
 		case wrapper == "timeout":
 			wrapper = "timeout-duration"
-		case commandWrappers[path.Base(word)] != nil:
+		case hasWrapper(path.Base(word)):
 			wrapper = path.Base(word)
 		case strings.ContainsAny(word, "$`") || argumentInjectors[path.Base(word)]:
 			return -1, nil, word
@@ -258,6 +306,44 @@ func commandProgram(words []string) (int, []string, string) {
 		}
 	}
 	return -1, nil, ""
+}
+
+// shellScript returns the index of the script a shell's -c runs, reading the
+// shell's invocation options as it does: short clusters (-euo pipefail, -ec,
+// -c -e), where each o or O takes the next word, and long options, up to
+// "--", "-" or the first other word. That word is the script when a cluster
+// held c, and otherwise a script file (whose arguments are its own): ok is
+// false then, or without such a word.
+func shellScript(argv []string, program int) (int, bool) {
+	c := false
+	for i := program + 1; i < len(argv); i++ {
+		word := argv[i]
+		switch {
+		case word == "--" || word == "-":
+			return i + 1, c && i+1 < len(argv)
+		case strings.HasPrefix(word, "--"):
+			if shellLongValued[word] {
+				i++
+			}
+		case len(word) > 1 && (word[0] == '-' || word[0] == '+'):
+			for _, letter := range word[1:] {
+				switch letter {
+				case 'c':
+					c = c || word[0] == '-'
+				case 'o', 'O':
+					i++
+				}
+			}
+		default:
+			return i, c
+		}
+	}
+	return 0, false
+}
+
+func hasWrapper(name string) bool {
+	_, ok := commandWrappers[name]
+	return ok
 }
 
 // argvCommands splits an argv into the commands it runs, at most
@@ -281,24 +367,8 @@ func argvCommands(argv []string, depth int) (commands [][]string, unreadable str
 	script := ""
 	switch name := path.Base(argv[program]); {
 	case shellPrograms[name]:
-		// Only the shell's invocation options can hold -c: they end at "--",
-		// "-" or the first other word (a script file, whose arguments are
-		// its own).
-		flag := program + 1
-		for ; flag < len(argv) && !shellCFlag.MatchString(argv[flag]); flag++ {
-			word := argv[flag]
-			if word == "--" || word == "-" || !(strings.HasPrefix(word, "-") || strings.HasPrefix(word, "+")) {
-				return [][]string{argv}, ""
-			}
-			if shellValued[word] {
-				flag++
-			}
-		}
-		at := flag + 1
-		if at < len(argv) && argv[at] == "--" {
-			at++
-		}
-		if at >= len(argv) {
+		at, ok := shellScript(argv, program)
+		if !ok {
 			return [][]string{argv}, ""
 		}
 		own, script, rest = argv[:at], argv[at], argv[at+1:]
@@ -330,12 +400,14 @@ func argvCommands(argv []string, depth int) (commands [][]string, unreadable str
 
 // shellCommands splits a shell script into its commands' words, as the shell
 // does for these purposes: unquoted whitespace separates words, unquoted
-// operators (; & | ( ) and newline) end a command, an unquoted backquote ends
-// one and stands as a command of its own, a # that starts a word starts a
-// comment to the end of the line, single quotes keep everything,
+// operators (; & | ( ), a backquote and newline) end a command, but the & or
+// | of a redirection (2>&1, &>f, >|f) stays in its word, a # that starts a
+// word starts a comment to the end of the line, single quotes keep everything,
 // double quotes keep everything but a backslash escape, and a backslash
 // outside single quotes escapes the next character. Quotes are removed and
-// adjacent parts concatenate (--pro'jects'=a is --projects=a).
+// adjacent parts concatenate (--pro'jects'=a is --projects=a). A command
+// substitution ($( or a backquote, outside single quotes) adds a last
+// command, ["$("] or ["`"], that commandProgram reports unreadable.
 func shellCommands(script string) [][]string {
 	var commands [][]string
 	var current []string
@@ -355,6 +427,33 @@ func shellCommands(script string) [][]string {
 		}
 	}
 	quote := byte(0)
+	substitution := "" // the first $( or backquote outside single quotes
+	substitute := func(i int) {
+		if substitution != "" {
+			return
+		}
+		if script[i] == '`' {
+			substitution = "`"
+		} else if script[i] == '$' && i+1 < len(script) && script[i+1] == '(' {
+			substitution = "$("
+		}
+	}
+	// redirected reports whether c continues a redirection operator of the
+	// current unquoted word: the & or | of 2>&1, >&2, <&0 and >|f, or the &
+	// that starts &>f.
+	redirected := func(i int) bool {
+		previous := byte(0)
+		if inWord && i > 0 {
+			previous = script[i-1]
+		}
+		switch script[i] {
+		case '&':
+			return previous == '>' || previous == '<' || (i+1 < len(script) && script[i+1] == '>')
+		case '|':
+			return previous == '>'
+		}
+		return false
+	}
 	for i := 0; i < len(script); i++ {
 		c := script[i]
 		switch {
@@ -372,6 +471,7 @@ func shellCommands(script string) [][]string {
 				i++
 				word.WriteByte(script[i])
 			default:
+				substitute(i)
 				word.WriteByte(c)
 			}
 		case c == '\'' || c == '"':
@@ -392,19 +492,26 @@ func shellCommands(script string) [][]string {
 				i++
 			}
 		case c == '`':
-			// A command substitution: its output may be the program, which
-			// the check cannot read, so it stands as a command of its own
-			// that commandProgram reports unreadable.
+			substitute(i)
 			endCommand()
-			commands = append(commands, []string{"`"})
+		case redirected(i):
+			word.WriteByte(c)
+			inWord = true
 		case strings.IndexByte(";&|()\n\r", c) >= 0:
 			endCommand()
 		default:
+			substitute(i)
 			word.WriteByte(c)
 			inWord = true
 		}
 	}
 	endCommand()
+	if substitution != "" {
+		// A command substitution's output may be the program or its
+		// arguments, which the check cannot read: it stands as a command of
+		// its own that commandProgram reports unreadable.
+		commands = append(commands, []string{substitution})
+	}
 	return commands
 }
 

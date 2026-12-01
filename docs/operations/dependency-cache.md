@@ -153,52 +153,67 @@ verifier settings and rendered pods.
   dashes (Maven accepts both for any option), and with an optional `=value`
   or a following value. The refusal names the option it found.
   Only Maven's own words count. A command's program is its first word after
-  `NAME=value` assignments, the shell reserved words that may start a
-  command (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`
-  and so on), and the wrappers `env`, `exec`, `command`, `time`, `nice`,
-  `nohup`, `timeout` and `stdbuf`, with their options and the values of the
-  options that take one (`nice -n 10`, `timeout -s KILL 600`, `env -u X`,
-  and in a short cluster such as `env -iu X` or `-uX`, as `getopt` reads
-  them). When that program is a Maven launcher (`mvn`,
-  `mvnw`, `mvnd`), its arguments are checked. When any command runs Maven,
-  every `MAVEN_ARGS=...` (or `+=`) word is checked too, wherever it is
+  `NAME=value` assignments, redirections (`>log`, `2>&1`, or `>` and its
+  target), the shell reserved words that may start a command (`if`, `then`,
+  `elif`, `else`, `while`, `until`, `do`, `{`, `!` and so on), and the
+  wrappers `env`, `exec`, `command`, `time`, `nice`, `nohup`, `timeout` and
+  `stdbuf`, with their options and the values of the options that take one.
+  Options are read the way `getopt` reads them: short clusters (`env -iu X`,
+  `-uX`, `nice -n10`) and long options matched exactly or by a unique
+  prefix (`env --unse X`, `timeout --sig KILL`, `env --spl` is
+  `--split-string`). When that program is a Maven launcher (`mvn`, `mvnw`,
+  `mvnd`), its arguments are checked. When any command runs Maven, every
+  `MAVEN_ARGS=...` (or `+=`) word is checked too, wherever it is
   (`env MAVEN_ARGS=... mvn`, `export MAVEN_ARGS=...; mvn`), and so is the
-  manifest's `MAVEN_ARGS`. Direct arguments are taken as they are. The
-  script a shell runs (`sh -c`, also `bash -ec` or `bash -c -- '...'`) or
-  `eval` runs is split into commands at unquoted, unescaped separators (`;`,
-  `&`, `|`, `(`, `)`, a newline), a `#` that starts a word starts a comment
-  to the end of the line, and its quotes and escapes are handled the way the
-  shell handles them. A shell's `-c` counts only among its own invocation
-  options (`bash -o pipefail -c '...'`), not after a script file
-  (`bash run.sh -c x` passes `-c` to the script). Each command of the script
-  is read again, so a nested `sh -c` or `eval` is read too, up to 4 scripts
-  deep. So:
+  manifest's `MAVEN_ARGS`. Direct arguments are taken as they are.
+
+  The script a shell runs (`sh -c`) or `eval` runs is split into commands at
+  unquoted, unescaped separators (`;`, `&`, `|`, `(`, `)`, a newline). The
+  `&` or `|` of a redirection (`2>&1`, `&>f`, `>&2`, `>|f`) stays in its
+  word. A `#` that starts a word starts a comment to the end of the line,
+  and quotes and escapes are handled the way the shell handles them. The
+  shell's own invocation options are read like getopt clusters, up to `--`,
+  `-` or the first other word: `bash -euo pipefail -c '...'` (each `o` or
+  `O` takes the next word), `bash -c -e '...'`, `bash -c -- '...'`. That
+  word is the script when a cluster held `c`, and otherwise a script file
+  (`bash run.sh -c x` passes `-c` to the script). Each command of the
+  script is read again, so a nested `sh -c` or `eval` is read too, up to 4
+  scripts deep. So:
   - accepted: `sh -c "rm -rf target && mvn -o -f a/pom.xml test"`,
     `sh -c "for m in a b; do mvn -o -f $m/pom.xml test || exit 1; done"`,
     `printf '%s' mvn -pl`;
   - refused: `mvn -o -rf :b`, `mvn --pl a`, `sh -c "mvn '-Dlabel=a;b' -pl a"`,
     `sh -c "if true; then mvn -pl a; fi"`, `nice -n 10 mvn -pl a`,
+    `sh -c "mvn test 2>&1 -pl a"`, `bash -euo pipefail -c "mvn -pl a"`,
     `sh -c "export MAVEN_ARGS='-pl a'; mvn test"` and
     `sh -c "sh -c 'mvn -pl a'"`.
 
-  **A program the check cannot read is refused.** With `dependencies`, a
-  command whose program is a shell expansion (`$MVN test`,
-  `"${MVN:-mvn}" test`, `$(command -v mvn) test`), any unquoted backquote
-  command substitution, `env -S`/`--split-string`, `xargs` (it appends its
-  input to the command, or substitutes it anywhere with `-I`), or shells
-  nested more than 4 deep is refused, because it might run Maven with a
-  selection. The refusal names the word and does not claim a selection was
-  found. Name
-  the program literally and give its arguments as separate words. A
-  variable used as an argument (`-f "$m/pom.xml"`, `exit $v`) is fine.
+  **A program or argument the check cannot read is refused.** With
+  `dependencies`, a command is refused when its program is a shell expansion
+  (`$MVN test`, `"${MVN:-mvn}" test`), when it uses `env -S`/`--split-string`
+  or `xargs` (which appends its input to the command, or substitutes it
+  anywhere with `-I`), when shells are nested more than 4 deep, or when a
+  script has any command substitution (`$(...)`, also `$((...))`, or a
+  backquote, outside single quotes), wherever it is, because its output may
+  be the program or a selection. The refusal names the word and does not
+  claim a selection was found. Name the program literally and give its
+  arguments as separate words.
 
-  It is not a shell interpreter. Known false negatives: a selection reached
-  through a script, function, alias or program the command calls (a wrapper
-  script, `make`, `find -exec`), a short option with its value attached
-  (`-plrest-villains`), and a module-local `.mvn/maven.config` (Maven reads
-  the one at the project base directory it detects; the installer checks
-  only the root one). A word such as `echo MAVEN_ARGS=-pl` also counts as a
-  `MAVEN_ARGS` assignment.
+  It is not a shell interpreter. Known false negatives:
+  - a variable used as an argument is taken as it is (`-f "$m/pom.xml"`,
+    `exit $v` are fine), so a selection held in one (`mvn $OPTS`,
+    `${IFS}` tricks) is not seen;
+  - a selection reached through a script, function, alias or program the
+    command calls: a wrapper script, `make`, `find -exec`, `parallel`,
+    `sudo`, `su -c`, `busybox sh -c`, `source`/`.`;
+  - a script a shell reads from its standard input or a file:
+    `printf '...' | sh`, `sh <<<'...'`, a here-document, `sh script.sh`;
+  - a module-local `.mvn/maven.config` (Maven reads the one at the project
+    base directory it detects; the installer checks only the root one).
+
+  An attached value (`-plrest-villains`) is not a false negative: Maven 3.9
+  rejects it as an unrecognized option, so the run fails on its own. A word
+  such as `echo MAVEN_ARGS=-pl` also counts as a `MAVEN_ARGS` assignment.
 
   Use the per-module form instead:
 
