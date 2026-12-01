@@ -14,6 +14,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
@@ -340,6 +341,49 @@ func TestConnectedToolRepairNeedsRoomForOneToolRun(t *testing.T) {
 				t.Fatal("child allowance", calls, e)
 			}
 		})
+	}
+}
+
+// A manifest the policy does not bind (a reload in progress) decides
+// nothing: the handoff records no outcome (unavailable evidence) and the
+// derivation writes no child (its inbox delivery is retried), and both
+// proceed once the bound manifest is back.
+func TestConnectedRepairManifestReloadRetriesInsteadOfDeciding(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	other := project.Manifest{Version: project.ManifestVersion, Repository: "example/other", BaseBranch: "main",
+		Publication: project.Publication{Allow: []string{"**"}, MaxChangedFiles: 8, MaxChangedBytes: 65536, MaxFileBytes: 32768}}
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	count := func(query string) (n int) {
+		if e := f.Admin.Pool.QueryRow(query).Scan(&n); e != nil {
+			t.Fatal(e)
+		}
+		return n
+	}
+	project.SetInstalled(&other)
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e == nil || sent {
+		t.Fatal("handoff decided under an unbound manifest", sent, e)
+	}
+	if n := count(`SELECT count(*) FROM review_repair_handoffs`); n != 0 {
+		t.Fatal("outcome recorded under an unbound manifest", n)
+	}
+	project.SetInstalled(nil)
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff after the reload", sent, e)
+	}
+	project.SetInstalled(&other)
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e == nil {
+		t.Fatal("derived under an unbound manifest")
+	}
+	if n := count(`SELECT count(*) FROM execution_repairs`); n != 0 {
+		t.Fatal("child written under an unbound manifest", n)
+	}
+	project.SetInstalled(nil)
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive after the reload", e)
+	}
+	if n := count(`SELECT count(*) FROM execution_repairs`); n != 1 {
+		t.Fatal("child after the reload", n)
 	}
 }
 

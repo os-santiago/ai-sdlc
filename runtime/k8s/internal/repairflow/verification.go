@@ -33,15 +33,17 @@ func verificationEnabled(in Inputs) bool {
 	return e == nil && profile.MaxRepairs == 1 && profile.VerificationRepair
 }
 
-// testReport returns the manifest the policy binds and whether its
-// verification has a per-test (JUnit) report. Without one, nothing
-// deterministic can detect a weakened test, so no repair is derived.
-func testReport(repository string, p authority.Policy) (project.Verification, bool, bool) {
+// testReport returns the manifest the policy binds (with a verification)
+// and whether its verification has a per-test (JUnit) report. Without one,
+// nothing deterministic can detect a weakened test, so no repair is derived.
+// Callers read the repair's CI tools from this same manifest
+// (execution.ToolSpecOf), so the call floor and the report come from one read.
+func testReport(repository string, p authority.Policy) (project.Manifest, bool, bool) {
 	m, ok := project.Bound(repository, p.ProjectSHA256)
 	if !ok || m.Verification == nil {
-		return project.Verification{}, false, false
+		return project.Manifest{}, false, false
 	}
-	return *m.Verification, m.Verification.Result.JUnitPath != "", true
+	return m, m.Verification.Result.JUnitPath != "", true
 }
 
 // VerificationHandoff runs only in the verifier's bounded reconciler, after
@@ -127,7 +129,8 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		verified.WorkItemID != original.WorkItemID || verified.Generation != original.Generation || verified.IssueNumber != original.IssueNumber {
 		return terminal("stale")
 	}
-	if _, report, ok := testReport(verified.Repository, in.Policy); !ok {
+	manifest, report, ok := testReport(verified.Repository, in.Policy)
+	if !ok {
 		return terminal("stale")
 	} else if !report {
 		return terminal("no-test-report")
@@ -142,12 +145,8 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		}
 		return false, e
 	}
-	tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
-	if !ok {
-		return terminal("stale")
-	}
 	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
-	if e != nil || !enoughCalls(profile, tools, allowance) {
+	if e != nil || !enoughCalls(profile, execution.ToolSpecOf(manifest), allowance) {
 		return terminal("exhausted")
 	}
 	c := repair.Command{Version: repair.VerificationVersion, Repository: original.Repository, WorkItemID: original.WorkItemID, AuthorityRevision: in.Policy.Revision(),
@@ -289,7 +288,7 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 	if !ok || !report {
 		return nil, repair.ErrRepair
 	}
-	summary, e := verificationSummary(ctx, tx, c.Reference.VerificationID, refusal.Verification.PayloadDigest, c.Reference.FailureSHA256, manifest)
+	summary, e := verificationSummary(ctx, tx, c.Reference.VerificationID, refusal.Verification.PayloadDigest, c.Reference.FailureSHA256, *manifest.Verification)
 	if e != nil {
 		return nil, e
 	}
@@ -298,9 +297,8 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 		return nil, e
 	}
 	model, _ := json.Marshal(in.Runtime.Model)
-	tools, ok := execution.ToolsFor(original.Repository, in.Policy.ProjectSHA256)
-	if !ok || allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
-		!enoughCalls(in.Runtime.Profile, tools, allowance) {
+	if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
+		!enoughCalls(in.Runtime.Profile, execution.ToolSpecOf(manifest), allowance) {
 		return nil, repair.ErrRepair
 	}
 	snapshot, e := execution.RepairSnapshot(ctx, tx, in.Policy, in.Intake, original)

@@ -52,15 +52,29 @@ func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 	}
 }
 
-// Run takes its generation profile only from generationProfile and never
-// sets the generation time itself, so the repair cut cannot drift back to an
-// inline min(maxSeconds, remaining).
+// Run takes its generation profile only from generationProfile, at the
+// current time, into the profile it then uses (p, ok :=
+// generationProfile(a, p, time.Now())), and never sets the generation time
+// itself, so the repair cut cannot drift back to an inline
+// min(maxSeconds, remaining), be discarded, or be computed at another instant.
 func TestRunCutsTheGenerationOnlyThroughGenerationProfile(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "launch_linux.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var calls, assigns int
+	ident := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	now := func(e ast.Expr) bool {
+		call, ok := e.(*ast.CallExpr)
+		if !ok || len(call.Args) != 0 {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		return ok && ident(sel.X, "time") && sel.Sel.Name == "Now"
+	}
+	var pinned, calls, forbidden int
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Name.Name != "Run" || fn.Recv != nil {
@@ -69,23 +83,29 @@ func TestRunCutsTheGenerationOnlyThroughGenerationProfile(t *testing.T) {
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.CallExpr:
-				if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "generationProfile" {
+				if ident(n.Fun, "generationProfile") {
 					calls++
 				}
-				if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "RepairGenerationSeconds" {
-					assigns++
+				if ident(n.Fun, "RepairGenerationSeconds") {
+					forbidden++
 				}
 			case *ast.AssignStmt:
 				for _, lhs := range n.Lhs {
 					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "MaxSeconds" {
-						assigns++
+						forbidden++
+					}
+				}
+				if len(n.Lhs) == 2 && len(n.Rhs) == 1 && ident(n.Lhs[0], "p") && ident(n.Lhs[1], "ok") {
+					if call, ok := n.Rhs[0].(*ast.CallExpr); ok && ident(call.Fun, "generationProfile") && len(call.Args) == 3 &&
+						ident(call.Args[0], "a") && ident(call.Args[1], "p") && now(call.Args[2]) {
+						pinned++
 					}
 				}
 			}
 			return true
 		})
 	}
-	if calls != 1 || assigns != 0 {
-		t.Fatal("Run's generation cut", calls, assigns)
+	if pinned != 1 || calls != 1 || forbidden != 0 {
+		t.Fatal("Run's generation cut", pinned, calls, forbidden)
 	}
 }
