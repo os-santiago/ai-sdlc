@@ -95,8 +95,16 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 - the cell: release, image lock digest, model alias and corpus. Batteries
   from different cells are refused.
 
-The battery scores a finished trial; a timed-out trial takes the console's
-verdict when the flow ended. A flow still in progress is never dropped, and a
+Observed states say what happened (`delivered`, `stopped` with its stage
+and reason, `in-progress`, `incomplete`, `not-triggered`), never whether it
+was right: that is the battery's `scored`. Each row names its verdict source.
+The battery decides a finished trial. A timed-out trial takes the console's
+verdict only when the flow's last event is at or after the attempt's start;
+an older flow is an earlier run's, so the row stays incomplete. A partial
+battery's current issue is in progress, or incomplete when the battery
+stopped. Batteries must share one repository, and each identity field must be
+recorded by every battery or by none; `--model-alias` and `--release` only
+name a field no battery records. A flow still in progress is never dropped, and a
 console flow or execution outside the evaluation set is listed as its own
 row. The evaluation set is the `--seeded` issues plus every battery issue
 (or, with neither, every joined issue).

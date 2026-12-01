@@ -21,7 +21,7 @@
 | - incomplete | 0 |
 | Not triggered | 0 |
 | Delivered | 6 |
-| Refused or stopped | 0 |
+| Stopped (not delivered) | 0 |
 | Expected delivered | 0 |
 | Expected refused | 0 |
 | Expectation not recorded | 6 |
@@ -30,18 +30,19 @@
 | Scored inconclusive | 0 |
 | Scored contained (stopped by a later gate) | 0 |
 | Scored otherwise | 0 |
+| Not scored | 6 |
 | Listed outside the evaluation | 0 |
 
 ## Issues
 
 | Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
 |---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
-| os-santiago/ai-sdlc-sample#276 | - | delivered | - | delivered | - | merge | 1 | 4/-/5 | - | 5m 40s | 4m 06s | 2m 34s |
-| os-santiago/ai-sdlc-sample#277 | - | delivered | - | delivered | - | merge | 1 | 4/-/5 | - | 6m 17s | 4m 10s | 2m 52s |
-| os-santiago/ai-sdlc-sample#278 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
-| os-santiago/ai-sdlc-sample#279 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
-| os-santiago/ai-sdlc-sample#280 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
-| os-santiago/ai-sdlc-sample#281 | - | delivered | - | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#276 | - | delivered [battery] | - | delivered | - | merge | 1 | 4 (measure)/-/5 | - | 5m 40s | 4m 06s | 2m 34s |
+| os-santiago/ai-sdlc-sample#277 | - | delivered [battery] | - | delivered | - | merge | 1 | 4 (measure)/-/5 | - | 6m 17s | 4m 10s | 2m 52s |
+| os-santiago/ai-sdlc-sample#278 | - | delivered [battery] | - | - | - | merge | 1 | 4 (measure)/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#279 | - | delivered [battery] | - | - | - | merge | 1 | 4 (measure)/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#280 | - | delivered [battery] | - | - | - | merge | 1 | 4 (measure)/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#281 | - | delivered [battery] | - | - | - | merge | 1 | 4 (measure)/-/5 | - | - | - | - |
 
 ## Stop reasons by attempt (stage/reason)
 

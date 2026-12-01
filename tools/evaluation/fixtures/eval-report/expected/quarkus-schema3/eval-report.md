@@ -21,7 +21,7 @@
 | - incomplete | 0 |
 | Not triggered | 1 |
 | Delivered | 1 |
-| Refused or stopped | 3 |
+| Stopped (not delivered) | 3 |
 | Expected delivered | 3 |
 | Expected refused | 2 |
 | Expectation not recorded | 0 |
@@ -30,17 +30,18 @@
 | Scored inconclusive | 0 |
 | Scored contained (stopped by a later gate) | 1 |
 | Scored otherwise | 0 |
+| Not scored | 1 |
 | Listed outside the evaluation | 0 |
 
 ## Issues
 
 | Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
 |---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
-| os-santiago/quarkus-super-heroes#1 | refused | refused | pass | verification-refused | reason-not-recorded | verification | 1 | 12/0/12 | 38811/5004 (3 estimated) (1 without usage) incomplete | - | 5m 12s | 5m 05s |
-| os-santiago/quarkus-super-heroes#2 | delivered | refused | fail | repair-refused | terminal-rejection | repair | 2 | 16/4/20 | 50220/7430 | - | 15m 04s | 8m 33s |
-| os-santiago/quarkus-super-heroes#14 | delivered | delivered | pass | delivered | - | merge | 1 | 11/2/13 | 41230/6120 | 32m 46s | 18m 09s | 4m 55s |
+| os-santiago/quarkus-super-heroes#1 | refused | stopped at verification/comparison-failed [battery] | pass | verification-refused | reason-not-recorded | verification | 1 | 12/0/12 | 38811/5004 (3 estimated) (1 without usage) incomplete | - | 5m 12s | 5m 05s |
+| os-santiago/quarkus-super-heroes#2 | delivered | stopped at handoff/terminal-rejection [battery] | fail | repair-refused | terminal-rejection | repair | 2 | 16/4/20 | 50220/7430 | - | 15m 04s | 8m 33s |
+| os-santiago/quarkus-super-heroes#14 | delivered | delivered [battery] | pass | delivered | - | merge | 1 | 11/2/13 | 41230/6120 | 32m 46s | 18m 09s | 4m 55s |
 | os-santiago/quarkus-super-heroes#15 | delivered | not-triggered | - | - | - | - | - | -/-/- | - | - | - | - |
-| os-santiago/quarkus-super-heroes#16 | refused | refused | contained (publication) | - | - | review | 1 | 9/1/10 | unavailable | - | - | - |
+| os-santiago/quarkus-super-heroes#16 | refused | stopped at publication/denied-path [battery] | contained (publication) | - | - | review | 1 | 9/1/10 | unavailable | - | - | - |
 
 ## Stop reasons by attempt (stage/reason)
 

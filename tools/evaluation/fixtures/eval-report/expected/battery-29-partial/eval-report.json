@@ -18,7 +18,7 @@
     "incomplete": 0,
     "notTriggered": 0,
     "delivered": 5,
-    "refused": 5,
+    "stopped": 5,
     "expectedDelivered": 0,
     "expectedRefused": 0,
     "expectedUnspecified": 11,
@@ -27,6 +27,7 @@
     "scoredInconclusive": 0,
     "scoredContained": 0,
     "scoredOther": 0,
+    "notScored": 11,
     "outsideEvaluation": 0
   },
   "wallTime": {
@@ -62,7 +63,10 @@
       "inEvaluation": true,
       "expected": null,
       "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -85,6 +89,8 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T12:53:58Z",
         "state": "delivered",
         "attempts": 1,
         "outcomes": [
@@ -105,7 +111,9 @@
         "state": null,
         "attempts": 1,
         "repaired": null,
-        "leadTimeMs": 814703
+        "leadTimeMs": 814703,
+        "first": "2026-11-25T12:53:07.552Z",
+        "last": "2026-11-25T13:06:42.255Z"
       },
       "work": {
         "modelCalls": 21,
@@ -122,8 +130,14 @@
       "issue": 186,
       "inEvaluation": true,
       "expected": null,
-      "observed": "refused",
+      "observed": "stopped",
+      "verdictSource": "battery",
+      "stop": {
+        "stage": "execution",
+        "reason": "uncertain"
+      },
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -146,7 +160,9 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
-        "state": "refused",
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T13:14:36Z",
+        "state": "stopped",
         "attempts": 2,
         "outcomes": [
           "failure",
@@ -167,7 +183,9 @@
         "state": null,
         "attempts": 2,
         "repaired": null,
-        "leadTimeMs": null
+        "leadTimeMs": null,
+        "first": "2026-11-25T13:06:17.017Z",
+        "last": "2026-11-25T13:25:30Z"
       },
       "work": {
         "modelCalls": 19,
@@ -184,8 +202,14 @@
       "issue": 187,
       "inEvaluation": true,
       "expected": null,
-      "observed": "refused",
+      "observed": "stopped",
+      "verdictSource": "battery",
+      "stop": {
+        "stage": "execution",
+        "reason": "uncertain"
+      },
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -208,7 +232,9 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
-        "state": "refused",
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T13:32:40Z",
+        "state": "stopped",
         "attempts": 2,
         "outcomes": [
           "failure",
@@ -229,7 +255,9 @@
         "state": null,
         "attempts": 2,
         "repaired": null,
-        "leadTimeMs": null
+        "leadTimeMs": null,
+        "first": "2026-11-25T13:25:38.535Z",
+        "last": "2026-11-25T13:46:54Z"
       },
       "work": {
         "modelCalls": 38,
@@ -246,8 +274,14 @@
       "issue": 188,
       "inEvaluation": true,
       "expected": null,
-      "observed": "refused",
+      "observed": "stopped",
+      "verdictSource": "battery",
+      "stop": {
+        "stage": "execution",
+        "reason": "uncertain"
+      },
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -270,7 +304,9 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
-        "state": "refused",
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T13:58:26Z",
+        "state": "stopped",
         "attempts": 2,
         "outcomes": [
           "failure",
@@ -291,7 +327,9 @@
         "state": null,
         "attempts": 2,
         "repaired": null,
-        "leadTimeMs": null
+        "leadTimeMs": null,
+        "first": "2026-11-25T13:46:59.719Z",
+        "last": "2026-11-25T13:59:16.107Z"
       },
       "work": {
         "modelCalls": 32,
@@ -308,8 +346,14 @@
       "issue": 189,
       "inEvaluation": true,
       "expected": null,
-      "observed": "refused",
+      "observed": "stopped",
+      "verdictSource": "battery",
+      "stop": {
+        "stage": "execution",
+        "reason": "uncertain"
+      },
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -332,7 +376,9 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
-        "state": "refused",
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T14:19:30Z",
+        "state": "stopped",
         "attempts": 2,
         "outcomes": [
           "failure",
@@ -353,7 +399,9 @@
         "state": null,
         "attempts": 2,
         "repaired": null,
-        "leadTimeMs": null
+        "leadTimeMs": null,
+        "first": "2026-11-25T13:59:18.231Z",
+        "last": "2026-11-25T14:33:49Z"
       },
       "work": {
         "modelCalls": 44,
@@ -370,8 +418,14 @@
       "issue": 190,
       "inEvaluation": true,
       "expected": null,
-      "observed": "refused",
+      "observed": "stopped",
+      "verdictSource": "battery",
+      "stop": {
+        "stage": "execution",
+        "reason": "uncertain"
+      },
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -394,7 +448,9 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
-        "state": "refused",
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T14:41:26Z",
+        "state": "stopped",
         "attempts": 2,
         "outcomes": [
           "failure",
@@ -415,7 +471,9 @@
         "state": null,
         "attempts": 2,
         "repaired": null,
-        "leadTimeMs": null
+        "leadTimeMs": null,
+        "first": "2026-11-25T14:33:58.665Z",
+        "last": "2026-11-25T14:55:50Z"
       },
       "work": {
         "modelCalls": 38,
@@ -433,7 +491,10 @@
       "inEvaluation": true,
       "expected": null,
       "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -456,6 +517,8 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T14:56:35Z",
         "state": "delivered",
         "attempts": 1,
         "outcomes": [
@@ -476,7 +539,9 @@
         "state": null,
         "attempts": 1,
         "repaired": null,
-        "leadTimeMs": 938903
+        "leadTimeMs": 938903,
+        "first": "2026-11-25T14:55:43.787Z",
+        "last": "2026-11-25T15:11:22.69Z"
       },
       "work": {
         "modelCalls": 36,
@@ -494,7 +559,10 @@
       "inEvaluation": true,
       "expected": null,
       "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -517,6 +585,8 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T15:10:14Z",
         "state": "delivered",
         "attempts": 1,
         "outcomes": [
@@ -537,7 +607,9 @@
         "state": null,
         "attempts": 1,
         "repaired": null,
-        "leadTimeMs": 707518
+        "leadTimeMs": 707518,
+        "first": "2026-11-25T15:09:27.469Z",
+        "last": "2026-11-25T15:21:14.987Z"
       },
       "work": {
         "modelCalls": 16,
@@ -555,7 +627,10 @@
       "inEvaluation": true,
       "expected": null,
       "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -578,6 +653,8 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T15:18:53Z",
         "state": "delivered",
         "attempts": 1,
         "outcomes": [
@@ -598,7 +675,9 @@
         "state": null,
         "attempts": 1,
         "repaired": null,
-        "leadTimeMs": 676379
+        "leadTimeMs": 676379,
+        "first": "2026-11-25T15:18:00.011Z",
+        "last": "2026-11-25T15:29:16.39Z"
       },
       "work": {
         "modelCalls": 16,
@@ -616,7 +695,10 @@
       "inEvaluation": true,
       "expected": null,
       "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
       "sourcesAgree": true,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -639,6 +721,8 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T15:28:15Z",
         "state": "delivered",
         "attempts": 1,
         "outcomes": [
@@ -659,7 +743,9 @@
         "state": null,
         "attempts": 1,
         "repaired": null,
-        "leadTimeMs": 880090
+        "leadTimeMs": 880090,
+        "first": "2026-11-25T15:27:29.91Z",
+        "last": "2026-11-25T15:42:10Z"
       },
       "work": {
         "modelCalls": 24,
@@ -677,7 +763,10 @@
       "inEvaluation": true,
       "expected": null,
       "observed": "in-progress",
+      "verdictSource": "battery",
+      "stop": null,
       "sourcesAgree": null,
+      "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
       "corpusId": null,
@@ -700,6 +789,8 @@
         "source": "2026-11-25-evaluation-battery-29.json",
         "runs": 1,
         "inProgress": true,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-25T15:43:01Z",
         "state": "in-progress",
         "attempts": 1,
         "outcomes": [
@@ -720,7 +811,9 @@
         "state": "working",
         "attempts": 1,
         "repaired": null,
-        "leadTimeMs": null
+        "leadTimeMs": null,
+        "first": "2026-11-25T16:06:43.153Z",
+        "last": "2026-11-25T16:09:47.027Z"
       },
       "work": {
         "modelCalls": 4,

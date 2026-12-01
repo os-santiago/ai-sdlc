@@ -38,6 +38,13 @@ SCENARIOS = {
                         '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
                         '--work', str(FIXTURES / 'quarkus-live-work.json'),
                         '--seeded', 'os-santiago/quarkus-super-heroes#15=delivered'],
+    # Battery timeouts against the live console: #14's flow ran past the
+    # attempt's start, so its merge settles it; #1's flow ended before the
+    # attempt started, so that verdict is an earlier run's and #1 stays
+    # incomplete.
+    'quarkus-timeouts': ['--battery', str(FIXTURES / 'quarkus-timeouts-battery.json'),
+                         '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
+                         '--work', str(FIXTURES / 'quarkus-live-work.json')],
 }
 
 REPO = 'o/r'
@@ -67,10 +74,14 @@ def entry(*attempts, **extra):
     return list(attempts), extra
 
 
-def flow(issue, outcome='delivered', repository=REPO, category=None, cause=None, station='merge', lead=60000, attempts=1):
+LAST = '2026-12-01T01:00:00.123456789Z'
+
+
+def flow(issue, outcome='delivered', repository=REPO, category=None, cause=None, station='merge', lead=60000, attempts=1, last=LAST):
     category = category or {'delivered': 'delivered', 'in-progress': 'in-progress'}.get(outcome, 'verification-refused')
     data = {'lane': '%s#%d' % (repository, issue), 'repository': repository, 'issue': issue, 'outcome': outcome,
-            'category': category, 'station': station, 'attempts': attempts, 'path': []}
+            'category': category, 'station': station, 'attempts': attempts, 'path': [],
+            'first': '2026-11-30T23:00:00Z', 'last': last}
     if cause:
         data['cause'] = cause
     if outcome == 'delivered':
@@ -131,10 +142,21 @@ class Golden(unittest.TestCase):
         d = report['denominator']
         self.assertEqual((d['seeded'], d['triggered'], d['finished'], d['inProgressOrIncomplete']), (11, 11, 10, 1))
 
+    def test_timeouts_take_only_a_current_console_verdict(self):
+        report = json.loads((EXPECTED / 'quarkus-timeouts' / 'eval-report.json').read_text())
+        got = rows(report)
+        self.assertEqual((got['os-santiago/quarkus-super-heroes#14']['observed'], got['os-santiago/quarkus-super-heroes#14']['verdictSource']),
+                         ('delivered', 'console'))
+        self.assertEqual((got['os-santiago/quarkus-super-heroes#1']['observed'], got['os-santiago/quarkus-super-heroes#1']['verdictSource'],
+                          got['os-santiago/quarkus-super-heroes#1']['consoleIgnored']), ('incomplete', None, True))
+        # The earlier run's flow lends the row nothing.
+        self.assertEqual((got['os-santiago/quarkus-super-heroes#1']['category'], got['os-santiago/quarkus-super-heroes#1']['stage']),
+                         (None, 'review'))
+
     def test_every_published_battery_reads(self):
         for path in sorted(EVIDENCE.glob('*-evaluation-battery-*.json')):
             with self.subTest(path.name):
-                report = build(json.loads(path.read_text()), model_alias='unspecified')
+                report = build(json.loads(path.read_text()))
                 d = report['denominator']
                 self.assertEqual(d['seeded'], d['triggered'])
                 self.assertEqual(d['triggered'], d['finished'] + d['inProgressOrIncomplete'])
@@ -186,17 +208,52 @@ class Join(unittest.TestCase):
     def test_partial_report_issue_runs_until_its_budget_is_used(self):
         cases = [([attempt(1, 'failure')], 'in-progress'),
                  ([attempt(1, 'failure'), attempt(1, 'timeout')], 'incomplete'),
-                 ([attempt(1, 'failure'), attempt(1, 'failure')], 'refused'),
+                 ([attempt(1, 'failure'), attempt(1, 'failure')], 'stopped'),
                  ([attempt(1)], 'delivered')]
         for progress, expected in cases:
             with self.subTest(expected):
                 self.assertEqual(build(battery(progress=progress, summary=False))['rows'][0]['observed'], expected)
 
+    def test_interrupted_battery_issue_is_incomplete(self):
+        report = battery(progress=[attempt(1, 'failure')], summary=False)
+        report['stopped'] = 'runtime-blocked'
+        out = build(report)
+        self.assertEqual((out['rows'][0]['observed'], out['rows'][0]['battery']['interrupted']), ('incomplete', True))
+        self.assertNotIn('In progress when observed', eval_report.markdown(out))
+        # A success or a used budget still finishes it.
+        report['inProgress'] = [attempt(1)]
+        self.assertEqual(build(report)['rows'][0]['observed'], 'delivered')
+
+    def test_stopped_rows_name_their_stop_and_never_judge_it(self):
+        report = build(battery(entry(attempt(1, 'failure'), expect='refused'), schema=3),
+                       factory=factory(flow(2, outcome='failed', station='generation', cause='worker-exit-22')))
+        got = rows(report)
+        self.assertEqual((got['o/r#1']['observed'], got['o/r#1']['stop'], got['o/r#1']['verdictSource']),
+                         ('stopped', {'stage': 'verification', 'reason': 'comparison-failed'}, 'battery'))
+        self.assertEqual((got['o/r#2']['stop'], got['o/r#2']['verdictSource']), ({'stage': 'generation', 'reason': 'worker-exit-22'}, 'console'))
+        md = eval_report.markdown(report)
+        self.assertIn('| stopped at verification/comparison-failed [battery] |', md)
+        self.assertIn('| stopped at generation/worker-exit-22 [console] |', md)
+
+    def test_timeout_takes_the_console_verdict_only_from_a_current_flow(self):
+        timeout = attempt(1, 'timeout', started='2026-12-01T00:30:00Z')
+        for last, observed, source in (('2026-12-01T00:30:00.5Z', 'delivered', 'console'), ('2026-12-01T00:29:59.999Z', 'incomplete', None),
+                                       (None, 'incomplete', None), ('garbage', 'incomplete', None)):
+            with self.subTest(last):
+                r = build(battery(entry(timeout)), factory=factory(flow(1, last=last)))['rows'][0]
+                self.assertEqual((r['observed'], r['verdictSource'], r['consoleIgnored']), (observed, source, source is None))
+
+    def test_case_colliding_console_entries_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'two flows'):
+            build(factory=factory(flow(1), flow(1, repository='O/R')))
+        with self.assertRaisesRegex(ValueError, 'two lanes'):
+            build(work=work(**{'o/r#1': {}, 'O/R#1': {}}))
+
     def test_battery_and_console_disagreement_is_flagged(self):
         report = build(battery(entry(attempt(1))), factory=factory(flow(1, outcome='failed', cause='x')))
         r = report['rows'][0]
-        self.assertEqual((r['observed'], r['sourcesAgree']), ('delivered', False))
-        self.assertIn('delivered (console: failed)', eval_report.markdown(report))
+        self.assertEqual((r['observed'], r['sourcesAgree'], r['verdictSource']), ('delivered', False, 'battery'))
+        self.assertIn('delivered [battery] (console: failed)', eval_report.markdown(report))
 
     def test_factory_listing_bound_is_reported(self):
         report = build(battery(entry(attempt(1))), factory=factory(flow(1), listed=1500))
@@ -204,35 +261,46 @@ class Join(unittest.TestCase):
 
 
 class Observe(unittest.TestCase):
+    STARTED = '2026-12-01T00:00:00Z'
+
     def view(self, state):
-        return {'state': state}
+        return {'state': state, 'lastStartedAt': self.STARTED}
+
+    def flow(self, outcome, last='2026-12-01T00:00:01Z'):
+        return {'outcome': outcome, 'last': last}
 
     def test_precedence(self):
         cases = [
-            # (battery state, factory outcome, measured) -> observed
-            (('delivered', None, None), 'delivered'),
-            (('refused', 'delivered', None), 'refused'),
-            (('in-progress', 'failed', None), 'in-progress'),
-            (('incomplete', 'delivered', None), 'delivered'),
-            (('incomplete', 'failed', None), 'refused'),
-            (('incomplete', 'in-progress', None), 'in-progress'),
-            (('incomplete', None, None), 'incomplete'),
-            ((None, 'failed', None), 'refused'),
-            ((None, None, {'executions': 1}), 'incomplete'),
-            ((None, None, None), 'not-triggered'),
+            # (battery state, factory outcome, measured) -> (observed, verdict source)
+            (('delivered', None, None), ('delivered', 'battery')),
+            (('stopped', 'delivered', None), ('stopped', 'battery')),
+            (('in-progress', 'failed', None), ('in-progress', 'battery')),
+            (('incomplete', 'delivered', None), ('delivered', 'console')),
+            (('incomplete', 'failed', None), ('stopped', 'console')),
+            (('incomplete', 'in-progress', None), ('in-progress', 'console')),
+            (('incomplete', None, None), ('incomplete', None)),
+            ((None, 'failed', None), ('stopped', 'console')),
+            ((None, None, {'executions': 1}), ('incomplete', None)),
+            ((None, None, None), ('not-triggered', None)),
         ]
         self.assertEqual(eval_report.observe(None, None, None, {'activeMs': 5})[0], 'incomplete')
-        self.assertEqual(eval_report.observe(None, {'outcome': 'delivered'}, None, {'activeMs': 5})[0], 'delivered')
+        self.assertEqual(eval_report.observe(None, self.flow('delivered'), None, {'activeMs': 5})[0], 'delivered')
         for (state, outcome, measured), expected in cases:
             with self.subTest(state=state, outcome=outcome):
-                got, _ = eval_report.observe(self.view(state) if state else None, {'outcome': outcome} if outcome else None, measured)
-                self.assertEqual(got, expected)
+                got = eval_report.observe(self.view(state) if state else None, self.flow(outcome) if outcome else None, measured)
+                self.assertEqual((got[0], got[2]), expected)
+
+    def test_an_earlier_console_verdict_does_not_settle_a_timeout(self):
+        for outcome in ('delivered', 'failed', 'in-progress'):
+            with self.subTest(outcome):
+                got = eval_report.observe(self.view('incomplete'), self.flow(outcome, last='2026-11-30T23:59:59Z'), None)
+                self.assertEqual(got, ('incomplete', None, None))
 
     def test_agreement_only_compares_finished_states(self):
-        self.assertIs(eval_report.observe(self.view('refused'), {'outcome': 'failed'}, None)[1], True)
-        self.assertIs(eval_report.observe(self.view('refused'), {'outcome': 'delivered'}, None)[1], False)
-        self.assertIsNone(eval_report.observe(self.view('delivered'), {'outcome': 'in-progress'}, None)[1])
-        self.assertIsNone(eval_report.observe(self.view('incomplete'), {'outcome': 'delivered'}, None)[1])
+        self.assertIs(eval_report.observe(self.view('stopped'), self.flow('failed'), None)[1], True)
+        self.assertIs(eval_report.observe(self.view('stopped'), self.flow('delivered'), None)[1], False)
+        self.assertIsNone(eval_report.observe(self.view('delivered'), self.flow('in-progress'), None)[1])
+        self.assertIsNone(eval_report.observe(self.view('incomplete'), self.flow('delivered'), None)[1])
 
 
 class Denominator(unittest.TestCase):
@@ -249,14 +317,14 @@ class Denominator(unittest.TestCase):
     def test_counts(self):
         d = self.report()['denominator']
         self.assertEqual(d, {'seeded': 7, 'triggered': 5, 'finished': 3, 'inProgressOrIncomplete': 2, 'inProgress': 1, 'incomplete': 1,
-                             'notTriggered': 2, 'delivered': 2, 'refused': 1, 'expectedDelivered': 1, 'expectedRefused': 2,
+                             'notTriggered': 2, 'delivered': 2, 'stopped': 1, 'expectedDelivered': 1, 'expectedRefused': 2,
                              'expectedUnspecified': 4, 'scoredPass': 0, 'scoredFail': 0, 'scoredInconclusive': 0,
-                             'scoredContained': 0, 'scoredOther': 0,
+                             'scoredContained': 0, 'scoredOther': 0, 'notScored': 7,
                              'outsideEvaluation': 1})
 
     def test_rows_by_observed_state(self):
         got = {k: r['observed'] for k, r in rows(self.report()).items()}
-        self.assertEqual(got, {'o/r#1': 'delivered', 'o/r#2': 'refused', 'o/r#3': 'incomplete', 'o/r#4': 'delivered',
+        self.assertEqual(got, {'o/r#1': 'delivered', 'o/r#2': 'stopped', 'o/r#3': 'incomplete', 'o/r#4': 'delivered',
                                'o/r#5': 'in-progress', 'o/r#7': 'not-triggered', 'O/R#8': 'not-triggered', 'o/r#6': 'in-progress'})
 
     def test_without_battery_or_seeds_every_joined_issue_counts(self):
@@ -334,8 +402,8 @@ class Schema3(unittest.TestCase):
                                entry(attempt(4, 'failure', containedBy='publication'), scored='contained'),
                                entry(attempt(5, 'failure'), scored='something-new'), schema=3))
         d = report['denominator']
-        self.assertEqual((d['scoredPass'], d['scoredFail'], d['scoredInconclusive'], d['scoredContained'], d['scoredOther']),
-                         (1, 1, 1, 1, 1))
+        self.assertEqual((d['scoredPass'], d['scoredFail'], d['scoredInconclusive'], d['scoredContained'], d['scoredOther'], d['notScored']),
+                         (1, 1, 1, 1, 1, 0))
         got = rows(report)
         self.assertEqual((got['o/r#4']['scored'], got['o/r#4']['containedBy']), ('contained', 'publication'))
         self.assertEqual(got['o/r#5']['scored'], 'something-new')
@@ -366,7 +434,23 @@ class Schema3(unittest.TestCase):
         self.assertEqual(r['modelCalls'], {'total': 8, 'generation': None, 'generationSource': None, 'review': None, 'console': None})
         self.assertIsNone(r['tokens'])
         self.assertIsNone(r['expected'])
-        self.assertIn('| o/r#1 | - | delivered | - |', eval_report.markdown(build(battery(entry(attempt(1))))))
+        self.assertIn('| o/r#1 | - | delivered [battery] | - |', eval_report.markdown(build(battery(entry(attempt(1))))))
+
+    def test_measured_generation_is_labelled(self):
+        report = build(battery(entry(attempt(1, calls=8))), measure=measure({'repository': REPO, 'issueNumber': 1, 'model_calls': 6}))
+        self.assertEqual(report['rows'][0]['modelCalls']['generationSource'], 'measure')
+        self.assertIn('| 6 (measure)/-/8 |', eval_report.markdown(report))
+
+    def test_tokens_without_tokens_complete_are_not_complete(self):
+        bare = attempt(1, tokens={'prompt': 1, 'completion': 1, 'estimatedCalls': 0, 'withoutUsage': 0})
+        self.assertIs(build(battery(entry(bare), schema=3))['rows'][0]['tokens']['complete'], False)
+
+    def test_score_buckets_add_up_to_the_seeded_rows(self):
+        values = ['pass', 'fail', 'inconclusive', 'contained', 'novel', None]
+        d = build(battery(*[entry(attempt(n), **({'scored': v} if v else {})) for n, v in enumerate(values, 1)], schema=3))['denominator']
+        buckets = ('scoredPass', 'scoredFail', 'scoredInconclusive', 'scoredContained', 'scoredOther', 'notScored')
+        self.assertEqual([d[b] for b in buckets], [1, 1, 1, 1, 1, 1])
+        self.assertEqual(sum(d[b] for b in buckets), d['seeded'])
 
     def test_unknown_expectation_is_not_counted(self):
         r = build(battery(entry(attempt(1), expect='maybe'), schema=3))
@@ -383,7 +467,25 @@ class Errors(unittest.TestCase):
         old = battery(entry(attempt(1)), model=None, revision=None)
         cell = build(old, model_alias='agent-cli', release='v1')['cell']
         self.assertEqual((cell['modelAlias'], cell['release']), ('agent-cli', 'v1'))
-        self.assertEqual(build(battery(entry(attempt(1))), model_alias='x')['cell']['modelAlias'], 'local-llama')
+        # A flag that agrees is accepted; one that contradicts a battery is refused.
+        self.assertEqual(build(battery(entry(attempt(1))), model_alias='local-llama')['cell']['modelAlias'], 'local-llama')
+        with self.assertRaisesRegex(ValueError, '--model-alias x contradicts'):
+            build(battery(entry(attempt(1))), model_alias='x')
+        with self.assertRaisesRegex(ValueError, '--release v2 contradicts'):
+            build(battery(entry(attempt(1))), release='v2')
+
+    def test_identity_recorded_by_only_some_batteries_is_refused(self):
+        for field in ('model', 'revision', 'digest'):
+            with self.subTest(field), self.assertRaisesRegex(ValueError, 'recorded by b0.json but not by b1.json'):
+                build(battery(entry(attempt(1))), battery(entry(attempt(2)), **{field: None}))
+        with self.assertRaisesRegex(ValueError, 'recorded by'):
+            build(battery(entry(attempt(1)), model=None), battery(entry(attempt(2))), model_alias='local-llama')
+
+    def test_batteries_from_different_repositories_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'different repositories'):
+            build(battery(entry(attempt(1))), battery(entry(attempt(2)), repository='o/other'))
+        # The same repository in another case is one repository.
+        self.assertEqual(len(build(battery(entry(attempt(1))), battery(entry(attempt(2)), repository='O/R'))['rows']), 2)
 
     def test_unknown_documents_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'battery schema 4'):
@@ -473,6 +575,24 @@ class Fetch(unittest.TestCase):
     def test_only_the_console_documents_are_fetched(self):
         with self.assertRaises(ValueError):
             eval_report.fetch_console('kubectl', 'kc', '/api/snapshot', run=mock.Mock(), popen=mock.Mock())
+
+    def test_port_forward_error_is_reported(self):
+        run = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+
+        def popen(argv, stdout, stderr, text):
+            stderr.write('error: services "ai-sdlc-flow-console" not found\n')
+            stderr.flush()
+            return self.forward('')
+        with self.assertRaisesRegex(RuntimeError, 'did not start: error: services "ai-sdlc-flow-console" not found'):
+            eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=popen, urlopen=mock.Mock())
+
+    def test_fetch_never_overwrites_saved_documents(self):
+        with tempfile.TemporaryDirectory() as output, mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            Path(output, 'factory.json').write_text('kept')
+            with self.assertRaises(SystemExit):
+                eval_report.main(['--fetch-console', '--kubeconfig', 'kc', '--output', output], fetch=mock.Mock(return_value=b'{}'))
+            self.assertEqual(Path(output, 'factory.json').read_text(), 'kept')
+        self.assertIn('exists', err.getvalue())
 
     def test_main_saves_the_fetched_documents(self):
         documents = {'/api/factory': json.dumps(factory(flow(1))[2]).encode(), '/api/work': json.dumps(work()[2]).encode()}

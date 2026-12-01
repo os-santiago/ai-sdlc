@@ -461,6 +461,7 @@ class PlaybookGuards(unittest.TestCase):
         listing = query[query.index("'executionList'"):query.index("'reviewRuns'")]
         # The issue comes from the request payload, null unless it is a number.
         self.assertIn("jsonb_typeof(convert_from(e.payload, 'UTF8')::jsonb -> 'issueNumber') = 'number'", listing)
+        self.assertIn("(convert_from(e.payload, 'UTF8')::jsonb ->> 'issueNumber') ~ '^[0-9]{1,9}$'", listing)
         self.assertIn('END AS "issueNumber"', listing)
 
 
