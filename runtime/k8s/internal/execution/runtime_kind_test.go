@@ -245,7 +245,10 @@ func TestRealCandidateRecoveryFixture(t *testing.T) {
 	write("token", []byte(in.Config.BearerToken))
 	write("ca", in.Config.CA)
 	runtime := Runtime{Component: &bootstrap.Component{Name: "worker", DB: db, PolicyPath: filepath.Join(root, "no-new-work-authority")}, ConfigPath: filepath.Join(root, "runtime"), TokenPath: filepath.Join(root, "token"), CAPath: filepath.Join(root, "ca"), APIServer: in.Config.APIServer}
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	// Recovery waits for the real claim to expire: the crashed run's whole
+	// lifecycle claim (maxSeconds plus store.ClaimOverheadSeconds) and 30 s
+	// for the cleanup that follows.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(in.Runtime.Profile.MaxSeconds+store.ClaimOverheadSeconds+30)*time.Second)
 	defer cancel()
 	var initial int
 	if db.Pool.QueryRow(`SELECT count(*) FROM execution_requests WHERE state='claimed'`).Scan(&initial) != nil || initial != 1 {

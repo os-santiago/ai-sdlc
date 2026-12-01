@@ -28,10 +28,16 @@ type Runtime struct {
 // completed its work or performed no new work. Cleanup uncertainty and
 // post-claim failures stop both; review-passed already confirms cleanup. An
 // unavailable gateway or sandbox RuntimeClass stops review before any claim.
+// Only the exact stops PollOnce returns for those checks count: the bare
+// ControllerError, or the sandbox stop with the check's reason attached. A
+// stop wrapped any other way could come from a later step.
 func VerificationMayProceed(state string, err error) bool {
 	if err != nil {
-		var diagnostic ControllerError
-		return errors.As(err, &diagnostic) && !diagnostic.CleanupPending && (diagnostic.Stage == "gateway-unavailable" || diagnostic.Stage == "gateway-profile-unfit" || diagnostic.Stage == "sandbox-runtime-class")
+		if cause, ok := podtransport.RuntimeClassStopCause(err); ok {
+			err = cause
+		}
+		diagnostic, ok := err.(ControllerError)
+		return ok && !diagnostic.CleanupPending && (diagnostic.Stage == "gateway-unavailable" || diagnostic.Stage == "gateway-profile-unfit" || diagnostic.Stage == "sandbox-runtime-class")
 	}
 	return state == "" || state == "rejected" || state == "review-passed"
 }

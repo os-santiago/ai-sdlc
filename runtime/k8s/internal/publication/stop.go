@@ -3,6 +3,7 @@ package publication
 import (
 	"errors"
 	"strconv"
+	"strings"
 )
 
 // transportStop is a writer failure with a bounded class for the stop log. It
@@ -44,4 +45,24 @@ func StopClass(err error) string {
 		return stop.class
 	}
 	return ""
+}
+
+// StopError is a writer stop with a bounded class, for a Transport other
+// than Writer (for example a test double) that must report the class the
+// Writer would. It accepts only the classes Writer itself returns: a fixed
+// class, or a "status-" class statusClass produces for some HTTP code. Anything else is ErrPublication
+// without a class. Like every stop, it leaves the effect uncertain.
+func StopError(class string) error {
+	switch class {
+	case StopTransport, StopResponse, StopMismatch, StopFence, "status-invalid":
+		return transportStop{class}
+	}
+	if strings.HasPrefix(class, "status-") {
+		for code := 100; code < 600; code++ {
+			if statusClass(code) == class {
+				return transportStop{class}
+			}
+		}
+	}
+	return ErrPublication
 }

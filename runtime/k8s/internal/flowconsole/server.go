@@ -48,7 +48,9 @@ func Contract() ContractDocument {
 		WorkSplit: "served by /api/work (" + WorkVersion + "); computed on time intervals, never by summing event durations: " +
 			"generative time is the union of model call intervals [time-latencyMs, time] minus the overlap of generator calls with the same attempt's tool-call runs; " +
 			"working time is the union of each stage's span from its first to its last working event (started, progressed, completed, failed, stopped-safely; " +
-			"queue waits, blocks, quarantines and degradations excluded) and the generative intervals; automated time is working time minus generative time. " +
+			"queue waits, blocks, quarantines and degradations excluded), which already holds the stage's model call intervals; intake, admission and planning " +
+			"decisions add no time, an external review round adds only its own steps, and a failed or stopped publication or merge ends at its verdict " +
+			"(an effect reconciliation resolved later adds no time); automated time is working time minus generative time. " +
 			"The execution/candidate duration spans automated work and is not generative time."}
 }
 

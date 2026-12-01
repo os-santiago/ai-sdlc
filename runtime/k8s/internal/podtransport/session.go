@@ -97,6 +97,10 @@ func Bind(ctx context.Context, c *Client, b Binding) (*Session, error) {
 
 // These are exact API defaults observed on the supported Kubernetes 1.35
 // profile, not fields ignored wholesale. Additional admission changes fail.
+// PodDefaultsForTest applies the API server defaults the transport expects
+// to a created Pod, for other packages' fake API servers.
+func PodDefaultsForTest(s *core.PodSpec) { applyDefaults(s) }
+
 func applyDefaults(s *core.PodSpec) {
 	s.DNSPolicy = core.DNSClusterFirst
 	s.SchedulerName = "default-scheduler"

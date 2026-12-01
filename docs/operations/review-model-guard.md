@@ -118,7 +118,8 @@ default), the broker re-asks such a turn once:
   `changes are needed`, `reject`,
   `deny`/`denied`, `block`, `not approve` and its contractions such as
   `don't approve` or `can’t approve`, `must fix`, `must be fixed`, `needs to
-  be fixed`, `needs work` or `needs more`/`some work`, `do not merge`,
+  be fixed`, `needs work` or `needs more`/`some work` (also `needs working`; the phrase ends at
+  any non-letter, so `needs workflow` does not match but `_needs work_` does), `do not merge`,
   `don't merge`), read with invisible format
   characters and combining marks dropped and known look-alike letters
   (Cyrillic, Greek such as `ε` and `ο`, Latin small capitals and modifier

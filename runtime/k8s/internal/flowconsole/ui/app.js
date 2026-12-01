@@ -161,7 +161,16 @@
 
   let arrivals = 0;
   function addEvent(e) {
-    if (state.events.has(e.id)) return;
+    const old = state.events.get(e.id);
+    if (old) {
+      // The server sends an id again only to revise it (a verification
+      // refusal read before the console could read its stop record): the
+      // new copy replaces the old one.
+      if (!WORKS.revises(old, e)) return;
+      const lane = state.lanes.get(laneKey(old));
+      if (lane) { lane.events = lane.events.filter((x) => x.id !== e.id); lane.dirty = true; }
+      state.events.delete(e.id);
+    }
     arrivals++;
     e.t = Date.parse(e.time);
     state.events.set(e.id, e);

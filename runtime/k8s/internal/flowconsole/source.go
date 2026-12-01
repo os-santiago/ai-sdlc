@@ -34,6 +34,17 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 		return 0, err
 	}
 	events := Derive(j, c.Options)
+	if c.Hub.markPartial(j.Partial) && !j.Partial {
+		// The first complete read after a partial one (an optional journal
+		// granted while the console runs): a verification refusal or stop
+		// published from a partial read may have lacked its stop record
+		// (verification_stops), so it carried the last-effect time and no
+		// decision; revise it instead of waiting for a restart. A read that is
+		// still partial never revises, so it can never downgrade a copy taken
+		// from a complete read. Every other event keeps its first-read content
+		// (see admissions in derive.go).
+		c.Hub.Revise(events, stopVerdict)
+	}
 	added := c.Hub.Publish(events)
 	current := make(map[string]bool, len(events))
 	for _, e := range events {
@@ -45,12 +56,19 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 	case j.Truncated:
 		problem = "window-truncated"
 	case j.Partial:
-		// The tool call or external review journal is not granted yet (roles
+		// An optional journal (tool calls, external review, repair lineage
+		// and decisions, verification stops) is not granted yet (roles
 		// provisioned by an earlier release): every other stage is shown.
 		problem = "journal-partial"
 	}
 	c.Hub.SetStatus(Status{Source: "journal", Healthy: true, Problem: problem, ObservedAt: j.ObservedAt, Truncated: j.Truncated, Window: c.Window.String()})
 	return added, nil
+}
+
+// stopVerdict reports a verification refusal or stop: the events a stop
+// record (verification_stops) changes.
+func stopVerdict(e flowevent.Event) bool {
+	return e.Stage == "verification" && e.Step == "verdict" && (e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindStoppedSafely)
 }
 
 // Fixture replays recorded events. Times are shifted so that the recording

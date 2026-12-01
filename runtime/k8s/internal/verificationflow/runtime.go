@@ -42,10 +42,22 @@ type Runtime struct {
 // RuntimeClass check failed. That check runs after expiry, cleanup and
 // rejection completed and before any claim, so handoff of approved work may
 // still proceed in the same cycle.
+//
+// Only the exact stop PollOnce returns for that check counts: the bare
+// ControllerError, or that error with the check's reason attached. A stop
+// wrapped in any other way could come from a later step (after a claim), so
+// it is never treated as safe for the handoff.
 func SandboxUnavailable(err error) bool {
-	var stopped ControllerError
-	return errors.As(err, &stopped) && stopped.Stage == "sandbox-runtime-class"
+	if cause, ok := podtransport.RuntimeClassStopCause(err); ok {
+		err = cause
+	}
+	stopped, ok := err.(ControllerError)
+	return ok && stopped.Stage == sandboxRuntimeClassStage
 }
+
+// sandboxRuntimeClassStage is the stage of PollOnce's stop before a claim
+// when the sandbox RuntimeClass check fails.
+const sandboxRuntimeClassStage = "sandbox-runtime-class"
 
 func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.DB == nil || r.Load == nil || r.Client == nil {
@@ -116,7 +128,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		if podtransport.RuntimeClassUnknown(err) {
 			state = "sandbox-runtime-class-unknown"
 		}
-		return state, podtransport.WithRuntimeClassReason(ControllerError{"sandbox-runtime-class"}, err)
+		return state, podtransport.WithRuntimeClassReason(ControllerError{sandboxRuntimeClassStage}, err)
 	}
 	// An installed read credential that cannot be used is an installation
 	// fault, not the delivery's: like a missing sandbox class, it refuses the

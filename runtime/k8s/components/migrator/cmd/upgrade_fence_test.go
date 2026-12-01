@@ -61,13 +61,23 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 50 {
+	if count < 34 || count > 51 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 50 || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 51 || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 51 {
+		// Reverse 0051: the 0050 writer policy.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER POLICY verification_stop_writer ON public.verification_stops
+ WITH CHECK (current_user = 'aisdlc_verifier' AND EXISTS (SELECT 1 FROM public.verification_requests r WHERE r.id = verification_id
+ AND r.state = 'failed' AND r.reason IN ('comparison-failed', 'uncertain', 'revoked') AND (verification_stops.decision = '' OR r.reason = 'comparison-failed')));
+ DELETE FROM public.schema_migrations WHERE filename='0051_verification_stop_writer.sql'`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:50]
 	}
 	if count < 50 {
 		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.verification_stops; DELETE FROM public.schema_migrations WHERE filename='0050_verification_stops.sql'`); err != nil {

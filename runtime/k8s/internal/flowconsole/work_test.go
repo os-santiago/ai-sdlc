@@ -243,6 +243,13 @@ func TestContractDescribesWorkClassification(t *testing.T) {
 	if !slices.Equal(doc.Generative, []string{"execution/candidate", "execution/model-call", "review/model-call"}) {
 		t.Fatal("generative steps", doc.Generative)
 	}
+	// The text says what LaneWork computes (#887): stage spans and steps,
+	// with the model calls inside the spans, and verdict-bounded
+	// publication and merge.
+	if strings.Contains(doc.WorkSplit, "and the generative intervals") || !strings.Contains(doc.WorkSplit, "already holds the stage's model call intervals") ||
+		!strings.Contains(doc.WorkSplit, "ends at its verdict") {
+		t.Fatal("work split text", doc.WorkSplit)
+	}
 	for _, pair := range doc.Generative {
 		stage, step, _ := strings.Cut(pair, "/")
 		if flowevent.Classify(stage, step) != flowevent.WorkGenerative {

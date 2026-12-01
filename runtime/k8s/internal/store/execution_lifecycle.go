@@ -26,6 +26,28 @@ type LifecycleBinding struct {
 // MaxStartSeconds bounds LifecycleBinding.StartSeconds.
 const MaxStartSeconds = 300
 
+// The nonrenewable lifecycle claim covers, beyond the generation's
+// MaxSeconds and the reviewed StartSeconds, the worst case of every step the
+// worker runs under it, plus an explicit margin for capture:
+//
+//   - ClaimReadinessSeconds: the executor Pod's readiness budget
+//     (podtransport.StartBudget);
+//   - ClaimLauncherSeconds: the launcher's bounded start wait (60 s, which
+//     covers the source import and the start marker) and baseline (20 s),
+//     before it starts the generation's clock;
+//   - ClaimCaptureSeconds: SCC's exit, the bounded export (46 s) and
+//     candidate capture after the generation's clock ends.
+//
+// A Pod that uses its whole readiness budget and then its whole generation
+// budget therefore still keeps the capture margin inside the claim.
+const (
+	ClaimReadinessSeconds = 120
+	ClaimLauncherSeconds  = 80
+	ClaimCaptureSeconds   = 60
+	// ClaimOverheadSeconds is the claim beyond MaxSeconds and StartSeconds.
+	ClaimOverheadSeconds = ClaimReadinessSeconds + ClaimLauncherSeconds + ClaimCaptureSeconds
+)
+
 type Lifecycle struct {
 	Claim   ExecutionClaim
 	Binding LifecycleBinding
@@ -87,7 +109,7 @@ func (db *DB) ReserveLifecycle(ctx context.Context, claim ExecutionClaim, bindin
 		}
 		// The uniqueness constraint below prevents a second lifetime extension;
 		// transaction rollback also restores this request update on any conflict.
-		if tx.QueryRowContext(ctx, `UPDATE execution_requests SET claim_token=$3,claim_until=LEAST(expires_at,clock_timestamp()+$2*interval '1 second'),updated_at=clock_timestamp() WHERE id=$1 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING claim_until`, claim.ID, binding.MaxSeconds+120+binding.StartSeconds, result.Claim.Token).Scan(&result.Claim.Until) != nil {
+		if tx.QueryRowContext(ctx, `UPDATE execution_requests SET claim_token=$3,claim_until=LEAST(expires_at,clock_timestamp()+$2*interval '1 second'),updated_at=clock_timestamp() WHERE id=$1 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING claim_until`, claim.ID, binding.MaxSeconds+ClaimOverheadSeconds+binding.StartSeconds, result.Claim.Token).Scan(&result.Claim.Until) != nil {
 			return ErrExecution
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO execution_lifecycles(request_id,claim_token,claim_until,binding_digest,source_digest,namespace,pod_name,config_name,source_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, claim.ID, result.Claim.Token, result.Claim.Until, binding.BindingDigest, binding.SourceDigest, binding.Namespace, binding.PodName, binding.ConfigName, binding.SourceBytes)

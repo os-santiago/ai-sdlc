@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0050_verification_stops.sql" {
+	if last != "0051_verification_stop_writer.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -161,7 +161,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	if len(report.RecordedMigrations) != len(source)+1 || len(report.RemainingMigrations) != 1 || report.RemainingMigrations[0].Filename != last || upgradeHistory(t, db) != before {
 		t.Fatal("partial migration lost committed prefix or work")
 	}
-	var finalTableAbsent bool
+	var finalFileAbsent bool
 	if err = db.Pool.QueryRowContext(ctx, `SELECT to_regclass('public.execution_failures') IS NOT NULL
  AND to_regclass('public.deployment_browser_intents') IS NOT NULL
  AND to_regclass('public.deployment_browser_sends') IS NOT NULL
@@ -191,7 +191,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.verification_failures') IS NOT NULL
  AND to_regclass('public.verification_refusals') IS NOT NULL
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_repairs' AND column_name='parent_review_id' AND is_nullable='YES')
- AND to_regclass('public.verification_stops') IS NULL`).Scan(&finalTableAbsent); err != nil || !finalTableAbsent {
+ AND to_regclass('public.verification_stops') IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname='verification_stop_writer' AND pg_get_expr(polwithcheck, polrelid) LIKE '%pg_current_xact_id%')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

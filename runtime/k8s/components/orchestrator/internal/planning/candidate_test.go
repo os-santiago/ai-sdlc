@@ -22,13 +22,14 @@ import (
 )
 
 func TestCandidatePlanningEmitsOnlyBoundSignedExecution(t *testing.T) {
-	// The signed command lives 20 minutes for the default budget and grows
-	// with a larger reviewed generation budget (at most 25 minutes at 900 s).
+	// The signed command lives 22 minutes 20 seconds for the default budget
+	// and grows with a larger reviewed generation budget (at most 27 minutes
+	// 20 seconds at 900 s).
 	for _, tc := range []struct {
 		risk     string
 		seconds  int
 		lifetime time.Duration
-	}{{"low", 60, 20 * time.Minute}, {"medium", 60, 20 * time.Minute}, {"low", 900, 25 * time.Minute}} {
+	}{{"low", 60, 22*time.Minute + 20*time.Second}, {"medium", 60, 22*time.Minute + 20*time.Second}, {"low", 900, 27*time.Minute + 20*time.Second}} {
 		risk := tc.risk
 		t.Run(risk+"-"+strconv.Itoa(tc.seconds), func(t *testing.T) {
 			f := testsupport.New(t)

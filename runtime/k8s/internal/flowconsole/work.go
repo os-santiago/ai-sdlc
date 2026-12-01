@@ -28,15 +28,20 @@ const WorkVersion = "ai-sdlc.flow-work/v1"
 //     (its row spans every revision of the issue; intake, admission and
 //     planning count as steps without time): its child attempt's stages
 //     are counted as themselves, and only the round's own steps (child
-//     derivation, replies, resolutions) count.
+//     derivation, replies, resolutions) count. A failed or stopped
+//     publication or merge ends at its verdict: an effect that
+//     reconciliation resolved later is a step whose span is cut at the
+//     verdict, and a retry of the stage in the same attempt is a span of
+//     its own, without the wait before it.
 //   - Generative time is the union of model call intervals [time - latency,
 //     time]. A generator call's latency runs from the previous hand-off (the
 //     first from the model allocation, recorded once the source is ready), so
 //     it also holds the executor's local work and proxy queueing between
 //     calls, and any Tekton tool run of the same attempt; the overlap with
 //     those tool runs is removed. Reviewer call latency is exact.
-//   - ActiveMs is the union of the stage spans (which contain the model
-//     calls); AutomatedMs is ActiveMs minus GenerativeMs.
+//   - ActiveMs is the union of the stage spans and steps; a stage span
+//     already contains its model call intervals, so adding them changes
+//     nothing. AutomatedMs is ActiveMs minus GenerativeMs.
 //
 // The duration of the generative candidate event (claim to capture) spans
 // automated work too; it only bounds the stage and is never counted as
@@ -148,6 +153,56 @@ func LaneWork(events []flowevent.Event) WorkSplit {
 	}
 	segments := map[string]*segment{}
 	attempt := func(e flowevent.Event) string { return e.WorkItem + "/" + strconv.Itoa(e.Attempt) }
+	// A failed or stopped publication or merge ends at its verdict: an effect
+	// that reconciliation resolved later (often hours after, once the claim
+	// had settled; see reconciled in derive.go) is not working time, so a
+	// span after such a verdict is cut at the verdict unless a new run of the
+	// stage (a claimed retry of the same attempt, for example a merge retried
+	// after its effect was sealed not sent) started in between.
+	// Each run after a refusal is its own span: the wait between a refusal and
+	// its retry (often the quarantine that reconciliation had to settle
+	// first) is not working time either.
+	verdicts, runs := map[string][]time.Time{}, map[string][]time.Time{}
+	for _, e := range events {
+		if e.Stage != "publication" && e.Stage != "merge" {
+			continue
+		}
+		key := attempt(e) + "/" + e.Stage
+		switch {
+		case e.Step == "verdict" && (e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindStoppedSafely):
+			verdicts[key] = append(verdicts[key], e.Time)
+		case e.Kind == flowevent.KindStarted:
+			runs[key] = append(runs[key], e.Time)
+		}
+	}
+	// settled returns the latest refusal before end when no run started
+	// between them; run numbers a span by the refusals before its end.
+	settled := func(key string, end time.Time) (time.Time, bool) {
+		var last time.Time
+		for _, v := range verdicts[key] {
+			if v.Before(end) && v.After(last) {
+				last = v
+			}
+		}
+		if last.IsZero() {
+			return last, false
+		}
+		for _, r := range runs[key] {
+			if r.After(last) && !r.After(end) {
+				return last, false
+			}
+		}
+		return last, true
+	}
+	run := func(key string, end time.Time) string {
+		n := 0
+		for _, v := range verdicts[key] {
+			if v.Before(end) {
+				n++
+			}
+		}
+		return strconv.Itoa(n)
+	}
 	tools := map[string][]span{}
 	var calls []flowevent.Event
 	var steps []span
@@ -192,6 +247,15 @@ func LaneWork(events []flowevent.Event) WorkSplit {
 			continue
 		}
 		key := attempt(e) + "/" + e.Stage
+		if len(verdicts[key]) > 0 {
+			if t, ok := settled(key, s.b); ok {
+				if !s.a.Before(t) {
+					continue // wholly after the verdict: a step without time
+				}
+				s.b = t
+			}
+			key += "/" + run(key, s.b)
+		}
 		if e.Stage == "intake" || e.Stage == "admission" || e.Stage == "planning" {
 			// Decisions, not runs: the admission row's age spans every
 			// revision of the issue, so only the decision's moment counts.

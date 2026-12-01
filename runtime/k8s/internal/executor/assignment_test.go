@@ -71,3 +71,33 @@ func TestProfileRejectsUnboundedOrExecutableConfiguration(t *testing.T) {
 		t.Fatal("provider override accepted")
 	}
 }
+
+// A repair child's generation ends CaptureSeconds before its command
+// expires: its claim ends no later than that expiry (for example one an
+// external review round's deadline cut), and export and capture follow the
+// generation.
+func TestRepairGenerationKeepsTheCaptureMargin(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	at := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	for _, c := range []struct {
+		max     int
+		expires int64
+		want    int
+		ok      bool
+	}{
+		{600, at(30 * time.Minute), 600, true},  // a full window keeps the profile budget
+		{600, at(400 * time.Second), 340, true}, // a cut window keeps 60 s for capture
+		{600, at(61 * time.Second), 1, true},    // the last whole second
+		{600, at(60 * time.Second), 0, false},   // only the capture margin left
+		{600, at(-time.Second), 0, false},       // expired
+		{120, at(400*time.Second + 500*time.Millisecond), 120, true},
+	} {
+		got, ok := RepairGenerationSeconds(c.max, c.expires, now)
+		if got != c.want || ok != c.ok {
+			t.Fatal("repair generation", c, got, ok)
+		}
+		if ok && time.Duration(got+CaptureSeconds)*time.Second > time.UnixMilli(c.expires).Sub(now) {
+			t.Fatal("generation leaves no capture margin", c, got)
+		}
+	}
+}
