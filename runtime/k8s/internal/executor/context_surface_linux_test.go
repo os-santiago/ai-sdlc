@@ -246,8 +246,8 @@ func TestRepairContextPackWording(t *testing.T) {
 	mustContain(t, plain, "\nThe controller selected the repository context below before this generation\nstarted, deterministically, by matching the file, class and function names in\nthe issue against the repository's files.",
 		"use list_dir\nand search_text only for what it does not answer. Every list_dir, search_text\nand read_file call costs a step and a model call.")
 	mustContain(t, repaired, `the
-files the review feedback names (reason "feedback"), the files the previous
-candidate changed (reason "changed")`, "go straight to the change the\nfeedback asks for", "untrusted repository data")
+files the review feedback or the verification failure names (reason
+"feedback"), the files the previous candidate changed (reason "changed")`, "go straight to the change the\nfeedback asks for", "untrusted repository data")
 	mustNotContain(t, repaired, "by matching the file, class and function names in\nthe issue")
 	if plain[strings.Index(plain, "<"+ContextPackTag+">"):] != repaired[strings.Index(repaired, "<"+ContextPackTag+">"):] {
 		t.Fatal("the fenced pack differs")

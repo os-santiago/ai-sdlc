@@ -342,8 +342,9 @@ func bindWorkspace(ctx context.Context, a *executor.Assignment, bundle workspace
 
 // repairFocus is what a repair generation's context pack starts from, taken
 // only from facts the controller already holds and has checked: the paths the
-// external review round's items name and their text, or the authenticated
-// review feedback of a review repair, and the paths the parent candidate's
+// external review round's items name and their text, the authenticated
+// review feedback of a review repair, or the compiler error paths and failing
+// test names of a verification repair's failure summary, and the paths the parent candidate's
 // verified delta changed (its cumulative change against the original source,
 // so the files the repair continues from). Deleted paths are not in the
 // workspace and select nothing. The pack only compares these names with the
@@ -352,6 +353,14 @@ func repairFocus(a executor.Assignment, delta candidate.Delta) contextpack.Focus
 	var f contextpack.Focus
 	if a.Repair != nil {
 		f.Text = a.Repair.Feedback
+		// A verification repair's failure summary: compiler error locations
+		// name paths, failing tests ("class.name") name test classes.
+		if s := a.Repair.VerificationFailure; s != nil {
+			for _, l := range s.CompilerErrors {
+				f.Paths = append(f.Paths, l.Path)
+			}
+			f.Text = strings.Join(s.FailingTests, "\n")
+		}
 	}
 	if a.ExternalReview != nil {
 		texts := make([]string, 0, len(a.ExternalReview.Items))

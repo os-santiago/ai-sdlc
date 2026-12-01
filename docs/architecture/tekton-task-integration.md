@@ -376,8 +376,9 @@ symbols, then tests), so the same issue and tree always give the same bytes.
 repair) receives the previous candidate's tree, and its pack starts from what
 the repair is about (`contextpack.BuildFocused`, reasons `feedback` and
 `changed`): first the exact paths its external review items name, then the
-files and symbols named in the item text or in the authenticated review
-feedback (matched exactly like issue text), then the files the parent
+files and symbols named in the item text, in the authenticated review
+feedback or in a verification repair's failure summary (its compiler error
+paths and failing test names), matched exactly like issue text, then the files the parent
 candidate's verified delta changed, and only then the issue's names and the
 nearby tests, within the same bounds. Every name comes from evidence the
 controller already holds and checked (journaled items, recorded feedback, the

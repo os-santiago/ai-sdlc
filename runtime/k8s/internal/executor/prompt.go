@@ -195,9 +195,9 @@ and search_text only for what it does not answer.`
 	if repair {
 		selection = `The controller selected the repository context below before this generation
 started, deterministically, from this workspace (the previous candidate): the
-files the review feedback names (reason "feedback"), the files the previous
-candidate changed (reason "changed"), then the files the issue names, nearby
-tests, and the test files of their modules. Each file is shown as it is in this
+files the review feedback or the verification failure names (reason
+"feedback"), the files the previous candidate changed (reason "changed"), then
+the files the issue names, nearby tests, and the test files of their modules. Each file is shown as it is in this
 workspace (whole, or its first lines when "truncated" is true; only the path
 when "content" is empty). Start from it and go straight to the change the
 feedback asks for: read a file only for a part it omits or a file it does not

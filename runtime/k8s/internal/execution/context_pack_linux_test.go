@@ -13,6 +13,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -230,6 +231,12 @@ func TestRepairPackStartsFromItemsAndParentChanges(t *testing.T) {
 	reviewed := executor.Assignment{Repair: &repair.Assignment{Feedback: "VillainService.java still returns 500.\nVERDICT: request_changes"}}
 	if f := repairFocus(reviewed, candidate.Delta{}); f.Text != reviewed.Repair.Feedback || len(f.Paths) != 0 || len(f.Changed) != 0 {
 		t.Fatalf("review focus %+v", f)
+	}
+	// A verification repair's focus is its failure summary.
+	failed := executor.Assignment{Repair: &repair.Assignment{VerificationFailure: &failuresummary.Summary{FailingTests: []string{"io.example.VillainResourceTests.unknownId"},
+		CompilerErrors: []failuresummary.Location{{Path: changed, Line: 3, Column: 7}}}}}
+	if f := repairFocus(failed, candidate.Delta{}); !slices.Equal(f.Paths, []string{changed}) || f.Text != "io.example.VillainResourceTests.unknownId" {
+		t.Fatalf("verification focus %+v", f)
 	}
 	// A generation that is not a repair has no focus.
 	if f := repairFocus(executor.Assignment{}, delta); len(f.Paths) != 0 || f.Text != "" || !slices.Equal(f.Changed, []string{created, changed}) {
