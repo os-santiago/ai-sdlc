@@ -30,8 +30,10 @@ import argparse
 import hashlib
 import json
 import re
+import queue
 import subprocess
 import sys
+import threading
 import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
@@ -241,12 +243,13 @@ def measure_view(rows):
 # -- the join ------------------------------------------------------------------
 
 
-def observe(battery, factory, measure):
+def observe(battery, factory, measure, work=None):
     """The observed state and whether the battery and the console agree.
 
     The battery scores a finished trial; a trial still running stays in
     progress. A timed-out (or absent) trial takes the console's verdict when
-    the flow ended, or its in-progress state."""
+    the flow ended, or its in-progress state. Measured executions or console
+    work without any verdict are activity: incomplete, not untriggered."""
     flow = {'delivered': 'delivered', 'failed': 'refused', 'in-progress': 'in-progress'}.get((factory or {}).get('outcome'))
     agree = None
     if battery and battery['state'] in ('delivered', 'refused'):
@@ -257,7 +260,7 @@ def observe(battery, factory, measure):
         state = 'in-progress'
     elif flow:
         state = flow
-    elif battery or measure:
+    elif battery or measure or work:
         state = 'incomplete'
     else:
         state = 'not-triggered'
@@ -365,7 +368,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
         trial = r.pop('_battery', None)
         battery, flow, lane, measured = r.get('battery'), r.get('factory'), r.get('work'), r.get('measure')
         attempts = trial['attempts'] if trial else []
-        observed, agree = observe(battery, flow, measured)
+        observed, agree = observe(battery, flow, measured, lane)
         expected = expectation(trial['entry'], attempts) if trial else None
         seed = seeds.get(lower)
         if expected is not None and seed is not None and seed != expected:
@@ -586,7 +589,14 @@ def fetch_console(kubectl, kubeconfig, path, namespace=NAMESPACE, run=subprocess
     forward = popen(base + ['-n', namespace, 'port-forward', 'svc/' + SERVICE, ':%d' % PORT, '--address', '127.0.0.1'],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
-        line = forward.stdout.readline()
+        # kubectl announces the local port on its first line; a forward that
+        # stays silent must not block the report.
+        lines = queue.Queue()
+        threading.Thread(target=lambda: lines.put(forward.stdout.readline()), daemon=True).start()
+        try:
+            line = lines.get(timeout=FETCH_TIMEOUT)
+        except queue.Empty:
+            line = ''
         match = re.search(r'Forwarding from 127\.0\.0\.1:(\d+) ', line)
         if not match:
             raise RuntimeError('port-forward to %s did not start' % SERVICE)

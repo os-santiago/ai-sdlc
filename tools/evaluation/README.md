@@ -98,11 +98,12 @@ row. The evaluation set is the `--seeded` issues plus every battery issue
 (or, with neither, every joined issue).
 
 ```bash
-python3 tools/evaluation/eval_report.py --battery battery.json --measure report-<time>.json \
+python3 tools/evaluation/eval_report.py --battery battery.json --measure report.json \
   --fetch-console --kubeconfig KUBECONFIG \
   --seeded OWNER/REPO#4=delivered --seeded OWNER/REPO#9=refused --output eval/
 ```
 
+`report.json` stands for the measure role's `report-<UTC time>.json`.
 `--fetch-console` reads `/api/factory` and `/api/work` through the API
 server's service proxy (`kubectl get --raw .../services/ai-sdlc-flow-console:8091/proxy/...`),
 falling back to a port-forward, and saves them next to the report so it can

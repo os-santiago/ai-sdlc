@@ -220,6 +220,8 @@ class Observe(unittest.TestCase):
             ((None, None, {'executions': 1}), 'incomplete'),
             ((None, None, None), 'not-triggered'),
         ]
+        self.assertEqual(eval_report.observe(None, None, None, {'activeMs': 5})[0], 'incomplete')
+        self.assertEqual(eval_report.observe(None, {'outcome': 'delivered'}, None, {'activeMs': 5})[0], 'delivered')
         for (state, outcome, measured), expected in cases:
             with self.subTest(state=state, outcome=outcome):
                 got, _ = eval_report.observe(self.view(state) if state else None, {'outcome': outcome} if outcome else None, measured)
@@ -383,6 +385,18 @@ class Fetch(unittest.TestCase):
         process = self.forward('error: services "ai-sdlc-flow-console" not found\n')
         urlopen = mock.Mock()
         with self.assertRaisesRegex(RuntimeError, 'did not start'):
+            eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process), urlopen=urlopen)
+        urlopen.assert_not_called()
+        process.terminate.assert_called_once()
+
+    def test_a_silent_port_forward_times_out_and_is_stopped(self):
+        run = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+        process = mock.Mock()
+        release = __import__('threading').Event()
+        self.addCleanup(release.set)
+        process.stdout.readline.side_effect = lambda: release.wait(5) and ''
+        urlopen = mock.Mock()
+        with mock.patch.object(eval_report, 'FETCH_TIMEOUT', 0.05), self.assertRaisesRegex(RuntimeError, 'did not start'):
             eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process), urlopen=urlopen)
         urlopen.assert_not_called()
         process.terminate.assert_called_once()
