@@ -54,13 +54,13 @@ revision. An unrelated policy edit made after the claim, such as setting a
 freeze during an incident, does not leave a tree or commit effect stranded.
 This rebuild only names what to observe; it authorizes no write.
 
-A changed manifest is still refused. If no policy can be read, the outcome is
+A manifest change that alters any planned byte, or no longer allows the
+change, is refused. If no policy can be read, the outcome is
 `unavailable`. If the installed policy names another repository, or binds a
 manifest that is not the one installed, the outcome is `unplanned`. Otherwise
 the rebuilt plan's digest must equal the claim's plan digest. That digest binds
 the whole plan: the tree entries, the branch, the commit message and the
-recorded commit identity. A manifest that would plan any different byte, or no
-longer allows the change, therefore gives `unplanned`, and a reconfigured
+recorded commit identity. Such a change therefore gives `unplanned`, and a reconfigured
 identity cannot change what is observed. The original `ProjectSHA256` is not
 journaled, so a manifest edit that leaves every planned byte unchanged is
 accepted: the observed effect is still exactly the journaled request.

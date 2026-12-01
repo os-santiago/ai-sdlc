@@ -341,6 +341,9 @@ func TestReaderEachBoundFieldAloneIsAMismatch(t *testing.T) {
 		"pull-request/base-repo": {EffectPullRequest, "/pulls", pull(func(v map[string]any) {
 			v["base"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
 		})},
+		"pull-request/head-sha": {EffectPullRequest, "/pulls", pull(func(v map[string]any) { v["head"].(map[string]any)["sha"] = strings.Repeat("7", 40) })},
+		"pull-request/base-ref": {EffectPullRequest, "/pulls", pull(func(v map[string]any) { v["base"].(map[string]any)["ref"] = "release" })},
+		"pull-request/draft":    {EffectPullRequest, "/pulls", pull(func(v map[string]any) { v["draft"] = true })},
 		"pull-request/head-ref": {EffectPullRequest, "/pulls", pull(func(v map[string]any) {
 			v["head"].(map[string]any)["ref"] = "ai-sdlc/issue-1-" + strings.Repeat("c", 32)
 		})},

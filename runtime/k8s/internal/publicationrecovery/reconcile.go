@@ -114,8 +114,8 @@ var errUnavailable = errors.New("publication plan evidence unavailable")
 // the controller already proved authority when it claimed, and this
 // rebuild authorizes nothing (it only names what to observe). So an
 // unrelated later policy edit, such as a freeze set during an incident,
-// does not leave a tree or commit effect permanently unplanned. A changed
-// manifest is still refused: the policy must name the command's
+// does not leave a tree or commit effect permanently unplanned. A manifest
+// change that alters any planned byte is refused: the policy must name the command's
 // repository and bind a manifest that is installed (project.Bound),
 // PrepareTree re-applies that manifest's scope, and the caller requires
 // the rebuilt plan to reproduce the plan digest the claim journaled, which

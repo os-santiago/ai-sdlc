@@ -823,3 +823,41 @@ func TestResolvePublicationEffectRechecksSettleAndIdle(t *testing.T) {
 		}
 	})
 }
+
+// Under the claim lock ResolvePublicationEffect reads the predecessors again:
+// a listed snapshot whose acknowledged predecessors no longer hold (here the
+// tree receipt is gone after listing) records nothing. Once they hold again
+// the same call records.
+func TestResolvePublicationEffectRechecksPredecessors(t *testing.T) {
+	ctx := context.Background()
+	u := newUncertainPublication(t, "commit")
+	u.settle(t)
+	pending, e := u.db.PublicationReconciliations(ctx, 16)
+	if e != nil || len(pending) != 1 || pending[0].Kind != "commit" || !pending[0].Consistent || len(pending[0].Completed) != 1 {
+		t.Fatal("pending commit", pending, e)
+	}
+	var raw []byte
+	var digest string
+	var completedAt time.Time
+	if e := u.f.Admin.Pool.QueryRow(`SELECT receipt,receipt_digest,completed_at FROM publication_effects WHERE request_id=$1 AND kind='tree'`, u.request.ID).Scan(&raw, &digest, &completedAt); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := u.f.Admin.Pool.Exec(`UPDATE publication_effects SET receipt=NULL,receipt_digest=NULL,completed_at=NULL WHERE request_id=$1 AND kind='tree'`, u.request.ID); e != nil {
+		t.Fatal(e)
+	}
+	receipt := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "commit", SHA: u.planned.SHA, Observed: true}
+	for _, r := range []*store.PublicationReceipt{nil, &receipt} {
+		if u.db.ResolvePublicationEffect(ctx, pending[0], r) == nil {
+			t.Fatal("resolved over changed predecessors")
+		}
+	}
+	if row := u.effect(t, "commit"); row.completed || row.notSent {
+		t.Fatal("effect changed over changed predecessors")
+	}
+	if _, e := u.f.Admin.Pool.Exec(`UPDATE publication_effects SET receipt=$2,receipt_digest=$3,completed_at=$4 WHERE request_id=$1 AND kind='tree'`, u.request.ID, raw, digest, completedAt); e != nil {
+		t.Fatal(e)
+	}
+	if e := u.db.ResolvePublicationEffect(ctx, pending[0], &receipt); e != nil {
+		t.Fatal("resolution once the predecessors hold", e)
+	}
+}
