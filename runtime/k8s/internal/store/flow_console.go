@@ -23,7 +23,7 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // flowConsoleColumns is the closed timeline surface: identifiers, states,
 // bounded reasons, counts and timestamps. Payloads, receipts, proofs, digests,
 // claim tokens, pod/resource identities, deltas, model observations and issue
-// content are deliberately absent. Migrations 0039 and 0047 add the matching
+// content are deliberately absent. Migrations 0039, 0047, 0049 and 0050 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
@@ -68,13 +68,16 @@ var flowConsoleColumns = map[string][]string{
 	// payload, handoff and failure digests and the summary are never granted.
 	"execution_repairs":            {"child_request_id", "parent_verification_id", "created_at"},
 	"verification_repair_handoffs": {"verification_id", "work_item_uuid", "outcome", "created_at"},
+	// Verification stops (0050): when the verifier stopped a verification
+	// and, for a decision refusal, the enumerated decide reason.
+	"verification_stops": {"verification_id", "decision", "stopped_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -298,6 +301,12 @@ type FlowVerdict struct {
 	// Candidate is the execution request the stage works on: it chains
 	// verification, review, publication and merge of one attempt.
 	Candidate string
+	// Verification only, from verification_stops (0050) when readable: the
+	// database time the verifier stopped the request, and the decide reason
+	// of a decision refusal ("" otherwise). StoppedAt is nil for a stop
+	// recorded before 0050, an expiry, a rejection or a passed request.
+	StoppedAt *time.Time
+	Decision  string
 }
 
 // FlowJournal is one consistent read of the timeline surface.
@@ -401,6 +410,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	}
 	if readable["verification_repair_handoffs"] {
 		r.repairDecisions(&j)
+	}
+	if readable["verification_stops"] {
+		r.verificationStops(&j)
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
@@ -684,6 +696,27 @@ func (r *flowReader) repairDecisions(j *FlowJournal) {
 			return err
 		}
 		j.RepairDecisions = append(j.RepairDecisions, v)
+		return nil
+	})
+}
+
+// verificationStops attaches each verification's stop record to its row.
+func (r *flowReader) verificationStops(j *FlowJournal) {
+	index := make(map[string]int, len(j.Verifications))
+	for i, v := range j.Verifications {
+		index[v.ID] = i
+	}
+	r.query(`SELECT s.verification_id,s.decision,s.stopped_at FROM verification_stops s JOIN verification_requests v ON v.id=s.verification_id
+ WHERE v.created_at>=$1 ORDER BY v.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var id, decision string
+		var stopped time.Time
+		if err := rows.Scan(&id, &decision, &stopped); err != nil {
+			return err
+		}
+		if i, ok := index[id]; ok {
+			stopped = stopped.UTC()
+			j.Verifications[i].StoppedAt, j.Verifications[i].Decision = &stopped, decision
+		}
 		return nil
 	})
 }

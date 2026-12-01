@@ -229,10 +229,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 				defer stopFresh()
 				stopCtx = fresh
 			}
-			if db.StopVerification(stopCtx, claim, reason) != nil && reason != "uncertain" {
-				// The claim lapsed between the check and the update.
-				_ = db.StopVerification(stopCtx, claim, "uncertain")
-			}
+			stopVerification(stopCtx, db, claim, reason, refused)
 		}
 	}()
 	fence := func() error {

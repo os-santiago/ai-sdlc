@@ -237,10 +237,11 @@ func (d *deriver) mergedIssues(merges []store.FlowVerdict) map[string][]time.Tim
 // A rejection read while its work was still running stays decision even
 // when that work later stops, and work rows leaving the window later do not
 // relabel or duplicate it. After a console restart the history is derived
-// again from the journal alone; a refusal of verification or review then
-// carries its last recorded effect time, earlier than the unrecorded verdict,
-// so a rejection that came in the final seconds before such a verdict is
-// labelled after-work-stopped.
+// again from the journal alone; a refusal of review, or of verification
+// without a stop record (verification_stops, 0050), then carries its last
+// recorded effect time, earlier than the unrecorded verdict, so a rejection
+// that came in the final seconds before such a verdict is labelled
+// after-work-stopped.
 func (d *deriver) admissions(rows []store.FlowAdmission, merged map[string][]time.Time, work map[string][]transition) {
 	ordered := append([]store.FlowAdmission(nil), rows...)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].UpdatedAt.Before(ordered[j].UpdatedAt) })
@@ -596,7 +597,16 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 			if verdictReasons[r.Reason] {
 				kind = flowevent.KindFailed
 			}
-			d.emit(l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0, attrs("reason", r.Reason, "effects", strconv.Itoa(len(list))), key)
+			// A verification stop recorded since 0050 carries its own time
+			// (the refusal comes after the pods ran and were cleaned up, well
+			// after the last effect acknowledgement) and, for a decision
+			// refusal, the enumerated decide reason. Rows without one keep
+			// the last-effect time.
+			if r.StoppedAt != nil && !r.StoppedAt.Before(start) {
+				end = *r.StoppedAt
+			}
+			d.emit(l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0,
+				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list))), key)
 			// An effect that was neither acknowledged nor sealed as not sent
 			// blocks the release manager: the same predicate as
 			// PublicationBlocked and MergeBlocked.
