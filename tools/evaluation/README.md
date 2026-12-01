@@ -71,4 +71,18 @@ python3 tools/evaluation/summarize.py docs/evidence/*-evaluation-battery-*.json 
 The cells, dedupe rules, statistics and gate are described in the
 [evaluation harness](../../docs/operations/evaluation-harness.md).
 
+## Per-run repositories
+
+`eval_repos.py` creates a fresh public repository per run,
+`os-santiago/ai-sdlc-eval-<role>-<runid>`, from a corpus repository's `eval-v1`
+tag (`create`), installs it with the installer's two-pass merge-ruleset step
+automated (`install`), and deletes it afterwards (`delete`, only for
+`ai-sdlc-eval-` names and only with `--yes`). The manifest templates and the
+Java rules (no external review repair, caches filled through Tekton) are in
+[`corpus/v1/manifests/`](corpus/v1/manifests/README.md).
+
+```bash
+python3 tools/evaluation/eval_repos.py create --role python --run-id 20261201a --work-dir /var/tmp/eval-20261201a
+```
+
 Tests: `python3 -m unittest discover -s tools/evaluation -p 'test_*.py'`.
