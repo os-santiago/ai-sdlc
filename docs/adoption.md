@@ -17,7 +17,8 @@ Docker, Python 3.11 or later, and about 16 GB of free memory.
   a fresh installation needs the login file, because it creates the model
   credential Secret; you can omit it only when that Secret already exists and you
   do not pass `--refresh-model-credential`. With an OpenAI-compatible endpoint
-  (`--model-upstream`), no Codex login is needed.
+  (`--model-upstream`), `./install.sh local` needs no Codex login (the
+  prepared Konflux configuration path still requires it).
 - **Toolchain:** a container image pinned by digest that runs your tests
   offline. Dependencies must be vendored or present in the image.
 

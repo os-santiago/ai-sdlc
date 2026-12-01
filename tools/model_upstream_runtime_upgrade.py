@@ -92,6 +92,10 @@ def validate_upstream(value):
         raise ValueError('Exact reviewed model upstream document required')
     if not isinstance(value['url'], str) or not isinstance(value['cidr'], str) or len(value['url']) > 512:
         raise ValueError('Model upstream URL and CIDR must be bounded strings')
+    # urlsplit silently removes tab, CR and LF; the chart and the gateway
+    # would receive the raw string, so no control character or space passes.
+    if any(ord(c) < 0x21 for c in value['url']):
+        raise ValueError('Model upstream URL must not contain spaces or control characters')
     parts = urlsplit(value['url'])
     if parts.scheme == 'https':
         # The literal lowercase prefix: the chart selects the egress by it.

@@ -127,7 +127,8 @@ class HttpsUpstreamInstallTests(unittest.TestCase):
                 return candidate_install.model_credentials(['kubectl'], 'uid', auth_file, refresh, installer=cluster,
                                                            model_upstream=gateway, upstream_credential_file=credential_file)
             finally:
-                # Nothing is printed, and no command line carries the value.
+                # The value is never printed, and no command line carries it.
+                self.stderr = err.getvalue()
                 self.assertNotIn(FAKE, out.getvalue() + err.getvalue())
                 self.assertNotIn(FAKE, json.dumps(cluster.commands))
 
@@ -210,6 +211,35 @@ class HttpsUpstreamInstallTests(unittest.TestCase):
             self.credentials(FakeCluster(), self.gateway(credential=True), credential_file=Path('/nonexistent/credential'))
         # The gateway's own bound is accepted.
         self.assertEqual(candidate_install.read_upstream_credential(write('f' * 4096 + '\r\n')), 'f' * 4096)
+
+    def test_a_rerun_that_drops_the_credential_warns_without_the_value(self):
+        cluster = FakeCluster({OWNED: {'credential': FAKE}})
+        self.assertEqual(self.credentials(cluster, self.gateway()), '')
+        self.assertIn('Warning', self.stderr)
+        self.assertIn(OWNED, self.stderr)
+        # The Secret is kept, and nothing warns when it is still named or absent.
+        self.assertEqual(cluster.secrets[OWNED], {'credential': FAKE})
+        for cluster, gateway in ((FakeCluster({OWNED: {'credential': FAKE}}), self.gateway(document=dict(HTTPS, credentialSecret=OWNED))),
+                                 (FakeCluster(), self.gateway())):
+            self.credentials(cluster, gateway)
+            self.assertEqual(self.stderr, '')
+        # Without an upstream (bundled Codex CLI) there is nothing to warn about.
+        self.credentials(FakeCluster({OWNED: {'credential': FAKE}, 'ai-sdlc-codex-auth': {'auth.json': '{}'}}), None)
+        self.assertEqual(self.stderr, '')
+
+    def test_the_credential_option_is_refused_for_a_prepared_configuration(self):
+        from unittest.mock import patch
+        import install
+        source = str(write(FAKE))
+        prepared = ['local', '--platform', 'konflux', '--cluster', 'c', '--provider', 'podman', '--profile', 'verification',
+                    '--repository', 'os-santiago/saferus', '--environment', 'ai-sdlc-production', '--merge', '--publication',
+                    '--independent-review', '--github-auth', 'gh-cli', '--build-bundle', source, '--build-images', source,
+                    '--provenance-trust', source, '--configure-prepared', '--release-target', source,
+                    '--release-images', source, '--browser-profile', source, '--model-upstream', str(write(HTTPS))]
+        with patch.object(install, 'tools') as tools:
+            with self.assertRaisesRegex(ValueError, 'not a prepared configuration'):
+                install.main(prepared + ['--model-credential-file', source])
+            tools.assert_not_called()
 
     def test_the_credential_option_requires_a_local_upstream_installation(self):
         from unittest.mock import patch

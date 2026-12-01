@@ -491,6 +491,13 @@ def model_credentials(kubectl, cluster_uid, auth_file, refresh=False, installer=
             raise ValueError('An installation-time model service credential must be ' + UPSTREAM_CREDENTIAL_SECRET)
         return upstream_credential(kubectl, cluster_uid, upstream_credential_file, refresh, owned_secret,
                                    create_owned_secret, run)
+    if model_upstream is not None and owned_secret(kubectl, UPSTREAM_CREDENTIAL_SECRET, cluster_uid) is not None:
+        # A re-run whose document clears credentialSecret and gives no file
+        # stops sending the installed token; the Secret itself is kept.
+        import sys
+        print('Warning: the model upstream names no credential, so the gateways stop using the installed '
+              + UPSTREAM_CREDENTIAL_SECRET + ' Secret; pass --model-credential-file or name it in the document '
+              'to keep it', file=sys.stderr)
     if not codex:
         return ''
     return resource_version(kubectl, 'ai-sdlc-codex-auth', run)

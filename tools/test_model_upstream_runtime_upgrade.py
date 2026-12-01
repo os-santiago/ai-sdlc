@@ -71,10 +71,22 @@ class HttpsUpstreamDocument(unittest.TestCase):
                        {'url': 'https:///v1/chat/completions'}, {'url': 'HTTPS://models.example.com/v1/chat/completions'},
                        {'url': None}, {'url': 'https://models.example.com/v1/chat/completions' + '/x' * 300},
                        {'cidr': '8.8.8.8/32'}, {'cidr': '10.89.0.0/24'}, {'cidr': '10.89.0.1/24'}, {'cidr': '100.64.0.1/32'},
-                       {'cidr': '127.0.0.1/32'}, {'cidr': '2001:db8::1/128'}, {'cidr': 'models.example.com'}, {'cidr': None},
+                       {'cidr': '127.0.0.1/32'}, {'cidr': '169.254.0.0/16'}, {'cidr': '169.254.1.1/32'},
+                       {'cidr': 'fe80::1/128'}, {'cidr': '2001:db8::1/128'}, {'cidr': 'models.example.com'}, {'cidr': None},
                        {'seconds': 571}, {'credentialSecret': 'Bad_Name'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 upgrade.validate_upstream(dict(HTTPS, **change))
+
+    def test_spaces_and_control_characters_are_refused_in_both_forms(self):
+        # urlsplit drops tab, CR and LF, so these would otherwise validate
+        # while the raw string reached the chart and the gateway.
+        for base in (HTTPS, GOOD):
+            for char in ('\t', '\r', '\n', ' ', '\x00', '\x1f'):
+                for at in (len('https://'), len(base['url']) - 3, len(base['url'])):
+                    url = base['url'][:at] + char + base['url'][at:]
+                    with self.subTest(url=url), self.assertRaisesRegex(ValueError, 'control characters'):
+                        upgrade.validate_upstream(dict(base, url=url))
+        self.assertEqual(upgrade.validate_upstream(dict(GOOD)), GOOD)
 
     def test_plain_http_to_a_dns_name_is_refused(self):
         for url, port in (('http://models.example.com:443/v1/chat/completions', 443),

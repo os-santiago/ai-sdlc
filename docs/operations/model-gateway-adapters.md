@@ -59,7 +59,9 @@ budget allows one model call per SCC step (24 calls and 6 MiB of reserved output
 by default, 32 calls and 8 MiB with `--generation-steps 32`; 4 MiB of input). The flag is
 chosen once: reconciling the installation with a different (or no) upstream is
 refused, and a change goes through a reviewed runtime transition.
-`--codex-auth-file` is not required with `--model-upstream`. An existing Codex
+`./install.sh local` does not require `--codex-auth-file` with `--model-upstream`.
+The prepared (Konflux) configuration path (`--configure-prepared`) still requires
+the Codex authentication document. An existing Codex
 Secret from an earlier installation is kept, and a given file is still imported,
 but the `openai` adapter never mounts it.
 
@@ -103,7 +105,9 @@ change nothing. A different file is refused unless you add
 `--refresh-model-credential`, which replaces the value and rolls the gateways.
 A later run without the file keeps the installed Secret only if the document
 names it (`"credentialSecret": "ai-sdlc-model-upstream-credential"`). Any other
-Secret name is refused at installation. The flag is accepted only with
+Secret name is refused at installation. A run whose document leaves
+`credentialSecret` empty, without the file, while the Secret exists, prints a
+warning: the gateways then stop sending the token (the Secret is kept). The flag is accepted only with
 `--model-upstream` by `./install.sh local` with the candidate or verification
 profile, and not with `--configure-prepared`.
 
