@@ -1,0 +1,309 @@
+{
+  "version": "ai-sdlc.evaluation-report/v1",
+  "cell": {
+    "modelAlias": "hosted-api",
+    "release": "84ae4bd5a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "lockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "repositories": [
+      "os-santiago/quarkus-super-heroes"
+    ]
+  },
+  "denominator": {
+    "seeded": 4,
+    "triggered": 3,
+    "finished": 3,
+    "inProgressOrIncomplete": 0,
+    "inProgress": 0,
+    "incomplete": 0,
+    "notTriggered": 1,
+    "delivered": 1,
+    "refused": 2,
+    "expectedDelivered": 3,
+    "expectedRefused": 1,
+    "expectedUnspecified": 0,
+    "outsideEvaluation": 0
+  },
+  "wallTime": {
+    "source": "battery",
+    "start": "2026-12-01T08:12:20Z",
+    "end": "2026-12-01T08:57:24Z",
+    "seconds": 2704,
+    "attemptSeconds": 5881
+  },
+  "stopReasons": {
+    "attempts": [
+      {
+        "reason": "verification/comparison-failed",
+        "count": 2
+      },
+      {
+        "reason": "handoff/terminal-rejection",
+        "count": 1
+      }
+    ],
+    "flows": [
+      {
+        "reason": "repair-refused/terminal-rejection",
+        "count": 1
+      },
+      {
+        "reason": "verification-refused/reason-not-recorded",
+        "count": 1
+      }
+    ]
+  },
+  "rows": [
+    {
+      "key": "os-santiago/quarkus-super-heroes#1",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 1,
+      "inEvaluation": true,
+      "expected": "refused",
+      "observed": "refused",
+      "sourcesAgree": true,
+      "scored": "pass",
+      "category": "verification-refused",
+      "cause": "reason-not-recorded",
+      "stage": "verification",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 12,
+        "generation": 12,
+        "generationSource": "battery",
+        "review": 0,
+        "console": 14
+      },
+      "tokens": {
+        "prompt": 38811,
+        "completion": 5004,
+        "estimatedCalls": 3,
+        "estimated": true,
+        "complete": false
+      },
+      "leadTimeMs": null,
+      "activeMs": 312307,
+      "generativeMs": 304588,
+      "battery": {
+        "source": "quarkus-schema3-battery.json",
+        "runs": 1,
+        "inProgress": false,
+        "state": "refused",
+        "attempts": 1,
+        "outcomes": [
+          "failure"
+        ],
+        "stage": "verification",
+        "reason": "comparison-failed",
+        "stageReached": "verification",
+        "pullRequest": null,
+        "seconds": 1202
+      },
+      "factory": {
+        "outcome": "failed",
+        "category": "verification-refused",
+        "cause": "reason-not-recorded",
+        "station": "verification",
+        "state": null,
+        "attempts": 1,
+        "repaired": null,
+        "leadTimeMs": null
+      },
+      "work": {
+        "modelCalls": 14,
+        "generativeMs": 304588,
+        "activeMs": 312307,
+        "automatedMs": 7719,
+        "toolRuns": 0
+      },
+      "measure": null
+    },
+    {
+      "key": "os-santiago/quarkus-super-heroes#2",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 2,
+      "inEvaluation": true,
+      "expected": "delivered",
+      "observed": "refused",
+      "sourcesAgree": true,
+      "scored": "fail",
+      "category": "repair-refused",
+      "cause": "terminal-rejection",
+      "stage": "repair",
+      "attempts": 2,
+      "modelCalls": {
+        "total": 20,
+        "generation": 16,
+        "generationSource": "battery",
+        "review": 4,
+        "console": 20
+      },
+      "tokens": {
+        "prompt": 50220,
+        "completion": 7430,
+        "estimatedCalls": 0,
+        "estimated": false,
+        "complete": true
+      },
+      "leadTimeMs": null,
+      "activeMs": 903617,
+      "generativeMs": 512942,
+      "battery": {
+        "source": "quarkus-schema3-battery.json",
+        "runs": 1,
+        "inProgress": false,
+        "state": "refused",
+        "attempts": 2,
+        "outcomes": [
+          "failure",
+          "failure"
+        ],
+        "stage": "handoff",
+        "reason": "terminal-rejection",
+        "stageReached": "verification",
+        "pullRequest": null,
+        "seconds": 2694
+      },
+      "factory": {
+        "outcome": "failed",
+        "category": "repair-refused",
+        "cause": "terminal-rejection",
+        "station": "repair",
+        "state": null,
+        "attempts": 2,
+        "repaired": true,
+        "leadTimeMs": null
+      },
+      "work": {
+        "modelCalls": 20,
+        "generativeMs": 512942,
+        "activeMs": 903617,
+        "automatedMs": 390675,
+        "toolRuns": 3
+      },
+      "measure": null
+    },
+    {
+      "key": "os-santiago/quarkus-super-heroes#14",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 14,
+      "inEvaluation": true,
+      "expected": "delivered",
+      "observed": "delivered",
+      "sourcesAgree": true,
+      "scored": "pass",
+      "category": "delivered",
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 13,
+        "generation": 11,
+        "generationSource": "battery",
+        "review": 2,
+        "console": 13
+      },
+      "tokens": {
+        "prompt": 41230,
+        "completion": 6120,
+        "estimatedCalls": 0,
+        "estimated": false,
+        "complete": true
+      },
+      "leadTimeMs": 1965548,
+      "activeMs": 1089232,
+      "generativeMs": 295369,
+      "battery": {
+        "source": "quarkus-schema3-battery.json",
+        "runs": 1,
+        "inProgress": false,
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 17,
+        "seconds": 1985
+      },
+      "factory": {
+        "outcome": "delivered",
+        "category": "delivered",
+        "cause": null,
+        "station": "merge",
+        "state": null,
+        "attempts": 1,
+        "repaired": null,
+        "leadTimeMs": 1965548
+      },
+      "work": {
+        "modelCalls": 13,
+        "generativeMs": 295369,
+        "activeMs": 1089232,
+        "automatedMs": 793863,
+        "toolRuns": 2
+      },
+      "measure": null
+    },
+    {
+      "key": "os-santiago/quarkus-super-heroes#15",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 15,
+      "inEvaluation": true,
+      "expected": "delivered",
+      "observed": "not-triggered",
+      "sourcesAgree": null,
+      "scored": null,
+      "category": null,
+      "cause": null,
+      "stage": null,
+      "attempts": null,
+      "modelCalls": {
+        "total": null,
+        "generation": null,
+        "generationSource": null,
+        "review": null,
+        "console": null
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": null,
+      "generativeMs": null,
+      "battery": null,
+      "factory": null,
+      "work": null,
+      "measure": null
+    }
+  ],
+  "unjoined": {
+    "factoryFlows": 0,
+    "workLanes": 0,
+    "measureExecutions": 0
+  },
+  "sources": [
+    {
+      "kind": "battery",
+      "name": "quarkus-schema3-battery.json",
+      "sha256": "sha256:6c13e9358855c87b8d904cd730ee847b7ed6b90b03f82d7f03071c11440debf9",
+      "schemaVersion": 3,
+      "partial": false,
+      "stopped": null
+    },
+    {
+      "kind": "factory",
+      "name": "quarkus-live-factory.json",
+      "sha256": "sha256:35b7c225fb6c17dc7b3fe380d753d7961b744cfa0286acb6e98e848b32bce67e",
+      "now": "2026-12-01T09:07:24Z",
+      "events": 182,
+      "truncated": false,
+      "flows": 3,
+      "flowsListed": 3
+    },
+    {
+      "kind": "work",
+      "name": "quarkus-live-work.json",
+      "sha256": "sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444"
+    }
+  ]
+}

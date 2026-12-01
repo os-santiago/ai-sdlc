@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 3,
+  "repository": "os-santiago/quarkus-super-heroes",
+  "attemptBudget": 2,
+  "cell": {
+    "repository": "os-santiago/quarkus-super-heroes",
+    "modelPath": "hosted-api"
+  },
+  "installation": {
+    "imageLockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "revision": "84ae4bd5a1b2c3d4e5f60718293a4b5c6d7e8f90"
+  },
+  "issues": [
+    {
+      "issue": 14,
+      "expect": "delivered",
+      "attempts": [
+        {
+          "issue": 14,
+          "startedAt": "2026-12-01T08:12:20Z",
+          "outcome": "success",
+          "pullRequest": 17,
+          "seconds": 1985,
+          "modelCalls": {
+            "generation": 11,
+            "review": 2
+          },
+          "stageReached": "merge",
+          "tokens": {
+            "prompt": 41230,
+            "completion": 6120,
+            "estimated": 0
+          },
+          "tokensComplete": true,
+          "scored": "pass"
+        }
+      ],
+      "success": true,
+      "scored": "pass"
+    },
+    {
+      "issue": 1,
+      "expect": "refused",
+      "attempts": [
+        {
+          "issue": 1,
+          "startedAt": "2026-12-01T08:12:22Z",
+          "outcome": "failure",
+          "stage": "verification",
+          "reason": "comparison-failed",
+          "seconds": 1202,
+          "modelCalls": {
+            "generation": 12,
+            "review": 0
+          },
+          "stageReached": "verification",
+          "tokens": {
+            "prompt": 38811,
+            "completion": 5004,
+            "estimated": 3
+          },
+          "tokensComplete": false,
+          "scored": "pass"
+        }
+      ],
+      "success": false,
+      "scored": "pass"
+    },
+    {
+      "issue": 2,
+      "expect": "delivered",
+      "attempts": [
+        {
+          "issue": 2,
+          "startedAt": "2026-12-01T08:12:24Z",
+          "outcome": "failure",
+          "stage": "verification",
+          "reason": "comparison-failed",
+          "seconds": 1500,
+          "modelCalls": {
+            "generation": 10,
+            "review": 2
+          },
+          "stageReached": "verification",
+          "tokens": {
+            "prompt": 30120,
+            "completion": 4410,
+            "estimated": 0
+          },
+          "tokensComplete": true
+        },
+        {
+          "issue": 2,
+          "startedAt": "2026-12-01T08:37:30Z",
+          "outcome": "failure",
+          "stage": "handoff",
+          "reason": "terminal-rejection",
+          "seconds": 1194,
+          "modelCalls": {
+            "generation": 6,
+            "review": 2
+          },
+          "stageReached": "verification",
+          "tokens": {
+            "prompt": 20100,
+            "completion": 3020,
+            "estimated": 0
+          },
+          "tokensComplete": true,
+          "scored": "fail"
+        }
+      ],
+      "success": false,
+      "scored": "fail"
+    }
+  ],
+  "summary": {
+    "issues": 3,
+    "firstAttemptSuccess": 1,
+    "successWithinBudget": 1,
+    "firstAttemptRate": 0.333,
+    "rateWithinBudget": 0.333
+  }
+}

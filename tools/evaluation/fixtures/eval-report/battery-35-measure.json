@@ -1,0 +1,135 @@
+{
+  "version": "ai-sdlc.local-evaluation-measurement/v1",
+  "observedAt": "2026-11-26T08:30:00+00:00",
+  "since": "2026-11-26T07:00:00+00:00",
+  "missingTables": [],
+  "verification": [
+    {
+      "state": "passed",
+      "reason": "",
+      "count": 6
+    }
+  ],
+  "toolCalls": [],
+  "executions": [
+    {
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "count": 6
+    },
+    {
+      "state": "stopped",
+      "stop_reason": "expired",
+      "count": 1
+    }
+  ],
+  "executionList": [
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000001",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "expired",
+      "created_at": "2026-11-26T07:30:00+00:00",
+      "updated_at": "2026-11-26T07:35:00+00:00",
+      "model_calls": null,
+      "changes": null
+    },
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000114",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issueNumber": 276,
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "created_at": "2026-11-26T07:40:20+00:00",
+      "updated_at": "2026-11-26T07:40:59+00:00",
+      "model_calls": 4,
+      "changes": 1
+    },
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000115",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issueNumber": 277,
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "created_at": "2026-11-26T07:47:18+00:00",
+      "updated_at": "2026-11-26T07:47:59+00:00",
+      "model_calls": 4,
+      "changes": 1
+    },
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000116",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issueNumber": 278,
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "created_at": "2026-11-26T07:54:40+00:00",
+      "updated_at": "2026-11-26T07:54:59+00:00",
+      "model_calls": 4,
+      "changes": 1
+    },
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000117",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issueNumber": 279,
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "created_at": "2026-11-26T08:03:02+00:00",
+      "updated_at": "2026-11-26T08:03:59+00:00",
+      "model_calls": 4,
+      "changes": 1
+    },
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000118",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issueNumber": 280,
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "created_at": "2026-11-26T08:10:42+00:00",
+      "updated_at": "2026-11-26T08:10:59+00:00",
+      "model_calls": 4,
+      "changes": 1
+    },
+    {
+      "id": "execution-0000000000000000000000000000000000000000000000000000000000000119",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issueNumber": 281,
+      "attempt": 1,
+      "state": "stopped",
+      "stop_reason": "candidate-captured",
+      "created_at": "2026-11-26T08:16:54+00:00",
+      "updated_at": "2026-11-26T08:16:59+00:00",
+      "model_calls": 4,
+      "changes": 1
+    }
+  ],
+  "reviewRuns": [
+    {
+      "state": "passed",
+      "reason": "",
+      "count": 6
+    }
+  ],
+  "publications": [
+    {
+      "state": "published",
+      "reason": "",
+      "count": 6
+    }
+  ],
+  "merges": [
+    {
+      "state": "merged",
+      "reason": "",
+      "count": 6
+    }
+  ],
+  "pullRequestsCreated": 6,
+  "pullRequestsMerged": 6,
+  "cluster": "ai-sdlc-eval"
+}

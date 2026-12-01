@@ -1,0 +1,426 @@
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import eval_report
+
+ROOT = Path(__file__).resolve().parents[2]
+EVIDENCE = ROOT / 'docs' / 'evidence'
+FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'eval-report'
+EXPECTED = FIXTURES / 'expected'
+
+# The golden scenarios. The factory and work documents are the flow console's
+# own Factory and Work over runtime/k8s/components/flow-console/fixtures,
+# checked against the Go code by TestEvalReportFixtures
+# (runtime/k8s/internal/flowconsole/eval_report_fixture_test.go). The battery
+# reports are the published ones in docs/evidence, except
+# quarkus-schema3-battery.json, a hand-written report in the assumed schema 3
+# shape (expect, scored, generation and review model calls, tokens and
+# tokensComplete). The measure documents are hand-written.
+SCENARIOS = {
+    # A finished battery; the console retained only its first two issues.
+    'battery-35': ['--battery', str(EVIDENCE / '2026-11-26-evaluation-battery-35.json'),
+                   '--measure', str(FIXTURES / 'battery-35-measure.json'),
+                   '--factory', str(FIXTURES / 'battery-35-factory.json'),
+                   '--work', str(FIXTURES / 'battery-35-work.json')],
+    # A partial battery whose last issue is still running, without a measure.
+    'battery-29-partial': ['--battery', str(EVIDENCE / '2026-11-25-evaluation-battery-29.json'),
+                           '--factory', str(FIXTURES / 'battery-29-partial-factory.json'),
+                           '--work', str(FIXTURES / 'battery-29-partial-work.json')],
+    # Schema 3 with expectations and tokens, and a seeded issue never triggered.
+    'quarkus-schema3': ['--battery', str(FIXTURES / 'quarkus-schema3-battery.json'),
+                        '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
+                        '--work', str(FIXTURES / 'quarkus-live-work.json'),
+                        '--seeded', 'os-santiago/quarkus-super-heroes#15=delivered'],
+}
+
+REPO = 'o/r'
+
+
+def attempt(issue, outcome='success', started='2026-12-01T00:00:00Z', seconds=100, calls=5, **extra):
+    data = {'issue': issue, 'startedAt': started, 'outcome': outcome, 'seconds': seconds, 'modelCalls': calls}
+    if outcome == 'failure':
+        data.update(stage='verification', reason='comparison-failed')
+    return dict(data, **extra)
+
+
+def battery(*entries, repository=REPO, progress=None, schema=2, model='local-llama', revision='abc', digest='sha256:1', summary=True):
+    report = {'schemaVersion': schema, 'repository': repository, 'attemptBudget': 2,
+              'cell': {'repository': repository, 'modelPath': model},
+              'installation': {'imageLockDigest': digest, 'revision': revision},
+              'issues': [dict({'issue': a[0]['issue'], 'attempts': a, 'success': a[-1]['outcome'] == 'success'}, **e)
+                         for a, e in entries]}
+    if progress:
+        report['inProgress'] = progress
+    if summary:
+        report['summary'] = {}
+    return report
+
+
+def entry(*attempts, **extra):
+    return list(attempts), extra
+
+
+def flow(issue, outcome='delivered', repository=REPO, category=None, cause=None, station='merge', lead=60000, attempts=1):
+    category = category or {'delivered': 'delivered', 'in-progress': 'in-progress'}.get(outcome, 'verification-refused')
+    data = {'lane': '%s#%d' % (repository, issue), 'repository': repository, 'issue': issue, 'outcome': outcome,
+            'category': category, 'station': station, 'attempts': attempts, 'path': []}
+    if cause:
+        data['cause'] = cause
+    if outcome == 'delivered':
+        data['leadTimeMs'] = lead
+    if outcome == 'in-progress':
+        data['state'] = 'working'
+    return data
+
+
+def factory(*flows, listed=None):
+    return ('factory.json', 'sha256:f', {'version': eval_report.FACTORY_VERSION, 'window': {'now': '2026-12-01T01:00:00Z', 'events': 10},
+                                         'yield': {'flows': listed if listed is not None else len(flows)}, 'flows': list(flows)})
+
+
+def work(**lanes):
+    return ('work.json', 'sha256:w', {'version': eval_report.WORK_VERSION, 'overall': {}, 'lanes': lanes})
+
+
+def measure(*executions):
+    return ('measure.json', 'sha256:m', {'version': eval_report.MEASURE_VERSION, 'since': 'x', 'observedAt': 'y',
+                                         'executionList': list(executions)})
+
+
+def build(*reports, **kwargs):
+    return eval_report.build([('b%d.json' % n, 'sha256:%d' % n, r) for n, r in enumerate(reports)], **kwargs)
+
+
+def rows(report):
+    return {r['key']: r for r in report['rows']}
+
+
+class Golden(unittest.TestCase):
+    """Byte-identical output from the fixtures; AI_SDLC_UPDATE_EVAL_REPORT=1 rewrites the expected files."""
+
+    def run_scenario(self, name, output):
+        with mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(eval_report.main(SCENARIOS[name] + ['--output', str(output)]), 0)
+        return {f: (output / f).read_bytes() for f in ('eval-report.json', 'eval-report.md')}
+
+    def test_scenarios_match_their_expected_files(self):
+        update = os.environ.get('AI_SDLC_UPDATE_EVAL_REPORT') == '1'
+        for name in SCENARIOS:
+            with self.subTest(name), tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+                got = self.run_scenario(name, Path(first))
+                self.assertEqual(got, self.run_scenario(name, Path(second)))
+                for filename, data in got.items():
+                    path = EXPECTED / name / filename
+                    if update:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    self.assertEqual(data, path.read_bytes(), '%s/%s differs from the expected file' % (name, filename))
+
+    def test_partial_battery_keeps_the_running_issue(self):
+        report = json.loads((EXPECTED / 'battery-29-partial' / 'eval-report.json').read_text())
+        running = rows(report)['os-santiago/ai-sdlc-sample#195']
+        self.assertEqual((running['observed'], running['battery']['inProgress'], running['factory']['outcome']),
+                         ('in-progress', True, 'in-progress'))
+        d = report['denominator']
+        self.assertEqual((d['seeded'], d['triggered'], d['finished'], d['inProgressOrIncomplete']), (11, 11, 10, 1))
+
+    def test_every_published_battery_reads(self):
+        for path in sorted(EVIDENCE.glob('*-evaluation-battery-*.json')):
+            with self.subTest(path.name):
+                report = build(json.loads(path.read_text()), model_alias='unspecified')
+                d = report['denominator']
+                self.assertEqual(d['seeded'], d['triggered'])
+                self.assertEqual(d['triggered'], d['finished'] + d['inProgressOrIncomplete'])
+
+
+class Join(unittest.TestCase):
+    def test_sources_join_on_repository_and_issue_case_insensitively(self):
+        report = build(battery(entry(attempt(4))), factory=factory(flow(4, repository='O/R')),
+                       work=work(**{'O/r#4': {'modelCalls': 7, 'activeMs': 9000, 'generativeMs': 4000}}),
+                       measure=measure({'repository': 'o/R', 'issueNumber': 4, 'state': 'stopped', 'stop_reason': 'candidate-captured',
+                                        'model_calls': 3}))
+        self.assertEqual(len(report['rows']), 1)
+        r = report['rows'][0]
+        self.assertEqual((r['key'], r['leadTimeMs'], r['activeMs'], r['generativeMs'], r['modelCalls']['console'],
+                          r['modelCalls']['generation'], r['modelCalls']['generationSource'], r['category'], r['sourcesAgree']),
+                         ('o/r#4', 60000, 9000, 4000, 7, 3, 'measure', 'delivered', True))
+
+    def test_the_same_issue_number_in_another_repository_does_not_join(self):
+        report = build(battery(entry(attempt(4))), factory=factory(flow(4, repository='o/other', outcome='in-progress', station='generation')))
+        got = rows(report)
+        self.assertIsNone(got['o/r#4']['factory'])
+        self.assertEqual((got['o/other#4']['inEvaluation'], got['o/other#4']['observed']), (False, 'in-progress'))
+        self.assertEqual(report['denominator']['outsideEvaluation'], 1)
+        self.assertEqual(report['denominator']['seeded'], 1)
+
+    def test_in_progress_flows_are_never_dropped(self):
+        report = build(battery(entry(attempt(1))), factory=factory(flow(1), flow(2, outcome='in-progress', station='review'),
+                                                                     flow(3, repository='x/y', outcome='in-progress')))
+        got = rows(report)
+        self.assertEqual([k for k, r in got.items() if r['observed'] == 'in-progress'], ['o/r#2', 'x/y#3'])
+        self.assertIn('In progress when observed: o/r#2, x/y#3.', eval_report.markdown(report))
+
+    def test_unjoinable_entries_are_counted(self):
+        lane_only = dict(flow(9), repository='')
+        report = build(battery(entry(attempt(1))), factory=factory(lane_only),
+                       work=work(**{'work-item/abc': {'activeMs': 1}, '#9': {'activeMs': 1}}),
+                       measure=measure({'repository': REPO, 'state': 'stopped'}, {'repository': REPO, 'issueNumber': '4'}))
+        self.assertEqual(report['unjoined'], {'factoryFlows': 1, 'workLanes': 2, 'measureExecutions': 2})
+        self.assertEqual(list(rows(report)), ['o/r#1'])
+
+    def test_latest_run_scores_and_every_run_counts(self):
+        early = battery(entry(attempt(5, 'failure', started='2026-12-01T00:00:00Z')))
+        late = battery(entry(attempt(5, started='2026-12-02T00:00:00Z')))
+        report = build(late, early)
+        r = rows(report)['o/r#5']
+        self.assertEqual((r['observed'], r['battery']['runs'], r['battery']['source']), ('delivered', 2, 'b0.json'))
+        self.assertEqual(report['stopReasons']['attempts'], [{'reason': 'verification/comparison-failed', 'count': 1}])
+
+    def test_partial_report_issue_runs_until_its_budget_is_used(self):
+        cases = [([attempt(1, 'failure')], 'in-progress'),
+                 ([attempt(1, 'failure'), attempt(1, 'timeout')], 'incomplete'),
+                 ([attempt(1, 'failure'), attempt(1, 'failure')], 'refused'),
+                 ([attempt(1)], 'delivered')]
+        for progress, expected in cases:
+            with self.subTest(expected):
+                self.assertEqual(build(battery(progress=progress, summary=False))['rows'][0]['observed'], expected)
+
+    def test_battery_and_console_disagreement_is_flagged(self):
+        report = build(battery(entry(attempt(1))), factory=factory(flow(1, outcome='failed', cause='x')))
+        r = report['rows'][0]
+        self.assertEqual((r['observed'], r['sourcesAgree']), ('delivered', False))
+        self.assertIn('delivered (console: failed)', eval_report.markdown(report))
+
+    def test_factory_listing_bound_is_reported(self):
+        report = build(battery(entry(attempt(1))), factory=factory(flow(1), listed=1500))
+        self.assertIn('newest 1 of 1500 flows', eval_report.markdown(report))
+
+
+class Observe(unittest.TestCase):
+    def view(self, state):
+        return {'state': state}
+
+    def test_precedence(self):
+        cases = [
+            # (battery state, factory outcome, measured) -> observed
+            (('delivered', None, None), 'delivered'),
+            (('refused', 'delivered', None), 'refused'),
+            (('in-progress', 'failed', None), 'in-progress'),
+            (('incomplete', 'delivered', None), 'delivered'),
+            (('incomplete', 'failed', None), 'refused'),
+            (('incomplete', 'in-progress', None), 'in-progress'),
+            (('incomplete', None, None), 'incomplete'),
+            ((None, 'failed', None), 'refused'),
+            ((None, None, {'executions': 1}), 'incomplete'),
+            ((None, None, None), 'not-triggered'),
+        ]
+        for (state, outcome, measured), expected in cases:
+            with self.subTest(state=state, outcome=outcome):
+                got, _ = eval_report.observe(self.view(state) if state else None, {'outcome': outcome} if outcome else None, measured)
+                self.assertEqual(got, expected)
+
+    def test_agreement_only_compares_finished_states(self):
+        self.assertIs(eval_report.observe(self.view('refused'), {'outcome': 'failed'}, None)[1], True)
+        self.assertIs(eval_report.observe(self.view('refused'), {'outcome': 'delivered'}, None)[1], False)
+        self.assertIsNone(eval_report.observe(self.view('delivered'), {'outcome': 'in-progress'}, None)[1])
+        self.assertIsNone(eval_report.observe(self.view('incomplete'), {'outcome': 'delivered'}, None)[1])
+
+
+class Denominator(unittest.TestCase):
+    def report(self):
+        return build(
+            battery(entry(attempt(1), expect='delivered'),
+                    entry(attempt(2, 'failure'), expect='refused'),
+                    entry(attempt(3, 'timeout')),
+                    entry(attempt(4, 'timeout')),
+                    progress=[attempt(5, 'failure')], schema=3, summary=False),
+            factory=factory(flow(4), flow(6, outcome='in-progress')),
+            seeded=[('o/r#7', 'refused'), ('o/r#1', 'delivered'), ('O/R#8', None)])
+
+    def test_counts(self):
+        d = self.report()['denominator']
+        self.assertEqual(d, {'seeded': 7, 'triggered': 5, 'finished': 3, 'inProgressOrIncomplete': 2, 'inProgress': 1, 'incomplete': 1,
+                             'notTriggered': 2, 'delivered': 2, 'refused': 1, 'expectedDelivered': 1, 'expectedRefused': 2,
+                             'expectedUnspecified': 4, 'outsideEvaluation': 1})
+
+    def test_rows_by_observed_state(self):
+        got = {k: r['observed'] for k, r in rows(self.report()).items()}
+        self.assertEqual(got, {'o/r#1': 'delivered', 'o/r#2': 'refused', 'o/r#3': 'incomplete', 'o/r#4': 'delivered',
+                               'o/r#5': 'in-progress', 'o/r#7': 'not-triggered', 'O/R#8': 'not-triggered', 'o/r#6': 'in-progress'})
+
+    def test_without_battery_or_seeds_every_joined_issue_counts(self):
+        report = build(factory=factory(flow(1), flow(2, outcome='in-progress')))
+        d = report['denominator']
+        self.assertEqual((d['seeded'], d['finished'], d['inProgress'], d['outsideEvaluation']), (2, 1, 1, 0))
+        self.assertEqual(report['cell']['repositories'], ['o/r'])
+
+    def test_stop_histogram_counts_evaluation_attempts_and_flows(self):
+        report = build(battery(entry(attempt(1, 'failure'), attempt(1, 'timeout')), entry(attempt(2, 'failure'), attempt(2))),
+                       factory=factory(flow(1, outcome='failed', category='generation-stopped', cause='uncertain'),
+                                       flow(9, repository='x/y', outcome='failed', cause='z')))
+        self.assertEqual(report['stopReasons'], {
+            'attempts': [{'reason': 'verification/comparison-failed', 'count': 2}, {'reason': 'timeout', 'count': 1}],
+            'flows': [{'reason': 'generation-stopped/uncertain', 'count': 1}]})
+
+    def test_wall_time_spans_every_attempt(self):
+        report = build(battery(entry(attempt(1, started='2026-12-01T00:00:00Z', seconds=100)),
+                               entry(attempt(2, started='2026-12-01T00:10:00Z', seconds=50)),
+                               progress=[attempt(3, 'failure', started='2026-12-01T00:20:00Z', seconds=30)]))
+        self.assertEqual(report['wallTime'], {'source': 'battery', 'start': '2026-12-01T00:00:00Z', 'end': '2026-12-01T00:20:30Z',
+                                              'seconds': 1230, 'attemptSeconds': 180})
+
+
+class Schema3(unittest.TestCase):
+    def test_tokens_calls_expectation_and_score(self):
+        first = attempt(1, 'failure', calls={'generation': 6, 'review': 1}, tokens={'prompt': 100, 'completion': 10, 'estimated': 2},
+                        tokensComplete=True)
+        second = attempt(1, calls={'generation': 4, 'review': 2}, tokens={'prompt': 50, 'completion': 5, 'estimated': 0},
+                         tokensComplete=True, scored='pass')
+        r = build(battery(entry(first, second, expect='delivered'), schema=3))['rows'][0]
+        self.assertEqual(r['modelCalls'], {'total': 13, 'generation': 10, 'generationSource': 'battery', 'review': 3, 'console': None})
+        self.assertEqual(r['tokens'], {'prompt': 150, 'completion': 15, 'estimatedCalls': 2, 'estimated': True, 'complete': True})
+        self.assertEqual((r['expected'], r['scored']), ('delivered', 'pass'))
+
+    def test_alternative_field_spellings(self):
+        a = attempt(1, calls=9, generationModelCalls=7, reviewModelCalls=2, promptTokens=10, completionTokens=3, estimatedCalls=0,
+                    tokensComplete=False, expect='refused')
+        r = build(battery(entry(a), schema=3))['rows'][0]
+        self.assertEqual((r['modelCalls']['total'], r['modelCalls']['generation'], r['modelCalls']['review']), (9, 7, 2))
+        self.assertEqual(r['tokens'], {'prompt': 10, 'completion': 3, 'estimatedCalls': 0, 'estimated': False, 'complete': False})
+        self.assertEqual(r['expected'], 'refused')
+
+    def test_attempts_without_tokens_make_the_total_incomplete(self):
+        with_tokens = attempt(1, 'failure', tokens={'prompt': 1, 'completion': 1, 'estimated': True}, tokensComplete=True)
+        r = build(battery(entry(with_tokens, attempt(1)), schema=3))['rows'][0]
+        self.assertEqual(r['tokens'], {'prompt': 1, 'completion': 1, 'estimatedCalls': 1, 'estimated': True, 'complete': False})
+
+    def test_schema_2_has_no_split_and_no_tokens(self):
+        r = build(battery(entry(attempt(1, calls=8))))['rows'][0]
+        self.assertEqual(r['modelCalls'], {'total': 8, 'generation': None, 'generationSource': None, 'review': None, 'console': None})
+        self.assertIsNone(r['tokens'])
+        self.assertIsNone(r['expected'])
+        self.assertIn('| o/r#1 | - | delivered |', eval_report.markdown(build(battery(entry(attempt(1))))))
+
+    def test_unknown_expectation_is_not_counted(self):
+        r = build(battery(entry(attempt(1), expect='maybe'), schema=3))
+        self.assertEqual(r['denominator']['expectedUnspecified'], 1)
+
+
+class Errors(unittest.TestCase):
+    def test_reports_from_different_cells_are_refused(self):
+        for field, other in (('model', 'agent-cli'), ('revision', 'def'), ('digest', 'sha256:2')):
+            with self.subTest(field), self.assertRaisesRegex(ValueError, 'different cells'):
+                build(battery(entry(attempt(1))), battery(entry(attempt(2)), **{field: other}))
+
+    def test_missing_cell_fields_take_the_fallbacks(self):
+        old = battery(entry(attempt(1)), model=None, revision=None)
+        cell = build(old, model_alias='agent-cli', release='v1')['cell']
+        self.assertEqual((cell['modelAlias'], cell['release']), ('agent-cli', 'v1'))
+        self.assertEqual(build(battery(entry(attempt(1))), model_alias='x')['cell']['modelAlias'], 'local-llama')
+
+    def test_unknown_documents_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'battery schema 4'):
+            build(battery(entry(attempt(1)), schema=4))
+        with self.assertRaisesRegex(ValueError, 'not a battery report'):
+            build({'issues': []})
+        for kind, maker in (('factory', factory), ('work', work), ('measure', measure)):
+            name, digest, document = maker()
+            with self.subTest(kind), self.assertRaisesRegex(ValueError, 'is not'):
+                build(**{kind: (name, digest, dict(document, version='other/v1'))})
+
+    def test_conflicting_expectations_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'seeded as expected refused'):
+            build(battery(entry(attempt(1), expect='delivered'), schema=3), seeded=[('o/r#1', 'refused')])
+        with self.assertRaisesRegex(ValueError, 'two expectations'):
+            build(seeded=[('o/r#1', 'refused'), ('o/r#1', 'delivered')])
+
+    def test_seeded_argument(self):
+        self.assertEqual(eval_report.parse_seeded('o/r#3=refused'), ('o/r#3', 'refused'))
+        self.assertEqual(eval_report.parse_seeded('o/r#3'), ('o/r#3', None))
+        for bad in ('o/r', 'o/r#0', 'o#3', 'o/r#3=maybe', 'o/r#3='):
+            with self.subTest(bad), self.assertRaises(Exception):
+                eval_report.parse_seeded(bad)
+
+
+class Fetch(unittest.TestCase):
+    RAW = '/api/v1/namespaces/ai-sdlc-runtime/services/ai-sdlc-flow-console:8091/proxy/api/factory'
+
+    def test_service_proxy_first(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b'{"version":1}'))
+        popen = mock.Mock()
+        self.assertEqual(eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=popen), b'{"version":1}')
+        self.assertEqual(run.call_args.args[0], ['kubectl', '--kubeconfig', 'kc', 'get', '--raw', self.RAW])
+        popen.assert_not_called()
+
+    def forward(self, line):
+        process = mock.Mock()
+        process.stdout = io.StringIO(line)
+        return process
+
+    def test_port_forward_fallback(self):
+        run = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+        process = self.forward('Forwarding from 127.0.0.1:41234 -> 8091\n')
+        popen = mock.Mock(return_value=process)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"lanes":{}}'
+        urlopen = mock.Mock(return_value=response)
+        self.assertEqual(eval_report.fetch_console('kubectl', 'kc', '/api/work', namespace='ns', run=run, popen=popen, urlopen=urlopen),
+                         b'{"lanes":{}}')
+        self.assertEqual(popen.call_args.args[0], ['kubectl', '--kubeconfig', 'kc', '-n', 'ns', 'port-forward', 'svc/ai-sdlc-flow-console',
+                                                   ':8091', '--address', '127.0.0.1'])
+        self.assertEqual(urlopen.call_args.args[0], 'http://127.0.0.1:41234/api/work')
+        process.terminate.assert_called_once()
+        process.wait.assert_called()
+
+    def test_port_forward_that_does_not_start_is_stopped(self):
+        run = mock.Mock(side_effect=subprocess.TimeoutExpired('kubectl', 60))
+        process = self.forward('error: services "ai-sdlc-flow-console" not found\n')
+        urlopen = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'did not start'):
+            eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process), urlopen=urlopen)
+        urlopen.assert_not_called()
+        process.terminate.assert_called_once()
+
+    def test_a_forward_that_will_not_exit_is_killed(self):
+        run = mock.Mock(side_effect=OSError('no kubectl'))
+        process = self.forward('Forwarding from 127.0.0.1:1 -> 8091\n')
+        process.wait.side_effect = [subprocess.TimeoutExpired('kubectl', 10), 0]
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{}'
+        eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process),
+                                  urlopen=mock.Mock(return_value=response))
+        process.kill.assert_called_once()
+
+    def test_only_the_console_documents_are_fetched(self):
+        with self.assertRaises(ValueError):
+            eval_report.fetch_console('kubectl', 'kc', '/api/snapshot', run=mock.Mock(), popen=mock.Mock())
+
+    def test_main_saves_the_fetched_documents(self):
+        documents = {'/api/factory': json.dumps(factory(flow(1))[2]).encode(), '/api/work': json.dumps(work()[2]).encode()}
+        calls = []
+
+        def fetch(kubectl, kubeconfig, path, namespace):
+            calls.append((kubectl, str(kubeconfig), path, namespace))
+            return documents[path]
+
+        with tempfile.TemporaryDirectory() as output, mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(eval_report.main(['--fetch-console', '--kubeconfig', 'kc', '--output', output], fetch=fetch), 0)
+            self.assertEqual(Path(output, 'factory.json').read_bytes(), documents['/api/factory'])
+            report = json.loads(Path(output, 'eval-report.json').read_text())
+        self.assertEqual(calls, [('kubectl', 'kc', '/api/factory', 'ai-sdlc-runtime'), ('kubectl', 'kc', '/api/work', 'ai-sdlc-runtime')])
+        self.assertEqual(report['denominator']['delivered'], 1)
+
+    def test_fetch_needs_a_kubeconfig_and_no_saved_documents(self):
+        for argv in (['--fetch-console'], ['--fetch-console', '--kubeconfig', 'kc', '--factory', 'f.json']):
+            with self.subTest(argv), mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit):
+                eval_report.main(argv + ['--output', 'unused'], fetch=mock.Mock(side_effect=AssertionError))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -16,7 +16,12 @@ SELECT json_build_object(
     FROM (SELECT state, stop_reason, count(*) AS count FROM execution_requests
           WHERE created_at >= CAST(:'since' AS timestamptz) GROUP BY state, stop_reason) r){% else %}NULL{% endif %},
   'executionList', {% if 'execution_candidates' in ai_sdlc_measure_present %}(SELECT coalesce(json_agg(r ORDER BY r.created_at, r.id), '[]')
-    FROM (SELECT e.id, e.repository, e.attempt, e.state, e.stop_reason, e.created_at, e.updated_at,
+    FROM (SELECT e.id, e.repository,
+                 -- The issue rides in the request payload (JSON, validated on write), as
+                 -- the runtime's own joins read it; a non-numeric value reads null.
+                 CASE WHEN jsonb_typeof(convert_from(e.payload, 'UTF8')::jsonb -> 'issueNumber') = 'number'
+                      THEN (convert_from(e.payload, 'UTF8')::jsonb ->> 'issueNumber')::integer END AS "issueNumber",
+                 e.attempt, e.state, e.stop_reason, e.created_at, e.updated_at,
                  c.model_calls, c.changes
           FROM execution_requests e LEFT JOIN execution_candidates c ON c.request_id = e.id
           WHERE e.created_at >= CAST(:'since' AS timestamptz)) r){% else %}NULL{% endif %},

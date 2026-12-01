@@ -1,0 +1,29 @@
+{
+  "version": "ai-sdlc.flow-work/v1",
+  "overall": {
+    "modelCalls": 21,
+    "generativeMs": 326647,
+    "automatedSteps": 60,
+    "automatedMs": 168525,
+    "toolRuns": 0,
+    "activeMs": 495172
+  },
+  "lanes": {
+    "os-santiago/ai-sdlc-sample#276": {
+      "modelCalls": 10,
+      "generativeMs": 154303,
+      "automatedSteps": 30,
+      "automatedMs": 91253,
+      "toolRuns": 0,
+      "activeMs": 245556
+    },
+    "os-santiago/ai-sdlc-sample#277": {
+      "modelCalls": 11,
+      "generativeMs": 172344,
+      "automatedSteps": 30,
+      "automatedMs": 77272,
+      "toolRuns": 0,
+      "activeMs": 249616
+    }
+  }
+}

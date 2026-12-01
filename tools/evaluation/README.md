@@ -71,4 +71,46 @@ python3 tools/evaluation/summarize.py docs/evidence/*-evaluation-battery-*.json 
 The cells, dedupe rules, statistics and gate are described in the
 [evaluation harness](../../docs/operations/evaluation-harness.md).
 
+## Joined evaluation report
+
+`eval_report.py` joins one evaluation run's sources on `repository#issue`:
+battery reports (partial ones included; the schema 3 fields `expect`,
+`scored`, generation and review model calls, tokens and `tokensComplete` are
+optional), the measure role's JSON (its `executionList` rows carry
+`issueNumber`), and the flow console's `/api/factory` and `/api/work`
+documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
+
+- one row per issue: expected against observed, the factory category, cause
+  and station, attempts, model calls (generation, review and total), tokens
+  with the estimated flag, lead time, and active and generative time;
+- the denominator: seeded, triggered, finished, in progress or incomplete,
+  expected delivered and expected refused;
+- stop reasons per battery attempt (`stage/reason`) and per failed flow
+  (`category/cause`);
+- the wall time, from the first attempt's start to the last attempt's end;
+- the cell: release, image lock digest and model alias. Batteries from
+  different cells are refused.
+
+The battery scores a finished trial; a timed-out trial takes the console's
+verdict when the flow ended. A flow still in progress is never dropped, and a
+console flow or execution outside the evaluation set is listed as its own
+row. The evaluation set is the `--seeded` issues plus every battery issue
+(or, with neither, every joined issue).
+
+```bash
+python3 tools/evaluation/eval_report.py --battery battery.json --measure report-<time>.json \
+  --fetch-console --kubeconfig KUBECONFIG \
+  --seeded OWNER/REPO#4=delivered --seeded OWNER/REPO#9=refused --output eval/
+```
+
+`--fetch-console` reads `/api/factory` and `/api/work` through the API
+server's service proxy (`kubectl get --raw .../services/ai-sdlc-flow-console:8091/proxy/...`),
+falling back to a port-forward, and saves them next to the report so it can
+be rebuilt with `--factory` and `--work`. It writes nothing to the cluster.
+The same inputs give byte-identical output; the golden files under
+`fixtures/eval-report/expected` are rebuilt with
+`AI_SDLC_UPDATE_EVAL_REPORT=1`, and the console documents they join are
+checked against the Go code by `TestEvalReportFixtures` in
+`runtime/k8s/internal/flowconsole`.
+
 Tests: `python3 -m unittest discover -s tools/evaluation -p 'test_*.py'`.

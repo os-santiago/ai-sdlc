@@ -453,6 +453,16 @@ class PlaybookGuards(unittest.TestCase):
         reports = sorted((self.tmp / 'work/measurements').glob('report-*.md'))
         self.assertEqual(len(reports), 1)
 
+    def test_measure_lists_each_execution_with_its_issue(self):
+        self.scenario['tables'] = ['execution_requests', 'execution_candidates']
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('measure.yml'), 0, self.output[-3000:])
+        query = next(c['stdin'] for c in self.calls if c['tool'] == 'kubectl' and c['stdin'])
+        listing = query[query.index("'executionList'"):query.index("'reviewRuns'")]
+        # The issue comes from the request payload, null unless it is a number.
+        self.assertIn("jsonb_typeof(convert_from(e.payload, 'UTF8')::jsonb -> 'issueNumber') = 'number'", listing)
+        self.assertIn('END AS "issueNumber"', listing)
+
 
 if __name__ == '__main__':
     unittest.main()

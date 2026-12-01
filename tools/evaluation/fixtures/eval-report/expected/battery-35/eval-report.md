@@ -1,0 +1,57 @@
+# Evaluation report
+
+| Cell | Value |
+|---|---|
+| Model alias | claude-bridge |
+| Release | d22e8b4ea3e7729e1cbc972905b8e9242d683871 |
+| Image lock digest | sha256:990cb25a6f57a5287462e39f95f6d052846d96e49df904faec7114cf462abea6 |
+| Repositories | os-santiago/ai-sdlc-sample |
+| Wall time | 43m 27s (2026-11-26T07:40:13Z to 2026-11-26T08:23:40Z; attempts 39m 33s) |
+
+## Denominator
+
+| Measure | Count |
+|---|---:|
+| Seeded | 6 |
+| Triggered | 6 |
+| Finished | 6 |
+| In progress or incomplete | 0 |
+| - in progress | 0 |
+| - incomplete | 0 |
+| Not triggered | 0 |
+| Delivered | 6 |
+| Refused or stopped | 0 |
+| Expected delivered | 0 |
+| Expected refused | 0 |
+| Expectation not recorded | 6 |
+| Listed outside the evaluation | 0 |
+
+## Issues
+
+| Issue | Expected | Observed | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
+|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
+| os-santiago/ai-sdlc-sample#276 | - | delivered | delivered | - | merge | 1 | 4/-/5 | - | 5m 40s | 4m 06s | 2m 34s |
+| os-santiago/ai-sdlc-sample#277 | - | delivered | delivered | - | merge | 1 | 4/-/5 | - | 6m 17s | 4m 10s | 2m 52s |
+| os-santiago/ai-sdlc-sample#278 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#279 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#280 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+| os-santiago/ai-sdlc-sample#281 | - | delivered | - | - | merge | 1 | 4/-/5 | - | - | - | - |
+
+## Stop reasons by attempt (stage/reason)
+
+None.
+
+## Stop reasons by failed flow (category/cause)
+
+None.
+
+## Sources
+
+| Kind | Name | sha256 |
+|---|---|---|
+| battery | 2026-11-26-evaluation-battery-35.json | `sha256:bb26a6dd4412ca5e3ea58b82c3f2a837427ff7b114ce0cd9a02e35c85207fb08` |
+| factory | battery-35-factory.json | `sha256:433dec74515c2fea8240eab36710e3e73f25b6d786d7662fc8b410da25cfc901` |
+| work | battery-35-work.json | `sha256:de0975398f1f740222115dad36dbd3056fa085f06181abffd550c97a62056923` |
+| measure | battery-35-measure.json | `sha256:430bda63b5baa00f546f31d5ecf45f920021bbd685e3e0c7afd8459df39b8d90` |
+
+Not joinable on repository#issue: 0 factory flows, 0 work lanes, 1 measured executions.
