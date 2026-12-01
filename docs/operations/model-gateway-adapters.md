@@ -52,15 +52,90 @@ model service directly:
 
 The document is the same reviewed upstream document as the
 [model-upstream runtime upgrade](model-upstream-upgrade.md) and is validated
-the same way: one private HTTP completions endpoint whose URL, `/32` CIDR and
-port agree, bounded `seconds`, and the per-call windows `callSeconds` (executor)
-and `reviewCallSeconds` (reviewer). An installation-time `credentialSecret` is
-not supported yet; the service's client allowlist controls access. With an upstream, the generation
+the same way: one completions endpoint (plain HTTP to a private address, or
+HTTPS to a DNS name; see below), bounded `seconds`, and the per-call windows
+`callSeconds` (executor) and `reviewCallSeconds` (reviewer). With an upstream, the generation
 budget allows one model call per SCC step (24 calls and 6 MiB of reserved output
 by default, 32 calls and 8 MiB with `--generation-steps 32`; 4 MiB of input). The flag is
 chosen once: reconciling the installation with a different (or no) upstream is
-refused, and a change goes through a reviewed runtime transition. Until the
-installer stops requiring it, a Codex credential is still requested.
+refused, and a change goes through a reviewed runtime transition.
+`./install.sh local` does not require `--codex-auth-file` with `--model-upstream`.
+The prepared (Konflux) configuration path (`--configure-prepared`) still requires
+the Codex authentication document. An existing Codex
+Secret from an earlier installation is kept, and a given file is still imported,
+but the `openai` adapter never mounts it.
+
+### Two endpoint forms
+
+| Form | `url` | `cidr` | `port` | Egress opened |
+|---|---|---|---|---|
+| Private HTTP | `http://<literal RFC 1918/ULA address>:<port>/v1/chat/completions` | that address as `/32` (or `/128`) | the URL's port | that address and port only |
+| HTTPS (#918) | `https://<fully qualified DNS name>/v1/chat/completions` (`:443` optional) | `""`, or one RFC 1918/ULA address as `/32` (or `/128`) | `443` | `""`: none added, the chart's existing public TCP 443 rule applies; an address: that address on 443 |
+
+Both forms refuse credentials in the URL, a query string, a fragment and any
+other path. Plain HTTP to a DNS name is refused, because nothing would
+authenticate the host that DNS returns. The HTTPS host must be a lowercase
+fully qualified name (at least two labels and an alphabetic top-level label; not
+an IP literal), and only port 443 is accepted, so the public egress rule
+needs no change.
+
+### HTTPS model services
+
+Example document for a hosted or self-hosted OpenAI-compatible service:
+
+```json
+{"adapter": "openai", "url": "https://models.example.com/v1/chat/completions", "model": "your-model",
+ "cidr": "", "port": 443, "seconds": 300, "directAnswers": false,
+ "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
+```
+
+Pass the bearer token in a file:
+
+```bash
+./install.sh local ... --model-upstream upstream.json --model-credential-file ~/.config/model-token
+```
+
+The installer reads one printable ASCII token (no spaces, at most 4096 bytes;
+one trailing line break is ignored) and stores it in the installer-owned Opaque
+Secret `ai-sdlc-model-upstream-credential` (key `credential`, annotated with the
+cluster UID). It then sets `modelGateway.upstream.credentialSecret` to that name.
+The token is never printed or logged, and never passed on a command line: it
+reaches the API server only on standard input. Later runs with the same file
+change nothing. A different file is refused unless you add
+`--refresh-model-credential`, which replaces the value and rolls the gateways.
+A later run without the file keeps the installed Secret only if the document
+names it (`"credentialSecret": "ai-sdlc-model-upstream-credential"`). Any other
+Secret name is refused at installation. A run whose document leaves
+`credentialSecret` empty, without the file, while the Secret exists, prints a
+warning: the gateways then stop sending the token (the Secret is kept). The flag is accepted only with
+`--model-upstream` by `./install.sh local` with the candidate or verification
+profile, and not with `--configure-prepared`.
+
+**Security posture (maintainer decision, #918).** The gateway resolves the name
+through cluster DNS and verifies the server certificate against its image's
+system trust store, with redirects refused. DNS is trusted to return the
+service. TLS still authenticates the host, so a wrong answer fails closed
+instead of receiving the token. With `cidr` empty, the upstream must resolve to a
+public address: the public 443 rule excludes private, loopback, link-local and
+CGNAT ranges. A name that resolves to a private address (for example an internal
+gateway with a certificate from a public CA) needs that one address in `cidr`.
+A private CA is not supported: the gateway image trusts only the system CAs.
+
+### Host relay alternative
+
+If the service cannot be reached over HTTPS from the cluster (a private CA, a
+non-443 port, an IP-only service, or a site that allowlists one host), run a
+relay on the host and use the private HTTP form. The relay listens on the kind
+bridge address (for example `10.89.0.1`), and the document names that address
+and port. The relay keeps the upstream TLS and the credential on the host. For
+example, the [local model service](../../tools/local_model_service/README.md)
+accepts gateways by client address and calls the hosted model itself. A plain
+TCP forwarder works only when the service itself speaks plain HTTP; the token
+then travels as `credentialSecret`. For an HTTPS service (a private CA or a
+port such as 8443), the relay must open the TLS connection to the service
+itself, because the gateway sends plain HTTP to the relay.
+Plain HTTP encrypts neither the token nor the requests, so keep the relay on an
+isolated link such as the kind bridge.
 
 ## Configuration
 
@@ -68,9 +143,9 @@ installer stops requiring it, a Codex credential is still requested.
 modelGateway:
   adapter: openai
   upstream:
-    url: http://10.89.0.1:18080/v1/chat/completions  # fixed; https, or http to a literal RFC 1918/ULA address
+    url: http://10.89.0.1:18080/v1/chat/completions  # fixed; https to a DNS name on 443, or http to a literal RFC 1918/ULA address
     model: gemma-4-26b-a4b                           # fixed alias sent upstream
-    cidr: 10.89.0.1/32                               # the only added egress (worker and verifier)
+    cidr: 10.89.0.1/32                               # the only added egress (worker and verifier); "" for public HTTPS
     port: 18080
     seconds: 300                                     # ceiling for one upstream call (30-570)
     credentialSecret: ""                             # optional Secret with key "credential"

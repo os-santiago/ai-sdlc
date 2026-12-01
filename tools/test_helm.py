@@ -630,6 +630,56 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertNotIn('AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD', cli.stdout)
 
+    def test_https_model_upstream_uses_the_public_443_rule_unless_one_private_address_is_set(self):
+        # #918: HTTPS to a DNS name. Without a CIDR no upstream rule renders:
+        # the worker and verifier keep only the existing public TCP 443 rule.
+        https = {'url': 'https://models.example.com/v1/chat/completions', 'model': 'm', 'cidr': '', 'port': 443,
+                 'credentialSecret': 'ai-sdlc-model-upstream-credential'}
+        review = {'enabled': True, 'configJSON': '{}'}
+        public = {'to': [{'ipBlock': {'cidr': '0.0.0.0/0', 'except': ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+                  '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4']}}],
+                  'ports': [{'protocol': 'TCP', 'port': 443}]}
+        def egress(docs):
+            return {d['metadata']['name']: d['spec']['egress'] for d in docs if d['kind'] == 'NetworkPolicy'
+                    and d['metadata']['name'] in ('ai-sdlc-controller-egress', 'ai-sdlc-verifier-egress')}
+        def gateway(docs, deployment):
+            pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == deployment)['spec']['template']['spec']
+            container = next(c for c in pod['containers'] if c['name'] == 'model-gateway')
+            return ({e['name']: e.get('value') for e in container.get('env', [])},
+                    {v['name']: v for v in pod['volumes']}.get('model-upstream-credential'))
+        rendered, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': https}, 'review': review})
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        rules = egress(docs)
+        self.assertEqual(set(rules), {'ai-sdlc-controller-egress', 'ai-sdlc-verifier-egress'})
+        _, cli_docs = self.sandbox_docs({'review': review})
+        # Exactly the egress of the default adapter, which has no upstream.
+        self.assertEqual(rules, egress(cli_docs))
+        for name, rule in rules.items():
+            self.assertIn(public, rule, name)
+        for deployment in ('ai-sdlc-worker', 'ai-sdlc-verifier'):
+            env, volume = gateway(docs, deployment)
+            self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_URL'], https['url'])
+            self.assertEqual(env['AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE'], '/var/run/ai-sdlc/model-upstream/credential')
+            self.assertEqual(volume['secret']['secretName'], 'ai-sdlc-model-upstream-credential')
+        # A name that resolves to a private address opens exactly that address on 443.
+        private, private_docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, cidr='10.89.0.1/32')}, 'review': review})
+        self.assertEqual(private.returncode, 0, private.stderr)
+        upstream_rule = {'to': [{'ipBlock': {'cidr': '10.89.0.1/32'}}], 'ports': [{'protocol': 'TCP', 'port': 443}]}
+        for name, rule in egress(private_docs).items():
+            self.assertEqual([r for r in rule if r not in rules[name]], [upstream_rule], name)
+        # Plain HTTP still requires its CIDR, and keeps its rule unchanged.
+        plain = {'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'm', 'cidr': '', 'port': 18090}
+        refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': plain}})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('modelGateway.upstream.cidr is required', refused.stderr)
+        # An uppercase scheme is not the HTTPS form either.
+        upper, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(https, url=https['url'].replace('https', 'HTTPS'))}})
+        self.assertNotEqual(upper.returncode, 0)
+        kept, kept_docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(plain, cidr='10.89.0.1/32')}})
+        self.assertEqual(kept.returncode, 0, kept.stderr)
+        for rule in egress(kept_docs).values():
+            self.assertIn({'to': [{'ipBlock': {'cidr': '10.89.0.1/32'}}], 'ports': [{'protocol': 'TCP', 'port': 18090}]}, rule)
+
     def test_openshift_profile_binds_only_nonroot_scc_and_sets_platform(self):
         base = ['--set', 'runtime.mode=verification', '--set', 'verifier.digest=sha256:' + 'a' * 64]
         plain = [d for d in yaml.safe_load_all(self.render(*base).stdout) if d]

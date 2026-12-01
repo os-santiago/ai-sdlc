@@ -86,5 +86,173 @@ class ModelUpstreamInstallTests(unittest.TestCase):
         self.assertLessEqual(limits['Limits']['OutputBytes'], 8 * 1024 * 1024)
 
 
+HTTPS = dict(UPSTREAM, url='https://models.example.com/v1/chat/completions', cidr='', port=443)
+# A fake bearer value; never a real credential.
+FAKE = 'fake-bearer-' + 'Q' * 24
+OWNED = candidate_install.UPSTREAM_CREDENTIAL_SECRET
+
+
+class FakeCluster:
+    """Owned Secrets in memory; run answers resourceVersion reads and patches."""
+    def __init__(self, secrets=None):
+        self.secrets = dict(secrets or {})
+        self.created, self.patched, self.commands = [], [], []
+
+    def owned_secret(self, _kubectl, name, _uid):
+        return self.secrets.get(name)
+
+    def create_owned_secret(self, _kubectl, name, values, _uid):
+        self.created.append((name, sorted(values)))
+        self.secrets[name] = dict(values)
+
+    def run(self, command, **kwargs):
+        import subprocess
+        self.commands.append(list(command))
+        if 'patch' in command:
+            self.patched.append((command[3], sorted(json.loads(kwargs['input'])['stringData'])))
+            return subprocess.CompletedProcess(command, 0, '')
+        return subprocess.CompletedProcess(command, 0, json.dumps({'metadata': {'resourceVersion': '7' if OWNED in command else '3'}}))
+
+
+class HttpsUpstreamInstallTests(unittest.TestCase):
+    def gateway(self, credential=False, document=HTTPS):
+        return candidate_install.apply_model_upstream(values(), write(document), credential=credential)['modelGateway']
+
+    def credentials(self, cluster, gateway, auth_file=None, credential_file=None, refresh=False):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                return candidate_install.model_credentials(['kubectl'], 'uid', auth_file, refresh, installer=cluster,
+                                                           model_upstream=gateway, upstream_credential_file=credential_file)
+            finally:
+                # The value is never printed, and no command line carries it.
+                self.stderr = err.getvalue()
+                self.assertNotIn(FAKE, out.getvalue() + err.getvalue())
+                self.assertNotIn(FAKE, json.dumps(cluster.commands))
+
+    def test_an_https_upstream_has_no_cidr_and_no_credential_by_default(self):
+        gateway = self.gateway()
+        self.assertEqual(gateway['upstream'], {'url': HTTPS['url'], 'model': 'claude-sonnet', 'cidr': '', 'port': 443,
+                                               'seconds': 300, 'credentialSecret': '', 'directAnswers': False})
+
+    def test_a_credential_file_wires_the_owned_secret(self):
+        self.assertEqual(self.gateway(credential=True)['upstream']['credentialSecret'], OWNED)
+        # The document may name the owned Secret (kept from an earlier
+        # installation); any other Secret name is refused.
+        self.assertEqual(self.gateway(document=dict(HTTPS, credentialSecret=OWNED))['upstream']['credentialSecret'], OWNED)
+        for name in ('model-service', 'ai-sdlc-codex-auth'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, '--model-credential-file'):
+                self.gateway(credential=True, document=dict(HTTPS, credentialSecret=name))
+
+    def test_http_to_a_host_name_is_refused(self):
+        for document in (dict(UPSTREAM, url='http://models.example.com:18090/v1/chat/completions'),
+                         dict(UPSTREAM, url='http://models.example.com:443/v1/chat/completions', cidr='', port=443)):
+            with self.subTest(url=document['url']), self.assertRaises(ValueError):
+                candidate_install.apply_model_upstream(values(), write(document))
+
+    def test_the_codex_document_is_not_required_with_an_upstream(self):
+        cluster = FakeCluster()
+        revision = self.credentials(cluster, self.gateway())
+        self.assertEqual(revision, '')
+        # Only the gateway client identity: no Codex Secret is created.
+        self.assertEqual([name for name, _ in cluster.created], ['ai-sdlc-model-client'])
+        # An existing Codex Secret is kept, and still selects the revision as before.
+        kept = FakeCluster({'ai-sdlc-codex-auth': {'auth.json': '{}'}})
+        self.assertEqual(self.credentials(kept, self.gateway()), '3')
+        self.assertEqual([name for name, _ in kept.created], ['ai-sdlc-model-client'])
+        # Without an upstream the Codex document is still required.
+        with self.assertRaisesRegex(ValueError, '--codex-auth-file'):
+            self.credentials(FakeCluster(), None)
+
+    def test_the_credential_file_creates_one_owned_opaque_secret(self):
+        source = write(FAKE + '\n')
+        cluster = FakeCluster()
+        revision = self.credentials(cluster, self.gateway(credential=True), credential_file=source)
+        self.assertEqual(revision, '7')
+        self.assertEqual(cluster.created, [('ai-sdlc-model-client', ['token']), (OWNED, ['credential'])])
+        # The trailing line break is not part of the token.
+        self.assertEqual(cluster.secrets[OWNED], {'credential': FAKE})
+        # Reconciling with the same file changes nothing; without the file the
+        # installed Secret is kept.
+        self.assertEqual(self.credentials(cluster, self.gateway(credential=True), credential_file=source), '7')
+        self.assertEqual(self.credentials(cluster, self.gateway(document=dict(HTTPS, credentialSecret=OWNED))), '7')
+        self.assertEqual((len(cluster.created), cluster.patched), (2, []))
+
+    def test_a_different_credential_needs_an_explicit_refresh(self):
+        cluster = FakeCluster({OWNED: {'credential': 'fake-installed-' + 'R' * 20}})
+        with self.assertRaisesRegex(ValueError, '--refresh-model-credential') as raised:
+            self.credentials(cluster, self.gateway(credential=True), credential_file=write(FAKE))
+        self.assertNotIn('fake-installed', str(raised.exception))
+        self.assertEqual(self.credentials(cluster, self.gateway(credential=True), credential_file=write(FAKE), refresh=True), '7')
+        self.assertEqual(cluster.patched, [(OWNED, ['credential'])])
+
+    def test_a_missing_or_foreign_shaped_secret_is_refused(self):
+        with self.assertRaisesRegex(ValueError, '--model-credential-file'):
+            self.credentials(FakeCluster(), self.gateway(document=dict(HTTPS, credentialSecret=OWNED)))
+        with self.assertRaisesRegex(ValueError, 'shape'):
+            self.credentials(FakeCluster({OWNED: {'token': FAKE}}), self.gateway(credential=True), credential_file=write(FAKE))
+        # A credential file without an upstream credential is refused before any effect.
+        cluster = FakeCluster()
+        with self.assertRaisesRegex(ValueError, '--model-upstream'):
+            self.credentials(cluster, self.gateway(), credential_file=write(FAKE))
+        self.assertEqual(cluster.created, [])
+
+    def test_invalid_credential_files_are_refused_without_echoing_them(self):
+        for content in ('', '\n', FAKE + ' tail', 'fake\tvalue', FAKE + '\n\n', ' ' + FAKE, 'f' * 4097, 'fake-\u00e9',
+                        'fake\x00value'):
+            cluster = FakeCluster()
+            with self.subTest(length=len(content)), self.assertRaises(ValueError) as raised:
+                self.credentials(cluster, self.gateway(credential=True), credential_file=write(content))
+            self.assertNotIn(content.strip() or '\x00', str(raised.exception))
+            self.assertEqual([name for name, _ in cluster.created], ['ai-sdlc-model-client'])
+        with self.assertRaisesRegex(ValueError, 'not readable'):
+            self.credentials(FakeCluster(), self.gateway(credential=True), credential_file=Path('/nonexistent/credential'))
+        # The gateway's own bound is accepted.
+        self.assertEqual(candidate_install.read_upstream_credential(write('f' * 4096 + '\r\n')), 'f' * 4096)
+
+    def test_a_rerun_that_drops_the_credential_warns_without_the_value(self):
+        cluster = FakeCluster({OWNED: {'credential': FAKE}})
+        self.assertEqual(self.credentials(cluster, self.gateway()), '')
+        self.assertIn('Warning', self.stderr)
+        self.assertIn(OWNED, self.stderr)
+        # The Secret is kept, and nothing warns when it is still named or absent.
+        self.assertEqual(cluster.secrets[OWNED], {'credential': FAKE})
+        for cluster, gateway in ((FakeCluster({OWNED: {'credential': FAKE}}), self.gateway(document=dict(HTTPS, credentialSecret=OWNED))),
+                                 (FakeCluster(), self.gateway())):
+            self.credentials(cluster, gateway)
+            self.assertEqual(self.stderr, '')
+        # Without an upstream (bundled Codex CLI) there is nothing to warn about.
+        self.credentials(FakeCluster({OWNED: {'credential': FAKE}, 'ai-sdlc-codex-auth': {'auth.json': '{}'}}), None)
+        self.assertEqual(self.stderr, '')
+
+    def test_the_credential_option_is_refused_for_a_prepared_configuration(self):
+        from unittest.mock import patch
+        import install
+        source = str(write(FAKE))
+        prepared = ['local', '--platform', 'konflux', '--cluster', 'c', '--provider', 'podman', '--profile', 'verification',
+                    '--repository', 'os-santiago/saferus', '--environment', 'ai-sdlc-production', '--merge', '--publication',
+                    '--independent-review', '--github-auth', 'gh-cli', '--build-bundle', source, '--build-images', source,
+                    '--provenance-trust', source, '--configure-prepared', '--release-target', source,
+                    '--release-images', source, '--browser-profile', source, '--model-upstream', str(write(HTTPS))]
+        with patch.object(install, 'tools') as tools:
+            with self.assertRaisesRegex(ValueError, 'not a prepared configuration'):
+                install.main(prepared + ['--model-credential-file', source])
+            tools.assert_not_called()
+
+    def test_the_credential_option_requires_a_local_upstream_installation(self):
+        from unittest.mock import patch
+        import install
+        source = str(write(FAKE))
+        with patch.object(install, 'tools') as tools:
+            for args in (['local', '--profile', 'candidate', '--model-credential-file', source],
+                         ['plan', '--profile', 'candidate', '--model-upstream', str(write(HTTPS)), '--model-credential-file', source],
+                         ['local', '--profile', 'shadow', '--model-upstream', str(write(HTTPS)), '--model-credential-file', source]):
+                with self.subTest(args=args[:3]), self.assertRaises(ValueError):
+                    install.main(args)
+            tools.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

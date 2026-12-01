@@ -10,13 +10,15 @@ Docker, Python 3.11 or later, and about 16 GB of free memory.
   must pass before a merge (for example a `test` job). The `gh` CLI must be
   logged in as an account with admin rights on it. That account is the
   authorized issue actor, and the runtime publishes with its credential.
-- **Model service:** a local Codex login file (`--codex-auth-file`). A fresh
-  installation always needs it, because it creates the model credential
-  Secret. You can omit it only when that Secret already exists and you do not
-  pass `--refresh-model-credential`. By default the runtime uses the bundled
-  Codex CLI with that login. To use another model instead, also provide an
-  OpenAI-compatible endpoint on a private address, such as vLLM, llama.cpp,
-  LiteLLM or the [local simulator](../tools/local_model_service/README.md).
+- **Model service:** either the bundled Codex CLI with a local Codex login
+  file (`--codex-auth-file`), or one OpenAI-compatible endpoint, such as vLLM,
+  llama.cpp, LiteLLM, a hosted API or the
+  [local simulator](../tools/local_model_service/README.md). With the Codex CLI,
+  a fresh installation needs the login file, because it creates the model
+  credential Secret; you can omit it only when that Secret already exists and you
+  do not pass `--refresh-model-credential`. With an OpenAI-compatible endpoint
+  (`--model-upstream`), `./install.sh local` needs no Codex login (the
+  prepared Konflux configuration path still requires it).
 - **Toolchain:** a container image pinned by digest that runs your tests
   offline. Dependencies must be vendored or present in the image.
 
@@ -32,7 +34,8 @@ can produce one; it makes verification decisions strong instead of weak.
 ## 3. Describe the model service (OpenAI-compatible endpoint only)
 
 Skip this step if you use the bundled Codex CLI. For an OpenAI-compatible
-endpoint, write a document like this one:
+endpoint, write a document like one of these. A service on a private address
+over plain HTTP, reachable from the kind node:
 
 ```json
 {"adapter": "openai", "url": "http://10.89.0.1:18090/v1/chat/completions", "model": "your-model",
@@ -40,7 +43,19 @@ endpoint, write a document like this one:
  "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
 ```
 
-The endpoint must be a literal private address reachable from the kind node.
+Or a service over HTTPS on port 443 with a DNS name, usually with a bearer
+token in a file that you pass with `--model-credential-file`:
+
+```json
+{"adapter": "openai", "url": "https://models.example.com/v1/chat/completions", "model": "your-model",
+ "cidr": "", "port": 443, "seconds": 300, "directAnswers": false,
+ "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
+```
+
+Plain HTTP is accepted only for a literal private address. For anything else
+(a private CA, another port), run a relay on the host. See
+[two endpoint forms](operations/model-gateway-adapters.md#two-endpoint-forms).
+
 At startup each model gateway benchmarks the model and derives a call timeout
 `T` (at most `seconds`). Work starts only when `T + 20` fits the window:
 `T + 20 <= callSeconds` for generation, and `T + 20 <= reviewCallSeconds` for
@@ -57,12 +72,13 @@ With an OpenAI-compatible endpoint:
 ./install.sh local --cluster my-eval --repository OWNER/REPO \
   --environment ai-sdlc-production --profile verification \
   --independent-review --publication --merge --review-repair \
-  --github-auth gh-cli --codex-auth-file ~/.codex/auth.json \
+  --github-auth gh-cli \
   --model-upstream upstream.json --project-manifest manifest.json
 ```
 
-With the bundled Codex CLI, run the same command without
-`--model-upstream upstream.json`.
+Add `--model-credential-file token.txt` when the service needs a bearer token.
+With the bundled Codex CLI, replace `--model-upstream upstream.json` with
+`--codex-auth-file ~/.codex/auth.json`.
 
 A slow model, for example a local model on an integrated GPU, can run out of
 the default generation budget of 600 seconds and 24 tool steps. Add

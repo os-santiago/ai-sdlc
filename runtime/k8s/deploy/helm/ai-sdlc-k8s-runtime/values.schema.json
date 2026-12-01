@@ -1388,6 +1388,7 @@
               "maxLength": 128
             },
             "cidr": {
+              "description": "Egress CIDR of the upstream: required for plain HTTP; optional for an https:// URL, which otherwise uses the public TCP 443 egress rule.",
               "type": "string",
               "maxLength": 64
             },
