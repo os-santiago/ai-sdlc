@@ -28,7 +28,9 @@ func TestRepairExpiry(t *testing.T) {
 	if MaxRepairWindow >= time.Hour {
 		t.Fatal("a repair window must stay below every verifier's one-hour bound")
 	}
-	if RepairStartSeconds(0) != 120 || RepairStartSeconds(-3) != 120 || RepairStartSeconds(1<<30) != 120+store.MaxStartSeconds {
+	// The claim's whole overhead: readiness, launcher start and capture.
+	if RepairStartSeconds(0) != 260 || RepairStartSeconds(-3) != 260 || RepairStartSeconds(1<<30) != 260+store.MaxStartSeconds ||
+		RepairStartSeconds(0) != store.ClaimOverheadSeconds {
 		t.Fatal("start seconds")
 	}
 }

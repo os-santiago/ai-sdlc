@@ -174,11 +174,13 @@ Without an overhead the caller renders its original quota unchanged.
 {{/*
 jsonFieldKey folds a configuration key as Go's encoding/json matches it to a
 field name: case-insensitively, with U+017F (long s) as "s" and U+212A (Kelvin
-sign) as "k", the only non-ASCII runes that fold onto ASCII letters. Input:
+sign) as "k", the only non-ASCII runes that fold onto ASCII letters. Sprig's
+lower also maps U+0130 (dotted capital I) to "i", which Go does not fold, so
+that rune is first replaced by a character no field name contains. Input:
 the key.
 */}}
 {{- define "ai-sdlc-k8s-runtime.jsonFieldKey" -}}
-{{- . | replace (printf "%c" 383) "s" | replace (printf "%c" 8490) "k" | lower -}}
+{{- . | replace (printf "%c" 304) "?" | replace (printf "%c" 383) "s" | replace (printf "%c" 8490) "k" | lower -}}
 {{- end -}}
 
 {{/*

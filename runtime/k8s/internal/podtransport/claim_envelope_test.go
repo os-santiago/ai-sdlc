@@ -19,6 +19,9 @@ func TestLifecycleClaimReservesEveryBoundItCovers(t *testing.T) {
 	if executor.StartWait+executor.BaselineBound != time.Duration(store.ClaimLauncherSeconds)*time.Second {
 		t.Fatal("launcher start outside the claim", executor.StartWait+executor.BaselineBound, store.ClaimLauncherSeconds)
 	}
+	if executor.CaptureSeconds != store.ClaimCaptureSeconds {
+		t.Fatal("repair capture margin differs from the claim's", executor.CaptureSeconds, store.ClaimCaptureSeconds)
+	}
 	if ExportBound >= time.Duration(store.ClaimCaptureSeconds)*time.Second {
 		t.Fatal("export outside the capture margin", ExportBound, store.ClaimCaptureSeconds)
 	}

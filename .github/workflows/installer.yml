@@ -282,7 +282,7 @@ jobs:
           index = selected.index('--source-repository')
           del selected[index:index+2]
           for scenario in ('success', 'crash-after-model-start'):
-              result = subprocess.run([sys.executable, 'tools/verify_candidate_runtime.py'] + selected + ['--scenario', scenario], capture_output=True, text=True, timeout=240)
+              result = subprocess.run([sys.executable, 'tools/verify_candidate_runtime.py'] + selected + ['--scenario', scenario], capture_output=True, text=True, timeout=240 if scenario == 'success' else 600)
               if result.returncode:
                   print(result.stderr[-8000:], file=sys.stderr)
                   raise SystemExit(result.returncode)

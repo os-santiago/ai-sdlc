@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
@@ -120,5 +122,85 @@ func TestControllerStopsTransferredClaimOnResourceFailures(t *testing.T) {
 				t.Fatal("acknowledged evidence removed")
 			}
 		})
+	}
+}
+
+// The readiness wait ends the readiness budget after the claim was opened,
+// not after the Pod was created: the claim reserves exactly that budget, so
+// the time spent before the Pod existed is deducted (#775). Here the claim is
+// made to look opened almost a whole budget ago; a Pending Pod then stops at
+// readiness within seconds instead of after a fresh 120 s.
+func TestControllerReadinessCountsFromTheClaim(t *testing.T) {
+	f := newLifecycleFixture(t)
+	const configUID, podUID = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	var mu sync.Mutex
+	var config, pod []byte
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		echo := func(uid string) []byte {
+			if strings.HasSuffix(r.URL.Path, "/pods") {
+				var created core.Pod
+				if json.NewDecoder(r.Body).Decode(&created) != nil {
+					return nil
+				}
+				podtransport.PodDefaultsForTest(&created.Spec)
+				created.UID, created.Status.Phase = types.UID(uid), core.PodPending
+				raw, _ := json.Marshal(created)
+				return raw
+			}
+			var created core.ConfigMap
+			if json.NewDecoder(r.Body).Decode(&created) != nil {
+				return nil
+			}
+			created.UID = types.UID(uid)
+			raw, _ := json.Marshal(created)
+			return raw
+		}
+		switch {
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/configmaps"):
+			config = echo(configUID)
+			w.WriteHeader(201)
+			w.Write(config)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/pods"):
+			pod = echo(podUID)
+			w.WriteHeader(201)
+			w.Write(pod)
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/configmaps/") && config != nil:
+			w.Write(config)
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/pods/") && pod != nil:
+			w.Write(pod)
+		case r.Method == "DELETE" && strings.Contains(r.URL.Path, "/pods/"):
+			pod = nil
+			w.Write([]byte(`{}`))
+		case r.Method == "DELETE" && strings.Contains(r.URL.Path, "/configmaps/"):
+			config = nil
+			w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := podtransport.NewClient(podtransport.Config{APIServer: server.URL, CA: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), BearerToken: strings.Repeat("x", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := modelbroker.NewProvider(modelbroker.ProviderConfig{Endpoint: "http://127.0.0.1:1/v1/chat/completions", BearerToken: strings.Repeat("x", 32), AllowLoopbackHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { controllerNow = time.Now })
+	controllerNow = func() time.Time { return time.Now().Add(-podtransport.StartBudget + 3*time.Second) }
+	started := time.Now()
+	_, err = RunController(context.Background(), f.db, f.loadLifecycle, f.prepared, client, podtransport.RuntimeClassAdmission{}, provider, func(context.Context) (ModelPolicy, error) {
+		t.Error("unexpected model activation")
+		return ModelPolicy{}, ErrAuthority
+	})
+	if stage := DiagnosticStage(err); !strings.HasPrefix(stage, "readiness") {
+		t.Fatal("pending pod did not stop at readiness", stage, err, time.Since(started))
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatal("readiness waited a fresh budget after the pod was created", elapsed)
 	}
 }

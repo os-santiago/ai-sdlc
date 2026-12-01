@@ -154,7 +154,7 @@ class CandidateInstallTests(unittest.TestCase):
         # non-ASCII keys match no field (as in Go) and are left alone.
         with self.assertRaisesRegex(ValueError, 'malformed'):
             candidate_install._field({'\u212aind': 'x'}, 'kind', None)
-        self.assertIsNone(candidate_install._field({'RuntimeClasś': 'kata', 'İnd': 1}, 'RuntimeClass', None))
+        self.assertIsNone(candidate_install._field({'RuntimeClasś': 'kata', 'İnd': 1, 'runtİmeClass': 'kata'}, 'RuntimeClass', None))
         with installed({'placement': {'RuntimeClasś': 'kata'}}):
             candidate_install.require_runtime_class(['kubectl'], None)
 

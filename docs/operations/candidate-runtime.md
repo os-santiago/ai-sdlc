@@ -273,7 +273,14 @@ wait (60 s, which covers the source import and the start marker) and
 baseline (20 s), the generation (`maxSeconds`), and the export
 (`podtransport.ExportBound`, 46 s) inside the 60 s capture margin. A test
 ties each of these bounds to the claim, so a change to one must move the
-claim with it. Before #775 the claim added only 120 s to `maxSeconds`, which
+claim with it. The readiness wait counts from the claim, not from the Pod's
+creation: the time the reservation and the config and pod effects take is
+deducted from the readiness budget, so it never eats into the capture margin.
+A review or external review repair child, whose expiry (and therefore claim)
+can be cut by a deadline, has its generation cut to end 60 s
+(`executor.CaptureSeconds`) before that expiry for the same reason, and
+`execution.RepairStartSeconds` counts the claim's whole 260 s overhead when
+a deadline-cut window is admitted. Before #775 the claim added only 120 s to `maxSeconds`, which
 a slow readiness plus a whole generation could fill, leaving no time to
 capture the candidate. The Pod deadline and the launcher's bound did not
 change; the claim grew into the Pod's former 300 s margin, and the signed

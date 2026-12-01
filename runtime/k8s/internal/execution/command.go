@@ -94,11 +94,13 @@ func RepairExpiry(now time.Time, maxSeconds, startSeconds int) int64 {
 	return min(now.Add(CommandLifetime(maxSeconds, startSeconds)).UnixMilli(), now.Add(MaxRepairWindow).UnixMilli())
 }
 
-// RepairStartSeconds is the part of a repair child's window spent before its
-// generation starts: claim, preparation, Pod start and the launcher's start
-// wait and baseline (120 s), plus the repository's toolchain start.
+// RepairStartSeconds is the part of a repair child's window its generation
+// cannot use, at the worst case the lifecycle claim reserves: the Pod's
+// readiness and the launcher's start wait and baseline before the generation,
+// and the capture margin the launcher keeps after it (store.ClaimOverheadSeconds,
+// 260 s), plus the repository's toolchain start.
 func RepairStartSeconds(startSeconds int) int {
-	return 120 + max(0, min(startSeconds, store.MaxStartSeconds))
+	return store.ClaimOverheadSeconds + max(0, min(startSeconds, store.MaxStartSeconds))
 }
 
 // StartSecondsFor is the lifecycle start a repository's executor pod adds:
