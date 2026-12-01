@@ -9,6 +9,9 @@ import (
 
 // The caller already holds the original budget lock. Repair allowance is a
 // separate one-use ledger; the original counters and sealed state never reset.
+// Its calls and bytes are within the parent's unused capacity; its expiry is
+// the child's own window, as for an external review repair child, not the
+// sealed parent's.
 func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 	var child lockedModel
 	var work, parentState, parentReason string
@@ -33,8 +36,7 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 	err = tx.QueryRowContext(ctx, `SELECT b.state,b.stop_reason,
  r.work_item_uuid=$2::uuid AND c.allocation_id=r.parent_allocation_id AND e.work_item_uuid=r.work_item_uuid
  AND a.work_item_uuid=r.work_item_uuid AND a.attempt=2 AND a.response_limit=$3
- AND m.request_id=r.child_request_id AND r.expires_at=$4 AND r.expires_at<=pa.expires_at
- AND r.expires_at<=e.expires_at AND pa.response_limit=$3
+ AND m.request_id=r.child_request_id AND r.expires_at=$4 AND pa.response_limit=$3
  FROM execution_repairs r JOIN model_budgets b ON b.work_item_uuid=r.work_item_uuid
  JOIN execution_candidates c ON c.request_id=r.parent_candidate_id
  JOIN execution_requests e ON e.id=c.request_id
@@ -42,7 +44,7 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
  JOIN model_allocations a ON a.id=r.child_allocation_id
  JOIN execution_models m ON m.allocation_id=a.id
  WHERE r.child_allocation_id=$1`, l.allocationID, l.workItem, responseLimit, expiry).Scan(&parentState, &parentReason, &linked)
-	if err != nil || !linked || work != l.workItem || parentState != "stopped" || parentReason != "candidate-captured" || expiry.After(l.budgetExpiry) ||
+	if err != nil || !linked || work != l.workItem || parentState != "stopped" || parentReason != "candidate-captured" ||
 		child.budget.Calls > l.budget.Calls-l.budgetUsed.Calls || child.budget.InputBytes > l.budget.InputBytes-l.budgetUsed.InputBytes || child.budget.OutputBytes > l.budget.OutputBytes-l.budgetUsed.OutputBytes {
 		return errModelPolicy
 	}

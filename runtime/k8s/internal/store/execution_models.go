@@ -88,10 +88,10 @@ func (db *DB) ReadLifecycleModel(ctx context.Context, l Lifecycle, configDigest 
 		if err != nil {
 			return ErrExecution
 		}
-		// An external review repair child runs on its own allowance (xb): the
-		// sealed original budget only has to be captured, not live.
+		// A repair child runs on its own allowance (rb or xb): the sealed
+		// original budget only has to be captured, not live.
 		err = tx.QueryRowContext(ctx, `SELECT a.id,a.work_item_uuid,a.pod_uid,b.repository,b.source_sha,b.policy_digest,b.model,a.attempt,a.response_limit,
- CASE WHEN x.child_request_id IS NULL THEN LEAST(a.expires_at,b.expires_at,rb.expires_at) ELSE LEAST(a.expires_at,xb.expires_at) END
+ CASE WHEN repair.child_request_id IS NOT NULL THEN LEAST(a.expires_at,rb.expires_at) WHEN x.child_request_id IS NOT NULL THEN LEAST(a.expires_at,xb.expires_at) ELSE LEAST(a.expires_at,b.expires_at) END
  FROM execution_models e JOIN model_allocations a ON a.id=e.allocation_id JOIN model_budgets b ON b.work_item_uuid=a.work_item_uuid JOIN work_items w ON w.uuid=a.work_item_uuid JOIN execution_requests r ON r.id=e.request_id
  LEFT JOIN execution_repairs repair ON repair.child_request_id=r.id AND repair.child_allocation_id=a.id AND repair.work_item_uuid=r.work_item_uuid
  LEFT JOIN repair_model_budgets rb ON rb.allocation_id=a.id AND rb.work_item_uuid=r.work_item_uuid
@@ -100,7 +100,7 @@ func (db *DB) ReadLifecycleModel(ctx context.Context, l Lifecycle, configDigest 
  WHERE e.request_id=$1 AND e.config_digest=$2 AND w.status='running'
  AND ((r.attempt=1 AND rb.allocation_id IS NULL AND repair.child_request_id IS NULL AND x.child_request_id IS NULL AND xb.allocation_id IS NULL AND b.expires_at>clock_timestamp()
  AND ((b.state='active' AND $4<>'candidate-captured') OR (b.state='stopped' AND b.stop_reason='candidate-captured' AND $4='candidate-captured')))
- OR (r.attempt=2 AND repair.child_request_id=r.id AND rb.expires_at=repair.expires_at AND rb.expires_at>clock_timestamp() AND b.expires_at>clock_timestamp()
+ OR (r.attempt=2 AND repair.child_request_id=r.id AND rb.expires_at=repair.expires_at AND rb.expires_at>clock_timestamp()
  AND x.child_request_id IS NULL AND xb.allocation_id IS NULL
  AND b.state='stopped' AND b.stop_reason='candidate-captured'
  AND ((rb.state='active' AND $4<>'candidate-captured') OR (rb.state='stopped' AND rb.stop_reason='candidate-captured' AND $4='candidate-captured')))

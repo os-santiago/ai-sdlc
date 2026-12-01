@@ -382,7 +382,9 @@ Tools are off by default. Enable them at installation:
   context pack in its assignment: the files, classes and functions the issue
   names, their nearby tests and their modules' test files, selected
   deterministically from the verified workspace within the manifest's
-  publication scope. Its model is offered only the file tools and the CI
+  publication scope. A repair generation's pack starts from the files its
+  review items or feedback name and the files its parent changed. Its model
+  is offered only the file tools and the CI
   tools: the mailbox (`--tool-surface`) removes every other tool from each
   model request, including `run_shell` without a toolchain (SCC then also
   denies every command). With a toolchain `run_shell` stays for the local

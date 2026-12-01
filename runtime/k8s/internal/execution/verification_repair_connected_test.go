@@ -265,7 +265,8 @@ func TestConnectedVerificationRepairIneligibleOutcomes(t *testing.T) {
 			}
 		}, outcome: "exhausted"},
 		"expired": {setup: func(t *testing.T, f execution.RepairFixtureForTest) {
-			if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			// The original request's expiry is the derivation deadline.
+			if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID); e != nil {
 				t.Fatal(e)
 			}
 		}, outcome: "expired"},
@@ -313,11 +314,15 @@ func TestConnectedVerificationRepairUnstartedChildExpires(t *testing.T) {
 	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
 		t.Fatal(e)
 	}
-	for _, table := range []string{"model_budgets", "repair_model_budgets"} {
-		if _, e := f.Admin.Pool.Exec(`UPDATE `+table+` SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+	// The child's own window ends (execution.RepairExpiry) before it reaches
+	// the worker.
+	for _, q := range []string{`UPDATE execution_repairs SET expires_at=created_at+interval '1 millisecond' WHERE work_item_uuid=$1`,
+		`UPDATE repair_model_budgets b SET expires_at=r.expires_at FROM execution_repairs r WHERE r.work_item_uuid=b.work_item_uuid AND b.work_item_uuid=$1`} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
 			t.Fatal(e)
 		}
 	}
+	time.Sleep(10 * time.Millisecond)
 	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
 		t.Fatal("expired stop", sent, e)
 	}

@@ -8,6 +8,9 @@ import (
 
 // RepairModelReservation reads a previously committed allowance. It cannot
 // create a budget or renew the command, and binds the original model settings.
+// The allowance runs in the child's own window (at most an hour from its
+// derivation, as every signed execution), not the sealed parent's; its calls
+// and bytes stay within the parent's unused capacity.
 func (db *DB) RepairModelReservation(ctx context.Context, request, config string) (ModelBudget, ModelAllocation, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -28,7 +31,7 @@ func readRepairReservation(ctx context.Context, q Querier, request, config strin
  JOIN model_allocations pa ON pa.id=parent.allocation_id AND pa.work_item_uuid=p.work_item_uuid
  WHERE r.child_request_id=$1 AND m.config_digest=$2 AND p.state='stopped' AND p.stop_reason='candidate-captured'
  AND c.state='reserved' AND c.reserved_calls=0 AND c.reserved_input_bytes=0 AND c.reserved_output_bytes=0
- AND c.expires_at=r.expires_at AND c.expires_at<=p.expires_at AND c.expires_at<=original.expires_at AND c.expires_at<=pa.expires_at
+ AND c.expires_at=r.expires_at AND c.expires_at<=r.created_at+interval '1 hour'
  AND c.response_limit=pa.response_limit AND c.max_calls<=p.max_calls-p.reserved_calls
  AND c.max_input_bytes<=p.max_input_bytes-p.reserved_input_bytes AND c.max_output_bytes<=p.max_output_bytes-p.reserved_output_bytes
  AND c.expires_at>clock_timestamp()`, request, config).Scan(&b.WorkItem, &b.Repository, &b.SourceSHA, &b.PolicyDigest, &b.Model,

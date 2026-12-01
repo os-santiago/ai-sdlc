@@ -21,10 +21,10 @@ func (db *DB) ReadModelScope(ctx context.Context, allocation string) (ModelScope
 		return ModelScope{}, errModelPolicy
 	}
 	var s ModelScope
-	// An external review repair child's scope is bounded by its own allowance,
-	// not by the sealed original budget's expiry.
+	// A repair child's scope (review or external review) is bounded by its own
+	// allowance, not by the sealed original budget's expiry.
 	err := db.Pool.QueryRowContext(ctx, `SELECT a.id,a.work_item_uuid,a.pod_uid,b.repository,b.source_sha,b.policy_digest,b.model,a.attempt,a.response_limit,
- CASE WHEN xb.allocation_id IS NULL THEN LEAST(a.expires_at,b.expires_at,rb.expires_at) ELSE LEAST(a.expires_at,xb.expires_at) END
+ CASE WHEN rb.allocation_id IS NOT NULL THEN LEAST(a.expires_at,rb.expires_at) WHEN xb.allocation_id IS NOT NULL THEN LEAST(a.expires_at,xb.expires_at) ELSE LEAST(a.expires_at,b.expires_at) END
  FROM model_allocations a JOIN model_budgets b ON b.work_item_uuid=a.work_item_uuid
  LEFT JOIN execution_repairs r ON r.child_allocation_id=a.id
  LEFT JOIN repair_model_budgets rb ON rb.allocation_id=a.id

@@ -98,7 +98,7 @@ func RecordVerificationRepairHandoff(ctx context.Context, tx *sql.Tx, id, work, 
 
 // NextVerificationRejectedStop returns the oldest decision that needs a
 // signed rejection fact: a terminal outcome, or a forwarded repair whose
-// original deadline passed before its child reached the worker. No execution
+// child can no longer reach the worker (repairUnreachable). No execution
 // is manufactured.
 func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, child string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -110,7 +110,7 @@ func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, chi
  FROM verification_repair_handoffs h JOIN model_budgets b ON b.work_item_uuid=h.work_item_uuid
  LEFT JOIN execution_repairs r ON r.work_item_uuid=h.work_item_uuid AND r.parent_verification_id=h.verification_id
  WHERE NOT EXISTS(SELECT 1 FROM verification_repair_stops s WHERE s.verification_id=h.verification_id)
- AND (h.outcome<>'forwarded' OR (b.expires_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
+ AND (h.outcome<>'forwarded' OR (`+repairUnreachable+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
  ORDER BY h.created_at,h.verification_id LIMIT 1`).Scan(&id, &reason, &child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil
@@ -144,7 +144,7 @@ func RecordVerificationRejectedStop(ctx context.Context, tx *sql.Tx, s repair.Ve
 			return ErrExecution
 		}
 		var eligible bool
-		if tx.QueryRowContext(ctx, `SELECT b.expires_at<=clock_timestamp() AND COALESCE(r.child_request_id,'')=$2
+		if tx.QueryRowContext(ctx, `SELECT `+repairUnreachable+` AND COALESCE(r.child_request_id,'')=$2
  AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)
  FROM model_budgets b LEFT JOIN execution_repairs r ON r.work_item_uuid=b.work_item_uuid AND r.parent_verification_id=$3 WHERE b.work_item_uuid=$1`, s.WorkItemID, s.UnstartedChildID, s.VerificationID).Scan(&eligible) != nil || !eligible {
 			return ErrExecution

@@ -66,6 +66,16 @@ func TestConnectedRepairDerivesOneChildAndPreparesRejectedTree(t *testing.T) {
 func connectedRepairCapture(t *testing.T, unchanged bool) {
 	f := execution.NewRepairFixtureForTest(t, true)
 	ctx := context.Background()
+	// As in a live run, the first attempt's pod claim, and with it the parent
+	// budget and allocation it bounds, ended before review rejected the
+	// candidate. The child must still be derived and run in its own window.
+	for _, q := range []string{`UPDATE model_budgets SET expires_at=clock_timestamp() WHERE work_item_uuid=$1`,
+		`UPDATE model_allocations SET expires_at=clock_timestamp() WHERE work_item_uuid=$1`,
+		`UPDATE execution_requests SET claim_until=clock_timestamp() WHERE work_item_uuid=$1 AND claim_until IS NOT NULL`} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+	}
 	var original string
 	if e := f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&original); e != nil {
 		t.Fatal(e)
@@ -89,8 +99,10 @@ func connectedRepairCapture(t *testing.T, unchanged bool) {
 	if e := f.Admin.Pool.QueryRow(`SELECT r.child_request_id,b.max_calls,b.max_input_bytes,b.max_output_bytes,r.expires_at,p.expires_at FROM execution_repairs r JOIN repair_model_budgets b USING(work_item_uuid) JOIN model_budgets p USING(work_item_uuid)`).Scan(&child, &calls, &input, &output, &expires, &parentExpiry); e != nil {
 		t.Fatal(e)
 	}
-	if calls != 3 || input != f.Runtime.Model.Limits.InputBytes-2 || output != f.Runtime.Model.Limits.OutputBytes-32 || expires.After(parentExpiry) {
-		t.Fatal("remaining allowance changed", calls, input, output, expires, parentExpiry)
+	window := execution.CommandLifetime(f.Runtime.Profile.MaxSeconds, 0)
+	if calls != 3 || input != f.Runtime.Model.Limits.InputBytes-2 || output != f.Runtime.Model.Limits.OutputBytes-32 || !expires.After(parentExpiry) ||
+		time.Until(expires) < window-time.Minute || time.Until(expires) > window {
+		t.Fatal("remaining allowance or own window changed", calls, input, output, expires, parentExpiry, window)
 	}
 	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
 		t.Fatal("child inbox", e)
@@ -137,6 +149,10 @@ func connectedRepairCapture(t *testing.T, unchanged bool) {
 		return store.LifecycleResult{UID: pod}, nil
 	}); e != nil {
 		t.Fatal(e)
+	}
+	// The mailbox's scope is the child's own window too.
+	if bound, e := f.Admin.ReadModelScope(ctx, scope.AllocationID); e != nil || !bound.ExpiresAt.Equal(scope.ExpiresAt) || !bound.ExpiresAt.After(parentExpiry) {
+		t.Fatal("child model scope", bound.ExpiresAt, scope.ExpiresAt, parentExpiry, e)
 	}
 	request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"repair fixture"}]}`)
 	reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, 1, request)
@@ -288,6 +304,127 @@ func TestConnectedRepairDerivationLostCommitAcknowledgement(t *testing.T) {
 	}
 }
 
+// With CI tools a repair needs an edit, one tool run and the final answer:
+// two remaining calls are exhaustion, never a child that cannot finish; three
+// derive one.
+func TestConnectedToolRepairNeedsRoomForOneToolRun(t *testing.T) {
+	for _, c := range []struct {
+		remaining int
+		outcome   string
+	}{{2, "exhausted"}, {3, "forwarded"}} {
+		t.Run(c.outcome, func(t *testing.T) {
+			f := execution.NewToolRepairFixtureForTest(t)
+			if _, e := f.Admin.Pool.Exec(`UPDATE model_allocations SET reserved_calls=max_calls-$2 WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID, c.remaining); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := repairflow.Handoff(context.Background(), f.Verifier, repairLoad(f, "verifier")); e != nil {
+				t.Fatal(e)
+			}
+			var outcome string
+			if e := f.Admin.Pool.QueryRow(`SELECT outcome FROM review_repair_handoffs WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&outcome); e != nil || outcome != c.outcome {
+				t.Fatal("handoff outcome", outcome, e)
+			}
+		})
+	}
+}
+
+// A derived child that has not reached the worker stays deliverable for its
+// own window after the parent's budget and request expire; only once that
+// window ends without an execution request is the forwarded repair expired.
+func TestConnectedRepairUndeliveredChildExpiresWithItsOwnWindow(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp() WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=clock_timestamp() WHERE id=$1`, f.Command.ID()); e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx); e != nil || review != "" {
+		t.Fatal("a deliverable child was declared expired", review, e)
+	}
+	var child string
+	for _, q := range []string{`UPDATE execution_repairs SET expires_at=clock_timestamp() WHERE work_item_uuid=$1`,
+		`UPDATE repair_model_budgets SET expires_at=clock_timestamp() WHERE work_item_uuid=$1`} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx); e != nil || review == "" || reason != "expired" || unstarted != child {
+		t.Fatal("an undeliverable child was not expired", review, reason, unstarted, e)
+	}
+}
+
+// A child derived before its original expired is prepared after the original
+// expired: the worker verifies the original as it was issued, and the child
+// runs in its own window.
+func TestConnectedRepairChildPreparesAfterOriginalExpiry(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true, 15*time.Second)
+	ctx := context.Background()
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal("child inbox", e)
+	}
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	if wait := time.Until(time.UnixMilli(f.Command.ExpiresAt)) + 20*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	p := f.PrepareOnly(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil || !time.UnixMilli(a.ExpiresAt).After(time.UnixMilli(f.Command.ExpiresAt)) {
+		t.Fatal("child prepared after its original expired", e)
+	}
+}
+
+// The worker refuses a child allowance beyond the one-hour bound of every
+// signed execution, whatever the orchestrator recorded.
+func TestConnectedRepairAllowanceBeyondAnHourIsRefused(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	model, _ := json.Marshal(f.Runtime.Model)
+	if _, _, e := f.Worker.RepairModelReservation(ctx, child, authority.Digest(model)); e != nil {
+		t.Fatal("recorded allowance refused", e)
+	}
+	for _, q := range []string{`UPDATE execution_repairs SET expires_at=created_at+interval '61 minutes'`,
+		`UPDATE repair_model_budgets b SET expires_at=r.expires_at FROM execution_repairs r WHERE r.child_allocation_id=b.allocation_id`} {
+		if _, e := f.Admin.Pool.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, _, e := f.Worker.RepairModelReservation(ctx, child, authority.Digest(model)); e == nil {
+		t.Fatal("an allowance beyond an hour was accepted")
+	}
+}
+
 func TestConnectedRepairWaitPastDeadlineRollsBackChildAndOutbox(t *testing.T) {
 	f := execution.NewRepairFixtureForTest(t, true)
 	// The sequence survives transaction rollback, proving the INSERT trigger
@@ -301,7 +438,8 @@ func TestConnectedRepairWaitPastDeadlineRollsBackChildAndOutbox(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = f.Admin.Pool.Exec(`DROP TRIGGER IF EXISTS wait_repair_insert ON execution_repairs;DROP FUNCTION IF EXISTS wait_repair_insert();DROP SEQUENCE IF EXISTS repair_wait_seen`)
 	})
-	if _, e = f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp()+interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+	// The derivation deadline is the original request's expiry.
+	if _, e = f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1`, f.Command.ID()); e != nil {
 		t.Fatal(e)
 	}
 	if sent, e := repairflow.Handoff(context.Background(), f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
@@ -422,9 +560,6 @@ func TestConnectedRepairQueuedExpiryRetiresOnlyChild(t *testing.T) {
 }
 func connectedRepairQueuedExpiry(t *testing.T, unavailable string) {
 	f := execution.NewRepairFixtureForTest(t, true)
-	if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp()+interval '2 seconds' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
-		t.Fatal(e)
-	}
 	if sent, e := repairflow.Handoff(context.Background(), f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
 		t.Fatal(sent, e)
 	}
@@ -432,6 +567,14 @@ func connectedRepairQueuedExpiry(t *testing.T, unavailable string) {
 		t.Fatal(e)
 	}
 	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal(e)
+	}
+	// The child's own window is a full generation lifetime; let it pass in
+	// two seconds, in every row that records it.
+	if _, e := f.Admin.Pool.Exec(`WITH c AS (SELECT child_request_id,child_allocation_id,clock_timestamp()+interval '2 seconds' AS t FROM execution_repairs WHERE work_item_uuid=$1),
+ a AS (UPDATE execution_repairs r SET expires_at=c.t FROM c WHERE r.child_request_id=c.child_request_id RETURNING 1),
+ b AS (UPDATE repair_model_budgets b SET expires_at=c.t FROM c WHERE b.allocation_id=c.child_allocation_id RETURNING 1)
+ UPDATE execution_requests e SET expires_at=c.t FROM c WHERE e.id=c.child_request_id`, f.Command.WorkItemID); e != nil {
 		t.Fatal(e)
 	}
 	var child, original string

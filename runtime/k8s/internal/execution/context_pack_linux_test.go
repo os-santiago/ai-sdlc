@@ -9,8 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -52,7 +57,7 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Tools = toolsForProfile(profileRaw, profileDigest, a.Tools)
-	if err := addContextPack(context.Background(), &a, quarkusWorkspace(), policy.ProjectSHA256); err != nil {
+	if err := addContextPack(context.Background(), &a, quarkusWorkspace(), contextpack.Focus{}, policy.ProjectSHA256); err != nil {
 		t.Fatal(err)
 	}
 	if a.ContextPack == nil {
@@ -91,7 +96,7 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 	}
 	plain.Tools = nil
 	before, _ := json.Marshal(plain)
-	if err := addContextPack(context.Background(), &plain, quarkusWorkspace(), policy.ProjectSHA256); err != nil {
+	if err := addContextPack(context.Background(), &plain, quarkusWorkspace(), contextpack.Focus{}, policy.ProjectSHA256); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := json.Marshal(plain); string(after) != string(before) || strings.Contains(string(after), "contextPack") {
@@ -102,7 +107,7 @@ func TestInstalledGeneratorToolsGetAContextPackAndNoShell(t *testing.T) {
 	project.SetInstalled(nil)
 	stopped := assignment()
 	stopped.Tools = a.Tools
-	err = addContextPack(context.Background(), &stopped, quarkusWorkspace(), policy.ProjectSHA256)
+	err = addContextPack(context.Background(), &stopped, quarkusWorkspace(), contextpack.Focus{}, policy.ProjectSHA256)
 	var named interface{ AuthorityStep() string }
 	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "manifest" || stopped.ContextPack != nil {
 		t.Fatal("a pack without the bound manifest", err)
@@ -176,11 +181,65 @@ func TestBindWorkspacePacksTheTreeItBinds(t *testing.T) {
 			repaired.Files[i].Data = []byte("class VillainResource { /* candidate */ }\n")
 		}
 	}
-	if err := bindWorkspace(context.Background(), &a, repaired, policy.ProjectSHA256); err != nil {
+	if err := bindWorkspace(context.Background(), &a, repaired, contextpack.Focus{}, policy.ProjectSHA256); err != nil {
 		t.Fatal(err)
 	}
 	tree, _ := repaired.TreeDigest()
 	if a.TreeSHA256 != tree || a.ContextPack == nil || a.ContextPack.Files[0].Content != "class VillainResource { /* candidate */ }\n" {
 		t.Fatal("pack and tree from different bundles", a.TreeSHA256 == tree, a.ContextPack)
+	}
+}
+
+// A repair's pack starts from its focus: the paths its review items name
+// (here a test the parent candidate created, which the issue never names) and
+// the files its parent changed, as they are in the workspace it receives.
+func TestRepairPackStartsFromItemsAndParentChanges(t *testing.T) {
+	_, profileRaw, _, policy := installedGeneratorTools(t)
+	digest := workspacebundle.Digest(profileRaw)
+	const created = "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/VillainEscapingTests.java"
+	const changed = "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/service/VillainService.java"
+	a := executor.Assignment{Repository: policy.Repository, Title: "Escape villain names", Body: "Names are not escaped.", AcceptanceCriteria: []string{"escaped"}, ProfileSHA256: digest,
+		ExternalReview: &externalreview.Assignment{Items: []externalreview.Item{{Thread: "PRRT_1", Path: created, Line: 3, Text: "Assert the escaped VillainResource output."}}}}
+	if err := addRepositoryContext(&a, policy.ProjectSHA256); err != nil {
+		t.Fatal(err)
+	}
+	a.Tools = toolsForProfile(profileRaw, digest, a.Tools)
+	workspace := quarkusWorkspace()
+	workspace.Files = append(workspace.Files, workspacebundle.File{Path: created, Mode: 0644, Data: []byte("class VillainEscapingTests {}\n")})
+	after := workspacebundle.File{Path: changed, Mode: 0644, Data: []byte("class VillainService { /* candidate */ }\n")}
+	delta := candidate.Delta{Changes: []candidate.Change{{Path: "rest-villains/src/main/java/Removed.java"}, {Path: created, After: &workspace.Files[len(workspace.Files)-1]}, {Path: changed, After: &after}}}
+	focus := repairFocus(a, delta)
+	if !slices.Equal(focus.Paths, []string{created}) || !slices.Equal(focus.Changed, []string{created, changed}) || focus.Text != "Assert the escaped VillainResource output." {
+		t.Fatalf("focus %+v", focus)
+	}
+	if err := bindWorkspace(context.Background(), &a, workspace, focus, policy.ProjectSHA256); err != nil {
+		t.Fatal(err)
+	}
+	var packed []string
+	for _, f := range a.ContextPack.Files {
+		packed = append(packed, f.Reason+":"+f.Path)
+	}
+	want := []string{"feedback:" + created,
+		"feedback:rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/VillainResource.java",
+		"changed:" + changed,
+		"test:rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/VillainResourceTests.java"}
+	if !slices.Equal(packed, want) {
+		t.Fatalf("pack %q", packed)
+	}
+
+	// A review repair's focus is its authenticated feedback text.
+	reviewed := executor.Assignment{Repair: &repair.Assignment{Feedback: "VillainService.java still returns 500.\nVERDICT: request_changes"}}
+	if f := repairFocus(reviewed, candidate.Delta{}); f.Text != reviewed.Repair.Feedback || len(f.Paths) != 0 || len(f.Changed) != 0 {
+		t.Fatalf("review focus %+v", f)
+	}
+	// A verification repair's focus is its failure summary.
+	failed := executor.Assignment{Repair: &repair.Assignment{VerificationFailure: &failuresummary.Summary{FailingTests: []string{"io.example.VillainResourceTests.unknownId"},
+		CompilerErrors: []failuresummary.Location{{Path: changed, Line: 3, Column: 7}}}}}
+	if f := repairFocus(failed, candidate.Delta{}); !slices.Equal(f.Paths, []string{changed}) || f.Text != "io.example.VillainResourceTests.unknownId" {
+		t.Fatalf("verification focus %+v", f)
+	}
+	// A generation that is not a repair has no focus.
+	if f := repairFocus(executor.Assignment{}, delta); len(f.Paths) != 0 || f.Text != "" || !slices.Equal(f.Changed, []string{created, changed}) {
+		t.Fatalf("plain focus %+v", f)
 	}
 }

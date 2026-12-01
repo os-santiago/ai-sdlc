@@ -13,11 +13,26 @@ only signed references to the orchestrator. The orchestrator repeats the origina
 generation, behavior, review, current issue and policy checks. In one transaction
 it derives a single child allowance and appends the signed worker request.
 Calls and bytes come from the minimum remaining capacity of the original budget
-and allocation. No refund or deadline extension is possible; the original budget,
-candidate and review remain historical facts.
+and allocation. No refund is possible, and the original budget, allocation and
+request deadlines never change; they remain historical facts with the candidate
+and review. With a CI tool budget, fewer than three remaining calls (an edit,
+one tool run and the final answer) is exhaustion, not a child.
+
+The derivation itself must happen before the original request expires, while
+the original generation, its verification and the signed handoff are valid.
+The child then runs in its own window: a full generation lifetime from the
+derivation (`execution.RepairExpiry`, 25 minutes for a 900 s generation, at most
+55 minutes), like an external review repair child. Earlier the child inherited
+what was left of the first attempt's pod claim, which a 900 s generation,
+its verification and its review had mostly spent: on 2026-11-30 a child was
+derived with 3 minutes 20 seconds left, waited behind another generation and
+expired unclaimed. A child that never reaches the worker before its own window
+ends, or no child before the original request expires, produces the expired
+rejection fact.
 
 The worker starts from the rejected candidate and treats the feedback as
-untrusted data. Issue acceptance criteria, reviewed policy and model settings
+untrusted data. With generator tools, its context pack starts from the files the
+feedback names and the files the rejected candidate changed. Issue acceptance criteria, reviewed policy and model settings
 remain unchanged. It exports a cumulative delta against the original repository
 tree, so deterministic verification and a fresh independent review can evaluate
 the entire change. Exporting the rejected tree unchanged is refused before another
