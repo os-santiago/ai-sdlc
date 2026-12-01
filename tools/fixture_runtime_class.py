@@ -6,11 +6,22 @@ fixtures give their controller identities the same single-name permission, so
 the controllers' real preflight reads the class the kind installer created
 (`./install.sh sandbox`). The cluster-scoped objects carry a per-run nonce
 label and are removed by that label, never by name alone.
+
+A run killed before its cleanup (for example by SIGKILL) leaves its grant
+behind. Each new grant first sweeps such stale grants: those whose label
+carries a well-formed nonce and that are older than any fixture run.
 """
+from datetime import datetime, timezone
+import json
+import re
 import secrets
 
 RUNTIME_CLASS = 'ai-sdlc-offline'
 LABEL = 'ai-sdlc.io/runtime-class-fixture'
+# Longer than any fixture run (each bounds its own steps to minutes), so a
+# concurrent run's grant on the same cluster is never swept.
+STALE_SECONDS = 3600
+_NONCE = re.compile(r'[0-9a-f]{16}')
 
 
 def new_nonce():
@@ -33,7 +44,31 @@ def objects(nonce, subjects, runtime_class=RUNTIME_CLASS):
                       for namespace, account in subjects]}]}
 
 
+def sweep(call, now=None):
+    """Revoke grants older than STALE_SECONDS that an interrupted run left.
+
+    Only objects carrying the fixture label with a nonce new_nonce() could
+    have produced are considered, and each is removed by its own nonce label.
+    """
+    now = now or datetime.now(timezone.utc)
+    listed = json.loads(call(['get', 'clusterrolebinding,clusterrole', '-l', LABEL, '-o', 'json']) or b'{}')
+    stale = set()
+    for item in listed.get('items', []):
+        metadata = item.get('metadata', {})
+        nonce = metadata.get('labels', {}).get(LABEL, '')
+        try:
+            created = datetime.fromisoformat(metadata['creationTimestamp'].replace('Z', '+00:00'))
+        except (KeyError, AttributeError, ValueError):
+            continue
+        if _NONCE.fullmatch(nonce) and (now - created).total_seconds() > STALE_SECONDS:
+            stale.add(nonce)
+    for nonce in sorted(stale):
+        revoke(call, nonce)
+    return sorted(stale)
+
+
 def grant(call, nonce, subjects, runtime_class=RUNTIME_CLASS):
+    sweep(call)
     call(['create', '-f', '-'], objects(nonce, subjects, runtime_class))
 
 

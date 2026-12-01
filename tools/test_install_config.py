@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -155,6 +156,59 @@ class InstallationConfigurationTests(unittest.TestCase):
                 if not isinstance(config.get('generationSteps'), float):
                     with self.subTest(schema=config), self.assertRaises(jsonschema.ValidationError):
                         jsonschema.validate(config, schema)
+
+    def test_runtime_class_is_recorded_so_reinstalls_need_no_option(self):
+        import jsonschema
+        schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
+        candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
+        candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
+        openshift = ['--platform', 'openshift', '--kubeconfig', 'k', '--context', 'admin']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            selected = dict(candidate, runtimeClass='kata')
+            jsonschema.validate(selected, schema)
+            path.write_text(json.dumps(selected))
+            values, digest = install_config.load(path)
+            self.assertEqual(values['runtime_class'], 'kata')
+            path.write_text(json.dumps(candidate))
+            self.assertNotEqual(install_config.load(path)[1], digest)
+            self.assertNotIn('runtime_class', install_config.load(path)[0])
+            # The plan renders the recorded class without --runtime-class.
+            path.write_text(json.dumps(selected))
+            rendered = []
+            def run(command, **kwargs):
+                rendered.append(json.loads(Path(command[-1]).read_text()))
+            with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(install.main(['plan', '--config', str(path), *openshift]), 0)
+            self.assertEqual(rendered[0]['sandbox'], {'runtimeClassName': 'kata'})
+            self.assertEqual(json.loads(rendered[0]['candidate']['configJSON'])['placement']['RuntimeClass'], 'kata')
+            with patch.object(install, 'tools') as tools:
+                # kind installs and uses ai-sdlc-offline.
+                with self.assertRaisesRegex(ValueError, 'use --platform openshift'):
+                    install.main(['plan', '--config', str(path)])
+                with self.assertRaisesRegex(ValueError, 'conflicts'):
+                    install.main(['local', '--config', str(path), '--runtime-class', 'gvisor', *openshift])
+                tools.assert_not_called()
+            # Status addresses the same scope without the plan/local-only option.
+            args = argparse.Namespace(config=path, command='status', runtime_class=None, **{key: None for key in
+                                      ('cluster', 'provider', 'images', 'repository', 'environment', 'profile')})
+            install_config.resolve(args)
+            self.assertIsNone(args.runtime_class)
+            invalid = [dict(candidate, runtimeClass=''), dict(candidate, runtimeClass='Kata'), dict(candidate, runtimeClass='kata/../runc'),
+                       dict(candidate, runtimeClass='a' * 254), dict(candidate, runtimeClass=7),
+                       dict(self.fixture, runtimeClass='kata'), dict(candidate, platform='kind', runtimeClass='kata')]
+            for config in invalid:
+                path.write_text(json.dumps(config))
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    install_config.load(path)
+                with self.subTest(schema=config), self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+            # The default class may be recorded on any platform.
+            for config in (dict(candidate, runtimeClass='ai-sdlc-offline'), dict(candidate, platform='kind', runtimeClass='ai-sdlc-offline')):
+                path.write_text(json.dumps(config))
+                self.assertEqual(install_config.load(path)[0]['runtime_class'], 'ai-sdlc-offline')
+                jsonschema.validate(config, schema)
 
     def test_answer_token_bound_is_recorded_bounded_and_candidate_only(self):
         import jsonschema

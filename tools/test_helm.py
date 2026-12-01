@@ -289,6 +289,25 @@ class ChartTests(unittest.TestCase):
         result = self.sandbox_docs({'candidate': {'configJSON': json.dumps({'Placement': {'RuntimeClass': 'kata'}})},
                                     'sandbox': {'runtimeClassName': 'kata'}})[0]
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Go folds U+017F and U+212A onto "s" and "k"; Sprig's lower does not
+        # fold U+017F. Such a spelling is refused instead of being missed.
+        long_s = {'candidate': {'configJSON': json.dumps({'placement': {'RuntimeClaſs': 'kata'}})}}
+        long_s_review = dict(default, review={'enabled': True, 'configJSON': json.dumps({'runtimeclaſs': 'ai-sdlc-offline'})})
+        long_s_both = {'candidate': {'configJSON': json.dumps({'placement': {'RuntimeClass': 'kata', 'RuntimeClasſ': 'kata'}})}}
+        for values in (long_s, dict(long_s, sandbox={'runtimeClassName': 'kata'}), long_s_review,
+                       dict(long_s_both, sandbox={'runtimeClassName': 'kata'})):
+            with self.subTest(values=values):
+                result = self.sandbox_docs(values)[0]
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('non-ASCII spelling', result.stderr)
+        # A non-ASCII key that folds to no field is left alone, as in Go and
+        # the installer; that includes U+0130, which Sprig's lower (not Go's
+        # JSON decoder) maps to "i".
+        for key in ('RuntimeClasś', 'runtİmeClass'):
+            other = {'candidate': {'configJSON': json.dumps({'placement': {key: 'kata'}})}}
+            with self.subTest(key=key):
+                result = self.sandbox_docs(other)[0]
+                self.assertEqual(result.returncode, 0, result.stderr)
         both = {'candidate': {'configJSON': json.dumps({'placement': {'RuntimeClass': 'kata', 'runtimeclass': 'kata'}})}}
         two_placements = {'candidate': {'configJSON': json.dumps({'placement': {}, 'PLACEMENT': {'RuntimeClass': 'kata'}})}}
         for values in (lower, dict(default, review={'enabled': True, 'configJSON': json.dumps({'RuntimeClass': 'kata'})}),

@@ -84,6 +84,10 @@ func TestReviewDiagnosticNamesTheRuntimeClassReason(t *testing.T) {
 	if !VerificationMayProceed("sandbox-runtime-class-unavailable", stopped) {
 		t.Fatal("sandbox stop no longer recognized")
 	}
+	// The same stop wrapped again is not the exact pre-claim stop.
+	if VerificationMayProceed("stopped", fmt.Errorf("later: %w", stopped)) {
+		t.Fatal("wrapped sandbox stop treated as pre-claim")
+	}
 }
 
 func TestSourceCredentialFailuresAreNamedPreparationStops(t *testing.T) {

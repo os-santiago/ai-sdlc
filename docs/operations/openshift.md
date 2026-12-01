@@ -136,8 +136,14 @@ when the profile runs generations. It never installs a node runtime. The
 worker and the verifier repeat the RuntimeClass check before they become ready
 and before each claim. The installer sets the quota headroom for the class's
 pod overhead (Kata declares one) from the class itself, and a later reinstall
-must repeat `--runtime-class` to keep a non-default class. It renders the
-chart with `openshift.enabled=true`.
+must repeat `--runtime-class` to keep a non-default class (the installer
+refuses to switch back to `ai-sdlc-offline` implicitly). An
+[installation configuration](../installation.md) can record the class as
+`runtimeClass` instead, so `./install.sh local --config FILE --platform
+openshift --kubeconfig ... --context ...` keeps it on every run; the file
+leaves out `platform`, which accepts only `kind` and `konflux`, and a
+conflicting `--runtime-class` is refused. It renders the chart with
+`openshift.enabled=true`.
 
 The model endpoint must be reachable from the cluster's pods at a literal
 private address. On OpenShift Local with user-mode networking, pods reach the

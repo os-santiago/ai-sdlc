@@ -27,7 +27,7 @@ def load(path):
     fields = {'apiVersion', 'kind', 'cluster', 'provider', 'repository',
               'environment', 'profile', 'images'}
     budget = ('generationSeconds', 'generationSteps', 'generationAnswerTokens')
-    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', *budget} != fields:
+    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', 'runtimeClass', *budget} != fields:
         raise ValueError('Installation configuration requires exactly the documented fields')
     if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', *budget)):
         raise ValueError('Installation configuration fields must be strings')
@@ -84,8 +84,21 @@ def load(path):
         raise ValueError('generationAnswerTokens must be an integer from 4096 to 8192')
     if any(key in config for key in budget) and config['profile'] not in ('candidate', 'verification'):
         raise ValueError('A generation budget requires the candidate or verification profile')
+    # The sandbox RuntimeClass, so a reinstall need not repeat --runtime-class.
+    # Only an OpenShift installation (--platform openshift) selects a class
+    # other than ai-sdlc-offline; the installer refuses it on kind or Konflux.
+    if 'runtimeClass' in config:
+        import candidate_install
+        try:
+            candidate_install.validate_runtime_class(config['runtimeClass'])
+        except ValueError:
+            raise ValueError('runtimeClass must be a DNS-1123 RuntimeClass name such as kata') from None
+        if config['profile'] not in ('candidate', 'verification'):
+            raise ValueError('runtimeClass requires the candidate or verification profile')
+        if 'platform' in config and config['runtimeClass'] != 'ai-sdlc-offline':
+            raise ValueError('runtimeClass selects a platform sandbox class only with --platform openshift (kind and Konflux use ai-sdlc-offline)')
     digest = 'sha256:' + hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'reviewVerdictReask': 'review_verdict_reask', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
+    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'reviewVerdictReask': 'review_verdict_reask', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens', 'runtimeClass': 'runtime_class'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
     values['images'] = (path.parent / config['images']).resolve()
     if 'buildBundle' in config:
         values['build_bundle'] = (path.parent / config['buildBundle']).resolve()
@@ -109,7 +122,7 @@ def resolve(args):
             raise ValueError('CLI option conflicts with installation configuration: ' + key)
         # Status and credential operations address the same scope without
         # changing the installed profile or requesting shadow activation.
-        if key in ('build_bundle', 'generation_seconds', 'generation_steps', 'generation_answer_tokens') and args.command not in ('plan', 'local'):
+        if key in ('build_bundle', 'generation_seconds', 'generation_steps', 'generation_answer_tokens', 'runtime_class') and args.command not in ('plan', 'local'):
             continue
         if key != 'profile' or args.command in ('plan', 'local'):
             setattr(args, key, value)

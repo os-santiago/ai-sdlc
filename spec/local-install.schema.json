@@ -122,6 +122,13 @@
       "minimum": 4096,
       "maximum": 8192,
       "description": "Requested output tokens per generator model answer (the profile's maxTokens), recorded in the execution configuration; defaults to 4096. Requires the candidate or verification profile; above 4096 also requires the --model-upstream installation option."
+    },
+    "runtimeClass": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+      "description": "Existing sandbox RuntimeClass for executor, reviewer and verification pods, so a reinstall need not repeat --runtime-class; defaults to ai-sdlc-offline. Requires the candidate or verification profile; a class other than ai-sdlc-offline requires --platform openshift (so no platform field here)."
     }
   },
   "allOf": [
@@ -405,6 +412,38 @@
         "properties": {
           "externalReviewRepair": {
             "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "runtimeClass"
+        ]
+      },
+      "then": {
+        "properties": {
+          "profile": {
+            "enum": [
+              "candidate",
+              "verification"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "runtimeClass",
+          "platform"
+        ]
+      },
+      "then": {
+        "properties": {
+          "runtimeClass": {
+            "const": "ai-sdlc-offline"
           }
         }
       }

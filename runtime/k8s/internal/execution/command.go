@@ -49,25 +49,33 @@ type Command struct {
 const MaxExternalReviewAttempt = 2 + externalreview.MaxRoundsLimit
 
 // BaseGenerationSeconds is the generation budget the original 20-minute
-// command lifetime was sized for: 600 s of generation inside the 720 s
-// lifecycle claim (maxSeconds + 120 s), leaving 480 s for queueing,
-// preparation and the verification handoff, which inherits this expiry.
+// command lifetime was sized for: 600 s of generation inside the original
+// 720 s lifecycle claim (maxSeconds + 120 s), leaving HandoffSeconds for
+// queueing, preparation and the verification handoff, which inherits this
+// expiry.
 const BaseGenerationSeconds = 600
 
+// HandoffSeconds is the part of a command's lifetime beyond its lifecycle
+// claim: queueing, preparation and the verification handoff.
+const HandoffSeconds = 480
+
 // CommandLifetime is the signed execution command's lifetime, and the worker's
-// per-poll bound, for a reviewed generation budget. A budget above 600 s
-// extends both by the same number of seconds (at most 25 minutes at the 900 s
-// maximum), so a longer generation keeps the original 480 s for preparation
-// and handoff. The default 600 s budget keeps exactly 20 minutes.
+// per-poll bound, for a reviewed generation budget: the lifecycle claim at the
+// default 600 s budget (store.ClaimOverheadSeconds beyond it) plus
+// HandoffSeconds, 22 minutes 20 seconds. A budget above 600 s extends both by
+// the same number of seconds (at most 27 minutes 20 seconds at the 900 s
+// maximum), so a longer generation keeps the 480 s for preparation and
+// handoff.
 //
 // startSeconds is the pod start a repository's generation toolchain adds to
 // the lifecycle claim (StartSecondsFor). It extends the command by the same
 // seconds, bounded by store.MaxStartSeconds, so the handoff keeps its 480 s;
-// the longest command (30 minutes) stays well under the one-hour bound every
-// command verifier enforces.
+// the longest command (32 minutes 20 seconds) stays well under the one-hour
+// bound every command verifier enforces.
 func CommandLifetime(maxSeconds, startSeconds int) time.Duration {
-	start := time.Duration(max(0, min(startSeconds, store.MaxStartSeconds))) * time.Second
-	return 20*time.Minute + time.Duration(max(0, min(maxSeconds, 900)-BaseGenerationSeconds))*time.Second + start
+	start := max(0, min(startSeconds, store.MaxStartSeconds))
+	claim := max(BaseGenerationSeconds, min(maxSeconds, 900)) + store.ClaimOverheadSeconds + start
+	return time.Duration(claim+HandoffSeconds) * time.Second
 }
 
 // MaxRepairWindow bounds a derived repair child's own execution window, below
@@ -86,11 +94,13 @@ func RepairExpiry(now time.Time, maxSeconds, startSeconds int) int64 {
 	return min(now.Add(CommandLifetime(maxSeconds, startSeconds)).UnixMilli(), now.Add(MaxRepairWindow).UnixMilli())
 }
 
-// RepairStartSeconds is the part of a repair child's window spent before its
-// generation starts: claim, preparation, Pod start and the launcher's start
-// wait and baseline (120 s), plus the repository's toolchain start.
+// RepairStartSeconds is the part of a repair child's window its generation
+// cannot use, at the worst case the lifecycle claim reserves: the Pod's
+// readiness and the launcher's start wait and baseline before the generation,
+// and the capture margin the launcher keeps after it (store.ClaimOverheadSeconds,
+// 260 s), plus the repository's toolchain start.
 func RepairStartSeconds(startSeconds int) int {
-	return 120 + max(0, min(startSeconds, store.MaxStartSeconds))
+	return store.ClaimOverheadSeconds + max(0, min(startSeconds, store.MaxStartSeconds))
 }
 
 // StartSecondsFor is the lifecycle start a repository's executor pod adds:
