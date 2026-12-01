@@ -194,8 +194,9 @@ verifier settings and rendered pods.
   or `xargs` (which appends its input to the command, or substitutes it
   anywhere with `-I`), when shells are nested more than 4 deep, or when a
   script has any command substitution (`$(...)`, also `$((...))`, or a
-  backquote, outside single quotes), wherever it is, because its output may
-  be the program or a selection. The refusal names the word and does not
+  backquote, outside single quotes), or unquoted ANSI-C or locale quoting
+  (`$'...'`, `$"..."`, which rewrite their text), wherever it is, because
+  its output may be the program or a selection. The refusal names the word and does not
   claim a selection was found. Name the program literally and give its
   arguments as separate words.
 
@@ -209,7 +210,14 @@ verifier settings and rendered pods.
   - a script a shell reads from its standard input or a file:
     `printf '...' | sh`, `sh <<<'...'`, a here-document, `sh script.sh`;
   - a module-local `.mvn/maven.config` (Maven reads the one at the project
-    base directory it detects; the installer checks only the root one).
+    base directory it detects; the installer checks only the root one);
+  - a named-descriptor redirection before the program (`{fd}>log mvn ...`,
+    bash only), which is taken as the program;
+  - `&>` read as POSIX `sh` (dash) reads it: dash runs `true &>log mvn -pl a`
+    as `true &` in the background and then `>log mvn -pl a`, while the check
+    keeps `&>log` as bash's redirection inside the one command `true ...`. The pinned
+    `docker.io/library/maven` image in the example is built on Ubuntu 24.04,
+    whose `/bin/sh` is dash, so `sh -c` scripts there follow dash.
 
   An attached value (`-plrest-villains`) is not a false negative: Maven 3.9
   rejects it as an unrecognized option, so the run fails on its own. A word

@@ -85,7 +85,7 @@ SHELL_PROGRAMS = frozenset(('sh', 'bash', 'dash', 'ash', 'ksh', 'zsh'))
 # and its long options by kind: f(lag), v(alued) or s(plit, env
 # --split-string). A long option matches exactly or by a unique prefix.
 COMMAND_WRAPPERS = {
-    'env': ('uC', {'ignore-environment': 'f', 'null': 'f', 'unset': 'v', 'chdir': 'v', 'split-string': 's',
+    'env': ('uCa', {'argv0': 'v', 'ignore-environment': 'f', 'null': 'f', 'unset': 'v', 'chdir': 'v', 'split-string': 's',
                    'block-signal': 'f', 'default-signal': 'f', 'ignore-signal': 'f', 'list-signal-handling': 'f',
                    'debug': 'f', 'help': 'f', 'version': 'f'}),
     'exec': ('a', {}),
@@ -105,7 +105,7 @@ SHELL_LONG_VALUED = frozenset(('--rcfile', '--init-file'))
 SHELL_RESERVED = frozenset(('!', '{', '}', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until'))
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\+?=')
 # project.redirection: an operator with an optional descriptor, and its target.
-REDIRECTION = re.compile(r'[0-9]*(&>>?|>>?&?|>\||<<<|<<-?|<>|<&?)(.*)')
+REDIRECTION = re.compile(r'[0-9]*(>\||&>>?|>>?&?|<<<|<<-?|<>|<&?)(.*)')
 MAX_SHELL_DEPTH = 4
 UNREADABLE = ('verification.command or an analysis command runs a program the Maven reactor-selection check cannot read '
               '(%r: a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep). With a '
@@ -159,7 +159,8 @@ def shell_commands(script):
     a word starts a comment), single quotes keep everything, double quotes keep all but a backslash
     escape, a backslash elsewhere escapes the next character; quotes are
     removed and adjacent parts concatenate. A command substitution ($( or a
-    backquote outside single quotes) adds a last, unreadable command."""
+    backquote outside single quotes), or an unquoted $'...' or $"...", adds a
+    last, unreadable command."""
     commands, current, word, in_word, quote, i = [], [], [], False, '', 0
     substitution = ''
 
@@ -225,6 +226,9 @@ def shell_commands(script):
                 current = []
         else:
             substitute(i)
+            # ANSI-C ($'...') and locale ($"...") quoting rewrite their text.
+            if c == '$' and script[i + 1:i + 2] in ("'", '"') and not substitution:
+                substitution = script[i:i + 2]
             word.append(c)
             in_word = True
         i += 1

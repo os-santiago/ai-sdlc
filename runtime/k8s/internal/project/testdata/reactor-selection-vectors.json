@@ -119,5 +119,16 @@
  {"name": "single-quoted substitution", "command": ["sh", "-c", "echo '$(date)'; mvn -o test"], "result": "accepted"},
  {"name": "escaped substitution", "command": ["sh", "-c", "echo \\$(date); mvn -o test"], "result": "accepted"},
  {"name": "single-quoted backquote", "command": ["sh", "-c", "echo '`date`'; mvn -o test"], "result": "accepted"},
- {"name": "script file named like a script", "command": ["bash", "-e", "mvn -o -pl a test"], "result": "accepted"}
+ {"name": "script file named like a script", "command": ["bash", "-e", "mvn -o -pl a test"], "result": "accepted"},
+ {"name": "env argv0 short", "command": ["env", "-a", "zero", "mvn", "-o", "-pl", "a", "test"], "result": "selection", "found": "-pl"},
+ {"name": "env argv0 long", "command": ["env", "--argv0", "zero", "mvn", "-o", "-pl", "a", "test"], "result": "selection", "found": "-pl"},
+ {"name": "env argv0 in cluster", "command": ["env", "-ia", "z", "mvn", "-o", "-pl", "a", "test"], "result": "selection", "found": "-pl"},
+ {"name": "env argv0 prefix", "command": ["env", "--argv", "zero", "mvn", "-o", "-pl", "a", "test"], "result": "selection", "found": "-pl"},
+ {"name": "env argv0 accepted", "command": ["env", "-a", "zero", "mvn", "-o", "test"], "result": "accepted"},
+ {"name": "spaced clobber before program", "command": ["sh", "-c", ">| f mvn -o -pl a test"], "result": "selection", "found": "-pl"},
+ {"name": "spaced clobber target not program", "command": ["sh", "-c", ">| -pl mvn -o test"], "result": "accepted"},
+ {"name": "ANSI-C quoting", "command": ["sh", "-c", "mvn -o $'-pl' a test"], "result": "unreadable", "found": "$'"},
+ {"name": "locale quoting", "command": ["sh", "-c", "mvn -o $\"-pl\" a test"], "result": "unreadable", "found": "$\""},
+ {"name": "dollar quote inside double quotes", "command": ["sh", "-c", "echo \"$'x\"; mvn -o test"], "result": "accepted"},
+ {"name": "escaped dollar before quote", "command": ["sh", "-c", "echo \\$'x'; mvn -o test"], "result": "accepted"}
 ]

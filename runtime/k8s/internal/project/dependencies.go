@@ -185,7 +185,7 @@ const (
 var (
 	shellPrograms   = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "ksh": true, "zsh": true}
 	commandWrappers = map[string]wrapperSpec{
-		"env": {"uC", map[string]byte{"ignore-environment": optionFlag, "null": optionFlag, "unset": optionValued, "chdir": optionValued,
+		"env": {"uCa", map[string]byte{"argv0": optionValued, "ignore-environment": optionFlag, "null": optionFlag, "unset": optionValued, "chdir": optionValued,
 			"split-string": optionSplit, "block-signal": optionFlag, "default-signal": optionFlag, "ignore-signal": optionFlag,
 			"list-signal-handling": optionFlag, "debug": optionFlag, "help": optionFlag, "version": optionFlag}},
 		"exec":    {"a", nil},
@@ -208,8 +208,9 @@ var (
 		"do": true, "done": true, "while": true, "until": true}
 	assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
 	// A redirection operator with an optional file descriptor, and its
-	// target when attached (2>&1, >log, &>/dev/null, <<<x, >|f).
-	redirection = regexp.MustCompile(`^[0-9]*(&>>?|>>?&?|>\||<<<|<<-?|<>|<&?)(.*)$`)
+	// target when attached (2>&1, >log, &>/dev/null, <<<x, >|f). >| comes
+	// first, or > would take | as its target.
+	redirection = regexp.MustCompile(`^[0-9]*(>\||&>>?|>>?&?|<<<|<<-?|<>|<&?)(.*)$`)
 )
 
 // wrapperOption reads one option word of a wrapper: whether the next word is
@@ -406,8 +407,9 @@ func argvCommands(argv []string, depth int) (commands [][]string, unreadable str
 // double quotes keep everything but a backslash escape, and a backslash
 // outside single quotes escapes the next character. Quotes are removed and
 // adjacent parts concatenate (--pro'jects'=a is --projects=a). A command
-// substitution ($( or a backquote, outside single quotes) adds a last
-// command, ["$("] or ["`"], that commandProgram reports unreadable.
+// substitution ($( or a backquote, outside single quotes) or an unquoted
+// $'...' or $"..." adds a last command, ["$("], ["`"], ["$'"] or ["$\""],
+// that commandProgram reports unreadable.
 func shellCommands(script string) [][]string {
 	var commands [][]string
 	var current []string
@@ -501,6 +503,11 @@ func shellCommands(script string) [][]string {
 			endCommand()
 		default:
 			substitute(i)
+			// ANSI-C ($'...') and locale ($"...") quoting rewrite their
+			// text (escapes, translations), so the check cannot read it.
+			if c == '$' && i+1 < len(script) && (script[i+1] == '\'' || script[i+1] == '"') && substitution == "" {
+				substitution = script[i : i+2]
+			}
 			word.WriteByte(c)
 			inWord = true
 		}
