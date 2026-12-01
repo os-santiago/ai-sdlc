@@ -111,17 +111,48 @@ default), the broker re-asks such a turn once:
   refused answer was unambiguously an approval: its last non-empty line
   outside fence lines reads `verdict: approve` (or `approved`), in any letter
   case and with Markdown emphasis or quoting around it (so a trailing
-  retraction refuses), and nothing anywhere in
-  its text leans the other way (`request` and `changes` with any separator or
-  none, `changes requested`, `reject`, `deny`/`denied`, `block`, `not
-  approve`); a tool proposal never qualifies, whatever text accompanies it,
+  retraction refuses); the text has exactly one verdict-like line; and
+  nothing in its prose leans the other way (`request` and `changes` with any
+  separator or none, `changes requested`, `changes are required` or `change
+  is required`, `reject`, `deny`/`denied`, `block`, `not approve` and its
+  contractions such as `don't approve` or `can’t approve`, `must fix`, `must
+  be fixed`); a tool proposal never qualifies, whatever text accompanies it,
   and any strikethrough (`~~`) in the text refuses, because it can span
-  lines. After any other refused
+  lines. A line is verdict-like when it contains `verdict` with any letter
+  possibly replaced by a non-ASCII letter (a homoglyph such as Cyrillic `е`,
+  or a full-width letter) and invisible format characters or combining
+  marks ignored; a second such line, or any non-ASCII letter on the verdict
+  line, refuses. The non-ASCII rule is defence in depth: the approval
+  pattern itself only matches ASCII. A prose line such as `My verdict
+  follows.` therefore also refuses the approval, and so does non-Latin text
+  that resembles the word; both only leave `request_changes` to the re-ask.
+  After any other refused
   answer the only accepted re-asked *verdict* is `request_changes`; a
   re-asked `approve` stops the review as `model-response-policy`. Before the
   last turn the re-ask may instead request read-only tools (as the fixed note
   allows), which the usual tool policy checks; on the last turn it must be a
   verdict.
+- **Quoted code is not an opinion.** The negative wording scan, and only
+  that scan, skips the body of a properly fenced code block: an opening line
+  with at most three spaces of indentation and three or more backticks, an
+  info string without backticks, and a closing line with at most three
+  spaces, at least as many backticks and nothing else. Everything else stays
+  strict: the fence lines themselves, an unclosed block (everything after it
+  is scanned), indented, tab-indented or quoted (`>`) fences, inline
+  code, and a block that holds a verdict-like line. The verdict-line,
+  strikethrough and last-line rules still read the whole text. Why: Quarkus
+  reviews quote code such as `@Blocking`, `BlockingQueue`, `reject()` or
+  `"access denied"`, which matched the scan and made the re-ask of a
+  fenced but approving answer (the commonest format refusal, since a fenced
+  verdict is refused) end in `request_changes` whatever the code said.
+  Measured on the quarkus-super-heroes fork at issue #888, whole files as
+  the worst case: the code alone of 6 of its 120 Java files (3 of 67 main
+  sources) matched the scan, through `@NonBlocking`, `BlockingQueue`,
+  `LinkedBlockingQueue` and `shouldRejectNonNumericPageQueryParam`; fenced,
+  none do. No recorded reviewer answers from the fork were available, so the
+  share of real re-asks affected was not measured. The cost is that a reviewer who writes its objection
+  inside a fence and then approves can have the re-ask approve; its own last
+  line was an approval, which is the reading the re-ask preserves.
 - **Bound evidence.** The refused answer never reaches the worker. The journal
   keeps the call's original token and request digest (column grants forbid
   rewriting a request identity) and records the re-asked response's digest.

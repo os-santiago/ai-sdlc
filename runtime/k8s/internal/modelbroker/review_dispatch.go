@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
@@ -308,9 +309,14 @@ func reviewReaskPayload(sent []byte) ([]byte, error) {
 // re-asked approval: its last non-empty line outside fence lines must be
 // unambiguously an approval verdict (case, Markdown emphasis, quoting and
 // surrounding fences aside), the text may contain no strikethrough (~~)
-// anywhere, and nothing in it may lean the other way. A tool proposal, an
-// answer that ends with anything else (a retraction included) and every
-// ambiguous answer do not qualify: their re-ask may only request changes.
+// anywhere, at most one verdict-like line and no non-ASCII letter on it
+// (verdictLike), and nothing in it may lean the other way. Only the negative
+// wording scan skips the body of a properly fenced code block without a
+// verdict-like line (proseOutsideCodeFences), so quoted code such as
+// @Blocking or reject() does not count as the reviewer's opinion. A tool
+// proposal, an answer that ends with anything else (a retraction included)
+// and every ambiguous answer do not qualify: their re-ask may only request
+// changes.
 func firstAnswerApproves(raw []byte) bool {
 	var answer struct {
 		Choices []struct {
@@ -324,11 +330,24 @@ func firstAnswerApproves(raw []byte) bool {
 	}
 	text := strings.ToLower(*answer.Choices[0].Message.Content)
 	// Strikethrough can span lines, so any ~~ refuses.
-	if strings.Contains(text, "~~") || negativeVerdict.MatchString(text) {
+	if strings.Contains(text, "~~") {
+		return false
+	}
+	lines := strings.Split(text, "\n")
+	verdicts := 0
+	for _, line := range lines {
+		if !verdictLike(line) {
+			continue
+		}
+		if verdicts++; verdicts > 1 || hasNonASCIILetter(line) {
+			return false
+		}
+	}
+	if negativeVerdict.MatchString(proseOutsideCodeFences(lines)) {
 		return false
 	}
 	last := ""
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
 			continue
@@ -338,11 +357,103 @@ func firstAnswerApproves(raw []byte) bool {
 	return approvalLine.MatchString(strings.Trim(last, " \t\r`*_>#|"))
 }
 
+// verdictLike reports whether a lower-cased line names a verdict: it contains
+// "verdict" where any letter may be replaced by a non-ASCII letter (a
+// homoglyph such as Cyrillic е, or a full-width letter), ignoring invisible
+// format characters and combining marks in between.
+func verdictLike(line string) bool {
+	runes := make([]rune, 0, len(line))
+	for _, r := range line {
+		if !unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me) {
+			runes = append(runes, r)
+		}
+	}
+	const word = "verdict"
+	for i := 0; i+len(word) <= len(runes); i++ {
+		match := true
+		for j := 0; j < len(word) && match; j++ {
+			r := runes[i+j]
+			match = r == rune(word[j]) || (r > unicode.MaxASCII && unicode.IsLetter(r))
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonASCIILetter(line string) bool {
+	for _, r := range line {
+		if r > unicode.MaxASCII && unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// proseOutsideCodeFences returns the lines with the body of every properly
+// fenced code block removed, for the negative wording scan only. A proper
+// block opens with a line of at most three spaces of indentation and three or
+// more backticks, followed by an info string without backticks, and closes
+// with a line of at most three spaces and at least as many backticks and
+// nothing else. Fence lines themselves, an unclosed block, an indented or
+// quoted fence, and a block holding a verdict-like line are kept: the scan
+// stays strict wherever the code is not unambiguously quoted code.
+func proseOutsideCodeFences(lines []string) string {
+	kept := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		kept = append(kept, lines[i])
+		ticks, ok := codeFence(lines[i], false)
+		if !ok {
+			continue
+		}
+		end, verdict := -1, false
+		for j := i + 1; j < len(lines); j++ {
+			if closing, ok := codeFence(lines[j], true); ok && closing >= ticks {
+				end = j
+				break
+			}
+			verdict = verdict || verdictLike(lines[j])
+		}
+		if end < 0 {
+			// Unclosed: everything after the fence is scanned.
+			return strings.Join(append(kept, lines[i+1:]...), "\n")
+		}
+		if verdict {
+			kept = append(kept, lines[i+1:end]...)
+		}
+		kept = append(kept, lines[end])
+		i = end
+	}
+	return strings.Join(kept, "\n")
+}
+
+// codeFence reports whether line is a backtick code fence and its backtick
+// count. A closing fence carries nothing after its backticks; an opening
+// fence's info string may not contain a backtick.
+func codeFence(line string, closing bool) (int, bool) {
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	if indent > 3 {
+		return 0, false
+	}
+	rest := line[indent:]
+	ticks := len(rest) - len(strings.TrimLeft(rest, "`"))
+	if ticks < 3 {
+		return 0, false
+	}
+	info := rest[ticks:]
+	if closing {
+		return ticks, strings.TrimRight(info, " \t\r") == ""
+	}
+	return ticks, !strings.Contains(info, "`")
+}
+
 var (
 	// negativeVerdict is any wording that leans away from approval:
-	// request(ed) change(s) with any separator, changes requested, reject,
-	// deny/denied, block, and not approve(d).
-	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv`)
+	// request(ed) change(s) with any separator, changes requested, changes
+	// (are) required, reject, deny/denied, block, not approve(d) and its
+	// contractions (don't, can't, won't approve), and must (be) fix(ed).
+	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?required|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix`)
 	// approvalLine is a verdict line whose value is approve, with optional
 	// emphasis around the value and a trailing period.
 	approvalLine = regexp.MustCompile(`^verdict[\s*_]*[:=][\s*_` + "`" + `]*approved?[\s*_` + "`" + `.]*$`)
