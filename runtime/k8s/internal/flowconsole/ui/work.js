@@ -20,7 +20,16 @@
       (w.toolRuns ? t(w.toolRuns === 1 ? 'work.tools.one' : 'work.tools', { n: w.toolRuns }) : '');
     return gen + ' · ' + auto;
   }
-  const api = { workOf, workMatches, share, sentence, EMPTY: { modelCalls: 0, generativeMs: 0, automatedSteps: 0, automatedMs: 0, toolRuns: 0, activeMs: 0 } };
+  // revises reports whether e, received under the id of the already held
+  // event old, is a revision: the server sends an id again only to revise it
+  // (a verification refusal read before its stop record was readable), and
+  // then its time, duration or attributes differ. Attribute keys arrive
+  // sorted (the server encodes a map), so the JSON forms compare.
+  function revises(old, e) {
+    return !!old && !!e && (old.time !== e.time || old.durationMs !== e.durationMs ||
+      JSON.stringify(old.attributes || {}) !== JSON.stringify(e.attributes || {}));
+  }
+  const api = { workOf, workMatches, share, sentence, revises, EMPTY: { modelCalls: 0, generativeMs: 0, automatedSteps: 0, automatedMs: 0, toolRuns: 0, activeMs: 0 } };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.FLOW_WORK = api;
 })(this);

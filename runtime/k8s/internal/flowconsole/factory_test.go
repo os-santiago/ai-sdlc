@@ -1071,3 +1071,52 @@ func TestFactoryLaneBlockEndsWithLaterWork(t *testing.T) {
 		t.Fatalf("%+v", f)
 	}
 }
+
+// Issue #903: a work item planned as blocked (waiting for a person) is a
+// blocked flow in progress, counted in Yield.Blocked and in no rate's
+// denominator, until its work starts.
+func TestFactoryBlockedPlanIsBlocked(t *testing.T) {
+	plan := func(issue int, status string) *fb {
+		return newFB(t, issue).add(0, 0, "intake", "observed", flowevent.KindCompleted, "").
+			add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+			add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "", "status", status)
+	}
+	blocked, ready := plan(60, "blocked"), plan(61, "ready")
+	if f := classifyOne(t, blocked); f.Outcome != OutcomeInProgress || f.State != "blocked" || f.Station != "generation" {
+		t.Fatalf("blocked plan %+v", f)
+	}
+	if f := classifyOne(t, ready); f.Outcome != OutcomeInProgress || f.State != "queued" || f.Station != "generation" {
+		t.Fatalf("ready plan %+v", f)
+	}
+	doc := Factory(append(append([]flowevent.Event(nil), blocked.events...), ready.events...), Status{}, blocked.at.Add(time.Hour))
+	y := doc.Yield
+	if y.Flows != 2 || y.InProgress != 2 || y.Blocked != 1 || y.Terminal != 0 || y.Delivered != 0 || y.Failed != 0 || y.SuccessRate != nil || y.FirstPassYield != nil {
+		t.Fatalf("%+v", y)
+	}
+	// Once its work is queued, the flow is queued again.
+	blocked.add(time.Minute, 1, "execution", "queued", flowevent.KindWaiting, "")
+	if f := classifyOne(t, blocked); f.State != "queued" || f.Station != "generation" {
+		t.Fatalf("dispatched blocked plan %+v", f)
+	}
+}
+
+// Issue #903: a replaced work item's late merge still delivers the flow; it
+// is the only late event of a replaced item that is not skipped.
+func TestFactoryReplacedWorkItemsLateMergeIsADelivery(t *testing.T) {
+	b := newFB(t, 62).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindCompleted, "").
+		stage(1, "review", flowevent.KindCompleted, "").stage(1, "publication", flowevent.KindCompleted, "").
+		add(time.Second, 1, "merge", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "merge", "claim", flowevent.KindStarted, "")
+	older := b.item
+	b.item = "00000000-0000-4000-8000-000000006262"
+	b.add(time.Second, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	b.item = older
+	b.add(time.Minute, 1, "merge", "verdict", flowevent.KindCompleted, "")
+	doc := Factory(b.events, Status{}, b.at.Add(time.Minute))
+	f := doc.Flows[0]
+	if f.Outcome != OutcomeDelivered || f.Station != "merge" || doc.Yield.Delivered != 1 || doc.Lots.Count != 1 || len(doc.Lots.Deliveries) != 1 {
+		t.Fatalf("late merge of the replaced item %+v %+v", f, doc.Lots)
+	}
+}

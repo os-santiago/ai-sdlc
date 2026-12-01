@@ -147,3 +147,97 @@ func TestWorkSplitCountsOnlyAnExternalReviewRoundsOwnSteps(t *testing.T) {
 		t.Fatalf("split %+v", w)
 	}
 }
+
+// Issue #887: a tool run that overlaps the end of a generator call removes
+// only the overlap (the call's tail), and one overlapping its start removes
+// only the head.
+func TestWorkSplitSubtractsAToolRunOverlappingAGeneratorCallsEdges(t *testing.T) {
+	base := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	ev := func(step, kind string, s float64, d, l time.Duration) flowevent.Event {
+		return splitEvent(base, 10, 1, "execution", step, kind, s, d, l)
+	}
+	for _, c := range []struct {
+		name       string
+		tool       flowevent.Event
+		generative int64
+	}{
+		{"tail", ev("tool-call", flowevent.KindProgressed, 14, 8*time.Second, 0), 6000},      // [6,14] over the call [0,10]
+		{"head", ev("tool-call", flowevent.KindProgressed, 3, 5*time.Second, 0), 7000},       // [-2,3]
+		{"whole", ev("tool-call", flowevent.KindProgressed, 12, 14*time.Second, 0), 0},       // [-2,12]
+		{"touching", ev("tool-call", flowevent.KindProgressed, 15, 5*time.Second, 0), 10000}, // [10,15]
+	} {
+		w := LaneWork([]flowevent.Event{
+			ev("claim", flowevent.KindStarted, 0, 0, 0),
+			ev("model-call", flowevent.KindProgressed, 10, 0, 10*time.Second),
+			c.tool,
+		})
+		active := c.tool.Time.Sub(base).Milliseconds()
+		if active < 10000 {
+			active = 10000
+		}
+		if c.tool.Time.Add(-time.Duration(c.tool.DurationMs) * time.Millisecond).Before(base) {
+			active += 2000 // the run started 2 s before the claim
+		}
+		if w.GenerativeMs != c.generative || w.ActiveMs != active || w.AutomatedMs != active-c.generative {
+			t.Fatalf("%s: %+v", c.name, w)
+		}
+	}
+}
+
+// Issue #887: a failed publication or merge ends at its verdict. An effect
+// that reconciliation resolved hours later stretches neither the stage nor
+// the automated time across the quarantine: a span straddling the verdict is
+// cut at it, one wholly after it adds a step without time, and one that ends
+// exactly at it counts whole. A retry of the same attempt (queued and claimed
+// again after the verdict) counts as a run of its own, without the wait
+// before it.
+func TestWorkSplitCutsLateReconciledEffectsAtTheVerdict(t *testing.T) {
+	base := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	ev := func(stage, step, kind string, s float64, d time.Duration) flowevent.Event {
+		return splitEvent(base, 11, 1, stage, step, kind, s, d, 0)
+	}
+	publication := []flowevent.Event{
+		ev("publication", "queued", flowevent.KindWaiting, -5, 0),
+		ev("publication", "claim", flowevent.KindStarted, 0, 0),
+		ev("publication", "branch", flowevent.KindProgressed, 10, 10*time.Second),
+		ev("publication", "push", flowevent.KindProgressed, 20, 5*time.Second), // [15,20]: ends at the verdict
+		ev("publication", "verdict", flowevent.KindFailed, 20, 20*time.Second),
+		ev("publication", "pull-request", flowevent.KindQuarantined, 20, 0),
+		// Reconciled three hours later: [5,10800] is cut to [5,20].
+		ev("publication", "pull-request", flowevent.KindProgressed, 10800, 10795*time.Second),
+		ev("publication", "reconciled", flowevent.KindProgressed, 10800, 0),
+	}
+	w := LaneWork(publication)
+	// Every finished event is a step (branch, push, the verdict, the late
+	// effect and its reconciliation); only [0,20] is working time.
+	if w.ActiveMs != 20000 || w.AutomatedMs != 20000 || w.GenerativeMs != 0 || w.AutomatedSteps != 5 {
+		t.Fatalf("late reconciliation %+v", w)
+	}
+	// A late effect that started after the verdict adds no time either.
+	late := append(append([]flowevent.Event(nil), publication...), ev("publication", "merge-commit", flowevent.KindProgressed, 10900, 50*time.Second))
+	if w := LaneWork(late); w.ActiveMs != 20000 || w.AutomatedSteps != 6 {
+		t.Fatalf("effect after the verdict %+v", w)
+	}
+	// A merge refused, then retried in the same attempt: each run counts,
+	// [100,110] and [210,240], but not the wait between them.
+	retry := append(append([]flowevent.Event(nil), publication...),
+		ev("merge", "claim", flowevent.KindStarted, 100, 0),
+		ev("merge", "verdict", flowevent.KindFailed, 110, 10*time.Second),
+		ev("merge", "queued", flowevent.KindWaiting, 200, 0),
+		ev("merge", "claim", flowevent.KindStarted, 210, 0),
+		ev("merge", "merge", flowevent.KindProgressed, 230, 20*time.Second),
+		ev("merge", "verdict", flowevent.KindCompleted, 240, 30*time.Second),
+	)
+	if w := LaneWork(retry); w.ActiveMs != 60000 || w.AutomatedSteps != 8 {
+		t.Fatalf("retry after a refusal %+v", w)
+	}
+	// A retry long after the late reconciliation: the late effect is still
+	// cut at the first refusal, and the retry is a run of its own.
+	later := append(append([]flowevent.Event(nil), publication...),
+		ev("publication", "claim", flowevent.KindStarted, 20000, 0),
+		ev("publication", "verdict", flowevent.KindFailed, 20010, 10*time.Second),
+	)
+	if w := LaneWork(later); w.ActiveMs != 30000 || w.AutomatedSteps != 6 {
+		t.Fatalf("retry after the reconciliation %+v", w)
+	}
+}

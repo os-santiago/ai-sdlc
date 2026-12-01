@@ -486,13 +486,14 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 	superseded := map[string]bool{} // work items a newer work item replaced
 	born := map[string]bool{}       // work items seen at their birth
 	// interrupts reports a stop or quarantine that cannot end the flow: of a
-	// replaced work item, of a work item never seen born while another one
-	// was, or a decision without a work item (admission) while work runs.
+	// work item never seen born while another one was, or a decision without
+	// a work item (admission) while work runs. A replaced work item's stop or
+	// quarantine never gets here: its late events are skipped below.
 	interrupts := func(item string) bool {
 		if item == "" {
 			return len(open) > 0
 		}
-		return superseded[item] || (!born[item] && len(born) > 0)
+		return !born[item] && len(born) > 0
 	}
 	positions := map[string]position{} // work item ("" for intake and admission) -> where it is
 	origins := map[string]bool{}
@@ -606,6 +607,11 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			p = position{"repair", "queued", e.Time}
 		case e.Kind == flowevent.KindProgressed:
 			p = position{station, "working", e.Time}
+		case e.Stage == "planning" && e.Kind == flowevent.KindCompleted && e.Attributes["status"] == "blocked":
+			// A work item planned as blocked (waiting for a person, or for a
+			// dependency that failed) is blocked before generation until its
+			// work starts.
+			p = position{nextStation[station], "blocked", e.Time}
 		case e.Kind == flowevent.KindCompleted:
 			p = position{nextStation[station], "queued", e.Time}
 		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
