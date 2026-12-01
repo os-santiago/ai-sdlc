@@ -430,10 +430,11 @@ type sccPinOverride struct{ file, pin string }
 
 // sccPinValue is a literal immutable SCC_ENGINE_PIN value as a Containerfile
 // ARG, a --build-arg, a make or shell variable, or a YAML/JSON key sets it,
-// on the same line or the next one (a YAML block scalar such as ">-").
+// on the same line or the next one (a YAML block scalar with optional
+// chomping and indentation indicators in either order, such as ">-" or ">2-").
 // Placeholders such as <resolved engine.pin> and variable references are
 // not literals.
-var sccPinValue = regexp.MustCompile(`SCC_ENGINE_PIN["']?\s*(?:[?:]?=|:)\s*(?:[|>][-+]?[0-9]?\s*)?["']?([0-9a-f]{40}|v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?)\b`)
+var sccPinValue = regexp.MustCompile(`SCC_ENGINE_PIN["']?\s*(?:[?:]?=|:)\s*(?:[|>][-+1-9]{0,2}\s*)?["']?([0-9a-f]{40}|v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?)\b`)
 
 // sccPinOverrides lists every literal SCC_ENGINE_PIN value in the
 // repository's text files, outside .git and dependency trees.
@@ -475,6 +476,7 @@ func TestSCCPinOverridesFindsBuildArgs(t *testing.T) {
 		"build.sh":          "SCC_ENGINE_PIN=\"v1.2.3\" make containers\n",
 		"vars.mk":           "SCC_ENGINE_PIN ?= " + other + "\n",
 		"block.yml":         "env:\n  SCC_ENGINE_PIN: >-\n    " + "v1.2.3\n",
+		"indent.yml":        "env:\n  SCC_ENGINE_PIN: >2-\n    " + "v3.4.5\n",
 		"literal.yml":       "env:\n  SCC_ENGINE_PIN: |\n    " + other + "\n",
 		"args.json":         `{"SCC_ENGINE_PIN": "` + "v2.0.0-rc.1\"}\n",
 		"README.md":         "--build-arg SCC_ENGINE_PIN=<resolved engine.pin>\nmake containers SCC_ENGINE_PIN=<pin>\n$(SCC_ENGINE_PIN:%=--build-arg SCC_ENGINE_PIN=%)\nSCC_ENGINE_PIN=main SCC_ENGINE_PIN=v1.0\n",
@@ -498,7 +500,7 @@ func TestSCCPinOverridesFindsBuildArgs(t *testing.T) {
 	for _, o := range overrides {
 		got[filepath.Base(o.file)] = o.pin
 	}
-	want := map[string]string{"block.yml": "v1.2.3", "literal.yml": other, "Makefile": other, "ci.yml": other, "build.sh": "v1.2.3", "vars.mk": other, "args.json": "v2.0.0-rc.1"}
+	want := map[string]string{"indent.yml": "v3.4.5", "block.yml": "v1.2.3", "literal.yml": other, "Makefile": other, "ci.yml": other, "build.sh": "v1.2.3", "vars.mk": other, "args.json": "v2.0.0-rc.1"}
 	if len(got) != len(want) || len(overrides) != len(want) {
 		t.Fatalf("overrides %v, want %v", overrides, want)
 	}
