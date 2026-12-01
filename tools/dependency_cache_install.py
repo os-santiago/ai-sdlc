@@ -91,17 +91,36 @@ COMMAND_WRAPPERS = {
     'nohup': frozenset(),
     'timeout': frozenset(('-s', '--signal', '-k', '--kill-after')),
     'stdbuf': frozenset(('-i', '--input', '-o', '--output', '-e', '--error')),
-    'xargs': frozenset(('-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '--max-lines', '-n', '--max-args',
-                        '-P', '--max-procs', '-s', '--max-chars', '--process-slot-var')),
 }
+# project.argumentInjectors: xargs adds arguments from its input.
+ARGUMENT_INJECTORS = frozenset(('xargs',))
+# project.shellValued: the shell's invocation options that take a value.
+SHELL_VALUED = frozenset(('-o', '+o', '-O', '+O', '--rcfile', '--init-file'))
 SHELL_RESERVED = frozenset(('!', '{', '}', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until'))
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\+?=')
 SHELL_C_FLAG = re.compile(r'-[A-Za-z]*c[A-Za-z]*')
-ENV_SPLIT_STRING = re.compile(r'-[A-Za-z]*S|--split-string(=|$)')
+ENV_SPLIT_STRING = re.compile(r'--split-string(=|$)')
 MAX_SHELL_DEPTH = 4
-UNREADABLE = ('verification.command or an analysis command runs a program the reactor-selection check cannot read '
-              '(%r: a shell expansion, a command substitution, env -S or shells nested more than %d deep). With a '
-              'dependencies cache, name the program literally, as separate arguments.')
+UNREADABLE = ('verification.command or an analysis command runs a program the Maven reactor-selection check cannot read '
+              '(%r: a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep). With a '
+              'dependencies cache, a program that might run Maven with a selection is refused: name the program '
+              'literally, with its arguments as separate words.')
+
+
+def wrapper_option(wrapper, word):
+    """project.wrapperOption: (valued, split) for one wrapper option word;
+    a short cluster is read letter by letter, and a letter that takes a value
+    takes the rest of the word, or the next word when it is the last."""
+    if word.startswith('--'):
+        if wrapper == 'env' and ENV_SPLIT_STRING.match(word):
+            return False, True
+        return word in COMMAND_WRAPPERS[wrapper], False
+    for i, letter in enumerate(word[1:], 1):
+        if wrapper == 'env' and letter == 'S':
+            return False, True
+        if '-' + letter in COMMAND_WRAPPERS[wrapper]:
+            return i == len(word) - 1, False
+    return False, False
 
 
 class Unreadable(ValueError):
@@ -117,7 +136,8 @@ def base(word):
 def shell_commands(script):
     """project.shellCommands: a shell script's commands as word lists.
     Unquoted whitespace separates words, unquoted operators end a command
-    (a backquote also stands as a command of its own),
+    (a backquote also stands as a command of its own, and a # that starts a
+    word starts a comment),
     single quotes keep everything, double quotes keep all but a backslash
     escape, a backslash elsewhere escapes the next character; quotes are
     removed and adjacent parts concatenate."""
@@ -154,6 +174,10 @@ def shell_commands(script):
                     in_word = True
         elif c in ' \t':
             end_word()
+        elif c == '#' and not in_word:
+            # A comment runs to the end of the line.
+            while i + 1 < len(script) and script[i + 1] != '\n':
+                i += 1
         elif c in ';&|()`\n\r':
             end_word()
             if current:
@@ -184,9 +208,13 @@ def argv_commands(argv, depth=0):
         return [argv]
     name = base(argv[program])
     if name in SHELL_PROGRAMS:
+        # Only the shell's invocation options can hold -c.
         flag = program + 1
         while flag < len(argv) and not SHELL_C_FLAG.fullmatch(argv[flag]):
-            flag += 1
+            word = argv[flag]
+            if word in ('--', '-') or not word.startswith(('-', '+')):
+                return [argv]
+            flag += 2 if word in SHELL_VALUED else 1
         at = flag + 1
         if at < len(argv) and argv[at] == '--':
             at += 1
@@ -213,7 +241,7 @@ def command_program(words):
     and the wrappers, with their options and a '--' that ends them, the
     values of those that take one and timeout's duration), or None, and the
     assignments before it. Raises Unreadable for a shell expansion ($ or a
-    backquote) as the program, or env -S."""
+    backquote) as the program, env -S, or xargs."""
     prefix, wrapper, valued = [], '', False
     for i, word in enumerate(words):
         if valued:
@@ -223,14 +251,14 @@ def command_program(words):
         elif not wrapper and not prefix and word in SHELL_RESERVED:
             continue
         elif wrapper and word.startswith('-'):
-            if wrapper == 'env' and ENV_SPLIT_STRING.match(word):
+            valued, split = wrapper_option(wrapper, word)
+            if split:
                 raise Unreadable(word)
-            valued = word in COMMAND_WRAPPERS.get(wrapper, ())
         elif wrapper == 'timeout':
             wrapper = 'timeout-duration'
         elif base(word) in COMMAND_WRAPPERS:
             wrapper = base(word)
-        elif '$' in word or '`' in word:
+        elif '$' in word or '`' in word or base(word) in ARGUMENT_INJECTORS:
             raise Unreadable(word)
         else:
             return i, prefix

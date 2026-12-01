@@ -76,12 +76,22 @@ func reactorSelectionError(option string) error {
 	return fmt.Errorf("%w (found %q)", ErrReactorSelection, option)
 }
 
-// unreadableCommandError names a program the check cannot read. With a
-// dependency cache the check fails closed on it: the program might be Maven.
-func unreadableCommandError(word string) error {
-	return fmt.Errorf("%w (found %q: a program this check cannot read, such as a shell expansion, env -S or shells nested more than %d deep; "+
-		"name the program literally, as separate arguments)", ErrReactorSelection, word, maxShellDepth)
+// unreadableCommand names a program the check cannot read. With a dependency
+// cache the check fails closed on it: the program might be Maven, or be given
+// a selection. It is an ErrReactorSelection (so callers pass it through), but
+// its message does not claim a selection was found.
+type unreadableCommand struct{ word string }
+
+func (e unreadableCommand) Error() string {
+	return fmt.Sprintf("%v: verification.command or an analysis command runs a program the Maven reactor-selection check cannot read "+
+		"(found %q: a shell expansion, a command substitution, env -S, xargs or shells nested more than %d deep), "+
+		"and with verification.dependencies a program that might run Maven with -pl/--projects or -rf/--resume-from is refused; "+
+		"name the program literally, with its arguments as separate words", ErrManifest, e.word, maxShellDepth)
 }
+
+func (e unreadableCommand) Unwrap() error { return ErrReactorSelection }
+
+func unreadableCommandError(word string) error { return unreadableCommand{word} }
 
 // selectsReactorProjects returns the first reactor selection the verification
 // or analysis commands give Maven, or "": an option among the words after a
@@ -166,17 +176,45 @@ var (
 		"nohup":   {},
 		"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
 		"stdbuf":  {"-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true},
-		"xargs": {"-a": true, "--arg-file": true, "-d": true, "--delimiter": true, "-E": true, "-I": true, "-L": true, "--max-lines": true,
-			"-n": true, "--max-args": true, "-P": true, "--max-procs": true, "-s": true, "--max-chars": true, "--process-slot-var": true},
 	}
+	// Programs that add arguments the check cannot read: xargs appends its
+	// input to the command, or substitutes it (-I) anywhere, the program
+	// included.
+	argumentInjectors = map[string]bool{"xargs": true}
+	// The shell's own invocation options that take a value.
+	shellValued   = map[string]bool{"-o": true, "+o": true, "-O": true, "+O": true, "--rcfile": true, "--init-file": true}
 	shellReserved = map[string]bool{"!": true, "{": true, "}": true, "if": true, "then": true, "elif": true, "else": true, "fi": true,
 		"do": true, "done": true, "while": true, "until": true}
 	assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
 	shellCFlag = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
-	// env -S/--split-string splits a string into the program and its
-	// arguments itself.
-	envSplitString = regexp.MustCompile(`^(-[A-Za-z]*S|--split-string(=|$))`)
+	// env --split-string splits a string into the program and its arguments
+	// itself (as -S does, also in a cluster: see wrapperOption).
+	envSplitString = regexp.MustCompile(`^--split-string(=|$)`)
 )
+
+// wrapperOption reads one option word of a wrapper: whether the next word is
+// its value, and whether it is env's -S/--split-string. A short cluster
+// (-iu X, -uSHELL, -n10) is read letter by letter, as getopt does: a letter
+// that takes a value takes the rest of the word, or the next word when it
+// is the last letter.
+func wrapperOption(wrapper, word string) (valued, split bool) {
+	if strings.HasPrefix(word, "--") {
+		if wrapper == "env" && envSplitString.MatchString(word) {
+			return false, true
+		}
+		return commandWrappers[wrapper][word], false
+	}
+	for i := 1; i < len(word); i++ {
+		letter := word[i]
+		if wrapper == "env" && letter == 'S' {
+			return false, true
+		}
+		if commandWrappers[wrapper]["-"+string(letter)] {
+			return i == len(word)-1, false
+		}
+	}
+	return false, false
+}
 
 // maxShellDepth bounds nested shell and eval scripts. A deeper one is
 // unreadable.
@@ -185,14 +223,15 @@ const maxShellDepth = 4
 // commandProgram returns the index of the program a command runs, or -1, and
 // the assignments before it. The program is the command's first word after
 // NAME=value assignments, the reserved words that may start a command, and
-// the wrappers (env, exec, command, time, nice, nohup, timeout, stdbuf and
-// xargs) with their options (and a "--" that ends them), the values of the
-// options that take one and timeout's duration. So a Maven name that is only
-// an argument (printf '%s' mvn -pl) does not count.
+// the wrappers (env, exec, command, time, nice, nohup, timeout and stdbuf)
+// with their options (and a "--" that ends them), the values of the options
+// that take one (wrapperOption) and timeout's duration. So a Maven name that
+// is only an argument (printf '%s' mvn -pl) does not count.
 //
 // unreadable is set instead, to the word, when the program is a shell
-// expansion (it contains $ or a backquote: "$MVN" test) or env -S splits it
-// from a string: the check cannot tell whether that program is Maven.
+// expansion (it contains $ or a backquote: "$MVN" test), env -S splits it
+// from a string, or xargs adds arguments from its input: the check cannot
+// tell whether that program is Maven or what it is given.
 func commandProgram(words []string) (int, []string, string) {
 	var prefix []string
 	wrapper, valued := "", false
@@ -204,15 +243,15 @@ func commandProgram(words []string) (int, []string, string) {
 			prefix = append(prefix, word)
 		case wrapper == "" && len(prefix) == 0 && shellReserved[word]:
 		case wrapper != "" && strings.HasPrefix(word, "-"):
-			if wrapper == "env" && envSplitString.MatchString(word) {
+			var split bool
+			if valued, split = wrapperOption(wrapper, word); split {
 				return -1, nil, word
 			}
-			valued = commandWrappers[wrapper][word]
 		case wrapper == "timeout":
 			wrapper = "timeout-duration"
 		case commandWrappers[path.Base(word)] != nil:
 			wrapper = path.Base(word)
-		case strings.ContainsAny(word, "$`"):
+		case strings.ContainsAny(word, "$`") || argumentInjectors[path.Base(word)]:
 			return -1, nil, word
 		default:
 			return i, prefix, ""
@@ -224,7 +263,8 @@ func commandProgram(words []string) (int, []string, string) {
 // argvCommands splits an argv into the commands it runs, at most
 // maxShellDepth scripts deep. Its words are taken as they are, except the
 // script a shell runs (sh -c '<script>', also with combined flags such as
-// -ec, and after a "--") or eval runs (its arguments joined by spaces):
+// -ec, and after a "--"; -c counts only among the shell's own invocation
+// options, not after a script file) or eval runs (its arguments joined by spaces):
 // shellCommands splits it, and each of its commands is split again, so a
 // nested sh -c or eval is read too. A shell's arguments after the script
 // start another command. unreadable names the first program that cannot be
@@ -241,9 +281,18 @@ func argvCommands(argv []string, depth int) (commands [][]string, unreadable str
 	script := ""
 	switch name := path.Base(argv[program]); {
 	case shellPrograms[name]:
+		// Only the shell's invocation options can hold -c: they end at "--",
+		// "-" or the first other word (a script file, whose arguments are
+		// its own).
 		flag := program + 1
-		for flag < len(argv) && !shellCFlag.MatchString(argv[flag]) {
-			flag++
+		for ; flag < len(argv) && !shellCFlag.MatchString(argv[flag]); flag++ {
+			word := argv[flag]
+			if word == "--" || word == "-" || !(strings.HasPrefix(word, "-") || strings.HasPrefix(word, "+")) {
+				return [][]string{argv}, ""
+			}
+			if shellValued[word] {
+				flag++
+			}
 		}
 		at := flag + 1
 		if at < len(argv) && argv[at] == "--" {
@@ -282,7 +331,8 @@ func argvCommands(argv []string, depth int) (commands [][]string, unreadable str
 // shellCommands splits a shell script into its commands' words, as the shell
 // does for these purposes: unquoted whitespace separates words, unquoted
 // operators (; & | ( ) and newline) end a command, an unquoted backquote ends
-// one and stands as a command of its own, single quotes keep everything,
+// one and stands as a command of its own, a # that starts a word starts a
+// comment to the end of the line, single quotes keep everything,
 // double quotes keep everything but a backslash escape, and a backslash
 // outside single quotes escapes the next character. Quotes are removed and
 // adjacent parts concatenate (--pro'jects'=a is --projects=a).
@@ -336,6 +386,11 @@ func shellCommands(script string) [][]string {
 			}
 		case c == ' ' || c == '\t':
 			endWord()
+		case c == '#' && !inWord:
+			// A comment runs to the end of the line.
+			for i+1 < len(script) && script[i+1] != '\n' {
+				i++
+			}
 		case c == '`':
 			// A command substitution: its output may be the program, which
 			// the check cannot read, so it stands as a command of its own

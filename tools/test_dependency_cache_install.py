@@ -185,9 +185,12 @@ class DependencyKeyTests(unittest.TestCase):
             'exec name': ['sh', '-c', 'exec -a maven mvn -o -pl a test'],
             'stdbuf value': ['stdbuf', '-o', 'L', 'mvn', '-o', '-pl', 'a', 'test'],
             'stdbuf attached': ['stdbuf', '-oL', 'mvn', '-o', '-pl', 'a', 'test'],
-            'xargs': ['sh', '-c', "printf 'a\\nb' | xargs -I {} mvn -o -pl {} test"],
-            'xargs argv': ['xargs', '-n', '1', 'mvn', '-o', '-pl'],
-            'xargs into shell': ['xargs', '-I', '{}', 'sh', '-c', 'mvn -o -pl {} test'],
+            'env cluster value': ['env', '-iu', 'SHELL', 'mvn', '-o', '-pl', 'a', 'test'],
+            'env attached value': ['env', '-uSHELL', 'mvn', '-o', '-pl', 'a', 'test'],
+            'nice attached': ['nice', '-n10', 'mvn', '-o', '-pl', 'a', 'test'],
+            'comment after': ['sh', '-c', 'mvn -o -pl a test # per module'],
+            'hash inside a word': ['sh', '-c', 'echo a#b; mvn -o -pl a test'],
+            'options before -c': ['bash', '--norc', '-c', 'mvn -o -pl a test'],
             'export MAVEN_ARGS': ['sh', '-c', "export MAVEN_ARGS='-pl a'; mvn -o test"],
             'assign MAVEN_ARGS': ['sh', '-c', "MAVEN_ARGS='-rf :a'; export MAVEN_ARGS; mvn -o test"],
             'append MAVEN_ARGS': ['sh', '-c', "MAVEN_ARGS+=' --projects=a'; mvn -o test"],
@@ -224,6 +227,13 @@ class DependencyKeyTests(unittest.TestCase):
             'unreadable, no maven': (['sh', '-c', '$RUN_TESTS'], '$RUN_TESTS'),
             'unreadable in eval': (['sh', '-c', "eval '$M test'"], '$M'),
             'unreadable after args': (['sh', '-c', 'mvn -o test', 'sh', '-c', '$M'], '$M'),
+            'xargs appends': (['sh', '-c', 'echo -pl a | xargs mvn -o test'], 'xargs'),
+            'xargs substitutes': (['sh', '-c', "printf '%s\\n' -pl | xargs -I OPT mvn -o OPT a test"], 'xargs'),
+            'xargs argv': (['xargs', '-n', '1', 'mvn', '-o', '-pl'], 'xargs'),
+            'xargs into shell': (['xargs', '-I', '{}', 'sh', '-c', 'mvn -o -pl {} test'], 'xargs'),
+            'xargs other tool': (['xargs', '-n', '1', 'echo', '-pl'], 'xargs'),
+            'wrapped xargs': (['nice', 'xargs', 'mvn'], 'xargs'),
+            'env split in cluster': (['env', '-iS', 'mvn -o -pl a'], '-iS'),
         }
         for name, (command, found) in unreadable.items():
             manifest = copy.deepcopy(MANIFEST)
@@ -231,6 +241,7 @@ class DependencyKeyTests(unittest.TestCase):
             with self.assertRaises(deps.Unreadable, msg=name) as caught:
                 deps.dependencies(manifest)
             self.assertIn('(%r: ' % found, str(caught.exception), name)
+            self.assertNotIn('selects Maven reactor projects', str(caught.exception), name)
         shallow = 'mvn -o -f a/pom.xml test'
         for _ in range(deps.MAX_SHELL_DEPTH - 1):
             shallow = 'sh -c ' + json.dumps(shallow)
@@ -261,7 +272,13 @@ class DependencyKeyTests(unittest.TestCase):
             'expansion argument': ['sh', '-c', 'echo "$HOME" && mvn -o -f "$PWD/a/pom.xml" test'],
             'substituted value': ['sh', '-c', 'd=$(date +%s); mvn -o test'],
             'quoted substitute': ['sh', '-c', 'echo "`date`"; mvn -o test'],
-            'xargs other tool': ['xargs', '-n', '1', 'echo', '-pl'],
+            'env attached value': ['env', '-uSHELL', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
+            'env cluster value': ['env', '-iu', 'SHELL', 'mvn', '-o', '-f', 'a/pom.xml', 'test'],
+            'comment backquote': ['sh', '-c', 'mvn -o -f a/pom.xml test # uses `date`'],
+            'comment selection': ['sh', '-c', 'mvn -o -f a/pom.xml test # not -pl a'],
+            'script file args': ['bash', '--', 'run-tests.sh', '-c', 'mvn -o -pl a test'],
+            'script file -c': ['bash', 'run-tests.sh', '-c', 'mvn -o -pl a test'],
+            'valued shell opt': ['bash', '-o', '-c', 'run-tests.sh'],
             'selection as value': ['timeout', '-s', '-pl', '600', 'mvn', '-o', 'test'],
             'plain shell': ['sh', '-e', 'run-tests.sh'],
         }
@@ -272,6 +289,10 @@ class DependencyKeyTests(unittest.TestCase):
                 deps.dependencies(manifest)
             except ValueError as e:
                 self.fail('%s: %s' % (name, e))
+        # project.TestShellCommandsSkipComments
+        self.assertEqual(deps.shell_commands('# uses `date`\nmvn -o -pl a test # x; mvn -o -pl b\necho a#b'),
+                         [['mvn', '-o', '-pl', 'a', 'test'], ['echo', 'a#b']])
+        self.assertEqual(deps.shell_commands('echo \'#\' "#" \\# x'), [['echo', '#', '#', '#', 'x']])
 
     def test_a_selection_in_the_revision_maven_config_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:

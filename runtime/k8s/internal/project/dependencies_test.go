@@ -351,9 +351,12 @@ func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
 		"exec name":          {"sh", "-c", "exec -a maven mvn -o -pl a test"},
 		"stdbuf value":       {"stdbuf", "-o", "L", "mvn", "-o", "-pl", "a", "test"},
 		"stdbuf attached":    {"stdbuf", "-oL", "mvn", "-o", "-pl", "a", "test"},
-		"xargs":              {"sh", "-c", "printf 'a\\nb' | xargs -I {} mvn -o -pl {} test"},
-		"xargs argv":         {"xargs", "-n", "1", "mvn", "-o", "-pl"},
-		"xargs into shell":   {"xargs", "-I", "{}", "sh", "-c", "mvn -o -pl {} test"},
+		"env cluster value":  {"env", "-iu", "SHELL", "mvn", "-o", "-pl", "a", "test"},
+		"env attached value": {"env", "-uSHELL", "mvn", "-o", "-pl", "a", "test"},
+		"nice attached":      {"nice", "-n10", "mvn", "-o", "-pl", "a", "test"},
+		"comment after":      {"sh", "-c", "mvn -o -pl a test # per module"},
+		"hash inside a word": {"sh", "-c", "echo a#b; mvn -o -pl a test"},
+		"options before -c":  {"bash", "--norc", "-c", "mvn -o -pl a test"},
 		"export MAVEN_ARGS":  {"sh", "-c", "export MAVEN_ARGS='-pl a'; mvn -o test"},
 		"assign MAVEN_ARGS":  {"sh", "-c", "MAVEN_ARGS='-rf :a'; export MAVEN_ARGS; mvn -o test"},
 		"append MAVEN_ARGS":  {"sh", "-c", "MAVEN_ARGS+=' --projects=a'; mvn -o test"},
@@ -369,7 +372,7 @@ func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
 		m := withDependencies()
 		m.Verification.Command = command
 		err := m.Validate()
-		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || strings.Contains(err.Error(), "a program this check cannot read") {
+		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || strings.Contains(err.Error(), "check cannot read") {
 			t.Fatalf("%s: got %v", name, err)
 		}
 		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
@@ -403,11 +406,19 @@ func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
 		"unreadable, no maven":  {[]string{"sh", "-c", "$RUN_TESTS"}, "$RUN_TESTS"},
 		"unreadable in eval":    {[]string{"sh", "-c", "eval '$M test'"}, "$M"},
 		"unreadable after args": {[]string{"sh", "-c", "mvn -o test", "sh", "-c", "$M"}, "$M"},
+		"xargs appends":         {[]string{"sh", "-c", "echo -pl a | xargs mvn -o test"}, "xargs"},
+		"xargs substitutes":     {[]string{"sh", "-c", "printf '%s\\n' -pl | xargs -I OPT mvn -o OPT a test"}, "xargs"},
+		"xargs argv":            {[]string{"xargs", "-n", "1", "mvn", "-o", "-pl"}, "xargs"},
+		"xargs into shell":      {[]string{"xargs", "-I", "{}", "sh", "-c", "mvn -o -pl {} test"}, "xargs"},
+		"xargs other tool":      {[]string{"xargs", "-n", "1", "echo", "-pl"}, "xargs"},
+		"wrapped xargs":         {[]string{"nice", "xargs", "mvn"}, "xargs"},
+		"env split in cluster":  {[]string{"env", "-iS", "mvn -o -pl a"}, "-iS"},
 	} {
 		m := withDependencies()
 		m.Verification.Command = c.command
 		err := m.Validate()
-		if !errors.Is(err, ErrReactorSelection) || !strings.Contains(err.Error(), fmt.Sprintf("(found %q: a program this check cannot read", c.found)) {
+		if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || !strings.Contains(err.Error(), fmt.Sprintf("(found %q: ", c.found)) ||
+			!strings.Contains(err.Error(), "check cannot read") || strings.Contains(err.Error(), "selects Maven reactor projects") {
 			t.Fatalf("%s: got %v", name, err)
 		}
 		if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrReactorSelection) {
@@ -429,7 +440,7 @@ func TestReactorSelectionInRemainingShellFormsIsRefused(t *testing.T) {
 		t.Fatal("nesting within the bound:", err)
 	}
 	m.Verification.Command = []string{"sh", "-c", strings.Replace(shallow, "-f a/pom.xml", "-pl a", 1)}
-	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), "a program this check cannot read") {
+	if err := m.Validate(); !errors.Is(err, ErrReactorSelection) || strings.Contains(err.Error(), "check cannot read") {
 		t.Fatal("a selection within the bound:", err)
 	}
 	// Analysis commands are read the same way.
@@ -459,7 +470,13 @@ func TestReadableShellFormsWithACacheAreAccepted(t *testing.T) {
 		"expansion argument": {"sh", "-c", `echo "$HOME" && mvn -o -f "$PWD/a/pom.xml" test`},
 		"substituted value":  {"sh", "-c", "d=$(date +%s); mvn -o test"},
 		"quoted substitute":  {"sh", "-c", "echo \"`date`\"; mvn -o test"},
-		"xargs other tool":   {"xargs", "-n", "1", "echo", "-pl"},
+		"env attached value": {"env", "-uSHELL", "mvn", "-o", "-f", "a/pom.xml", "test"},
+		"env cluster value":  {"env", "-iu", "SHELL", "mvn", "-o", "-f", "a/pom.xml", "test"},
+		"comment backquote":  {"sh", "-c", "mvn -o -f a/pom.xml test # uses `date`"},
+		"comment selection":  {"sh", "-c", "mvn -o -f a/pom.xml test # not -pl a"},
+		"script file args":   {"bash", "--", "run-tests.sh", "-c", "mvn -o -pl a test"},
+		"script file -c":     {"bash", "run-tests.sh", "-c", "mvn -o -pl a test"},
+		"valued shell opt":   {"bash", "-o", "-c", "run-tests.sh"},
 		"selection as value": {"timeout", "-s", "-pl", "600", "mvn", "-o", "test"},
 		"plain shell":        {"sh", "-e", "run-tests.sh"},
 	} {
@@ -468,5 +485,17 @@ func TestReadableShellFormsWithACacheAreAccepted(t *testing.T) {
 		if err := m.Validate(); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+}
+
+// A comment runs to the end of its line, and only a # that starts a word
+// opens one.
+func TestShellCommandsSkipComments(t *testing.T) {
+	got := shellCommands("# uses `date`\nmvn -o -pl a test # x; mvn -o -pl b\necho a#b")
+	if fmt.Sprint(got) != "[[mvn -o -pl a test] [echo a#b]]" {
+		t.Fatal(got)
+	}
+	if got := shellCommands(`echo '#' "#" \# x`); fmt.Sprint(got) != "[[echo # # # x]]" {
+		t.Fatal("a quoted or escaped # is a word:", got)
 	}
 }

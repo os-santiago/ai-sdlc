@@ -156,18 +156,23 @@ verifier settings and rendered pods.
   `NAME=value` assignments, the shell reserved words that may start a
   command (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`
   and so on), and the wrappers `env`, `exec`, `command`, `time`, `nice`,
-  `nohup`, `timeout`, `stdbuf` and `xargs`, with their options and the values
-  of the options that take one (`nice -n 10`, `timeout -s KILL 600`,
-  `env -u X`, `xargs -I {}`). When that program is a Maven launcher (`mvn`,
+  `nohup`, `timeout` and `stdbuf`, with their options and the values of the
+  options that take one (`nice -n 10`, `timeout -s KILL 600`, `env -u X`,
+  and in a short cluster such as `env -iu X` or `-uX`, as `getopt` reads
+  them). When that program is a Maven launcher (`mvn`,
   `mvnw`, `mvnd`), its arguments are checked. When any command runs Maven,
   every `MAVEN_ARGS=...` (or `+=`) word is checked too, wherever it is
   (`env MAVEN_ARGS=... mvn`, `export MAVEN_ARGS=...; mvn`), and so is the
   manifest's `MAVEN_ARGS`. Direct arguments are taken as they are. The
   script a shell runs (`sh -c`, also `bash -ec` or `bash -c -- '...'`) or
   `eval` runs is split into commands at unquoted, unescaped separators (`;`,
-  `&`, `|`, `(`, `)`, a newline), and its quotes and escapes are handled the
-  way the shell handles them. Each of its commands is read again, so a
-  nested `sh -c` or `eval` is read too, up to 4 scripts deep. So:
+  `&`, `|`, `(`, `)`, a newline), a `#` that starts a word starts a comment
+  to the end of the line, and its quotes and escapes are handled the way the
+  shell handles them. A shell's `-c` counts only among its own invocation
+  options (`bash -o pipefail -c '...'`), not after a script file
+  (`bash run.sh -c x` passes `-c` to the script). Each command of the script
+  is read again, so a nested `sh -c` or `eval` is read too, up to 4 scripts
+  deep. So:
   - accepted: `sh -c "rm -rf target && mvn -o -f a/pom.xml test"`,
     `sh -c "for m in a b; do mvn -o -f $m/pom.xml test || exit 1; done"`,
     `printf '%s' mvn -pl`;
@@ -179,8 +184,11 @@ verifier settings and rendered pods.
   **A program the check cannot read is refused.** With `dependencies`, a
   command whose program is a shell expansion (`$MVN test`,
   `"${MVN:-mvn}" test`, `$(command -v mvn) test`), any unquoted backquote
-  command substitution, `env -S`/`--split-string`, or shells nested more
-  than 4 deep is refused, because it might run Maven with a selection. Name
+  command substitution, `env -S`/`--split-string`, `xargs` (it appends its
+  input to the command, or substitutes it anywhere with `-I`), or shells
+  nested more than 4 deep is refused, because it might run Maven with a
+  selection. The refusal names the word and does not claim a selection was
+  found. Name
   the program literally and give its arguments as separate words. A
   variable used as an argument (`-f "$m/pom.xml"`, `exit $v`) is fine.
 
