@@ -479,6 +479,15 @@ only. The tool surface is therefore decided at the mailbox:
   The guarantee holds for the SCC revision the worker pins
   (`SCC_ENGINE_PIN` in its Containerfile); a new SCC
   revision that reads tool calls from another place must be mirrored here.
+  A worker built with another `--build-arg SCC_ENGINE_PIN` is outside it:
+  `make containers` warns about such a pin, and
+  `TestCheckResponseToolsMirrorsThePinnedSCC` fails on a literal pin
+  committed in the repository's text files (outside `.git`, `vendor` and
+  `node_modules`, and up to 4 MiB each) that differs from the mirrored
+  revision, in the forms it recognizes: a Containerfile `ARG`, a
+  `--build-arg`, a make or shell assignment, or a YAML/JSON key with the
+  value on the same line or after a YAML block scalar indicator. A pin
+  assembled at build time (from another variable or file) is not seen.
   The model's output, tool names included, is never logged.
 - Without a toolchain SCC also denies every command
   (`permissions.denyCommands: ["*"]`), and SCC's `autoApprove` lists the
