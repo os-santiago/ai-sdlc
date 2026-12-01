@@ -89,12 +89,14 @@ case "$uri" in
 esac
 scheme="${uri%%://*}"
 rest="${uri#*://}"
-authority="${rest%%/*}"
+# The authority ends at the first "/", "?" or "#" (RFC 3986). An "@" after it
+# means the user name or password holds one of those characters raw, or the
+# path or query holds a raw "@": either way the split could send the password
+# to the wrong host or leave it in the URL. Refuse instead.
+authority="${rest%%[/?#]*}"
 path="${rest#"$authority"}"
-# An "@" after the authority means the user name or password holds a raw "/":
-# the split would leave the password in the URL. Refuse instead.
 case "$path" in
-  *@*) fail "DATABASE_URL has a raw '/' in its user name or password; percent-encode it as %2F" ;;
+  *@*) fail "DATABASE_URL has a raw '/', '?' or '#' in its user name or password, or a raw '@' after its host; percent-encode them as %2F, %3F, %23 and %40" ;;
 esac
 case "$authority" in
   *@*)
@@ -116,10 +118,17 @@ case "$userinfo" in
     encoded=""
     ;;
 esac
-[ -n "$hostport" ] || fail "DATABASE_URL has no host"
-case "$hostport" in
-  [/?#]*) fail "DATABASE_URL has no host" ;;
+# The password may hold a raw "@": the user information ends at the last
+# one. The user name may not: it goes to libpq as written, and libpq ends the
+# user name at its first "@" and reads the rest as hosts, so the password
+# would be sent to a host taken from the user name.
+case "$user" in
+  *@*) fail "DATABASE_URL has a raw '@' in its user name; percent-encode it as %40" ;;
 esac
+# The authority was cut at the first "/", "?" or "#", so only an empty host
+# remains to refuse. A comma-separated host list passes, as libpq and the
+# components read it: the password goes to each host libpq tries.
+[ -n "$hostport" ] || fail "DATABASE_URL has no host"
 
 # Host, port and database, then the query. libpq decodes parameter names, so
 # a name is decoded before it is checked, and only allowlisted, non-secret
@@ -178,11 +187,29 @@ archive_complete() {
 # past its deadline plus a margin was left by a killed run. A lock without a
 # readable deadline (written by an older script, or a run killed right after
 # mkdir) is reclaimed only after a conservative day.
+#
+# Reclaiming is serialised with flock(1) on a separate file, held only while
+# the lock is checked and replaced: two runs that find the same stale lock
+# cannot both remove it, and the loser cannot remove the winner's new lock.
+# A run that cannot take the reclaim lock (another run is reclaiming, or the
+# storage refuses flock) fails without touching the volume lock. The reclaim
+# file is opened for writing when this run may write it (NFS emulates flock
+# with POSIX locks, which need a writable descriptor for an exclusive lock),
+# and read-only otherwise, so a run with another UID in the volume's group
+# can still reclaim on local storage.
 lock="$dir/.ai-sdlc-backup.lock"
 margin=300
 legacy=86400
 now="$(date +%s)"
 if ! mkdir "$lock" 2> /dev/null; then
+  reclaim="$dir/.ai-sdlc-backup.reclaim"
+  if [ ! -e "$reclaim" ] || [ -w "$reclaim" ]; then
+    exec 9>> "$reclaim"
+  else
+    [ -r "$reclaim" ] || fail "cannot open the lock reclaim file"
+    exec 9< "$reclaim"
+  fi
+  flock -n 9 || fail "another backup or restore holds the volume lock"
   deadline="$(cat "$lock/deadline" 2> /dev/null || true)"
   case "$deadline" in
     '' | *[!0-9]*)
@@ -197,6 +224,7 @@ if ! mkdir "$lock" 2> /dev/null; then
   else
     fail "another backup or restore holds the volume lock"
   fi
+  exec 9>&-
 fi
 trap 'rm -rf -- "$lock"' EXIT
 trap 'exit 129' HUP
@@ -210,7 +238,17 @@ if [ "$mode" = restore ]; then
   # one transaction. Refuse while any runtime component is still connected.
   [ -f "$dir/$RESTORE_FILE" ] || fail "$RESTORE_FILE is not on the backup volume"
   if [ -f "$dir/$RESTORE_FILE.sha256" ]; then
-    (cd "$dir" && sha256sum -c "$RESTORE_FILE.sha256" > /dev/null) || fail "$RESTORE_FILE does not match its checksum"
+    # Compare the file's own hash with the sidecar's first field. The file
+    # name in the sidecar is ignored: sha256sum -c would check that file.
+    expected=""
+    read -r expected _ < "$dir/$RESTORE_FILE.sha256" || true
+    expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+    case "$expected" in
+      *[!0-9a-f]* | '') fail "$RESTORE_FILE.sha256 is not a SHA-256 checksum file" ;;
+    esac
+    [ "${#expected}" -eq 64 ] || fail "$RESTORE_FILE.sha256 is not a SHA-256 checksum file"
+    actual="$(sha256sum < "$dir/$RESTORE_FILE")" || fail "cannot read $RESTORE_FILE"
+    [ "${actual%% *}" = "$expected" ] || fail "$RESTORE_FILE does not match its checksum"
   fi
   archive_complete "$dir/$RESTORE_FILE" || fail "$RESTORE_FILE is incomplete or unreadable"
   sessions="$(psql --no-password --no-psqlrc --tuples-only --no-align --dbname="$conninfo" \

@@ -42,7 +42,17 @@ Each run is safe to interrupt:
    Job's `backup.activeDeadlineSeconds`. No run outlives its deadline, so a
    lock five minutes past it was left by a killed run, and the next run
    removes it. A lock without a readable deadline is removed only when it is
-   a day old.
+   a day old. Runs that find a lock to remove take turns: each takes an
+   exclusive `flock` on `.ai-sdlc-backup.reclaim` first, so only one of them
+   can remove it and take the volume, and none removes another run's new
+   lock. A run that cannot take that `flock` fails and touches nothing. On
+   storage that refuses `flock`, a lock left by a killed run is never
+   removed by a run; remove it by hand (see
+   [A lock left by a killed run](#a-lock-left-by-a-killed-run)). On storage
+   that enforces `flock` only within one node, such as NFS mounted with
+   `local_lock` or `nolock`, two runs on different nodes can both take it
+   and both remove the same stale lock; keep the backup volume
+   `ReadWriteOnce` there.
 2. It removes temporary files a killed run left behind, then writes the dump
    to a new hidden temporary file.
 3. It reads the whole new file with `pg_restore --file=/dev/null`. This
@@ -99,12 +109,37 @@ Other settings, with their defaults:
 | `backup.image` | `postgres.local.image` | The `pg_dump` image. It must be pinned by digest. |
 | `backup.startingDeadlineSeconds` | `600` | A run that cannot start this long after its schedule is skipped. |
 | `backup.backoffLimit` | `1` | Retries of a failed run. |
-| `backup.activeDeadlineSeconds` | `3600` | Deadline of one run, retries included. The run records it in the volume lock. |
+| `backup.activeDeadlineSeconds` | `3600` | Deadline of one run, retries included. The chart passes it to the script as `BACKUP_LOCK_STALE_SECONDS`, and the run records it in the volume lock. |
 | `backup.resources` | 50m/64Mi requested, 1 CPU/512Mi limit | Container resources. |
 
 The CronJob uses `concurrencyPolicy: Forbid`, so it never starts a scheduled
 run while one is active. `Forbid` does not cover a Job you create by hand
 from the CronJob; the volume lock does.
+
+### A lock left by a killed run
+
+A run that is killed without running its exit handler leaves its lock: for
+example a pod that was evicted, OOM-killed, or lost with its node. The Job's
+retry (`backup.backoffLimit`), the next scheduled runs and a restore all fail
+with `another backup or restore holds the volume lock` until that pod's
+deadline plus 300 seconds: at most `backup.activeDeadlineSeconds` + 300
+seconds after it started. After that, the next run removes the lock and
+proceeds.
+
+To recover sooner, first pause the schedule, so that no new run can take
+the lock while you remove it, and create no Job by hand until you are done.
+Then make sure no backup or restore pod is still running:
+
+```bash
+kubectl -n ai-sdlc-runtime patch cronjob ai-sdlc-backup -p '{"spec":{"suspend":true}}'
+kubectl -n ai-sdlc-runtime get pods -l app.kubernetes.io/component=backup
+```
+
+When that lists no running pod, create the inspect pod below without
+`readOnly` (in both places), run
+`kubectl -n ai-sdlc-runtime exec ai-sdlc-backup-inspect -- rm -rf /backup/.ai-sdlc-backup.lock`,
+delete the pod, and resume the schedule with `"suspend":false` (unless it was
+paused before you started).
 
 Size the volume for `retention` dumps plus one. A custom-format dump is
 compressed and is usually much smaller than the database.
@@ -141,9 +176,17 @@ The script splits it as follows:
 - The password is percent-decoded (RFC 3986), so any character works when
   encoded: `/` as `%2F`, `@` as `%40`, `:` as `%3A`, `%` as `%25`, `?` as
   `%3F`, `#` as `%23`, a space as `%20`. Encoding is always safe.
-- Raw `@`, `:`, `?` and `#` in the password also work.
-- A raw `/` in the user name or password is refused. It would end the host
-  part early and leave the password in the URL.
+- Raw `@` and `:` in the password also work.
+- A raw `/`, `?` or `#` in the user name or password is refused. Each ends
+  the host part (RFC 3986), so the password could land in the URL or be sent
+  to the wrong host. Encode them.
+- A raw `@` after the host, for example in a parameter value such as
+  `application_name=a@b`, is refused for the same reason. Encode it as `%40`.
+- A raw `@` in the user name is refused. libpq ends the user name at its
+  first `@` and reads the rest as hosts, so the password would go to a host
+  taken from the user name. Write `@` in a user name as `%40`.
+- A comma-separated host list (`h1:5432,h2:5432`) passes, as for libpq and
+  the components. The password goes to each host libpq tries.
 - An invalid escape (such as `%2` or `%zz`) and an encoded NUL (`%00`) are
   refused.
 - Query parameters pass only from an allowlist of non-secret ones:
@@ -156,7 +199,7 @@ The script splits it as follows:
   URL's user part instead.
 - The user name, host, port, database and allowlisted parameter values go
   to the PostgreSQL tools as written. Encode reserved characters in the
-  user name.
+  user name (`@` as `%40`, `:` as `%3A`, `/` as `%2F`).
 
 A refusal names the problem but never prints any part of the URL. The
 installer's and CloudNativePG's generated passwords need no encoding.
@@ -304,14 +347,25 @@ into a newer installation's schema, or into an older chart, is not supported.
 3. **Put the file on the backup volume.** Skip this step if the new
    installation uses the old backup claim (`backup.storage.existingClaim`).
    Otherwise create the inspect pod above without `readOnly` (in both places)
-   and copy the file and its checksum in. Keep their names:
+   and copy the file and its checksum in. Keep their names. Check the copy
+   before you delete the pod:
 
    ```bash
    file=ai-sdlc-20261125T021700Z.dump
-   kubectl -n ai-sdlc-runtime exec -i ai-sdlc-backup-inspect -- sh -c "cat > /backup/$file" < "$file"
-   kubectl -n ai-sdlc-runtime exec -i ai-sdlc-backup-inspect -- sh -c "cat > /backup/$file.sha256" < "$file.sha256"
-   kubectl -n ai-sdlc-runtime delete pod ai-sdlc-backup-inspect
+   kubectl -n ai-sdlc-runtime cp "$file" "ai-sdlc-backup-inspect:/backup/$file"
+   kubectl -n ai-sdlc-runtime cp "$file.sha256" "ai-sdlc-backup-inspect:/backup/$file.sha256"
+   if kubectl -n ai-sdlc-runtime exec ai-sdlc-backup-inspect -- sh -c "cd /backup && sha256sum -c $file.sha256"; then
+     kubectl -n ai-sdlc-runtime delete pod ai-sdlc-backup-inspect
+   else
+     echo "the copy does not match its checksum; copy it again" >&2
+   fi
    ```
+
+   `kubectl cp` needs `tar` in the pod; the PostgreSQL image has it. Do not
+   pipe the file into `kubectl exec -i ... -- sh -c "cat > ..."`: on a kind
+   cluster that cut a 320691-byte backup to 196608 bytes without an error.
+   If the check fails, the pod stays: repeat the two `kubectl cp` commands
+   and the check.
 
 4. **Restore.** Set `file` to the backup to restore and check it. Then create
    a Job from the CronJob with `BACKUP_MODE=restore` and `RESTORE_FILE`. The
@@ -335,28 +389,54 @@ into a newer installation's schema, or into an older chart, is not supported.
    Job fails without touching the database. With `BACKUP_MODE=backup` and a
    `RESTORE_FILE`, it also fails, and takes no backup.
 
-   The Job takes the volume lock, checks the file against its checksum when
-   one is present, reads the whole file with `pg_restore --file=/dev/null`,
+   The Job takes the volume lock. When `$file.sha256` is present, it
+   compares the file's SHA-256 with the first field of that file and ignores
+   the file name recorded there. It reads the whole file with
+   `pg_restore --file=/dev/null`,
    and checks that no component is connected. Then it runs
    `pg_restore --clean --if-exists --no-owner --single-transaction --exit-on-error`.
    On failure the transaction rolls back and the database keeps its previous
    contents.
 
+   The Job inherits the CronJob's `activeDeadlineSeconds` and the matching
+   `BACKUP_LOCK_STALE_SECONDS`. If a large restore needs more time and you
+   raise the Job's `activeDeadlineSeconds`, raise `BACKUP_LOCK_STALE_SECONDS`
+   to the same value: add `BACKUP_LOCK_STALE_SECONDS=<seconds>` to the
+   `kubectl set env` line. Otherwise the lock records the shorter deadline,
+   and a backup started after it plus 300 seconds would remove the lock
+   while the restore still runs.
+
+   Run this step and step 5 in the same shell: step 5 reads `$restored`,
+   which this step sets.
+
    Wait until the Job completes or fails. The Job fails by itself at
-   `backup.activeDeadlineSeconds`, so this loop ends:
+   `backup.activeDeadlineSeconds`, so this loop ends. A failed read is
+   retried; after six in a row (about a minute) the loop stops with
+   `restored: no` and asks you to check the Job, which may still be running.
+   It also stops if the Job does not exist:
 
    ```bash
    restored=no
-   while :; do
-     state="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore \
-       -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')"
-     case " $state " in
-       *" Complete "*) restored=yes; break ;;
-       *" Failed "*) break ;;
-     esac
-     sleep 10
-   done
-   kubectl -n ai-sdlc-runtime logs job/ai-sdlc-restore
+   if kubectl -n ai-sdlc-runtime get job ai-sdlc-restore > /dev/null; then
+     errors=0
+     while [ "$errors" -lt 6 ]; do
+       if state="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore \
+           -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')"; then
+         errors=0
+         case " $state " in
+           *" Complete "*) restored=yes; break ;;
+           *" Failed "*) break ;;
+         esac
+       else
+         errors=$((errors + 1))
+       fi
+       sleep 10
+     done
+     [ "$errors" -lt 6 ] || echo "cannot read the restore Job; check it before you go on" >&2
+     kubectl -n ai-sdlc-runtime logs job/ai-sdlc-restore
+   else
+     echo "the restore Job does not exist; check the create command above" >&2
+   fi
    echo "restored: $restored"
    ```
 
@@ -364,8 +444,9 @@ into a newer installation's schema, or into an older chart, is not supported.
    Read the log, fix the cause, delete the Job and repeat this step. Keep
    the components at zero until a restore completes.
 
-5. **Start the runtime.** Only after `restored: yes`: delete the Job, give
-   each Deployment back its recorded replica count, and resume the schedule:
+5. **Start the runtime.** In the shell of step 4, and only after
+   `restored: yes`: delete the Job, give each Deployment back its recorded
+   replica count from `replicas.txt` (step 2), and resume the schedule:
 
    ```bash
    if [ "$restored" = yes ]; then
@@ -379,6 +460,9 @@ into a newer installation's schema, or into an older chart, is not supported.
 
    Do not scale every Deployment to 1: that would start an intake the
    values pause.
+
+   The next backups count the restored file toward `backup.retention` like
+   any other, so they may prune it. Keep the copy you restored from.
 
 ### What restore does with roles and row-level security
 
@@ -411,8 +495,10 @@ The backup holds only the runtime database. It does not hold:
 - **Kubernetes objects.** Secrets, ConfigMaps, Helm values, the authority
   policy and the identity Secrets are not in the dump. Keep a secured copy
   of the values and of the Secrets in the
-  [Secret contract](helm-chart-secret-contract.md). Restoring with new
-  identities or a new authority policy has not been tested.
+  [Secret contract](helm-chart-secret-contract.md). A restore into an
+  installation with newly generated identity Secrets was tested (see
+  [Test the restore](#test-the-restore)). A restore with a new authority
+  policy has not been tested.
 - **In-flight pods and workspaces.** Sandbox pods, their workspaces and
   model gateway state are not backed up. Work that was running at backup
   time comes back only as its database records. How each loop recovers
@@ -432,8 +518,9 @@ These tests render the chart and run the backup script against stub
 
 - the atomic write, the checksum, the file mode and the retention;
 - that a truncated archive is refused;
-- the volume lock: concurrent runs, the owner's recorded deadline and
-  legacy locks;
+- the volume lock: concurrent runs, the owner's recorded deadline, legacy
+  locks, and runs that find the same stale lock at once;
+- that a restore compares the file's own hash with its `.sha256` file;
 - the query parameter allowlist and the explicit `BACKUP_MODE`;
 - the refusal while a component is connected;
 - that the password never reaches a command line or the output, for every
@@ -464,4 +551,36 @@ image, with a table that forces row-level security:
   back every row, the forced row-level security, the policy and the grant.
   The role then saw only its own rows.
 
-A restore on a live cluster has not been recorded yet.
+Observed on 2026-12-01 on two disposable single-node kind clusters (Podman),
+each installed with `./install.sh local` in maintenance mode. The namespace
+enforces the Kubernetes Pod Security `restricted` level, which the installer
+sets:
+
+- Backups ran on the schedule (`*/2 * * * *`, retention 2). Three scheduled
+  runs each took 4 to 6 seconds and wrote a 320691-byte archive; the third
+  pruned the oldest. Each file had mode `0640`, passed `sha256sum -c` and
+  `pg_restore --file=/dev/null`, and listed 77 `TABLE DATA`, 228 `POLICY`
+  and 61 `ROW SECURITY` entries.
+- A lock with a deadline 400 seconds past was refused while another process
+  held the `flock` on `.ai-sdlc-backup.reclaim`, then removed by the next
+  run once it was released.
+- The first cluster held 25 synthetic rows in `intake_cursors` and 37
+  `schema_migrations` rows. Its backup was copied off the cluster and the
+  cluster was deleted.
+- A second, fresh cluster had newly generated database and identity
+  Secrets. The restore followed steps 1 to 5 above in one shell. The first
+  copy into the volume, piped through `kubectl exec -i`, was cut short; the
+  restore Job refused it with `does not match its checksum` and the
+  database was not touched. After copying with `kubectl cp`, the restore
+  completed. The row counts of every table, a hash of the synthetic rows,
+  the 61 tables with forced row-level security, the 228 policies, the 638
+  table grants and the nine component roles matched the first cluster.
+- After step 5, the six components became ready with no restart and no
+  error in their logs, and connected with the new Secrets. A migrator re-run
+  applied nothing. The next scheduled backup completed.
+- A backup Job run with an arbitrary UID (1000680000), group 0 and that
+  `fsGroup`, as OpenShift's `restricted-v2` SCC would assign, also
+  completed.
+
+OpenShift itself was not available: admission by the `restricted-v2` SCC
+and OpenShift storage remain untested beyond the rendered pod spec.
