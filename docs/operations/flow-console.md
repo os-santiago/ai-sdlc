@@ -73,7 +73,15 @@ In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); l
     of the issue). An external review round's life (planned to pushed or
     expired) is not working time: its child attempt's stages count as
     themselves, and only the round's own steps (child derivation, each
-    reply's forge call, each resolution) count.
+    reply's forge call, each resolution) count. A failed or stopped
+    publication or merge ends at its verdict: an effect that reconciliation
+    resolved after the claim settled (often hours later, once the
+    quarantine was resolved) counts as a step, but its span is cut at the
+    verdict. A retry of that stage in the same attempt (a merge retried
+    after its effect was sealed not sent) counts from its own claim, so the
+    wait between the refusal and the retry is not working time. The verdict
+    itself is placed at the last live effect, before any such
+    reconciliation.
   - Generative time is the union of the model call intervals
     `[time − latencyMs, time]`. A generator call's latency runs from the
     previous hand-off (the first call from the model allocation, recorded
@@ -82,7 +90,15 @@ In Spanish, with the detail panel: [flow-console-es.png](flow-console-es.png); l
     attempt. Only the overlap of each tool run with each call is removed: a
     run after the last call (for example when the agent exited) removes
     nothing. Reviewer call latency is exact. The generative share is
-    therefore an upper bound for generator work.
+    therefore an upper bound for generator work. Refusals bias it the same
+    way: verification and review record no finish time, so a refusal or
+    stop without a stop record ends at its last effect acknowledgement or
+    model call, before its pods finished (in a live journal a verification's
+    tests ran for about a minute after it). That automated time is missing,
+    and the generative share of refusal-heavy flows reads higher.
+    Verification refusals and stops recorded since migration 0050 end at
+    their stop time and are not affected; review refusals, verification
+    expiries and refusals recorded before 0050 are.
   - Automated time is working time minus generative time.
   - The captured candidate is a generative event, but its duration (claim to
     capture) spans automated work. It only bounds the stage and is never
@@ -273,8 +289,10 @@ tooltips and the *Definitions* panel).
     interrupts the flow;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
-    passed deadline or a person needed). In-progress flows are never
-    counted as failures.
+    passed deadline, a person needed at admission, or a work item planned
+    with `status=blocked` until its work is queued). In-progress flows are
+    never counted as failures; blocked ones are also counted apart
+    (`yield.blocked`).
 
   Admission labels after the work ended (`issue-closed`,
   `after-issue-closed`, `after-work-stopped`) neither decide nor resume a
@@ -373,10 +391,16 @@ tooltips and the *Definitions* panel).
 
 ### Limits of the factory view
 
-- A verification refusal whose repair decision is not recorded yet counts
-  as a failed flow until the decision arrives (a forwarded repair resumes
-  it); the console cannot tell from the events whether a repair route is
-  enabled.
+- A flow still in progress can briefly show as failed:
+  - a verification refusal whose repair decision is not recorded yet counts
+    as a failed flow until the decision arrives (a forwarded repair resumes
+    it); the console cannot tell from the events whether a repair route is
+    enabled;
+  - a `failed` or `stopped-safely` event at a step that is not a stage's
+    terminal step (`unclassified`) decides the flow until a later start (a
+    queued, claimed or retried stage, an accepted admission, a planned work
+    item, a forwarded repair or an external review round or child), even if
+    other progress of the same run follows it.
 - Verification refusals carry the decide reason only when the journal
   records it (a stop record, migration 0050); refusals recorded earlier, and
   the committed live fixture, show `reason-not-recorded`.
@@ -433,7 +457,7 @@ ids it has not published before.
 | Journal | Events |
 |---|---|
 | `intake_revisions` | intake `completed` for every observed revision (step `observed`, attribute `generation`); only the repository, issue, generation and time are readable, never the payload |
-| `admissions` | admission `completed` (`accepted`), `failed` (`rejected`) or `blocked` (`needs-clarification`, `needs-human`, `requires-decomposition`); the first rejection after each merge is the closed issue's revision and becomes a `completed` step `issue-closed`; a rejection that follows that `issue-closed` within 10 minutes, at the same risk and with no other decision in between, is the closed issue's next revision and stays `failed` with step `after-issue-closed`; a rejection that follows the issue's stopped work stays `failed` with step `after-work-stopped`. This applies when its risk is not `critical`, the latest work transition before it is a `failed` or `stopped-safely` event strictly earlier than it, nothing was queued or claimed since, and no admission decision other than a rejection came after that stop. Every rejection in a row after the stop is labelled. Risk tells the two causes of a rejection apart. An ineligible revision (issue closed, or trigger label or authorized actor withdrawn) keeps the evaluation's risk, never `critical`; it usually comes after an operator or the evaluation runner (which removes the label after each refused attempt) withdrew it, and it did not refuse the work itself. Destructive or secret-disclosing work is rejected at risk `critical`, and that rejection stays a plain refusal. The label keeps the plain refusal's event id, and the hub and the page accept an id only once, so the first read that sees the rejection decides its label. A rejection read while its work was still running stays `decision` even when that work later stops, and work rows leaving the window do not relabel or duplicate it. After a console restart the history is derived again from the journal alone. A review refusal, or a verification refusal without a stop record (recorded before migration 0050), then carries its last recorded effect time, earlier than its verdict, which the journal does not record, so a rejection in the final seconds before such a verdict is labelled `after-work-stopped`; every other rejection (for example of a reopened issue) stays a plain refusal (step `decision`). The revision content that would tell them apart is not readable, so the window and risk are a heuristic: a reopen refused at the same risk within 10 minutes of the closure would fold into the closure |
+| `admissions` | admission `completed` (`accepted`), `failed` (`rejected`) or `blocked` (`needs-clarification`, `needs-human`, `requires-decomposition`); the first rejection after each merge is the closed issue's revision and becomes a `completed` step `issue-closed`; a rejection that follows that `issue-closed` within 10 minutes, at the same risk and with no other decision in between, is the closed issue's next revision and stays `failed` with step `after-issue-closed`; a rejection that follows the issue's stopped work stays `failed` with step `after-work-stopped`. This applies when its risk is not `critical`, the latest work transition before it is a `failed` or `stopped-safely` event strictly earlier than it, nothing was queued or claimed since, and no admission decision other than a rejection came after that stop. Every rejection in a row after the stop is labelled. Risk tells the two causes of a rejection apart. An ineligible revision (issue closed, or trigger label or authorized actor withdrawn) keeps the evaluation's risk, never `critical`; it usually comes after an operator or the evaluation runner (which removes the label after each refused attempt) withdrew it, and it did not refuse the work itself. Destructive or secret-disclosing work is rejected at risk `critical`, and that rejection stays a plain refusal. The label keeps the plain refusal's event id, and the hub and the page accept an id only once (only a verification refusal or stop read before its stop record was readable is ever revised), so the first read that sees the rejection decides its label. A rejection read while its work was still running stays `decision` even when that work later stops, and work rows leaving the window do not relabel or duplicate it. After a console restart the history is derived again from the journal alone. A review refusal, or a verification refusal without a stop record (recorded before migration 0050), then carries its last recorded effect time, earlier than its verdict, which the journal does not record, so a rejection in the final seconds before such a verdict is labelled `after-work-stopped`; every other rejection (for example of a reopened issue) stays a plain refusal (step `decision`). The revision content that would tell them apart is not readable, so the window and risk are a heuristic: a reopen refused at the same risk within 10 minutes of the closure would fold into the closure |
 | `work_items`, `plans` | planning `completed`; they also map work items to issues |
 | `execution_requests` | `waiting` (queued), `stale-wait`, `retried` (attempt > 1), `completed` (candidate captured), `stopped-safely` (stop reason, or `worker-exit-<code>` with an observed exit code), `blocked` (`lease-lapsed`) |
 | `execution_lifecycles` | `started` (claim), lifecycle `phase` on stops, `quarantined` (`cleanup-uncertain`), `degraded` (`cleanup-retried`) |
@@ -846,8 +870,9 @@ ready.
   thread ID only keys reply event ids).
   A console reading a database whose roles were provisioned before these
   grants skips those journals, shows every other stage and says so in the
-  source badge (`journal-partial`: *tool and external review journals not
-  granted yet*) until the migrator runs again. A truncated window takes
+  source badge (`journal-partial`: *some journals not granted yet (tool
+  runs, external review, repairs or verification stops)*) until the migrator
+  runs again. A truncated window takes
   precedence in the badge (`window-truncated`), so a missing
   `journal-partial` notice during truncation does not prove every journal
   was read.
@@ -860,9 +885,21 @@ ready.
   provisioning grants the verifier `INSERT (verification_id, decision)` (the
   time is the database clock's) and the console the three columns. A console
   whose roles predate the grant reads a `journal-partial` journal in which
-  refusals keep their last-effect time and carry no `decision`; a verifier
-  without the grant still records its stop (the record is written under a
-  savepoint and never blocks the stop).
+  refusals keep their last-effect time and carry no `decision`. Once the
+  grant arrives, the next read revises each verification refusal or stop
+  published from a partial read: it is sent again under the same id, with
+  a new cursor, at its stop time and with its `decision`, and the page
+  replaces its copy (no console restart needed). No other event is revised.
+  A verifier without the grant still records its stop (the record is
+  written under a savepoint and never blocks the stop).
+- **Migration `0051_verification_stop_writer.sql`** narrows the verifier's
+  `INSERT` policy on `verification_stops` to the transaction that wrote the
+  request's failed state, which is the stop itself (issue #902): a stop
+  record can no longer be added later, with a fresh time, to a refusal
+  recorded earlier (for example before 0050). It also requires a claimed
+  request (a claim token). It adds no table, column, grant or row and is
+  admitted by the same reviewed list as 0050
+  (`store.VerificationStopMigrations`).
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

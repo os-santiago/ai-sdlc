@@ -1,6 +1,7 @@
 package flowconsole
 
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -42,6 +43,7 @@ type Hub struct {
 	cursor      uint64
 	seen        map[string]time.Time
 	status      Status
+	partial     bool
 	subscribers map[chan struct{}]struct{}
 }
 
@@ -75,6 +77,64 @@ func (h *Hub) Publish(events []flowevent.Event) int {
 		h.notify()
 	}
 	return added
+}
+
+// Revise replaces each retained event that events carry again under the same
+// id with different content, when revisable admits it: the old entry is
+// removed and the new one appended with a new cursor, so a connected page
+// receives it (and replaces its copy by id). It returns how many were
+// replaced. Publish never does this: an id is published once, and only the
+// collector revises, for the reads that a partial journal left incomplete
+// (see Collector.Poll).
+func (h *Hub) Revise(events []flowevent.Event, revisable func(flowevent.Event) bool) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	index := make(map[string]int, len(h.entries))
+	for i, e := range h.entries {
+		index[e.Event.ID] = i
+	}
+	drop := map[int]bool{}
+	var revised []flowevent.Event
+	for _, e := range events {
+		i, ok := index[e.ID]
+		if !ok || drop[i] || !revisable(e) || sameEvent(h.entries[i].Event, e) {
+			continue
+		}
+		drop[i] = true
+		revised = append(revised, e)
+	}
+	if len(revised) == 0 {
+		return 0
+	}
+	kept := make([]Entry, 0, len(h.entries))
+	for i, e := range h.entries {
+		if !drop[i] {
+			kept = append(kept, e)
+		}
+	}
+	for _, e := range revised {
+		h.cursor++
+		h.seen[e.ID] = e.Time
+		kept = append(kept, Entry{Cursor: h.cursor, Event: e})
+	}
+	h.entries = kept
+	h.notify()
+	return len(revised)
+}
+
+func sameEvent(a, b flowevent.Event) bool {
+	return a.Time.Equal(b.Time) && a.Kind == b.Kind && a.Step == b.Step && a.Diagnostic == b.Diagnostic && a.DurationMs == b.DurationMs &&
+		a.LatencyMs == b.LatencyMs && maps.Equal(a.Attributes, b.Attributes)
+}
+
+// markPartial records whether the latest journal read was partial and
+// returns whether the read before it was.
+func (h *Hub) markPartial(partial bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	was := h.partial
+	h.partial = partial
+	return was
 }
 
 // Forget drops de-duplication memory for events older than cutoff, so the

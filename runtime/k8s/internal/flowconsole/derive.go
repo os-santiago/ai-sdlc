@@ -604,6 +604,17 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 			// the last-effect time.
 			if r.StoppedAt != nil && !r.StoppedAt.Before(start) {
 				end = *r.StoppedAt
+			} else if stage == "publication" || stage == "merge" {
+				// An effect that reconciliation resolved after the claim settled
+				// (see reconciled) does not move the verdict: the refusal came
+				// at the claim's last live effect, not hours later when the
+				// quarantine was resolved. This is also the time a read before
+				// the reconciliation gives the same verdict id.
+				if live := lastEffect(liveEffects(r, list)); live.After(r.CreatedAt) {
+					end = live
+				} else {
+					end = r.CreatedAt
+				}
 			}
 			d.emit(l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0,
 				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list))), key)
@@ -634,6 +645,27 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 // at the end of) the claim. A later resolution is therefore a read-only
 // reconciliation, readable from the columns the console already reads.
 const reconciliationSettle = 120 * time.Second
+
+// liveEffects returns the effects of a failed publication or merge as they
+// stood before reconciliation: a completion or not-sent seal recorded after
+// the claim settled (the same predicate as reconciled) is left out.
+func liveEffects(r store.FlowVerdict, effects []store.FlowEffect) []store.FlowEffect {
+	if r.ClaimUntil == nil {
+		return effects
+	}
+	settled := r.ClaimUntil.Add(reconciliationSettle)
+	out := make([]store.FlowEffect, len(effects))
+	for i, e := range effects {
+		if e.CompletedAt != nil && e.CompletedAt.After(settled) {
+			e.CompletedAt = nil
+		}
+		if e.NotSentAt != nil && e.NotSentAt.After(settled) {
+			e.NotSentAt = nil
+		}
+		out[i] = e
+	}
+	return out
+}
 
 // reconciled emits <stage> / reconciled / completed or not-sent for each
 // effect of a failed publication or merge that reconciliation resolved. Outcomes that

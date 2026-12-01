@@ -336,3 +336,53 @@ func TestReconciledMergeEffectsAreShown(t *testing.T) {
 		t.Fatal("merge reconciliation events", reconciled, quarantined)
 	}
 }
+
+// Issue #887: a failed publication's verdict stays at its last live effect
+// when reconciliation resolves an uncertain effect hours later, so the
+// verdict has the same time and id before and after the reconciliation, and
+// the work split counts the claim to that verdict, never the quarantine. An
+// acknowledgement exactly at the end of the settle window is still live; a
+// late completion and a late not-sent seal are not.
+func TestLateReconciliationMovesNeitherTheVerdictNorTheWorkSplit(t *testing.T) {
+	base := time.Date(2026, 11, 26, 4, 0, 0, 0, time.UTC)
+	link := store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "example/app"}
+	until := base.Add(2 * time.Minute)
+	live, settled, late := base.Add(10*time.Second), until.Add(reconciliationSettle), base.Add(3*time.Hour)
+	journal := func(resolved *time.Time) store.FlowJournal {
+		return store.FlowJournal{
+			ObservedAt: base.Add(4 * time.Hour),
+			Publications: []store.FlowVerdict{{ID: "p1", FlowLink: link, State: "failed", Reason: "uncertain", Cleanup: "complete", CreatedAt: base,
+				ExpiresAt: base.Add(time.Hour), ClaimUntil: &until, Candidate: "execution-p1"}},
+			PublicationEffects: []store.FlowEffect{
+				{Parent: "p1", Kind: "commit", CreatedAt: base.Add(time.Second), CompletedAt: &live},
+				{Parent: "p1", Kind: "branch", CreatedAt: base.Add(2 * time.Second), CompletedAt: &settled},
+				{Parent: "p1", Kind: "tree", CreatedAt: base.Add(3 * time.Second), CompletedAt: resolved},
+				{Parent: "p1", Kind: "pull-request", CreatedAt: base.Add(4 * time.Second), NotSentAt: resolved},
+			},
+		}
+	}
+	verdict := func(events []flowevent.Event) flowevent.Event {
+		for _, e := range events {
+			if e.Stage == "publication" && e.Step == "verdict" {
+				return e
+			}
+		}
+		t.Fatal("no verdict")
+		return flowevent.Event{}
+	}
+	before, after := Derive(journal(nil), DeriveOptions{}), Derive(journal(&late), DeriveOptions{})
+	v, w := verdict(before), verdict(after)
+	if v.ID != w.ID || !v.Time.Equal(settled) || !w.Time.Equal(settled) || w.DurationMs != settled.Sub(base.Add(time.Second)).Milliseconds() {
+		t.Fatal("verdict moved by the reconciliation", v.Time, w.Time, w.DurationMs)
+	}
+	split := LaneWork(after)
+	if split.ActiveMs != settled.Sub(base.Add(time.Second)).Milliseconds() || split.AutomatedMs != split.ActiveMs {
+		t.Fatalf("quarantine counted as automated time %+v", split)
+	}
+	// Steps: three acknowledged effects (one reconciled late), the two
+	// reconciliations (completed and not-sent) and the verdict; the earlier
+	// read has two effects and the verdict.
+	if split.AutomatedSteps != 6 || LaneWork(before).AutomatedSteps != 3 {
+		t.Fatal("steps", split.AutomatedSteps, LaneWork(before).AutomatedSteps)
+	}
+}
