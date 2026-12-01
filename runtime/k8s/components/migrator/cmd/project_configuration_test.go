@@ -43,6 +43,13 @@ func TestProjectInstallationCompilerBindsOnlyTheInstallationRepository(t *testin
 	if err := compileProjectInstallation(bytes.NewReader(raw), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "/workspaces or /scratch") {
 		t.Fatal("writable toolchain value not named", err)
 	}
+	// So is one that outgrows its bound once relocated to the worker's copy.
+	manifest["generation"] = map[string]any{"toolchain": map[string]any{"root": "/go", "path": []string{"bin"}}}
+	manifest["verification"].(map[string]any)["env"] = map[string]string{"GOPATH": strings.TrimSuffix(strings.Repeat("/go/x:", 170), ":")}
+	raw, _ = json.Marshal(map[string]any{"policy": m.Policy, "manifest": manifest})
+	if err := compileProjectInstallation(bytes.NewReader(raw), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "once the toolchain root is relocated") {
+		t.Fatal("relocated length not named", err)
+	}
 	delete(manifest, "generation")
 	delete(manifest["verification"].(map[string]any), "env")
 	// A reactor selection with a per-module dependency cache is refused with

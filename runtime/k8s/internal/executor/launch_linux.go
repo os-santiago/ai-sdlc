@@ -228,7 +228,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 1
 	}
 	start := Start{"ai-sdlc.executor-start/v1", strings.TrimSpace(string(uid)), assignmentDigest, a.TreeSHA256}
-	waitCtx, stopWait := context.WithTimeout(ctx, 60*time.Second)
+	waitCtx, stopWait := context.WithTimeout(ctx, StartWait)
 	err = WaitStart(waitCtx, WorkspaceDirectory, start)
 	stopWait()
 	if err != nil {
@@ -249,7 +249,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return 1
 		}
 	}
-	baselineCtx, stopBaseline := context.WithTimeout(ctx, 20*time.Second)
+	baselineCtx, stopBaseline := context.WithTimeout(ctx, BaselineBound)
 	if p.Version != ReviewProfileVersion {
 		err = InitializeBaseline(baselineCtx, WorkspaceDirectory, "/opt/ai-sdlc/empty-git-template")
 	}

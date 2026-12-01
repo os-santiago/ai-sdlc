@@ -172,14 +172,28 @@ Without an overhead the caller renders its original quota unchanged.
 {{- end -}}
 
 {{/*
+jsonFieldKey folds a configuration key as Go's encoding/json matches it to a
+field name: case-insensitively, with U+017F (long s) as "s" and U+212A (Kelvin
+sign) as "k", the only non-ASCII runes that fold onto ASCII letters. Input:
+the key.
+*/}}
+{{- define "ai-sdlc-k8s-runtime.jsonFieldKey" -}}
+{{- . | replace (printf "%c" 383) "s" | replace (printf "%c" 8490) "k" | lower -}}
+{{- end -}}
+
+{{/*
 The sandbox RuntimeClass a configuration document selects, matching the field
 name case-insensitively as the runtime's JSON decoding does. Absent means the
-default; more than one spelling fails. Input: dict "doc" map "field" label.
+default; more than one spelling fails, and so does a non-ASCII spelling the
+runtime would fold onto the field name. Input: dict "doc" map "field" label.
 */}}
 {{- define "ai-sdlc-k8s-runtime.sandboxClassField" -}}
 {{- $found := list -}}
 {{- range $key, $value := .doc -}}
-{{- if eq (lower $key) "runtimeclass" -}}{{- $found = append $found $value -}}{{- end -}}
+{{- if eq (include "ai-sdlc-k8s-runtime.jsonFieldKey" $key) "runtimeclass" -}}
+{{- if not (regexMatch "^[[:ascii:]]*$" $key) -}}{{- fail (printf "the %s field has a non-ASCII spelling" $.field) -}}{{- end -}}
+{{- $found = append $found $value -}}
+{{- end -}}
 {{- end -}}
 {{- if gt (len $found) 1 -}}{{- fail (printf "the %s field appears more than once with different capitalization" .field) -}}{{- end -}}
 {{- if $found -}}{{- first $found | default "ai-sdlc-offline" -}}{{- else -}}ai-sdlc-offline{{- end -}}
@@ -188,12 +202,16 @@ default; more than one spelling fails. Input: dict "doc" map "field" label.
 {{/*
 The execution configuration's placement object as JSON, matching the field
 name case-insensitively as the runtime does. Absent means an empty object;
-more than one spelling fails. Input: the decoded configuration document.
+more than one spelling, or a non-ASCII one, fails. Input: the decoded
+configuration document.
 */}}
 {{- define "ai-sdlc-k8s-runtime.placementField" -}}
 {{- $found := list -}}
 {{- range $key, $value := . -}}
-{{- if eq (lower $key) "placement" -}}{{- $found = append $found $value -}}{{- end -}}
+{{- if eq (include "ai-sdlc-k8s-runtime.jsonFieldKey" $key) "placement" -}}
+{{- if not (regexMatch "^[[:ascii:]]*$" $key) -}}{{- fail "the execution configuration placement field has a non-ASCII spelling" -}}{{- end -}}
+{{- $found = append $found $value -}}
+{{- end -}}
 {{- end -}}
 {{- if gt (len $found) 1 -}}{{- fail "the execution configuration placement field appears more than once with different capitalization" -}}{{- end -}}
 {{- $placement := dict -}}

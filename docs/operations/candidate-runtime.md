@@ -258,26 +258,38 @@ bound would change the reviewed configuration without changing any answer.
 
 #### Timing envelope
 
-All bounds below keep their original values at the default budget and grow
-second for second with the seconds above 600:
+All bounds below grow second for second with the seconds above 600:
 
 | Bound | Default (600 s) | At 900 s | Margin it keeps |
 | --- | --- | --- | --- |
-| Lifecycle claim: `maxSeconds` + 120 s for Pod setup, source transfer and candidate capture | 720 s | 1,020 s | 120 s beyond generation |
-| Executor Pod `activeDeadlineSeconds` | 1,020 s | 1,320 s | 300 s beyond the claim |
+| Lifecycle claim: `maxSeconds` + 260 s (`store.ClaimOverheadSeconds`): 120 s Pod readiness, 80 s launcher start wait and baseline, 60 s capture margin | 860 s | 1,160 s | 60 s for export and capture after a worst-case start and a whole generation |
+| Executor Pod `activeDeadlineSeconds` | 1,020 s | 1,320 s | 160 s beyond the claim |
 | Launcher's absolute bound from process start | 980 s | 1,280 s | 380 s beyond `maxSeconds`; ends 40 s before the Pod deadline |
-| Signed execution command and the worker's bound on one poll | 20 min | 25 min | 480 s beyond the claim for queueing, preparation and the verification handoff |
+| Signed execution command and the worker's bound on one poll | 22 min 20 s | 27 min 20 s | 480 s beyond the claim for queueing, preparation and the verification handoff |
+
+The claim covers every step the worker runs under it at its bound: the Pod's
+readiness budget (`podtransport.StartBudget`, 120 s), the launcher's start
+wait (60 s, which covers the source import and the start marker) and
+baseline (20 s), the generation (`maxSeconds`), and the export
+(`podtransport.ExportBound`, 46 s) inside the 60 s capture margin. A test
+ties each of these bounds to the claim, so a change to one must move the
+claim with it. Before #775 the claim added only 120 s to `maxSeconds`, which
+a slow readiness plus a whole generation could fill, leaving no time to
+capture the candidate. The Pod deadline and the launcher's bound did not
+change; the claim grew into the Pod's former 300 s margin, and the signed
+command grew by the same 140 s so the handoff keeps its 480 s.
 
 With a [generation toolchain](project-manifest-installation.md#optional-a-toolchain-for-the-generator),
 the executor Pod first pulls the pinned verification image and copies the
 toolchain. That start adds 180 s to the readiness budget (120 s to 300 s), to
-the lifecycle claim and to the Pod deadline (1,200 s at the default budget,
-1,500 s at 900 s), so the claim and the Pod keep their margins. The launcher's
+the lifecycle claim (1,040 s at the default budget, 1,340 s at 900 s) and to
+the Pod deadline (1,200 s at the default budget, 1,500 s at 900 s), so the
+claim and the Pod keep their margins. The launcher's
 bound starts with the worker, after the copy, and does not change. The
-signed command and the worker's poll bound grow by the same 180 s (23 minutes
-at the default budget, 28 minutes at 900 s), so they keep 480 s beyond the
-longer claim, well under the one-hour bound every command verifier enforces.
-Without a toolchain every bound is unchanged.
+signed command and the worker's poll bound grow by the same 180 s (25 minutes
+20 seconds at the default budget, 30 minutes 20 seconds at 900 s), so they
+keep 480 s beyond the longer claim, well under the one-hour bound every
+command verifier enforces. Without a toolchain none of them adds these 180 s.
 
 Before this option, the Pod deadline (1,020 s) and the launcher's bound (980 s)
 were fixed. Left fixed at 900 s, the claim would have reached the Pod deadline

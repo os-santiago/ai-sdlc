@@ -153,6 +153,16 @@ type runtimeClassStop struct {
 func (e runtimeClassStop) Error() string { return e.stop.Error() }
 func (e runtimeClassStop) Unwrap() error { return e.stop }
 
+// RuntimeClassStopCause returns the stop error WithRuntimeClassReason
+// wrapped when err is exactly such a stop, not one wrapped again.
+func RuntimeClassStopCause(err error) (error, bool) {
+	stopped, ok := err.(runtimeClassStop)
+	if !ok {
+		return nil, false
+	}
+	return stopped.stop, true
+}
+
 // WithRuntimeClassReason attaches the failed check's bounded reason to stop.
 func WithRuntimeClassReason(stop, check error) error {
 	if reason := RuntimeClassReason(check); reason != "" {

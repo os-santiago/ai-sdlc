@@ -189,6 +189,14 @@ func (p Profile) CallWindow() time.Duration {
 // were sized for. Every bound below equals its original value at or below it.
 const BaseSeconds = 600
 
+// The launcher's bounds before it starts the generation's clock: the start
+// wait for the worker's start marker (which covers the source import) and the
+// baseline. The lifecycle claim reserves both (store.ClaimLauncherSeconds).
+const (
+	StartWait     = 60 * time.Second
+	BaselineBound = 20 * time.Second
+)
+
 // extraSeconds is the reviewed generation time above BaseSeconds (0-300).
 func (p Profile) extraSeconds() int {
 	return max(0, min(p.MaxSeconds, 900)-BaseSeconds)
@@ -213,8 +221,10 @@ func SCCSeconds(p Profile) int {
 
 // PodDeadlineSeconds is the executor Pod's activeDeadlineSeconds: the original
 // 1,020 s plus the generation seconds above 600 (at most 1,320 s at 900). The
-// Pod therefore keeps the same 300 s beyond the lifecycle claim (MaxSeconds
-// plus 120 s) at every reviewed budget, and the default workload is unchanged.
+// Pod therefore keeps the same 160 s beyond the lifecycle claim (MaxSeconds
+// plus store.ClaimOverheadSeconds, 260 s) at every reviewed budget, and the
+// default workload is unchanged. The Pod is created after the claim starts,
+// so it always outlives the claim by at least that much.
 func PodDeadlineSeconds(p Profile) int {
 	return 1020 + p.extraSeconds()
 }

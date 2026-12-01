@@ -654,7 +654,7 @@ func TestLifecycleReservationCoversTheToolchainStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lifetime := time.Duration(binding.MaxSeconds+120+executor.ToolchainStartSeconds) * time.Second
+	lifetime := time.Duration(binding.MaxSeconds+store.ClaimOverheadSeconds+executor.ToolchainStartSeconds) * time.Second
 	if owner.Claim.Until.Before(before.Add(lifetime-5*time.Second)) || owner.Claim.Until.After(time.Now().Add(lifetime+5*time.Second)) {
 		t.Fatal("reservation does not cover the toolchain start", owner.Claim.Until.Sub(before))
 	}

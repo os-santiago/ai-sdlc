@@ -142,6 +142,20 @@ func TestDiagnosticNamesTheRuntimeClassReasonAndKeepsTheStop(t *testing.T) {
 	if !SandboxUnavailable(err) || !SandboxUnavailable(ControllerError{"sandbox-runtime-class"}) {
 		t.Fatal("sandbox stop no longer recognized")
 	}
+	// Only that exact stop counts: the same stage wrapped any other way could
+	// come from a step after a claim, and other stages never count.
+	for _, other := range []error{
+		fmt.Errorf("later: %w", ControllerError{"sandbox-runtime-class"}),
+		fmt.Errorf("later: %w", err),
+		podtransport.WithRuntimeClassReason(fmt.Errorf("later: %w", ControllerError{"sandbox-runtime-class"}), check),
+		podtransport.WithRuntimeClassReason(ControllerError{"queue"}, check),
+		ControllerError{"sandbox-runtime-class-unknown"},
+		nil,
+	} {
+		if SandboxUnavailable(other) {
+			t.Fatal("non-exact sandbox stop treated as safe", other)
+		}
+	}
 	// A reason never attaches to another stage.
 	if got := DiagnosticStage(podtransport.WithRuntimeClassReason(ControllerError{"queue"}, check)); got != "queue" {
 		t.Fatal(got)
