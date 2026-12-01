@@ -45,8 +45,10 @@ type TreePlan struct {
 // be followed by current signed evidence checks and a durable effect journal.
 // Only the finite files in the repository-specific reviewed recipe can be written.
 // projectSHA256 is the ProjectSHA256 of the policy that authorized c (the
-// policy whose Revision is c.AuthorityRevision). The plan uses only the
-// manifest that policy binds, never a manifest from another policy load.
+// policy whose Revision is c.AuthorityRevision); publication reconciliation
+// passes the installed policy's and then requires the journaled plan digest.
+// The plan uses only the manifest that policy binds, never a manifest from
+// another policy load.
 func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle, delta []byte) (TreePlan, error) {
 	if !project.Supported(c.Repository) || c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
 		return TreePlan{}, ErrPublication

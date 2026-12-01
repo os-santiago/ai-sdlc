@@ -503,9 +503,10 @@ func TestPublicationReconciliationRebuildsPlanFromCandidate(t *testing.T) {
 			})
 		}
 	}
-	// Without the authorizing policy the plan cannot be rebuilt: unavailable
-	// when no policy can be read, unplanned once another policy is installed.
-	t.Run("authorizing-policy", func(t *testing.T) {
+	// Without a policy the plan cannot be rebuilt: unavailable. A changed
+	// manifest (another repository, or a manifest that is not the one
+	// installed) is unplanned before the source is read or anything observed.
+	t.Run("changed-manifest", func(t *testing.T) {
 		u := newPlannedUncertainPublication(t, "commit", controllerPlan, configure)
 		u.settle(t)
 		ctx := context.Background()
@@ -517,20 +518,61 @@ func TestPublicationReconciliationRebuildsPlanFromCandidate(t *testing.T) {
 			t.Fatal("rebuild without a policy", step, e)
 		}
 		r = reconciler(u, &fetches)
-		other := u.f.Material.Policy
-		other.Autonomy = "auto-merge-low"
-		if other.Revision() == u.command.AuthorityRevision {
-			t.Fatal("fixture: the other policy has the same revision")
+		r.Policy = func() (authority.Policy, error) { return authority.Policy{}, errors.New("policy unavailable") }
+		if step, _, e := r.Step(ctx, forge); e != nil || step.Outcome != publicationrecovery.Unavailable {
+			t.Fatal("rebuild with an unreadable policy", step, e)
 		}
-		r.Policy = func() (authority.Policy, error) { return other, nil }
-		if step, _, e := r.Step(ctx, forge); e != nil || step.Outcome != publicationrecovery.Unplanned {
-			t.Fatal("rebuild under another policy", step, e)
+		for name, change := range map[string]func(*authority.Policy){
+			"other-repository": func(p *authority.Policy) { p.Repository = project.Saferus },
+			"unbound-manifest": func(p *authority.Policy) { p.ProjectSHA256 = strings.Repeat("e", 64) },
+		} {
+			other := u.f.Material.Policy
+			change(&other)
+			r = reconciler(u, &fetches)
+			r.Policy = func() (authority.Policy, error) { return other, nil }
+			if step, _, e := r.Step(ctx, forge); e != nil || step.Outcome != publicationrecovery.Unplanned {
+				t.Fatal("rebuild under a changed manifest", name, step, e)
+			}
 		}
+		// A manifest that plans different bytes (for example another commit
+		// identity) fails the plan digest: TestPublicationReconciliationCommitUsesThePlannedIdentity.
 		if len(forge.seen) != 0 || fetches != 0 {
-			t.Fatal("observed without the authorizing plan")
+			t.Fatal("observed without the plan-determining manifest", len(forge.seen), fetches)
 		}
 		if blocked, e := u.db.PublicationBlocked(ctx); e != nil || !blocked {
 			t.Fatal("quarantine lifted")
+		}
+	})
+	// A later policy edit that does not change what determines the plan (a
+	// freeze set during an incident, another autonomy level) no longer
+	// strands the effect: the plan rebuilt under the installed policy still
+	// reproduces the journaled plan digest, so the commit is reconciled.
+	t.Run("unrelated-policy-edit", func(t *testing.T) {
+		u := newPlannedUncertainPublication(t, "commit", controllerPlan, configure)
+		u.settle(t)
+		ctx := context.Background()
+		forge := &reconcileForge{observation: publication.Observation{State: publication.ObservedExact}}
+		fetches := 0
+		edited := u.f.Material.Policy
+		edited.Freeze = true
+		edited.Autonomy = "auto-merge-low"
+		if edited.Revision() == u.command.AuthorityRevision {
+			t.Fatal("fixture: the edited policy has the same revision")
+		}
+		r := reconciler(u, &fetches)
+		r.Policy = func() (authority.Policy, error) { return edited, nil }
+		step, attempted, e := r.Step(ctx, forge)
+		if e != nil || !attempted || step.Outcome != publicationrecovery.Completed || fetches != 1 {
+			t.Fatal("commit after an unrelated policy edit", step, e, fetches)
+		}
+		if len(forge.seen) != 1 || forge.seen[0] != u.planned || forge.writes.Load() != 0 {
+			t.Fatal("observed effect differs from the journaled plan")
+		}
+		if row := u.effect(t, "commit"); !row.completed || row.receipt.SHA != u.planned.SHA || !row.receipt.Observed {
+			t.Fatal("observed commit receipt", row)
+		}
+		if blocked, e := u.db.PublicationBlocked(ctx); e != nil || blocked {
+			t.Fatal("quarantine")
 		}
 	})
 }
@@ -706,4 +748,78 @@ func TestPublicationAcknowledgementRejectsObservedReceipt(t *testing.T) {
 	if e := db.AcknowledgePublicationEffect(ctx, effect, receipt); e != nil || !completed() {
 		t.Fatal("live receipt under a live claim", e)
 	}
+}
+
+// ResolvePublicationEffect re-checks, under the claim lock, what the listing
+// already filtered: the original claim has settled (claim_until plus 120 s)
+// and no publication request is claimed (an in-flight claim may be sending,
+// so the observation could be stale). Neither is reachable by the normal
+// flow, so both are forced here; once each holds again the same call records.
+func TestResolvePublicationEffectRechecksSettleAndIdle(t *testing.T) {
+	ctx := context.Background()
+	resolveRefused := func(t *testing.T, u uncertainPublication, p store.PublicationReconciliation, why string) {
+		t.Helper()
+		receipt := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "tree", SHA: u.planned.SHA, Observed: true}
+		for _, r := range []*store.PublicationReceipt{nil, &receipt} {
+			if u.db.ResolvePublicationEffect(ctx, p, r) == nil {
+				t.Fatal("resolved", why)
+			}
+		}
+		if row := u.effect(t, "tree"); row.completed || row.notSent {
+			t.Fatal("effect changed", why)
+		}
+	}
+	listed := func(t *testing.T, u uncertainPublication) store.PublicationReconciliation {
+		t.Helper()
+		pending, e := u.db.PublicationReconciliations(ctx, 16)
+		if e != nil || len(pending) != 1 || pending[0].Kind != "tree" || !pending[0].Consistent {
+			t.Fatal("pending tree", pending, e)
+		}
+		return pending[0]
+	}
+	t.Run("settle", func(t *testing.T) {
+		u := newUncertainPublication(t, "tree")
+		u.settle(t)
+		p := listed(t, u)
+		// The claim ended a minute ago: inside the 120 s settle window.
+		if _, e := u.f.Admin.Pool.Exec(`UPDATE publication_requests SET claim_until=clock_timestamp()-interval '60 seconds' WHERE id=$1`, u.request.ID); e != nil {
+			t.Fatal(e)
+		}
+		resolveRefused(t, u, p, "before the settle window")
+		u.settle(t)
+		if e := u.db.ResolvePublicationEffect(ctx, p, nil); e != nil {
+			t.Fatal("resolution once settled", e)
+		}
+	})
+	t.Run("claimed", func(t *testing.T) {
+		u := newUncertainPublication(t, "tree")
+		u.settle(t)
+		p := listed(t, u)
+		// A claimed request for another candidate. The fixture holds one
+		// verified candidate, so only the foreign keys are bypassed (replica
+		// role, admin connection only); every check constraint still applies.
+		conn, e := u.f.Admin.Pool.Conn(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer conn.Close()
+		other := "publication-" + strings.Repeat("e", 64)
+		if _, e = conn.ExecContext(ctx, `SET session_replication_role=replica`); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = conn.ExecContext(ctx, `INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time)
+ SELECT $2,'review-'||repeat('e',64),'verification-'||repeat('e',64),'execution-'||repeat('e',64),repository,payload_digest,payload,receipt,clock_timestamp()+interval '1 hour','claimed',gen_random_uuid(),clock_timestamp()+interval '1 minute',plan_digest,commit_time FROM publication_requests WHERE id=$1`, u.request.ID, other); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = conn.ExecContext(ctx, `RESET session_replication_role`); e != nil {
+			t.Fatal(e)
+		}
+		resolveRefused(t, u, p, "while a publication was claimed")
+		if _, e = u.f.Admin.Pool.Exec(`DELETE FROM publication_requests WHERE id=$1`, other); e != nil {
+			t.Fatal(e)
+		}
+		if e = u.db.ResolvePublicationEffect(ctx, p, nil); e != nil {
+			t.Fatal("resolution once nothing is claimed", e)
+		}
+	})
 }

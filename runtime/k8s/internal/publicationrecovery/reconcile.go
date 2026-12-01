@@ -17,6 +17,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -70,9 +71,10 @@ type Reconciler struct {
 	// public source fetch the controller uses).
 	Fetch SourceLoader
 	// Policy loads the installed authority policy. The default plan rebuild
-	// binds the manifest of the policy that authorized the command (its
-	// Revision must be the command's AuthorityRevision), exactly as the
-	// controller does; without it the rebuild is unavailable.
+	// uses the manifest that policy binds (its ProjectSHA256), which must
+	// still be installed; without a policy the rebuild is unavailable. Only
+	// the plan-determining inputs are bound, never the whole policy
+	// revision: see prepare.
 	Policy func() (authority.Policy, error)
 	// Plan, when set, replaces the default plan rebuild (candidate delta
 	// applied to the fetched source). Whatever it returns must still match the
@@ -105,18 +107,33 @@ var errUnavailable = errors.New("publication plan evidence unavailable")
 
 // prepare rebuilds the plan exactly as the controller did: the immutable
 // candidate delta applied to the pinned source, under the manifest (scope and
-// commit identity) of the policy that authorized the command. A read failure
-// is unavailability; a plan the evidence cannot rebuild, including one whose
-// authorizing policy is no longer installed, is ErrPublication.
+// commit identity) that the installed policy binds. A read failure is
+// unavailability; a plan the evidence cannot rebuild is ErrPublication.
+//
+// It binds only what determines the plan, not the whole policy revision:
+// the controller already proved authority when it claimed, and this
+// rebuild authorizes nothing (it only names what to observe). So an
+// unrelated later policy edit, such as a freeze set during an incident,
+// does not leave a tree or commit effect permanently unplanned. A changed
+// manifest is still refused: the policy must name the command's
+// repository and bind a manifest that is installed (project.Bound),
+// PrepareTree re-applies that manifest's scope, and the caller requires
+// the rebuilt plan to reproduce the plan digest the claim journaled, which
+// binds the whole plan (the tree, branch, message and commit identity).
+// A manifest that would plan any different byte, or no longer permits
+// the write, therefore yields Unplanned.
 func (r *Reconciler) prepare(ctx context.Context, cmd publication.Command) (publication.TreePlan, error) {
 	if r.Policy == nil {
 		return publication.TreePlan{}, errUnavailable
 	}
-	authorizing, e := r.Policy()
+	installed, e := r.Policy()
 	if e != nil {
 		return publication.TreePlan{}, errUnavailable
 	}
-	if authorizing.Revision() != cmd.AuthorityRevision {
+	if installed.Repository != cmd.Repository {
+		return publication.TreePlan{}, publication.ErrPublication
+	}
+	if _, ok := project.Bound(cmd.Repository, installed.ProjectSHA256); !ok {
 		return publication.TreePlan{}, publication.ErrPublication
 	}
 	candidate, e := r.DB.ReadPublicationCandidate(ctx, cmd.CandidateID)
@@ -133,7 +150,7 @@ func (r *Reconciler) prepare(ctx context.Context, cmd publication.Command) (publ
 	if e != nil {
 		return publication.TreePlan{}, errUnavailable
 	}
-	plan, e := publication.PrepareTree(cmd, authorizing.ProjectSHA256, source, candidate.Delta)
+	plan, e := publication.PrepareTree(cmd, installed.ProjectSHA256, source, candidate.Delta)
 	if e != nil {
 		return publication.TreePlan{}, publication.ErrPublication
 	}

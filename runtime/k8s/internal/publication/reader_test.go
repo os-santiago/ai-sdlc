@@ -294,3 +294,73 @@ func TestReaderRejectsUnplannedExpectationsBeforeNetwork(t *testing.T) {
 		t.Fatal("unplanned expectation reached the forge")
 	}
 }
+
+// Each field the reader binds is pinned on its own: one differing field turns
+// an otherwise exact commit or pull request into a mismatch. Most are also
+// covered by the commit SHA (the forge returns the object at that SHA), but
+// the reader must not rely on that.
+func TestReaderEachBoundFieldAloneIsAMismatch(t *testing.T) {
+	expectations := readerExpectations(t)
+	copyOf := func(v any) any {
+		raw, _ := json.Marshal(v)
+		var out any
+		json.Unmarshal(raw, &out)
+		return out
+	}
+	commitPath := "/git/commits/" + expectations[EffectCommit].SHA
+	commit := func(edit func(map[string]any)) any {
+		v := copyOf(exactObjects(expectations)[EffectCommit][commitPath]).(map[string]any)
+		edit(v)
+		return v
+	}
+	person := func(v map[string]any, role, field, value string) { v[role].(map[string]any)[field] = value }
+	pull := func(edit func(map[string]any)) any {
+		v := copyOf(exactObjects(expectations)[EffectPullRequest]["/pulls"]).([]any)
+		edit(v[0].(map[string]any))
+		return v
+	}
+	cases := map[string]struct {
+		kind, path string
+		body       any
+	}{
+		"commit/author-name":     {EffectCommit, commitPath, commit(func(v map[string]any) { person(v, "author", "name", "Someone Else") })},
+		"commit/author-email":    {EffectCommit, commitPath, commit(func(v map[string]any) { person(v, "author", "email", "someone@example.org") })},
+		"commit/author-date":     {EffectCommit, commitPath, commit(func(v map[string]any) { person(v, "author", "date", "2026-11-25T01:02:04Z") })},
+		"commit/committer-name":  {EffectCommit, commitPath, commit(func(v map[string]any) { person(v, "committer", "name", "Someone Else") })},
+		"commit/committer-email": {EffectCommit, commitPath, commit(func(v map[string]any) { person(v, "committer", "email", "someone@example.org") })},
+		"commit/committer-date":  {EffectCommit, commitPath, commit(func(v map[string]any) { person(v, "committer", "date", "2026-11-25T01:02:04Z") })},
+		"commit/message":         {EffectCommit, commitPath, commit(func(v map[string]any) { v["message"] = "fix(ai-sdlc): address issue #1 [skip release]" })},
+		"commit/tree":            {EffectCommit, commitPath, commit(func(v map[string]any) { v["tree"] = map[string]string{"sha": strings.Repeat("7", 40)} })},
+		"commit/second-parent": {EffectCommit, commitPath, commit(func(v map[string]any) {
+			v["parents"] = append(v["parents"].([]any), map[string]string{"sha": strings.Repeat("7", 40)})
+		})},
+		"pull-request/head-repo": {EffectPullRequest, "/pulls", pull(func(v map[string]any) {
+			v["head"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		})},
+		"pull-request/head-repo-missing": {EffectPullRequest, "/pulls", pull(func(v map[string]any) { v["head"].(map[string]any)["repo"] = nil })},
+		"pull-request/base-repo": {EffectPullRequest, "/pulls", pull(func(v map[string]any) {
+			v["base"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		})},
+		"pull-request/head-ref": {EffectPullRequest, "/pulls", pull(func(v map[string]any) {
+			v["head"].(map[string]any)["ref"] = "ai-sdlc/issue-1-" + strings.Repeat("c", 32)
+		})},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeForge{objects: map[string]any{c.path: c.body}}
+			got, e := readerFixture(t, f).Observe(context.Background(), expectations[c.kind])
+			if e != nil || got.State != ObservedDifferent || got.PullRequest != 0 {
+				t.Fatal("one differing field observed as exact", got, e)
+			}
+		})
+	}
+	// The unedited objects are exact, so each case above differs only in its field.
+	for _, kind := range []string{EffectCommit, EffectPullRequest} {
+		for path, body := range exactObjects(expectations)[kind] {
+			f := &fakeForge{objects: map[string]any{path: body}}
+			if got, e := readerFixture(t, f).Observe(context.Background(), expectations[kind]); e != nil || got.State != ObservedExact {
+				t.Fatal("exact fixture", kind, got, e)
+			}
+		}
+	}
+}
