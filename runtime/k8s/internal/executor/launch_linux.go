@@ -211,7 +211,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if err != nil {
 		return 1
 	}
-	p, err := parseWorkloadProfile(profileRaw, a.ProfileSHA256)
+	p, err := launchProfile(a, profileRaw)
 	if err != nil {
 		return 1
 	}
@@ -258,7 +258,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 1
 	}
 	if a.Repair != nil || a.ExternalReview != nil {
-		if p.Version != ProfileVersion || (a.Repair != nil && (p.MaxRepairs != 1 || (a.Repair.Reference.Verification() && !p.VerificationRepair))) {
+		if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {
 			return 1
 		}
 		// Tool steps and model calls are independent. The durable derived ledger
@@ -417,4 +417,16 @@ func sccArguments(p Profile, prompt, stateDirectory string) []string {
 		args = append(args, "--role", "reviewer")
 	}
 	return args
+}
+
+// launchProfile parses the projected profile for an assignment and refuses,
+// before any workspace effect, a repair the profile does not allow
+// (RepairAllowed: review repair's maxRepairs 1, and for a verification repair
+// its own opt-in and a fenceable failure summary).
+func launchProfile(a Assignment, profileRaw []byte) (Profile, error) {
+	p, err := parseWorkloadProfile(profileRaw, a.ProfileSHA256)
+	if err != nil || (a.Repair != nil && !RepairAllowed(a, p)) {
+		return Profile{}, ErrInvalid
+	}
+	return p, nil
 }

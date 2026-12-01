@@ -62,15 +62,21 @@ func TestVerificationFailureIsRecordedWithTheRefusalAndBound(t *testing.T) {
 	if count() != 1 || state() != "failed:comparison-failed" {
 		t.Fatal("refusal and record not committed together", count(), state())
 	}
-	// No role reads the table yet, the verifier included.
+	// The verifier never reads the table (only the orchestrator does, for a
+	// forwarded refusal; see the verification repair tests).
 	if _, _, err = db.ReadVerificationFailure(ctx, r.ID, r.PayloadDigest); err == nil {
 		t.Fatal("the verifier read a failure summary without a reviewed read grant")
 	}
-	// A future consumer gets its own policy and grant; emulate one here.
+	// Emulate a consumer with its own policy and grant to check the read path.
 	if _, err = f.Admin.Pool.Exec(`CREATE POLICY fixture_consumer ON verification_failures FOR SELECT USING (current_user='aisdlc_verifier')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.Admin.Pool.Exec(`GRANT SELECT ON verification_failures TO aisdlc_verifier`); err != nil {
+	// The policy is schema, which the fixture's reset keeps: remove it so a
+	// rerun on the same disposable database starts clean.
+	t.Cleanup(func() { _, _ = f.Admin.Pool.Exec(`DROP POLICY IF EXISTS fixture_consumer ON verification_failures`) })
+	// Every reader also evaluates the orchestrator's repair policy (0049),
+	// whose subquery reads the repair decisions.
+	if _, err = f.Admin.Pool.Exec(`GRANT SELECT ON verification_failures,verification_repair_handoffs TO aisdlc_verifier`); err != nil {
 		t.Fatal(err)
 	}
 	got, digest, err := db.ReadVerificationFailure(ctx, r.ID, r.PayloadDigest)

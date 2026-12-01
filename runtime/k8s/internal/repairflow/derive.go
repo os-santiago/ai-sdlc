@@ -57,6 +57,11 @@ func Effect(load Loader) delivery.Effect {
 		if load == nil {
 			return nil, repair.ErrRepair
 		}
+		// The shared repair-candidate inbox routes by version; each route
+		// verifies the whole command and accepts only its own kind.
+		if repair.CommandVersion(raw) == repair.VerificationVersion {
+			return verificationEffect(ctx, tx, load, receipt, raw)
+		}
 		in, e := load(ctx)
 		if e != nil || !validInputs(in, "orchestrator") {
 			return nil, repair.ErrRepair

@@ -218,7 +218,14 @@ func run() error {
 		if admissionFeedback != "" && admissionFeedback != "false" && admissionFeedback != "true" {
 			return errors.New("invalid admission feedback option")
 		}
-		if err := db.ProvisionRolesForAdmissionFeedback(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true", externalReview == "true", admissionFeedback == "true"); err != nil {
+		// AI_SDLC_VERIFICATION_REPAIR is set only when the installation
+		// enables verification repair (with independent review); otherwise
+		// its ledger grants stay revoked.
+		verificationRepair := os.Getenv("AI_SDLC_VERIFICATION_REPAIR")
+		if verificationRepair != "" && verificationRepair != "false" && verificationRepair != "true" {
+			return errors.New("invalid verification repair option")
+		}
+		if err := db.ProvisionRolesForVerificationRepair(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true", externalReview == "true", admissionFeedback == "true", verificationRepair == "true"); err != nil {
 			return err
 		}
 		log.Print("schema and component database roles ready")

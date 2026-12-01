@@ -1,0 +1,393 @@
+package execution_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
+)
+
+func verificationOutcome(t *testing.T, f execution.RepairFixtureForTest, id string) string {
+	t.Helper()
+	var outcome string
+	if e := f.Admin.Pool.QueryRow(`SELECT outcome FROM verification_repair_handoffs WHERE verification_id=$1`, id).Scan(&outcome); e != nil {
+		t.Fatal("decision", e)
+	}
+	return outcome
+}
+
+func workStatus(t *testing.T, f execution.RepairFixtureForTest) (string, int) {
+	t.Helper()
+	var status string
+	var children int
+	if e := f.Admin.Pool.QueryRow(`SELECT status,(SELECT count(*) FROM execution_repairs) FROM work_items WHERE uuid=$1`, f.Command.WorkItemID).Scan(&status, &children); e != nil {
+		t.Fatal(e)
+	}
+	return status, children
+}
+
+// A "candidate-failed" refusal derives exactly one child through the signed
+// verifier and orchestrator inboxes; the child reads only the orchestrator's
+// re-parsed, re-filtered summary inside the fenced prompt block; the repaired
+// candidate goes through full verification and independent review again;
+// and a later rejection (here an independent request for changes) cannot
+// derive a second repair of either kind, failing the work closed.
+func TestConnectedVerificationRepairDerivesOneChildThenEndsTheRoute(t *testing.T) {
+	f, refused := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	var parentBudget string
+	if e := f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&parentBudget); e != nil {
+		t.Fatal(e)
+	}
+	// No role reads a failure record before the verifier forwards it, the
+	// verifier never reads one, and the worker never does.
+	var n int
+	if e := f.Orchestrator.Pool.QueryRow(`SELECT count(*) FROM verification_failures`).Scan(&n); e != nil || n != 0 {
+		t.Fatal("orchestrator read an unforwarded record", n, e)
+	}
+	for name, db := range map[string]*store.DB{"verifier": f.Verifier, "worker": f.Worker} {
+		if e := db.Pool.QueryRow(`SELECT count(*) FROM verification_failures`).Scan(&n); e == nil {
+			t.Fatal(name, "read failure records")
+		}
+	}
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if verificationOutcome(t, f, refused) != "forwarded" {
+		t.Fatal("not forwarded")
+	}
+	if e := f.Orchestrator.Pool.QueryRow(`SELECT count(*) FROM verification_failures`).Scan(&n); e != nil || n != 1 {
+		t.Fatal("orchestrator cannot read the forwarded record", n, e)
+	}
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+		t.Fatal("repeated handoff", sent, e)
+	}
+	if duplicate, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil || duplicate {
+		t.Fatal("derive", duplicate, e)
+	}
+	if duplicate, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil || !duplicate {
+		t.Fatal("duplicate derive", duplicate, e)
+	}
+	var child, parent string
+	var summary []byte
+	var calls int
+	if e := f.Admin.Pool.QueryRow(`SELECT r.child_request_id,r.parent_verification_id,f.summary,b.max_calls FROM execution_repairs r JOIN verification_repair_feedback f USING(child_request_id)
+ JOIN repair_model_budgets b ON b.allocation_id=r.child_allocation_id WHERE r.parent_review_id IS NULL`).Scan(&child, &parent, &summary, &calls); e != nil {
+		t.Fatal("lineage", e)
+	}
+	if parent != refused || calls != 3 {
+		t.Fatal("lineage or remaining allowance", parent, calls)
+	}
+	// The secret-bearing location was dropped (never rewritten) before the
+	// child could read it.
+	if strings.Contains(string(summary), execution.VerificationRepairSecretForTest) || !strings.Contains(string(summary), `"truncated":true`) {
+		t.Fatal("unfiltered summary", string(summary))
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal("child inbox", e)
+	}
+	p, l := f.Prepare(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil || !a.Repair.Reference.Verification() || a.Repair.Reference.VerificationID != refused || a.Repair.VerificationFailure == nil ||
+		len(a.Repair.VerificationFailure.FailingTests) != 1 || len(a.Repair.VerificationFailure.CompilerErrors) != 0 || a.Repair.RemainingCalls != 3 {
+		t.Fatal("repair assignment", e)
+	}
+	prompt := executor.BuildPrompt(a, "reviewed-policy")
+	if !strings.Contains(prompt, "<untrusted-verification-failure>\nfailing-test \"tests.test_words.test_count_words_longer\"\nmissing-dependencies false\ntruncated true\n</untrusted-verification-failure>") {
+		t.Fatal("prompt block", prompt)
+	}
+	var after string
+	if e = f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&after); e != nil || after != parentBudget {
+		t.Fatal("parent budget changed", e)
+	}
+	captureRepairChild(t, f, child, p, l)
+	var verificationID string
+	if e = f.Admin.Pool.QueryRow(`SELECT id FROM verification_requests WHERE candidate_id=$1`, child).Scan(&verificationID); e != nil {
+		t.Fatal(e)
+	}
+	// The repaired candidate passes verification and gets a fresh
+	// independent review; its rejection is terminal (one repair, shared).
+	review := execution.RejectRepairReviewForTest(t, f, verificationID)
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+		t.Fatal("review handoff of the repaired candidate", sent, e)
+	}
+	var outcome string
+	if e = f.Admin.Pool.QueryRow(`SELECT outcome FROM review_repair_handoffs WHERE review_id=$1`, review.ID).Scan(&outcome); e != nil || outcome != "terminal-rejection" {
+		t.Fatal("second repair allowed", outcome, e)
+	}
+	if _, e = relayRepair(t, f, "stop-rejected-work", nil); e != nil {
+		t.Fatal("closure", e)
+	}
+	if status, children := workStatus(t, f); status != "failed" || children != 1 {
+		t.Fatal("route did not end", status, children)
+	}
+}
+
+// captureRepairChild runs the prepared child with synthetic Kubernetes UIDs,
+// captures a changed cumulative candidate, cleans up and hands it to
+// verification through the signed verifier inbox.
+func captureRepairChild(t *testing.T, f execution.RepairFixtureForTest, child string, p execution.Prepared, l *execution.Lifecycle) {
+	t.Helper()
+	ctx := context.Background()
+	bundle, e := workspacebundle.Decode(p.Source())
+	if e != nil {
+		t.Fatal(e)
+	}
+	pod := store.NewID()
+	for _, kind := range []string{"config", "pod", "source"} {
+		if e := l.RunEffect(ctx, kind, func(_ context.Context, in execution.EffectInput) (store.LifecycleResult, error) {
+			r := store.LifecycleResult{UID: pod}
+			if kind == "config" {
+				r.UID = store.NewID()
+			}
+			if kind == "source" {
+				r.Digest, r.Bytes = authority.Digest(in.Source), len(in.Source)
+			}
+			return r, nil
+		}); e != nil {
+			t.Fatal(kind, e)
+		}
+	}
+	scope, e := l.ActivateModel(ctx, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
+	if e != nil || scope.Attempt != 2 {
+		t.Fatal("derived model activation", e)
+	}
+	if e = l.RunEffect(ctx, "start", func(context.Context, execution.EffectInput) (store.LifecycleResult, error) {
+		return store.LifecycleResult{UID: pod}, nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"repair fixture"}]}`)
+	reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, 1, request)
+	if e != nil || reserved.Reason != "reserved" {
+		t.Fatal("child reservation", e)
+	}
+	ref := reserved.Call.ModelCallRef
+	if decision, e := f.Worker.ClaimModelCall(ctx, ref); e != nil || !decision.Invoke {
+		t.Fatal("child dispatch", e)
+	}
+	response := []byte(`{"choices":[{"message":{"role":"assistant","content":"fixture repaired"}}]}`)
+	if _, e = f.Worker.FinishModelCall(ctx, ref, 200, response); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = f.Worker.AcknowledgeModelResponse(ctx, ref, authority.Digest(response), 200, len(response)); e != nil {
+		t.Fatal(e)
+	}
+	bundle.Files = append(bundle.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("repaired\n")})
+	exported, e := workspacebundle.Encode(bundle)
+	if e != nil {
+		t.Fatal(e)
+	}
+	zero := int32(0)
+	if e = l.RunEffect(ctx, "export", func(context.Context, execution.EffectInput) (store.LifecycleResult, error) {
+		return store.LifecycleResult{UID: pod, Digest: authority.Digest(exported), Bytes: len(exported), ExitCode: &zero}, nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = l.CaptureCandidate(ctx, exported); e != nil {
+		t.Fatal("capture", e)
+	}
+	execution.CleanupRepairForTest(t, f, l, child)
+	sent, e := execution.HandoffCandidate(ctx, f.Worker, func() (authority.Policy, authority.Identity, intake.Config, string, error) {
+		return f.Policy, f.Identities["worker"], f.Config, authority.Digest(f.Profile), nil
+	})
+	if e != nil || !sent {
+		t.Fatal("child verification handoff", sent, e)
+	}
+	if _, e = relayRepair(t, f, "verify-artifact", nil); e != nil {
+		t.Fatal("verification inbox", e)
+	}
+}
+
+// A refusal of the repaired candidate itself is terminal: a second
+// verification repair is never derived.
+func TestConnectedVerificationRepairSecondRefusalIsTerminal(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal(e)
+	}
+	p, l := f.Prepare(t, child)
+	captureRepairChild(t, f, child, p, l)
+	var second string
+	if e := f.Admin.Pool.QueryRow(`SELECT id FROM verification_requests WHERE candidate_id=$1`, child).Scan(&second); e != nil {
+		t.Fatal(e)
+	}
+	execution.RefuseRepairableForTest(t, f, second)
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+		t.Fatal("second handoff", sent, e)
+	}
+	if verificationOutcome(t, f, second) != "terminal-rejection" {
+		t.Fatal("second refusal not terminal")
+	}
+	if _, e := relayRepair(t, f, "stop-rejected-work", nil); e != nil {
+		t.Fatal("closure", e)
+	}
+	if status, children := workStatus(t, f); status != "failed" || children != 1 {
+		t.Fatal("second refusal retried", status, children)
+	}
+}
+
+// Each ineligible refusal records one explicit terminal outcome, never a
+// child, and the orchestrator closes the work only through the signed stop.
+func TestConnectedVerificationRepairIneligibleOutcomes(t *testing.T) {
+	ctx := context.Background()
+	for name, c := range map[string]struct {
+		options execution.VerificationRepairOptionsForTest
+		setup   func(*testing.T, execution.RepairFixtureForTest)
+		outcome string
+	}{
+		"profile not opted in": {options: execution.VerificationRepairOptionsForTest{Disabled: true}, outcome: "not-authorized"},
+		"no test report":       {options: execution.VerificationRepairOptionsForTest{NoTestReport: true}, outcome: "no-test-report"},
+		"exhausted": {setup: func(t *testing.T, f execution.RepairFixtureForTest) {
+			if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET reserved_calls=max_calls WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+				t.Fatal(e)
+			}
+		}, outcome: "exhausted"},
+		"expired": {setup: func(t *testing.T, f execution.RepairFixtureForTest) {
+			if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+				t.Fatal(e)
+			}
+		}, outcome: "expired"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, refused := execution.NewVerificationRepairFixtureForTest(t, c.options)
+			if c.setup != nil {
+				c.setup(t, f)
+			}
+			if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+				t.Fatal("terminal handoff", sent, e)
+			}
+			if got := verificationOutcome(t, f, refused); got != c.outcome {
+				t.Fatal("outcome", got)
+			}
+			var n int
+			if e := f.Orchestrator.Pool.QueryRow(`SELECT count(*) FROM verification_failures`).Scan(&n); e != nil || n != 0 {
+				t.Fatal("a terminal refusal exposed its record", n, e)
+			}
+			if _, e := relayRepair(t, f, "stop-rejected-work", nil); e != nil {
+				t.Fatal("closure", e)
+			}
+			if status, children := workStatus(t, f); status != "failed" || children != 0 {
+				t.Fatal("ineligible refusal", status, children)
+			}
+		})
+	}
+}
+
+var _ = failuresummary.Valid
+
+// A forwarded repair whose deadline passes before its child reaches the
+// worker gets a signed "expired" stop naming the unstarted child, and the
+// orchestrator closes the work without manufacturing an execution.
+func TestConnectedVerificationRepairUnstartedChildExpires(t *testing.T) {
+	f, refused := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	for _, table := range []string{"model_budgets", "repair_model_budgets"} {
+		if _, e := f.Admin.Pool.Exec(`UPDATE `+table+` SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+		t.Fatal("expired stop", sent, e)
+	}
+	var stop []byte
+	if e := f.Admin.Pool.QueryRow(`SELECT payload FROM verification_repair_stops WHERE verification_id=$1`, refused).Scan(&stop); e != nil ||
+		!strings.Contains(string(stop), `"reason":"expired"`) || !strings.Contains(string(stop), `"unstartedChildID":"`+child+`"`) {
+		t.Fatal("expired stop fact", string(stop), e)
+	}
+	if _, e := relayRepair(t, f, "stop-rejected-work", nil); e != nil {
+		t.Fatal("closure", e)
+	}
+	var executions int
+	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM execution_requests WHERE id=$1`, child).Scan(&executions); e != nil || executions != 0 {
+		t.Fatal("child manufactured", executions, e)
+	}
+	if status, _ := workStatus(t, f); status != "failed" {
+		t.Fatal("expired repair not closed", status)
+	}
+}
+
+// The worker filters the child's summary again with the bound manifest's
+// secret literals (dropping, never rewriting), even if the stored summary
+// carried a secret-bearing entry.
+func TestConnectedVerificationRepairWorkerFiltersAgain(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	leaked := `{"failingTests":["tests.T.` + execution.VerificationRepairSecretForTest + `","tests.T.ok"],"compilerErrors":[],"missingDependencies":false,"truncated":false}`
+	if _, e := f.Admin.Pool.Exec(`UPDATE verification_repair_feedback SET summary=$2::bytea,summary_digest=$3 WHERE child_request_id=$1`, child, []byte(leaked), authority.Digest([]byte(leaked))); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal(e)
+	}
+	p := f.PrepareOnly(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil || a.Repair.VerificationFailure == nil || len(a.Repair.VerificationFailure.FailingTests) != 1 ||
+		a.Repair.VerificationFailure.FailingTests[0] != "tests.T.ok" || !a.Repair.VerificationFailure.Truncated {
+		t.Fatal("worker did not filter", e)
+	}
+	if strings.Contains(string(p.Assignment()), execution.VerificationRepairSecretForTest) {
+		t.Fatal("secret reached the assignment")
+	}
+}
+
+// The orchestrator requires the original signed generation's own profile:
+// an installation whose profile changed after the refusal (even to another
+// opted-in profile) derives nothing.
+func TestConnectedVerificationRepairRequiresTheOriginalProfile(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	changed := f
+	changed.Runtime.Profile.MaxSteps++
+	changed.Profile, _ = json.Marshal(changed.Runtime.Profile)
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(changed, "orchestrator")); e == nil {
+		t.Fatal("a changed profile derived a child")
+	}
+	if _, children := workStatus(t, f); children != 0 {
+		t.Fatal("child reserved")
+	}
+}

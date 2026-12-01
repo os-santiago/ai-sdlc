@@ -1149,7 +1149,7 @@
     if (s.degraded.length) rows.push([t('tt.degraded'), s.degraded.map((d) => d.diagnostic).join(', ')]);
     if (s.stale) rows.push([t('tt.stale'), t('tt.queuedover', { d: fmtDuration(Number(s.stale.attributes && s.stale.attributes.waitedMs) || 0) })]);
     const attrs = s.terminal && s.terminal.attributes;
-    if (attrs) for (const k of ['phase', 'exitCode', 'changes', 'reason', 'round', 'childAttempt']) if (attrs[k]) rows.push([k, attrs[k]]);
+    if (attrs) for (const k of ['phase', 'exitCode', 'changes', 'reason', 'round', 'childAttempt', 'repair']) if (attrs[k]) rows.push([k, attrs[k]]);
     return { title: (lane.issue ? '#' + lane.issue + ' · ' : '') + stageName(s.stage), rows };
   }
   function markerTooltip(lane, items) {

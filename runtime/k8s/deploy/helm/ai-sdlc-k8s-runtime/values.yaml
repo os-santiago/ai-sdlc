@@ -288,6 +288,16 @@ admissionFeedback:
 verificationFailureSummary:
   enabled: false
 
+# Verification repair (docs/operations/verification-repair.md): derive one
+# bounded repair generation from a "candidate-failed" refusal, using only the
+# original remaining budget and deadlines. Off by default. Requires
+# verification mode, independent review, verificationFailureSummary and a
+# generation profile with maxRepairs 1 and verificationRepair (the installer's
+# --verification-repair writes both). Not retroactive: the profile opt-in is
+# bound into each original signed generation.
+verificationRepair:
+  enabled: false
+
 merge:
   enabled: false
   configJSON: ""

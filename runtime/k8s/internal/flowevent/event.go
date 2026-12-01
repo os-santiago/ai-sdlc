@@ -118,6 +118,9 @@ var attributeKeys = map[string]bool{
 	"previousAttempt": true, "waitedMs": true, "effects": true, "source": true, "effect": true,
 	// v2: external review rounds and generator tool calls.
 	"round": true, "childAttempt": true, "reply": true,
+	// v2: the parent kind of a repair child generation, and verification
+	// repair decisions.
+	"repair": true,
 }
 
 // legacyAttributeKeys are the attribute keys of LegacyVersion.

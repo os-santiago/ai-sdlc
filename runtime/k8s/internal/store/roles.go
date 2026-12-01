@@ -107,6 +107,17 @@ func (db *DB) ProvisionRolesForExternalReview(ctx context.Context, passwords map
 // enables the feature, which requires publication: the admission controller
 // may then record a pending comment and the release manager may send it.
 func (db *DB) ProvisionRolesForAdmissionFeedback(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback bool) error {
+	return db.ProvisionRolesForVerificationRepair(ctx, passwords, mode, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback, false)
+}
+
+// ProvisionRolesForVerificationRepair also grants the verification repair
+// ledger (docs/operations/verification-repair.md) only when the installation
+// enables the feature, which requires verification and independent review
+// (and review repair's profile, checked by the installer and the chart).
+func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback, verificationRepair bool) error {
+	if verificationRepair && (mode != "verification" || !review) {
+		return errors.New("verification repair requires verification and independent review")
+	}
 	if admissionFeedback && !publication {
 		return errors.New("admission feedback requires verified publication")
 	}
@@ -240,6 +251,16 @@ func (db *DB) ProvisionRolesForAdmissionFeedback(ctx context.Context, passwords 
 				}
 				if component == "worker" {
 					statements = append(statements, `GRANT SELECT,INSERT ON verification_handoffs TO `+role)
+				}
+				if verificationRepair {
+					switch component {
+					case "orchestrator":
+						statements = append(statements, verificationRepairOrchestratorPrivileges...)
+					case "verifier":
+						statements = append(statements, verificationRepairVerifierPrivileges...)
+					case "worker":
+						statements = append(statements, verificationRepairWorkerPrivileges...)
+					}
 				}
 				if component == "verifier" {
 					statements = append(statements, verificationPrivileges...)

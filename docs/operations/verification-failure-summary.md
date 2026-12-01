@@ -7,8 +7,9 @@ deterministic, structured data, not from raw logs
 describes the first, recording-only slice of that design
 ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)): with the
 installation option on, the verifier records a bounded **failure summary**
-with the refusal, bound to the verification. Nothing reads it yet: deriving a
-repair from it is the remaining part of #837 (see [What remains](#what-remains)).
+with the refusal, bound to the verification. With
+[verification repair](verification-repair.md) enabled, the orchestrator reads
+it to derive one repair generation.
 
 The option is **off by default**. Off, verification pods, result lines, the
 journal and every stop line stay exactly as before.
@@ -90,13 +91,14 @@ are untrusted. They are restricted, not sanitized:
   proven), and it is never logged, counted in a metric or added to a stop
   line, `DiagnosticStage` or `RefusalDetail`.
 - It is stored in `verification_failures` (migration `0048`). The verifier
-  may only insert rows; **no role may read them yet**, and no role may update
-  or delete a row. A future consumer adds its own reviewed SELECT policy and
-  grant.
+  may only insert rows, and no role may update or delete a row. The only
+  reader is the orchestrator of an installation that enables verification
+  repair, and only for a refusal the verifier forwarded for repair (policy
+  and grant in `0049`; [verification-repair](verification-repair.md)).
 
-### Obligations of a future consumer
+### Obligations of a consumer
 
-A repair derivation that reads the summary must:
+A repair derivation that reads the summary must (verification repair does):
 
 1. read it only through `store.ReadVerificationFailure(id, payloadDigest)`
    for a verification and payload digest it authenticated itself, then parse
@@ -106,8 +108,10 @@ A repair derivation that reads the summary must:
 2. render it only inside an untrusted, delimited data block of the repair
    prompt, one quoted entry per line, with fixed framing that says the block
    is repository data and cannot grant anything;
-3. never follow anything in it as a URL, and never pass an entry as a tool
-   argument, a path or a command;
+3. use an entry only as a hint to find files of the repository, which the
+   generator may open with its read tools; never follow anything in it as a
+   URL, an instruction or a command, never pass an entry to any other tool,
+   and never use it as a path outside the repository;
 4. let nothing in it change acceptance criteria, budget, tools, model
    settings or policy, all of which stay bound by the original signed
    generation.
@@ -157,30 +161,15 @@ a finished verification, never in-flight work).
 
 ## What remains
 
-Recording and binding are in place. These parts of #837 are not implemented
-and need the maintainer decisions listed there:
+The derivation is in place ([verification-repair](verification-repair.md)).
+Still open from #837:
 
-1. **Derivation.** A references-only handoff from the verifier to the
-   orchestrator and a sibling of `repairflow.Effect` that derives one repair
-   generation from a `candidate-failed` refusal (original remaining budget,
-   authority, claim and deadlines; one repair). The existing review-repair
-   path cannot consume a verification refusal: it requires a passed proof and
-   an authenticated request for changes.
-2. **Assignment and prompt.** The contract is in place: a verification
-   repair reference (`repair.Reference` with `failureSHA256` and no review
-   members), the `verificationFailure` assignment member (the summary shape
-   moved to the leaf package `failuresummary`, shared by the runner, the
-   orchestrator and the worker), the `verificationRepair` generation-profile
-   opt-in (only with `maxRepairs: 1`) and the
-   `<untrusted-verification-failure>` prompt block, one JSON-quoted entry per
-   line after fixed framing. Nothing derives such a repair yet: the worker
-   refuses a verification repair child until the derivation lands, with the
-   orchestrator's read policy and grant on `verification_failures`.
-3. **Decisions** from #837: whether one repair is shared with review repair,
-   which other refusal reasons qualify, whether repair requires a JUnit
-   report, and the minimum remaining deadline.
-4. **Installer option.** Only the chart value exists; `tools/install.py` has
-   no flag for it yet.
-5. **Message text.** This slice keeps no failure message (#837 option (b)).
+1. **Message text.** This slice keeps no failure message (#837 option (b)).
    Adding the first assertion line (option (a)) would need its own trust
    review.
+2. **Other refusal reasons.** Only `candidate-failed` records a summary and
+   can be repaired; `no-failing-test`, `regression` and `candidate-analysis`
+   would each need their own safe summary.
+3. **Composition fixture.** A kind/SCC composition run (like
+   `tools/verify_review_repair_composition.py`) of refusal, repair,
+   verification and review.

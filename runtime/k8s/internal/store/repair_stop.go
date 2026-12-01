@@ -79,18 +79,24 @@ func CloseRejectedWork(ctx context.Context, tx *sql.Tx, s repair.Stop, raw []byt
 	if tx.QueryRowContext(ctx, `SELECT payload FROM review_repair_stops WHERE review_id=$1 AND work_item_uuid=$2 AND payload_digest=$3`, s.ReviewID, s.WorkItemID, authority.Digest(raw)).Scan(&stored) != nil || !bytes.Equal(stored, raw) {
 		return "", ErrExecution
 	}
-	if _, e := tx.ExecContext(ctx, `SELECT public.lock_repair_parent_budget($1::uuid)`, s.WorkItemID); e != nil {
+	return closeRejectedWork(ctx, tx, s.WorkItemID, s.Repository, candidate, s.UnstartedChildID, issue, generation)
+}
+
+// closeRejectedWork is the bounded closure shared by review and verification
+// repair stops, after the caller checked its committed stop fact.
+func closeRejectedWork(ctx context.Context, tx *sql.Tx, work, repository, candidate, unstartedChild string, issue int, generation int64) (string, error) {
+	if _, e := tx.ExecContext(ctx, `SELECT public.lock_repair_parent_budget($1::uuid)`, work); e != nil {
 		return "", ErrExecution
 	}
 	var status string
-	if tx.QueryRowContext(ctx, `SELECT status FROM work_items WHERE uuid=$1 FOR UPDATE`, s.WorkItemID).Scan(&status) != nil {
+	if tx.QueryRowContext(ctx, `SELECT status FROM work_items WHERE uuid=$1 FOR UPDATE`, work).Scan(&status) != nil {
 		return "", ErrExecution
 	}
 	if status != "running" {
 		return "preserved", nil
 	}
 	var current bool
-	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM intake_heads WHERE repository=$1 AND issue_number=$2 AND generation=$3)`, s.Repository, issue, generation).Scan(&current) != nil {
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM intake_heads WHERE repository=$1 AND issue_number=$2 AND generation=$3)`, repository, issue, generation).Scan(&current) != nil {
 		return "", ErrExecution
 	}
 	if !current {
@@ -106,10 +112,10 @@ func CloseRejectedWork(ctx context.Context, tx *sql.Tx, s repair.Stop, raw []byt
  AND NOT EXISTS(SELECT 1 FROM execution_repairs r JOIN repair_model_budgets b USING(work_item_uuid) WHERE r.work_item_uuid=$1 AND NOT (
   (r.child_request_id=$2 AND b.state='stopped' AND b.stop_reason='candidate-captured' AND $3='')
   OR (r.parent_candidate_id=$2 AND r.child_request_id=$3 AND b.state='reserved' AND b.expires_at<=clock_timestamp()
-   AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id))))`, s.WorkItemID, candidate, s.UnstartedChildID).Scan(&safe) != nil || !safe {
+   AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id))))`, work, candidate, unstartedChild).Scan(&safe) != nil || !safe {
 		return "", ErrExecution
 	}
-	if _, e := tx.ExecContext(ctx, `UPDATE work_items SET status='failed',updated_at=clock_timestamp() WHERE uuid=$1 AND status='running'`, s.WorkItemID); e != nil {
+	if _, e := tx.ExecContext(ctx, `UPDATE work_items SET status='failed',updated_at=clock_timestamp() WHERE uuid=$1 AND status='running'`, work); e != nil {
 		return "", ErrExecution
 	}
 	return "failed", nil

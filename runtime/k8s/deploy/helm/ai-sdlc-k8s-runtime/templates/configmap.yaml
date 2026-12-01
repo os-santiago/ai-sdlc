@@ -27,6 +27,12 @@ data:
   {{- if and (.Values.verificationFailureSummary).enabled (eq .Values.runtime.mode "verification") }}
   AI_SDLC_VERIFICATION_FAILURE_SUMMARY: "true"
   {{- end }}
+  {{- if (.Values.verificationRepair).enabled }}
+  {{- if not (and (.Values.verificationFailureSummary).enabled .Values.review.enabled (eq .Values.runtime.mode "verification")) }}
+  {{- fail "verification repair requires verification mode, independent review and verification failure summaries" }}
+  {{- end }}
+  AI_SDLC_VERIFICATION_REPAIR: "true"
+  {{- end }}
   AI_SDLC_RUNTIME_MODE: {{ .Values.runtime.mode | quote }}
   {{- if .Values.openshift.enabled }}
   AI_SDLC_PLATFORM: openshift
