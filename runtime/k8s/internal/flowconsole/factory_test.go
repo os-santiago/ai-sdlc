@@ -119,7 +119,7 @@ func TestFactoryLiveFixture(t *testing.T) {
 	}
 	// Generation: three candidates captured (#1, #2, #14) and the child's,
 	// two stops (#2 uncertain, #14 authority-revoked).
-	if g := st["generation"]; g.Completed != 4 || g.Stopped != 2 || g.Refused != 0 || g.Runs != 5 || g.Waits != 5 {
+	if g := st["generation"]; g.Completed != 4 || g.Stopped != 2 || g.Refused != 0 || g.Runs != 5 || g.Waits != 6 {
 		t.Fatalf("generation %+v", g)
 	}
 	if v := st["verification"]; v.Completed != 2 || v.Refused != 2 || v.Runs != 4 {
@@ -132,10 +132,10 @@ func TestFactoryLiveFixture(t *testing.T) {
 		t.Fatalf("merge %+v", m)
 	}
 	// The queue p90 is #14's second work item, which waited 9 min 6 s for its
-	// claim (546 s). #14's first work item waited unclaimed until its
-	// authority was revoked after the second was admitted: a replaced work
-	// item's wait is not counted, and it is never processing time.
-	if g := st["generation"]; *g.QueueP90Ms != 546477 || g.Waits != 5 {
+	// claim (546 s). #14's first work item waited unclaimed until the second
+	// was planned (203 s; its authority was revoked later): a replaced work
+	// item's wait ends when it was replaced, and is never processing time.
+	if g := st["generation"]; *g.QueueP90Ms != 546477 || g.Waits != 6 || g.QueueTotalMs != 1176217 {
 		t.Fatalf("generation queue %+v", g)
 	}
 	if doc.Bottleneck == nil || doc.Bottleneck.Station != "generation" || doc.Bottleneck.Metric != "load-share" || doc.Bottleneck.Share <= 0.5 {
@@ -635,17 +635,20 @@ func TestFactoryOpenWaitOfAnEndedFlowIsNotCounted(t *testing.T) {
 	if r := doc.Stations[4]; r.Waiting != 1 || r.StaleWaiting != 0 || r.QueueTotalMs != 300000 || r.Waits != 0 || doc.Yield.InProgress != 1 {
 		t.Fatalf("%+v", r)
 	}
-	// Past the stale-wait threshold its age counts only up to the threshold
-	// and the wait is flagged stale: the deriver's own threshold when its
-	// stale-wait marker is there, else DefaultStaleWait.
+	// Past the stale-wait threshold its whole age still counts, and it is
+	// flagged stale: the console's threshold, or the collector's own when
+	// its stale-wait marker is there.
 	doc = Factory(c.events, Status{}, c.at.Add(time.Hour))
-	if r := doc.Stations[4]; r.Waiting != 1 || r.StaleWaiting != 1 || r.QueueTotalMs != DefaultStaleWait.Milliseconds() {
+	if r := doc.Stations[4]; r.Waiting != 1 || r.StaleWaiting != 1 || r.QueueTotalMs != 3600000 {
 		t.Fatalf("%+v", r)
 	}
-	c.add(15*time.Minute, 1, "review", "queued", flowevent.KindWaiting, "stale-wait")
-	doc = Factory(c.events, Status{}, c.at.Add(time.Hour))
-	if r := doc.Stations[4]; r.StaleWaiting != 1 || r.QueueTotalMs != (15*time.Minute).Milliseconds() {
-		t.Fatalf("%+v", r)
+	if r := FactoryWith(c.events, Status{}, c.at.Add(time.Hour), 2*time.Hour).Stations[4]; r.StaleWaiting != 0 || r.QueueTotalMs != 3600000 {
+		t.Fatalf("configured threshold %+v", r)
+	}
+	queuedAt := c.at
+	c.add(30*time.Minute, 1, "review", "queued", flowevent.KindWaiting, "stale-wait")
+	if r := FactoryWith(c.events, Status{}, queuedAt.Add(45*time.Minute), 2*time.Hour).Stations[4]; r.StaleWaiting != 1 || r.QueueTotalMs != (45*time.Minute).Milliseconds() {
+		t.Fatalf("marker threshold %+v", r)
 	}
 }
 
@@ -696,7 +699,8 @@ func TestFactoryReplacedWorkItemDoesNotKeepTheFlowRunning(t *testing.T) {
 	if f.Outcome != OutcomeFailed || f.Category != "verification-refused" || f.Cause != "regression" {
 		t.Fatalf("%+v", f)
 	}
-	if g := doc.Stations[2]; g.Waiting != 0 || g.QueueTotalMs != 10000 || g.Waits != 1 {
+	// The older work item's wait ends when the newer one is planned (62 s).
+	if g := doc.Stations[2]; g.Waiting != 0 || g.QueueTotalMs != 72000 || g.Waits != 2 {
 		t.Fatalf("%+v", g)
 	}
 	// Its late stop or quarantine is an interruption, never the outcome.
@@ -864,5 +868,70 @@ func TestFactoryCauseFromDerivedStopRecord(t *testing.T) {
 	}
 	if f, ok := causes[CauseNotRecorded]; !ok || !f.Decided.Time.Equal(done) {
 		t.Fatalf("%+v", doc.Flows)
+	}
+}
+
+// A stuck queue is the bottleneck: twenty flows waiting three hours at
+// verification outweigh their generation time, and the line flags them
+// stale.
+func TestFactoryStuckQueueIsTheBottleneck(t *testing.T) {
+	var events []flowevent.Event
+	var end time.Time
+	for i := 0; i < 20; i++ {
+		b := newFB(t, 200+i).admitted().stage(1, "execution", C(), "").add(time.Second, 1, "verification", "queued", flowevent.KindWaiting, "")
+		events = append(events, b.events...)
+		if b.at.After(end) {
+			end = b.at
+		}
+	}
+	doc := FactoryWith(events, Status{}, end.Add(3*time.Hour), 10*time.Minute)
+	b := doc.Bottleneck
+	if b == nil || b.Station != "verification" || b.StaleWaiting != 20 || b.Share < 0.9 {
+		t.Fatalf("%+v", b)
+	}
+}
+
+// History truncated by the hub: an older work item whose only retained
+// event is its late stop never replaces the newer one, so the newer one's
+// refusal still decides the flow.
+func TestFactoryTruncatedOlderWorkItemNeverLooksNewer(t *testing.T) {
+	b := newFB(t, 33).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "no-test-change")
+	newer := b.item
+	b.item = "00000000-0000-4000-8000-000000003333"
+	b.add(time.Second, 1, "execution", "stop", flowevent.KindStoppedSafely, "authority-revoked").
+		add(time.Second, 1, "execution", "cleanup", flowevent.KindQuarantined, "cleanup-uncertain")
+	b.item = newer
+	f := classifyOne(t, b)
+	if f.Outcome != OutcomeFailed || f.Category != "verification-refused" || f.Cause != "no-test-change" || f.Interruptions != 1 {
+		t.Fatalf("%+v", f)
+	}
+	// Alone in the flow, such a stop still decides it.
+	only := newFB(t, 34).add(0, 1, "execution", "stop", flowevent.KindStoppedSafely, "authority-revoked")
+	if f := classifyOne(t, only); f.Category != "generation-stopped" {
+		t.Fatalf("%+v", f)
+	}
+}
+
+// A merge without a work item, after a delivery with no work in between,
+// measures its lead time from the flow's first event, never from the zero
+// time.
+func TestFactoryLeadTimeZeroGuard(t *testing.T) {
+	b := newFB(t, 62).admitted().stage(1, "execution", C(), "").delivered(1)
+	b.item = ""
+	b.add(time.Second, 1, "merge", "verdict", C(), "")
+	doc := Factory(b.events, Status{}, b.at)
+	if doc.Lots.Count != 2 || doc.Lots.Deliveries[0].LeadTimeMs != ms(b.at.Sub(b.events[0].Time)) {
+		t.Fatalf("%+v", doc.Lots.Deliveries)
+	}
+}
+
+// An admission refusal of a new revision while a work item runs does not
+// end the flow: the work is still running.
+func TestFactoryAdmissionRefusalWhileWorkRuns(t *testing.T) {
+	b := newFB(t, 35).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 0, "admission", "decision", flowevent.KindFailed, "rejected", "decision", "rejected", "risk", "low")
+	if f := classifyOne(t, b); f.Outcome != OutcomeInProgress || f.Station != "generation" || f.State != "working" || f.Interruptions != 1 {
+		t.Fatalf("%+v", f)
 	}
 }

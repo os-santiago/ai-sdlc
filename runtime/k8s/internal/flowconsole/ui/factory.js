@@ -179,6 +179,7 @@
     if (!b) line.textContent = t('fx.bn.none');
     else if (b.metric === 'load-share') line.textContent = t('fx.bn.load', { station: stationLabel(b.station, t), p: pct(b.share), d: dur(b.loadMs), wip: b.wip });
     else line.textContent = t('fx.bn.wip', { station: stationLabel(b.station, t), wip: b.wip });
+    if (b && b.staleWaiting) line.textContent += t('fx.bn.stale', { n: b.staleWaiting });
   }
 
   function renderLots(d) {

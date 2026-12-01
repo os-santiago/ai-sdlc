@@ -263,10 +263,14 @@ tooltips and the *Definitions* panel).
     admission, a planned work item, a forwarded repair or an external
     review round or child) and no other work item of the flow is still
     running. A newer work item of the flow (a new revision admitted again)
-    replaces the older ones: an older work item no longer counts as running
-    even if its stop never arrives, and its late stop or quarantine, for
-    example an authority revocation, interrupts the flow but does not end
-    it;
+    replaces the older ones from its first start (its planning event or a
+    queued, claimed or retried stage): an older work item no longer counts
+    as running even if its stop never arrives, and its late stop or
+    quarantine, for example an authority revocation, interrupts the flow but
+    does not end it. A work item whose first retained event is a stop or a
+    quarantine (its start was evicted from the history) never replaces
+    another, and while another work item was seen starting its stop only
+    interrupts the flow;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
     passed deadline or a person needed). In-progress flows are never
@@ -319,10 +323,13 @@ tooltips and the *Definitions* panel).
     event has it). A wait that ended in a stop without a claim lasts until
     the stop. Waits still open in flows in progress are counted apart
     (*waiting*); their age counts in the queue total, not in the
-    percentiles, and only up to the stale-wait threshold (the collector's,
-    from its `stale-wait` marker, else 10 min): a longer one is flagged
-    *stale*. Open waits of a replaced work item, or of a flow that ended,
-    have no recorded end and are not counted;
+    percentiles, with its whole age, so a stuck queue shows in the totals
+    and the bottleneck. Past the stale-wait threshold (the collector's, from
+    its `stale-wait` marker, else the console's `-stale-wait`, default
+    10 min) it is also flagged *stale*, on the station and on the
+    bottleneck line. An open wait of a work item that a newer one replaced
+    ends when it was replaced; an open wait of a flow that ended has no
+    recorded end and is not counted;
   - *Processing p50 / p90*: claim to the run's terminal event (candidate,
     verdict or stop), cut at the first block or quarantine inside the run,
     so waiting and blocked time are never processing time. It is not

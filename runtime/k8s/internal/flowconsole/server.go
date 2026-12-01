@@ -67,6 +67,9 @@ type Server struct {
 	Ready func() bool
 	// MaxSnapshots bounds concurrent /api/snapshot requests.
 	MaxSnapshots int
+	// StaleWait is the console's stale-wait threshold; /api/factory flags
+	// open waits past it. Zero uses DefaultStaleWait.
+	StaleWait time.Duration
 
 	streams   chan struct{}
 	snapshots chan struct{}
@@ -252,7 +255,7 @@ func (s *Server) factory(w http.ResponseWriter, r *http.Request) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	doc := Factory(s.Hub.Events(), status, now)
+	doc := FactoryWith(s.Hub.Events(), status, now, s.StaleWait)
 	w.Header().Set("Content-Type", "application/json")
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
 	json.NewEncoder(w).Encode(doc)

@@ -168,9 +168,9 @@ type FactoryFlow struct {
 //     the queued and claim events of the same work item, attempt and stage;
 //     a wait that ended in a stop without a claim lasts until the stop);
 //     Waiting counts waits still open in flows in progress, and
-//     QueueTotalMs includes their age up to the stale-wait threshold;
-//     StaleWaiting counts those older than it. Waits of a work item that a
-//     newer one replaced are not counted;
+//     QueueTotalMs includes their whole age; StaleWaiting flags those older
+//     than the stale-wait threshold. An open wait of a work item that a
+//     newer one replaced ends when it was replaced;
 //   - Processing: claim to terminal event of the same run, cut at a lapsed
 //     lease or other block inside it. Not measured where the station makes
 //     decisions without a run (intake, admission, repair) or where its span
@@ -206,6 +206,9 @@ type FactoryBottleneck struct {
 	Share   float64 `json:"share,omitempty"`
 	LoadMs  int64   `json:"loadMs,omitempty"`
 	WIP     int     `json:"wip"`
+	// StaleWaiting flags the station's open waits past the stale-wait
+	// threshold.
+	StaleWaiting int `json:"staleWaiting,omitempty"`
 }
 
 // FactoryLots are the deliveries (merge verdicts completed) per bucket of
@@ -457,14 +460,14 @@ type position struct {
 	at             time.Time
 }
 
-// othersRunning reports a running work item other than item.
-func othersRunning(open map[string]bool, item string) bool {
-	for other := range open {
-		if other != item {
-			return true
-		}
-	}
-	return false
+// birth reports the event at which a work item is known to exist and to be
+// the flow's newest: a start (its planning event, or a queued, claimed or
+// retried stage of its work). A stop,
+// quarantine or any other event is never a birth, so a work item whose only
+// retained event is its late stop (history truncated by the hub) never looks
+// newer than the work item that replaced it.
+func birth(e flowevent.Event) bool {
+	return e.WorkItem != "" && start(e)
 }
 
 // classify decides one flow from its lane's events, sorted by Sort.
@@ -474,7 +477,16 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 	var delivered, stop, trigger, quarantine, blocked *flowevent.Event
 	open := map[string]bool{}       // work items with work running
 	superseded := map[string]bool{} // work items a newer work item replaced
-	seen := map[string]bool{}
+	born := map[string]bool{}       // work items seen at their birth
+	// interrupts reports a stop or quarantine that cannot end the flow: of a
+	// replaced work item, of a work item never seen born while another one
+	// was, or a decision without a work item (admission) while work runs.
+	interrupts := func(item string) bool {
+		if item == "" {
+			return len(open) > 0
+		}
+		return superseded[item] || (!born[item] && len(born) > 0)
+	}
 	positions := map[string]position{} // work item ("" for intake and admission) -> where it is
 	origins := map[string]bool{}
 	var pathAt time.Time
@@ -508,12 +520,12 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		if e.Stage == "verification" && e.Step == "repair" && e.Kind == flowevent.KindProgressed {
 			f.Repaired, origins["verification"] = true, true
 		}
-		if e.WorkItem != "" && !seen[e.WorkItem] {
+		if birth(*e) && !born[e.WorkItem] {
 			// A newer work item of the flow replaces the older ones (a new
 			// revision admitted again): an older one whose stop never
 			// arrives no longer counts as running.
-			seen[e.WorkItem] = true
-			for item := range open {
+			born[e.WorkItem] = true
+			for item := range born {
 				if item != e.WorkItem {
 					delete(open, item)
 					superseded[item] = true
@@ -549,8 +561,8 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				delivered = nil
 			}
 			delete(open, e.WorkItem)
-			if superseded[e.WorkItem] || othersRunning(open, e.WorkItem) {
-				// Another work item of the flow is still running: this stop
+			if interrupts(e.WorkItem) {
+				// A newer or running work item carries the flow on: this stop
 				// interrupted the flow but did not end it.
 				f.Interruptions++
 				break
@@ -565,7 +577,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		case e.Kind == flowevent.KindQuarantined:
 			// Like a stop, a quarantine of a replaced work item, or while
 			// another work item runs, does not end the flow.
-			if !superseded[e.WorkItem] && !othersRunning(open, e.WorkItem) {
+			if !interrupts(e.WorkItem) {
 				quarantine = e
 			}
 		case e.Kind == flowevent.KindBlocked:
@@ -652,8 +664,17 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 }
 
 // Factory computes the factory document over events (any order), read at
-// now, with the source's status.
+// now, with the source's status and DefaultStaleWait.
 func Factory(events []flowevent.Event, status Status, now time.Time) FactoryDocument {
+	return FactoryWith(events, status, now, DefaultStaleWait)
+}
+
+// FactoryWith is Factory with the console's stale-wait threshold, which
+// flags open waits (the collector's own stale-wait marker wins when present).
+func FactoryWith(events []flowevent.Event, status Status, now time.Time, staleWait time.Duration) FactoryDocument {
+	if staleWait <= 0 {
+		staleWait = DefaultStaleWait
+	}
 	now = now.UTC()
 	list := append([]flowevent.Event(nil), events...)
 	flowevent.Sort(list)
@@ -771,7 +792,7 @@ func Factory(events []flowevent.Event, status Status, now time.Time) FactoryDocu
 	for _, f := range flows {
 		running[f.Lane] = f.Outcome == OutcomeInProgress
 	}
-	doc.Stations = stations(byLane, lanes, wip, running, now)
+	doc.Stations = stations(byLane, lanes, wip, running, now, staleWait)
 	doc.Bottleneck = bottleneck(doc.Stations)
 	doc.Lots = lots(doc.Lots.Deliveries, leads, doc.Window)
 	doc.Incidents = incidents(byLane, lanes, flows)
@@ -810,7 +831,7 @@ func completes(e flowevent.Event, station string, repairChild bool) bool {
 	return e.Step == "verdict" && e.Kind == flowevent.KindCompleted
 }
 
-func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[string]int, running map[string]bool, now time.Time) []FactoryStation {
+func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[string]int, running map[string]bool, now time.Time, staleWait time.Duration) []FactoryStation {
 	work := stationWork()
 	index := map[string]*FactoryStation{}
 	out := make([]FactoryStation, len(Stations))
@@ -828,7 +849,7 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 		ctx := newLaneContext(lane)
 		queued := map[string]flowevent.Event{} // run -> open queued event
 		stale := map[string]time.Time{}        // run -> its stale-wait marker
-		seen := map[string]bool{}
+		born := map[string]bool{}
 		claims := map[string]time.Time{} // run -> claim
 		cut := map[string]time.Time{}    // run -> first block after its claim
 		for _, e := range lane {
@@ -838,12 +859,16 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 				continue
 			}
 			r := runKey(e)
-			if e.WorkItem != "" && !seen[e.WorkItem] {
-				// A newer work item replaces the older ones: their open waits
-				// have no recorded end and are not counted.
-				seen[e.WorkItem] = true
+			if birth(e) && !born[e.WorkItem] {
+				// A newer work item replaces the older ones: an open wait of
+				// theirs ends when it was replaced.
+				born[e.WorkItem] = true
 				for run, q := range queued {
 					if q.WorkItem != e.WorkItem {
+						w := ms(e.Time.Sub(q.Time))
+						i := index[stationOf(q, false)]
+						waits[i.Station] = append(waits[i.Station], w)
+						i.QueueTotalMs += w
 						delete(queued, run)
 					}
 				}
@@ -907,23 +932,23 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 			}
 		}
 		for r, q := range queued {
-			// A wait still open in a flow in progress: its age is queue time
-			// so far, up to the stale-wait threshold (the deriver's, from its
-			// stale-wait marker, else DefaultStaleWait); a longer one is
-			// counted as stale. A wait left open in a flow that ended has no
+			// A wait still open in a flow in progress: its whole age is queue
+			// time so far, so a stuck queue shows in the totals and the
+			// bottleneck; past the stale-wait threshold (the collector's,
+			// from its stale-wait marker, else the console's) it is also
+			// flagged stale. A wait left open in a flow that ended has no
 			// recorded end and is not counted.
 			if !running[k] {
 				continue
 			}
 			s := index[stationOf(q, false)]
 			s.Waiting++
-			age, limit := now.Sub(q.Time), DefaultStaleWait
+			age, limit := now.Sub(q.Time), staleWait
 			if at, ok := stale[r]; ok {
 				limit = at.Sub(q.Time)
 			}
 			if age >= limit {
 				s.StaleWaiting++
-				age = limit
 			}
 			s.QueueTotalMs += ms(age)
 		}
@@ -951,10 +976,10 @@ func bottleneck(list []FactoryStation) *FactoryBottleneck {
 		load := s.QueueTotalMs + s.ProcessingTotalMs
 		if total > 0 {
 			if load > 0 && (best == nil || load > best.LoadMs) {
-				best = &FactoryBottleneck{Station: s.Station, Metric: "load-share", LoadMs: load, Share: float64(load) / float64(total), WIP: s.WIP}
+				best = &FactoryBottleneck{Station: s.Station, Metric: "load-share", LoadMs: load, Share: float64(load) / float64(total), WIP: s.WIP, StaleWaiting: s.StaleWaiting}
 			}
 		} else if s.WIP > 0 && (best == nil || s.WIP > best.WIP) {
-			best = &FactoryBottleneck{Station: s.Station, Metric: "wip", WIP: s.WIP}
+			best = &FactoryBottleneck{Station: s.Station, Metric: "wip", WIP: s.WIP, StaleWaiting: s.StaleWaiting}
 		}
 	}
 	return best
