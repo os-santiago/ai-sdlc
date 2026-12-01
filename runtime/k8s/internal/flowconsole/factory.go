@@ -135,7 +135,9 @@ type FactoryEvent struct {
 // children. Station is the origin of a failure, the current station of a
 // flow in progress, or merge. Trigger is the refusal a failed repair was
 // repairing. State says where a flow in progress is: queued, working or
-// blocked (blocked or quarantined, needing a person or reconciliation).
+// blocked (a lapsed lease, a passed deadline or a person needed). A
+// quarantine that nothing resolved ends a flow as failed, category
+// quarantined, unless another work item of the flow is still running.
 type FactoryFlow struct {
 	Lane          string        `json:"lane"`
 	Repository    string        `json:"repository,omitempty"`
@@ -166,7 +168,9 @@ type FactoryFlow struct {
 //     the queued and claim events of the same work item, attempt and stage;
 //     a wait that ended in a stop without a claim lasts until the stop);
 //     Waiting counts waits still open in flows in progress, and
-//     QueueTotalMs includes their age;
+//     QueueTotalMs includes their age up to the stale-wait threshold;
+//     StaleWaiting counts those older than it. Waits of a work item that a
+//     newer one replaced are not counted;
 //   - Processing: claim to terminal event of the same run, cut at a lapsed
 //     lease or other block inside it. Not measured where the station makes
 //     decisions without a run (intake, admission, repair) or where its span
@@ -183,6 +187,7 @@ type FactoryStation struct {
 	WIP               int    `json:"wip"`
 	Waits             int    `json:"waits"`
 	Waiting           int    `json:"waiting"`
+	StaleWaiting      int    `json:"staleWaiting"`
 	QueueP50Ms        *int64 `json:"queueP50Ms"`
 	QueueP90Ms        *int64 `json:"queueP90Ms"`
 	QueueTotalMs      int64  `json:"queueTotalMs"`
@@ -452,12 +457,24 @@ type position struct {
 	at             time.Time
 }
 
+// othersRunning reports a running work item other than item.
+func othersRunning(open map[string]bool, item string) bool {
+	for other := range open {
+		if other != item {
+			return true
+		}
+	}
+	return false
+}
+
 // classify decides one flow from its lane's events, sorted by Sort.
 func classify(lane string, events []flowevent.Event) FactoryFlow {
 	ctx := newLaneContext(events)
 	f := FactoryFlow{Lane: lane, First: events[0].Time, Last: events[len(events)-1].Time}
 	var delivered, stop, trigger, quarantine, blocked *flowevent.Event
-	open := map[string]bool{}          // work items with work running
+	open := map[string]bool{}       // work items with work running
+	superseded := map[string]bool{} // work items a newer work item replaced
+	seen := map[string]bool{}
 	positions := map[string]position{} // work item ("" for intake and admission) -> where it is
 	origins := map[string]bool{}
 	var pathAt time.Time
@@ -491,6 +508,18 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		if e.Stage == "verification" && e.Step == "repair" && e.Kind == flowevent.KindProgressed {
 			f.Repaired, origins["verification"] = true, true
 		}
+		if e.WorkItem != "" && !seen[e.WorkItem] {
+			// A newer work item of the flow replaces the older ones (a new
+			// revision admitted again): an older one whose stop never
+			// arrives no longer counts as running.
+			seen[e.WorkItem] = true
+			for item := range open {
+				if item != e.WorkItem {
+					delete(open, item)
+					superseded[item] = true
+				}
+			}
+		}
 		if quarantine != nil && moving(*e) && !e.Time.Before(quarantine.Time) {
 			quarantine = nil
 		}
@@ -520,11 +549,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				delivered = nil
 			}
 			delete(open, e.WorkItem)
-			running := false
-			for item := range open {
-				running = running || item != e.WorkItem
-			}
-			if running {
+			if superseded[e.WorkItem] || othersRunning(open, e.WorkItem) {
 				// Another work item of the flow is still running: this stop
 				// interrupted the flow but did not end it.
 				f.Interruptions++
@@ -538,7 +563,11 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			}
 			stop = e
 		case e.Kind == flowevent.KindQuarantined:
-			quarantine = e
+			// Like a stop, a quarantine of a replaced work item, or while
+			// another work item runs, does not end the flow.
+			if !superseded[e.WorkItem] && !othersRunning(open, e.WorkItem) {
+				quarantine = e
+			}
 		case e.Kind == flowevent.KindBlocked:
 			blocked = e
 		}
@@ -681,10 +710,27 @@ func Factory(events []flowevent.Event, status Status, now time.Time) FactoryDocu
 			}
 		}
 		// Deliveries and lead times.
+		// A delivery's lead time starts at the flow's first event (after its
+		// previous delivery), or at its own work item's first event when that
+		// is earlier (work items overlapping a delivery) or when no work
+		// started between two deliveries.
 		first := lane[0].Time
+		firstOf := map[string]time.Time{}
 		for _, e := range lane {
+			if _, ok := firstOf[e.WorkItem]; !ok && e.WorkItem != "" {
+				firstOf[e.WorkItem] = e.Time
+			}
 			if e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted {
-				lead := ms(e.Time.Sub(first))
+				from := first
+				if own, ok := firstOf[e.WorkItem]; ok && (from.IsZero() || own.Before(from)) {
+					from = own
+				}
+				if from.IsZero() {
+					from = lane[0].Time
+				}
+				lead := ms(e.Time.Sub(from))
+				// The same work item delivered again starts anew.
+				delete(firstOf, e.WorkItem)
 				leads = append(leads, lead)
 				doc.Lots.Deliveries = append(doc.Lots.Deliveries, FactoryDelivery{Lane: k, Issue: e.Issue, Time: e.Time, LeadTimeMs: lead, Attempt: e.Attempt})
 				l := lead
@@ -781,8 +827,10 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 		lane := byLane[k]
 		ctx := newLaneContext(lane)
 		queued := map[string]flowevent.Event{} // run -> open queued event
-		claims := map[string]time.Time{}       // run -> claim
-		cut := map[string]time.Time{}          // run -> first block after its claim
+		stale := map[string]time.Time{}        // run -> its stale-wait marker
+		seen := map[string]bool{}
+		claims := map[string]time.Time{} // run -> claim
+		cut := map[string]time.Time{}    // run -> first block after its claim
 		for _, e := range lane {
 			_, child := ctx.child(e)
 			s := index[stationOf(e, child)]
@@ -790,6 +838,19 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 				continue
 			}
 			r := runKey(e)
+			if e.WorkItem != "" && !seen[e.WorkItem] {
+				// A newer work item replaces the older ones: their open waits
+				// have no recorded end and are not counted.
+				seen[e.WorkItem] = true
+				for run, q := range queued {
+					if q.WorkItem != e.WorkItem {
+						delete(queued, run)
+					}
+				}
+			}
+			if e.Kind == flowevent.KindWaiting && e.Diagnostic == "stale-wait" {
+				stale[r] = e.Time
+			}
 			if completes(e, s.Station, child) {
 				s.Completed++
 			}
@@ -845,16 +906,26 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 				}
 			}
 		}
-		for _, q := range queued {
+		for r, q := range queued {
 			// A wait still open in a flow in progress: its age is queue time
-			// so far. A wait left open in a flow that ended has no recorded
-			// end and is not counted.
+			// so far, up to the stale-wait threshold (the deriver's, from its
+			// stale-wait marker, else DefaultStaleWait); a longer one is
+			// counted as stale. A wait left open in a flow that ended has no
+			// recorded end and is not counted.
 			if !running[k] {
 				continue
 			}
 			s := index[stationOf(q, false)]
 			s.Waiting++
-			s.QueueTotalMs += ms(now.Sub(q.Time))
+			age, limit := now.Sub(q.Time), DefaultStaleWait
+			if at, ok := stale[r]; ok {
+				limit = at.Sub(q.Time)
+			}
+			if age >= limit {
+				s.StaleWaiting++
+				age = limit
+			}
+			s.QueueTotalMs += ms(age)
 		}
 	}
 	for i := range out {
@@ -928,6 +999,25 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string, flows []Fact
 	for _, k := range lanes {
 		lane := byLane[k]
 		ctx := newLaneContext(lane)
+		// next[i] is the earliest time of a moving event strictly after
+		// lane[i]: one reverse pass over groups of equal time.
+		next := make([]time.Time, len(lane))
+		var best time.Time
+		for j := len(lane) - 1; j >= 0; {
+			g := j
+			for g > 0 && lane[g-1].Time.Equal(lane[j].Time) {
+				g--
+			}
+			groupMoving := false
+			for x := g; x <= j; x++ {
+				next[x] = best
+				groupMoving = groupMoving || moving(lane[x])
+			}
+			if groupMoving {
+				best = lane[j].Time
+			}
+			j = g - 1
+		}
 		for i, e := range lane {
 			if !andon(e) {
 				continue
@@ -936,14 +1026,12 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string, flows []Fact
 			if item.Diagnostic == "" {
 				item.Diagnostic = CauseUnknown
 			}
-			for _, later := range lane[i+1:] {
-				if later.Time.After(e.Time) && moving(later) {
-					at := later.Time
-					item.Resolved, item.ResolvedAt = true, &at
-					break
-				}
+			if at := next[i]; !at.IsZero() {
+				item.Resolved, item.ResolvedAt = true, &at
 			}
-			if at, ok := delivered[k]; ok && !item.Resolved && at.After(e.Time) {
+			// A delivery resolves every incident up to its own instant (for
+			// example a cleanup quarantine recorded at the merge verdict).
+			if at, ok := delivered[k]; ok && !item.Resolved && !e.Time.After(at) {
 				item.Resolved, item.ResolvedAt = true, &at
 			}
 			out.Total++

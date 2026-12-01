@@ -262,13 +262,15 @@ tooltips and the *Definitions* panel).
     followed by more work (a queued, claimed or retried stage, an accepted
     admission, a planned work item, a forwarded repair or an external
     review round or child) and no other work item of the flow is still
-    running. A stop of one work item while another runs, for example an
-    authority revocation of a superseded work item, interrupts the flow but
-    does not end it;
+    running. A newer work item of the flow (a new revision admitted again)
+    replaces the older ones: an older work item no longer counts as running
+    even if its stop never arrives, and its late stop or quarantine, for
+    example an authority revocation, interrupts the flow but does not end
+    it;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
-    passed deadline, a person needed or a quarantine). In-progress flows
-    are never counted as failures.
+    passed deadline or a person needed). In-progress flows are never
+    counted as failures.
 
   Admission labels after the work ended (`issue-closed`,
   `after-issue-closed`, `after-work-stopped`) neither decide nor resume a
@@ -280,8 +282,9 @@ tooltips and the *Definitions* panel).
   requested changes*), `repair-stopped`, `external-review-stopped`,
   `admission-refused`, `generation-stopped`, `publication-refused` or
   `merge-stopped`. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
-  that no later reconciliation or work followed makes the flow
-  `quarantined`, with the stop before it as its trigger. A stop at a step
+  that no later reconciliation or work followed, while no other work item of
+  the flow runs, makes the flow failed with category `quarantined`, with the
+  stop before it as its trigger. A stop at a step
   that is not a stage's terminal step is `unclassified`. The cause is taken
   only from the deciding event: for a verification refusal its decide reason
   (attribute `decision`, for example `candidate-failed` or
@@ -316,7 +319,10 @@ tooltips and the *Definitions* panel).
     event has it). A wait that ended in a stop without a claim lasts until
     the stop. Waits still open in flows in progress are counted apart
     (*waiting*); their age counts in the queue total, not in the
-    percentiles;
+    percentiles, and only up to the stale-wait threshold (the collector's,
+    from its `stale-wait` marker, else 10 min): a longer one is flagged
+    *stale*. Open waits of a replaced work item, or of a flow that ended,
+    have no recorded end and are not counted;
   - *Processing p50 / p90*: claim to the run's terminal event (candidate,
     verdict or stop), cut at the first block or quarantine inside the run,
     so waiting and blocked time are never processing time. It is not
@@ -330,12 +336,15 @@ tooltips and the *Definitions* panel).
 - **Bottleneck.** The station with the largest share of all queue plus
   processing time in the window (`load-share`, shown with its share and
   total). When no station has any, the station with the largest WIP
-  (`wip`). Ties keep the earlier station in flow order.
+  (`wip`). Ties keep the earlier station in flow order. It is the
+  station where the window's time went, not a measured capacity
+  constraint: a station can lead because it is slow, because work queues
+  for it, or simply because most work passes through it.
 - **Delivered lots.** Merges per hour, or per day when the window spans more
   than 48 hours (at most 400 buckets, up to the read time), and each
   delivery's lead time from the first event of its flow (after the flow's
-  previous delivery, for an issue delivered again) to the merge, with its
-  p50 and p90.
+  previous delivery, for an issue delivered again; or its own work item's
+  first event when that is earlier) to the merge, with its p50 and p90.
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
   blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
   stops whose diagnostic is uncertain, `tool-error` and `tool-abandoned`,
@@ -343,7 +352,7 @@ tooltips and the *Definitions* panel).
   and uncertain or ambiguous model calls. Each is listed with its time,
   station, flow and attempt. It is *resolved* once a later event of the same
   flow shows work moving again (started, progressed or completed outside
-  intake and admission labels) or the flow was delivered; *Open incidents*
+  intake and admission labels) or the flow was delivered at or after it; *Open incidents*
   counts the others. Resolution says the flow recovered, not that, for
   example, an uncertain cleanup was cleaned up. Cleanup retries and other
   degradations the stage absorbed are not incidents.

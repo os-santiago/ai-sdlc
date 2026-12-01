@@ -118,7 +118,7 @@ func TestFactoryLiveFixture(t *testing.T) {
 	}
 	// Generation: three candidates captured (#1, #2, #14) and the child's,
 	// two stops (#2 uncertain, #14 authority-revoked).
-	if g := st["generation"]; g.Completed != 4 || g.Stopped != 2 || g.Refused != 0 || g.Runs != 5 || g.Waits != 6 {
+	if g := st["generation"]; g.Completed != 4 || g.Stopped != 2 || g.Refused != 0 || g.Runs != 5 || g.Waits != 5 {
 		t.Fatalf("generation %+v", g)
 	}
 	if v := st["verification"]; v.Completed != 2 || v.Refused != 2 || v.Runs != 4 {
@@ -130,9 +130,11 @@ func TestFactoryLiveFixture(t *testing.T) {
 	if m := st["merge"]; m.Completed != 1 || m.Waits != 1 || *m.QueueP50Ms < 9000 || *m.QueueP50Ms > 11000 {
 		t.Fatalf("merge %+v", m)
 	}
-	// #14's first work item waited 7 min 46 s unclaimed until authority was
-	// revoked: queue time, never processing time.
-	if g := st["generation"]; *g.QueueP90Ms < 7*60*1000 {
+	// The queue p90 is #14's second work item, which waited 9 min 6 s for its
+	// claim (546 s). #14's first work item waited unclaimed until its
+	// authority was revoked after the second was admitted: a replaced work
+	// item's wait is not counted, and it is never processing time.
+	if g := st["generation"]; *g.QueueP90Ms != 546477 || g.Waits != 5 {
 		t.Fatalf("generation queue %+v", g)
 	}
 	if doc.Bottleneck == nil || doc.Bottleneck.Station != "generation" || doc.Bottleneck.Metric != "load-share" || doc.Bottleneck.Share <= 0.5 {
@@ -397,6 +399,7 @@ func TestFactoryLabelsDoNotDecide(t *testing.T) {
 func TestFactoryReopenedIssueLots(t *testing.T) {
 	b := newFB(t, 10).admitted().stage(1, "execution", C(), "").delivered(1)
 	firstMerge := b.at
+	b.item = "00000000-0000-4000-8000-000000001010" // a reopened issue gets a new work item
 	b.add(2*time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "")
 	reopened := b.at.Add(time.Second)
 	b.add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
@@ -627,8 +630,20 @@ func TestFactoryOpenWaitOfAnEndedFlowIsNotCounted(t *testing.T) {
 	// The same open wait in a flow in progress is waiting, with its age.
 	c := newFB(t, 23).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").
 		add(time.Second, 1, "review", "queued", flowevent.KindWaiting, "")
+	doc = Factory(c.events, Status{}, c.at.Add(5*time.Minute))
+	if r := doc.Stations[4]; r.Waiting != 1 || r.StaleWaiting != 0 || r.QueueTotalMs != 300000 || r.Waits != 0 || doc.Yield.InProgress != 1 {
+		t.Fatalf("%+v", r)
+	}
+	// Past the stale-wait threshold its age counts only up to the threshold
+	// and the wait is flagged stale: the deriver's own threshold when its
+	// stale-wait marker is there, else DefaultStaleWait.
 	doc = Factory(c.events, Status{}, c.at.Add(time.Hour))
-	if r := doc.Stations[4]; r.Waiting != 1 || r.QueueTotalMs != 3600000 || r.Waits != 0 || doc.Yield.InProgress != 1 {
+	if r := doc.Stations[4]; r.Waiting != 1 || r.StaleWaiting != 1 || r.QueueTotalMs != DefaultStaleWait.Milliseconds() {
+		t.Fatalf("%+v", r)
+	}
+	c.add(15*time.Minute, 1, "review", "queued", flowevent.KindWaiting, "stale-wait")
+	doc = Factory(c.events, Status{}, c.at.Add(time.Hour))
+	if r := doc.Stations[4]; r.StaleWaiting != 1 || r.QueueTotalMs != (15*time.Minute).Milliseconds() {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -663,4 +678,159 @@ func TestFactoryReopenedIssueRefusedAtAdmission(t *testing.T) {
 	if doc := Factory(b.events, Status{}, b.at); doc.Lots.Count != 1 {
 		t.Fatal("the earlier delivery is still a lot", doc.Lots.Count)
 	}
+}
+
+// An older work item whose stop never arrives does not keep the flow
+// running once a newer work item replaced it: the newer one's refusal ends
+// the flow, and the older one's open wait is neither waiting nor queue time.
+func TestFactoryReplacedWorkItemDoesNotKeepTheFlowRunning(t *testing.T) {
+	b := newFB(t, 30).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	b.item = "00000000-0000-4000-8000-000000003030"
+	b.add(time.Minute, 0, "intake", "observed", flowevent.KindCompleted, "", "generation", "2").
+		add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "regression")
+	doc := Factory(b.events, Status{}, b.at.Add(10*time.Hour))
+	f := doc.Flows[0]
+	if f.Outcome != OutcomeFailed || f.Category != "verification-refused" || f.Cause != "regression" {
+		t.Fatalf("%+v", f)
+	}
+	if g := doc.Stations[2]; g.Waiting != 0 || g.QueueTotalMs != 10000 || g.Waits != 1 {
+		t.Fatalf("%+v", g)
+	}
+	// Its late stop or quarantine is an interruption, never the outcome.
+	late := newFB(t, 31).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	older := late.item
+	late.item = "00000000-0000-4000-8000-000000003131"
+	late.add(time.Minute, 0, "intake", "observed", flowevent.KindCompleted, "", "generation", "2").
+		add(time.Second, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "").
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	late.item = older
+	late.add(time.Minute, 1, "execution", "stop", flowevent.KindStoppedSafely, "authority-revoked").
+		add(time.Second, 1, "execution", "cleanup", flowevent.KindQuarantined, "cleanup-uncertain")
+	if f := classifyOne(t, late); f.Outcome != OutcomeInProgress || f.Station != "generation" || f.State != "queued" || f.Interruptions != 1 {
+		t.Fatalf("%+v", f)
+	}
+}
+
+// Every denominator: in-progress flows (working, blocked, repaired) are in no
+// rate's denominator, and blocked flows are counted.
+func TestFactoryRateDenominators(t *testing.T) {
+	var events []flowevent.Event
+	add := func(b *fb) { events = append(events, b.events...) }
+	add(newFB(t, 40).admitted().stage(1, "execution", C(), "").delivered(1))
+	add(newFB(t, 41).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "candidate-failed").
+		add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "status", "forwarded").
+		add(time.Second, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1", "repair", "verification").
+		stage(2, "execution", C(), "").delivered(2))
+	add(newFB(t, 42).admitted().stage(1, "execution", flowevent.KindStoppedSafely, "expired"))
+	add(newFB(t, 43).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "execution", "claim", flowevent.KindStarted, ""))
+	// Working, but the issue now needs a person: blocked.
+	add(newFB(t, 44).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification"))
+	// Repaired and still in progress: not in the recovery denominator.
+	add(newFB(t, 45).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "candidate-failed").
+		add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "status", "forwarded").
+		add(time.Second, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1", "repair", "verification").
+		add(time.Second, 2, "execution", "queued", flowevent.KindWaiting, ""))
+	doc := Factory(events, Status{}, time.Date(2026, 12, 1, 6, 0, 0, 0, time.UTC))
+	y := doc.Yield
+	if y.Flows != 6 || y.Delivered != 2 || y.Failed != 1 || y.InProgress != 3 || y.Blocked != 1 || y.Terminal != 3 ||
+		y.FirstPass != 1 || y.RepairedTerminal != 1 || y.RepairedDelivered != 1 {
+		t.Fatalf("%+v", y)
+	}
+	if *y.SuccessRate != 2.0/3 || *y.FirstPassYield != 1.0/3 || *y.RepairRecovery != 1 {
+		t.Fatal("rates", *y.SuccessRate, *y.FirstPassYield, *y.RepairRecovery)
+	}
+	for _, f := range doc.Flows {
+		if f.Issue == 44 && (f.State != "blocked" || f.Station != "generation") {
+			t.Fatalf("%+v", f)
+		}
+	}
+}
+
+// A delivery resolves an incident recorded at its own instant; processing
+// restarts at a new claim of the same run, without the earlier block.
+func TestFactoryDeliveryResolvesIncidentsAndReclaimsRestartProcessing(t *testing.T) {
+	b := newFB(t, 50).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").stage(1, "review", C(), "").
+		stage(1, "publication", C(), "").stage(1, "merge", C(), "").
+		add(0, 1, "merge", "cleanup", flowevent.KindQuarantined, "cleanup-uncertain")
+	doc := Factory(b.events, Status{}, b.at)
+	if doc.Flows[0].Outcome != OutcomeDelivered || doc.Incidents.Total != 1 || doc.Incidents.Open != 0 || !doc.Incidents.Items[0].ResolvedAt.Equal(b.at) {
+		t.Fatalf("%+v %+v", doc.Flows[0], doc.Incidents)
+	}
+	r := newFB(t, 51).admitted().
+		add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed").
+		add(time.Hour, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(2*time.Minute, 1, "execution", "candidate", C(), "")
+	doc = Factory(r.events, Status{}, r.at)
+	if g := doc.Stations[2]; g.Runs != 1 || g.ProcessingTotalMs != 120000 {
+		t.Fatalf("%+v", g)
+	}
+}
+
+// Lead time never starts at the zero time: the same work item merged twice
+// without work in between, and a work item that started before the previous
+// delivery of the flow, each start at their own work item.
+func TestFactoryLeadTimeOfRepeatedAndOverlappingDeliveries(t *testing.T) {
+	b := newFB(t, 60).admitted().stage(1, "execution", C(), "").delivered(1).
+		add(time.Second, 1, "merge", "verdict", C(), "")
+	doc := Factory(b.events, Status{}, b.at)
+	for _, d := range doc.Lots.Deliveries {
+		if d.LeadTimeMs < 0 || d.LeadTimeMs > (time.Hour).Milliseconds() {
+			t.Fatalf("%+v", doc.Lots.Deliveries)
+		}
+	}
+	if doc.Lots.Count != 2 || doc.Lots.Deliveries[0].LeadTimeMs != 0 {
+		t.Fatalf("%+v", doc.Lots.Deliveries)
+	}
+	o := newFB(t, 61).admitted().stage(1, "execution", C(), "")
+	firstItem := o.item
+	o.item = "00000000-0000-4000-8000-000000006161"
+	bStart := o.at.Add(time.Second)
+	o.add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	o.item = firstItem
+	o.delivered(1)
+	o.item = "00000000-0000-4000-8000-000000006161"
+	o.add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").add(time.Minute, 1, "execution", "candidate", C(), "").delivered(1)
+	doc = Factory(o.events, Status{}, o.at)
+	if doc.Lots.Count != 2 || doc.Lots.Deliveries[0].LeadTimeMs != ms(o.at.Sub(bStart)) {
+		t.Fatalf("%+v", doc.Lots.Deliveries)
+	}
+}
+
+// A replaced work item's late stop never ends the flow, even before the
+// newer work item is queued; an event at an incident's own instant does not
+// resolve it, whatever their order.
+func TestFactoryLateStopBeforeTheNewerWorkItemQueuesAndSameInstantIncidents(t *testing.T) {
+	b := newFB(t, 32).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	older := b.item
+	b.item = "00000000-0000-4000-8000-000000003232"
+	b.add(time.Minute, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "")
+	b.item = older
+	b.add(time.Second, 1, "execution", "stop", flowevent.KindStoppedSafely, "authority-revoked")
+	if f := classifyOne(t, b); f.Outcome != OutcomeInProgress || f.Station != "generation" {
+		t.Fatalf("%+v", f)
+	}
+	for issue := 70; issue < 120; issue++ {
+		s := newFB(t, issue).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+			add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+			add(time.Second, 1, "execution", "tool-call", flowevent.KindDegraded, "tool-error").
+			add(0, 1, "execution", "model-call", flowevent.KindProgressed, "")
+		doc := Factory(s.events, Status{}, s.at)
+		list := append([]flowevent.Event(nil), s.events...)
+		flowevent.Sort(list)
+		if list[len(list)-1].Kind != flowevent.KindProgressed {
+			continue // the progressed event must sort after the incident
+		}
+		if doc.Incidents.Total != 1 || doc.Incidents.Open != 1 {
+			t.Fatalf("%+v", doc.Incidents)
+		}
+		return
+	}
+	t.Fatal("no ordering with the moving event after the incident")
 }

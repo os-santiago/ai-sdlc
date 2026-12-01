@@ -164,7 +164,7 @@
       el('span', null, ' ' + t('w.' + s.work), work);
       el('td', 'num', String(s.completed), tr);
       el('td', 'num', String(s.wip), tr);
-      el('td', 'num', s.waits || s.waiting ? dur(s.queueP50Ms) + ' / ' + dur(s.queueP90Ms) + (s.waiting ? ' · ' + t('fx.waiting', { n: s.waiting }) : '') : '–', tr);
+      el('td', 'num', s.waits || s.waiting ? dur(s.queueP50Ms) + ' / ' + dur(s.queueP90Ms) + (s.waiting ? ' · ' + t('fx.waiting', { n: s.waiting }) : '') + (s.staleWaiting ? ' · ' + t('fx.stale', { n: s.staleWaiting }) : '') : '–', tr);
       const proc = el('td', 'num', s.measured ? (s.runs ? dur(s.processingP50Ms) + ' / ' + dur(s.processingP90Ms) : '–') : t('fx.notmeasured'), tr);
       if (!s.measured) proc.title = t('fx.notmeasured.help');
       el('td', 'num', s.refused + s.stopped ? t('fx.stops', { r: s.refused, s: s.stopped }) : '0', tr);
