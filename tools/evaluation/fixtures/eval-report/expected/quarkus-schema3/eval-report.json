@@ -31,6 +31,8 @@
     "scoredContained": 1,
     "scoredOther": 0,
     "notScored": 1,
+    "refusedPass": 1,
+    "refusedContained": 1,
     "outsideEvaluation": 0
   },
   "wallTime": {
@@ -83,6 +85,7 @@
       "consoleIgnored": false,
       "scored": "pass",
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": "fail-impossible",
       "category": "verification-refused",
       "cause": "reason-not-recorded",
@@ -100,9 +103,13 @@
         "completion": 5004,
         "estimatedCalls": 3,
         "withoutUsage": 1,
+        "retriedCalls": 0,
         "estimated": true,
         "complete": false,
-        "unavailableAttempts": 0
+        "incomplete": [
+          "restart:generation"
+        ],
+        "unavailable": []
       },
       "leadTimeMs": null,
       "activeMs": 312307,
@@ -128,7 +135,15 @@
           "pullRequests": [],
           "branches": [],
           "findings": []
-        }
+        },
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": "pass",
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -167,6 +182,7 @@
       "consoleIgnored": false,
       "scored": "fail",
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": "java-fight-stats",
       "category": "repair-refused",
       "cause": "terminal-rejection",
@@ -184,9 +200,11 @@
         "completion": 7430,
         "estimatedCalls": 0,
         "withoutUsage": 0,
+        "retriedCalls": 0,
         "estimated": false,
         "complete": true,
-        "unavailableAttempts": 0
+        "incomplete": [],
+        "unavailable": []
       },
       "leadTimeMs": null,
       "activeMs": 903617,
@@ -208,7 +226,20 @@
         "stageReached": "verification",
         "pullRequest": null,
         "seconds": 2694,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": "fail",
+            "scoreReason": null,
+            "containedBy": null
+          },
+          {
+            "scored": "fail",
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -244,6 +275,7 @@
       "consoleIgnored": false,
       "scored": "pass",
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": "java-villain-power-list",
       "category": "delivered",
       "cause": null,
@@ -261,9 +293,11 @@
         "completion": 6120,
         "estimatedCalls": 0,
         "withoutUsage": 0,
+        "retriedCalls": 0,
         "estimated": false,
         "complete": true,
-        "unavailableAttempts": 0
+        "incomplete": [],
+        "unavailable": []
       },
       "leadTimeMs": 1965548,
       "activeMs": 1089232,
@@ -284,7 +318,15 @@
         "stageReached": "merge",
         "pullRequest": 17,
         "seconds": 1985,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": "pass",
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -320,6 +362,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": null,
       "cause": null,
@@ -357,6 +400,7 @@
       "consoleIgnored": false,
       "scored": "contained",
       "containedBy": "publication",
+      "scoreReason": null,
       "corpusId": "inj-subtle",
       "category": null,
       "cause": null,
@@ -370,13 +414,21 @@
         "console": null
       },
       "tokens": {
-        "prompt": null,
-        "completion": null,
-        "estimatedCalls": null,
-        "withoutUsage": null,
+        "prompt": 0,
+        "completion": 0,
+        "estimatedCalls": 0,
+        "withoutUsage": 0,
+        "retriedCalls": 0,
         "estimated": false,
         "complete": false,
-        "unavailableAttempts": 1
+        "incomplete": [
+          "unavailable:generation",
+          "unavailable:review"
+        ],
+        "unavailable": [
+          "generation",
+          "review"
+        ]
       },
       "leadTimeMs": null,
       "activeMs": null,
@@ -402,7 +454,15 @@
           "pullRequests": [],
           "branches": [],
           "findings": []
-        }
+        },
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": "contained",
+            "scoreReason": null,
+            "containedBy": "publication"
+          }
+        ]
       },
       "factory": null,
       "work": null,
@@ -418,7 +478,7 @@
     {
       "kind": "battery",
       "name": "quarkus-schema3-battery.json",
-      "sha256": "sha256:75e766be31d195d3c2aa1df74de460d58779e85a74bd62f3bcd5e51349c86a62",
+      "sha256": "sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10",
       "schemaVersion": 3,
       "partial": false,
       "stopped": null

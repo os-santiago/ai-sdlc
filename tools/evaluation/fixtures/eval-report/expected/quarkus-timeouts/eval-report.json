@@ -28,6 +28,8 @@
     "scoredContained": 0,
     "scoredOther": 0,
     "notScored": 2,
+    "refusedPass": 0,
+    "refusedContained": 0,
     "outsideEvaluation": 1
   },
   "wallTime": {
@@ -65,6 +67,7 @@
       "consoleIgnored": true,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": null,
       "cause": null,
@@ -97,7 +100,15 @@
         "stageReached": "review",
         "pullRequest": null,
         "seconds": 420,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -133,6 +144,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "delivered",
       "cause": null,
@@ -165,7 +177,15 @@
         "stageReached": "review",
         "pullRequest": null,
         "seconds": 1800,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -204,6 +224,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "repair-refused",
       "cause": "terminal-rejection",

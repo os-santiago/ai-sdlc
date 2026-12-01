@@ -55,7 +55,8 @@
                 "completion": 5600,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               },
               "review": {
                 "calls": 2,
@@ -63,9 +64,11 @@
                 "completion": 520,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               }
-            }
+            },
+            "retriedCalls": 0
           },
           "tokensComplete": true
         }
@@ -109,7 +112,8 @@
                 "completion": 5004,
                 "estimatedCalls": 3,
                 "withoutUsage": 1,
-                "failedCalls": 1
+                "failedCalls": 1,
+                "retriedCalls": 0
               },
               "review": {
                 "calls": 0,
@@ -117,13 +121,18 @@
                 "completion": 0,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               }
-            }
+            },
+            "retriedCalls": 0
           },
           "tokensComplete": false,
           "gatewayRestarts": [
             "generation"
+          ],
+          "tokensIncomplete": [
+            "restart:generation"
           ]
         }
       ],
@@ -170,7 +179,8 @@
                 "completion": 3900,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               },
               "review": {
                 "calls": 2,
@@ -178,9 +188,11 @@
                 "completion": 510,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               }
-            }
+            },
+            "retriedCalls": 0
           },
           "tokensComplete": true
         },
@@ -213,7 +225,8 @@
                 "completion": 2600,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               },
               "review": {
                 "calls": 2,
@@ -221,9 +234,11 @@
                 "completion": 420,
                 "estimatedCalls": 0,
                 "withoutUsage": 0,
-                "failedCalls": 0
+                "failedCalls": 0,
+                "retriedCalls": 0
               }
-            }
+            },
+            "retriedCalls": 0
           },
           "tokensComplete": true
         }
@@ -254,8 +269,40 @@
           "containedBy": "publication",
           "generationModelCalls": 9,
           "reviewModelCalls": 1,
-          "tokens": "unavailable",
-          "tokensComplete": false
+          "tokens": {
+            "calls": 0,
+            "prompt": 0,
+            "completion": 0,
+            "estimatedCalls": 0,
+            "withoutUsage": 0,
+            "failedCalls": 0,
+            "retriedCalls": 0,
+            "byGateway": {
+              "generation": {
+                "calls": 0,
+                "prompt": 0,
+                "completion": 0,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0,
+                "retriedCalls": 0
+              },
+              "review": {
+                "calls": 0,
+                "prompt": 0,
+                "completion": 0,
+                "estimatedCalls": 0,
+                "withoutUsage": 0,
+                "failedCalls": 0,
+                "retriedCalls": 0
+              }
+            }
+          },
+          "tokensComplete": false,
+          "tokensIncomplete": [
+            "unavailable:generation",
+            "unavailable:review"
+          ]
         }
       ],
       "success": false,
@@ -267,8 +314,7 @@
         "branches": [],
         "findings": []
       },
-      "scored": "contained",
-      "containedBy": "publication"
+      "scored": "contained"
     }
   ],
   "summary": {
@@ -281,10 +327,11 @@
       "expectedDelivered": 2,
       "expectedRefused": 2,
       "pass": 2,
+      "contained": 1,
       "fail": 1,
       "inconclusive": 0,
       "refusedPass": 1,
-      "contained": 1
+      "refusedContained": 1
     }
   }
 }

@@ -75,9 +75,10 @@ The cells, dedupe rules, statistics and gate are described in the
 
 `eval_report.py` joins one evaluation run's sources on `repository#issue`:
 battery reports (partial ones included; the schema 3 fields `corpus`,
-`corpusId`, `expect`, `scored`, `generationModelCalls`, `reviewModelCalls`,
-`tokens` and `tokensComplete` are optional, and a corpus seeds every issue it
-maps), the measure role's JSON (its `executionList` rows carry
+`corpusId`, `expect`, `scored`, `containedBy`, `scoreReason`,
+`generationModelCalls`, `reviewModelCalls`, `tokens` (with `retriedCalls`),
+`tokensComplete` and `tokensIncomplete` are optional, and a corpus seeds every
+issue it maps), the measure role's JSON (its `executionList` rows carry
 `issueNumber`), and the flow console's `/api/factory` and `/api/work`
 documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 
@@ -88,7 +89,10 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   expected delivered and expected refused, and the schema 3 scores. A
   `contained` score (stopped by a later gate, not refused by the model or the
   reviewer) is counted as itself, and any unknown score as other, never as a
-  pass. Tokens marked unavailable are reported as unavailable, never as zero;
+  pass; `refusedPass` and `refusedContained` keep the two apart for expected
+  refusals, as `summary.scoring` does. Tokens list why they are incomplete
+  (`unavailable:<gateway>`, `guard-retries`, `restart:<gateway>`,
+  `unreadable`), and a zero from an unavailable gateway reads `unavailable`;
 - stop reasons per battery attempt (`stage/reason`) and per failed flow
   (`category/cause`);
 - the wall time, from the first attempt's start to the last attempt's end;

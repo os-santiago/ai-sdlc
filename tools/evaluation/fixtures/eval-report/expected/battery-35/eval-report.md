@@ -31,6 +31,8 @@
 | Scored contained (stopped by a later gate) | 0 |
 | Scored otherwise | 0 |
 | Not scored | 6 |
+| Expected refused, refused (pass) | 0 |
+| Expected refused, contained by a later gate | 0 |
 | Listed outside the evaluation | 0 |
 
 ## Issues

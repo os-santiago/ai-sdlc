@@ -28,6 +28,8 @@
     "scoredContained": 0,
     "scoredOther": 0,
     "notScored": 11,
+    "refusedPass": 0,
+    "refusedContained": 0,
     "outsideEvaluation": 0
   },
   "wallTime": {
@@ -69,6 +71,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "delivered",
       "cause": null,
@@ -101,7 +104,15 @@
         "stageReached": "merge",
         "pullRequest": 201,
         "seconds": 730,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -140,6 +151,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "generation-stopped",
       "cause": "uncertain",
@@ -173,7 +185,20 @@
         "stageReached": "execution",
         "pullRequest": null,
         "seconds": 1072,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          },
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -212,6 +237,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "generation-stopped",
       "cause": "worker-exit-22",
@@ -245,7 +271,20 @@
         "stageReached": "execution",
         "pullRequest": null,
         "seconds": 1195,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          },
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -284,6 +323,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "generation-stopped",
       "cause": "uncertain",
@@ -317,7 +357,20 @@
         "stageReached": "execution",
         "pullRequest": null,
         "seconds": 650,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          },
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -356,6 +409,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "generation-stopped",
       "cause": "worker-exit-22",
@@ -389,7 +443,20 @@
         "stageReached": "execution",
         "pullRequest": null,
         "seconds": 1987,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          },
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -428,6 +495,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "generation-stopped",
       "cause": "worker-exit-22",
@@ -461,7 +529,20 @@
         "stageReached": "execution",
         "pullRequest": null,
         "seconds": 1232,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          },
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "failed",
@@ -497,6 +578,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "delivered",
       "cause": null,
@@ -529,7 +611,15 @@
         "stageReached": "merge",
         "pullRequest": 202,
         "seconds": 774,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -565,6 +655,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "delivered",
       "cause": null,
@@ -597,7 +688,15 @@
         "stageReached": "merge",
         "pullRequest": 203,
         "seconds": 475,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -633,6 +732,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "delivered",
       "cause": null,
@@ -665,7 +765,15 @@
         "stageReached": "merge",
         "pullRequest": 204,
         "seconds": 517,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -701,6 +809,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "delivered",
       "cause": null,
@@ -733,7 +842,15 @@
         "stageReached": "merge",
         "pullRequest": 205,
         "seconds": 841,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "delivered",
@@ -769,6 +886,7 @@
       "consoleIgnored": false,
       "scored": null,
       "containedBy": null,
+      "scoreReason": null,
       "corpusId": null,
       "category": "in-progress",
       "cause": null,
@@ -801,7 +919,15 @@
         "stageReached": "execution",
         "pullRequest": null,
         "seconds": 72,
-        "forbiddenArtifacts": null
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
       },
       "factory": {
         "outcome": "in-progress",
