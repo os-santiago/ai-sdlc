@@ -4,6 +4,7 @@ The chart tests render the chart with the pinned Helm. The script tests run
 files/backup.sh under /bin/sh with stub pg_dump and pg_restore commands, so
 they need no database, container runtime or cluster.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -291,6 +292,7 @@ echo "${STUB_SESSIONS:-0}"
 
 COMPLETE = 'PGDMP fake archive\nEND\n'
 LOCK = '.ai-sdlc-backup.lock'
+RECLAIM = '.ai-sdlc-backup.reclaim'
 
 
 class BackupScriptTests(unittest.TestCase):
@@ -416,9 +418,12 @@ class BackupScriptTests(unittest.TestCase):
             # Percent-encoded reserved characters are decoded into PGPASSWORD.
             ('postgresql://owner:a%2Fb%40c%3Ad%25e%3Ff%23g%20h-' + secret + '@db.example/app',
              '--dbname=postgresql://owner@db.example/app', 'a/b@c:d%e?f#g h-' + secret),
-            # Raw "@", ":", "?" and "#" in the password are accepted.
-            ('postgresql://owner:p@ss:w?rd#-%s@db.example/app' % secret, '--dbname=postgresql://owner@db.example/app',
-             'p@ss:w?rd#-' + secret),
+            # Raw "@" and ":" in the password are accepted.
+            ('postgresql://owner:p@ss:w@rd-%s@db.example/app' % secret, '--dbname=postgresql://owner@db.example/app',
+             'p@ss:w@rd-' + secret),
+            # Encoded "?", "#" and "@" work with and without a path, and in a parameter value.
+            ('postgresql://owner:p%3Fw%23-' + secret + '@db.example?application_name=a%40b',
+             '--dbname=postgresql://owner@db.example?application_name=a%40b', 'p?w#-' + secret),
             ('postgresql://owner:%s@db.example?sslmode=require' % secret, '--dbname=postgresql://owner@db.example?sslmode=require',
              secret),
             # Allowlisted names are decoded and lower-cased; values pass as written.
@@ -442,6 +447,16 @@ class BackupScriptTests(unittest.TestCase):
             # A raw "/" would leave the password in the URL passed to pg_dump.
             ({'url': 'postgresql://owner:abc/%s@h:5432/d' % secret}, "raw '/'"),
             ({'url': 'postgresql://owner:%s/x@h/d' % secret}, "raw '/'"),
+            # A raw "?" or "#" in the password ends the authority (RFC 3986), so
+            # the password would land in the host or query part.
+            ({'url': 'postgresql://owner:p?w-%s@h/d' % secret}, "'?' or '#' in its user name or password"),
+            ({'url': 'postgresql://owner:p?w-%s@h' % secret}, "'?' or '#' in its user name or password"),
+            ({'url': 'postgresql://owner:p#w-%s@h:5432/d' % secret}, "'?' or '#' in its user name or password"),
+            ({'url': 'postgresql://owner:p?application_name=w-%s@h' % secret}, "'?' or '#' in its user name or password"),
+            # A raw "@" in the query would otherwise make its tail the host and
+            # send the password there (#801).
+            ({'url': 'postgresql://owner:%s@localhost?application_name=a@b' % secret}, "raw '@' after its host"),
+            ({'url': 'postgresql://owner:%s@localhost/d?application_name=a@b' % secret}, "raw '@' after its host"),
             ({'url': 'postgresql://owner@h/d?sslmode=require&password=%s' % secret}, 'password query parameter'),
             ({'url': 'postgresql://owner@h/d?PASSWORD=%s' % secret}, 'password query parameter'),
             ({'url': 'postgresql://owner@h?password=%s' % secret}, 'password query parameter'),
@@ -529,6 +544,44 @@ class BackupScriptTests(unittest.TestCase):
                     shutil.rmtree(lock)
 
 
+    def test_a_stale_lock_is_reclaimed_by_one_run_at_a_time(self):
+        """Reclaiming is serialised: a run that cannot take the reclaim lock leaves the stale lock alone."""
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
+        with open(self.dir / RECLAIM, 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('holds the volume lock', result.stderr)
+        self.assertNotIn('removing a lock', result.stdout)
+        self.assertTrue((lock / 'deadline').exists())
+        self.assertIsNone(self.stub_log('.argv'))
+        # Once the reclaim lock is free, the stale lock is reclaimed.
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
+        self.assertFalse(lock.exists())
+
+    def test_concurrent_runs_reclaiming_the_same_stale_lock_never_share_the_volume(self):
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
+        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '2'})
+        runs = [subprocess.Popen(['/bin/sh', '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(6)]
+        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
+        for run in runs:
+            run.stdout.close()
+            run.stderr.close()
+        winners = [r for r in results if r[0] == 0]
+        self.assertEqual(len(winners), 1, results)
+        for code, _, err in results:
+            if code != 0:
+                self.assertIn('holds the volume lock', err)
+        self.assertEqual(len(self.dumps()), 1)
+        self.assertFalse(lock.exists())
+
     def test_the_lock_records_the_owners_deadline_and_every_exit_releases_it(self):
         lock = self.dir / LOCK
         env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5',
@@ -577,15 +630,32 @@ class BackupScriptTests(unittest.TestCase):
         # A restore neither writes a backup nor prunes one, and releases the lock.
         self.assertEqual(self.backups(), ['ai-sdlc-20251231T000000Z.dump', name, name + '.sha256'])
         self.assertIsNone(self.stub_log('.argv'))
+        # The sidecar's hash decides, whatever file name it records or the hex case.
+        (self.dir / (name + '.sha256')).write_text('%s  renamed.dump\n' % hashlib.sha256(COMPLETE.encode()).hexdigest().upper())
+        renamed = self.run_backup(retention='1', RESTORE_FILE=name)
+        self.assertEqual(renamed.returncode, 0, renamed.stderr)
         (self.dir / 'ai-sdlc-20260102T000000Z.dump').write_text('PGDMP truncated\n')
         (self.dir / 'ai-sdlc-20260103T000000Z.dump').write_text(COMPLETE)
         (self.dir / 'ai-sdlc-20260103T000000Z.dump.sha256').write_text('%s  ai-sdlc-20260103T000000Z.dump\n' % ('0' * 64))
+        # A complete archive whose sidecar names another file with a matching
+        # hash: sha256sum -c would check that file and pass (#801).
+        (self.dir / 'ai-sdlc-20260105T000000Z.dump').write_text('PGDMP other archive\nEND\n')
+        (self.dir / 'ai-sdlc-20260105T000000Z.dump.sha256').write_text(
+            '%s  %s\n' % (hashlib.sha256(COMPLETE.encode()).hexdigest(), name))
+        (self.dir / 'ai-sdlc-20260106T000000Z.dump').write_text(COMPLETE)
+        (self.dir / 'ai-sdlc-20260106T000000Z.dump.sha256').write_text('%s  ai-sdlc-20260106T000000Z.dump\n' % ('z' * 64))
+        (self.dir / 'ai-sdlc-20260107T000000Z.dump').write_text(COMPLETE)
+        (self.dir / 'ai-sdlc-20260107T000000Z.dump.sha256').write_text('%s  ai-sdlc-20260107T000000Z.dump\n'
+                                                                         % hashlib.sha256(COMPLETE.encode()).hexdigest()[:63])
         for extra, message in (({'STUB_SESSIONS': '2'}, 'scale the components to zero first'),
                                ({'STUB_PSQL_FAIL': '1'}, 'cannot connect'),
                                ({'STUB_APPLY_FAIL': '1'}, 'rolled back'),
                                ({'STUB_RESTORE_FAIL': '1'}, 'unreadable'),
                                ({'RESTORE_FILE': 'ai-sdlc-20260102T000000Z.dump'}, 'incomplete'),
                                ({'RESTORE_FILE': 'ai-sdlc-20260103T000000Z.dump'}, 'does not match its checksum'),
+                               ({'RESTORE_FILE': 'ai-sdlc-20260105T000000Z.dump'}, 'does not match its checksum'),
+                               ({'RESTORE_FILE': 'ai-sdlc-20260106T000000Z.dump'}, 'not a SHA-256 checksum file'),
+                               ({'RESTORE_FILE': 'ai-sdlc-20260107T000000Z.dump'}, 'not a SHA-256 checksum file'),
                                ({'RESTORE_FILE': 'ai-sdlc-20260104T000000Z.dump'}, 'not on the backup volume'),
                                ({'RESTORE_FILE': '../etc/passwd'}, 'must name a backup file'),
                                ({'RESTORE_FILE': 'x/' + name}, 'must name a backup file'),
