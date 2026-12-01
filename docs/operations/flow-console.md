@@ -886,8 +886,9 @@ ready.
   time is the database clock's) and the console the three columns. A console
   whose roles predate the grant reads a `journal-partial` journal in which
   refusals keep their last-effect time and carry no `decision`. Once the
-  grant arrives, the next read revises each verification refusal or stop
-  published from a partial read: it is sent again under the same id, with
+  grants arrive, the first complete read revises each verification refusal
+  or stop published from a partial read (a read that is still partial never
+  revises, so it never downgrades a copy from a complete read): it is sent again under the same id, with
   a new cursor, at its stop time and with its `decision`, and the page
   replaces its copy (no console restart needed). No other event is revised.
   A verifier without the grant still records its stop (the record is

@@ -167,3 +167,27 @@ func TestVerificationStopRecordNeverBlocksTheStop(t *testing.T) {
 		t.Fatal("failure-summary refusal without its decision", s, err)
 	}
 }
+
+// Issue #902 (0051): every stop path writes its stop record. The record is
+// bound to the transaction that wrote the request row, and a refused insert
+// is swallowed by its savepoint, so moving a stop UPDATE into a savepoint
+// would silently drop records; this pins the uncertain stop path as well.
+func TestVerificationUncertainStopRecordsItsTime(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	if _, err := f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.StopVerification(ctx, c, "uncertain"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var decision string
+	if err = f.Admin.Pool.QueryRow(`SELECT count(*),COALESCE(max(decision),'-') FROM verification_stops WHERE verification_id=$1`, r.ID).Scan(&n, &decision); err != nil || n != 1 || decision != "" {
+		t.Fatal("uncertain stop without its record", n, decision, err)
+	}
+}

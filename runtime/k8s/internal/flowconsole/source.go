@@ -34,14 +34,15 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 		return 0, err
 	}
 	events := Derive(j, c.Options)
-	if c.Hub.markPartial(j.Partial) {
-		// After a partial read (an optional journal not granted yet), a
-		// verification refusal or stop published from it may have lacked its
-		// stop record (verification_stops), so it carried the last-effect
-		// time and no decision. Once the grant arrives while the console
-		// runs, the next read revises it instead of waiting for a restart.
-		// Every other event keeps its first-read content (see admissions in
-		// derive.go).
+	if c.Hub.markPartial(j.Partial) && !j.Partial {
+		// The first complete read after a partial one (an optional journal
+		// granted while the console runs): a verification refusal or stop
+		// published from a partial read may have lacked its stop record
+		// (verification_stops), so it carried the last-effect time and no
+		// decision; revise it instead of waiting for a restart. A read that is
+		// still partial never revises, so it can never downgrade a copy taken
+		// from a complete read. Every other event keeps its first-read content
+		// (see admissions in derive.go).
 		c.Hub.Revise(events, stopVerdict)
 	}
 	added := c.Hub.Publish(events)

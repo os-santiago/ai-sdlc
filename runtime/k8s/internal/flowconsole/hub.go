@@ -44,6 +44,7 @@ type Hub struct {
 	seen        map[string]time.Time
 	status      Status
 	partial     bool
+	evicted     uint64 // highest cursor dropped by the capacity bound
 	subscribers map[chan struct{}]struct{}
 }
 
@@ -71,6 +72,9 @@ func (h *Hub) Publish(events []flowevent.Event) int {
 		added++
 	}
 	if over := len(h.entries) - h.capacity; over > 0 {
+		for _, e := range h.entries[:over] {
+			h.evicted = max(h.evicted, e.Cursor)
+		}
 		h.entries = append([]Entry(nil), h.entries[over:]...)
 	}
 	if added > 0 {
@@ -187,7 +191,9 @@ func (h *Hub) Events() []flowevent.Event {
 func (h *Hub) Since(cursor uint64, limit int) ([]Entry, uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	gap := len(h.entries) > 0 && cursor+1 < h.entries[0].Cursor && cursor > 0
+	// Only capacity evictions open a gap: a revised entry (Revise) moved to
+	// the end under a new cursor is not missing.
+	gap := cursor > 0 && cursor < h.evicted
 	start := len(h.entries)
 	for i, e := range h.entries {
 		if e.Cursor > cursor {

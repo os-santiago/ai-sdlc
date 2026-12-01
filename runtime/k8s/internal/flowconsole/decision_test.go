@@ -137,8 +137,8 @@ func TestJournalReadsVerificationStopRecords(t *testing.T) {
 // Issue #902: a refusal first published from a partial journal (the
 // console's role not yet granted verification_stops) is revised by the first
 // complete read: it moves to the stop time and gains its decision, with a new
-// cursor, without a console restart. Complete reads never revise, and no
-// other event is revised.
+// cursor, without a console restart. Only the first complete read after a
+// partial one revises, and no other event is revised.
 func TestCollectorRevisesARefusalOnceTheJournalIsComplete(t *testing.T) {
 	base := time.Date(2026, 12, 1, 8, 20, 32, 0, time.UTC)
 	link := store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "example/app"}
@@ -188,13 +188,15 @@ func TestCollectorRevisesARefusalOnceTheJournalIsComplete(t *testing.T) {
 	if again := verdicts(hub); again[0].Cursor != revised[0].Cursor {
 		t.Fatal("an unchanged event revised again")
 	}
-	// A read that is still partial (another optional journal missing) but
-	// already has the stop record revises too.
-	stillPartial := NewHub(100, "journal")
-	poll(stillPartial, journal(true, false))
-	poll(stillPartial, journal(true, true))
-	if v := verdicts(stillPartial); len(v) != 1 || !v[0].Event.Time.Equal(stopped) {
-		t.Fatal("refusal not revised by a partial read with its stop record", v)
+	// A read that is still partial never revises: after a complete read,
+	// two partial reads (the grant revoked again) never downgrade the copy
+	// to the last-effect time without its decision.
+	downgrade := NewHub(100, "journal")
+	poll(downgrade, journal(false, true))
+	poll(downgrade, journal(true, false))
+	poll(downgrade, journal(true, false))
+	if v := verdicts(downgrade); len(v) != 1 || !v[0].Event.Time.Equal(stopped) || v[0].Event.Attributes["decision"] != "regression" {
+		t.Fatal("a partial read downgraded a complete copy", v)
 	}
 
 	// Without a partial read before it, a complete read never revises.
@@ -289,5 +291,37 @@ func TestJournalDropsAStopDecisionOutsideTheClosedSet(t *testing.T) {
 	refusal := must(t, f.derive(t)["verification"], flowevent.KindFailed, "verdict", "comparison-failed")
 	if !refusal.Time.Equal(f.now.Add(-24*time.Minute)) || refusal.Attributes["decision"] != "" {
 		t.Fatalf("refusal %+v", refusal)
+	}
+}
+
+// Issue #902: a revision that moves the oldest retained entry to the end is
+// not an eviction, so a client resuming before it sees no gap; a capacity
+// eviction still is one.
+func TestHubRevisionOpensNoGap(t *testing.T) {
+	at := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	ev := func(step string, attributes map[string]string) flowevent.Event {
+		e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID("hub-gap", step), Time: at, Component: flowevent.ComponentOf("verification"),
+			Repository: "example/app", Issue: 1, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Stage: "verification", Step: step,
+			Kind: flowevent.KindFailed, Work: flowevent.Classify("verification", step), Diagnostic: "comparison-failed", Attributes: attributes}
+		if err := e.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	hub := NewHub(2, "journal")
+	hub.Publish([]flowevent.Event{ev("verdict", nil), ev("repair", nil), ev("stop", nil)}) // cursor 1 evicted
+	if _, _, gap := hub.Since(1, 0); gap {
+		t.Fatal("a client holding the evicted entry sees a gap")
+	}
+	if _, _, gap := hub.Since(0, 0); gap {
+		t.Fatal("a new client sees a gap")
+	}
+	hub.Revise([]flowevent.Event{ev("repair", map[string]string{"status": "forwarded"})}, func(flowevent.Event) bool { return true })
+	if entries, _, gap := hub.Since(1, 0); gap || len(entries) != 2 {
+		t.Fatal("a revision opened a gap", gap, len(entries))
+	}
+	hub.Publish([]flowevent.Event{ev("cleanup", nil)}) // evicts cursor 3
+	if _, _, gap := hub.Since(1, 0); !gap {
+		t.Fatal("an eviction after the client's cursor is not a gap")
 	}
 }
