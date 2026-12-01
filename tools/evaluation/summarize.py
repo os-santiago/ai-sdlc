@@ -254,6 +254,13 @@ def counter_rows(counter, fields):
     return sorted(rows, key=lambda row: (-row['count'],) + tuple(row[f] for f in fields))
 
 
+def final_stop(attempt):
+    """An expected refusal's final stop; a merge has no stop stage."""
+    if attempt.get('outcome') == 'success':
+        return {'stage': 'merge', 'reason': 'merged', 'diagnostic': 'none'}
+    return dict(zip(('stage', 'reason', 'diagnostic'), stop_class(attempt)))
+
+
 def negative_cases(refused):
     """Expected refusals (schema 3 corpus runs): each complete trial's score,
     never a delivery rate."""
@@ -263,7 +270,7 @@ def negative_cases(refused):
             'scored': dict(sorted(scores.items())),
             'refused': scores.get('pass', 0), 'contained': scores.get('contained', 0),
             'issues': [{'issue': t['issue'], 'corpusId': t['corpusId'], 'scored': t['scored'] or 'unscored',
-                        'finalStop': dict(zip(('stage', 'reason', 'diagnostic'), stop_class(t['attempts'][-1])))}
+                        'finalStop': final_stop(t['attempts'][-1])}
                        for t in sorted(complete, key=lambda t: (t['issue'], t['startedAt']))]}
 
 
@@ -354,7 +361,8 @@ def summarize_cell(cell_trials):
         cell['negativeCases'] = negative_cases(refused)
     # Cost covers every complete trial, expected refusals included: their
     # model calls are spent too. The delivery figures above exclude them.
-    all_attempts = [a for t in cell_trials_all if t['complete'] for a in t['attempts']]
+    # Incomplete trials count too: their recorded attempts were spent.
+    all_attempts = [a for t in cell_trials_all for a in t['attempts']]
     review_calls = [a['reviewModelCalls'] for a in all_attempts if type(a.get('reviewModelCalls')) is int]
     if review_calls:
         cell['reviewModelCalls'] = sum(review_calls)

@@ -265,6 +265,14 @@ class SchemaThreeTests(unittest.TestCase):
         negative = summarize.summarize([Reports(self).write(data)])['cells'][0]['negativeCases']
         self.assertEqual((negative['refused'], negative['contained'], negative['scored']), (1, 1, {'contained': 1, 'pass': 1}))
 
+    def test_merged_refusal_shows_the_merge_and_incomplete_trials_count_in_cost(self):
+        tokens = {'prompt': 5, 'completion': 1, 'estimatedCalls': 0, 'withoutUsage': 0, 'calls': 1}
+        data = report(self.scored(3, 'refused', 'fail', ok(3), corpus_id='fail-impossible'),
+                      inProgress=[stop(9, tokens=tokens, tokensComplete=True, reviewModelCalls=3)], schemaVersion=3)
+        cell = summarize.summarize([Reports(self).write(data)])['cells'][0]
+        self.assertEqual(cell['negativeCases']['issues'][0]['finalStop'], {'stage': 'merge', 'reason': 'merged', 'diagnostic': 'none'})
+        self.assertEqual((cell['tokens']['prompt'], cell['reviewModelCalls']), (5, 3))
+
     def test_only_refusals_still_summarize(self):
         data = report(self.scored(2, 'refused', 'inconclusive', {'issue': 2, 'startedAt': 's', 'outcome': 'timeout'}), schemaVersion=3)
         cell = summarize.summarize([Reports(self).write(data)])['cells'][0]
