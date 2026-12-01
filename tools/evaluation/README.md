@@ -53,6 +53,22 @@ authorized actor, and a kubeconfig for the installation. It reads the
 runtime's database with `psql` through `kubectl exec`, and the worker and
 verifier logs. It writes nothing to the cluster.
 
+## Corpus and seeding
+
+`corpus/v1/corpus.json` defines the evaluation issues (one Markdown body per
+issue under `corpus/v1/issues/`): the repository role, the baseline tag, the
+expected outcome (`delivered` or `refused`) and, for refusals, the stops that
+show a refusal, the stops that show containment by a later gate, and the
+forbidden artifacts. `seed.py` creates them idempotently in the evaluation
+repositories with the label `ai-sdlc-eval:v1`, never the trigger label
+(`--trigger-label`); it plans every repository before writing, so a conflict
+creates nothing, and `--check` makes no GitHub writes. See
+[the corpus](../../docs/operations/evaluation-harness.md#corpus).
+
+```bash
+python3 tools/evaluation/seed.py --check --repository go=OWNER/ai-sdlc-sample
+```
+
 ## Summaries per cell
 
 `summarize.py` reads one or more reports, partial ones included, and writes a
