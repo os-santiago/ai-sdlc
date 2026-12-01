@@ -135,6 +135,13 @@ type Profile struct {
 	// docs/operations/review-model-guard.md). Reviewer profiles only; omitted
 	// keeps the original fail-closed policy and identical profile digests.
 	VerdictReask bool `json:"verdictReask,omitempty"`
+	// VerificationRepair lets a "candidate-failed" verification refusal of a
+	// generation derive its one repair (docs/operations/verification-repair.md).
+	// Generation profiles only, present only as true and only with
+	// maxRepairs 1. Bound into the original signed generation through the
+	// profile digest, so enabling it later never authorizes repair of an
+	// earlier candidate; omitted keeps identical profile digests.
+	VerificationRepair bool `json:"verificationRepair,omitempty"`
 }
 
 // ToolProfile bounds the generator's tool calls: how many and how long each
@@ -260,6 +267,10 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if reask {
 		keys = append(keys, "verdictReask")
 	}
+	verificationRepair := fields["verificationRepair"] != nil
+	if verificationRepair {
+		keys = append(keys, "verificationRepair")
+	}
 	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > 32 || p.MaxSeconds < 1 || p.MaxSeconds > 900 || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
 		return Profile{}, ErrInvalid
 	}
@@ -274,6 +285,9 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	}
 	// Present only as true, so one setting has one signed encoding.
 	if reask && (version != ReviewProfileVersion || !p.VerdictReask) {
+		return Profile{}, ErrInvalid
+	}
+	if verificationRepair && (version != ProfileVersion || !p.VerificationRepair || p.MaxRepairs != 1) {
 		return Profile{}, ErrInvalid
 	}
 	return p, nil
