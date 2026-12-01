@@ -114,10 +114,16 @@ default), the broker re-asks such a turn once:
   retraction refuses); the text has exactly one verdict line, with no
   non-ASCII letter on it; and nothing in its prose leans the other way
   (`request` and `changes` with any separator or none, `changes requested`,
-  `changes are required` or `change is required`, `reject`,
+  `changes are required`, `change is required`, `changes needed` or
+  `changes are needed`, `reject`,
   `deny`/`denied`, `block`, `not approve` and its contractions such as
   `don't approve` or `can’t approve`, `must fix`, `must be fixed`, `needs to
-  be fixed`, `do not merge`, `don't merge`). A tool proposal never
+  be fixed`, `needs work` or `needs more`/`some work`, `do not merge`,
+  `don't merge`), read with invisible format
+  characters and combining marks dropped and known look-alike letters
+  (Cyrillic, Greek such as `ε` and `ο`, Latin small capitals and modifier
+  letters such as `ᴿ`) folded to ASCII, so `I rеject`
+  with a Cyrillic `е` refuses. A tool proposal never
   qualifies, whatever text accompanies it, and any strikethrough (`~~`) in
   the text refuses, because it can span lines. After any other refused
   answer the only accepted re-asked *verdict* is `request_changes`; a
@@ -127,18 +133,33 @@ default), the broker re-asks such a turn once:
   verdict.
 - **What counts as a verdict line.** A line mentions a verdict when it
   contains `verdict` with up to three of its letters replaced by non-ASCII
-  letters (a homoglyph such as Cyrillic `е`), full-width letters read as
-  ASCII, and invisible format characters or combining marks ignored. At
-  least four ASCII letters are required, so prose in another script (CJK,
-  Cyrillic) on other lines does not refuse. Outside a fenced code block
+  letters (a homoglyph such as Cyrillic `е`), or with any number replaced
+  by known look-alikes and at most one by another non-ASCII letter (so
+  `ѵеrԁісt`, five Cyrillic look-alikes, is a verdict); full-width letters
+  read as ASCII, and invisible format characters or combining marks are
+  ignored. Prose in another script (CJK, Cyrillic such as `вердикт`) on
+  other lines does not refuse. Outside a fenced code block
   every such line is a verdict line, except a bare heading or label whose
   text, `#`, `*`, `_`, `>`, backticks and spaces aside, is just `verdict`
-  (`## Verdict`, `**Verdict**`): `## Verdict` above `**VERDICT:
-  approve**` approves, `My verdict follows.` above it does not. Inside a
-  fenced block only a verdict statement counts: the word, then a colon (not
-  `:=`) or `=` and a single bare word, as in `VERDICT: approve` or `VERDICT
-  = approve`; code such as `verdict := check(x)` or `verdict = check(x);`
-  does not. The non-ASCII rule reads the verdict line before lower-casing,
+  (`## Verdict`, `**Verdict**`) and that introduces the verdict: the next
+  line that is neither blank nor a fence line is itself a verdict line.
+  `## Verdict` directly above `**VERDICT: approve**` approves; `## Verdict`,
+  then `Needs work.`, then the approval does not, and neither does `My
+  verdict follows.` above it. Inside a fenced block a verdict statement
+  counts wherever the word appears in the line (letters may follow it, as
+  in `verdicts`): the word, then a colon, `=`, a spaced `-`, a dash, an
+  arrow (`→`), a spaced `(` or `is`, and a value, as in `VERDICT =
+  approve`, `Overall verdict: needs work`, `Verdict - needs work`,
+  `Verdict → needs work`, `Verdict (needs work)`, `My verdict is: needs
+  work` or `{"verdict": "needs_work"}`. A colon always
+  counts, even at the end of the line or as `::`, as before. Only
+  code-shaped forms are excluded: the operators `:=`, `==`, `=>`, `->`,
+  `-=` and `--`, a joined `-` (`verdict-free`) or `(` (a call such as
+  `verdict(x)`), a comparison after `is` (`verdict is None`, `if verdict
+  is x:`), and after anything but a colon a missing value, a call or
+  parenthesis (`verdict = check(x)`, `Verdict verdict = Verdict.of(x);`)
+  or a single token closed by `;`. The non-ASCII rule reads the verdict
+  line before lower-casing,
   which maps some letters to ASCII (`İ` to `i`, the Kelvin sign to `k`), so
   `VERDİCT: approve` refuses; it does not apply to other lines.
 - **Quoted code is not an opinion.** The negative wording scan, and only
@@ -150,8 +171,11 @@ default), the broker re-asks such a turn once:
   opener is scanned); an indented opener, including a fence inside a list
   item, where CommonMark would end the block with the item, so the simplest
   safe reading is to treat it as prose; tab-indented or quoted (`>`)
-  fences; inline code; and, when any fenced body mentions a verdict, every
-  block, so a fenced verdict never hides negative code in another block.
+  fences; inline code; when any fenced body mentions a verdict, every
+  block, so a fenced verdict never hides negative code in another block;
+  and, when a line outside the fenced bodies starts with `<` or holds an
+  HTML comment opener (`<!--`), every block, since an HTML block or comment
+  changes which lines a renderer pairs as fences.
   The verdict-line, strikethrough and last-line rules still read the whole
   text. Why: Quarkus reviews quote code such as `@Blocking`,
   `BlockingQueue`, `reject()` or `"access denied"`, which matched the scan
