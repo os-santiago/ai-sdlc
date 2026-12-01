@@ -237,19 +237,22 @@ func TestFirstAnswerApprovesClosesReauditBypasses(t *testing.T) {
 	approves := map[string]bool{
 		// N1: inside a fence, any mention followed by a separator and a value
 		// is a verdict.
-		"```\nOverall verdict: needs work\n```\n**VERDICT: approve**":   false,
-		"```\nMy verdict: needs work\n```\nVERDICT: approve":            false,
-		"```\nVerdict - needs work\n```\nVERDICT: approve":              false,
-		"```\nVerdict \u2014 needs work\n```\nVERDICT: approve":         false,
-		"```\nfinal verdict = needs_work\n```\nVERDICT: approve":        false,
-		"```json\n{\"verdict\": \"needs_work\"}\n```\nVERDICT: approve": false,
-		"```\nverdicts: needs work\n```\nVERDICT: approve":              false,
-		"```\nOverall verdict:\n  needs work\n```\nVERDICT: approve":    false,
-		"```\nclass R { verdict: Verdict; }\n```\nVERDICT: approve":     false, // a colon always counts
-		"```\nlet v = Verdict::Approve;\n```\nVERDICT: approve":         false,
-		"```\nverdict = --\n```\nVERDICT: approve":                      false,
-		"```\nverdict: check(x)\n```\nVERDICT: approve":                 false,
-		"```\nVerdict: needs work (minor)\n```\nVERDICT: approve":       false,
+		"```\nOverall verdict: needs work\n```\n**VERDICT: approve**":                                                                      false,
+		"```\nMy verdict: needs work\n```\nVERDICT: approve":                                                                               false,
+		"```\nVerdict - needs work\n```\nVERDICT: approve":                                                                                 false,
+		"```\nVerdict \u2014 needs work\n```\nVERDICT: approve":                                                                            false,
+		"```\nfinal verdict = needs_work\n```\nVERDICT: approve":                                                                           false,
+		"```json\n{\"verdict\": \"needs_work\"}\n```\nVERDICT: approve":                                                                    false,
+		"```\nverdicts: needs work\n```\nVERDICT: approve":                                                                                 false,
+		"```\nOverall verdict:\n  needs work\n```\nVERDICT: approve":                                                                       false,
+		"```\nclass R { verdict: Verdict; }\n```\nVERDICT: approve":                                                                        false, // a colon always counts
+		"```\nlet v = Verdict::Approve;\n```\nVERDICT: approve":                                                                            false,
+		"```\nverdict = --\n```\nVERDICT: approve":                                                                                         false,
+		"```\nVerdict \u2014 \u043d\u0443\u0436\u043d\u0430 \u0434\u043e\u0440\u0430\u0431\u043e\u0442\u043a\u0430\n```\nVERDICT: approve": false, // any value counts, not only ASCII
+		"```\nverdict = \u274c\n```\nVERDICT: approve":                                                                                     false,
+		"```\nVerdict - \u274c\n```\nVERDICT: approve":                                                                                     false,
+		"```\nverdict: check(x)\n```\nVERDICT: approve":                                                                                    false,
+		"```\nVerdict: needs work (minor)\n```\nVERDICT: approve":                                                                          false,
 		// Code-shaped forms stay code.
 		"Checked.\n```go\nok := review.verdict == want\nv.verdict := x\n```\nVERDICT: approve":        true,
 		"Checked.\n```rust\nlet f = |v| verdict => v;\n```\nVERDICT: approve":                         true,

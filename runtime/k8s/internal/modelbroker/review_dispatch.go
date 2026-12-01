@@ -445,7 +445,6 @@ var fencedVerdictSeparator = regexp.MustCompile("^([\\s*_`\"']*)(:=|==|=>|->|-=|
 var (
 	fencedValueCall  = regexp.MustCompile(`^(\(|[\w.$]+\s*\()`)
 	fencedValueToken = regexp.MustCompile("^[\\w.$\"'`<>\\[\\]]+\\s*;")
-	fencedValueWord  = regexp.MustCompile(`[a-z0-9_\-]`)
 )
 
 func fencedVerdictCode(before, separator, value string) bool {
@@ -464,7 +463,7 @@ func fencedVerdictCode(before, separator, value string) bool {
 		// "Overall verdict:" may introduce one on the next line.
 		return false
 	}
-	return !fencedValueWord.MatchString(value) || fencedValueCall.MatchString(value) || fencedValueToken.MatchString(value)
+	return strings.TrimSpace(value) == "" || fencedValueCall.MatchString(value) || fencedValueToken.MatchString(value)
 }
 
 const verdictWord = "verdict"
