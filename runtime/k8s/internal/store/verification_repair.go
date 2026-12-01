@@ -98,7 +98,7 @@ func RecordVerificationRepairHandoff(ctx context.Context, tx *sql.Tx, id, work, 
 
 // NextVerificationRejectedStop returns the oldest decision that needs a
 // signed rejection fact: a terminal outcome, or a forwarded repair whose
-// original deadline passed before its child reached the worker. No execution
+// child can no longer reach the worker (repairUnreachable). No execution
 // is manufactured.
 func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, child string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -110,7 +110,7 @@ func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, chi
  FROM verification_repair_handoffs h JOIN model_budgets b ON b.work_item_uuid=h.work_item_uuid
  LEFT JOIN execution_repairs r ON r.work_item_uuid=h.work_item_uuid AND r.parent_verification_id=h.verification_id
  WHERE NOT EXISTS(SELECT 1 FROM verification_repair_stops s WHERE s.verification_id=h.verification_id)
- AND (h.outcome<>'forwarded' OR (b.expires_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
+ AND (h.outcome<>'forwarded' OR (`+repairUnreachable+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
  ORDER BY h.created_at,h.verification_id LIMIT 1`).Scan(&id, &reason, &child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil
@@ -144,7 +144,7 @@ func RecordVerificationRejectedStop(ctx context.Context, tx *sql.Tx, s repair.Ve
 			return ErrExecution
 		}
 		var eligible bool
-		if tx.QueryRowContext(ctx, `SELECT b.expires_at<=clock_timestamp() AND COALESCE(r.child_request_id,'')=$2
+		if tx.QueryRowContext(ctx, `SELECT `+repairUnreachable+` AND COALESCE(r.child_request_id,'')=$2
  AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)
  FROM model_budgets b LEFT JOIN execution_repairs r ON r.work_item_uuid=b.work_item_uuid AND r.parent_verification_id=$3 WHERE b.work_item_uuid=$1`, s.WorkItemID, s.UnstartedChildID, s.VerificationID).Scan(&eligible) != nil || !eligible {
 			return ErrExecution
@@ -167,6 +167,17 @@ func CloseRejectedVerificationWork(ctx context.Context, tx *sql.Tx, s repair.Ver
 	var stored []byte
 	if tx.QueryRowContext(ctx, `SELECT payload FROM verification_repair_stops WHERE verification_id=$1 AND work_item_uuid=$2 AND payload_digest=$3`, s.VerificationID, s.WorkItemID, authority.Digest(raw)).Scan(&stored) != nil || !bytes.Equal(stored, raw) {
 		return "", ErrExecution
+	}
+	// A refused child whose work already has a publication (an external
+	// review repair child of a published candidate) is never closed here:
+	// the publication and merge flow owns that work. The stop is then a
+	// no-op instead of a closure the outbox would retry.
+	var published bool
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM publication_handoffs p JOIN review_runs r ON r.id=p.review_id WHERE r.work_item_uuid=$1)`, s.WorkItemID).Scan(&published) != nil {
+		return "", ErrExecution
+	}
+	if published {
+		return "published", nil
 	}
 	return closeRejectedWork(ctx, tx, s.WorkItemID, s.Repository, candidate, s.UnstartedChildID, issue, generation)
 }

@@ -265,7 +265,8 @@ func TestConnectedVerificationRepairIneligibleOutcomes(t *testing.T) {
 			}
 		}, outcome: "exhausted"},
 		"expired": {setup: func(t *testing.T, f execution.RepairFixtureForTest) {
-			if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			// The original request's expiry is the derivation deadline.
+			if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID); e != nil {
 				t.Fatal(e)
 			}
 		}, outcome: "expired"},
@@ -313,11 +314,15 @@ func TestConnectedVerificationRepairUnstartedChildExpires(t *testing.T) {
 	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs`).Scan(&child); e != nil {
 		t.Fatal(e)
 	}
-	for _, table := range []string{"model_budgets", "repair_model_budgets"} {
-		if _, e := f.Admin.Pool.Exec(`UPDATE `+table+` SET expires_at=clock_timestamp()-interval '1 second' WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+	// The child's own window ends (execution.RepairExpiry) before it reaches
+	// the worker.
+	for _, q := range []string{`UPDATE execution_repairs SET expires_at=created_at+interval '1 millisecond' WHERE work_item_uuid=$1`,
+		`UPDATE repair_model_budgets b SET expires_at=r.expires_at FROM execution_repairs r WHERE r.work_item_uuid=b.work_item_uuid AND b.work_item_uuid=$1`} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
 			t.Fatal(e)
 		}
 	}
+	time.Sleep(10 * time.Millisecond)
 	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
 		t.Fatal("expired stop", sent, e)
 	}
@@ -389,5 +394,155 @@ func TestConnectedVerificationRepairRequiresTheOriginalProfile(t *testing.T) {
 	}
 	if _, children := workStatus(t, f); children != 0 {
 		t.Fatal("child reserved")
+	}
+}
+
+// The child runs in its own window (execution.RepairExpiry): it ends after
+// the original request's expiry and within MaxRepairWindow of derivation.
+func TestConnectedVerificationRepairChildHasItsOwnWindow(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var later, bounded bool
+	if e := f.Admin.Pool.QueryRow(`SELECT r.expires_at>o.expires_at,r.expires_at<=r.created_at+$2::interval FROM execution_repairs r JOIN execution_requests o ON o.id=r.parent_candidate_id WHERE r.work_item_uuid=$1`,
+		f.Command.WorkItemID, execution.MaxRepairWindow.String()).Scan(&later, &bounded); e != nil || !later || !bounded {
+		t.Fatal("child window", later, bounded, e)
+	}
+}
+
+// The worker reads a child's filtered summary only while that child's
+// execution request is live (queued or claimed and unexpired).
+func TestConnectedVerificationRepairFeedbackIsReadOnlyForALiveChild(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	visible := func() (n int) {
+		if e := f.Worker.Pool.QueryRow(`SELECT count(*) FROM verification_repair_feedback`).Scan(&n); e != nil {
+			t.Fatal(e)
+		}
+		return n
+	}
+	if visible() != 0 {
+		t.Fatal("summary visible before the child request exists")
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal(e)
+	}
+	if visible() != 1 {
+		t.Fatal("summary hidden from the live child")
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET state='stopped',stop_reason='aborted' WHERE work_item_uuid=$1 AND attempt=2`, f.Command.WorkItemID); e != nil {
+		t.Fatal(e)
+	}
+	if visible() != 0 {
+		t.Fatal("summary visible after the child stopped")
+	}
+}
+
+// The preparation read requires a running work item.
+func TestConnectedVerificationRepairPreparationNeedsRunningWork(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal(e)
+	}
+	var child string
+	var payload []byte
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id,child_payload FROM execution_repairs`).Scan(&child, &payload); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := f.Worker.ReadVerificationRepairPreparation(ctx, child, payload); e != nil {
+		t.Fatal("live preparation", e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE work_items SET status='failed' WHERE uuid=$1`, f.Command.WorkItemID); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := f.Worker.ReadVerificationRepairPreparation(ctx, child, payload); e == nil {
+		t.Fatal("preparation of a closed work item")
+	}
+}
+
+// With CI tools a repair needs three remaining calls: fewer is exhausted at
+// the verifier, and the orchestrator refuses a derivation whose remaining
+// calls fell below the floor after the handoff.
+func TestConnectedVerificationRepairCallFloor(t *testing.T) {
+	ctx := context.Background()
+	t.Run("handoff", func(t *testing.T) {
+		f, refused := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{Tools: true})
+		if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET reserved_calls=max_calls-2 WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+		if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+			t.Fatal("handoff below the floor", sent, e)
+		}
+		if got := verificationOutcome(t, f, refused); got != "exhausted" {
+			t.Fatal("outcome", got)
+		}
+	})
+	t.Run("derivation", func(t *testing.T) {
+		f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{Tools: true})
+		if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET reserved_calls=max_calls-3 WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+		if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+			t.Fatal("handoff at the floor", sent, e)
+		}
+		if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET reserved_calls=max_calls-2 WHERE work_item_uuid=$1`, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e == nil {
+			t.Fatal("derived below the floor")
+		}
+		if _, children := workStatus(t, f); children != 0 {
+			t.Fatal("child reserved")
+		}
+	})
+}
+
+// A refused child whose work already has a publication is left to the
+// publication flow: its verification repair stop is a no-op, not a closure
+// the outbox would retry.
+func TestConnectedVerificationRepairStopLeavesPublishedWork(t *testing.T) {
+	f, refused := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{Disabled: true})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || sent {
+		t.Fatal("terminal handoff", sent, e)
+	}
+	if got := verificationOutcome(t, f, refused); got != "not-authorized" {
+		t.Fatal("outcome", got)
+	}
+	review := "review-" + strings.Repeat("e", 64)
+	for _, q := range []string{
+		`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,cleanup_state,claim_token,claim_until,proof)
+ SELECT $2,v.id,v.candidate_id,$1,repeat('a',64),repeat('b',64),repeat('c',64),repeat('d',64),clock_timestamp()+interval '1 hour','passed','complete',gen_random_uuid(),clock_timestamp()+interval '1 minute','{}'::bytea FROM verification_requests v WHERE v.id=$3`,
+	} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID, review, refused); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e := f.Admin.Pool.Exec(`INSERT INTO publication_handoffs(review_id,command_id,payload_digest) VALUES($1,'publication-'||repeat('f',64),repeat('a',64))`, review); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := relayRepair(t, f, "stop-rejected-work", nil); e != nil {
+		t.Fatal("stop of published work", e)
+	}
+	if status, _ := workStatus(t, f); status != "running" {
+		t.Fatal("published work closed", status)
 	}
 }

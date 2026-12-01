@@ -5,8 +5,9 @@ When offline verification refuses a candidate because its own tests fail
 generation ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)). The
 repair receives the refusal's bounded failure summary
 ([verification-failure-summary](verification-failure-summary.md)) as untrusted
-data and uses only the original generation's remaining budget, authority,
-claim and deadlines. The repaired candidate goes through full verification and
+data. Its calls and bytes come only from the original generation's remaining
+capacity, under the original authority; it runs in its own window of at most
+55 minutes, like a review repair child. The repaired candidate goes through full verification and
 a fresh independent review. Exactly one repair is possible per issue, of
 either kind: a verification repair and a [review repair](review-repair.md)
 share the single `maxRepairs: 1`. Any later refusal ends the work, failing
@@ -71,7 +72,14 @@ matching component and mailbox images are required.
    (`repair_model_budgets`) and the filtered summary for the child
    (`verification_repair_feedback`). It also appends the signed `execute-work`
    command. The work item key in `execution_repairs` allows one repair of
-   either kind per issue. No refund and no deadline extension are possible.
+   either kind per issue. The derivation must happen before the original
+   request expires, while the original generation, the refused verification
+   and the signed handoff are valid. The child then runs in its own window, a
+   full generation lifetime from the derivation (`execution.RepairExpiry`, at
+   most 55 minutes); only its calls and bytes are bounded by the parent, and
+   with a CI tool budget fewer than three remaining calls is `exhausted`. No
+   refund is possible, and the original budget, allocation and request
+   deadlines never change.
 4. **Worker.** The worker starts from the refused candidate's tree. It reads
    only its own child's filtered summary and filters it again with the bound
    manifest's secret literals (dropping, never rewriting). The summary goes
@@ -84,12 +92,15 @@ matching component and mailbox images are required.
    `terminal-rejection`) cannot derive another repair. A refusal for any other
    reason leaves the work as any refusal does.
 
-Every terminal outcome, and a forwarded repair whose deadline passed before
-its child started, produces a signed rejection fact
+Every terminal outcome, and a forwarded repair whose child can no longer reach
+the worker (its own window ended without an execution request, or no child was
+derived before the original request expired), produces a signed rejection fact
 (`ai-sdlc.rejected-verification/v1`, on the existing `stop-rejected-work`
 operation). The orchestrator then closes the running work as failed, under the
 same retired-resource, issue-ownership, publication and lineage checks as a
-review repair stop. Duplicate delivery and lost acknowledgements use the
+review repair stop. A refused child whose work already has a publication (an
+external review repair child) is left to the publication and merge flow: its
+stop is a no-op instead of a closure. Duplicate delivery and lost acknowledgements use the
 existing inbox and outbox. They cannot create a second child or replenish
 capacity.
 
@@ -99,7 +110,7 @@ capacity.
 |---|---|---|
 | verifier | column insert only (#886) | inserts and reads its refusal facts, decisions and stops |
 | orchestrator | `SELECT` only for a refusal the verifier forwarded (RLS policy) | reads the ledger; inserts the child lineage, allowance and filtered summary |
-| worker | none | reads only `verification_repair_feedback` of its own live child |
+| worker | none | reads `verification_repair_feedback` only for a live child request (queued or claimed, unexpired), by the exact child it prepares |
 | flow console | none | child lineage kind and decision outcomes (columns only) |
 
 The grants are provisioned only when the installation enables verification
@@ -187,7 +198,11 @@ are automated work.
   block; full re-verification and review of the repaired candidate; a second
   refusal and a later request for changes ending the route; the outcomes
   `not-authorized`, `no-test-report`, `exhausted` and `expired`; an unstarted
-  child whose deadline passed; and a changed installation profile. The parent
+  child whose own window ended; the child's own window (after the original
+  request's expiry, within 55 minutes); the call floor with CI tools at the
+  verifier and the orchestrator; the summary read only for a live child and a
+  running work item; a stop that leaves already-published work to the
+  publication flow; and a changed installation profile. The parent
   budget stays unchanged.
 - `internal/store` checks the grants, the migration catalog and the
   configuration upgrade fence (in-flight decisions and derivations).

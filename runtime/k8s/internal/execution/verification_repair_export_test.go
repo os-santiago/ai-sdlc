@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -23,6 +24,9 @@ type VerificationRepairOptionsForTest struct {
 	Disabled bool
 	// NoTestReport installs a manifest whose verification has no JUnit report.
 	NoTestReport bool
+	// Tools gives the generation profile CI tools, so a repair needs
+	// executor.MinRepairCalls (3) remaining calls.
+	Tools bool
 	// Summary replaces the recorded failure summary.
 	Summary *failuresummary.Summary
 }
@@ -51,6 +55,10 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		f.command.Repository = m.Repository
 		f.maxRepairs = 1
 		f.verificationRepair = !o.Disabled
+		if o.Tools {
+			f.profileSeconds = 600
+			f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}
+		}
 	})
 	passwords := map[string]string{}
 	for role := range f.Material.Identities {

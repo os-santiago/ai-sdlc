@@ -289,8 +289,9 @@ verificationFailureSummary:
   enabled: false
 
 # Verification repair (docs/operations/verification-repair.md): derive one
-# bounded repair generation from a "candidate-failed" refusal, using only the
-# original remaining budget and deadlines. Off by default. Requires
+# bounded repair generation from a "candidate-failed" refusal. The child runs
+# in its own window of at most 55 minutes; only its calls and bytes are
+# bounded by the original's remaining capacity. Off by default. Requires
 # verification mode, independent review, verificationFailureSummary and a
 # generation profile with maxRepairs 1 and verificationRepair (the installer's
 # --verification-repair writes both). Not retroactive: the profile opt-in is

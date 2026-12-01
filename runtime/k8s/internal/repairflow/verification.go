@@ -142,6 +142,10 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		}
 		return false, e
 	}
+	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
+	if e != nil || !enoughCalls(profile, allowance) {
+		return terminal("exhausted")
+	}
 	c := repair.Command{Version: repair.VerificationVersion, Repository: original.Repository, WorkItemID: original.WorkItemID, AuthorityRevision: in.Policy.Revision(),
 		Reference: repair.Reference{ParentCandidateID: parent.Record.RequestID, VerificationID: f.VerificationID, FailureSHA256: f.FailureDigest,
 			ParentTreeSHA256: parent.Record.CandidateTreeSHA256, OriginalTreeSHA256: parent.Record.SourceTreeSHA256},
@@ -290,10 +294,10 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 		return nil, e
 	}
 	model, _ := json.Marshal(in.Runtime.Model)
-	if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit {
+	if allowance.ConfigurationDigest != authority.Digest(model) || allowance.OriginalLimits != in.Runtime.Model.Limits || allowance.ResponseLimit != in.Runtime.Model.ResponseLimit ||
+		!enoughCalls(in.Runtime.Profile, allowance) {
 		return nil, repair.ErrRepair
 	}
-	allowance.ExpiresAt = time.UnixMilli(min(allowance.ExpiresAt.UnixMilli(), c.ExpiresAt))
 	snapshot, e := execution.RepairSnapshot(ctx, tx, in.Policy, in.Intake, original)
 	if e != nil || snapshot.Revision != verified.IssueRevision {
 		return nil, repair.ErrRepair
@@ -301,7 +305,12 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 	child := original
 	child.Attempt = 2
 	child.Repair = &c.Reference
-	child.ExpiresAt = allowance.ExpiresAt.UnixMilli()
+	// As a review repair child, it runs in its own window
+	// (execution.RepairExpiry) with the parent's unused calls and bytes;
+	// deriving still requires the original, the refused verification and
+	// this signed command to be valid now and after every wait below.
+	child.ExpiresAt = execution.RepairExpiry(time.Now(), in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256))
+	allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 	payload, _ := json.Marshal(child)
 	if e = store.InsertVerificationRepairReservation(ctx, tx, c.WorkItemID, c.Reference.VerificationID, c.Reference.FailureSHA256, original.ID(), parent.Record.AllocationID,
 		child.ID(), store.NewID(), authority.Digest(raw), payload, allowance, summary); e != nil {
