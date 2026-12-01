@@ -440,9 +440,17 @@ into a newer installation's schema, or into an older chart, is not supported.
    echo "restored: $restored"
    ```
 
-   Success logs `backup: restored <file>`. If `restored` is `no`, stop here.
-   Read the log, fix the cause, delete the Job and repeat this step. Keep
-   the components at zero until a restore completes.
+   Success logs `backup: restored <file>`. If `restored` is `no`, stop here
+   and keep the components at zero until a restore completes:
+
+   - If the loop printed `cannot read the restore Job`, the restore may still
+     be running. Do not delete the Job; check it with
+     `kubectl -n ai-sdlc-runtime get job ai-sdlc-restore` and rerun this
+     step's wait loop once the API answers again.
+   - If the Job failed, read the log, fix the cause, delete the Job and repeat
+     this step. A deleted restore rolls back its single transaction, but a pod
+     that was killed keeps the volume lock until its deadline plus 300 seconds
+     (see "A lock left by a killed run" above).
 
 5. **Start the runtime.** In the shell of step 4, and only after
    `restored: yes`: delete the Job, give each Deployment back its recorded
