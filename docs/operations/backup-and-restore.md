@@ -413,11 +413,20 @@ into a newer installation's schema, or into an older chart, is not supported.
    `backup.activeDeadlineSeconds`, so this loop ends. A failed read is
    retried; after six in a row (about a minute) the loop stops with
    `restored: no` and asks you to check the Job, which may still be running.
-   It also stops if the Job does not exist:
+   The first read is retried the same way, and only an API answer of
+   `NotFound` counts as a Job that does not exist:
 
    ```bash
    restored=no
-   if kubectl -n ai-sdlc-runtime get job ai-sdlc-restore > /dev/null; then
+   exists=unknown
+   for attempt in 1 2 3 4 5 6; do
+     if out="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore -o name 2>&1)"; then
+       exists=yes; break
+     fi
+     case "$out" in *NotFound*) exists=no; break ;; esac
+     sleep 10
+   done
+   if [ "$exists" = yes ]; then
      errors=0
      while [ "$errors" -lt 6 ]; do
        if state="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore \
@@ -434,15 +443,27 @@ into a newer installation's schema, or into an older chart, is not supported.
      done
      [ "$errors" -lt 6 ] || echo "cannot read the restore Job; check it before you go on" >&2
      kubectl -n ai-sdlc-runtime logs job/ai-sdlc-restore
-   else
+   elif [ "$exists" = no ]; then
      echo "the restore Job does not exist; check the create command above" >&2
+   else
+     echo "cannot read the restore Job; check it before you go on" >&2
    fi
    echo "restored: $restored"
    ```
 
-   Success logs `backup: restored <file>`. If `restored` is `no`, stop here.
-   Read the log, fix the cause, delete the Job and repeat this step. Keep
-   the components at zero until a restore completes.
+   Success logs `backup: restored <file>`. If `restored` is `no`, stop here
+   and keep the components at zero until a restore completes:
+
+   - If the loop printed `cannot read the restore Job`, the restore may still
+     be running. Do not delete the Job; check it with
+     `kubectl -n ai-sdlc-runtime get job ai-sdlc-restore` and rerun this
+     step's wait loop once the API answers again.
+   - If the loop printed `the restore Job does not exist`, fix the create
+     command above and run this step again.
+   - If the Job failed, read the log, fix the cause, delete the Job and repeat
+     this step. A deleted restore rolls back its single transaction, but a pod
+     that was killed keeps the volume lock until its deadline plus 300 seconds
+     (see "A lock left by a killed run" above).
 
 5. **Start the runtime.** In the shell of step 4, and only after
    `restored: yes`: delete the Job, give each Deployment back its recorded
