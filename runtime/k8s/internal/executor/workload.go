@@ -57,7 +57,7 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 	if err != nil {
 		return Workload{}, err
 	}
-	if a.Repair != nil && (p.Version != ProfileVersion || p.MaxRepairs != 1) {
+	if a.Repair != nil && (p.Version != ProfileVersion || p.MaxRepairs != 1 || (a.Repair.Reference.Verification() && !p.VerificationRepair)) {
 		return Workload{}, ErrInvalid
 	}
 	// A reviewer never runs the repository's tests.
