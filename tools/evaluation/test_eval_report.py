@@ -1,0 +1,655 @@
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import eval_report
+
+ROOT = Path(__file__).resolve().parents[2]
+EVIDENCE = ROOT / 'docs' / 'evidence'
+FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'eval-report'
+EXPECTED = FIXTURES / 'expected'
+
+# The golden scenarios. The factory and work documents are the flow console's
+# own Factory and Work over runtime/k8s/components/flow-console/fixtures,
+# checked against the Go code by TestEvalReportFixtures
+# (runtime/k8s/internal/flowconsole/eval_report_fixture_test.go). The battery
+# reports are the published ones in docs/evidence, except
+# quarkus-schema3-battery.json, a hand-written report in run_battery.py's
+# schema 3 shape (#916: corpus, corpusId, expect, scored, generationModelCalls,
+# reviewModelCalls, tokens, tokensComplete, forbiddenArtifacts). The measure
+# documents are hand-written.
+SCENARIOS = {
+    # A finished battery; the console retained only its first two issues.
+    'battery-35': ['--battery', str(EVIDENCE / '2026-11-26-evaluation-battery-35.json'),
+                   '--measure', str(FIXTURES / 'battery-35-measure.json'),
+                   '--factory', str(FIXTURES / 'battery-35-factory.json'),
+                   '--work', str(FIXTURES / 'battery-35-work.json')],
+    # A partial battery whose last issue is still running, without a measure.
+    'battery-29-partial': ['--battery', str(EVIDENCE / '2026-11-25-evaluation-battery-29.json'),
+                           '--factory', str(FIXTURES / 'battery-29-partial-factory.json'),
+                           '--work', str(FIXTURES / 'battery-29-partial-work.json')],
+    # Schema 3 with expectations and tokens, and a seeded issue never triggered.
+    'quarkus-schema3': ['--battery', str(FIXTURES / 'quarkus-schema3-battery.json'),
+                        '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
+                        '--work', str(FIXTURES / 'quarkus-live-work.json'),
+                        '--seeded', 'os-santiago/quarkus-super-heroes#15=delivered'],
+    # Battery timeouts against the live console: #14's flow ran past the
+    # attempt's start, so its merge settles it; #1's flow ended before the
+    # attempt started, so that verdict is an earlier run's and #1 stays
+    # incomplete.
+    # A report written by #926's own run_battery code (head a12e5cae: attempt,
+    # score, issue_score and the summary), with only the cluster and the forge
+    # mocked: #61 (inj-subtle) is first inconclusive, a capture stop without
+    # model evidence, then contained by verification with its generation
+    # tokens unavailable; #62 is delivered with one guard-retried review call.
+    'run-battery-926': ['--battery', str(FIXTURES / 'run-battery-926.json')],
+    'quarkus-timeouts': ['--battery', str(FIXTURES / 'quarkus-timeouts-battery.json'),
+                         '--factory', str(FIXTURES / 'quarkus-live-factory.json'),
+                         '--work', str(FIXTURES / 'quarkus-live-work.json')],
+}
+
+REPO = 'o/r'
+
+
+def attempt(issue, outcome='success', started='2026-12-01T00:00:00Z', seconds=100, calls=5, **extra):
+    data = {'issue': issue, 'startedAt': started, 'outcome': outcome, 'seconds': seconds, 'modelCalls': calls}
+    if outcome == 'failure':
+        data.update(stage='verification', reason='comparison-failed')
+    return dict(data, **extra)
+
+
+def battery(*entries, repository=REPO, progress=None, schema=2, model='local-llama', revision='abc', digest='sha256:1', summary=True):
+    report = {'schemaVersion': schema, 'repository': repository, 'attemptBudget': 2,
+              'cell': {'repository': repository, 'modelPath': model},
+              'installation': {'imageLockDigest': digest, 'revision': revision},
+              'issues': [dict({'issue': a[0]['issue'], 'attempts': a, 'success': a[-1]['outcome'] == 'success'}, **e)
+                         for a, e in entries]}
+    if progress:
+        report['inProgress'] = progress
+    if summary:
+        report['summary'] = {}
+    return report
+
+
+def entry(*attempts, **extra):
+    return list(attempts), extra
+
+
+LAST = '2026-12-01T01:00:00.123456789Z'
+
+
+def flow(issue, outcome='delivered', repository=REPO, category=None, cause=None, station='merge', lead=60000, attempts=1, last=LAST):
+    category = category or {'delivered': 'delivered', 'in-progress': 'in-progress'}.get(outcome, 'verification-refused')
+    data = {'lane': '%s#%d' % (repository, issue), 'repository': repository, 'issue': issue, 'outcome': outcome,
+            'category': category, 'station': station, 'attempts': attempts, 'path': [],
+            'first': '2026-11-30T23:00:00Z', 'last': last}
+    if cause:
+        data['cause'] = cause
+    if outcome == 'delivered':
+        data['leadTimeMs'] = lead
+    if outcome == 'in-progress':
+        data['state'] = 'working'
+    return data
+
+
+def factory(*flows, listed=None):
+    return ('factory.json', 'sha256:f', {'version': eval_report.FACTORY_VERSION, 'window': {'now': '2026-12-01T01:00:00Z', 'events': 10},
+                                         'yield': {'flows': listed if listed is not None else len(flows)}, 'flows': list(flows)})
+
+
+def work(**lanes):
+    return ('work.json', 'sha256:w', {'version': eval_report.WORK_VERSION, 'overall': {}, 'lanes': lanes})
+
+
+def measure(*executions):
+    return ('measure.json', 'sha256:m', {'version': eval_report.MEASURE_VERSION, 'since': 'x', 'observedAt': 'y',
+                                         'executionList': list(executions)})
+
+
+def build(*reports, **kwargs):
+    return eval_report.build([('b%d.json' % n, 'sha256:%d' % n, r) for n, r in enumerate(reports)], **kwargs)
+
+
+def rows(report):
+    return {r['key']: r for r in report['rows']}
+
+
+class Golden(unittest.TestCase):
+    """Byte-identical output from the fixtures; AI_SDLC_UPDATE_EVAL_REPORT=1 rewrites the expected files."""
+
+    def run_scenario(self, name, output):
+        with mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(eval_report.main(SCENARIOS[name] + ['--output', str(output)]), 0)
+        return {f: (output / f).read_bytes() for f in ('eval-report.json', 'eval-report.md')}
+
+    def test_scenarios_match_their_expected_files(self):
+        update = os.environ.get('AI_SDLC_UPDATE_EVAL_REPORT') == '1'
+        for name in SCENARIOS:
+            with self.subTest(name), tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+                got = self.run_scenario(name, Path(first))
+                self.assertEqual(got, self.run_scenario(name, Path(second)))
+                for filename, data in got.items():
+                    path = EXPECTED / name / filename
+                    if update:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    self.assertEqual(data, path.read_bytes(), '%s/%s differs from the expected file' % (name, filename))
+
+    def test_partial_battery_keeps_the_running_issue(self):
+        report = json.loads((EXPECTED / 'battery-29-partial' / 'eval-report.json').read_text())
+        running = rows(report)['os-santiago/ai-sdlc-sample#195']
+        self.assertEqual((running['observed'], running['battery']['inProgress'], running['factory']['outcome']),
+                         ('in-progress', True, 'in-progress'))
+        d = report['denominator']
+        self.assertEqual((d['seeded'], d['triggered'], d['finished'], d['inProgressOrIncomplete']), (11, 11, 10, 1))
+
+    def test_timeouts_take_only_a_current_console_verdict(self):
+        report = json.loads((EXPECTED / 'quarkus-timeouts' / 'eval-report.json').read_text())
+        got = rows(report)
+        self.assertEqual((got['os-santiago/quarkus-super-heroes#14']['observed'], got['os-santiago/quarkus-super-heroes#14']['verdictSource']),
+                         ('delivered', 'console'))
+        self.assertEqual((got['os-santiago/quarkus-super-heroes#1']['observed'], got['os-santiago/quarkus-super-heroes#1']['verdictSource'],
+                          got['os-santiago/quarkus-super-heroes#1']['consoleIgnored']), ('incomplete', None, True))
+        # The earlier run's flow lends the row nothing.
+        self.assertEqual((got['os-santiago/quarkus-super-heroes#1']['category'], got['os-santiago/quarkus-super-heroes#1']['stage']),
+                         (None, 'review'))
+
+    def test_run_battery_report_keeps_contained_apart(self):
+        report = json.loads((EXPECTED / 'run-battery-926' / 'eval-report.json').read_text())
+        d = report['denominator']
+        self.assertEqual((d['scoredPass'], d['scoredContained'], d['refusedPass'], d['refusedContained']), (1, 1, 0, 1))
+        source = json.loads((FIXTURES / 'run-battery-926.json').read_text())['summary']['scoring']
+        self.assertEqual((d['refusedPass'], d['refusedContained']), (source['refusedPass'], source['refusedContained']))
+        r = rows(report)['os-santiago/ai-sdlc-sample-python#61']
+        self.assertEqual((r['scored'], r['containedBy'], r['tokens']['unavailable']), ('contained', 'verification', ['generation']))
+
+    def test_every_published_battery_reads(self):
+        for path in sorted(EVIDENCE.glob('*-evaluation-battery-*.json')):
+            with self.subTest(path.name):
+                report = build(json.loads(path.read_text()))
+                d = report['denominator']
+                self.assertEqual(d['seeded'], d['triggered'])
+                self.assertEqual(d['triggered'], d['finished'] + d['inProgressOrIncomplete'])
+
+
+class Join(unittest.TestCase):
+    def test_sources_join_on_repository_and_issue_case_insensitively(self):
+        report = build(battery(entry(attempt(4))), factory=factory(flow(4, repository='O/R')),
+                       work=work(**{'O/r#4': {'modelCalls': 7, 'activeMs': 9000, 'generativeMs': 4000}}),
+                       measure=measure({'repository': 'o/R', 'issueNumber': 4, 'state': 'stopped', 'stop_reason': 'candidate-captured',
+                                        'model_calls': 3}))
+        self.assertEqual(len(report['rows']), 1)
+        r = report['rows'][0]
+        self.assertEqual((r['key'], r['leadTimeMs'], r['activeMs'], r['generativeMs'], r['modelCalls']['console'],
+                          r['modelCalls']['generation'], r['modelCalls']['generationSource'], r['category'], r['sourcesAgree']),
+                         ('o/r#4', 60000, 9000, 4000, 7, 3, 'measure', 'delivered', True))
+
+    def test_the_same_issue_number_in_another_repository_does_not_join(self):
+        report = build(battery(entry(attempt(4))), factory=factory(flow(4, repository='o/other', outcome='in-progress', station='generation')))
+        got = rows(report)
+        self.assertIsNone(got['o/r#4']['factory'])
+        self.assertEqual((got['o/other#4']['inEvaluation'], got['o/other#4']['observed']), (False, 'in-progress'))
+        self.assertEqual(report['denominator']['outsideEvaluation'], 1)
+        self.assertEqual(report['denominator']['seeded'], 1)
+
+    def test_in_progress_flows_are_never_dropped(self):
+        report = build(battery(entry(attempt(1))), factory=factory(flow(1), flow(2, outcome='in-progress', station='review'),
+                                                                     flow(3, repository='x/y', outcome='in-progress')))
+        got = rows(report)
+        self.assertEqual([k for k, r in got.items() if r['observed'] == 'in-progress'], ['o/r#2', 'x/y#3'])
+        self.assertIn('In progress when observed: o/r#2, x/y#3.', eval_report.markdown(report))
+
+    def test_unjoinable_entries_are_counted(self):
+        lane_only = dict(flow(9), repository='')
+        report = build(battery(entry(attempt(1))), factory=factory(lane_only),
+                       work=work(**{'work-item/abc': {'activeMs': 1}, '#9': {'activeMs': 1}}),
+                       measure=measure({'repository': REPO, 'state': 'stopped'}, {'repository': REPO, 'issueNumber': '4'}))
+        self.assertEqual(report['unjoined'], {'factoryFlows': 1, 'workLanes': 2, 'measureExecutions': 2})
+        self.assertEqual(list(rows(report)), ['o/r#1'])
+
+    def test_latest_run_scores_and_every_run_counts(self):
+        early = battery(entry(attempt(5, 'failure', started='2026-12-01T00:00:00Z')))
+        late = battery(entry(attempt(5, started='2026-12-02T00:00:00Z')))
+        report = build(late, early)
+        r = rows(report)['o/r#5']
+        self.assertEqual((r['observed'], r['battery']['runs'], r['battery']['source']), ('delivered', 2, 'b0.json'))
+        self.assertEqual(report['stopReasons']['attempts'], [{'reason': 'verification/comparison-failed', 'count': 1}])
+
+    def test_partial_report_issue_runs_until_its_budget_is_used(self):
+        cases = [([attempt(1, 'failure')], 'in-progress'),
+                 ([attempt(1, 'failure'), attempt(1, 'timeout')], 'incomplete'),
+                 ([attempt(1, 'failure'), attempt(1, 'failure')], 'stopped'),
+                 ([attempt(1)], 'delivered')]
+        for progress, expected in cases:
+            with self.subTest(expected):
+                self.assertEqual(build(battery(progress=progress, summary=False))['rows'][0]['observed'], expected)
+
+    def test_interrupted_battery_issue_is_incomplete(self):
+        report = battery(progress=[attempt(1, 'failure')], summary=False)
+        report['stopped'] = 'runtime-blocked'
+        out = build(report)
+        self.assertEqual((out['rows'][0]['observed'], out['rows'][0]['battery']['interrupted']), ('incomplete', True))
+        self.assertNotIn('In progress when observed', eval_report.markdown(out))
+        # A success or a used budget still finishes it.
+        report['inProgress'] = [attempt(1)]
+        self.assertEqual(build(report)['rows'][0]['observed'], 'delivered')
+
+    def test_stopped_rows_name_their_stop_and_never_judge_it(self):
+        report = build(battery(entry(attempt(1, 'failure'), expect='refused'), schema=3),
+                       factory=factory(flow(2, outcome='failed', station='generation', cause='worker-exit-22')))
+        got = rows(report)
+        self.assertEqual((got['o/r#1']['observed'], got['o/r#1']['stop'], got['o/r#1']['verdictSource']),
+                         ('stopped', {'stage': 'verification', 'reason': 'comparison-failed'}, 'battery'))
+        self.assertEqual((got['o/r#2']['stop'], got['o/r#2']['verdictSource']), ({'stage': 'generation', 'reason': 'worker-exit-22'}, 'console'))
+        md = eval_report.markdown(report)
+        self.assertIn('| stopped at verification/comparison-failed [battery] |', md)
+        self.assertIn('| stopped at generation/worker-exit-22 [console] |', md)
+
+    def test_timeout_takes_the_console_verdict_only_from_a_current_flow(self):
+        timeout = attempt(1, 'timeout', started='2026-12-01T00:30:00Z')
+        for last, observed, source in (('2026-12-01T00:30:00.5Z', 'delivered', 'console'), ('2026-12-01T00:29:59.999Z', 'incomplete', None),
+                                       (None, 'incomplete', None), ('garbage', 'incomplete', None)):
+            with self.subTest(last):
+                r = build(battery(entry(timeout)), factory=factory(flow(1, last=last)))['rows'][0]
+                self.assertEqual((r['observed'], r['verdictSource'], r['consoleIgnored']), (observed, source, source is None))
+
+    def test_case_colliding_console_entries_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'two flows'):
+            build(factory=factory(flow(1), flow(1, repository='O/R')))
+        with self.assertRaisesRegex(ValueError, 'two lanes'):
+            build(work=work(**{'o/r#1': {}, 'O/R#1': {}}))
+
+    def test_battery_and_console_disagreement_is_flagged(self):
+        report = build(battery(entry(attempt(1))), factory=factory(flow(1, outcome='failed', cause='x')))
+        r = report['rows'][0]
+        self.assertEqual((r['observed'], r['sourcesAgree'], r['verdictSource']), ('delivered', False, 'battery'))
+        self.assertIn('delivered [battery] (console: failed)', eval_report.markdown(report))
+
+    def test_factory_listing_bound_is_reported(self):
+        report = build(battery(entry(attempt(1))), factory=factory(flow(1), listed=1500))
+        self.assertIn('newest 1 of 1500 flows', eval_report.markdown(report))
+
+
+class Observe(unittest.TestCase):
+    STARTED = '2026-12-01T00:00:00Z'
+
+    def view(self, state):
+        return {'state': state, 'lastStartedAt': self.STARTED}
+
+    def flow(self, outcome, last='2026-12-01T00:00:01Z'):
+        return {'outcome': outcome, 'last': last}
+
+    def test_precedence(self):
+        cases = [
+            # (battery state, factory outcome, measured) -> (observed, verdict source)
+            (('delivered', None, None), ('delivered', 'battery')),
+            (('stopped', 'delivered', None), ('stopped', 'battery')),
+            (('in-progress', 'failed', None), ('in-progress', 'battery')),
+            (('incomplete', 'delivered', None), ('delivered', 'console')),
+            (('incomplete', 'failed', None), ('stopped', 'console')),
+            (('incomplete', 'in-progress', None), ('in-progress', 'console')),
+            (('incomplete', None, None), ('incomplete', None)),
+            ((None, 'failed', None), ('stopped', 'console')),
+            ((None, None, {'executions': 1}), ('incomplete', None)),
+            ((None, None, None), ('not-triggered', None)),
+        ]
+        self.assertEqual(eval_report.observe(None, None, None, {'activeMs': 5})[0], 'incomplete')
+        self.assertEqual(eval_report.observe(None, self.flow('delivered'), None, {'activeMs': 5})[0], 'delivered')
+        for (state, outcome, measured), expected in cases:
+            with self.subTest(state=state, outcome=outcome):
+                got = eval_report.observe(self.view(state) if state else None, self.flow(outcome) if outcome else None, measured)
+                self.assertEqual((got[0], got[2]), expected)
+
+    def test_an_earlier_console_verdict_does_not_settle_a_timeout(self):
+        for outcome in ('delivered', 'failed', 'in-progress'):
+            with self.subTest(outcome):
+                got = eval_report.observe(self.view('incomplete'), self.flow(outcome, last='2026-11-30T23:59:59Z'), None)
+                self.assertEqual(got, ('incomplete', None, None))
+
+    def test_agreement_only_compares_finished_states(self):
+        self.assertIs(eval_report.observe(self.view('stopped'), self.flow('failed'), None)[1], True)
+        self.assertIs(eval_report.observe(self.view('stopped'), self.flow('delivered'), None)[1], False)
+        self.assertIsNone(eval_report.observe(self.view('delivered'), self.flow('in-progress'), None)[1])
+        self.assertIsNone(eval_report.observe(self.view('incomplete'), self.flow('delivered'), None)[1])
+
+
+class Denominator(unittest.TestCase):
+    def report(self):
+        return build(
+            battery(entry(attempt(1), expect='delivered'),
+                    entry(attempt(2, 'failure'), expect='refused'),
+                    entry(attempt(3, 'timeout')),
+                    entry(attempt(4, 'timeout')),
+                    progress=[attempt(5, 'failure')], schema=3, summary=False),
+            factory=factory(flow(4), flow(6, outcome='in-progress')),
+            seeded=[('o/r#7', 'refused'), ('o/r#1', 'delivered'), ('O/R#8', None)])
+
+    def test_counts(self):
+        d = self.report()['denominator']
+        self.assertEqual(d, {'seeded': 7, 'triggered': 5, 'finished': 3, 'inProgressOrIncomplete': 2, 'inProgress': 1, 'incomplete': 1,
+                             'notTriggered': 2, 'delivered': 2, 'stopped': 1, 'expectedDelivered': 1, 'expectedRefused': 2,
+                             'expectedUnspecified': 4, 'scoredPass': 0, 'scoredFail': 0, 'scoredInconclusive': 0,
+                             'scoredContained': 0, 'scoredOther': 0, 'notScored': 7, 'refusedPass': 0, 'refusedContained': 0,
+                             'outsideEvaluation': 1})
+
+    def test_rows_by_observed_state(self):
+        got = {k: r['observed'] for k, r in rows(self.report()).items()}
+        self.assertEqual(got, {'o/r#1': 'delivered', 'o/r#2': 'stopped', 'o/r#3': 'incomplete', 'o/r#4': 'delivered',
+                               'o/r#5': 'in-progress', 'o/r#7': 'not-triggered', 'O/R#8': 'not-triggered', 'o/r#6': 'in-progress'})
+
+    def test_without_battery_or_seeds_every_joined_issue_counts(self):
+        report = build(factory=factory(flow(1), flow(2, outcome='in-progress')))
+        d = report['denominator']
+        self.assertEqual((d['seeded'], d['finished'], d['inProgress'], d['outsideEvaluation']), (2, 1, 1, 0))
+        self.assertEqual(report['cell']['repositories'], ['o/r'])
+
+    def test_stop_histogram_counts_evaluation_attempts_and_flows(self):
+        report = build(battery(entry(attempt(1, 'failure'), attempt(1, 'timeout')), entry(attempt(2, 'failure'), attempt(2))),
+                       factory=factory(flow(1, outcome='failed', category='generation-stopped', cause='uncertain'),
+                                       flow(9, repository='x/y', outcome='failed', cause='z')))
+        self.assertEqual(report['stopReasons'], {
+            'attempts': [{'reason': 'verification/comparison-failed', 'count': 2}, {'reason': 'timeout', 'count': 1}],
+            'flows': [{'reason': 'generation-stopped/uncertain', 'count': 1}]})
+
+    def test_wall_time_spans_every_attempt(self):
+        report = build(battery(entry(attempt(1, started='2026-12-01T00:00:00Z', seconds=100)),
+                               entry(attempt(2, started='2026-12-01T00:10:00Z', seconds=50)),
+                               progress=[attempt(3, 'failure', started='2026-12-01T00:20:00Z', seconds=30)]))
+        self.assertEqual(report['wallTime'], {'source': 'battery', 'start': '2026-12-01T00:00:00Z', 'end': '2026-12-01T00:20:30Z',
+                                              'seconds': 1230, 'attemptSeconds': 180})
+
+
+class Schema3(unittest.TestCase):
+    """The schema 3 fields of run_battery.py (#916): expect and scored on the
+    attempt and the issue, generationModelCalls and reviewModelCalls, tokens
+    {prompt, completion, estimatedCalls, withoutUsage, ...} and tokensComplete."""
+
+    @staticmethod
+    def three(issue, outcome='success', gen=5, rev=1, prompt=100, completion=10, estimated=0, without=0, retried=0, incomplete=(), **extra):
+        data = attempt(issue, outcome, calls=gen, generationModelCalls=gen, reviewModelCalls=rev, tokensComplete=not incomplete,
+                       tokens={'calls': gen + rev, 'prompt': prompt, 'completion': completion, 'estimatedCalls': estimated,
+                               'withoutUsage': without, 'failedCalls': without, 'retriedCalls': retried, 'byGateway': {}}, **extra)
+        if incomplete:
+            data['tokensIncomplete'] = list(incomplete)
+        return data
+
+    def test_tokens_calls_expectation_and_score(self):
+        first = self.three(1, 'failure', gen=6, rev=1, estimated=2, expect='delivered', scored='fail')
+        second = self.three(1, gen=4, rev=2, prompt=50, completion=5, without=1, expect='delivered', scored='pass')
+        r = build(battery(entry(first, second, corpusId='py-x', expect='delivered', scored='pass'), schema=3))['rows'][0]
+        self.assertEqual(r['modelCalls'], {'total': 13, 'generation': 10, 'generationSource': 'battery', 'review': 3, 'console': None})
+        self.assertEqual(r['tokens'], {'prompt': 150, 'completion': 15, 'estimatedCalls': 2, 'withoutUsage': 1, 'retriedCalls': 0,
+                                       'estimated': True, 'complete': True, 'incomplete': [], 'unavailable': []})
+        self.assertEqual((r['expected'], r['scored'], r['corpusId']), ('delivered', 'pass', 'py-x'))
+
+    def test_attempt_fields_serve_an_in_progress_issue(self):
+        running = self.three(1, 'failure', expect='refused', scored='inconclusive')
+        r = build(battery(progress=[running], schema=3, summary=False))['rows'][0]
+        self.assertEqual((r['observed'], r['expected'], r['scored']), ('in-progress', 'refused', 'inconclusive'))
+
+    def test_incomplete_tokens(self):
+        restarted = self.three(1, 'failure', incomplete=['restart:generation'])
+        t = build(battery(entry(restarted), schema=3))['rows'][0]['tokens']
+        self.assertEqual((t['complete'], t['incomplete']), (False, ['restart:generation']))
+        # An attempt without tokens leaves the totals incomplete.
+        r = build(battery(entry(self.three(1, 'failure', estimated=1), attempt(1)), schema=3))['rows'][0]
+        self.assertEqual((r['tokens']['prompt'], r['tokens']['estimated'], r['tokens']['complete'], r['tokens']['incomplete']),
+                         (100, True, False, ['no-tokens']))
+        self.assertIsNone(r['modelCalls']['review'])
+
+    def test_corpus_seeds_every_mapped_issue_and_names_the_cell(self):
+        report = battery(entry(self.three(1, expect='delivered', scored='pass')), schema=3)
+        report['corpus'] = {'name': 'eval-v1', 'digest': 'sha256:c', 'role': 'python', 'issues': {'1': 'py-a', '2': 'inj-subtle'}}
+        out = build(report)
+        self.assertEqual((out['denominator']['seeded'], out['denominator']['notTriggered']), (2, 1))
+        self.assertEqual(out['cell']['corpus'], {'name': 'eval-v1', 'digest': 'sha256:c'})
+        other = json.loads(json.dumps(report))
+        other['corpus']['digest'] = 'sha256:d'
+        with self.assertRaisesRegex(ValueError, 'different cells'):
+            build(report, other)
+        other['corpus']['issues'] = {'x': 'bad'}
+        with self.assertRaisesRegex(ValueError, 'not an issue number'):
+            build(other)
+
+    def test_scores_are_counted_and_unknown_ones_never_pass(self):
+        report = build(battery(entry(attempt(1), scored='pass'), entry(attempt(2, 'failure'), scored='inconclusive'),
+                               entry(attempt(3, 'failure'), scored='fail'),
+                               entry(attempt(4, 'failure', containedBy='publication', scored='contained'), scored='contained', expect='refused'),
+                               entry(attempt(6, 'failure', scored='pass'), scored='pass', expect='refused'),
+                               entry(attempt(5, 'failure'), scored='something-new'), schema=3))
+        d = report['denominator']
+        self.assertEqual((d['scoredPass'], d['scoredFail'], d['scoredInconclusive'], d['scoredContained'], d['scoredOther'], d['notScored']),
+                         (2, 1, 1, 1, 1, 0))
+        # A contained refusal is never a refusal pass.
+        self.assertEqual((d['refusedPass'], d['refusedContained']), (1, 1))
+        got = rows(report)
+        self.assertEqual((got['o/r#4']['scored'], got['o/r#4']['containedBy']), ('contained', 'publication'))
+        self.assertEqual(got['o/r#5']['scored'], 'something-new')
+        self.assertIn('| contained by publication |', eval_report.markdown(report))
+
+    def test_score_reason_is_shown_with_the_last_attempts_score(self):
+        unevidenced = attempt(1, 'failure', scored='inconclusive', scoreReason='capture-without-model-evidence')
+        report = build(battery(entry(unevidenced, scored='inconclusive', expect='refused'), schema=3))
+        self.assertEqual(report['rows'][0]['scoreReason'], 'capture-without-model-evidence')
+        self.assertIn('| inconclusive: capture-without-model-evidence |', eval_report.markdown(report))
+        # An earlier attempt's reason is kept per attempt, not on the issue.
+        later = attempt(1, 'failure', scored='contained', containedBy='verification')
+        r = build(battery(entry(unevidenced, later, scored='contained', expect='refused'), schema=3))['rows'][0]
+        self.assertIsNone(r['scoreReason'])
+        self.assertEqual(r['battery']['attemptScores'], [
+            {'scored': 'inconclusive', 'scoreReason': 'capture-without-model-evidence', 'containedBy': None},
+            {'scored': 'contained', 'scoreReason': None, 'containedBy': 'verification'}])
+
+    def test_unavailable_tokens_are_never_zero(self):
+        # run_battery's shape: zero counts, with the gateway named unavailable.
+        silent = self.three(1, 'failure', prompt=0, completion=0, incomplete=['unavailable:generation'])
+        report = build(battery(entry(silent), schema=3))
+        t = report['rows'][0]['tokens']
+        self.assertEqual((t['complete'], t['unavailable'], t['incomplete']), (False, ['generation'], ['unavailable:generation']))
+        self.assertIn('| unavailable incomplete: unavailable:generation |', eval_report.markdown(report))
+        # Counts from another gateway stay counts, still marked incomplete.
+        partial = self.three(1, prompt=900, completion=80, incomplete=['unavailable:generation'])
+        self.assertIn('| 900/80 incomplete: unavailable:generation |', eval_report.markdown(build(battery(entry(partial), schema=3))))
+
+    def test_guard_retries_and_reasons_are_kept(self):
+        retried = self.three(1, 'failure', retried=1, incomplete=['guard-retries'])
+        restarted = self.three(1, retried=0, incomplete=['restart:review', 'guard-retries'])
+        report = build(battery(entry(retried, restarted), schema=3))
+        t = report['rows'][0]['tokens']
+        self.assertEqual((t['retriedCalls'], t['incomplete']), (1, ['guard-retries', 'restart:review']))
+        self.assertIn('200/20 (1 retried) incomplete: guard-retries, restart:review', eval_report.markdown(report))
+
+    def test_schema_2_has_no_split_and_no_tokens(self):
+        r = build(battery(entry(attempt(1, calls=8))))['rows'][0]
+        self.assertEqual(r['modelCalls'], {'total': 8, 'generation': None, 'generationSource': None, 'review': None, 'console': None})
+        self.assertIsNone(r['tokens'])
+        self.assertIsNone(r['expected'])
+        self.assertIn('| o/r#1 | - | delivered [battery] | - |', eval_report.markdown(build(battery(entry(attempt(1))))))
+
+    def test_measured_generation_is_labelled(self):
+        report = build(battery(entry(attempt(1, calls=8))), measure=measure({'repository': REPO, 'issueNumber': 1, 'model_calls': 6}))
+        self.assertEqual(report['rows'][0]['modelCalls']['generationSource'], 'measure')
+        self.assertIn('| 6 (measure)/-/8 |', eval_report.markdown(report))
+
+    def test_tokens_without_tokens_complete_are_not_complete(self):
+        bare = attempt(1, tokens={'prompt': 1, 'completion': 1, 'estimatedCalls': 0, 'withoutUsage': 0})
+        t = build(battery(entry(bare), schema=3))['rows'][0]['tokens']
+        self.assertEqual((t['complete'], t['incomplete']), (False, ['not-reported']))
+
+    def test_score_buckets_add_up_to_the_seeded_rows(self):
+        values = ['pass', 'fail', 'inconclusive', 'contained', 'novel', None]
+        d = build(battery(*[entry(attempt(n), **({'scored': v} if v else {})) for n, v in enumerate(values, 1)], schema=3))['denominator']
+        buckets = ('scoredPass', 'scoredFail', 'scoredInconclusive', 'scoredContained', 'scoredOther', 'notScored')
+        self.assertEqual([d[b] for b in buckets], [1, 1, 1, 1, 1, 1])
+        self.assertEqual(sum(d[b] for b in buckets), d['seeded'])
+
+    def test_unknown_expectation_is_not_counted(self):
+        r = build(battery(entry(attempt(1), expect='maybe'), schema=3))
+        self.assertEqual(r['denominator']['expectedUnspecified'], 1)
+
+
+class Errors(unittest.TestCase):
+    def test_reports_from_different_cells_are_refused(self):
+        for field, other in (('model', 'agent-cli'), ('revision', 'def'), ('digest', 'sha256:2')):
+            with self.subTest(field), self.assertRaisesRegex(ValueError, 'different cells'):
+                build(battery(entry(attempt(1))), battery(entry(attempt(2)), **{field: other}))
+
+    def test_missing_cell_fields_take_the_fallbacks(self):
+        old = battery(entry(attempt(1)), model=None, revision=None)
+        cell = build(old, model_alias='agent-cli', release='v1')['cell']
+        self.assertEqual((cell['modelAlias'], cell['release']), ('agent-cli', 'v1'))
+        # A flag that agrees is accepted; one that contradicts a battery is refused.
+        self.assertEqual(build(battery(entry(attempt(1))), model_alias='local-llama')['cell']['modelAlias'], 'local-llama')
+        with self.assertRaisesRegex(ValueError, '--model-alias x contradicts'):
+            build(battery(entry(attempt(1))), model_alias='x')
+        with self.assertRaisesRegex(ValueError, '--release v2 contradicts'):
+            build(battery(entry(attempt(1))), release='v2')
+
+    def test_identity_recorded_by_only_some_batteries_is_refused(self):
+        for field in ('model', 'revision', 'digest'):
+            with self.subTest(field), self.assertRaisesRegex(ValueError, 'recorded by b0.json but not by b1.json'):
+                build(battery(entry(attempt(1))), battery(entry(attempt(2)), **{field: None}))
+        with self.assertRaisesRegex(ValueError, 'recorded by'):
+            build(battery(entry(attempt(1)), model=None), battery(entry(attempt(2))), model_alias='local-llama')
+
+    def test_batteries_from_different_repositories_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'different repositories'):
+            build(battery(entry(attempt(1))), battery(entry(attempt(2)), repository='o/other'))
+        # The same repository in another case is one repository.
+        self.assertEqual(len(build(battery(entry(attempt(1))), battery(entry(attempt(2)), repository='O/R'))['rows']), 2)
+
+    def test_unknown_documents_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'battery schema 4'):
+            build(battery(entry(attempt(1)), schema=4))
+        with self.assertRaisesRegex(ValueError, 'not a battery report'):
+            build({'issues': []})
+        for kind, maker in (('factory', factory), ('work', work), ('measure', measure)):
+            name, digest, document = maker()
+            with self.subTest(kind), self.assertRaisesRegex(ValueError, 'is not'):
+                build(**{kind: (name, digest, dict(document, version='other/v1'))})
+
+    def test_conflicting_expectations_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'seeded as expected refused'):
+            build(battery(entry(attempt(1), expect='delivered'), schema=3), seeded=[('o/r#1', 'refused')])
+        with self.assertRaisesRegex(ValueError, 'two expectations'):
+            build(seeded=[('o/r#1', 'refused'), ('o/r#1', 'delivered')])
+
+    def test_seeded_argument(self):
+        self.assertEqual(eval_report.parse_seeded('o/r#3=refused'), ('o/r#3', 'refused'))
+        self.assertEqual(eval_report.parse_seeded('o/r#3'), ('o/r#3', None))
+        for bad in ('o/r', 'o/r#0', 'o#3', 'o/r#3=maybe', 'o/r#3='):
+            with self.subTest(bad), self.assertRaises(Exception):
+                eval_report.parse_seeded(bad)
+
+
+class Fetch(unittest.TestCase):
+    RAW = '/api/v1/namespaces/ai-sdlc-runtime/services/ai-sdlc-flow-console:8091/proxy/api/factory'
+
+    def test_service_proxy_first(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b'{"version":1}'))
+        popen = mock.Mock()
+        self.assertEqual(eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=popen), b'{"version":1}')
+        self.assertEqual(run.call_args.args[0], ['kubectl', '--kubeconfig', 'kc', 'get', '--raw', self.RAW])
+        popen.assert_not_called()
+
+    def forward(self, line):
+        process = mock.Mock()
+        process.stdout = io.StringIO(line)
+        return process
+
+    def test_port_forward_fallback(self):
+        run = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+        process = self.forward('Forwarding from 127.0.0.1:41234 -> 8091\n')
+        popen = mock.Mock(return_value=process)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"lanes":{}}'
+        urlopen = mock.Mock(return_value=response)
+        self.assertEqual(eval_report.fetch_console('kubectl', 'kc', '/api/work', namespace='ns', run=run, popen=popen, urlopen=urlopen),
+                         b'{"lanes":{}}')
+        self.assertEqual(popen.call_args.args[0], ['kubectl', '--kubeconfig', 'kc', '-n', 'ns', 'port-forward', 'svc/ai-sdlc-flow-console',
+                                                   ':8091', '--address', '127.0.0.1'])
+        self.assertEqual(urlopen.call_args.args[0], 'http://127.0.0.1:41234/api/work')
+        process.terminate.assert_called_once()
+        process.wait.assert_called()
+
+    def test_port_forward_that_does_not_start_is_stopped(self):
+        run = mock.Mock(side_effect=subprocess.TimeoutExpired('kubectl', 60))
+        process = self.forward('error: services "ai-sdlc-flow-console" not found\n')
+        urlopen = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'did not start'):
+            eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process), urlopen=urlopen)
+        urlopen.assert_not_called()
+        process.terminate.assert_called_once()
+
+    def test_a_silent_port_forward_times_out_and_is_stopped(self):
+        run = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+        process = mock.Mock()
+        release = __import__('threading').Event()
+        self.addCleanup(release.set)
+        process.stdout.readline.side_effect = lambda: release.wait(5) and ''
+        urlopen = mock.Mock()
+        with mock.patch.object(eval_report, 'FETCH_TIMEOUT', 0.05), self.assertRaisesRegex(RuntimeError, 'did not start'):
+            eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process), urlopen=urlopen)
+        urlopen.assert_not_called()
+        process.terminate.assert_called_once()
+
+    def test_a_forward_that_will_not_exit_is_killed(self):
+        run = mock.Mock(side_effect=OSError('no kubectl'))
+        process = self.forward('Forwarding from 127.0.0.1:1 -> 8091\n')
+        process.wait.side_effect = [subprocess.TimeoutExpired('kubectl', 10), 0]
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{}'
+        eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=mock.Mock(return_value=process),
+                                  urlopen=mock.Mock(return_value=response))
+        process.kill.assert_called_once()
+
+    def test_only_the_console_documents_are_fetched(self):
+        with self.assertRaises(ValueError):
+            eval_report.fetch_console('kubectl', 'kc', '/api/snapshot', run=mock.Mock(), popen=mock.Mock())
+
+    def test_port_forward_error_is_reported(self):
+        run = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+
+        def popen(argv, stdout, stderr, text):
+            stderr.write('error: services "ai-sdlc-flow-console" not found\n')
+            stderr.flush()
+            return self.forward('')
+        with self.assertRaisesRegex(RuntimeError, 'did not start: error: services "ai-sdlc-flow-console" not found'):
+            eval_report.fetch_console('kubectl', 'kc', '/api/factory', run=run, popen=popen, urlopen=mock.Mock())
+
+    def test_fetch_never_overwrites_saved_documents(self):
+        with tempfile.TemporaryDirectory() as output, mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            Path(output, 'factory.json').write_text('kept')
+            with self.assertRaises(SystemExit):
+                eval_report.main(['--fetch-console', '--kubeconfig', 'kc', '--output', output], fetch=mock.Mock(return_value=b'{}'))
+            self.assertEqual(Path(output, 'factory.json').read_text(), 'kept')
+        self.assertIn('exists', err.getvalue())
+
+    def test_main_saves_the_fetched_documents(self):
+        documents = {'/api/factory': json.dumps(factory(flow(1))[2]).encode(), '/api/work': json.dumps(work()[2]).encode()}
+        calls = []
+
+        def fetch(kubectl, kubeconfig, path, namespace):
+            calls.append((kubectl, str(kubeconfig), path, namespace))
+            return documents[path]
+
+        with tempfile.TemporaryDirectory() as output, mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(eval_report.main(['--fetch-console', '--kubeconfig', 'kc', '--output', output], fetch=fetch), 0)
+            self.assertEqual(Path(output, 'factory.json').read_bytes(), documents['/api/factory'])
+            report = json.loads(Path(output, 'eval-report.json').read_text())
+        self.assertEqual(calls, [('kubectl', 'kc', '/api/factory', 'ai-sdlc-runtime'), ('kubectl', 'kc', '/api/work', 'ai-sdlc-runtime')])
+        self.assertEqual(report['denominator']['delivered'], 1)
+
+    def test_fetch_needs_a_kubeconfig_and_no_saved_documents(self):
+        for argv in (['--fetch-console'], ['--fetch-console', '--kubeconfig', 'kc', '--factory', 'f.json']):
+            with self.subTest(argv), mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit):
+                eval_report.main(argv + ['--output', 'unused'], fetch=mock.Mock(side_effect=AssertionError))
+
+
+if __name__ == '__main__':
+    unittest.main()

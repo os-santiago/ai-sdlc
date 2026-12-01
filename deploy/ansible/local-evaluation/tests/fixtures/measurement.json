@@ -31,6 +31,7 @@
   {
    "id": "execution-a",
    "repository": "example/app",
+   "issueNumber": 14,
    "attempt": 1,
    "state": "stopped",
    "stop_reason": "candidate-captured",

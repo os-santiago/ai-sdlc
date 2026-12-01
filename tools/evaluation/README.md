@@ -87,4 +87,63 @@ python3 tools/evaluation/summarize.py docs/evidence/*-evaluation-battery-*.json 
 The cells, dedupe rules, statistics and gate are described in the
 [evaluation harness](../../docs/operations/evaluation-harness.md).
 
+## Joined evaluation report
+
+`eval_report.py` joins one evaluation run's sources on `repository#issue`:
+battery reports (partial ones included; the schema 3 fields `corpus`,
+`corpusId`, `expect`, `scored`, `containedBy`, `scoreReason`,
+`generationModelCalls`, `reviewModelCalls`, `tokens` (with `retriedCalls`),
+`tokensComplete` and `tokensIncomplete` are optional, and a corpus seeds every
+issue it maps), the measure role's JSON (its `executionList` rows carry
+`issueNumber`), and the flow console's `/api/factory` and `/api/work`
+documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
+
+- one row per issue: expected against observed, the factory category, cause
+  and station, attempts, model calls (generation, review and total), tokens
+  with the estimated flag, lead time, and active and generative time;
+- the denominator: seeded, triggered, finished, in progress or incomplete,
+  expected delivered and expected refused, and the schema 3 scores. A
+  `contained` score (stopped by a later gate, not refused by the model or the
+  reviewer) is counted as itself, and any unknown score as other, never as a
+  pass; `refusedPass` and `refusedContained` keep the two apart for expected
+  refusals, as `summary.scoring` does. Tokens list why they are incomplete
+  (`unavailable:<gateway>`, `guard-retries`, `restart:<gateway>`,
+  `unreadable`), and a zero from an unavailable gateway reads `unavailable`;
+- stop reasons per battery attempt (`stage/reason`) and per failed flow
+  (`category/cause`);
+- the wall time, from the first attempt's start to the last attempt's end;
+- the cell: release, image lock digest, model alias and corpus. Batteries
+  from different cells are refused.
+
+Observed states say what happened (`delivered`, `stopped` with its stage
+and reason, `in-progress`, `incomplete`, `not-triggered`), never whether it
+was right: that is the battery's `scored`. Each row names its verdict source.
+The battery decides a finished trial. A timed-out trial takes the console's
+verdict only when the flow's last event is at or after the attempt's start;
+an older flow is an earlier run's, so the row stays incomplete. A partial
+battery's current issue is in progress, or incomplete when the battery
+stopped. Batteries must share one repository, and each identity field must be
+recorded by every battery or by none; `--model-alias` and `--release` only
+name a field no battery records. A flow still in progress is never dropped, and a
+console flow or execution outside the evaluation set is listed as its own
+row. The evaluation set is the `--seeded` issues plus every battery issue
+(or, with neither, every joined issue).
+
+```bash
+python3 tools/evaluation/eval_report.py --battery battery.json --measure report.json \
+  --fetch-console --kubeconfig KUBECONFIG \
+  --seeded OWNER/REPO#4=delivered --seeded OWNER/REPO#9=refused --output eval/
+```
+
+`report.json` stands for the measure role's `report-<UTC time>.json`.
+`--fetch-console` reads `/api/factory` and `/api/work` through the API
+server's service proxy (`kubectl get --raw .../services/ai-sdlc-flow-console:8091/proxy/...`),
+falling back to a port-forward, and saves them next to the report so it can
+be rebuilt with `--factory` and `--work`. It writes nothing to the cluster.
+The same inputs give byte-identical output; the golden files under
+`fixtures/eval-report/expected` are rebuilt with
+`AI_SDLC_UPDATE_EVAL_REPORT=1`, and the console documents they join are
+checked against the Go code by `TestEvalReportFixtures` in
+`runtime/k8s/internal/flowconsole`.
+
 Tests: `python3 -m unittest discover -s tools/evaluation -p 'test_*.py'`.

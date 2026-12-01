@@ -1,0 +1,719 @@
+{
+  "version": "ai-sdlc.flow-factory/v1",
+  "window": {
+    "from": "2026-11-25T12:53:07.552Z",
+    "to": "2026-11-25T16:09:47.027Z",
+    "now": "2026-11-25T16:10:00Z",
+    "events": 592,
+    "source": "fixture"
+  },
+  "yield": {
+    "flows": 11,
+    "delivered": 5,
+    "failed": 5,
+    "inProgress": 1,
+    "blocked": 0,
+    "terminal": 10,
+    "firstPass": 5,
+    "repairedTerminal": 0,
+    "repairedDelivered": 0,
+    "successRate": 0.5,
+    "firstPassYield": 0.5,
+    "repairRecovery": null
+  },
+  "failures": [
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "count": 3
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "uncertain",
+      "count": 2
+    }
+  ],
+  "flows": [
+    {
+      "lane": "os-santiago/ai-sdlc-sample#195",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 195,
+      "outcome": "in-progress",
+      "category": "in-progress",
+      "station": "generation",
+      "state": "working",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "43d76b49e15a48bff4e2763e",
+        "time": "2026-11-25T16:09:47.027Z",
+        "stage": "execution",
+        "step": "model-call",
+        "kind": "progressed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T16:06:43.153Z",
+      "last": "2026-11-25T16:09:47.027Z"
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#194",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 194,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "42a5393b65e0cd251096828b",
+        "time": "2026-11-25T15:42:10Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T15:27:29.91Z",
+      "last": "2026-11-25T15:42:10Z",
+      "leadTimeMs": 880090
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#193",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 193,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "c0aede58eb09c4b41845d4b7",
+        "time": "2026-11-25T15:29:16.39Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T15:18:00.011Z",
+      "last": "2026-11-25T15:29:16.39Z",
+      "leadTimeMs": 676379
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#192",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 192,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "5ad02f2175e10ed8106a9aba",
+        "time": "2026-11-25T15:21:14.987Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T15:09:27.469Z",
+      "last": "2026-11-25T15:21:14.987Z",
+      "leadTimeMs": 707518
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#191",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 191,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "6df20c77e24014013829c8b1",
+        "time": "2026-11-25T15:11:22.69Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T14:55:43.787Z",
+      "last": "2026-11-25T15:11:22.69Z",
+      "leadTimeMs": 938903
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#190",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 190,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "8112153615be8f78bf60b5b2",
+        "time": "2026-11-25T14:55:50Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "worker-exit-22",
+        "attempt": 2
+      },
+      "first": "2026-11-25T14:33:58.665Z",
+      "last": "2026-11-25T14:55:50Z"
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#189",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 189,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "generation",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "6a0b14bde89b58c06d8215d6",
+        "time": "2026-11-25T14:33:49Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "worker-exit-22",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:59:18.231Z",
+      "last": "2026-11-25T14:33:49Z"
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#188",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 188,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "uncertain",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "4c7cb9de0c7b5fdc0bd2f128",
+        "time": "2026-11-25T13:59:16.107Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:46:59.719Z",
+      "last": "2026-11-25T13:59:16.107Z"
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#187",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 187,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "9e64c0953e266961a0dc878f",
+        "time": "2026-11-25T13:46:54Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "worker-exit-22",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:25:38.535Z",
+      "last": "2026-11-25T13:46:54Z"
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#186",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 186,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "uncertain",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "08408a434b397ac42148b67f",
+        "time": "2026-11-25T13:25:30Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:06:17.017Z",
+      "last": "2026-11-25T13:25:30Z"
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#185",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 185,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "535ad3f6c9ebbf2d6d979a56",
+        "time": "2026-11-25T13:06:42.255Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T12:53:07.552Z",
+      "last": "2026-11-25T13:06:42.255Z",
+      "leadTimeMs": 814703
+    }
+  ],
+  "stations": [
+    {
+      "station": "intake",
+      "work": "automated",
+      "measured": false,
+      "completed": 16,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "admission",
+      "work": "automated",
+      "measured": false,
+      "completed": 16,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "generation",
+      "work": "generative",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 10,
+      "wip": 1,
+      "waits": 16,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 3512,
+      "queueP90Ms": 5515,
+      "queueTotalMs": 61042,
+      "runs": 15,
+      "processingP50Ms": 472334,
+      "processingP90Ms": 861833,
+      "processingTotalMs": 8032950
+    },
+    {
+      "station": "verification",
+      "work": "automated",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 3372,
+      "queueP90Ms": 4576,
+      "queueTotalMs": 17558,
+      "runs": 5,
+      "processingP50Ms": 107664,
+      "processingP90Ms": 124052,
+      "processingTotalMs": 556592
+    },
+    {
+      "station": "review",
+      "work": "generative",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 5435,
+      "queueP90Ms": 6794,
+      "queueTotalMs": 25242,
+      "runs": 5,
+      "processingP50Ms": 163023,
+      "processingP90Ms": 256524,
+      "processingTotalMs": 952346
+    },
+    {
+      "station": "publication",
+      "work": "automated",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 1621,
+      "queueP90Ms": 2497,
+      "queueTotalMs": 8679,
+      "runs": 5,
+      "processingP50Ms": 11948,
+      "processingP90Ms": 12949,
+      "processingTotalMs": 59476
+    },
+    {
+      "station": "external-review",
+      "work": "automated",
+      "measured": false,
+      "completed": 0,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "repair",
+      "work": "automated",
+      "measured": false,
+      "completed": 0,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "merge",
+      "work": "automated",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 24599,
+      "queueP90Ms": 32143,
+      "queueTotalMs": 130539,
+      "runs": 5,
+      "processingP50Ms": 5400,
+      "processingP90Ms": 7056,
+      "processingTotalMs": 28656
+    }
+  ],
+  "bottleneck": {
+    "station": "generation",
+    "metric": "load-share",
+    "share": 0.8198041543267147,
+    "loadMs": 8093992,
+    "wip": 1
+  },
+  "lots": {
+    "bucket": "hour",
+    "buckets": [
+      {
+        "start": "2026-11-25T12:00:00Z",
+        "count": 0
+      },
+      {
+        "start": "2026-11-25T13:00:00Z",
+        "count": 1
+      },
+      {
+        "start": "2026-11-25T14:00:00Z",
+        "count": 0
+      },
+      {
+        "start": "2026-11-25T15:00:00Z",
+        "count": 4
+      },
+      {
+        "start": "2026-11-25T16:00:00Z",
+        "count": 0
+      }
+    ],
+    "deliveries": [
+      {
+        "lane": "os-santiago/ai-sdlc-sample#194",
+        "issue": 194,
+        "time": "2026-11-25T15:42:10Z",
+        "leadTimeMs": 880090,
+        "attempt": 1
+      },
+      {
+        "lane": "os-santiago/ai-sdlc-sample#193",
+        "issue": 193,
+        "time": "2026-11-25T15:29:16.39Z",
+        "leadTimeMs": 676379,
+        "attempt": 1
+      },
+      {
+        "lane": "os-santiago/ai-sdlc-sample#192",
+        "issue": 192,
+        "time": "2026-11-25T15:21:14.987Z",
+        "leadTimeMs": 707518,
+        "attempt": 1
+      },
+      {
+        "lane": "os-santiago/ai-sdlc-sample#191",
+        "issue": 191,
+        "time": "2026-11-25T15:11:22.69Z",
+        "leadTimeMs": 938903,
+        "attempt": 1
+      },
+      {
+        "lane": "os-santiago/ai-sdlc-sample#185",
+        "issue": 185,
+        "time": "2026-11-25T13:06:42.255Z",
+        "leadTimeMs": 814703,
+        "attempt": 1
+      }
+    ],
+    "count": 5,
+    "leadP50Ms": 814703,
+    "leadP90Ms": 938903
+  },
+  "incidents": {
+    "total": 9,
+    "open": 3,
+    "items": [
+      {
+        "id": "4c7cb9de0c7b5fdc0bd2f128",
+        "time": "2026-11-25T13:59:16.107Z",
+        "lane": "os-santiago/ai-sdlc-sample#188",
+        "issue": 188,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": false
+      },
+      {
+        "id": "08408a434b397ac42148b67f",
+        "time": "2026-11-25T13:25:30Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": false
+      },
+      {
+        "id": "89cc3bfbc3ae47862cab20d2",
+        "time": "2026-11-25T13:24:45.79Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "model-status-502",
+        "resolved": false
+      },
+      {
+        "id": "65a1d53bbfdacb156c940208",
+        "time": "2026-11-25T14:40:43Z",
+        "lane": "os-santiago/ai-sdlc-sample#190",
+        "issue": 190,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T14:41:28.167Z"
+      },
+      {
+        "id": "170b882e5e6fa71af1b54d46",
+        "time": "2026-11-25T14:18:46Z",
+        "lane": "os-santiago/ai-sdlc-sample#189",
+        "issue": 189,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T14:18:51.433Z"
+      },
+      {
+        "id": "6397081ae098bd5c602a03b0",
+        "time": "2026-11-25T14:18:24.886Z",
+        "lane": "os-santiago/ai-sdlc-sample#189",
+        "issue": 189,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "model-status-502",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T14:18:51.433Z"
+      },
+      {
+        "id": "270a0d12fdbb733778f31e23",
+        "time": "2026-11-25T13:31:56Z",
+        "lane": "os-santiago/ai-sdlc-sample#187",
+        "issue": 187,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T13:32:10.124Z"
+      },
+      {
+        "id": "f07cbd30a20727d952cc27b9",
+        "time": "2026-11-25T13:14:26.479Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "model-status-502",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T13:14:40.338Z"
+      },
+      {
+        "id": "2e3d1534abc9913342822128",
+        "time": "2026-11-25T13:13:53Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T13:14:40.338Z"
+      }
+    ]
+  }
+}

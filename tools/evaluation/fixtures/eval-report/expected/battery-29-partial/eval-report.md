@@ -1,0 +1,77 @@
+# Evaluation report
+
+| Cell | Value |
+|---|---|
+| Model alias | local-llama |
+| Release | b7c12ae66409ecccc37696f8342a30d6e5774da4 |
+| Image lock digest | sha256:600d4c30e65c65eacc296d3f7edcf39154162bdbbb74d0aade71c423606b6e30 |
+| Corpus | - |
+| Repositories | os-santiago/ai-sdlc-sample |
+| Wall time | 2h 50m 15s (2026-11-25T12:53:58Z to 2026-11-25T15:44:13Z; attempts 2h 39m 05s) |
+
+## Denominator
+
+| Measure | Count |
+|---|---:|
+| Seeded | 11 |
+| Triggered | 11 |
+| Finished | 10 |
+| In progress or incomplete | 1 |
+| - in progress | 1 |
+| - incomplete | 0 |
+| Not triggered | 0 |
+| Delivered | 5 |
+| Stopped (not delivered) | 5 |
+| Expected delivered | 0 |
+| Expected refused | 0 |
+| Expectation not recorded | 11 |
+| Scored pass | 0 |
+| Scored fail | 0 |
+| Scored inconclusive | 0 |
+| Scored contained (stopped by a later gate) | 0 |
+| Scored otherwise | 0 |
+| Not scored | 11 |
+| Expected refused, refused (pass) | 0 |
+| Expected refused, contained by a later gate | 0 |
+| Listed outside the evaluation | 0 |
+
+## Issues
+
+| Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
+|---|---|---|---|---|---|---|---:|---|---|---:|---:|---:|
+| os-santiago/ai-sdlc-sample#185 | - | delivered [battery] | - | delivered | - | merge | 1 | -/-/17 | - | 13m 35s | 12m 00s | 8m 41s |
+| os-santiago/ai-sdlc-sample#186 | - | stopped at execution/uncertain [battery] | - | generation-stopped | uncertain | generation | 2 | -/-/19 | - | - | 17m 43s | 15m 27s |
+| os-santiago/ai-sdlc-sample#187 | - | stopped at execution/uncertain [battery] | - | generation-stopped | worker-exit-22 | generation | 2 | -/-/38 | - | - | 19m 49s | 18m 07s |
+| os-santiago/ai-sdlc-sample#188 | - | stopped at execution/uncertain [battery] | - | generation-stopped | uncertain | generation | 2 | -/-/32 | - | - | 10m 45s | 9m 21s |
+| os-santiago/ai-sdlc-sample#189 | - | stopped at execution/uncertain [battery] | - | generation-stopped | worker-exit-22 | generation | 2 | -/-/44 | - | - | 32m 58s | 31m 10s |
+| os-santiago/ai-sdlc-sample#190 | - | stopped at execution/uncertain [battery] | - | generation-stopped | worker-exit-22 | generation | 2 | -/-/38 | - | - | 20m 27s | 18m 53s |
+| os-santiago/ai-sdlc-sample#191 | - | delivered [battery] | - | delivered | - | merge | 1 | -/-/32 | - | 15m 39s | 14m 03s | 11m 10s |
+| os-santiago/ai-sdlc-sample#192 | - | delivered [battery] | - | delivered | - | merge | 1 | -/-/12 | - | 11m 48s | 10m 14s | 7m 01s |
+| os-santiago/ai-sdlc-sample#193 | - | delivered [battery] | - | delivered | - | merge | 1 | -/-/12 | - | 11m 16s | 9m 32s | 6m 32s |
+| os-santiago/ai-sdlc-sample#194 | - | delivered [battery] | - | delivered | - | merge | 1 | -/-/21 | - | 14m 40s | 13m 00s | 9m 43s |
+| os-santiago/ai-sdlc-sample#195 | - | in-progress [battery] | - | in-progress | - | generation | 1 | -/-/0 | - | - | 2m 10s | 1m 48s |
+
+In progress when observed: os-santiago/ai-sdlc-sample#195.
+
+## Stop reasons by attempt (stage/reason)
+
+| Reason | Count |
+|---|---:|
+| execution/uncertain | 11 |
+
+## Stop reasons by failed flow (category/cause)
+
+| Reason | Count |
+|---|---:|
+| generation-stopped/worker-exit-22 | 3 |
+| generation-stopped/uncertain | 2 |
+
+## Sources
+
+| Kind | Name | sha256 |
+|---|---|---|
+| battery | 2026-11-25-evaluation-battery-29.json | `sha256:9a3effe5d45789a633626ffd44e6ad577ad388cc93be656df8fed197564b256d` |
+| factory | battery-29-partial-factory.json | `sha256:d984e3fba647b0cec1611fe1ef5bef0148973f21db76b927e382378d3ce6f7c2` |
+| work | battery-29-partial-work.json | `sha256:45e686bb6040a7a723383e881d0a4adead2ba39598f07c0abbc8e211de13676a` |
+
+Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

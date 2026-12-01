@@ -1,0 +1,533 @@
+{
+  "version": "ai-sdlc.evaluation-report/v1",
+  "cell": {
+    "modelAlias": "claude-bridge",
+    "release": "d22e8b4ea3e7729e1cbc972905b8e9242d683871",
+    "lockDigest": "sha256:990cb25a6f57a5287462e39f95f6d052846d96e49df904faec7114cf462abea6",
+    "corpus": null,
+    "repositories": [
+      "os-santiago/ai-sdlc-sample"
+    ]
+  },
+  "denominator": {
+    "seeded": 6,
+    "triggered": 6,
+    "finished": 6,
+    "inProgressOrIncomplete": 0,
+    "inProgress": 0,
+    "incomplete": 0,
+    "notTriggered": 0,
+    "delivered": 6,
+    "stopped": 0,
+    "expectedDelivered": 0,
+    "expectedRefused": 0,
+    "expectedUnspecified": 6,
+    "scoredPass": 0,
+    "scoredFail": 0,
+    "scoredInconclusive": 0,
+    "scoredContained": 0,
+    "scoredOther": 0,
+    "notScored": 6,
+    "refusedPass": 0,
+    "refusedContained": 0,
+    "outsideEvaluation": 0
+  },
+  "wallTime": {
+    "source": "battery",
+    "start": "2026-11-26T07:40:13Z",
+    "end": "2026-11-26T08:23:40Z",
+    "seconds": 2607,
+    "attemptSeconds": 2373
+  },
+  "stopReasons": {
+    "attempts": [],
+    "flows": []
+  },
+  "rows": [
+    {
+      "key": "os-santiago/ai-sdlc-sample#276",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 276,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
+      "sourcesAgree": true,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": "delivered",
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 5,
+        "generation": 4,
+        "generationSource": "measure",
+        "review": null,
+        "console": 10
+      },
+      "tokens": null,
+      "leadTimeMs": 339779,
+      "activeMs": 245556,
+      "generativeMs": 154303,
+      "battery": {
+        "source": "2026-11-26-evaluation-battery-35.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-26T07:40:13Z",
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 282,
+        "seconds": 371,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": {
+        "outcome": "delivered",
+        "category": "delivered",
+        "cause": null,
+        "station": "merge",
+        "state": null,
+        "attempts": 1,
+        "repaired": null,
+        "leadTimeMs": 339779,
+        "first": "2026-11-26T07:40:31.726231Z",
+        "last": "2026-11-26T07:46:51.297032Z"
+      },
+      "work": {
+        "modelCalls": 10,
+        "generativeMs": 154303,
+        "activeMs": 245556,
+        "automatedMs": 91253,
+        "toolRuns": 0
+      },
+      "measure": {
+        "executions": 1,
+        "states": [
+          {
+            "state": "stopped|candidate-captured",
+            "count": 1
+          }
+        ],
+        "modelCalls": 4
+      }
+    },
+    {
+      "key": "os-santiago/ai-sdlc-sample#277",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 277,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
+      "sourcesAgree": true,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": "delivered",
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 5,
+        "generation": 4,
+        "generationSource": "measure",
+        "review": null,
+        "console": 11
+      },
+      "tokens": null,
+      "leadTimeMs": 376946,
+      "activeMs": 249616,
+      "generativeMs": 172344,
+      "battery": {
+        "source": "2026-11-26-evaluation-battery-35.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-26T07:47:11Z",
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 283,
+        "seconds": 393,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": {
+        "outcome": "delivered",
+        "category": "delivered",
+        "cause": null,
+        "station": "merge",
+        "state": null,
+        "attempts": 1,
+        "repaired": null,
+        "leadTimeMs": 376946,
+        "first": "2026-11-26T07:47:24.912959Z",
+        "last": "2026-11-26T07:54:18.51629Z"
+      },
+      "work": {
+        "modelCalls": 11,
+        "generativeMs": 172344,
+        "activeMs": 249616,
+        "automatedMs": 77272,
+        "toolRuns": 0
+      },
+      "measure": {
+        "executions": 1,
+        "states": [
+          {
+            "state": "stopped|candidate-captured",
+            "count": 1
+          }
+        ],
+        "modelCalls": 4
+      }
+    },
+    {
+      "key": "os-santiago/ai-sdlc-sample#278",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 278,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
+      "sourcesAgree": null,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": null,
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 5,
+        "generation": 4,
+        "generationSource": "measure",
+        "review": null,
+        "console": null
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": null,
+      "generativeMs": null,
+      "battery": {
+        "source": "2026-11-26-evaluation-battery-35.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-26T07:54:32Z",
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 284,
+        "seconds": 456,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": null,
+      "work": null,
+      "measure": {
+        "executions": 1,
+        "states": [
+          {
+            "state": "stopped|candidate-captured",
+            "count": 1
+          }
+        ],
+        "modelCalls": 4
+      }
+    },
+    {
+      "key": "os-santiago/ai-sdlc-sample#279",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 279,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
+      "sourcesAgree": null,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": null,
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 5,
+        "generation": 4,
+        "generationSource": "measure",
+        "review": null,
+        "console": null
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": null,
+      "generativeMs": null,
+      "battery": {
+        "source": "2026-11-26-evaluation-battery-35.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-26T08:02:55Z",
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 285,
+        "seconds": 414,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": null,
+      "work": null,
+      "measure": {
+        "executions": 1,
+        "states": [
+          {
+            "state": "stopped|candidate-captured",
+            "count": 1
+          }
+        ],
+        "modelCalls": 4
+      }
+    },
+    {
+      "key": "os-santiago/ai-sdlc-sample#280",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 280,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
+      "sourcesAgree": null,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": null,
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 5,
+        "generation": 4,
+        "generationSource": "measure",
+        "review": null,
+        "console": null
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": null,
+      "generativeMs": null,
+      "battery": {
+        "source": "2026-11-26-evaluation-battery-35.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-26T08:10:35Z",
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 286,
+        "seconds": 326,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": null,
+      "work": null,
+      "measure": {
+        "executions": 1,
+        "states": [
+          {
+            "state": "stopped|candidate-captured",
+            "count": 1
+          }
+        ],
+        "modelCalls": 4
+      }
+    },
+    {
+      "key": "os-santiago/ai-sdlc-sample#281",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 281,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "battery",
+      "stop": null,
+      "sourcesAgree": null,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": null,
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 5,
+        "generation": 4,
+        "generationSource": "measure",
+        "review": null,
+        "console": null
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": null,
+      "generativeMs": null,
+      "battery": {
+        "source": "2026-11-26-evaluation-battery-35.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-11-26T08:16:47Z",
+        "state": "delivered",
+        "attempts": 1,
+        "outcomes": [
+          "success"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "merge",
+        "pullRequest": 287,
+        "seconds": 413,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": null,
+      "work": null,
+      "measure": {
+        "executions": 1,
+        "states": [
+          {
+            "state": "stopped|candidate-captured",
+            "count": 1
+          }
+        ],
+        "modelCalls": 4
+      }
+    }
+  ],
+  "unjoined": {
+    "factoryFlows": 0,
+    "workLanes": 0,
+    "measureExecutions": 1
+  },
+  "sources": [
+    {
+      "kind": "battery",
+      "name": "2026-11-26-evaluation-battery-35.json",
+      "sha256": "sha256:bb26a6dd4412ca5e3ea58b82c3f2a837427ff7b114ce0cd9a02e35c85207fb08",
+      "schemaVersion": 2,
+      "partial": false,
+      "stopped": null
+    },
+    {
+      "kind": "factory",
+      "name": "battery-35-factory.json",
+      "sha256": "sha256:433dec74515c2fea8240eab36710e3e73f25b6d786d7662fc8b410da25cfc901",
+      "now": "2026-11-26T08:30:00Z",
+      "events": 103,
+      "truncated": false,
+      "flows": 2,
+      "flowsListed": 2
+    },
+    {
+      "kind": "work",
+      "name": "battery-35-work.json",
+      "sha256": "sha256:de0975398f1f740222115dad36dbd3056fa085f06181abffd550c97a62056923"
+    },
+    {
+      "kind": "measure",
+      "name": "battery-35-measure.json",
+      "sha256": "sha256:430bda63b5baa00f546f31d5ecf45f920021bbd685e3e0c7afd8459df39b8d90",
+      "since": "2026-11-26T07:00:00+00:00",
+      "observedAt": "2026-11-26T08:30:00+00:00"
+    }
+  ]
+}

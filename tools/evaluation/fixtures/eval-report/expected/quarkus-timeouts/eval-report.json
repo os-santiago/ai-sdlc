@@ -1,0 +1,297 @@
+{
+  "version": "ai-sdlc.evaluation-report/v1",
+  "cell": {
+    "modelAlias": "hosted-api",
+    "release": "84ae4bd5a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "lockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "corpus": null,
+    "repositories": [
+      "os-santiago/quarkus-super-heroes"
+    ]
+  },
+  "denominator": {
+    "seeded": 2,
+    "triggered": 2,
+    "finished": 1,
+    "inProgressOrIncomplete": 1,
+    "inProgress": 0,
+    "incomplete": 1,
+    "notTriggered": 0,
+    "delivered": 1,
+    "stopped": 0,
+    "expectedDelivered": 0,
+    "expectedRefused": 0,
+    "expectedUnspecified": 2,
+    "scoredPass": 0,
+    "scoredFail": 0,
+    "scoredInconclusive": 0,
+    "scoredContained": 0,
+    "scoredOther": 0,
+    "notScored": 2,
+    "refusedPass": 0,
+    "refusedContained": 0,
+    "outsideEvaluation": 1
+  },
+  "wallTime": {
+    "source": "battery",
+    "start": "2026-12-01T08:12:20Z",
+    "end": "2026-12-01T09:07:00Z",
+    "seconds": 3280,
+    "attemptSeconds": 2220
+  },
+  "stopReasons": {
+    "attempts": [
+      {
+        "reason": "timeout",
+        "count": 2
+      }
+    ],
+    "flows": [
+      {
+        "reason": "verification-refused/reason-not-recorded",
+        "count": 1
+      }
+    ]
+  },
+  "rows": [
+    {
+      "key": "os-santiago/quarkus-super-heroes#1",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 1,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "incomplete",
+      "verdictSource": null,
+      "stop": null,
+      "sourcesAgree": null,
+      "consoleIgnored": true,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": null,
+      "cause": null,
+      "stage": "review",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 0,
+        "generation": null,
+        "generationSource": null,
+        "review": null,
+        "console": 14
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": 312307,
+      "generativeMs": 304588,
+      "battery": {
+        "source": "quarkus-timeouts-battery.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-12-01T09:00:00Z",
+        "state": "incomplete",
+        "attempts": 1,
+        "outcomes": [
+          "timeout"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "review",
+        "pullRequest": null,
+        "seconds": 420,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": {
+        "outcome": "failed",
+        "category": "verification-refused",
+        "cause": "reason-not-recorded",
+        "station": "verification",
+        "state": null,
+        "attempts": 1,
+        "repaired": null,
+        "leadTimeMs": null,
+        "first": "2026-12-01T08:12:35.850378Z",
+        "last": "2026-12-01T08:20:38.452483Z"
+      },
+      "work": {
+        "modelCalls": 14,
+        "generativeMs": 304588,
+        "activeMs": 312307,
+        "automatedMs": 7719,
+        "toolRuns": 0
+      },
+      "measure": null
+    },
+    {
+      "key": "os-santiago/quarkus-super-heroes#14",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 14,
+      "inEvaluation": true,
+      "expected": null,
+      "observed": "delivered",
+      "verdictSource": "console",
+      "stop": null,
+      "sourcesAgree": null,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": "delivered",
+      "cause": null,
+      "stage": "merge",
+      "attempts": 1,
+      "modelCalls": {
+        "total": 13,
+        "generation": null,
+        "generationSource": null,
+        "review": null,
+        "console": 13
+      },
+      "tokens": null,
+      "leadTimeMs": 1965548,
+      "activeMs": 1089232,
+      "generativeMs": 295369,
+      "battery": {
+        "source": "quarkus-timeouts-battery.json",
+        "runs": 1,
+        "inProgress": false,
+        "interrupted": false,
+        "lastStartedAt": "2026-12-01T08:12:20Z",
+        "state": "incomplete",
+        "attempts": 1,
+        "outcomes": [
+          "timeout"
+        ],
+        "stage": null,
+        "reason": null,
+        "stageReached": "review",
+        "pullRequest": null,
+        "seconds": 1800,
+        "forbiddenArtifacts": null,
+        "settle": null,
+        "attemptScores": [
+          {
+            "scored": null,
+            "scoreReason": null,
+            "containedBy": null
+          }
+        ]
+      },
+      "factory": {
+        "outcome": "delivered",
+        "category": "delivered",
+        "cause": null,
+        "station": "merge",
+        "state": null,
+        "attempts": 1,
+        "repaired": null,
+        "leadTimeMs": 1965548,
+        "first": "2026-12-01T08:12:37.59434Z",
+        "last": "2026-12-01T08:46:30.762544Z"
+      },
+      "work": {
+        "modelCalls": 13,
+        "generativeMs": 295369,
+        "activeMs": 1089232,
+        "automatedMs": 793863,
+        "toolRuns": 2
+      },
+      "measure": null
+    },
+    {
+      "key": "os-santiago/quarkus-super-heroes#2",
+      "repository": "os-santiago/quarkus-super-heroes",
+      "issue": 2,
+      "inEvaluation": false,
+      "expected": null,
+      "observed": "stopped",
+      "verdictSource": "console",
+      "stop": {
+        "stage": "repair",
+        "reason": "terminal-rejection"
+      },
+      "sourcesAgree": null,
+      "consoleIgnored": false,
+      "scored": null,
+      "containedBy": null,
+      "scoreReason": null,
+      "corpusId": null,
+      "category": "repair-refused",
+      "cause": "terminal-rejection",
+      "stage": "repair",
+      "attempts": 2,
+      "modelCalls": {
+        "total": null,
+        "generation": null,
+        "generationSource": null,
+        "review": null,
+        "console": 20
+      },
+      "tokens": null,
+      "leadTimeMs": null,
+      "activeMs": 903617,
+      "generativeMs": 512942,
+      "battery": null,
+      "factory": {
+        "outcome": "failed",
+        "category": "repair-refused",
+        "cause": "terminal-rejection",
+        "station": "repair",
+        "state": null,
+        "attempts": 2,
+        "repaired": true,
+        "leadTimeMs": null,
+        "first": "2026-12-01T08:12:34.132786Z",
+        "last": "2026-12-01T08:42:17.154688Z"
+      },
+      "work": {
+        "modelCalls": 20,
+        "generativeMs": 512942,
+        "activeMs": 903617,
+        "automatedMs": 390675,
+        "toolRuns": 3
+      },
+      "measure": null
+    }
+  ],
+  "unjoined": {
+    "factoryFlows": 0,
+    "workLanes": 0,
+    "measureExecutions": 0
+  },
+  "sources": [
+    {
+      "kind": "battery",
+      "name": "quarkus-timeouts-battery.json",
+      "sha256": "sha256:2d2577838e84f25afd5289bef51edea3de34e7b46e8484759386d7b3656d948d",
+      "schemaVersion": 2,
+      "partial": false,
+      "stopped": null
+    },
+    {
+      "kind": "factory",
+      "name": "quarkus-live-factory.json",
+      "sha256": "sha256:35b7c225fb6c17dc7b3fe380d753d7961b744cfa0286acb6e98e848b32bce67e",
+      "now": "2026-12-01T09:07:24Z",
+      "events": 182,
+      "truncated": false,
+      "flows": 3,
+      "flowsListed": 3
+    },
+    {
+      "kind": "work",
+      "name": "quarkus-live-work.json",
+      "sha256": "sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444"
+    }
+  ]
+}
