@@ -167,6 +167,10 @@ func main() {
 		}
 		return nil
 	}
+	// Verification repair (docs/operations/verification-repair.md) requires
+	// independent review and failure summaries; the chart refuses other
+	// combinations.
+	verificationRepair := reviewEnabled && os.Getenv("AI_SDLC_VERIFICATION_REPAIR") == "true" && os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true"
 	stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 		config, _, err := execution.LoadRuntime(os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"))
 		if err != nil {
@@ -180,7 +184,7 @@ func main() {
 		// Recheck the complete installation config, including pinned images, before every effect.
 		sealed, _ := json.Marshal(config)
 		r := verificationflow.Runtime{DB: c.DB, Load: newLoader(workspacebundle.Digest(sealed)), Client: client, Image: config.Placement.WorkerImage, MailboxImage: config.Placement.MailboxImage, RuntimeClass: config.Placement.SandboxRuntimeClass(), Source: source,
-			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true"}
+			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair}
 		var reviewPoll queuePoll
 		if reviewEnabled {
 			review := reviewflow.Runtime{DB: c.DB, Policy: r.Load, Load: loadReview, Client: client, Source: source}
@@ -202,6 +206,13 @@ func main() {
 				// A repair failure cannot starve approved publication, and neither
 				// handoff runs before the existing cleanup reconcilers.
 				repaired, repairErr := repairflow.Handoff(ctx, c.DB, loadRepair)
+				if verificationRepair && repairErr == nil {
+					// One verification repair decision per cycle, after
+					// review repair and the cleanup reconcilers.
+					var verified bool
+					verified, repairErr = repairflow.VerificationHandoff(ctx, c.DB, loadRepair)
+					repaired = repaired || verified
+				}
 				if publish == nil {
 					return repaired, repairErr
 				}

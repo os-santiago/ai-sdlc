@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0048_verification_failure.sql" {
+	if last != "0049_verification_repair.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -188,7 +188,9 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.admission_feedback') IS NOT NULL
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_candidates' AND column_name='external_review_addressed')
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='flow_console_reader' AND polrelid='public.tool_calls'::regclass)
- AND to_regclass('public.verification_failures') IS NULL`).Scan(&finalTableAbsent); err != nil || !finalTableAbsent {
+ AND to_regclass('public.verification_failures') IS NOT NULL
+ AND to_regclass('public.verification_refusals') IS NULL
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_repairs' AND column_name='parent_review_id' AND is_nullable='NO')`).Scan(&finalTableAbsent); err != nil || !finalTableAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

@@ -31,6 +31,11 @@ type Runtime struct {
 	// "candidate-failed" refusal (AI_SDLC_VERIFICATION_FAILURE_SUMMARY; off
 	// by default, so pods and the journal stay as before).
 	FailureSummary bool
+	// VerificationRepair also records the refusal fact of such a refusal
+	// in the same transaction (AI_SDLC_VERIFICATION_REPAIR; requires
+	// FailureSummary), from which the repair handoff queues
+	// (docs/operations/verification-repair.md).
+	VerificationRepair bool
 }
 
 // SandboxUnavailable reports that a poll stopped only because the sandbox
@@ -120,7 +125,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary); err != nil {
+	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair); err != nil {
 		return "stopped", err
 	}
 	return "behavior-verified", nil

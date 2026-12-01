@@ -189,6 +189,19 @@ const VerificationFailureReason = "candidate-failed"
 // the request whose signed payload digest is payloadDigest. The caller falls
 // back to StopVerification when it fails: a summary never blocks a refusal.
 func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte) error {
+	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, false)
+}
+
+// StopVerificationWithRepairableFailure is StopVerificationWithFailure for an
+// installation that enables verification repair
+// (docs/operations/verification-repair.md): the same transaction also records
+// the refusal fact (verification_refusals) with the record's digests, which
+// the verifier's repair handoff queues from without reading the record.
+func (db *DB) StopVerificationWithRepairableFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte) error {
+	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, true)
+}
+
+func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte, repairable bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if !modelDigest.MatchString(payloadDigest) || len(record) < 1 || len(record) > MaxVerificationFailureBytes || !json.Valid(record) {
@@ -204,6 +217,11 @@ func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationCla
 		}
 		if _, e := tx.ExecContext(ctx, `INSERT INTO verification_failures(verification_id,payload_digest,reason,summary,summary_digest) VALUES($1,$2,$3,$4,$5)`, c.ID, payloadDigest, VerificationFailureReason, record, authority.Digest(record)); e != nil {
 			return ErrExecution
+		}
+		if repairable {
+			if _, e := tx.ExecContext(ctx, `INSERT INTO verification_refusals(verification_id,payload_digest,failure_digest) VALUES($1,$2,$3)`, c.ID, payloadDigest, authority.Digest(record)); e != nil {
+				return ErrExecution
+			}
 		}
 		r, e := tx.ExecContext(ctx, `UPDATE verification_requests SET state='failed',reason='comparison-failed' WHERE id=$1 AND claim_token=$2 AND state='claimed'`, c.ID, c.Token)
 		if e != nil {
@@ -222,17 +240,31 @@ const MaxVerificationFailureBytes = 4096
 // ReadVerificationFailure returns a refused verification's failure record,
 // only when it is bound to payloadDigest, the verification ended as a
 // refusal and the record's digest still matches, with that digest. It is the
-// only read path for a future consumer, whose role needs its own reviewed
-// SELECT policy and grant: no role has one yet.
+// only read path of a record: only the orchestrator has a SELECT policy and
+// grant (0049), and only for a refusal the verifier forwarded for repair;
+// in its derivation transaction it uses ReadVerificationFailureTx.
 func (db *DB) ReadVerificationFailure(ctx context.Context, id, payloadDigest string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	return readVerificationFailure(ctx, db.Pool, id, payloadDigest)
+}
+
+// ReadVerificationFailureTx is ReadVerificationFailure inside the
+// orchestrator's signed derivation transaction.
+func ReadVerificationFailureTx(ctx context.Context, tx *sql.Tx, id, payloadDigest string) ([]byte, string, error) {
+	if tx == nil || AssertComponent(ctx, tx, "orchestrator") != nil {
+		return nil, "", ErrExecution
+	}
+	return readVerificationFailure(ctx, tx, id, payloadDigest)
+}
+
+func readVerificationFailure(ctx context.Context, q Querier, id, payloadDigest string) ([]byte, string, error) {
 	if !verificationIDPattern.MatchString(id) || !modelDigest.MatchString(payloadDigest) {
 		return nil, "", ErrExecution
 	}
 	var record []byte
 	var digest, state, reason string
-	if db.Pool.QueryRowContext(ctx, `SELECT f.summary,f.summary_digest,r.state,r.reason FROM verification_failures f JOIN verification_requests r ON r.id=f.verification_id WHERE f.verification_id=$1 AND f.payload_digest=$2 AND r.payload_digest=$2`, id, payloadDigest).Scan(&record, &digest, &state, &reason) != nil ||
+	if q.QueryRowContext(ctx, `SELECT f.summary,f.summary_digest,r.state,r.reason FROM verification_failures f JOIN verification_requests r ON r.id=f.verification_id WHERE f.verification_id=$1 AND f.payload_digest=$2 AND r.payload_digest=$2`, id, payloadDigest).Scan(&record, &digest, &state, &reason) != nil ||
 		state != "failed" || reason != "comparison-failed" || authority.Digest(record) != digest {
 		return nil, "", ErrExecution
 	}

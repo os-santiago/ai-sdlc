@@ -40,3 +40,34 @@ var externalRepairOrchestratorPrivileges = []string{
 	`GRANT INSERT(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at) ON external_repair_executions TO aisdlc_orchestrator`,
 	`GRANT INSERT(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at) ON external_repair_model_budgets TO aisdlc_orchestrator`,
 }
+
+// Verification repair privileges (docs/operations/verification-repair.md) are
+// granted only to an installation that enables verification repair, which
+// requires verification, independent review and review repair. The verifier
+// stays insert-only on verification_failures (VerificationFailureGrant): it
+// records and reads its own refusal fact, decisions and stops, never a
+// failure record. Only the orchestrator reads a failure record, and only for
+// a refusal the verifier forwarded (policy in 0049); it inserts the one child
+// lineage, allowance and filtered summary. The worker reads only the
+// filtered summary of its own live child.
+var verificationRepairVerifierPrivileges = []string{
+	`GRANT SELECT ON verification_refusals,verification_repair_handoffs,verification_repair_stops TO aisdlc_verifier`,
+	`GRANT INSERT(verification_id,payload_digest,failure_digest) ON verification_refusals TO aisdlc_verifier`,
+	`GRANT INSERT(verification_id,work_item_uuid,outcome,payload,payload_digest) ON verification_repair_handoffs TO aisdlc_verifier`,
+	`GRANT INSERT(verification_id,work_item_uuid,payload,payload_digest) ON verification_repair_stops TO aisdlc_verifier`,
+}
+
+// VerificationFailureRepairRead is the orchestrator's read of failure
+// records; the 0049 policy narrows it to forwarded refusals.
+const VerificationFailureRepairRead = `GRANT SELECT(verification_id,payload_digest,reason,summary,summary_digest) ON verification_failures TO aisdlc_orchestrator`
+
+var verificationRepairOrchestratorPrivileges = []string{
+	`GRANT SELECT ON verification_refusals,verification_repair_handoffs,verification_repair_stops,verification_repair_feedback TO aisdlc_orchestrator`,
+	VerificationFailureRepairRead,
+	`GRANT INSERT(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at) ON execution_repairs TO aisdlc_orchestrator`,
+	`GRANT INSERT(child_request_id,verification_id,failure_digest,summary,summary_digest) ON verification_repair_feedback TO aisdlc_orchestrator`,
+}
+
+var verificationRepairWorkerPrivileges = []string{
+	`GRANT SELECT ON verification_repair_feedback TO aisdlc_worker`,
+}

@@ -263,13 +263,15 @@ READINESS_TIMEOUT_SECONDS = 5
 
 def desired_values(root, image_lock_path, lock, verification=False, review=False, publication=False, merge=False, repair=False,
                    generation_seconds=None, generation_steps=None, model_upstream=False, runtime_class=DEFAULT_RUNTIME_CLASS,
-                   generation_answer_tokens=None, verdict_reask=False):
+                   generation_answer_tokens=None, verdict_reask=False, verification_repair=False):
     seconds, steps = generation_budget(generation_seconds, generation_steps, model_upstream)
     tokens = answer_tokens(generation_answer_tokens, model_upstream)
     if type(repair) is not bool or (repair and not review):
         raise ValueError("Review repair requires explicit independent review")
     if type(verdict_reask) is not bool or (verdict_reask and not review):
         raise ValueError("A review verdict re-ask requires explicit independent review")
+    if type(verification_repair) is not bool or (verification_repair and not (repair and verification)):
+        raise ValueError("Verification repair requires review repair and verification")
     if merge and not publication:
         raise ValueError('Merge requires verified publication')
     if publication and (not review or not verification):
@@ -347,6 +349,15 @@ def desired_values(root, image_lock_path, lock, verification=False, review=False
                             'narrowModelTools': True}
     if repair:
         config['profile']['maxRepairs'] = 1
+        # Verification repair (docs/operations/verification-repair.md) is a
+        # generation-profile opt-in bound into each original signed
+        # generation, so it is never retroactive. It reads the failure
+        # summary, so that recording is enabled with it. Written only when
+        # selected: other installations keep byte-identical profiles.
+        if verification_repair:
+            config['profile']['verificationRepair'] = True
+            result['verificationFailureSummary'] = {'enabled': True}
+            result['verificationRepair'] = {'enabled': True}
         result['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
     if publication:
         result['publication'] = {'enabled': True}

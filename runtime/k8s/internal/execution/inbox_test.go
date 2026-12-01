@@ -23,12 +23,13 @@ import (
 
 type fixture struct {
 	testsupport.Fixture
-	db               *store.DB
-	command          Command
-	buildFixtureTree string
-	maxRepairs       int
-	profileSeconds   int
-	profileModel     string
+	db                 *store.DB
+	command            Command
+	buildFixtureTree   string
+	maxRepairs         int
+	verificationRepair bool
+	profileSeconds     int
+	profileModel       string
 	// profileTools, when set, gives the preparation profile a generator
 	// tool budget.
 	profileTools *executor.ToolProfile

@@ -114,7 +114,7 @@ func Run(ctx context.Context, db *store.DB, load PolicyLoader, id string, client
 // observed that class's admission adds to each pod.
 // It reads source anonymously; Runtime.PollOnce uses the installation's reader.
 func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission) (proof BehaviorProof, err error) {
-	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false)
+	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false)
 }
 
 // runWithMailbox fetches the pinned source with reader: anonymously, or with
@@ -122,8 +122,10 @@ func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 // controller and never reaches a pod, ConfigMap, proof or log. With summarize
 // (verification failure summaries enabled), the repository-tests candidate run
 // is asked for a FailureSummary, and a "candidate-failed" refusal records it
-// as a FailureRecord in the refusal's own transaction.
-func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize bool) (proof BehaviorProof, err error) {
+// as a FailureRecord in the refusal's own transaction. With repairable
+// (verification repair enabled), that transaction also records the refusal
+// fact.
+func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool) (proof BehaviorProof, err error) {
 	if db == nil || load == nil || client == nil {
 		return proof, ControllerError{"configuration"}
 	}
@@ -212,7 +214,11 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			// failing to record it never blocks the refusal itself.
 			if record, ok := failureToRecord(summarize, reason, refused, claim.ID, request.PayloadDigest, candidateTree); ok {
 				recordCtx, stopRecord := context.WithTimeout(context.Background(), 2*time.Second)
-				recorded := db.StopVerificationWithFailure(recordCtx, claim, request.PayloadDigest, record) == nil
+				stopWith := db.StopVerificationWithFailure
+				if repairable {
+					stopWith = db.StopVerificationWithRepairableFailure
+				}
+				recorded := stopWith(recordCtx, claim, request.PayloadDigest, record) == nil
 				stopRecord()
 				if recorded {
 					return

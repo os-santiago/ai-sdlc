@@ -35,7 +35,7 @@ func newPreparationFixture(t *testing.T, configure ...func(*fixture)) *preparati
 	if f.profileModel != "" {
 		model = f.profileModel
 	}
-	profile, _ := json.Marshal(executor.Profile{Version: executor.ProfileVersion, Model: model, MaxSteps: 4, MaxSeconds: seconds, MaxTokens: 1024, MaxRepairs: f.maxRepairs, ADevSHA256: workspacebundle.Digest(adev), Tools: f.profileTools})
+	profile, _ := json.Marshal(executor.Profile{Version: executor.ProfileVersion, Model: model, MaxSteps: 4, MaxSeconds: seconds, MaxTokens: 1024, MaxRepairs: f.maxRepairs, VerificationRepair: f.verificationRepair, ADevSHA256: workspacebundle.Digest(adev), Tools: f.profileTools})
 	f.command.ProfileSHA256 = workspacebundle.Digest(profile)
 	if _, err := f.accept(f.envelope(t, f.command)); err != nil {
 		t.Fatal(err)

@@ -540,6 +540,7 @@ def _main(argv, stack):
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
     parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
+    parser.add_argument('--verification-repair', action='store_true', default=None, help='Derive one bounded repair generation from a "candidate-failed" verification refusal, from the refused candidate\'s failing test names and compiler error locations, in its own window of at most 55 minutes with only the original remaining calls and bytes (docs/operations/verification-repair.md); off by default; requires --review-repair and the verification profile, and enables verification failure summaries; needs a project manifest whose verification has a JUnit report')
     parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
@@ -680,6 +681,12 @@ def _main(argv, stack):
         raise ValueError('--admission-feedback requires plan or local without --configure-prepared')
     if args.review_repair and not args.independent_review:
         raise ValueError('Review repair requires independent review')
+    if getattr(args, 'verification_repair', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
+        # The prepared transition renders from its durable intent, which does
+        # not record the option; refuse rather than silently omit it.
+        raise ValueError('--verification-repair requires plan or local without --configure-prepared')
+    if getattr(args, 'verification_repair', None) and not (args.review_repair and args.profile == 'verification'):
+        raise ValueError('Verification repair requires --review-repair and the verification profile')
     if args.review_verdict_reask and not args.independent_review:
         raise ValueError('A review verdict re-ask requires independent review')
     if args.review_verdict_reask is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -756,7 +763,8 @@ def _main(argv, stack):
         execution_values = candidate_install.desired_values(ROOT, args.images, image_lock(args.images), verification=args.profile == "verification", review=bool(args.independent_review), publication=bool(args.publication), merge=bool(args.merge), repair=bool(args.review_repair),
                                                           generation_seconds=args.generation_seconds, generation_steps=args.generation_steps,
                                                           model_upstream=args.model_upstream is not None, runtime_class=runtime_class,
-                                                          generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask))
+                                                          generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask),
+                                                          verification_repair=bool(getattr(args, 'verification_repair', None)))
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(execution_values, args.model_upstream)
         if generation_tools is not None:
@@ -833,6 +841,7 @@ def _main(argv, stack):
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
+                          **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
@@ -1171,6 +1180,7 @@ def _main(argv, stack):
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
+                          **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),

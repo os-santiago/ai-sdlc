@@ -1,0 +1,129 @@
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// VerificationRepairSecretForTest is a secret-named manifest env value; a
+// summary entry containing it must never reach a child.
+const VerificationRepairSecretForTest = "fixtureSecretValue42"
+
+// VerificationRepairOptionsForTest selects the fixture's installation.
+type VerificationRepairOptionsForTest struct {
+	// Disabled installs a profile without verificationRepair (review repair
+	// only), as an installation that never opted in.
+	Disabled bool
+	// NoTestReport installs a manifest whose verification has no JUnit report.
+	NoTestReport bool
+	// Tools gives the generation profile CI tools, so a repair needs
+	// executor.MinRepairCalls (3) remaining calls.
+	Tools bool
+	// Summary replaces the recorded failure summary.
+	Summary *failuresummary.Summary
+}
+
+// NewVerificationRepairFixtureForTest refuses a captured original candidate
+// with "candidate-failed" under its live claim, recording the failure record
+// and the refusal fact exactly as an installation with verification repair
+// enabled does. Kubernetes effects are synthetic UIDs; every database write
+// goes through the component roles provisioned for verification repair.
+func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptionsForTest) (RepairFixtureForTest, string) {
+	t.Helper()
+	ctx := context.Background()
+	f, verifier, r := verificationClaimFixture(t, func(f *fixture) {
+		m := project.Manifest{Version: project.ManifestVersion, Repository: "example/project", BaseBranch: "main",
+			Publication:  project.Publication{Allow: []string{"**"}, MaxChangedFiles: 8, MaxChangedBytes: 65536, MaxFileBytes: 32768},
+			Verification: &project.Verification{Command: []string{"pytest", "-q"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}, Env: map[string]string{"API_TOKEN": VerificationRepairSecretForTest}, Repeat: 1}}
+		if o.NoTestReport {
+			m.Verification.Result.JUnitPath = ""
+		}
+		project.SetInstalled(&m)
+		t.Cleanup(func() { project.SetInstalled(nil) })
+		f.manifest = &m
+		f.Material.Policy.Repository = m.Repository
+		f.Material.Policy.ProjectSHA256 = m.Digest()
+		f.Config.Repository = m.Repository
+		f.command.Repository = m.Repository
+		f.maxRepairs = 1
+		f.verificationRepair = !o.Disabled
+		if o.Tools {
+			f.profileSeconds = 600
+			f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}
+		}
+	})
+	passwords := map[string]string{}
+	for role := range f.Material.Identities {
+		passwords[role] = strings.ReplaceAll(role, "-", "_") + strings.Repeat("q", 40)
+	}
+	if e := f.Admin.ProvisionRolesForVerificationRepair(ctx, passwords, "verification", true, false, false, false, false, false, false, false, false, true); e != nil {
+		t.Fatal(e)
+	}
+	summary := failuresummary.Summary{FailingTests: []string{"tests.test_words.test_count_words_longer"}, CompilerErrors: []failuresummary.Location{{Path: "src/" + VerificationRepairSecretForTest + ".py", Line: 3}}}
+	if o.Summary != nil {
+		summary = *o.Summary
+	}
+	refuseRepairable(t, f.Admin, verifier, r.ID, summary)
+	// The installed independent review's public digests; a repaired
+	// candidate is reviewed under them.
+	review := store.ReviewRun{ProfileDigest: authority.Digest([]byte("review profile")), ConfigurationDigest: authority.Digest([]byte("review configuration")),
+		AssignmentDigest: authority.Digest([]byte("review assignment"))}
+	return exportRepairFixture(t, f, verifier, review), r.ID
+}
+
+// RefuseRepairableForTest refuses a queued verification "candidate-failed"
+// with a failure record and refusal fact, through the verifier role.
+func RefuseRepairableForTest(t *testing.T, f RepairFixtureForTest, id string) {
+	t.Helper()
+	refuseRepairable(t, f.Admin, f.Verifier, id, failuresummary.Summary{FailingTests: []string{"tests.test_words.test_again"}, CompilerErrors: []failuresummary.Location{}})
+}
+
+func refuseRepairable(t *testing.T, admin, verifier *store.DB, id string, summary failuresummary.Summary) {
+	t.Helper()
+	ctx := context.Background()
+	r, e := verifier.ReadVerification(ctx, id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c, e := verifier.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, kind := range []string{"config", "baseline", "candidate", "reference", "tests"} {
+		effect, e := verifier.BeginVerificationEffect(ctx, c, kind)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = verifier.AcknowledgeVerificationEffect(ctx, effect, store.NewID()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = verifier.ConfirmVerificationCleanup(ctx, c); e != nil {
+		t.Fatal(e)
+	}
+	var tree string
+	if e = admin.Pool.QueryRow(`SELECT candidate_tree_sha256 FROM execution_candidates WHERE request_id=$1`, r.CandidateID).Scan(&tree); e != nil {
+		t.Fatal(e)
+	}
+	// verificationflow.FailureRecord (that package imports this one).
+	record, _ := json.Marshal(struct {
+		Version               string                 `json:"version"`
+		VerificationID        string                 `json:"verificationId"`
+		PayloadDigest         string                 `json:"payloadDigest"`
+		Reason                string                 `json:"reason"`
+		CandidateTreeSHA256   string                 `json:"candidateTreeSHA256"`
+		CandidateResultSHA256 string                 `json:"candidateResultSHA256"`
+		Summary               failuresummary.Summary `json:"summary"`
+	}{"ai-sdlc.verification-failure/v1", r.ID, r.PayloadDigest, store.VerificationFailureReason, tree, authority.Digest([]byte("candidate results")), summary})
+	if e = verifier.StopVerificationWithRepairableFailure(ctx, c, r.PayloadDigest, record); e != nil {
+		t.Fatal("repairable refusal", e)
+	}
+}

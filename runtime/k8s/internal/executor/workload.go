@@ -57,7 +57,7 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 	if err != nil {
 		return Workload{}, err
 	}
-	if a.Repair != nil && (p.Version != ProfileVersion || p.MaxRepairs != 1 || (a.Repair.Reference.Verification() && !p.VerificationRepair)) {
+	if a.Repair != nil && !RepairAllowed(a, p) {
 		return Workload{}, ErrInvalid
 	}
 	// A reviewer never runs the repository's tests.
@@ -152,4 +152,23 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 		return Workload{}, ErrInvalid
 	}
 	return result, nil
+}
+
+// RepairAllowed reports whether a repair assignment may run under a
+// generation profile: review repair's maxRepairs 1, plus the verificationRepair
+// opt-in and a fenceable failure summary for a verification repair. The
+// workload compiler and the launcher both apply it, so a verification repair
+// never starts without its prompt block.
+func RepairAllowed(a Assignment, p Profile) bool {
+	if a.Repair == nil || p.Version != ProfileVersion || p.MaxRepairs != 1 {
+		return false
+	}
+	if !a.Repair.Reference.Verification() {
+		return true
+	}
+	if !p.VerificationRepair || a.Repair.VerificationFailure == nil {
+		return false
+	}
+	_, err := VerificationFailureSection(*a.Repair.VerificationFailure)
+	return err == nil
 }

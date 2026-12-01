@@ -235,7 +235,7 @@ func TestRepairPackStartsFromItemsAndParentChanges(t *testing.T) {
 	// A verification repair's focus is its failure summary.
 	failed := executor.Assignment{Repair: &repair.Assignment{VerificationFailure: &failuresummary.Summary{FailingTests: []string{"io.example.VillainResourceTests.unknownId"},
 		CompilerErrors: []failuresummary.Location{{Path: changed, Line: 3, Column: 7}}}}}
-	if f := repairFocus(failed, candidate.Delta{}); !slices.Equal(f.Paths, []string{changed}) || f.Text != "io.example.VillainResourceTests.unknownId" {
+	if f := repairFocus(failed, candidate.Delta{}); len(f.Paths) != 0 || !slices.Equal(f.Located, []string{changed}) || f.Text != "io.example.VillainResourceTests.unknownId" {
 		t.Fatalf("verification focus %+v", f)
 	}
 	// A generation that is not a repair has no focus.

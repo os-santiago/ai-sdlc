@@ -171,6 +171,35 @@ var AdmissionFeedbackMigrations = []string{"0045_admission_feedback.sql"}
 //     older than 48), and the upgrade's own migrator Job creates it.
 var VerificationFailureMigrations = []string{"0048_verification_failure.sql"}
 
+// VerificationRepairMigrations is NOT a relaxation either: 0049 adds the
+// verification repair ledger (verification_refusals, decisions, stops and
+// the child's filtered summary), its owner policies, the orchestrator's read
+// policy on verification_failures and (through role provisioning, only when
+// the installation enables verification repair) its grants. The
+// configuration fence admits a source missing it by the same kind of
+// reviewed argument as the external review repair journal:
+//   - the four tables are created empty and no migration fills them; only an
+//     installation that enables verification repair writes them, so no
+//     historical record gains or loses meaning;
+//   - execution_repairs.parent_review_id becomes nullable and gains
+//     parent_verification_id with an exactly-one-parent check: every existing
+//     row names its review and no verification, which is what it is (no
+//     earlier release derives a verification repair), so no row changes
+//     meaning and every existing reader of review lineage is unchanged;
+//   - verification_failures gains a unique binding over columns it already
+//     has (its primary key is part of it, so no row can violate it);
+//   - a source without 0049 has no such tables: the fence locks and
+//     inventories only the source tables (they are excluded below for
+//     sources older than 49), and the upgrade's own migrator Job creates
+//     them;
+//   - on a source that has them, a live refusal without a decision, or a
+//     live forwarded repair whose child is not derived yet and has no stop,
+//     is in-flight work that the fence refuses (a reserved or active child
+//     allowance is already refused through repair_model_budgets).
+var VerificationRepairMigrations = []string{"0049_verification_repair.sql"}
+
+var verificationRepairTables = []string{"verification_refusals", "verification_repair_feedback", "verification_repair_handoffs", "verification_repair_stops"}
+
 var externalReviewTables = []string{"external_review_replies", "external_review_rounds"}
 
 var externalRepairTables = []string{"external_repair_executions", "external_repair_model_budgets"}
@@ -180,11 +209,11 @@ var externalRepairTables = []string{"external_repair_executions", "external_repa
 // reviewed tool journal and external review additions.
 func configurationSource(source []MigrationIdentity) bool {
 	catalog, err := MigrationCatalog()
-	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations) {
+	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations) {
 		return false
 	}
 	for _, migration := range catalog[len(source):] {
-		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) {
+		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) {
 			return false
 		}
 	}
@@ -205,12 +234,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 48 || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 49 || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 48; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 48)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 49; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 49)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.
@@ -234,6 +263,10 @@ func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedbac
 	// Sources older than 0048 have no verification failure record.
 	if len(source) < 48 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "verification_failures" })
+	}
+	// Sources older than 0049 have no verification repair ledger.
+	if len(source) < 49 {
+		tables = slices.DeleteFunc(tables, func(s string) bool { return slices.Contains(verificationRepairTables, s) })
 	}
 	if len(source) < 36 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "review_feedback" })
@@ -366,6 +399,32 @@ func (f *UpgradeFence) inspectHistory(ctx context.Context) error {
 		if slices.Contains(f.tables, "external_repair_model_budgets") {
 			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.external_repair_model_budgets WHERE state<>'stopped')`).Scan(&blocked) != nil {
 				return ErrUpgradeFence
+			}
+			if blocked {
+				return ErrUpgradeFenceHistory
+			}
+		}
+		// A live verification repair decision not taken yet, or a live
+		// forwarded repair whose child is not derived and has no stop, is in
+		// flight. Only a source that has the ledger (49) fences it. After
+		// the refused verification expired, nothing model-dependent can
+		// follow (only a bounded closure), so it no longer blocks.
+		if slices.Contains(f.tables, "verification_refusals") {
+			var forwarded bool
+			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.verification_refusals f JOIN public.verification_requests v ON v.id=f.verification_id
+ WHERE v.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.verification_repair_handoffs h WHERE h.verification_id=f.verification_id)),
+ EXISTS(SELECT 1 FROM public.verification_repair_handoffs h JOIN public.verification_requests v ON v.id=h.verification_id
+ WHERE h.outcome='forwarded' AND v.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.verification_repair_stops s WHERE s.verification_id=h.verification_id))`).Scan(&blocked, &forwarded) != nil {
+				return ErrUpgradeFence
+			}
+			// Only a live forwarded repair reads the lineage, to tell a
+			// derived child from a pending derivation.
+			if !blocked && forwarded {
+				if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.verification_repair_handoffs h JOIN public.verification_requests v ON v.id=h.verification_id
+ WHERE h.outcome='forwarded' AND v.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM public.verification_repair_stops s WHERE s.verification_id=h.verification_id)
+ AND NOT EXISTS(SELECT 1 FROM public.execution_repairs r WHERE r.parent_verification_id=h.verification_id))`).Scan(&blocked) != nil {
+					return ErrUpgradeFence
+				}
 			}
 			if blocked {
 				return ErrUpgradeFenceHistory

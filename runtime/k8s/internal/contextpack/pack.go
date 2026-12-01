@@ -154,13 +154,20 @@ func (p Pack) Valid() error {
 type Focus struct {
 	// Paths are exact repository paths that review items name.
 	Paths []string
+	// Located are compiler error locations of a verification repair's
+	// failure summary: a repository-relative path, or only a file name when
+	// the compiler named a file outside the workspace. Each is matched as a
+	// whole path or a path-segment suffix (byPath), never followed.
+	Located []string
 	// Text is recorded review feedback; its names are matched like issue text.
 	Text string
 	// Changed are the paths the parent candidate changed, in delta order.
 	Changed []string
 }
 
-func (f Focus) empty() bool { return len(f.Paths) == 0 && f.Text == "" && len(f.Changed) == 0 }
+func (f Focus) empty() bool {
+	return len(f.Paths) == 0 && len(f.Located) == 0 && f.Text == "" && len(f.Changed) == 0
+}
 
 // Build selects the pack for an issue from the verified bundle, within the
 // scope of the reviewed manifest. It returns nil when nothing matches, and
@@ -272,6 +279,11 @@ func (s *selector) focus(f Focus, add func(file, reason string) bool) {
 		}
 	}
 	exact(f.Paths, ReasonFeedback)
+	for _, name := range f.Located[:min(len(f.Located), maxFocusEntries)] {
+		for _, file := range s.byPath(name) {
+			add(file, ReasonFeedback)
+		}
+	}
 	if f.Text != "" {
 		paths, idents, _ := names(f.Text)
 		for _, name := range paths {

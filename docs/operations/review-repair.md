@@ -36,7 +36,10 @@ feedback names and the files the rejected candidate changed. Issue acceptance cr
 remain unchanged. It exports a cumulative delta against the original repository
 tree, so deterministic verification and a fresh independent review can evaluate
 the entire change. Exporting the rejected tree unchanged is refused before another
-review. A second rejection cannot create another repair.
+review. A second rejection cannot create another repair. The single repair is
+shared with [verification repair](verification-repair.md): a candidate
+repaired after a verification refusal cannot get a review repair, and the
+reverse.
 
 Ineligible, expired or exhausted repair decisions produce a separate signed
 rejection fact. Only the orchestrator can close the matching running work as

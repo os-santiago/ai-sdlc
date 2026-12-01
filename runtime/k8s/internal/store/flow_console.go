@@ -63,13 +63,18 @@ var flowConsoleColumns = map[string][]string{
 	// it is never emitted.
 	"external_review_replies":    {"publication_id", "thread_id", "kind", "code", "round_id", "state", "resolve", "resolve_state", "created_at", "finished_at", "resolve_started_at"},
 	"external_repair_executions": {"child_request_id", "round_id", "attempt", "created_at"},
+	// Repair lineage and verification repair decisions (0049): which parent
+	// kind a child generation has, and each decision's outcome. The child
+	// payload, handoff and failure digests and the summary are never granted.
+	"execution_repairs":            {"child_request_id", "parent_verification_id", "created_at"},
+	"verification_repair_handoffs": {"verification_id", "work_item_uuid", "outcome", "created_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -198,6 +203,24 @@ type FlowExecution struct {
 
 // FlowEffect is one durable external effect of a stage (a Kubernetes object,
 // a forge write). Its digest, token and receipt are never read.
+// FlowRepair is the parent kind of one repair child generation:
+// "verification" (a refused verification) or "review" (a request for
+// changes).
+type FlowRepair struct {
+	Child string
+	Kind  string
+}
+
+// FlowRepairDecision is one verification repair decision: forwarded (a child
+// is being derived) or a terminal outcome, on the lane and attempt of the
+// refused candidate.
+type FlowRepairDecision struct {
+	FlowLink
+	VerificationID string
+	Outcome        string
+	CreatedAt      time.Time
+}
+
 type FlowEffect struct {
 	Parent, Kind           string
 	CreatedAt              time.Time
@@ -299,6 +322,11 @@ type FlowJournal struct {
 	ToolCalls           []FlowToolCall
 	ReviewRounds        []FlowReviewRound
 	ReviewReplies       []FlowReviewReply
+	// Repairs names the parent kind of each repair child generation;
+	// RepairDecisions are verification repair decisions on the refused
+	// attempt's lane.
+	Repairs         []FlowRepair
+	RepairDecisions []FlowRepairDecision
 	// Partial says an optional journal (flowConsoleOptionalTables) was not
 	// readable with the console's current grants and was skipped.
 	Partial bool
@@ -367,6 +395,12 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 		if readable["external_review_replies"] {
 			r.reviewReplies(&j)
 		}
+	}
+	if readable["execution_repairs"] {
+		r.repairs(&j)
+	}
+	if readable["verification_repair_handoffs"] {
+		r.repairDecisions(&j)
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
@@ -625,6 +659,31 @@ func (r *flowReader) reviewReplies(j *FlowJournal) {
 		}
 		v.FinishedAt, v.ResolveStartedAt = timePtr(finished), timePtr(resolved)
 		j.ReviewReplies = append(j.ReviewReplies, v)
+		return nil
+	})
+}
+
+func (r *flowReader) repairs(j *FlowJournal) {
+	r.query(`SELECT x.child_request_id,CASE WHEN x.parent_verification_id IS NULL THEN 'review' ELSE 'verification' END
+ FROM execution_repairs x WHERE x.created_at>=$1 ORDER BY x.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowRepair
+		if err := rows.Scan(&v.Child, &v.Kind); err != nil {
+			return err
+		}
+		j.Repairs = append(j.Repairs, v)
+		return nil
+	})
+}
+
+func (r *flowReader) repairDecisions(j *FlowJournal) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.verification_id,h.outcome,h.created_at
+ FROM verification_repair_handoffs h JOIN verification_requests v ON v.id=h.verification_id JOIN execution_requests r ON r.id=v.candidate_id
+ WHERE h.created_at>=$1 ORDER BY h.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowRepairDecision
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.VerificationID, &v.Outcome, &v.CreatedAt); err != nil {
+			return err
+		}
+		j.RepairDecisions = append(j.RepairDecisions, v)
 		return nil
 	})
 }

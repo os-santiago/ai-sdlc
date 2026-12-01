@@ -53,8 +53,9 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	}
 	d.intake(j.Intake)
 	d.workItems(j.WorkItems)
-	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls))
+	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
+	d.repairDecisions(j.RepairDecisions)
 	d.verdicts("review", j.Reviews, group(j.ReviewEffects), groupCalls(j.ReviewModelCalls), successors(j.Publications))
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
@@ -428,13 +429,23 @@ func lastEffect(effects []store.FlowEffect) time.Time {
 	return last
 }
 
-func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, tools map[string][]store.FlowToolCall) {
+// repairKinds maps a repair child generation to its parent kind.
+func repairKinds(rows []store.FlowRepair) map[string]string {
+	out := map[string]string{}
+	for _, r := range rows {
+		out[r.Child] = r.Kind
+	}
+	return out
+}
+
+func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, tools map[string][]store.FlowToolCall, repairs map[string]string) {
 	for _, r := range rows {
 		l := d.link(r.FlowLink)
 		key := r.ID
 		d.wait(l, "execution", r.CreatedAt, r.LifecycleAt, r.State == "queued", key)
 		if r.Attempt > 1 {
-			d.emit(l, "execution", "attempt", flowevent.KindRetried, "", r.CreatedAt, 0, 0, attrs("previousAttempt", strconv.Itoa(r.Attempt-1)), key)
+			// A repair child names its parent kind (verification or review).
+			d.emit(l, "execution", "attempt", flowevent.KindRetried, "", r.CreatedAt, 0, 0, attrs("previousAttempt", strconv.Itoa(r.Attempt-1), "repair", repairs[r.ID]), key)
 		}
 		start := r.CreatedAt
 		if r.LifecycleAt != nil {
@@ -473,6 +484,26 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 			d.emit(l, "execution", "lease", flowevent.KindBlocked, "lease-lapsed", *r.ClaimUntil, 0, 0, attrs("phase", r.Phase), key)
 		}
 		d.cleanup(l, "execution", r.Cleanup, r.CleanupAttempts, r.LifecycleUpdated, key)
+	}
+}
+
+// repairDecisions emits each verification repair decision on the refused
+// attempt's verification stage: progressed when forwarded (the child
+// generation follows as the next attempt), failed for a refusal of a
+// repaired candidate (the route ends), and stopped-safely for any other
+// terminal outcome (not authorized, no test report, expired, exhausted,
+// stale).
+func (d *deriver) repairDecisions(rows []store.FlowRepairDecision) {
+	for _, r := range rows {
+		l := d.link(r.FlowLink)
+		kind, diagnostic := flowevent.KindStoppedSafely, r.Outcome
+		switch r.Outcome {
+		case "forwarded":
+			kind, diagnostic = flowevent.KindProgressed, ""
+		case "terminal-rejection":
+			kind = flowevent.KindFailed
+		}
+		d.emit(l, "verification", "repair", kind, diagnostic, r.CreatedAt, 0, 0, attrs("repair", "verification", "status", r.Outcome), r.VerificationID)
 	}
 }
 
