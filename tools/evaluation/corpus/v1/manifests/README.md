@@ -22,27 +22,49 @@ filled template passes the runtime parser and the installer's checks.
 
 Per-run repositories are public, live under `os-santiago`, are named
 `ai-sdlc-eval-<role>-<runid>` and are deleted after the run. Each one starts
-from the `eval-v1` annotated tag, so its `main` is exactly the baseline
-commit (and tree). The kit checks this after the push.
+from the `eval-v1` annotated tag. For `go` and `python`, its `main` is exactly
+the baseline commit, and so has the baseline tree. For `java`, `main` is the
+baseline commit plus one commit that only removes the files listed under
+[Java](#java). The kit checks the pushed `main` against the local head, and
+checks that the copy commit's parent is the baseline. The report records
+`commit` (baseline), `tree` (baseline tree), `head` (the run's `main`) and,
+for `java`, `removed`.
+
+`create` first makes an empty repository marked with the description prefix
+`ai-sdlc evaluation run ` and the topic `ai-sdlc-eval`, and only then pushes.
+It checks that GitHub Actions are enabled on the new repository. If anything
+fails after the repository exists (a push refused for a missing `workflow`
+scope, for example), it deletes the repository through the guarded `delete`.
+If the guard refuses, the error names the repository and the
+`gh repo delete` command to run after reviewing it.
 
 ```bash
 # 1. Create the repository, the ai-sdlc:shadow label and the filled manifest.
 python3 tools/evaluation/eval_repos.py create --role go --run-id 20261201a --work-dir /var/tmp/eval-20261201a
 # 2. Install. Arguments after -- go to ./install.sh; --repository and
-#    --project-manifest come from the manifest. The first pass creates the
-#    merge rule and stops with "Set merge.rulesetID to N"; the kit confirms
-#    that ruleset N is the installer's rule on the repository, writes N into
-#    the manifest and runs the same command again.
+#    --project-manifest come from the manifest (abbreviations of them are
+#    refused too). With --merge, the first pass creates the merge rule and
+#    stops with "Set merge.rulesetID to N"; the kit confirms that ruleset N
+#    is the installer's rule on that repository (name, source and source
+#    type, over every page), writes N into the manifest and runs the same
+#    command again. Without --merge there is no hint and one pass suffices.
 python3 tools/evaluation/eval_repos.py install \
   --manifest /var/tmp/eval-20261201a/ai-sdlc-eval-go-20261201a.project.json -- \
   local --cluster eval-20261201a --environment ai-sdlc-production --profile verification \
   --independent-review --publication --merge --github-auth gh-cli --codex-auth-file PATH
 # 3. Seed the corpus issues into it (create prints this --repository value).
 python3 tools/evaluation/seed.py --repository go=os-santiago/ai-sdlc-eval-go-20261201a
-# 4. After the run, delete it. Only ai-sdlc-eval-<role>-<runid> names are
-#    accepted, and only with --yes.
+# 4. After the run, delete it (see the guard below).
 python3 tools/evaluation/eval_repos.py delete --repository os-santiago/ai-sdlc-eval-go-20261201a --yes
 ```
+
+`delete` runs only with `--yes`, for an `ai-sdlc-eval-<role>-<runid>` name
+under `os-santiago` (or `--owner`). Before deleting, it reads the live
+repository and refuses unless all of the following hold:
+- GitHub reports exactly the requested `full_name`. A renamed repository's
+  old name redirects, and this check catches that;
+- the repository is not a fork;
+- it carries the kit's description prefix and topic.
 
 `create` refuses a repository that already exists, a work directory or
 manifest that already exists, and a baseline that is not an annotated tag on
@@ -55,9 +77,16 @@ for new repositories in the organization.
 
 ## Java
 
+- **The copy is not a fork.** Files that are inert in a fork would start
+  working in the copy. `create` therefore removes them in one commit on the
+  copy's `main` (never on the baseline repository):
+  - `.github/dependabot.yml`, which would start Dependabot version updates;
+  - `.github/workflows/dependabot-automerge.yml`;
+  - `.github/workflows/quarkus-snapshot.yaml`, which runs on a star with
+    `secrets: inherit`.
 - **No external review repair.** Do not pass `--external-review-repair` or
-  `--external-review-actor`; `eval_repos.py install` refuses both for a Java
-  manifest. An external reviewer's comments are not part of the reproducible
+  `--external-review-actor`. `eval_repos.py install` refuses both for a Java
+  manifest, and any abbreviation of them. An external reviewer's comments are not part of the reproducible
   baseline.
 - **Fill the caches through Tekton, not from local backups.** A fresh
   repository has a fresh Maven cache claim, so a backup taken from another

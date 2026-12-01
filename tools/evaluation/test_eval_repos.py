@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,34 +16,68 @@ import project_install  # noqa: E402
 
 COMMIT = 'a' * 40
 TREE = 'b' * 40
+COPY = 'e' * 40
+REPO = 'os-santiago/ai-sdlc-eval-go-r1'
 
 
 def completed(argv, stdout='', returncode=0):
     return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr='')
 
 
+def rule(ruleset_id, name=eval_repos.MERGE_NAME, source=REPO, source_type='Repository'):
+    return {'id': ruleset_id, 'name': name, 'source': source, 'source_type': source_type}
+
+
+def marked(repository=REPO, **changes):
+    live = {'full_name': repository, 'fork': False, 'topics': [eval_repos.TOPIC],
+            'description': eval_repos.DESCRIPTION_MARKER + 'r1 (os-santiago/ai-sdlc-sample at eval-v1); deletable'}
+    live.update(changes)
+    return live
+
+
 class FakeCommands:
     """Records gh and git calls; nothing reaches GitHub or the network."""
 
-    def __init__(self, exists=False, remote_main=COMMIT, tagged=COMMIT, rulesets=None):
+    def __init__(self, exists=False, remote_main=None, tagged=COMMIT, rulesets=None, live=None, actions='true',
+                 fail=None, files=(), parent=COMMIT):
         self.calls = []
         self.exists = exists
         self.remote_main = remote_main
         self.tagged = tagged
         self.rulesets = rulesets if rulesets is not None else []
+        self.live = live
+        self.actions = actions
+        self.fail = fail
+        self.files = files
+        self.head = COMMIT
+        self.parent = parent
 
     def __call__(self, argv, check=True, **kwargs):
         self.calls.append(list(argv))
+        if self.fail and list(argv[:len(self.fail)]) == list(self.fail):
+            raise subprocess.CalledProcessError(1, argv)
         if argv[:3] == ['gh', 'repo', 'view']:
             return completed(argv, returncode=0 if self.exists else 1)
+        if argv[:2] == ['git', 'clone']:
+            for name in self.files:
+                path = Path(argv[-1]) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('x')
+        if argv[:1] == ['git'] and 'commit' in argv:
+            self.head = COPY
         if argv[:1] == ['git'] and 'rev-parse' in argv:
-            return completed(argv, (TREE if argv[-1] == 'HEAD^{tree}' else COMMIT) + '\n')
+            return completed(argv, {'HEAD^{tree}': TREE, 'HEAD^': self.parent}.get(argv[-1], self.head) + '\n')
         if argv[:1] == ['git'] and 'ls-remote' in argv:
             return completed(argv, self.tagged + '\trefs/tags/eval-v1^{}\n' if self.tagged else '')
-        if argv[:2] == ['gh', 'api'] and argv[2].endswith('/commits/main'):
-            return completed(argv, self.remote_main + '\n')
-        if argv[:2] == ['gh', 'api'] and argv[2].endswith('/rulesets'):
-            return completed(argv, json.dumps(self.rulesets))
+        if argv[:2] == ['gh', 'api']:
+            path = next(arg for arg in argv[2:] if arg.startswith('repos/'))
+            if path.endswith('/commits/main'):
+                return completed(argv, (self.remote_main or self.head) + '\n')
+            if path.endswith('/rulesets'):
+                return completed(argv, ''.join(json.dumps(r) + '\n' for r in self.rulesets))
+            if path.endswith('/actions/permissions'):
+                return completed(argv, self.actions + '\n')
+            return completed(argv, json.dumps(self.live if self.live is not None else marked(path[len('repos/'):])))
         return completed(argv)
 
     def find(self, *prefix):
@@ -135,18 +170,27 @@ class CreateTests(unittest.TestCase):
     def test_creates_the_repository_from_the_baseline_tag_and_fills_the_manifest(self):
         fake = FakeCommands()
         report = self.create(fake)
-        repository = 'os-santiago/ai-sdlc-eval-go-r1'
+        repository = REPO
         checkout = str(self.work / 'ai-sdlc-eval-go-r1')
+        git = ['git', '-C', checkout]
         self.assertEqual(fake.find('git', 'clone'), [[
             'git', 'clone', '--quiet', '--branch', 'eval-v1', '--single-branch', '--no-tags',
             'https://github.com/os-santiago/ai-sdlc-sample.git', checkout]])
-        self.assertIn(['git', '-C', checkout, 'checkout', '--quiet', '-B', 'main'], fake.calls)
         created = fake.find('gh', 'repo', 'create')
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0][:10], ['gh', 'repo', 'create', repository, '--public', '--source', checkout,
-                                           '--remote', 'origin', '--push'])
+        self.assertEqual(created, [['gh', 'repo', 'create', repository, '--public', '--description',
+                                    eval_repos.DESCRIPTION_MARKER + 'r1 (os-santiago/ai-sdlc-sample at eval-v1); deletable']])
+        tail = fake.calls[fake.calls.index(created[0]):]
+        self.assertEqual([call[:5] for call in tail[:4]], [
+            ['gh', 'repo', 'create', repository, '--public'],
+            ['gh', 'repo', 'edit', repository, '--add-topic'],
+            git + ['remote', 'add'],
+            git + ['push', '--quiet']])
+        self.assertEqual(tail[1][-1], eval_repos.TOPIC)
+        self.assertEqual(tail[3], git + ['push', '--quiet', 'origin', 'main'])
+        self.assertIn(['gh', 'api', 'repos/%s/actions/permissions' % repository, '--jq', '.enabled'], fake.calls)
         label = fake.find('gh', 'label', 'create')
         self.assertEqual(label[0][:6], ['gh', 'label', 'create', 'ai-sdlc:shadow', '--repo', repository])
+        self.assertEqual([call for call in fake.calls if 'commit' in call or 'rm' in call], [])
         # The existence check and the clone precede every remote write.
         names = [' '.join(call[:3]) for call in fake.calls]
         self.assertLess(names.index('gh repo view'), names.index('git clone --quiet'))
@@ -154,15 +198,39 @@ class CreateTests(unittest.TestCase):
         manifest = json.loads(Path(report['manifest']).read_text())
         self.assertEqual(manifest['repository'], repository)
         self.assertEqual(manifest['merge']['rulesetID'], 1)
-        self.assertEqual((report['commit'], report['tree'], report['seed']),
-                         (COMMIT, TREE, '--repository go=' + repository))
+        self.assertEqual((report['commit'], report['tree'], report['head'], report['seed']),
+                         (COMMIT, TREE, COMMIT, '--repository go=' + repository))
         self.assertNotIn('tektonProject', report)
+        self.assertNotIn('removed', report)
 
-    def test_java_also_writes_its_tekton_catalog(self):
-        report = self.create(FakeCommands(), role='java')
+    def test_java_copy_removes_dependabot_and_secret_inheriting_workflows_in_one_commit(self):
+        files = eval_repos.JAVA_COPY_REMOVALS + ('.github/workflows/ai-sdlc-ci.yml',)
+        fake = FakeCommands(files=files)
+        report = self.create(fake, role='java')
+        checkout = str(self.work / 'ai-sdlc-eval-java-r1')
+        git = ['git', '-C', checkout]
+        self.assertEqual(fake.find(*git, 'rm'), [git + ['rm', '--quiet', '--'] + list(eval_repos.JAVA_COPY_REMOVALS)])
+        commits = [call for call in fake.calls if 'commit' in call]
+        self.assertEqual(len(commits), 1)
+        names = [' '.join(call[:3]) for call in fake.calls]
+        self.assertLess(fake.calls.index(commits[0]), names.index('gh repo create'))
+        self.assertEqual((report['commit'], report['head'], report['removed']),
+                         (COMMIT, COPY, list(eval_repos.JAVA_COPY_REMOVALS)))
         catalog = json.loads(Path(report['tektonProject']).read_text())
         self.assertEqual(catalog['repository'], 'os-santiago/ai-sdlc-eval-java-r1')
         self.assertEqual(report['source'], 'os-santiago/quarkus-super-heroes')
+
+    def test_java_copy_commit_must_sit_directly_on_the_baseline(self):
+        fake = FakeCommands(files=eval_repos.JAVA_COPY_REMOVALS, parent='f' * 40)
+        with self.assertRaisesRegex(ValueError, 'not directly on the baseline'):
+            self.create(fake, role='java')
+        self.assertEqual(fake.find('gh', 'repo', 'create'), [])
+
+    def test_java_copy_without_those_files_makes_no_commit(self):
+        fake = FakeCommands()
+        report = self.create(fake, role='java')
+        self.assertEqual([call for call in fake.calls if 'commit' in call], [])
+        self.assertEqual(report['head'], COMMIT)
 
     def test_refuses_an_existing_repository_before_any_write(self):
         fake = FakeCommands(exists=True)
@@ -177,17 +245,37 @@ class CreateTests(unittest.TestCase):
                 self.create(fake)
             self.assertEqual(fake.find('gh', 'repo', 'create'), [])
 
-    def test_refuses_when_the_new_main_differs_from_the_baseline(self):
-        fake = FakeCommands(remote_main='d' * 40)
-        with self.assertRaisesRegex(ValueError, 'expected the baseline commit'):
+    def test_a_failure_after_creation_deletes_the_repository_through_the_guard(self):
+        for fake, message in ((FakeCommands(remote_main='d' * 40), 'expected ' + COMMIT),
+                              (FakeCommands(actions='false'), 'Actions are not enabled'),
+                              (FakeCommands(fail=['git', '-C', str(self.work / 'ai-sdlc-eval-go-r1'), 'push']), 'push')):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, 'was deleted'):
+                    self.create(fake)
+                self.assertEqual(fake.find('gh', 'label', 'create'), [])
+                self.assertIn(['gh', 'api', 'repos/' + REPO], fake.calls)
+                self.assertEqual(fake.calls[-1], ['gh', 'repo', 'delete', REPO, '--yes'])
+                self.assertEqual(list(self.work.glob('*.json')), [])
+                shutil.rmtree(self.work / 'ai-sdlc-eval-go-r1', ignore_errors=True)
+
+    def test_an_unmarked_half_created_repository_is_left_with_the_delete_command(self):
+        # The topic could not be set, so the guard refuses to delete it.
+        fake = FakeCommands(fail=['gh', 'repo', 'edit'], live=marked(topics=[]))
+        with self.assertRaisesRegex(ValueError, 'NOT deleted.*gh repo delete %s --yes' % REPO):
             self.create(fake)
-        self.assertEqual(fake.find('gh', 'label', 'create'), [])
-        self.assertEqual(list(self.work.glob('*.json')), [])
+        self.assertEqual(fake.find('gh', 'repo', 'delete'), [])
 
     def test_refuses_an_existing_manifest_before_any_command(self):
         (self.work / 'ai-sdlc-eval-go-r1.project.json').write_text('{}')
         fake = FakeCommands()
         with self.assertRaisesRegex(ValueError, 'Manifest already exists'):
+            self.create(fake)
+        self.assertEqual(fake.calls, [])
+
+    def test_refuses_an_existing_checkout_before_any_command(self):
+        (self.work / 'ai-sdlc-eval-go-r1').mkdir()
+        fake = FakeCommands()
+        with self.assertRaisesRegex(ValueError, 'Checkout directory already exists'):
             self.create(fake)
         self.assertEqual(fake.calls, [])
 
@@ -217,14 +305,15 @@ class InstallTests(unittest.TestCase):
     def test_two_passes_write_the_confirmed_ruleset_id_between_them(self):
         hint = 'Installation failed: Set merge.rulesetID to 4242 in the project manifest, then rerun the installation\n'
         runner, calls = self.installer((1, hint), (0, ''))
-        fake = FakeCommands(rulesets=[{'id': 7, 'name': 'reviewed-main'}, {'id': 4242, 'name': eval_repos.MERGE_NAME}])
+        fake = FakeCommands(rulesets=[rule(7, 'reviewed-main')] + [rule(n) for n in range(100, 140)] + [rule(4242)])
         report = self.install(runner, fake)
         self.assertEqual(report, {'repository': self.REPOSITORY, 'passes': 2, 'rulesetID': 4242})
         expected = ['./install.sh', 'local', '--cluster', 'eval-r1', '--repository', self.REPOSITORY,
                     '--project-manifest', str(self.manifest)]
         self.assertEqual(calls, [(expected, 1), (expected, 4242)])
         self.assertEqual(json.loads(self.manifest.read_text())['merge']['rulesetID'], 4242)
-        self.assertEqual(fake.find('gh', 'api'), [['gh', 'api', 'repos/%s/rulesets' % self.REPOSITORY]])
+        self.assertEqual(fake.find('gh', 'api'), [['gh', 'api', '--paginate', 'repos/%s/rulesets' % self.REPOSITORY,
+                                                   '--jq', '.[]']])
 
     def test_hint_matches_the_installer_message(self):
         manifest = json.loads(self.manifest.read_text())
@@ -239,7 +328,8 @@ class InstallTests(unittest.TestCase):
 
     def test_unconfirmed_ruleset_is_never_written(self):
         hint = 'Set merge.rulesetID to 4242 in the project manifest, then rerun\n'
-        for rulesets in ([], [{'id': 4242, 'name': 'reviewed-main'}], [{'id': 99, 'name': eval_repos.MERGE_NAME}]):
+        for rulesets in ([], [rule(4242, 'reviewed-main')], [rule(99)], [rule(4242, source='os-santiago/other')],
+                         [rule(4242, source_type='Organization')]):
             runner, calls = self.installer((1, hint), (0, ''))
             with self.subTest(rulesets=rulesets), self.assertRaisesRegex(ValueError, 'not found'):
                 self.install(runner, FakeCommands(rulesets=rulesets))
@@ -252,7 +342,7 @@ class InstallTests(unittest.TestCase):
                        'Set merge.rulesetID to 1 in the project manifest\n'):
             runner, calls = self.installer((1, stderr), (0, ''))
             # Every named ruleset exists, so only the hint rules can refuse.
-            fake = FakeCommands(rulesets=[{'id': n, 'name': eval_repos.MERGE_NAME} for n in (1, 5, 6)])
+            fake = FakeCommands(rulesets=[rule(n) for n in (1, 5, 6)])
             with self.subTest(stderr=stderr), self.assertRaises(ValueError):
                 self.install(runner, fake)
             self.assertEqual(len(calls), 1)
@@ -260,10 +350,11 @@ class InstallTests(unittest.TestCase):
     def test_second_pass_failure_is_reported(self):
         runner, _ = self.installer((1, 'Set merge.rulesetID to 8 in the project manifest\n'), (1, 'boom\n'))
         with self.assertRaisesRegex(ValueError, 'second pass failed'):
-            self.install(runner, FakeCommands(rulesets=[{'id': 8, 'name': eval_repos.MERGE_NAME}]))
+            self.install(runner, FakeCommands(rulesets=[rule(8)]))
 
     def test_refuses_installer_arguments_owned_by_the_manifest(self):
-        for args in (['--repository', 'x/y'], ['--project-manifest=/tmp/m.json']):
+        for args in (['--repository', 'x/y'], ['--project-manifest=/tmp/m.json'], ['--repo', 'x/y'],
+                     ['--project-man=/tmp/m.json']):
             runner, calls = self.installer((0, ''))
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, 'comes from the manifest'):
                 self.install(runner, args=args)
@@ -272,7 +363,8 @@ class InstallTests(unittest.TestCase):
     def test_java_refuses_external_review_repair(self):
         java = self.manifest.with_name('java.json')
         eval_repos.write_json(java, eval_repos.fill(eval_repos.load_template('java'), 'os-santiago/ai-sdlc-eval-java-r1'))
-        for args in (['--external-review-repair'], ['--external-review-actor=coderabbitai']):
+        for args in (['--external-review-repair'], ['--external-review-actor=coderabbitai'], ['--external-review-rep'],
+                     ['--external-review-a=coderabbitai'], ['--external']):
             runner, calls = self.installer((0, ''))
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, 'no external review repair'):
                 self.install(runner, args=['local'] + args, manifest=java)
@@ -291,22 +383,47 @@ class InstallTests(unittest.TestCase):
 
 
 class DeleteTests(unittest.TestCase):
-    def test_deletes_only_evaluation_repositories_and_only_with_yes(self):
-        fake = FakeCommands()
+    def delete(self, fake, repository=REPO, yes=True, **kwargs):
         with mock.patch.object(eval_repos, 'run', fake):
-            with self.assertRaisesRegex(ValueError, 'needs --yes'):
-                eval_repos.delete('os-santiago/ai-sdlc-eval-go-r1', False)
-            for name in ('os-santiago/ai-sdlc-sample', 'os-santiago/quarkus-super-heroes', 'os-santiago/ai-sdlc'):
-                with self.assertRaisesRegex(ValueError, 'Refusing'):
-                    eval_repos.delete(name, True)
-            self.assertEqual(fake.calls, [])
-            eval_repos.delete('os-santiago/ai-sdlc-eval-go-r1', True)
-        self.assertEqual(fake.calls, [['gh', 'repo', 'delete', 'os-santiago/ai-sdlc-eval-go-r1', '--yes']])
+            return eval_repos.delete(repository, yes, **kwargs)
+
+    def test_deletes_a_marked_evaluation_repository_with_yes(self):
+        fake = FakeCommands()
+        self.delete(fake)
+        self.assertEqual(fake.calls, [['gh', 'api', 'repos/' + REPO], ['gh', 'repo', 'delete', REPO, '--yes']])
+
+    def test_refuses_names_owner_and_missing_yes_before_any_command(self):
+        fake = FakeCommands()
+        with self.assertRaisesRegex(ValueError, 'needs --yes'):
+            self.delete(fake, yes=False)
+        for name in ('os-santiago/ai-sdlc-sample', 'os-santiago/quarkus-super-heroes', 'os-santiago/ai-sdlc',
+                     'os-santiago/ai-sdlc-eval-go-' + 'x' * 33, 'someone/ai-sdlc-eval-go-r1'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Refusing'):
+                self.delete(fake, name)
+        self.assertEqual(fake.calls, [])
+        self.delete(fake, 'someone/ai-sdlc-eval-go-r1', owner='someone')
+        self.assertEqual(fake.calls[-1], ['gh', 'repo', 'delete', 'someone/ai-sdlc-eval-go-r1', '--yes'])
+
+    def test_refuses_a_live_repository_that_is_not_the_kits(self):
+        cases = {
+            'renamed or redirected': marked(full_name='os-santiago/renamed-elsewhere'),
+            'case': marked(full_name='os-santiago/AI-SDLC-eval-go-r1'),
+            'fork': marked(fork=True),
+            'unknown fork': {k: v for k, v in marked().items() if k != 'fork'},
+            'description': marked(description='hand-made repository'),
+            'no description': marked(description=None),
+            'topic': marked(topics=['other']),
+        }
+        for name, live in cases.items():
+            fake = FakeCommands(live=live)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Refusing'):
+                self.delete(fake)
+            self.assertEqual(fake.find('gh', 'repo', 'delete'), [])
 
     def test_cli_delete_without_yes_fails(self):
         fake = FakeCommands()
         with mock.patch.object(eval_repos, 'run', fake), self.assertRaises(ValueError):
-            eval_repos.main(['delete', '--repository', 'os-santiago/ai-sdlc-eval-go-r1'])
+            eval_repos.main(['delete', '--repository', REPO])
         self.assertEqual(fake.calls, [])
 
 

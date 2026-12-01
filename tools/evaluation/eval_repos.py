@@ -5,15 +5,20 @@ Subcommands (standard library plus the gh and git CLIs):
 
   create   Clone a corpus repository at its baseline tag (eval-v1), publish it
            as a new public repository os-santiago/ai-sdlc-eval-<role>-<runid>
-           whose main is exactly the baseline commit, create the intake label
-           and write the filled project manifest (and, for java, the Tekton
-           catalog that fills its Maven cache).
+           whose main is the baseline commit (for java, plus one commit that
+           removes Dependabot and secret-inheriting workflows), mark it with
+           the kit's description and topic, check that Actions are enabled,
+           create the intake label and write the filled project manifest (and,
+           for java, the Tekton catalog that fills its Maven cache). A failure
+           after the repository exists deletes it through the guarded delete.
   install  Run the installer with a filled manifest and complete its two-pass
-           merge-ruleset step: when the first pass stops with "Set
+           merge-ruleset step (the hint appears only with --merge): when the first pass stops with "Set
            merge.rulesetID to N", confirm ruleset N on GitHub, write it into
            the manifest and run the same command again.
-  delete   Delete a per-run repository. Only names matching
-           ai-sdlc-eval-<role>-<runid> are accepted, and only with --yes.
+  delete   Delete a per-run repository, only with --yes, only for an
+           ai-sdlc-eval-<role>-<runid> name under the expected owner that
+           GitHub resolves to exactly that name (no rename redirect), that is
+           not a fork and that carries the kit's description and topic.
 
 See tools/evaluation/corpus/v1/manifests/README.md.
 """
@@ -56,6 +61,17 @@ RULESET_HINT = re.compile(r'Set merge\.rulesetID to (\d+) in the project manifes
 # Java evaluations run without external review repair (#919): an external
 # reviewer's comments are not part of the reproducible baseline.
 JAVA_REFUSED_FLAGS = ('--external-review-repair', '--external-review-actor')
+MANIFEST_FLAGS = ('--repository', '--project-manifest')
+# The kit's marker on every repository it creates; delete requires both.
+DESCRIPTION_MARKER = 'ai-sdlc evaluation run '
+TOPIC = 'ai-sdlc-eval'
+# A Java copy is no longer a fork, so these baseline files would start
+# Dependabot version updates, its auto-merge, and a star-triggered workflow
+# that inherits secrets. The kit removes them in the copy only, in one commit
+# on top of the baseline (never on the baseline repository).
+JAVA_COPY_REMOVALS = ('.github/dependabot.yml', '.github/workflows/dependabot-automerge.yml',
+                      '.github/workflows/quarkus-snapshot.yaml')
+KIT_IDENTITY = ['-c', 'user.name=ai-sdlc evaluation kit', '-c', 'user.email=noreply@ai-sdlc.invalid']
 
 
 def run(argv, check=True, **kwargs):
@@ -133,6 +149,31 @@ def repository_exists(repository):
     return result.returncode == 0
 
 
+def passed_flag(installer_args, flag):
+    """Whether an argument names flag, in full or as an argparse abbreviation.
+
+    The installer's argparse accepts any unique prefix (allow_abbrev), so an
+    exact comparison would let --external-review-rep through. A prefix that
+    also matches another installer option is ambiguous there and fails anyway.
+    """
+    for arg in installer_args:
+        name = arg.split('=', 1)[0]
+        if name.startswith('--') and len(name) > 2 and flag.startswith(name):
+            return True
+    return False
+
+
+def java_copy(git, checkout):
+    """Commit the removal of JAVA_COPY_REMOVALS on the copy's main."""
+    present = [path for path in JAVA_COPY_REMOVALS if (Path(checkout) / path).is_file()]
+    if present:
+        run(git + ['rm', '--quiet', '--'] + present)
+        run(git + KIT_IDENTITY + ['commit', '--quiet', '-m',
+                                  'Disable Dependabot and secret-inheriting workflows in this evaluation copy',
+                                  '-m', 'Removed: ' + ', '.join(present)])
+    return present
+
+
 def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=None):
     repository = repository_name(role, run_id, owner)
     source = SOURCES[role]
@@ -158,21 +199,43 @@ def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=
         raise ValueError('%s of %s is not an annotated tag on the cloned commit' % (baseline, source))
     tree = run(git + ['rev-parse', 'HEAD^{tree}'], capture_output=True).stdout.strip()
     # The clone is detached at the tag: main becomes exactly the baseline
-    # commit, and gh adds its own origin.
+    # commit (plus, for java, one commit removing JAVA_COPY_REMOVALS).
     run(git + ['checkout', '--quiet', '-B', 'main'])
     run(git + ['remote', 'remove', 'origin'])
-    run(['gh', 'repo', 'create', repository, '--public', '--source', str(checkout),
-         '--remote', 'origin', '--push',
-         '--description', 'ai-sdlc evaluation run %s (%s at %s); deletable' % (run_id, source, baseline)])
-    remote = run(['gh', 'api', 'repos/%s/commits/main' % repository, '--jq', '.sha'], capture_output=True).stdout.strip()
-    if remote != commit:
-        raise ValueError('%s main is %s, expected the baseline commit %s' % (repository, remote, commit))
-    run(['gh', 'label', 'create', LABEL, '--repo', repository, '--color', LABEL_COLOR,
-         '--description', LABEL_DESCRIPTION, '--force'], capture_output=True)
+    removed = java_copy(git, checkout) if role == 'java' else []
+    head = run(git + ['rev-parse', 'HEAD'], capture_output=True).stdout.strip()
+    if removed and run(git + ['rev-parse', 'HEAD^'], capture_output=True).stdout.strip() != commit:
+        raise ValueError('The copy commit is not directly on the baseline commit')
+    # Create the empty repository with the kit's marker first, then push, so
+    # a failed push leaves a repository the guarded delete accepts.
+    run(['gh', 'repo', 'create', repository, '--public',
+         '--description', '%s%s (%s at %s); deletable' % (DESCRIPTION_MARKER, run_id, source, baseline)])
+    try:
+        run(['gh', 'repo', 'edit', repository, '--add-topic', TOPIC])
+        run(git + ['remote', 'add', 'origin', 'https://github.com/%s.git' % repository])
+        run(git + ['push', '--quiet', 'origin', 'main'])
+        remote = run(['gh', 'api', 'repos/%s/commits/main' % repository, '--jq', '.sha'], capture_output=True).stdout.strip()
+        if remote != head:
+            raise ValueError('%s main is %s, expected %s' % (repository, remote, head))
+        enabled = run(['gh', 'api', 'repos/%s/actions/permissions' % repository, '--jq', '.enabled'],
+                      capture_output=True).stdout.strip()
+        if enabled != 'true':
+            raise ValueError('GitHub Actions are not enabled on %s, so CI cannot produce the required check' % repository)
+        run(['gh', 'label', 'create', LABEL, '--repo', repository, '--color', LABEL_COLOR,
+             '--description', LABEL_DESCRIPTION, '--force'], capture_output=True)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        try:
+            delete(repository, True, owner)
+        except (ValueError, OSError, subprocess.CalledProcessError) as cleanup:
+            raise ValueError('%s; the half-created repository was NOT deleted (%s): review it, then run '
+                             '"gh repo delete %s --yes"' % (error, cleanup, repository)) from error
+        raise ValueError('%s; the half-created repository %s was deleted' % (error, repository)) from error
     write_json(manifest_path, manifest)
     report = {'repository': repository, 'role': role, 'source': source, 'baseline': baseline,
-              'commit': commit, 'tree': tree, 'label': LABEL, 'manifest': str(manifest_path),
+              'commit': commit, 'tree': tree, 'head': head, 'label': LABEL, 'manifest': str(manifest_path),
               'seed': '--repository %s=%s' % (role, repository)}
+    if removed:
+        report['removed'] = removed
     if catalog is not None:
         catalog_path = manifest_path.with_name(checkout.name + '.tekton-project.json')
         write_json(catalog_path, catalog)
@@ -182,9 +245,12 @@ def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=
 
 def confirm_ruleset(repository, ruleset_id):
     """The installer's hint must name its merge rule on that repository."""
-    listed = run(['gh', 'api', 'repos/%s/rulesets' % repository], capture_output=True).stdout
-    for ruleset in json.loads(listed or '[]'):
-        if ruleset.get('id') == ruleset_id and ruleset.get('name') == MERGE_NAME:
+    listed = run(['gh', 'api', '--paginate', 'repos/%s/rulesets' % repository, '--jq', '.[]'],
+                 capture_output=True).stdout
+    for line in listed.splitlines():
+        ruleset = json.loads(line) if line.strip() else {}
+        if (ruleset.get('id') == ruleset_id and ruleset.get('name') == MERGE_NAME
+                and ruleset.get('source') == repository and ruleset.get('source_type') == 'Repository'):
             return
     raise ValueError('Ruleset %d named %r not found on %s; not writing it' % (ruleset_id, MERGE_NAME, repository))
 
@@ -205,12 +271,12 @@ def install(manifest_path, installer, installer_args, runner=None):
     manifest = json.loads(manifest_path.read_text())
     repository = manifest.get('repository')
     role = evaluation_repository(repository)
-    for flag in ('--repository', '--project-manifest'):
-        if any(arg == flag or arg.startswith(flag + '=') for arg in installer_args):
+    for flag in MANIFEST_FLAGS:
+        if passed_flag(installer_args, flag):
             raise ValueError('%s comes from the manifest; do not pass it' % flag)
     if role == 'java':
         for flag in JAVA_REFUSED_FLAGS:
-            if any(arg == flag or arg.startswith(flag + '=') for arg in installer_args):
+            if passed_flag(installer_args, flag):
                 raise ValueError('Java evaluation runs use no external review repair; drop %s' % flag)
     argv = [str(installer)] + list(installer_args) + ['--repository', repository,
                                                       '--project-manifest', str(manifest_path)]
@@ -232,10 +298,27 @@ def install(manifest_path, installer, installer_args, runner=None):
     return {'repository': repository, 'passes': 2, 'rulesetID': ruleset_id}
 
 
-def delete(repository, yes):
+def delete(repository, yes, owner=OWNER):
+    """Delete a repository this kit created, and nothing else.
+
+    GitHub redirects a renamed repository's old name, so the name alone is not
+    enough: the live repository must report exactly that name, be owned by
+    owner, not be a fork, and carry the kit's description marker and topic.
+    """
     evaluation_repository(repository)
+    if repository.split('/', 1)[0] != owner:
+        raise ValueError('Refusing %s: owner is not %s (pass --owner to override)' % (repository, owner))
     if not yes:
         raise ValueError('Deleting %s needs --yes' % repository)
+    live = json.loads(run(['gh', 'api', 'repos/%s' % repository], capture_output=True).stdout or '{}')
+    if live.get('full_name') != repository:
+        raise ValueError('Refusing %s: GitHub resolves it to %r (renamed or redirected)' % (repository, live.get('full_name')))
+    if live.get('fork') is not False:
+        raise ValueError('Refusing %s: it is a fork or its fork status is unknown' % repository)
+    if (not str(live.get('description') or '').startswith(DESCRIPTION_MARKER)
+            or TOPIC not in (live.get('topics') or [])):
+        raise ValueError('Refusing %s: it lacks the kit marker (description %r and topic %r)'
+                         % (repository, DESCRIPTION_MARKER, TOPIC))
     run(['gh', 'repo', 'delete', repository, '--yes'])
     return {'deleted': repository}
 
@@ -259,6 +342,7 @@ def main(argv=None):
     delete_parser = commands.add_parser('delete', help='Delete a per-run repository')
     delete_parser.add_argument('--repository', required=True, help='owner/ai-sdlc-eval-<role>-<runid>')
     delete_parser.add_argument('--yes', action='store_true', help='Confirm the deletion')
+    delete_parser.add_argument('--owner', default=OWNER, help='Expected owner (default %(default)s)')
     args = parser.parse_args(argv)
     if args.command == 'create':
         report = create(args.role, args.run_id, args.work_dir, args.owner, args.baseline, args.manifest_out)
@@ -266,7 +350,7 @@ def main(argv=None):
         extra = args.installer_args[1:] if args.installer_args[:1] == ['--'] else args.installer_args
         report = install(args.manifest, args.installer, extra)
     else:
-        report = delete(args.repository, args.yes)
+        report = delete(args.repository, args.yes, args.owner)
     print(json.dumps(report, indent=2))
     return 0
 
