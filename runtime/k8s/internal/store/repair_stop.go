@@ -45,6 +45,14 @@ func (db *DB) NextRejectedStop(ctx context.Context) (review, reason, child strin
 // request can be inserted any more: the child's own window ended, or, without
 // a child, the original attempt's request expired (no derivation verifies
 // after it). It is a constant SQL fragment; no input enters it.
+//
+// It reads the database clock, while a derivation also checks the original's
+// expiry on the controller clock; at the expiry boundary the two can disagree
+// (a skew that predates the repair budget). A derivation still needs the
+// database clock too (readRepairAllowance, CheckRepairReservation), and a
+// stop recorded without a child cannot close work while a reserved child
+// exists (closeRejectedWork), so a disagreement delays closure; it never
+// runs two children or closes work under a live one.
 const repairUnreachable = `COALESCE(r.expires_at,(SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=b.work_item_uuid AND o.attempt=1))<=clock_timestamp()`
 
 func RecordRejectedStop(ctx context.Context, tx *sql.Tx, s repair.Stop, raw []byte) error {
