@@ -244,11 +244,15 @@
 
   function renderFlows(d) {
     const list = $('fx-flows');
+    // Keep the flows a reader opened across refreshes.
+    const opened = new Set(Array.from(list.querySelectorAll('details[open]'), (d) => d.dataset.lane));
     list.textContent = '';
     const flows = d.flows.slice(0, FLOW_ROWS);
     $('fx-flows-count').textContent = t('fx.flows.count', { n: flows.length, m: d.yield.flows });
     for (const f of flows) {
       const item = el('details', 'fx-flow', null, list);
+      item.dataset.lane = f.lane;
+      item.open = opened.has(f.lane);
       const sum = el('summary', null, null, item);
       el('span', 'fx-flow-lane', laneName(f.lane, f.issue), sum).title = f.lane;
       const [cls, text] = outcomeChip(f);
@@ -286,9 +290,17 @@
   function load() {
     if (pending) return;
     pending = true;
-    fetch('api/factory', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+    // A failed or unexpected response keeps the last document and says so;
+    // the next valid one clears the notice.
+    fetch('api/factory', { cache: 'no-store' }).then((r) => {
+      if (!r.ok) throw new Error('status ' + r.status);
+      return r.json();
+    }).then((d) => {
+      if (!d || d.version !== 'ai-sdlc.flow-factory/v1') throw new Error('unexpected document');
       pending = false;
-      if (d && d.version === 'ai-sdlc.flow-factory/v1') { doc = d; $('fx-error').hidden = true; render(); }
+      doc = d;
+      $('fx-error').hidden = true;
+      render();
     }).catch(() => { pending = false; $('fx-error').hidden = false; });
   }
 

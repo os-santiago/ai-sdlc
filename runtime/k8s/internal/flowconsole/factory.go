@@ -1,6 +1,7 @@
 package flowconsole
 
 import (
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -385,14 +386,17 @@ func ref(e flowevent.Event) FactoryEvent {
 	return FactoryEvent{ID: e.ID, Time: e.Time, Stage: e.Stage, Step: e.Step, Kind: e.Kind, Diagnostic: e.Diagnostic, Attempt: e.Attempt}
 }
 
-// percentile is nearest-rank on a sorted copy, the UI's quantile.
+// percentile is nearest-rank: the ceil(q*n)-th smallest value.
 func percentile(values []int64, q float64) *int64 {
 	if len(values) == 0 {
 		return nil
 	}
 	v := append([]int64(nil), values...)
 	sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
-	i := int(q * float64(len(v)))
+	i := int(math.Ceil(q*float64(len(v)))) - 1
+	if i < 0 {
+		i = 0
+	}
 	if i > len(v)-1 {
 		i = len(v) - 1
 	}
@@ -510,6 +514,11 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			delivered, stop, trigger = e, nil, nil
 			delete(open, e.WorkItem)
 		case stopKind(e.Kind):
+			if delivered != nil && e.Stage == "admission" {
+				// A refused revision after a delivery (labels excepted
+				// above): the issue was reopened and its new work refused.
+				delivered = nil
+			}
 			delete(open, e.WorkItem)
 			running := false
 			for item := range open {

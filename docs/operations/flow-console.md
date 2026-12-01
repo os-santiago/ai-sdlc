@@ -325,7 +325,8 @@ tooltips and the *Definitions* panel).
     stages plus waiting;
   - *Refused / stopped*: the station's `failed` and `stopped-safely` events.
 
-  Percentiles are nearest-rank, like the timeline's.
+  Percentiles are nearest-rank: p50 and p90 are the ⌈0.5·n⌉-th and
+  ⌈0.9·n⌉-th smallest of n values.
 - **Bottleneck.** The station with the largest share of all queue plus
   processing time in the window (`load-share`, shown with its share and
   total). When no station has any, the station with the largest WIP

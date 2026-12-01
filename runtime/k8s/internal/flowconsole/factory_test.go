@@ -472,7 +472,7 @@ func TestFactoryLotBuckets(t *testing.T) {
 	from := time.Date(2026, 12, 1, 8, 30, 0, 0, time.UTC)
 	d := []FactoryDelivery{{Lane: "a", Time: from.Add(10 * time.Minute), LeadTimeMs: 100}, {Lane: "b", Time: from.Add(2 * time.Hour), LeadTimeMs: 300}}
 	l := lots(d, []int64{100, 300}, FactoryWindow{From: &from, Now: from.Add(3 * time.Hour)})
-	if l.Bucket != "hour" || len(l.Buckets) != 4 || l.Buckets[0].Count != 1 || l.Buckets[2].Count != 1 || l.Count != 2 || *l.LeadP50Ms != 300 || *l.LeadP90Ms != 300 {
+	if l.Bucket != "hour" || len(l.Buckets) != 4 || l.Buckets[0].Count != 1 || l.Buckets[2].Count != 1 || l.Count != 2 || *l.LeadP50Ms != 100 || *l.LeadP90Ms != 300 {
 		t.Fatalf("%+v", l)
 	}
 	if l.Deliveries[0].Lane != "b" {
@@ -489,7 +489,7 @@ func TestFactoryLotBuckets(t *testing.T) {
 	if p := percentile([]int64{5, 1, 4, 2, 3}, 0.5); *p != 3 {
 		t.Fatal("p50", *p)
 	}
-	if p := percentile([]int64{5, 1, 4, 2, 3, 6, 7, 8, 9, 10}, 0.9); *p != 10 {
+	if p := percentile([]int64{5, 1, 4, 2, 3, 6, 7, 8, 9, 10}, 0.9); *p != 9 {
 		t.Fatal("p90", *p)
 	}
 }
@@ -642,5 +642,25 @@ func TestFactoryStaleWaitMarkerIsNotAStart(t *testing.T) {
 	}
 	if p := percentile([]int64{3, 1, 2}, 1); *p != 3 {
 		t.Fatal("p100", *p)
+	}
+	if p := percentile([]int64{3, 1, 2}, 0); *p != 1 {
+		t.Fatal("p0", *p)
+	}
+}
+
+// A reopened issue whose new revision admission refuses is no longer
+// delivered: the refusal decides it. The closure labels right after the
+// merge do not.
+func TestFactoryReopenedIssueRefusedAtAdmission(t *testing.T) {
+	b := newFB(t, 24).admitted().stage(1, "execution", C(), "").delivered(1).
+		add(time.Second, 0, "admission", "issue-closed", flowevent.KindCompleted, "", "decision", "rejected").
+		add(time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "", "generation", "3").
+		add(time.Second, 0, "admission", "decision", flowevent.KindFailed, "rejected", "decision", "rejected", "risk", "critical")
+	f := classifyOne(t, b)
+	if f.Outcome != OutcomeFailed || f.Category != "admission-refused" || f.Cause != "rejected" {
+		t.Fatalf("%+v", f)
+	}
+	if doc := Factory(b.events, Status{}, b.at); doc.Lots.Count != 1 {
+		t.Fatal("the earlier delivery is still a lot", doc.Lots.Count)
 	}
 }
