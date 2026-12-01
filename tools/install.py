@@ -544,9 +544,10 @@ def _main(argv, stack):
     parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
-    parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret')
-    parser.add_argument('--refresh-model-credential', action='store_true')
-    parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document (see docs/operations/model-gateway-adapters.md)')
+    parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret; not required with --model-upstream')
+    parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
+    parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
+    parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
@@ -699,8 +700,11 @@ def _main(argv, stack):
         raise ValueError('Independent review option requires an installation scope')
     if args.profile in ('shadow', 'candidate', 'verification') and args.command not in ('plan', 'local'):
         raise ValueError('--profile shadow/candidate/verification is valid only with plan or local')
-    if (args.codex_auth_file is not None or args.refresh_model_credential) and (args.command != 'local' or args.profile not in ('candidate', 'verification')):
+    if ((args.codex_auth_file is not None or args.refresh_model_credential or args.model_credential_file is not None)
+            and (args.command != 'local' or args.profile not in ('candidate', 'verification'))):
         raise ValueError('Model credentials are only accepted by an explicit local candidate installation')
+    if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
+        raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
     if args.generation_seconds is not None or args.generation_steps is not None:
         if args.command not in ('plan', 'local') or args.profile not in ('candidate', 'verification'):
             raise ValueError('A generation budget requires plan or local with the candidate or verification profile')
@@ -726,7 +730,7 @@ def _main(argv, stack):
         if args.repository.lower() not in [r.lower() for r in (args.tekton_ci_repository or [args.repository])]:
             raise ValueError('Generator tools build with the repository\'s Tekton CI Maven cache: include ' + args.repository
                              + ' in --tekton-ci-repository')
-    if args.refresh_model_credential and args.codex_auth_file is None:
+    if args.refresh_model_credential and args.codex_auth_file is None and args.model_credential_file is None:
         raise ValueError('Model credential refresh requires an explicit authentication file')
     if args.github_auth != 'none' and args.command not in ('plan', 'local', 'credentials'):
         raise ValueError('--github-auth is valid only with plan, local or credentials')
@@ -766,7 +770,8 @@ def _main(argv, stack):
                                                           generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask),
                                                           verification_repair=bool(getattr(args, 'verification_repair', None)))
         if args.model_upstream is not None:
-            candidate_install.apply_model_upstream(execution_values, args.model_upstream)
+            candidate_install.apply_model_upstream(execution_values, args.model_upstream,
+                                                   credential=args.model_credential_file is not None)
         if generation_tools is not None:
             # After the model upstream: its call window and call ledger decide
             # whether the tool budget leaves room for model calls.
@@ -1092,7 +1097,10 @@ def _main(argv, stack):
         import candidate_install
         import offline_runtime
         lock = image_lock(args.images)
-        execution_values["candidate"]["credentialRevision"] = candidate_install.model_credentials(kubectl, cluster_uid, args.codex_auth_file, args.refresh_model_credential)
+        execution_values["candidate"]["credentialRevision"] = candidate_install.model_credentials(
+            kubectl, cluster_uid, args.codex_auth_file, args.refresh_model_credential,
+            model_upstream=execution_values.get('modelGateway') if args.model_upstream is not None else None,
+            upstream_credential_file=args.model_credential_file)
         if args.independent_review:
             candidate_install.review_credentials(kubectl, cluster_uid)
         # Verification and review read source with the installation's

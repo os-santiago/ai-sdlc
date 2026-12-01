@@ -52,25 +52,65 @@ UPSTREAM_KEYS = {'adapter', 'url', 'model', 'cidr', 'port', 'seconds', 'directAn
 UPSTREAM_SECONDS = (30, 570)
 IN_FLIGHT = install.ROOT / 'runtime/k8s/internal/store/configuration_upgrade_in_flight.sql'
 SECRET_NAME = re.compile(r'[a-z0-9]([-a-z0-9]{0,251}[a-z0-9])?\Z')
+# One DNS name of an HTTPS upstream: lowercase LDH labels, at least two, an
+# alphabetic top-level label (so never an IP literal), at most 253 characters.
+FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?\Z')
+PRIVATE = tuple(ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'))
+HTTPS_PORT = 443
+HTTPS_ERROR = ('HTTPS model upstream must name one fully qualified DNS host on port 443, '
+               'with no CIDR or one private address')
+
+
+def https_upstream(parts, value):
+    """The HTTPS form (#918): one fully qualified DNS name on port 443, trusted
+    through cluster DNS and verified by TLS against the gateway's system trust
+    store. Egress uses the chart's existing public TCP 443 rule (cidr empty)
+    or, for a name that resolves to a private address, exactly that one
+    address on 443."""
+    host = parts.hostname or ''
+    if (not FQDN.fullmatch(host) or parts.netloc not in (host, host + ':443')
+            or type(value['port']) is not int or value['port'] != HTTPS_PORT):
+        raise ValueError(HTTPS_ERROR)
+    if value['cidr'] == '':
+        return
+    try:
+        network = ipaddress.ip_network(value['cidr'], strict=True)
+    except ValueError:
+        raise ValueError(HTTPS_ERROR) from None
+    if network.num_addresses != 1 or not any(network.version == n.version and network.subnet_of(n) for n in PRIVATE):
+        raise ValueError(HTTPS_ERROR)
 
 
 def validate_upstream(value):
-    """The reviewed model-as-a-service document: one OpenAI-compatible private
-    endpoint whose URL, egress CIDR and port agree, with bounded windows and an
-    optional Secret holding the service's bearer token."""
+    """The reviewed model-as-a-service document: one OpenAI-compatible
+    endpoint with bounded windows and an optional Secret holding the service's
+    bearer token. The endpoint is either plain HTTP to a literal private
+    address whose URL, egress CIDR and port agree, or HTTPS to one fully
+    qualified DNS name on port 443 (https_upstream). Plain HTTP to a DNS name
+    is refused: nothing would authenticate the host DNS answers with."""
     if not isinstance(value, dict) or set(value) != UPSTREAM_KEYS or value['adapter'] != 'openai':
         raise ValueError('Exact reviewed model upstream document required')
+    if not isinstance(value['url'], str) or not isinstance(value['cidr'], str) or len(value['url']) > 512:
+        raise ValueError('Model upstream URL and CIDR must be bounded strings')
     parts = urlsplit(value['url'])
-    if (parts.scheme != 'http' or parts.path != '/v1/chat/completions' or parts.query or parts.fragment
-            or parts.username or parts.password or parts.port != value['port']):
-        raise ValueError('Model upstream URL must be a fixed private HTTP completions endpoint')
-    try:
-        host = ipaddress.ip_address(parts.hostname)
-        network = ipaddress.ip_network(value['cidr'], strict=True)
-    except (TypeError, ValueError):
-        raise ValueError('Literal model upstream address and CIDR required') from None
-    private = [ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')]
-    if (host not in network or network.num_addresses != 1 or not any(host in n for n in private)
+    if parts.scheme == 'https':
+        # The literal lowercase prefix: the chart selects the egress by it.
+        if (not value['url'].startswith('https://') or parts.path != '/v1/chat/completions' or parts.query
+                or parts.fragment or parts.username or parts.password or '?' in value['url'] or '#' in value['url']):
+            raise ValueError('Model upstream URL must be a fixed HTTPS completions endpoint')
+        https_upstream(parts, value)
+        host = network = None
+    else:
+        if (parts.scheme != 'http' or parts.path != '/v1/chat/completions' or parts.query or parts.fragment
+                or parts.username or parts.password or parts.port != value['port']):
+            raise ValueError('Model upstream URL must be a fixed private HTTP completions endpoint')
+        try:
+            host = ipaddress.ip_address(parts.hostname)
+            network = ipaddress.ip_network(value['cidr'], strict=True)
+        except (TypeError, ValueError):
+            raise ValueError('Literal model upstream address and CIDR required (plain HTTP never names a DNS host; '
+                             'use https)') from None
+    if ((host is not None and (host not in network or network.num_addresses != 1 or not any(host in n for n in PRIVATE)))
             or type(value['port']) is not int or not 1 <= value['port'] <= 65535
             or type(value['seconds']) is not int or not UPSTREAM_SECONDS[0] <= value['seconds'] <= UPSTREAM_SECONDS[1]
             or type(value['directAnswers']) is not bool
@@ -80,7 +120,7 @@ def validate_upstream(value):
             or not isinstance(value['model'], str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', value['model'])
             or not isinstance(value['credentialSecret'], str)
             or (value['credentialSecret'] and not SECRET_NAME.fullmatch(value['credentialSecret']))):
-        raise ValueError('Model upstream must be one private host with bounded settings')
+        raise ValueError('Model upstream must be one reviewed host with bounded settings')
     return copy.deepcopy(value)
 
 

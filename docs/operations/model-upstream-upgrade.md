@@ -20,7 +20,8 @@ Supply a separately reviewed upstream document:
 ```
 
 The URL must be plain HTTP to one literal RFC 1918/ULA host whose `/32` (or `/128`)
-CIDR and port match the egress rule. `seconds` (30-570) is the per-call ceiling
+CIDR and port match the egress rule, or HTTPS to one fully qualified DNS name on
+port 443 (see [HTTPS model services](model-gateway-adapters.md#https-model-services)). `seconds` (30-570) is the per-call ceiling
 the gateways' startup benchmark must meet (see `model-gateway-adapters.md`).
 `callSeconds` (at least `seconds + 20`, at most 600 and the executor profile's
 `maxSeconds`) becomes the executor profile's per-call window, and

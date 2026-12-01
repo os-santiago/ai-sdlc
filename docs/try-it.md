@@ -21,7 +21,7 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
    ./install.sh local --cluster my-eval --repository OWNER/REPO \
      --environment ai-sdlc-production --profile verification \
      --independent-review --publication --merge --review-repair \
-     --github-auth gh-cli --codex-auth-file ~/.codex/auth.json \
+     --github-auth gh-cli \
      --model-upstream upstream.json --project-manifest manifest.json \
      --images /tmp/ai-sdlc-images/images.lock.json --flow-console
    ```

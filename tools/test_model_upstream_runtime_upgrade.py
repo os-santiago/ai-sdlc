@@ -31,6 +31,61 @@ class UpstreamDocument(unittest.TestCase):
                 upgrade.validate_upstream(dict(GOOD, **change))
 
 
+HTTPS = dict(GOOD, url='https://models.example.com/v1/chat/completions', cidr='', port=443, directAnswers=False)
+
+
+class HttpsUpstreamDocument(unittest.TestCase):
+    """#918: HTTPS to one fully qualified DNS name on port 443."""
+    def test_a_dns_name_on_443_is_accepted_with_public_or_one_private_address(self):
+        for change in ({}, {'url': 'https://models.example.com:443/v1/chat/completions'},
+                       {'cidr': '10.89.0.1/32'}, {'cidr': '192.168.1.9/32'}, {'cidr': 'fd00::5/128'},
+                       {'url': 'https://api.openai-compatible.example.co.uk/v1/chat/completions'},
+                       {'credentialSecret': 'ai-sdlc-model-upstream-credential'}):
+            with self.subTest(change=change):
+                document = dict(HTTPS, **change)
+                self.assertEqual(upgrade.validate_upstream(document), document)
+        # The gateway values carry the document unchanged (no CIDR invented).
+        self.assertEqual(upgrade.gateway_values(HTTPS)['upstream']['cidr'], '')
+
+    def test_https_refuses_other_ports_hosts_and_url_parts(self):
+        long_label = 'a' * 64
+        for change in ({'port': 8443}, {'url': 'https://models.example.com:8443/v1/chat/completions', 'port': 8443},
+                       {'url': 'https://models.example.com:8443/v1/chat/completions'},
+                       {'url': 'https://models.example.com:444/v1/chat/completions'},
+                       {'port': True}, {'port': 443.0},
+                       {'url': 'https://10.89.0.1/v1/chat/completions'}, {'url': 'https://[fd00::5]/v1/chat/completions'},
+                       {'url': 'https://localhost/v1/chat/completions'}, {'url': 'https://Models.Example.com/v1/chat/completions'},
+                       {'url': 'https://models.example.com./v1/chat/completions'},
+                       {'url': 'https://models.example.123/v1/chat/completions'},
+                       {'url': 'https://models_x.example.com/v1/chat/completions'},
+                       {'url': 'https://-models.example.com/v1/chat/completions'},
+                       {'url': 'https://' + long_label + '.example.com/v1/chat/completions'},
+                       {'url': 'https://' + 'a.' * 126 + 'com/v1/chat/completions'},
+                       {'url': 'https://user:pass@models.example.com/v1/chat/completions'},
+                       {'url': 'https://user@models.example.com/v1/chat/completions'},
+                       {'url': 'https://@models.example.com/v1/chat/completions'},
+                       {'url': 'https://models.example.com/v1/chat/completions?key=x'},
+                       {'url': 'https://models.example.com/v1/chat/completions?'},
+                       {'url': 'https://models.example.com/v1/chat/completions#x'},
+                       {'url': 'https://models.example.com/v1'}, {'url': 'https://models.example.com/v1/chat/completions/'},
+                       {'url': 'https:///v1/chat/completions'}, {'url': 'HTTPS://models.example.com/v1/chat/completions'},
+                       {'url': None}, {'url': 'https://models.example.com/v1/chat/completions' + '/x' * 300},
+                       {'cidr': '8.8.8.8/32'}, {'cidr': '10.89.0.0/24'}, {'cidr': '10.89.0.1/24'}, {'cidr': '100.64.0.1/32'},
+                       {'cidr': '127.0.0.1/32'}, {'cidr': '2001:db8::1/128'}, {'cidr': 'models.example.com'}, {'cidr': None},
+                       {'seconds': 571}, {'credentialSecret': 'Bad_Name'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                upgrade.validate_upstream(dict(HTTPS, **change))
+
+    def test_plain_http_to_a_dns_name_is_refused(self):
+        for url, port in (('http://models.example.com:443/v1/chat/completions', 443),
+                          ('http://models.example.com:8080/v1/chat/completions', 8080)):
+            for cidr in ('', '10.89.0.1/32'):
+                with self.subTest(url=url, cidr=cidr), self.assertRaisesRegex(ValueError, 'use https'):
+                    upgrade.validate_upstream(dict(GOOD, url=url, cidr=cidr, port=port))
+        with self.assertRaises(ValueError):
+            upgrade.validate_upstream(dict(GOOD, url='http://models.example.com/v1/chat/completions', cidr='', port=80))
+
+
 class ServiceCredential(unittest.TestCase):
     def test_optional_bearer_secret_is_validated_without_reading_its_value(self):
         maas = dict(GOOD, credentialSecret='ai-sdlc-local-maas', directAnswers=False)

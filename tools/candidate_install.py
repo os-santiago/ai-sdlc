@@ -383,13 +383,86 @@ def desired_values(root, image_lock_path, lock, verification=False, review=False
     return result
 
 
-def model_credentials(kubectl, cluster_uid, auth_file, refresh=False, installer=None):
+# The installer-owned Secret holding an OpenAI-compatible model service's
+# bearer credential (--model-credential-file, #918). The gateway reads the
+# same bounds (runtime/k8s/tools/model_adapters.py read_credential).
+UPSTREAM_CREDENTIAL_SECRET = 'ai-sdlc-model-upstream-credential'
+MAX_UPSTREAM_CREDENTIAL_BYTES = 4096
+
+
+def read_upstream_credential(path):
+    """One printable ASCII token without whitespace, at most 4 KiB (one
+    trailing line break is tolerated). Errors never contain the value."""
+    invalid = ValueError('Invalid model service credential file: one printable ASCII token of at most 4096 bytes required')
+    try:
+        with Path(path).open('rb') as stream:
+            raw = stream.read(MAX_UPSTREAM_CREDENTIAL_BYTES + 3)
+    except OSError:
+        raise ValueError('Model service credential file is not readable') from None
+    if raw.endswith(b'\r\n'):
+        raw = raw[:-2]
+    elif raw.endswith(b'\n'):
+        raw = raw[:-1]
+    if not 0 < len(raw) <= MAX_UPSTREAM_CREDENTIAL_BYTES or any(not 0x21 <= byte <= 0x7e for byte in raw):
+        raise invalid
+    return raw.decode('ascii')
+
+
+def upstream_credential(kubectl, cluster_uid, path, refresh, owned_secret, create_owned_secret, run):
+    """Create (or, on explicit refresh, replace) the owned model service
+    credential Secret and return its public resource version. Without a file
+    the Secret must already exist. The value is never printed or logged."""
+    import hmac
+    import subprocess
+    current = owned_secret(kubectl, UPSTREAM_CREDENTIAL_SECRET, cluster_uid)
+    if current is not None and set(current) != {'credential'}:
+        raise ValueError('Unexpected model service credential Secret shape')
+    if path is not None:
+        value = read_upstream_credential(path)
+        if current is None:
+            create_owned_secret(kubectl, UPSTREAM_CREDENTIAL_SECRET, {'credential': value}, cluster_uid)
+        elif not hmac.compare_digest(current['credential'].encode(), value.encode()):
+            if not refresh:
+                raise ValueError('The model service credential differs from the installed one; '
+                                 'add --refresh-model-credential to replace it')
+            run(kubectl + ['patch', 'secret', UPSTREAM_CREDENTIAL_SECRET, '-n', 'ai-sdlc-runtime', '--type=merge',
+                           '--patch-file=/dev/stdin'],
+                input=json.dumps({'stringData': {'credential': value}}), stdout=subprocess.DEVNULL)
+    elif current is None:
+        raise ValueError('The model upstream names ' + UPSTREAM_CREDENTIAL_SECRET
+                         + ': add --model-credential-file or create it with a previous installation')
+    return resource_version(kubectl, UPSTREAM_CREDENTIAL_SECRET, run)
+
+
+def resource_version(kubectl, name, run):
+    resource = json.loads(run(kubectl + ['get', 'secret', name, '-n', 'ai-sdlc-runtime', '-o', 'json'],
+                              capture_output=True).stdout)
+    revision = resource.get('metadata', {}).get('resourceVersion', '')
+    if not re.fullmatch(r'[0-9]{1,64}', revision):
+        raise ValueError('Invalid model credential resource version')
+    return revision
+
+
+def model_credentials(kubectl, cluster_uid, auth_file, refresh=False, installer=None, model_upstream=None,
+                      upstream_credential_file=None):
+    """The model credentials of a candidate installation; returns the public
+    revision that restarts the gateways on an explicit refresh.
+
+    model_upstream is the selected modelGateway values (None for the bundled
+    Codex CLI). With it the Codex authentication document is optional: it is
+    imported only when given, or kept when an earlier installation created
+    it. A credentialSecret is the installer-owned bearer Secret
+    (upstream_credential); its revision then selects the rollout."""
     # Imported here so the pure desired-state function has no installer effects.
     from install import owned_secret, create_owned_secret, run
     if installer is not None:
         owned_secret, create_owned_secret, run = installer.owned_secret, installer.create_owned_secret, installer.run
+    upstream_secret = (model_upstream or {}).get('upstream', {}).get('credentialSecret', '')
+    if upstream_credential_file is not None and upstream_secret != UPSTREAM_CREDENTIAL_SECRET:
+        raise ValueError('--model-credential-file requires --model-upstream')
     current = owned_secret(kubectl, 'ai-sdlc-codex-auth', cluster_uid)
-    if current is None or refresh:
+    codex = model_upstream is None or auth_file is not None or current is not None
+    if codex and (current is None or refresh and (auth_file is not None or model_upstream is None)):
         if auth_file is None:
             raise ValueError('Candidate installation needs --codex-auth-file or an existing owned model Secret')
         with Path(auth_file).open('rb') as stream:
@@ -403,7 +476,7 @@ def model_credentials(kubectl, cluster_uid, auth_file, refresh=False, installer=
             import subprocess
             run(kubectl + ['patch', 'secret', 'ai-sdlc-codex-auth', '-n', 'ai-sdlc-runtime', '--type=merge', '--patch-file=/dev/stdin'],
                 input=json.dumps({'stringData': {'auth.json': raw.decode()}}), stdout=subprocess.DEVNULL)
-    elif set(current) != {'auth.json'}:
+    elif codex and set(current) != {'auth.json'}:
         raise ValueError('Unexpected model authentication Secret shape')
     client = owned_secret(kubectl, 'ai-sdlc-model-client', cluster_uid)
     if client is None:
@@ -413,11 +486,14 @@ def model_credentials(kubectl, cluster_uid, auth_file, refresh=False, installer=
 
     # The public resource version changes the Pod template on explicit refresh.
     # A new Pod gets a new emptyDir, while CLI refreshes survive container restarts.
-    resource = json.loads(run(kubectl + ["get", "secret", "ai-sdlc-codex-auth", "-n", "ai-sdlc-runtime", "-o", "json"], capture_output=True).stdout)
-    revision = resource.get("metadata", {}).get("resourceVersion", "")
-    if not re.fullmatch(r"[0-9]{1,64}", revision):
-        raise ValueError("Invalid model credential resource version")
-    return revision
+    if upstream_secret:
+        if upstream_secret != UPSTREAM_CREDENTIAL_SECRET:
+            raise ValueError('An installation-time model service credential must be ' + UPSTREAM_CREDENTIAL_SECRET)
+        return upstream_credential(kubectl, cluster_uid, upstream_credential_file, refresh, owned_secret,
+                                   create_owned_secret, run)
+    if not codex:
+        return ''
+    return resource_version(kubectl, 'ai-sdlc-codex-auth', run)
 
 
 def api_cidrs(kubectl):
@@ -495,11 +571,15 @@ def apply_source_credential(values, kubectl, cluster_uid, repository, installer=
     return values
 
 
-def apply_model_upstream(values, path):
+def apply_model_upstream(values, path, credential=False):
     """Select a reviewed OpenAI-compatible model service at installation: the
-    gateways use the openai adapter against one private endpoint, and the
-    executor and reviewer profiles take its per-call windows. The document is
-    validated exactly like the model-upstream runtime upgrade's."""
+    gateways use the openai adapter against one endpoint (plain HTTP to a
+    private address, or HTTPS to a DNS name), and the executor and reviewer
+    profiles take its per-call windows. The document is validated exactly
+    like the model-upstream runtime upgrade's. credential (an explicit
+    --model-credential-file) wires the installer-owned bearer Secret; a
+    document may also name that Secret to keep the one an earlier
+    installation created. Any other Secret name is refused."""
     import model_upstream_runtime_upgrade as upstreams
     with Path(path).open('rb') as source:
         raw = source.read(4097)
@@ -517,8 +597,11 @@ def apply_model_upstream(values, path):
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError('Invalid model upstream JSON') from exc
     upstream = upstreams.validate_upstream(document)
-    if upstream['credentialSecret']:
-        raise ValueError('An installation-time model service credential is not supported yet; use the client allowlist')
+    if upstream['credentialSecret'] not in ('', UPSTREAM_CREDENTIAL_SECRET):
+        raise ValueError('An installation-time model service credential is the installer-owned '
+                         + UPSTREAM_CREDENTIAL_SECRET + ' Secret: use --model-credential-file')
+    if credential:
+        upstream['credentialSecret'] = UPSTREAM_CREDENTIAL_SECRET
     config = json.loads(values['candidate']['configJSON'])
     if upstream['callSeconds'] > config['profile']['maxSeconds']:
         raise ValueError('Model call window exceeds the executor profile')

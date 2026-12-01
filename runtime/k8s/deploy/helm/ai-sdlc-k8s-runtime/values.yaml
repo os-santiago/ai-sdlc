@@ -332,6 +332,8 @@ release:
 # gateways. The worker/verifier contract never changes; only the adapter does.
 # Upstream adapters use one fixed endpoint: plain HTTP is accepted only for a
 # literal RFC 1918/ULA address, and egress is opened only to that CIDR and port.
+# An https:// URL with an empty cidr uses the existing public TCP 443 egress
+# rule; with a cidr, egress is opened to that CIDR and port as well.
 # They benchmark the model at startup and stay unready until it passes.
 modelGateway:
   # agent-cli: a local agent CLI as the completion model (Codex CLI wrapper).
@@ -341,6 +343,7 @@ modelGateway:
   upstream:
     url: ""
     model: ""
+    # Required for plain HTTP; optional for an https:// URL (see above).
     cidr: ""
     port: 8080
     # Installation ceiling for one upstream call; the startup benchmark derives
