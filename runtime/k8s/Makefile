@@ -30,7 +30,13 @@ helm-lint:
 # in (components/worker/Containerfile ARG; default = the pinned ref that
 # mirrors the contract `engine.pin` runtime default, issues #117/#356).
 # Feed it the resolved contract pin: `make containers SCC_ENGINE_PIN=<sha-or-tag>`.
+# The model mailbox's tool-surface check mirrors only the default revision
+# (docs/architecture/tekton-task-integration.md), so another pin warns.
+SCC_REVIEWED_PIN := $(shell sed -n 's/^ARG SCC_ENGINE_PIN=//p' components/worker/Containerfile)
 containers:
+	@if [ -n "$(SCC_ENGINE_PIN)" ] && [ "$(SCC_ENGINE_PIN)" != "$(SCC_REVIEWED_PIN)" ]; then \
+		echo "warning: SCC_ENGINE_PIN=$(SCC_ENGINE_PIN) is not the reviewed $(SCC_REVIEWED_PIN): the mailbox tool-surface check mirrors only the reviewed revision" >&2; \
+	fi
 	@for component in $(COMPONENTS); do \
 		podman build -f components/$$component/Containerfile \
 			$(SCC_ENGINE_PIN:%=--build-arg SCC_ENGINE_PIN=%) \
