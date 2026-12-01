@@ -427,6 +427,34 @@ only. The tool surface is therefore decided at the mailbox:
   (`assistant_message`), so SCC never receives it. No gateway setting is
   needed for this, unlike the review gateway's fixed allowlist: the generator
   gateway serves both surfaces and generations without tools.
+- The mailbox is a second layer (issue #883), mirroring the broker's review
+  response policy and following how the pinned SCC reads an answer. With a
+  surface, a 200 answer is refused before SCC reads it (502
+  `withheld_tool_proposal`, retryable like every other mailbox failure;
+  after the keepalive commit the body is cut off instead) when any
+  `choices[].message` or `delta`:
+  - has a `tool_calls` entry or a legacy `function_call` naming a tool the
+    surface withholds, in its `function` object or at its top level (SCC
+    reads the top level when `function` is not an object);
+  - has `content` that is neither a string nor null: SCC turns typed parts
+    such as `{"type":"tool_use","name":...}` into tool calls;
+  - has string `content` that SCC's own markup gate matches (its
+    `ACTION_MARKUP_RE`: `<tool_call>`, `<invoke>`, `<function_calls>`,
+    `<function_call>`, `<function=`/`<function name=`, and Harmony
+    `<|channel|>`), from which SCC recovers tool calls. Such an answer is
+    refused whatever tool it names, since the mailbox does not reimplement
+    SCC's recovery parser.
+
+  It fails closed: an answer it cannot read (not one JSON object, a duplicate
+  key at any level it reads, a `tool_calls` that is not an array, a call
+  without a name, members of the wrong type) is refused. An answer without
+  `choices`, and every non-200 answer, is delivered as is, since SCC runs no
+  tool from it. Without a surface nothing is checked and every answer is
+  delivered byte for byte (`TestServerDeliversEveryAnswerWithoutASurface`).
+  The guarantee holds for the SCC revision the worker pins
+  (`SCC_ENGINE_PIN` in its Containerfile); a new SCC
+  revision that reads tool calls from another place must be mirrored here.
+  The model's output, tool names included, is never logged.
 - Without a toolchain SCC also denies every command
   (`permissions.denyCommands: ["*"]`), and SCC's `autoApprove` lists the
   same tools as the surface, for clarity only.
@@ -455,6 +483,15 @@ in every generation) would then run it. Every generation therefore:
   so SCC does not turn them into sandbox mount masks);
 - has the CI tools server diff with the same pinned Git directory
   (`generatortools.GitCandidate`).
+
+**Rule: no privileged Git after SCC.** On the `ci-shell` surface `run_shell`
+runs inside the sandbox with write access to the workspace, and can write the
+generation's real Git directory, its `config` included. No process with more
+privilege than the sandbox may therefore run Git on the workspace or that Git
+directory after SCC has started unless it uses a fresh Git directory that
+does not read that configuration. Overriding single keys, as
+`executor.GitEnvironment` does for hooks, fsmonitor and ssh, does not cover a
+clean filter or another program the generator could configure there.
 
 With tools on, the `git` tool is also withheld by the surface. A test plants
 an fsmonitor configuration and shows it runs without the pin and not with it;

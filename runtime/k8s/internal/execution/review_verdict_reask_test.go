@@ -169,8 +169,8 @@ func (h *reaskHarness) reserved(t *testing.T) (calls, bytes int) {
 // binds both digests. Without the setting the same answer stops the review.
 // A re-ask yields an approval only after an unambiguous approval.
 func TestReviewVerdictReask(t *testing.T) {
-	// Two verdict markers: refused by the format only, clearly approving.
-	const approving = "Checked the service.\nVerdict: fine\nVERDICT: approve"
+	// A fenced verdict: refused by the format only, clearly approving.
+	const approving = "Checked the service.\n```\nVERDICT: approve\n```"
 	for _, tc := range []struct {
 		name    string
 		reask   bool

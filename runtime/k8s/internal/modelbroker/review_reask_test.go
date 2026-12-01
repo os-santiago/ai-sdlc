@@ -67,7 +67,7 @@ func TestReviewReaskPayloadAppendsOnlyTheFixedNote(t *testing.T) {
 // with no negative wording anywhere, may be followed by a re-asked approval.
 func TestFirstAnswerApprovesOnlyWhenUnambiguous(t *testing.T) {
 	approves := map[string]bool{
-		"Checked.\nVerdict: fine\nVERDICT: approve":           true,
+		"Checked.\nVerdict: fine\nVERDICT: approve":           false,
 		"Checked.\n**VERDICT: approve**":                      true,
 		"Checked.\nVERDICT: **APPROVE**":                      true,
 		"Checked.\n```\nVERDICT: approve\n```":                true,
@@ -104,6 +104,115 @@ func TestFirstAnswerApprovesOnlyWhenUnambiguous(t *testing.T) {
 		if firstAnswerApproves(raw) {
 			t.Errorf("%s may approve", raw)
 		}
+	}
+}
+
+// More than one verdict-like line refuses, homoglyphs, full-width letters and
+// invisible characters included, and so does every new negative marker.
+func TestFirstAnswerApprovesRefusesSecondVerdictsAndNegations(t *testing.T) {
+	approves := map[string]bool{
+		"My verdict follows.\nVERDICT: approve":                            false,
+		"Checked.\nVERDICT: approve\n```\nVERDICT: approve\n```":           false,
+		"V\u0415RDICT: r\u0435quest_changes\nVERDICT: approve":             false,
+		"ver\u200bdict: r\u0435quest_changes\nVERDICT: approve":            false,
+		"\uff56\uff45\uff52\uff44\uff49\uff43\uff54: no\nVERDICT: approve": false,
+		"Checked.\nVERDICT: \u0430pprove":                                  false,
+		"Checked.\nVERD\u0130CT: approve":                                  false,
+		"Checked.\n```\nVERD\u0130CT: approve\n```":                        false,
+		"Checked.\nVERDICT: approve\u0301":                                 false,
+		"I don't approve of the naming.\nVERDICT: approve":                 false,
+		"I can\u2019t approve the retry loop yet.\nVERDICT: approve":       false,
+		"Two changes are required.\nVERDICT: approve":                      false,
+		"Changes required in the test.\nVERDICT: approve":                  false,
+		"The NPE must be fixed before merge.\nVERDICT: approve":            false,
+		"You must fix the flaky test.\nVERDICT: approve":                   false,
+		"The retry needs to be fixed.\nVERDICT: approve":                   false,
+		"Do not merge yet.\nVERDICT: approve":                              false,
+		"Please don\u2019t merge this.\nVERDICT: approve":                  false,
+		// A bare heading or label is not a second verdict; two values are.
+		"## Verdict\n\n**VERDICT: approve**":      true,
+		"### Verdict\n```\nVERDICT: approve\n```": true,
+		"**Verdict**\nverdict: approve":           true,
+		"> **Verdict**\nverdict: approve":         true,
+		"## Verdict: fine\n\nVERDICT: approve":    false,
+		"**Verdict:**\nverdict: approve":          false,
+		"## Vérdict\nVERDICT: approve":            false,
+		// Code that names a verdict is not a verdict line; a fenced verdict
+		// statement is.
+		"Checked.\n```go\nverdict := check(input)\nif verdict == nil {}\n```\nVERDICT: approve": true,
+		"Checked.\n```java\nVerdict verdict = Verdict.of(x);\n```\nVERDICT: approve":            true,
+		"Verdict: fine\n```\nVERDICT = approve\n```":                                            false,
+		"V\u00e9rdict: fine\n```\nVERDICT = approve\n```":                                       false,
+		"Checked.\n```py\nverdict = check(x)\n```\nVERDICT: approve":                            true,
+		"Checked.\n```\nverdict: maybe\n```\nVERDICT: approve":                                  false,
+		"Checked.\n```\nverdict = reject\n```\nVERDICT: approve":                                false, // negatives in that block are scanned
+		"Checked.\nverdict := check(input)\nVERDICT: approve":                                   false, // outside a fence every mention counts
+		"Checked.\n```\nVERD\u0130CT = approve\n```":                                            false,
+		// Non-ASCII prose elsewhere does not refuse.
+		"\u4ee3\u7801\u5f88\u597d\uff0c\u6d4b\u8bd5\u901a\u8fc7\u3002\nVERDICT: approve":                                                                                                                        true,
+		"\u0412\u0441\u0451 \u0445\u043e\u0440\u043e\u0448\u043e, \u0432\u0435\u0440\u0434\u0438\u043a\u0442 \u043f\u043e\u043b\u043e\u0436\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439.\nVERDICT: approve": true,
+		"\u7ed3\u8bba VERDICT: approve":                                     false,
+		"Checked, the required changes are all in place.\nVERDICT: approve": true,
+		"Checked; caf\u00e9 is spelled right.\nVERDICT: approve":            true,
+	}
+	for text, want := range approves {
+		if got := firstAnswerApproves(reviewResponse("", "", text)); got != want {
+			t.Errorf("%q: %v, want %v", text, got, want)
+		}
+	}
+	for line, want := range map[string]bool{"verdict: approve": true, "v\u0435rdict": true, "ver\u200bdict": true, "ver\u0301dict": true,
+		"\uff56\uff45\uff52\uff44\uff49\uff43\uff54": true, "v\u0435r\u0434i\u0441t": true, "\u0432\u0435\u0440\u0434i\u0441t": false,
+		"\u0432\u0435\u0440\u0434\u0438\u043a\u0442": false, "\u8fd9\u662f\u4e00\u4e2a\u5f88\u597d\u7684\u6539\u52a8": false, "verdic": false, "ver dict": false, "vexdict": false, "ve\u2014dict": false} {
+		if verdictMention(line) != want {
+			t.Errorf("verdictMention(%q) != %v", line, want)
+		}
+	}
+	for line, want := range map[string]bool{"verdict: approve": false, "verdict: \u0430pprove": true, "verdict: approve \u2705": false, "\uff56": true} {
+		if hasNonASCIILetter(line) != want {
+			t.Errorf("hasNonASCIILetter(%q) != %v", line, want)
+		}
+	}
+}
+
+// Negative wording inside a properly fenced code block is quoted code, not
+// the reviewer's opinion: only the negative scan skips it. Everywhere the
+// code is not unambiguously fenced the scan stays strict.
+func TestFirstAnswerApprovesIgnoresNegativesOnlyInProperFences(t *testing.T) {
+	code := "@Blocking\nBlockingQueue<String> queue;\npromise.reject();\nthrow new ForbiddenException(\"access denied\");"
+	approves := map[string]bool{
+		"Checked.\n```java\n" + code + "\n```\nVERDICT: approve":                        true,
+		"Checked.\n````\n" + code + "\n   ```\n`````\nVERDICT: approve":                 true,
+		"Checked.\n   ````\n" + code + "\n```\n`````\nVERDICT: approve":                 false, // an indented opener is not a fence here
+		"- Item:\n  ```java\n  " + code + "\n  ```\nVERDICT: approve":                   false, // a fence in a list item
+		"Checked.\n```java\n" + code + "\n```\n```\nreject()\n```\nVERDICT: approve":    true,
+		"Checked.\n```java\n" + code + "\nVERDICT: approve":                             false, // unclosed
+		"Checked.\n````\nx\n```java\n" + code + "\n```\nVERDICT: approve":               false, // nothing after an unclosed fence is skipped
+		"Checked.\n````\n" + code + "\n```\nVERDICT: approve":                           false, // short closing fence
+		"Checked.\n```java\n" + code + "\n    ```\nVERDICT: approve":                    false, // a closing fence indented four spaces is code
+		"Checked.\n```java\n" + code + "\n``` ok\nVERDICT: approve":                     false, // text after the closing fence
+		"Checked.\n``` `java`\n" + code + "\n```\nVERDICT: approve":                     false, // backtick in the info string
+		"Checked.\n    ```\n" + code + "\n    ```\nVERDICT: approve":                    false, // indented code, not a fence
+		"Checked.\n\t```\n" + code + "\n\t```\nVERDICT: approve":                        false,
+		"Checked.\n> ```\n> " + code + "\n> ```\nVERDICT: approve":                      false, // quoted fence
+		"Checked.\n```reject\nx\n```\nVERDICT: approve":                                 false, // the fence line itself is scanned
+		"Changes needed.\n```\nreject\n```\n```\nVERDICT: approve\n```":                 false, // a fenced verdict skips no block
+		"Checked.\n```java\n" + code + "\n```\n```\nVERDICT: approve\n```":              false,
+		"```\nI reject this.\nVERDICT: approve\n```":                                    false, // a block with the verdict is scanned
+		"This blocks the release.\n```java\nx\n```\nVERDICT: approve":                   false, // prose outside the block
+		"Checked.\n```java\n" + code + "\n```\nI won't approve this.\nVERDICT: approve": false,
+		"Checked `reject()`.\nVERDICT: approve":                                         false, // inline code is not a fence
+	}
+	for text, want := range approves {
+		if got := firstAnswerApproves(reviewResponse("", "", text)); got != want {
+			t.Errorf("%q: %v, want %v", text, got, want)
+		}
+	}
+	// When a block holds a verdict-like line nothing is skipped, so no
+	// closing fence can open a block that would hide the prose after it.
+	text := "```\nverdict: x\n```\ni reject this.\n```\ncode\n```"
+	lines := strings.Split(text, "\n")
+	if got := proseOutsideCodeFences(lines, fencedLines(lines)); got != text {
+		t.Errorf("fence pairing: %q", got)
 	}
 }
 

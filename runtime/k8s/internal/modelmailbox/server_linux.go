@@ -247,6 +247,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(502, "response_mismatch")
 				return
 			}
+			if s.surface != "" && response.Status == http.StatusOK && checkResponseTools(response.Payload, s.surface) != nil {
+				// Second layer behind the gateway adapters: SCC runs any tool
+				// it registers, so an answer naming a withheld tool never
+				// reaches it. Model output is never logged.
+				log.Printf("model response proposing a withheld tool refused sequence=%d", request.Sequence)
+				fail(502, "withheld_tool_proposal")
+				return
+			}
 			if committed {
 				if response.Status != http.StatusOK {
 					abort("status_after_commit")

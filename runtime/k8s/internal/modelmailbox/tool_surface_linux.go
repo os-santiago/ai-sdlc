@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"regexp"
 	"strings"
 )
 
@@ -27,7 +28,10 @@ const (
 // fileTools are the agent's file tools a restricted generation keeps.
 var fileTools = map[string]bool{"read_file": true, "edit_file": true, "write_file": true, "list_dir": true, "search_text": true}
 
-var errWithheldTool = errors.New("request forces a withheld tool")
+var (
+	errWithheldTool     = errors.New("request forces a withheld tool")
+	errWithheldProposal = errors.New("response proposes a withheld tool")
+)
 
 // SurfaceAllows reports whether a tool surface offers the named tool: the
 // file tools, the generator's CI tools and, for SurfaceCIShell, the shell.
@@ -46,7 +50,8 @@ func SurfaceAllows(surface, name string) bool {
 // request before it is digested and published. The agent registers all its
 // tools whatever its configuration, so this is where the generation's tool
 // surface is decided; the gateway adapters then refuse a proposal of a tool the
-// request does not offer.
+// request does not offer, and the server also refuses an answer that proposes
+// a tool the surface withholds (checkResponseTools).
 func (s *Server) RestrictTools(surface string) error {
 	if surface != SurfaceCI && surface != SurfaceCIShell {
 		return errors.New("invalid tool surface")
@@ -124,6 +129,147 @@ func restrictTools(raw []byte, surface string) ([]byte, error) {
 	b.WriteByte('}')
 	return b.Bytes(), nil
 }
+
+// checkResponseTools refuses a chat completion answer that proposes a tool the
+// surface withholds, or that could carry a tool call the check cannot see. It
+// is the second layer behind the gateway adapters' exact-name check,
+// mirroring the broker's review response policy, and follows how the pinned
+// SCC reads an answer (sc-agent-cli src/core/provider.ts
+// handleNonStreamResponse, src/core/agent.ts embedded tool-call recovery):
+//
+//   - every choices[].message and choices[].delta is read (SCC reads
+//     message ?? delta of the first choice);
+//   - each tool_calls entry, and a legacy function_call, must name only tools
+//     the surface offers, in its function object and at its top level (SCC
+//     falls back to the top level when function is not an object);
+//   - content must be a string or null: SCC turns typed content parts
+//     ({"type":"tool_use"|"tool_call","name":...}) into tool calls;
+//   - string content may not match SCC's own tool-call markup gate
+//     (embeddedMarkup), from which SCC recovers calls such as
+//     <tool_call>{"name":...}</tool_call>.
+//
+// It fails closed: an answer it cannot read (not one JSON object, a duplicate
+// key at any level it reads, choices, tool_calls or function_call that are not
+// an array or object as expected, a call without a name) is refused. An answer
+// with no choices member proposes nothing and is accepted.
+func checkResponseTools(raw []byte, surface string) error {
+	keys, values, err := orderedFields(raw)
+	if err != nil {
+		return errWithheldProposal
+	}
+	for i, key := range keys {
+		if key != "choices" {
+			continue
+		}
+		var choices []json.RawMessage
+		if json.Unmarshal(values[i], &choices) != nil {
+			return errWithheldProposal
+		}
+		for _, choice := range choices {
+			choiceKeys, choiceValues, err := orderedFields(choice)
+			if err != nil {
+				return errWithheldProposal
+			}
+			for j, member := range choiceKeys {
+				if member != "message" && member != "delta" {
+					continue
+				}
+				if err := checkMessageTools(choiceValues[j], surface); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// embeddedMarkup is SCC's ACTION_MARKUP_RE (sc-agent-cli
+// src/utils/embedded-tool-calls.ts at the pinned revision): content it
+// matches is parsed for tool calls. JavaScript's \s also matches Unicode
+// spaces, so the class lists them; Go's case folding is a superset of the
+// JavaScript non-Unicode /i, so this matches at least what SCC matches.
+var embeddedMarkup = regexp.MustCompile(`(?i)<\|channel\||</?(?:[a-zA-Z][\w-]*:)?(?:tool_call|invoke|function_calls|function_call)\b|<function[\s\x{0B}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}=>]`)
+
+// checkMessageTools checks one assistant message (checkResponseTools). A null
+// message or member proposes nothing.
+func checkMessageTools(raw json.RawMessage, surface string) error {
+	if isNull(raw) {
+		return nil
+	}
+	keys, values, err := orderedFields(raw)
+	if err != nil {
+		return errWithheldProposal
+	}
+	for i, key := range keys {
+		if isNull(values[i]) {
+			continue
+		}
+		switch key {
+		case "content":
+			var text string
+			if json.Unmarshal(values[i], &text) != nil || embeddedMarkup.MatchString(text) {
+				return errWithheldProposal
+			}
+		case "tool_calls":
+			var calls []json.RawMessage
+			if json.Unmarshal(values[i], &calls) != nil {
+				return errWithheldProposal
+			}
+			for _, call := range calls {
+				if !callAllowed(call, surface) {
+					return errWithheldProposal
+				}
+			}
+		case "function_call":
+			if !callAllowed(values[i], surface) {
+				return errWithheldProposal
+			}
+		}
+	}
+	return nil
+}
+
+// callAllowed reports whether one wire tool call names only tools the surface
+// offers: every name it carries, in its function object and at its top level,
+// must be offered, and it must carry at least one. A function member that is
+// not an object, or a name that is not a string, is not allowed.
+func callAllowed(raw json.RawMessage, surface string) bool {
+	keys, values, err := orderedFields(raw)
+	if err != nil {
+		return false
+	}
+	named := false
+	for i, key := range keys {
+		switch key {
+		case "name":
+			if !nameAllowed(values[i], surface) {
+				return false
+			}
+			named = true
+		case "function":
+			functionKeys, functionValues, err := orderedFields(values[i])
+			if err != nil {
+				return false
+			}
+			for j, member := range functionKeys {
+				if member == "name" {
+					if !nameAllowed(functionValues[j], surface) {
+						return false
+					}
+					named = true
+				}
+			}
+		}
+	}
+	return named
+}
+
+func nameAllowed(raw json.RawMessage, surface string) bool {
+	var name string
+	return json.Unmarshal(raw, &name) == nil && SurfaceAllows(surface, name)
+}
+
+func isNull(raw json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(raw), []byte("null")) }
 
 // orderedFields decodes one JSON object into its keys, in order, and their
 // raw values. Duplicate keys are refused.
