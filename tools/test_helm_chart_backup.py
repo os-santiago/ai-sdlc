@@ -31,6 +31,9 @@ FAKE_PASSWORD = 'fixture-Password_0123456789abcdef'
 # A synthetic marker the URL tests look for in argv and output. Built from
 # parts so secret scanners do not read it as a key.
 URL_MARKER = 'Fixture-' + 'Marker-' + '0123456789'
+# The shell that runs the script. Set it to run the tests under another shell,
+# such as the PostgreSQL image's busybox sh.
+SHELL = os.environ.get('AI_SDLC_TEST_BACKUP_SHELL', '/bin/sh')
 BACKUP_NAME = re.compile(r'ai-sdlc-[0-9]{8}T[0-9]{6}Z\.dump\Z')
 
 
@@ -284,6 +287,20 @@ printf '%s' "${PGPASSWORD-<unset>}" > "$STUB_LOG.restore-password"
 [ -z "${STUB_APPLY_FAIL:-}" ]
 '''
 
+STUB_RM = r'''#!/bin/sh
+# Runs the real rm, then recreates $STUB_RM_RECREATE once after removing it,
+# as another run's mkdir would.
+%s "$@"
+status=$?
+for arg in "$@"; do
+  if [ "$arg" = "${STUB_RM_RECREATE:-}" ] && [ ! -e "$STUB_LOG.rm-done" ]; then
+    mkdir "$arg"
+    : > "$STUB_LOG.rm-done"
+  fi
+done
+exit $status
+'''
+
 STUB_PSQL = r'''#!/bin/sh
 printf '%s\n' "$@" > "$STUB_LOG.psql"
 [ -z "${STUB_PSQL_FAIL:-}" ] || exit 2
@@ -332,7 +349,7 @@ class BackupScriptTests(unittest.TestCase):
 
     def run_backup(self, url='postgresql://ai_sdlc:%s@ai-sdlc-postgres:5432/ai_sdlc?sslmode=disable' % FAKE_PASSWORD,
                    retention='3', secrets=(FAKE_PASSWORD,), **extra):
-        result = subprocess.run(['/bin/sh', '-c', SCRIPT.read_text()], env=self.environment(url, retention, extra),
+        result = subprocess.run([SHELL, '-c', SCRIPT.read_text()], env=self.environment(url, retention, extra),
                                 capture_output=True, text=True, timeout=60)
         self.assert_no_secret_leaked(result, secrets)
         return result
@@ -430,6 +447,9 @@ class BackupScriptTests(unittest.TestCase):
             ('postgresql://owner:' + secret + '@db.example/app?SSLMODE=require&&application_name=ai%20sdlc&connect_timeout=10',
              '--dbname=postgresql://owner@db.example/app?sslmode=require&application_name=ai%20sdlc&connect_timeout=10', secret),
             ('postgresql://owner@db.example/app', '--dbname=postgresql://owner@db.example/app', '<unset>'),
+            # An encoded "@" in the user name passes as written; a host list passes.
+            ('postgresql://own%40er:' + secret + '@db1.example:5432,db2.example:5432/app',
+             '--dbname=postgresql://own%40er@db1.example:5432,db2.example:5432/app', secret),
         ]
         for url, expected, password in cases:
             with self.subTest(url=expected, password=password != '<unset>'):
@@ -453,6 +473,10 @@ class BackupScriptTests(unittest.TestCase):
             ({'url': 'postgresql://owner:p?w-%s@h' % secret}, "'?' or '#' in its user name or password"),
             ({'url': 'postgresql://owner:p#w-%s@h:5432/d' % secret}, "'?' or '#' in its user name or password"),
             ({'url': 'postgresql://owner:p?application_name=w-%s@h' % secret}, "'?' or '#' in its user name or password"),
+            # libpq ends the user name at its first "@" and reads a comma-separated
+            # host list, so this would send the password to 127.0.0.2 (#912 audit).
+            ({'url': 'postgresql://x@127.0.0.2,:%s@127.0.0.3/db' % secret}, "raw '@' in its user name"),
+            ({'url': 'postgresql://a@b@h/d'}, "raw '@' in its user name"),
             # A raw "@" in the query would otherwise make its tail the host and
             # send the password there (#801).
             ({'url': 'postgresql://owner:%s@localhost?application_name=a@b' % secret}, "raw '@' after its host"),
@@ -563,12 +587,46 @@ class BackupScriptTests(unittest.TestCase):
         self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
         self.assertFalse(lock.exists())
 
+    def test_a_lock_recreated_during_reclaim_is_not_taken_over(self):
+        """After removing a stale lock, the run takes the lock only with an exclusive mkdir."""
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
+        stub = self.bin / 'rm'
+        stub.write_text(STUB_RM % shutil.which('rm'))
+        stub.chmod(0o755)
+        result = self.run_backup(STUB_RM_RECREATE=str(lock))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
+        self.assertIn('holds the volume lock', result.stderr)
+        self.assertTrue(lock.is_dir(), 'the other run\'s lock was removed')
+        self.assertIsNone(self.stub_log('.argv'))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write any file')
+    def test_a_run_that_cannot_write_the_reclaim_file_still_reclaims(self):
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
+        reclaim = self.dir / RECLAIM
+        reclaim.write_text('')
+        reclaim.chmod(0o440)
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
+        reclaim.chmod(0o000)
+        lock.mkdir()
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
+        refused = self.run_backup()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('cannot open the lock reclaim file', refused.stderr)
+        self.assertTrue(lock.is_dir())
+
     def test_concurrent_runs_reclaiming_the_same_stale_lock_never_share_the_volume(self):
         lock = self.dir / LOCK
         lock.mkdir()
         (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
         env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '2'})
-        runs = [subprocess.Popen(['/bin/sh', '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
+        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True) for _ in range(6)]
         results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
         for run in runs:
@@ -587,7 +645,7 @@ class BackupScriptTests(unittest.TestCase):
         env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5',
                                {'STUB_SLEEP': '2', 'BACKUP_LOCK_STALE_SECONDS': '900'})
         started = int(time.time())
-        run = subprocess.Popen(['/bin/sh', '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        run = subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline_file = lock / 'deadline'
         limit = time.time() + 10
         while not deadline_file.exists() and time.time() < limit:
@@ -603,11 +661,11 @@ class BackupScriptTests(unittest.TestCase):
 
     def test_concurrent_runs_never_share_the_volume(self):
         env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '3'})
-        first = subprocess.Popen(['/bin/sh', '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first = subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 10
         while not (self.dir / LOCK).exists() and time.time() < deadline:
             time.sleep(0.05)
-        second = subprocess.run(['/bin/sh', '-c', SCRIPT.read_text()], env=dict(env, STUB_SLEEP=''),
+        second = subprocess.run([SHELL, '-c', SCRIPT.read_text()], env=dict(env, STUB_SLEEP=''),
                                 capture_output=True, text=True, timeout=60)
         out, err = first.communicate(timeout=60)
         self.assertEqual(first.returncode, 0, err)

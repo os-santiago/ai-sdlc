@@ -118,10 +118,17 @@ case "$userinfo" in
     encoded=""
     ;;
 esac
-[ -n "$hostport" ] || fail "DATABASE_URL has no host"
-case "$hostport" in
-  [/?#]*) fail "DATABASE_URL has no host" ;;
+# The password may hold a raw "@": the user information ends at the last
+# one. The user name may not: it goes to libpq as written, and libpq ends the
+# user name at its first "@" and reads the rest as hosts, so the password
+# would be sent to a host taken from the user name.
+case "$user" in
+  *@*) fail "DATABASE_URL has a raw '@' in its user name; percent-encode it as %40" ;;
 esac
+# The authority was cut at the first "/", "?" or "#", so only an empty host
+# remains to refuse. A comma-separated host list passes, as libpq and the
+# components read it: the password goes to each host libpq tries.
+[ -n "$hostport" ] || fail "DATABASE_URL has no host"
 
 # Host, port and database, then the query. libpq decodes parameter names, so
 # a name is decoded before it is checked, and only allowlisted, non-secret
@@ -185,13 +192,23 @@ archive_complete() {
 # the lock is checked and replaced: two runs that find the same stale lock
 # cannot both remove it, and the loser cannot remove the winner's new lock.
 # A run that cannot take the reclaim lock (another run is reclaiming, or the
-# storage refuses flock) fails without touching the volume lock.
+# storage refuses flock) fails without touching the volume lock. The reclaim
+# file is opened for writing when this run may write it (NFS emulates flock
+# with POSIX locks, which need a writable descriptor for an exclusive lock),
+# and read-only otherwise, so a run with another UID in the volume's group
+# can still reclaim on local storage.
 lock="$dir/.ai-sdlc-backup.lock"
 margin=300
 legacy=86400
 now="$(date +%s)"
 if ! mkdir "$lock" 2> /dev/null; then
-  exec 9>> "$dir/.ai-sdlc-backup.reclaim"
+  reclaim="$dir/.ai-sdlc-backup.reclaim"
+  if [ ! -e "$reclaim" ] || [ -w "$reclaim" ]; then
+    exec 9>> "$reclaim"
+  else
+    [ -r "$reclaim" ] || fail "cannot open the lock reclaim file"
+    exec 9< "$reclaim"
+  fi
   flock -n 9 || fail "another backup or restore holds the volume lock"
   deadline="$(cat "$lock/deadline" 2> /dev/null || true)"
   case "$deadline" in

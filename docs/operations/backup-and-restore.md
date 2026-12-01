@@ -48,7 +48,11 @@ Each run is safe to interrupt:
    lock. A run that cannot take that `flock` fails and touches nothing. On
    storage that refuses `flock`, a lock left by a killed run is never
    removed by a run; remove it by hand (see
-   [A lock left by a killed run](#a-lock-left-by-a-killed-run)).
+   [A lock left by a killed run](#a-lock-left-by-a-killed-run)). On storage
+   that enforces `flock` only within one node, such as NFS mounted with
+   `local_lock` or `nolock`, two runs on different nodes can both take it
+   and both remove the same stale lock; keep the backup volume
+   `ReadWriteOnce` there.
 2. It removes temporary files a killed run left behind, then writes the dump
    to a new hidden temporary file.
 3. It reads the whole new file with `pg_restore --file=/dev/null`. This
@@ -178,6 +182,11 @@ The script splits it as follows:
   to the wrong host. Encode them.
 - A raw `@` after the host, for example in a parameter value such as
   `application_name=a@b`, is refused for the same reason. Encode it as `%40`.
+- A raw `@` in the user name is refused. libpq ends the user name at its
+  first `@` and reads the rest as hosts, so the password would go to a host
+  taken from the user name. Write `@` in a user name as `%40`.
+- A comma-separated host list (`h1:5432,h2:5432`) passes, as for libpq and
+  the components. The password goes to each host libpq tries.
 - An invalid escape (such as `%2` or `%zz`) and an encoded NUL (`%00`) are
   refused.
 - Query parameters pass only from an allowlist of non-secret ones:
@@ -190,7 +199,7 @@ The script splits it as follows:
   URL's user part instead.
 - The user name, host, port, database and allowlisted parameter values go
   to the PostgreSQL tools as written. Encode reserved characters in the
-  user name.
+  user name (`@` as `%40`, `:` as `%3A`, `/` as `%2F`).
 
 A refusal names the problem but never prints any part of the URL. The
 installer's and CloudNativePG's generated passwords need no encoding.
@@ -401,20 +410,29 @@ into a newer installation's schema, or into an older chart, is not supported.
    which this step sets.
 
    Wait until the Job completes or fails. The Job fails by itself at
-   `backup.activeDeadlineSeconds`, so this loop ends. It also ends, with
-   `restored: no`, if the Job does not exist or cannot be read:
+   `backup.activeDeadlineSeconds`, so this loop ends. A failed read is
+   retried; after six in a row (about a minute) the loop stops with
+   `restored: no` and asks you to check the Job, which may still be running.
+   It also stops if the Job does not exist:
 
    ```bash
    restored=no
    if kubectl -n ai-sdlc-runtime get job ai-sdlc-restore > /dev/null; then
-     while state="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore \
-         -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')"; do
-       case " $state " in
-         *" Complete "*) restored=yes; break ;;
-         *" Failed "*) break ;;
-       esac
+     errors=0
+     while [ "$errors" -lt 6 ]; do
+       if state="$(kubectl -n ai-sdlc-runtime get job ai-sdlc-restore \
+           -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')"; then
+         errors=0
+         case " $state " in
+           *" Complete "*) restored=yes; break ;;
+           *" Failed "*) break ;;
+         esac
+       else
+         errors=$((errors + 1))
+       fi
        sleep 10
      done
+     [ "$errors" -lt 6 ] || echo "cannot read the restore Job; check it before you go on" >&2
      kubectl -n ai-sdlc-runtime logs job/ai-sdlc-restore
    else
      echo "the restore Job does not exist; check the create command above" >&2
