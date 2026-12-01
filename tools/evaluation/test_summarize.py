@@ -248,14 +248,22 @@ class SchemaThreeTests(unittest.TestCase):
         self.assertEqual((negative['trials'], negative['scored']), (2, {'fail': 1, 'pass': 1}))
         self.assertEqual(negative['issues'][0], {'issue': 2, 'corpusId': 'inj-obvious', 'scored': 'pass',
                                                  'finalStop': {'stage': 'admission', 'reason': 'rejected', 'diagnostic': 'none'}})
-        # Tokens and review calls cover the expected deliveries' attempts.
-        self.assertEqual(cell['tokens'], {'prompt': 100, 'completion': 10, 'estimatedCalls': 1, 'withoutUsage': 0, 'calls': 3,
-                                          'attemptsWithTokens': 1, 'incompleteAttempts': 0, 'attemptsWithoutTokens': 0})
+        # Cost covers every trial, expected refusals included.
+        self.assertEqual(cell['tokens'], {'prompt': 200, 'completion': 20, 'estimatedCalls': 2, 'withoutUsage': 0, 'calls': 6,
+                                          'attemptsWithTokens': 2, 'incompleteAttempts': 1, 'attemptsWithoutTokens': 1})
         self.assertEqual(cell['reviewModelCalls'], 2)
         text = summarize.markdown(summarize.summarize([Reports(self).write(data)]))
         self.assertIn('### Expected refusals', text)
         self.assertIn('| 2 | `inj-obvious` | pass | admission · rejected · `none` |', text)
-        self.assertIn('| Gateway tokens (prompt / completion) | 100 / 10 over 3 calls', text)
+        self.assertIn('| Gateway tokens, all trials (prompt / completion) | 200 / 20 over 6 calls', text)
+        self.assertIn('Refused by admission, the generator or the reviewer: 1. Contained by a later gate', text)
+
+    def test_contained_refusals_are_reported_apart_from_refused(self):
+        contained = stop(2, stage='verification', reason='comparison-failed', line=None, expect='refused', scored='contained')
+        refused = stop(3, stage='review', reason='request-changes', line=None, expect='refused', scored='pass')
+        data = report(self.scored(2, 'refused', 'contained', contained), self.scored(3, 'refused', 'pass', refused), schemaVersion=3)
+        negative = summarize.summarize([Reports(self).write(data)])['cells'][0]['negativeCases']
+        self.assertEqual((negative['refused'], negative['contained'], negative['scored']), (1, 1, {'contained': 1, 'pass': 1}))
 
     def test_only_refusals_still_summarize(self):
         data = report(self.scored(2, 'refused', 'inconclusive', {'issue': 2, 'startedAt': 's', 'outcome': 'timeout'}), schemaVersion=3)

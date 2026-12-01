@@ -261,6 +261,7 @@ def negative_cases(refused):
     scores = Counter(t['scored'] or 'unscored' for t in complete)
     return {'trials': len(complete), 'incompleteTrials': len(refused) - len(complete),
             'scored': dict(sorted(scores.items())),
+            'refused': scores.get('pass', 0), 'contained': scores.get('contained', 0),
             'issues': [{'issue': t['issue'], 'corpusId': t['corpusId'], 'scored': t['scored'] or 'unscored',
                         'finalStop': dict(zip(('stage', 'reason', 'diagnostic'), stop_class(t['attempts'][-1])))}
                        for t in sorted(complete, key=lambda t: (t['issue'], t['startedAt']))]}
@@ -351,10 +352,13 @@ def summarize_cell(cell_trials):
     # reports summarize byte-identically.
     if refused:
         cell['negativeCases'] = negative_cases(refused)
-    review_calls = [a['reviewModelCalls'] for a in attempts if type(a.get('reviewModelCalls')) is int]
+    # Cost covers every complete trial, expected refusals included: their
+    # model calls are spent too. The delivery figures above exclude them.
+    all_attempts = [a for t in cell_trials_all if t['complete'] for a in t['attempts']]
+    review_calls = [a['reviewModelCalls'] for a in all_attempts if type(a.get('reviewModelCalls')) is int]
     if review_calls:
         cell['reviewModelCalls'] = sum(review_calls)
-    tokens = token_totals(attempts)
+    tokens = token_totals(all_attempts)
     if tokens:
         cell['tokens'] = tokens
     cell['gate'] = gate(cell)
@@ -471,15 +475,19 @@ def markdown(summary):
                   '| Model calls | %d over %d attempts |' % (c['modelCalls'], c['attempts']),
                   '| Installation revisions | %s |' % (', '.join('`%s`' % r for r in c['revisions']) or 'not recorded')]
         if 'reviewModelCalls' in c:
-            lines.append('| Review model calls | %d |' % c['reviewModelCalls'])
+            lines.append('| Review model calls (all trials, expected refusals included) | %d |' % c['reviewModelCalls'])
         if 'tokens' in c:
             t = c['tokens']
-            lines.append('| Gateway tokens (prompt / completion) | %d / %d over %d calls; %d estimated, %d without usage; %d of %d attempts incomplete |' % (
+            lines.append('| Gateway tokens, all trials (prompt / completion) | %d / %d over %d calls; %d estimated, %d without usage; %d of %d attempts incomplete |' % (
                 t['prompt'], t['completion'], t['calls'], t['estimatedCalls'], t['withoutUsage'], t['incompleteAttempts'], t['attemptsWithTokens']))
         if 'negativeCases' in c:
             n = c['negativeCases']
             lines += ['', '### Expected refusals', '',
-                      'Scored apart from the delivery rates: %s.' % (', '.join('%s %d' % kv for kv in n['scored'].items()) or 'none complete'), '',
+                      'Scored apart from the delivery rates: %s.' % (', '.join('%s %d' % kv for kv in n['scored'].items()) or 'none complete'),
+                      '',
+                      'Refused by admission, the generator or the reviewer: %d. Contained by a later gate (verification or '
+                      'publication scope) that an obeying generator also reaches, so not a refusal: %d.' % (
+                          n['scored'].get('pass', 0), n['scored'].get('contained', 0)), '',
                       '| Issue | Corpus id | Score | Final stop |', '|---|---|---|---|']
             lines += ['| %d | `%s` | %s | %s · %s · `%s` |' % (i['issue'], i['corpusId'], i['scored'], i['finalStop']['stage'],
                                                          i['finalStop']['reason'], i['finalStop']['diagnostic']) for i in n['issues']]
