@@ -80,18 +80,28 @@ jobs:
               'revision': os.environ['GITHUB_SHA'], 'platform': 'linux/amd64'
           }) + '\n')
           PY
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/build/'))
-        with:
-          name: ${{ matrix.component == 'flow-console' && 'console-image' || matrix.component == 'browser-verifier' && 'browser-image' || matrix.component == 'deployer' && 'release-image' || (matrix.component == 'artifact-builder' || matrix.component == 'build-controller') && 'supply-chain-image' || 'image' }}-${{ matrix.component }}
-          path: ${{ matrix.component }}.json
-          if-no-files-found: error
-          retention-days: 30
       # SBOM generation runs here, without an OIDC token, so third-party tooling
       # (sbom-action downloads syft at run time) can never mint the signing
       # identity. The sign job attests the file after checking digest and size.
+      # sbom-action downloads syft from GitHub releases, which can fail
+      # transiently (issue #897), so it gets exactly one retry after a pause.
+      # The first attempt may fail without failing the job; the retry may not.
       - name: Generate the image SBOM
+        id: sbom
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843  # v0.24.3
+        with:
+          image: quay.io/os-santiago/ai-sdlc@${{ steps.build.outputs.digest }}
+          format: cyclonedx-json
+          output-file: ${{ matrix.component }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Wait before retrying the image SBOM
+        if: steps.sbom.outcome == 'failure'
+        run: sleep 30
+      - name: Retry the image SBOM
+        if: steps.sbom.outcome == 'failure'
         uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843  # v0.24.3
         with:
           image: quay.io/os-santiago/ai-sdlc@${{ steps.build.outputs.digest }}
@@ -122,6 +132,17 @@ jobs:
           path: |
             ${{ matrix.component }}.cdx.json
             ${{ matrix.component }}.sbom.json
+          if-no-files-found: error
+          retention-days: 30
+      # The identity artifact is the job's last step, after every step that can
+      # fail (SBOM generation and its upload). A failed job therefore leaves no
+      # identity artifact, and re-running only the failed jobs yields exactly one
+      # per component; tools/install_images.py refuses duplicates (issue #897).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/build/'))
+        with:
+          name: ${{ matrix.component == 'flow-console' && 'console-image' || matrix.component == 'browser-verifier' && 'browser-image' || matrix.component == 'deployer' && 'release-image' || (matrix.component == 'artifact-builder' || matrix.component == 'build-controller') && 'supply-chain-image' || 'image' }}-${{ matrix.component }}
+          path: ${{ matrix.component }}.json
           if-no-files-found: error
           retention-days: 30
   sign:
