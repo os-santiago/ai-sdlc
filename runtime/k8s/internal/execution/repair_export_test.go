@@ -12,6 +12,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -42,13 +43,40 @@ func NewRepairFixtureForTest(t *testing.T, enabled bool, ttl ...time.Duration) R
 }
 
 // NewToolRepairFixtureForTest is NewRepairFixtureForTest whose generation
-// profile has a CI tool budget.
-func NewToolRepairFixtureForTest(t *testing.T) RepairFixtureForTest {
+// profile has a CI tool budget. With repositoryTools the policy binds a
+// manifest that declares a CI tool, so the repair's assignment carries it;
+// without, the repository declares none and the assignment carries no tools.
+func NewToolRepairFixtureForTest(t *testing.T, repositoryTools bool) RepairFixtureForTest {
 	t.Helper()
 	return newRepairFixtureForTest(t, true, nil, func(f *fixture) {
 		f.profileSeconds = 120
 		f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}
+		if repositoryTools {
+			bindToolManifest(t, f)
+		}
 	})
+}
+
+// bindToolManifest binds a manifest that declares one offered CI tool
+// (ToolSpecOf) to the fixture's policy, for a repository without a built-in
+// reference (which no installed manifest can replace).
+func bindToolManifest(t *testing.T, f *fixture) {
+	t.Helper()
+	m := project.Manifest{Version: project.ManifestVersion, Repository: "example/project", BaseBranch: "main",
+		Publication:  project.Publication{Allow: []string{"**"}, MaxChangedFiles: 8, MaxChangedBytes: 65536, MaxFileBytes: 32768},
+		Verification: &project.Verification{Command: []string{"pytest", "-q"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}, Repeat: 1},
+		Tekton: &project.Tekton{Modules: map[string]project.TektonModule{"src": {Services: []string{}}},
+			Tools: []project.TektonTool{{Name: "build_test", Pipeline: project.TektonMavenBuildTest}}}}
+	if ToolSpecOf(m) == nil {
+		t.Fatal("fixture manifest offers no tool")
+	}
+	project.SetInstalled(&m)
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	f.manifest = &m
+	f.Material.Policy.Repository = m.Repository
+	f.Material.Policy.ProjectSHA256 = m.Digest()
+	f.Config.Repository = m.Repository
+	f.command.Repository = m.Repository
 }
 
 func NewKubeRepairFixtureForTest(t *testing.T, placement Placement, adev []byte) RepairFixtureForTest {
