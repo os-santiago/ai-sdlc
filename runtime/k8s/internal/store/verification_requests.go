@@ -187,6 +187,12 @@ func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationCl
 		if AssertComponent(ctx, tx, "verifier") != nil {
 			return ErrExecution
 		}
+		// Keep this UPDATE in the top-level transaction, never inside a
+		// savepoint: the stop record's INSERT policy (0051) admits a row only
+		// when the request row's xmin is this transaction's ID, and
+		// recordVerificationStop swallows a refused INSERT, so stop records
+		// would silently stop being written
+		// (TestVerificationRefusalRecordsItsDecisionAndStopTime fails then).
 		result, err := tx.ExecContext(ctx, query, c.ID, c.Token, reason)
 		if err != nil {
 			return ErrExecution
@@ -264,6 +270,10 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 				return ErrExecution
 			}
 		}
+		// Top-level transaction only, never a savepoint: see the same UPDATE
+		// in StopVerificationWithDecision (0051 binds the stop record to the
+		// request row's xmin; TestVerificationStopRecordNeverBlocksTheStop
+		// fails if this path writes no record).
 		r, e := tx.ExecContext(ctx, `UPDATE verification_requests SET state='failed',reason='comparison-failed' WHERE id=$1 AND claim_token=$2 AND state='claimed'`, c.ID, c.Token)
 		if e != nil {
 			return ErrExecution

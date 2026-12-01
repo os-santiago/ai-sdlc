@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -700,6 +701,17 @@ func (r *flowReader) repairDecisions(j *FlowJournal) {
 	})
 }
 
+// knownVerificationDecision returns decision when it is one of the closed
+// VerificationDecisions, else "". The schema already admits only those (0050);
+// this keeps any other value out of the console's attributes even if the
+// column's constraint were ever relaxed, while the stop time is kept.
+func knownVerificationDecision(decision string) string {
+	if slices.Contains(VerificationDecisions, decision) {
+		return decision
+	}
+	return ""
+}
+
 // verificationStops attaches each verification's stop record to its row.
 func (r *flowReader) verificationStops(j *FlowJournal) {
 	index := make(map[string]int, len(j.Verifications))
@@ -715,7 +727,7 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 		}
 		if i, ok := index[id]; ok {
 			stopped = stopped.UTC()
-			j.Verifications[i].StoppedAt, j.Verifications[i].Decision = &stopped, decision
+			j.Verifications[i].StoppedAt, j.Verifications[i].Decision = &stopped, knownVerificationDecision(decision)
 		}
 		return nil
 	})

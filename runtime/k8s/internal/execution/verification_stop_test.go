@@ -75,13 +75,40 @@ func TestVerificationRefusalRecordsItsDecisionAndStopTime(t *testing.T) {
 	if _, err = f.Admin.Pool.Exec(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,'made-up')`, r.ID); err == nil {
 		t.Fatal("the schema admitted an unknown decision")
 	}
+	// Issue #902 (0051): a stop record is admitted only in the transaction
+	// that wrote the request, as the stop does. A refusal recorded earlier
+	// (here, in the committed stop above) never gains a record with a fresh
+	// time afterwards.
+	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id,decision) VALUES($1,'no-test-change')`, r.ID); err == nil {
+		t.Fatal("a stop record was added after the stop's transaction")
+	}
+	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id) VALUES($1)`, r.ID); err == nil {
+		t.Fatal("a stop time was added after the stop's transaction")
+	}
+	// inStop runs statement as the verifier in a transaction that first
+	// wrote the request row, so each check below is the policy's state,
+	// reason and decision rule, not the transaction binding.
+	inStop := func(statement string) error {
+		tx, err := db.Pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err = tx.ExecContext(ctx, `UPDATE verification_requests SET reason=reason WHERE id=$1`, r.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.ExecContext(ctx, statement, r.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET reason='uncertain' WHERE id=$1`, r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id,decision) VALUES($1,'regression')`, r.ID); err == nil {
+	if inStop(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,'regression')`) == nil {
 		t.Fatal("a decision was recorded on an uncertain stop")
 	}
-	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id) VALUES($1)`, r.ID); err != nil {
+	if err = inStop(`INSERT INTO verification_stops(verification_id) VALUES($1)`); err != nil {
 		t.Fatal("an uncertain stop could not record its time", err)
 	}
 	for _, statement := range []string{`UPDATE verification_requests SET reason='expired' WHERE id=$1`, `DELETE FROM verification_stops WHERE verification_id=$1`} {
@@ -89,8 +116,15 @@ func TestVerificationRefusalRecordsItsDecisionAndStopTime(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err = db.Pool.ExecContext(ctx, `INSERT INTO verification_stops(verification_id) VALUES($1)`, r.ID); err == nil {
+	if inStop(`INSERT INTO verification_stops(verification_id) VALUES($1)`) == nil {
 		t.Fatal("a stop record was written for an expiry, which is not the verifier's stop")
+	}
+	// A request that was never claimed has no claim token: no stop record.
+	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET reason='uncertain',claim_token=NULL,claim_until=NULL WHERE id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if inStop(`INSERT INTO verification_stops(verification_id) VALUES($1)`) == nil {
+		t.Fatal("a stop record was written for a request without a claim")
 	}
 }
 
@@ -131,5 +165,29 @@ func TestVerificationStopRecordNeverBlocksTheStop(t *testing.T) {
 	}
 	if err = f.Admin.Pool.QueryRow(`SELECT decision FROM verification_stops WHERE verification_id=$1`, r.ID).Scan(&s); err != nil || s != store.VerificationFailureReason {
 		t.Fatal("failure-summary refusal without its decision", s, err)
+	}
+}
+
+// Issue #902 (0051): every stop path writes its stop record. The record is
+// bound to the transaction that wrote the request row, and a refused insert
+// is swallowed by its savepoint, so moving a stop UPDATE into a savepoint
+// would silently drop records; this pins the uncertain stop path as well.
+func TestVerificationUncertainStopRecordsItsTime(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	if _, err := f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.StopVerification(ctx, c, "uncertain"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var decision string
+	if err = f.Admin.Pool.QueryRow(`SELECT count(*),COALESCE(max(decision),'-') FROM verification_stops WHERE verification_id=$1`, r.ID).Scan(&n, &decision); err != nil || n != 1 || decision != "" {
+		t.Fatal("uncertain stop without its record", n, decision, err)
 	}
 }
