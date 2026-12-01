@@ -376,6 +376,9 @@ type Runtime struct {
 	// that quarantines publication by a read-only forge observation.
 	Reconciler *publicationrecovery.Reconciler
 	Observer   publicationrecovery.Observer
+	// Fetch reads the pinned source the plan is rebuilt from. Nil uses the
+	// public source fetch; a test supplies a fixed snapshot instead.
+	Fetch SourceLoader
 }
 
 func (r Runtime) PollOnce(ctx context.Context) (string, error) {
@@ -421,7 +424,11 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if e != nil || id == "" {
 		return "publication-idle", e
 	}
-	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetchSource); e != nil {
+	fetch := r.Fetch
+	if fetch == nil {
+		fetch = fetchSource
+	}
+	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetch); e != nil {
 		return "publication-stopped", e
 	}
 	return "pull-request-published", nil
