@@ -122,15 +122,20 @@ deadline plus 300 seconds: at most `backup.activeDeadlineSeconds` + 300
 seconds after it started. After that, the next run removes the lock and
 proceeds.
 
-To recover sooner, first make sure no backup or restore pod is running:
+To recover sooner, first pause the schedule, so that no new run can take
+the lock while you remove it, and create no Job by hand until you are done.
+Then make sure no backup or restore pod is still running:
 
 ```bash
+kubectl -n ai-sdlc-runtime patch cronjob ai-sdlc-backup -p '{"spec":{"suspend":true}}'
 kubectl -n ai-sdlc-runtime get pods -l app.kubernetes.io/component=backup
 ```
 
-Then create the inspect pod below without `readOnly` (in both places), run
+When that lists no running pod, create the inspect pod below without
+`readOnly` (in both places), run
 `kubectl -n ai-sdlc-runtime exec ai-sdlc-backup-inspect -- rm -rf /backup/.ai-sdlc-backup.lock`,
-and delete the pod.
+delete the pod, and resume the schedule with `"suspend":false` (unless it was
+paused before you started).
 
 Size the volume for `retention` dumps plus one. A custom-format dump is
 compressed and is usually much smaller than the database.
@@ -340,14 +345,18 @@ into a newer installation's schema, or into an older chart, is not supported.
    file=ai-sdlc-20261125T021700Z.dump
    kubectl -n ai-sdlc-runtime cp "$file" "ai-sdlc-backup-inspect:/backup/$file"
    kubectl -n ai-sdlc-runtime cp "$file.sha256" "ai-sdlc-backup-inspect:/backup/$file.sha256"
-   kubectl -n ai-sdlc-runtime exec ai-sdlc-backup-inspect -- sh -c "cd /backup && sha256sum -c $file.sha256"
-   kubectl -n ai-sdlc-runtime delete pod ai-sdlc-backup-inspect
+   if kubectl -n ai-sdlc-runtime exec ai-sdlc-backup-inspect -- sh -c "cd /backup && sha256sum -c $file.sha256"; then
+     kubectl -n ai-sdlc-runtime delete pod ai-sdlc-backup-inspect
+   else
+     echo "the copy does not match its checksum; copy it again" >&2
+   fi
    ```
 
    `kubectl cp` needs `tar` in the pod; the PostgreSQL image has it. Do not
    pipe the file into `kubectl exec -i ... -- sh -c "cat > ..."`: on a kind
    cluster that cut a 320691-byte backup to 196608 bytes without an error.
-   If the check fails, copy the file again.
+   If the check fails, the pod stays: repeat the two `kubectl cp` commands
+   and the check.
 
 4. **Restore.** Set `file` to the backup to restore and check it. Then create
    a Job from the CronJob with `BACKUP_MODE=restore` and `RESTORE_FILE`. The
