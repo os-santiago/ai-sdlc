@@ -551,5 +551,25 @@ class SignatureVerificationTests(unittest.TestCase):
         self.assertIn('COSIGN_SHA256: ' + entry['sha256'] + '\n', sign)
         self.assertIn('sha256sum -c -', sign)
 
+    def test_identity_artifact_is_uploaded_after_every_failing_step(self):
+        # Issue #897: a job that fails after uploading its identity artifact
+        # leaves a duplicate when only the failed jobs are re-run, and the
+        # installer refuses duplicates. The upload must be the last step.
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
+        images_job = workflow[:workflow.index('\n  sign:\n')].split('jobs:', 1)[1]
+        steps = re.split(r'\n      - ', images_job.split('\n    steps:\n', 1)[1])
+        self.assertIn("&& 'console-image'", steps[-1])
+        self.assertIn('actions/upload-artifact@', steps[-1])
+        self.assertEqual(sum("&& 'console-image'" in step for step in steps), 1)
+        # The SBOM step retries once with the same pinned action; only the
+        # first attempt may fail without failing the job.
+        sbom = [step for step in steps if 'anchore/sbom-action@' in step]
+        self.assertEqual(len(sbom), 2)
+        self.assertEqual(len({re.search(r'anchore/sbom-action@([0-9a-f]{40})', step).group(1) for step in sbom}), 1)
+        self.assertIn('continue-on-error: true', sbom[0])
+        self.assertNotIn('continue-on-error', sbom[1])
+        self.assertIn("if: steps.sbom.outcome == 'failure'", sbom[1])
+        self.assertEqual(sum('continue-on-error' in step for step in steps), 1)
+
 if __name__ == '__main__':
     unittest.main()
