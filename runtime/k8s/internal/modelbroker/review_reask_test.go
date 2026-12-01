@@ -328,6 +328,11 @@ func TestFirstAnswerApprovesAuditFollowUps(t *testing.T) {
 		// "needs work" is a phrase, not a prefix of "workflow" or "workaround".
 		"Checked. The CI job needs workflow permissions documented.\nVERDICT: approve": true,
 		"Checked. It needs workarounds removed later.\nVERDICT: approve":               true,
+		"_This needs work_\nVERDICT: approve":                                          false, // "_" is emphasis, not a word character here
+		"__This needs work__\nVERDICT: approve":                                        false,
+		"This still needs working on.\nVERDICT: approve":                               false,
+		"This needs work2.\nVERDICT: approve":                                          false,
+		"Checked. Needs workers scaled later.\nVERDICT: approve":                       true,
 		"This needs work.\nVERDICT: approve":                                           false,
 		// The accented Greek omicron folds like the plain one.
 		"This bl\u03ccck is fine? No: it bl\u03cccks.\nVERDICT: approve": false,

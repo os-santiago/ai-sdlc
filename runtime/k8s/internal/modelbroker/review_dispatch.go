@@ -681,7 +681,7 @@ var (
 	// (are) required or needed, reject, deny/denied, block, not approve(d) and its
 	// contractions (don't, can't, won't approve), must (be) fix(ed), need(s)
 	// to be fixed, need(s) (more/some) work, and do not / don't merge.
-	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?(required|needed)|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix|needs?[\s_\-/]+to[\s_\-/]+be[\s_\-/]+fixed|needs?[\s_\-/]+(more[\s_\-/]+|some[\s_\-/]+)?work\b|do[\s_\-/]*not[\s_\-/]*merge|don['’]t[\s_\-/]*merge`)
+	negativeVerdict = regexp.MustCompile(`request[\s_\-/]*(ed[\s_\-/]*)?change|change[sd]?[\s_\-/]*requested|changes?[\s_\-/]+((are|is)[\s_\-/]+)?(required|needed)|reject|\bden(y|ied|ial)|block|not[\s_\-/]*approv|n['’]t[\s_\-/]*approv|must[\s_\-/]+(be[\s_\-/]+)?fix|needs?[\s_\-/]+to[\s_\-/]+be[\s_\-/]+fixed|needs?[\s_\-/]+(more[\s_\-/]+|some[\s_\-/]+)?work(ing)?([^a-z]|$)|do[\s_\-/]*not[\s_\-/]*merge|don['’]t[\s_\-/]*merge`)
 	// approvalLine is a verdict line whose value is approve, with optional
 	// emphasis around the value and a trailing period.
 	approvalLine = regexp.MustCompile(`^verdict[\s*_]*[:=][\s*_` + "`" + `]*approved?[\s*_` + "`" + `.]*$`)
