@@ -356,3 +356,77 @@ body.panel-open .subtitle, body.feed-open .subtitle { display: none; }
   /* Field captions stay as accessible names but leave the row to the controls. */
   .field > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
+
+/* Factory view (factory.js). The timeline's sections are hidden while it is
+   shown; outcome colours reuse the outcome roles, and every coloured mark
+   also carries its value as text. */
+#view-switch button { padding: 5px 11px; }
+body[data-view="factory"] > .tiles:not(.fx-tiles), body[data-view="factory"] > .work, body[data-view="factory"] > .trend-table,
+body[data-view="factory"] > .filters, body[data-view="factory"] > .funnel, body[data-view="factory"] > .problems,
+body[data-view="factory"] > .timeline, body[data-view="factory"] > .legend { display: none; }
+.factory { padding: 0 0 24px; }
+.fx-head { padding: 0 24px 6px; }
+.fx-head h2 { font-size: 16px; margin: 0; font-weight: 650; }
+.fx-window { margin: 3px 0 0; font-size: 12.5px; }
+.fx-error { color: var(--bad-text); margin: 4px 0 0; font-size: 13px; }
+.fx-tiles .tile { cursor: help; }
+.fx-outcomes-row { display: flex; align-items: center; gap: 14px; padding: 0 24px 12px; }
+.fx-outcomes { flex: 0 0 38%; display: flex; gap: 2px; height: 12px; border-radius: 6px; overflow: hidden; background: var(--surface-2); }
+.fx-seg { display: block; min-width: 3px; }
+.fx-seg.delivered { background: var(--completed); }
+.fx-seg.failed { background: var(--failed); }
+.fx-seg.inflight { background: var(--running); }
+.fx-outcomes-text { margin: 0; font-size: 12.5px; }
+.fx-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 0 24px; }
+.fx-card { background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+.fx-wide { grid-column: 1 / -1; }
+.fx-card h3 { margin: 0 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .5px; color: var(--text-secondary); font-weight: 600; }
+.fx-sub { margin: 0 0 8px; font-size: 12px; }
+.fx-bn { margin: 2px 0 8px; font-size: 13px; color: var(--warn-text); }
+.fx-scroll { overflow-x: auto; }
+.fx-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.fx-table th, .fx-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+.fx-table thead th { color: var(--text-muted); font-weight: 500; font-size: 12px; }
+.fx-table th[scope="row"] { font-weight: 600; color: var(--text-primary); }
+.fx-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.fx-table tr.fx-bottleneck th, .fx-table tr.fx-bottleneck td { background: rgba(201,133,0,.10); }
+.fx-bn-chip { margin-left: 8px; }
+.fx-work { color: var(--text-secondary); }
+.fx-share { display: flex; align-items: center; gap: 8px; min-width: 140px; }
+.fx-share-track, .fx-fail-track { flex: 1; height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; }
+.fx-share-bar { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
+.fx-share-text { min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.fx-failures { list-style: none; margin: 0; padding: 0; }
+.fx-failures li { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(60px, 1fr) 28px; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; border-bottom: 1px solid var(--grid); }
+.fx-fail-name { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-fail-cause { color: var(--diag-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.fx-fail-bar { display: block; height: 100%; background: var(--failed); border-radius: 0 4px 4px 0; }
+.fx-fail-count { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.fx-lots { width: 100%; height: 120px; display: block; }
+.fx-lot { fill: var(--completed); }
+.fx-hit { fill: transparent; }
+.fx-hit:hover { fill: var(--alt-row); }
+.fx-axis { stroke: var(--grid-major); stroke-width: 1; }
+.fx-tick { fill: var(--text-muted); font-size: 10px; }
+.fx-more summary { cursor: pointer; color: var(--text-secondary); font-size: 12.5px; margin-top: 4px; }
+.fx-incidents { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow-y: auto; }
+.fx-incidents li { display: grid; grid-template-columns: 116px auto 1fr; gap: 2px 8px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--grid); font-size: 13px; }
+.fx-incidents .time { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.fx-inc-diag, .fx-inc-note { grid-column: 3; color: var(--diag-text); font-size: 12px; }
+.fx-inc-note { color: var(--text-muted); }
+.fx-incidents li.resolved .fx-inc-what { color: var(--text-secondary); }
+.fx-flows { max-height: 360px; overflow-y: auto; }
+.fx-flow { border-bottom: 1px solid var(--grid); }
+.fx-flow summary { display: grid; grid-template-columns: 64px auto 1fr; gap: 2px 8px; align-items: center; padding: 5px 0; cursor: pointer; font-size: 13px; list-style: none; }
+.fx-flow summary::-webkit-details-marker { display: none; }
+.fx-flow-lane { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-flow-what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-flow-meta { grid-column: 3; color: var(--text-muted); font-size: 12px; }
+.fx-flow-detail { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0 0 8px; padding: 6px 10px; background: var(--surface-2); border-radius: 6px; font-size: 12.5px; }
+.fx-flow-detail dt { color: var(--text-muted); }
+.fx-flow-detail dd { margin: 0; overflow-wrap: anywhere; }
+.fx-defs { margin: 12px 24px 0; }
+.fx-defs summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
+.fx-defs ul { margin: 8px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; }
+@media (max-width: 1400px) { .fx-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1100px) { .fx-grid { grid-template-columns: minmax(0, 1fr); } .fx-outcomes { flex-basis: 50%; } }

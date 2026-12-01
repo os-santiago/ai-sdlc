@@ -27,7 +27,7 @@ for invalid in ({**events[0], "prompt": "x"}, {**events[0], "kind": "succeeded"}
     assert not validator.is_valid(invalid)
 # v2 recordings carry the work class; v1 recordings above stay valid.
 current = []
-for fixture in ("reopened-issue.jsonl", "refused-then-withdrawn.jsonl"):
+for fixture in ("reopened-issue.jsonl", "refused-then-withdrawn.jsonl", "factory-live-2026-12-01.jsonl"):
     with open("runtime/k8s/components/flow-console/fixtures/" + fixture, encoding="utf-8") as source:
         current += [json.loads(line) for line in source if line.strip() and not line.startswith("#")]
 assert current and all(event["version"] == "ai-sdlc.flow-event/v2" for event in current)

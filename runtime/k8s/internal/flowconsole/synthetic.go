@@ -12,7 +12,7 @@ import (
 // Synthetic generates a deterministic, contract-valid load fixture: items
 // work items spread over the day before end, with the outcome mix of the
 // evaluation batteries (most delivered, some stopped, refused, retried,
-// blocked or quarantined, the newest still in flight). It exists to measure
+// repaired, blocked or quarantined, the newest still in flight). It exists to measure
 // the UI at scale (fixture mode, -fixture-synthetic) and carries the
 // attribute source=synthetic on every terminal event.
 func Synthetic(items int, end time.Time) []flowevent.Event {
@@ -55,10 +55,37 @@ func Synthetic(items int, end time.Time) []flowevent.Event {
 			continue
 		}
 		if roll >= 0.24 && roll < 0.30 {
-			g.verdict("verification", t, attempt, flowevent.KindFailed, "comparison-failed", 0, end)
-			continue
+			// A refusal names its decide reason. A third ends there; the rest
+			// go to verification repair, whose child is delivered or refused
+			// again and ends in a terminal rejection.
+			decision := "candidate-failed"
+			if issue%3 == 0 {
+				decision = syntheticDecisions[rng.Intn(len(syntheticDecisions))]
+			}
+			if t = g.verdict("verification", t, attempt, flowevent.KindFailed, "comparison-failed", 0, end, "decision", decision); t.After(end) || issue%3 == 0 {
+				continue
+			}
+			t = t.Add(g.seconds(20, 90))
+			g.emit("verification", "repair", flowevent.KindProgressed, "", t, attempt, 0, 0, map[string]string{"repair": "verification", "status": "forwarded", "source": "synthetic"})
+			attempt++
+			t = t.Add(g.seconds(1, 3))
+			g.emit("execution", "attempt", flowevent.KindRetried, "", t, attempt, 0, 0, map[string]string{"previousAttempt": strconv.Itoa(attempt - 1), "repair": "verification"})
+			if t = g.execution(t, attempt, 6+rng.Intn(10), "", end); t.After(end) {
+				continue
+			}
+			if issue%3 == 1 {
+				if t = g.verdict("verification", t, attempt, flowevent.KindFailed, "comparison-failed", 0, end, "decision", "regression"); !t.After(end) {
+					g.emit("verification", "repair", flowevent.KindFailed, "terminal-rejection", t.Add(g.seconds(20, 90)), attempt, 0, 0,
+						map[string]string{"repair": "verification", "status": "terminal-rejection", "source": "synthetic"})
+				}
+				continue
+			}
 		}
 		if t = g.verdict("verification", t, attempt, flowevent.KindCompleted, "", 0, end); t.After(end) {
+			continue
+		}
+		if roll >= 0.32 && roll < 0.34 {
+			g.verdict("review", t, attempt, flowevent.KindFailed, "request-changes", 2+rng.Intn(3), end)
 			continue
 		}
 		if t = g.verdict("review", t, attempt, flowevent.KindCompleted, "", 2+rng.Intn(3), end); t.After(end) {
@@ -151,7 +178,13 @@ func (g *synth) execution(t time.Time, attempt, calls int, stop string, end time
 	return done
 }
 
-func (g *synth) verdict(stage string, t time.Time, attempt int, kind, diagnostic string, calls int, end time.Time) time.Time {
+// syntheticDecisions are decide reasons of verification refusals that the
+// synthetic load ends without repair.
+var syntheticDecisions = []string{"no-test-change", "regression", "test-deleted", "harness-changed", "no-failing-test", "baseline-failing"}
+
+// verdict emits a claimed stage and its verdict; extra attribute pairs go
+// on the verdict.
+func (g *synth) verdict(stage string, t time.Time, attempt int, kind, diagnostic string, calls int, end time.Time, extra ...string) time.Time {
 	queued := t.Add(g.seconds(1, 4))
 	g.emit(stage, "queued", flowevent.KindWaiting, "", queued, attempt, 0, 0, nil)
 	wait := g.seconds(1, 6)
@@ -179,6 +212,9 @@ func (g *synth) verdict(stage string, t time.Time, attempt int, kind, diagnostic
 	attributes := map[string]string{"source": "synthetic"}
 	if diagnostic != "" {
 		attributes["reason"] = diagnostic
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		attributes[extra[i]] = extra[i+1]
 	}
 	g.emit(stage, "verdict", kind, diagnostic, done, attempt, done.Sub(claim).Milliseconds(), 0, attributes)
 	return done

@@ -140,7 +140,7 @@ func run() error {
 	}
 	server := &http.Server{
 		Addr:              *listen,
-		Handler:           (&flowconsole.Server{Hub: hub, Ready: ready.Load, Replay: *replay}).Handler(),
+		Handler:           (&flowconsole.Server{Hub: hub, Ready: ready.Load, Replay: *replay, StaleWait: *stale}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,

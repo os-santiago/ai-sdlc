@@ -68,3 +68,50 @@ func TestUIKnowsEveryStageAndWorkClass(t *testing.T) {
 		}
 	}
 }
+
+// The factory view knows every station of the server, names each in both
+// languages, and stays CSP-safe: one more same-origin script file, no inline
+// script or handler and no HTML insertion.
+func TestUIFactoryViewKnowsEveryStation(t *testing.T) {
+	read := func(name string) string {
+		raw, err := uiFS.ReadFile("ui/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js, i18n, page := read("factory.js"), read("i18n.js"), read("index.html")
+	m := regexp.MustCompile(`const STATIONS = \[([^\]]*)\]`).FindStringSubmatch(js)
+	if m == nil {
+		t.Fatal("no STATIONS in factory.js")
+	}
+	var listed []string
+	for _, s := range strings.Split(m[1], ",") {
+		listed = append(listed, strings.Trim(strings.TrimSpace(s), "'"))
+	}
+	if !slices.Equal(listed, Stations) {
+		t.Fatal("factory.js stations differ from the server", listed)
+	}
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		for _, s := range Stations {
+			if !strings.Contains(table, "'fx.st."+s+"':") {
+				t.Error("station without a name", s)
+			}
+		}
+		for _, key := range []string{"fx.cat.refused", "fx.cat.stopped", "fx.cat.quarantined", "fx.cat.unclassified", "fx.cause.not-recorded", "fx.def.rates", "view.factory"} {
+			if !strings.Contains(table, "'"+key+"':") {
+				t.Error("missing string", key)
+			}
+		}
+	}
+	if !strings.Contains(page, `<script src="factory.js"></script>`) || !strings.Contains(page, `data-view="factory"`) || !strings.Contains(js, "'api/factory'") {
+		t.Fatal("factory view not wired")
+	}
+	if strings.Count(page, "<script") != 4 || regexp.MustCompile(`\son[a-z]+=`).MatchString(page) {
+		t.Fatal("inline script or handler in index.html")
+	}
+	if strings.Contains(js, "innerHTML") || strings.Contains(js, "insertAdjacentHTML") || strings.Contains(js, "eval(") {
+		t.Fatal("factory.js inserts HTML")
+	}
+}
