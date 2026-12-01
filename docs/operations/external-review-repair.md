@@ -105,10 +105,12 @@ The orchestrator derives a handed-off round in its signed inbox transaction (`ex
 - it re-reads the round (planned, before its deadline, with the command's `handoff_id`), checks that the command's reference binds the round's lineage, and that the journaled items are the ones the lineage binds;
 - it reads the start candidate (round 1: the published candidate; later rounds: the previous pushed round's own child) and verifies its signed generation as it was issued, under the current policy, with the current generation profile and model configuration;
 - it takes the work item's ledger locks, checks the issue snapshot, and inserts one `external_repair_executions` row (the unique round refuses a second child) and a new `external_repair_model_budgets` allowance;
-- it appends the child `execute-work` command: the start candidate's command with the next attempt, the round reference (`externalReview`), and an expiry no later than the round's deadline;
+- it appends the child `execute-work` command: the start candidate's command with the next attempt, the round reference (`externalReview`), and an expiry no later than the round's deadline: a full generation lifetime from the derivation (`execution.RepairExpiry`), cut by the deadline. With a CI tool budget, a window the deadline cuts below one whole tool run plus the reserve for editing and the final answer (`executor.RepairRoom`, after 120 s of preparation and start) is refused instead of started;
 - after every wait, it rechecks the reservation, the round, the issue, its inputs and the clock.
 
 The child's allowance is the reviewed per-attempt model limits: a new, bounded allowance per round, never a transfer or refund of the original budget's capacity. The operator's `maxRounds` bounds how many exist.
+
+The child's context pack starts from the round: the paths its items name, the names in their text and the files the start candidate changed, before the issue's names ([minimal generator space](../architecture/tekton-task-integration.md#minimal-generator-space-issue-879)), so the model starts from the threads instead of re-exploring the published change.
 
 Every forge write re-reads the policy first, and a disabled policy refuses the write. When the policy is disabled, the step reads nothing beyond the merge gate and writes nothing.
 At most `maxThreads` threads get a forge write per step. Immediately before every forge write, the write fence re-checks:

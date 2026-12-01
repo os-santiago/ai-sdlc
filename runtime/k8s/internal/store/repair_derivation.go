@@ -13,6 +13,10 @@ var ErrRepairExhausted = errors.New("observed repair capacity exhausted")
 var ErrRepairExpired = errors.New("observed repair deadline expired")
 
 // RepairAllowance is the sealed parent's unused capacity, never a new budget.
+// ExpiresAt is the derivation deadline: the original request's own expiry,
+// after which no child can be derived. A derived child runs in its own
+// bounded window (repairflow), never beyond that window and never with more
+// calls or bytes than this capacity.
 type RepairAllowance struct {
 	Limits              ModelLimits
 	OriginalLimits      ModelLimits
@@ -57,6 +61,12 @@ func (db *DB) ReadRepairAllowance(ctx context.Context, work, candidate, allocati
 	}
 	return readRepairAllowance(ctx, db.Pool, work, candidate, allocation)
 }
+
+// readRepairAllowance reads the sealed parent's unused capacity. Its deadline
+// is the original request's expiry, not the parent's budget, allocation or
+// claim expiry: those bound the first attempt's pod (its claim), which ends
+// before verification and review can reject its candidate, so a repair bound
+// by them could not run.
 func readRepairAllowance(ctx context.Context, q Querier, work, candidate, allocation string) (RepairAllowance, error) {
 	var a RepairAllowance
 	var live bool
@@ -64,7 +74,7 @@ func readRepairAllowance(ctx context.Context, q Querier, work, candidate, alloca
  LEAST(b.max_input_bytes-b.reserved_input_bytes,a.max_input_bytes-a.reserved_input_bytes),
  LEAST(b.max_output_bytes-b.reserved_output_bytes,a.max_output_bytes-a.reserved_output_bytes),
  b.max_calls,b.max_input_bytes,b.max_output_bytes,a.response_limit,m.config_digest,
- LEAST(b.expires_at,a.expires_at,e.expires_at,e.claim_until),LEAST(b.expires_at,a.expires_at,e.expires_at,e.claim_until)>clock_timestamp()
+ e.expires_at,e.expires_at>clock_timestamp()
  FROM model_budgets b JOIN model_allocations a ON a.work_item_uuid=b.work_item_uuid
  JOIN execution_candidates c ON c.allocation_id=a.id AND c.request_id=$2
  JOIN execution_requests e ON e.id=c.request_id AND e.work_item_uuid=b.work_item_uuid

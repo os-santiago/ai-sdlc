@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -253,6 +254,7 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	if err != nil {
 		return Prepared{}, ErrAuthority
 	}
+	var focus contextpack.Focus
 	if c.Repair != nil || c.ExternalReview != nil {
 		want := ""
 		if c.Repair != nil {
@@ -272,6 +274,7 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 		if e != nil {
 			return Prepared{}, ErrAuthority
 		}
+		focus = repairFocus(assignment, delta)
 	}
 	// Without a repair the workspace source is the original source: share the
 	// immutable encoding instead of holding the same bytes twice.
@@ -281,7 +284,7 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 			return Prepared{}, ErrAuthority
 		}
 	}
-	if err = bindWorkspace(ctx, &assignment, bundle, in.Policy.ProjectSHA256); err != nil {
+	if err = bindWorkspace(ctx, &assignment, bundle, focus, in.Policy.ProjectSHA256); err != nil {
 		return Prepared{}, err
 	}
 	if (c.Repair != nil && assignment.TreeSHA256 != c.Repair.ParentTreeSHA256) ||
@@ -327,13 +330,43 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 // one bundle, the tree the generator receives: after a repair's or an external
 // review round's delta, whose tree prepare then checks against the parent.
 // Building both in one call keeps the pack from describing another tree.
-func bindWorkspace(ctx context.Context, a *executor.Assignment, bundle workspacebundle.Bundle, projectSHA256 string) error {
+// focus is a repair's (repairFocus); empty for any other generation.
+func bindWorkspace(ctx context.Context, a *executor.Assignment, bundle workspacebundle.Bundle, focus contextpack.Focus, projectSHA256 string) error {
 	tree, err := bundle.TreeDigest()
 	if err != nil {
 		return ErrAuthority
 	}
 	a.TreeSHA256 = tree
-	return addContextPack(ctx, a, bundle, projectSHA256)
+	return addContextPack(ctx, a, bundle, focus, projectSHA256)
+}
+
+// repairFocus is what a repair generation's context pack starts from, taken
+// only from facts the controller already holds and has checked: the paths the
+// external review round's items name and their text, or the authenticated
+// review feedback of a review repair, and the paths the parent candidate's
+// verified delta changed (its cumulative change against the original source,
+// so the files the repair continues from). Deleted paths are not in the
+// workspace and select nothing. The pack only compares these names with the
+// workspace's paths under its own eligibility rules (contextpack.BuildFocused).
+func repairFocus(a executor.Assignment, delta candidate.Delta) contextpack.Focus {
+	var f contextpack.Focus
+	if a.Repair != nil {
+		f.Text = a.Repair.Feedback
+	}
+	if a.ExternalReview != nil {
+		texts := make([]string, 0, len(a.ExternalReview.Items))
+		for _, item := range a.ExternalReview.Items {
+			f.Paths = append(f.Paths, item.Path)
+			texts = append(texts, item.Text)
+		}
+		f.Text = strings.Join(texts, "\n")
+	}
+	for _, change := range delta.Changes {
+		if change.After != nil {
+			f.Changed = append(f.Changed, change.Path)
+		}
+	}
+	return f
 }
 
 // addContextPack adds the bounded repository context (contextpack) to a
@@ -343,12 +376,14 @@ func bindWorkspace(ctx context.Context, a *executor.Assignment, bundle workspace
 // calls on. It runs here, in the controller, because the verified workspace
 // bundle (after any repair delta, so the tree the generator receives) is
 // already in memory: it needs no network, Pod or new trust boundary, and
-// it selects files only by matching issue names against bundle paths within
-// the manifest's publication scope, never by model output (a repair's file
-// contents can be model-written; they stay fenced untrusted data). The manifest is
+// it selects files only by matching names against bundle paths within the
+// manifest's publication scope: the issue's names and, for a repair, its
+// focus (repairFocus), never output of the generation that receives the pack
+// (a repair's file contents can be model-written; they stay fenced untrusted
+// data). The manifest is
 // the one the authorizing policy binds; a concurrent reload refuses at
 // "manifest". Generations without tools keep their original assignment.
-func addContextPack(ctx context.Context, a *executor.Assignment, bundle workspacebundle.Bundle, projectSHA256 string) error {
+func addContextPack(ctx context.Context, a *executor.Assignment, bundle workspacebundle.Bundle, focus contextpack.Focus, projectSHA256 string) error {
 	if a.Tools == nil {
 		return nil
 	}
@@ -356,7 +391,7 @@ func addContextPack(ctx context.Context, a *executor.Assignment, bundle workspac
 	if !ok {
 		return authorityStop("manifest")
 	}
-	pack, err := contextpack.Build(ctx, contextpack.Issue{Title: a.Title, Body: a.Body, AcceptanceCriteria: a.AcceptanceCriteria}, bundle, m)
+	pack, err := contextpack.BuildFocused(ctx, contextpack.Issue{Title: a.Title, Body: a.Body, AcceptanceCriteria: a.AcceptanceCriteria}, focus, bundle, m)
 	if err != nil {
 		return ErrAuthority
 	}

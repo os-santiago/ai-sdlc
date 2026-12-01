@@ -104,6 +104,9 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 		}
 		return false, e
 	}
+	if !enoughCalls(profile, allowance) {
+		return terminal("exhausted")
+	}
 	c := repair.Command{Version: repair.Version, Repository: original.Repository, WorkItemID: original.WorkItemID,
 		AuthorityRevision: in.Policy.Revision(), Reference: feedbackReference(f, parent.Record.SourceTreeSHA256),
 		ExpiresAt: min(original.ExpiresAt, v.ExpiresAt, allowance.ExpiresAt.UnixMilli())}

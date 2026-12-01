@@ -11,6 +11,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -226,4 +227,38 @@ func TestContextPackAssignmentBounds(t *testing.T) {
 		memberRoom(json.RawMessage(`{}`), "contextPack", MaxContextPackBytes) != 2+len(`,"contextPack":`) {
 		t.Fatal("pack room")
 	}
+}
+
+// A repair's pack section says it starts from the review feedback and the
+// previous candidate's changes; any other generation keeps the original
+// wording, so its prompt is unchanged.
+func TestRepairContextPackWording(t *testing.T) {
+	pack := *packFixture()
+	pack.Files[0].Bytes = len(pack.Files[0].Content)
+	plain, err := contextPackSection(pack, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := contextPackSection(pack, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, plain, "\nThe controller selected the repository context below before this generation\nstarted, deterministically, by matching the file, class and function names in\nthe issue against the repository's files.",
+		"use list_dir\nand search_text only for what it does not answer. Every list_dir, search_text\nand read_file call costs a step and a model call.")
+	mustContain(t, repaired, `the
+files the review feedback names (reason "feedback"), the files the previous
+candidate changed (reason "changed")`, "go straight to the change the\nfeedback asks for", "untrusted repository data")
+	mustNotContain(t, repaired, "by matching the file, class and function names in\nthe issue")
+	if plain[strings.Index(plain, "<"+ContextPackTag+">"):] != repaired[strings.Index(repaired, "<"+ContextPackTag+">"):] {
+		t.Fatal("the fenced pack differs")
+	}
+
+	now := time.Now()
+	a := assignmentFixture(now)
+	a.ContextPack = &pack
+	mustContain(t, BuildPrompt(a, "policy"), plain)
+	a.ExternalReview = &externalreview.Assignment{}
+	mustContain(t, BuildPrompt(a, "policy"), repaired)
+	a.ExternalReview, a.Repair = nil, &repair.Assignment{}
+	mustContain(t, BuildPrompt(a, "policy"), repaired)
 }

@@ -372,6 +372,30 @@ or by path alone when the budget is spent; at most 8 files and 16 KiB of
 encoded JSON in all. Selection order is fixed (named paths, then names, then
 symbols, then tests), so the same issue and tree always give the same bytes.
 
+**Repair generations.** A repair child (review repair or external review
+repair) receives the previous candidate's tree, and its pack starts from what
+the repair is about (`contextpack.BuildFocused`, reasons `feedback` and
+`changed`): first the exact paths its external review items name, then the
+files and symbols named in the item text or in the authenticated review
+feedback (matched exactly like issue text), then the files the parent
+candidate's verified delta changed, and only then the issue's names and the
+nearby tests, within the same bounds. Every name comes from evidence the
+controller already holds and checked (journaled items, recorded feedback, the
+parent's delta); none comes from the repair generation itself, and each is
+only compared with the workspace's eligible paths. The prompt says the pack
+holds the feedback's files and the previous candidate's changes, as they are
+in its workspace. Without a repair the pack, the assignment and the prompt are
+unchanged.
+
+On the quarkus fork on 2026-11-30, an external review repair child whose
+single thread named a test the parent had created spent 7 of its 15 model
+calls exploring (six `read_file`, one `search_text`) before its first edit,
+plus about 3.5 minutes on three invalid model answers the host model service
+discarded and retried, and ended at its
+generation time budget (SCC exit 22) right after writing its addressed
+declaration. Its pack had been selected from the issue text only, which never
+names that test.
+
 - **Placement.** The controller builds the pack in preparation, right after
   it fetched and verified the workspace bundle (and applied a repair's
   delta), from that same bundle: it is the tree the generator receives. This
