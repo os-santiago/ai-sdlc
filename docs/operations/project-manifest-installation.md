@@ -407,14 +407,14 @@ digest of the base image you pushed to the registry.
 
 | Field | Rule |
 |---|---|
-| `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment). It cannot be `default`, a `kube-*` namespace or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `local-path-storage`, `tekton-pipelines`, `tekton-pipelines-resolvers`) |
-| `registry` | `host:port`: a lowercase cluster DNS name or an IPv4 address, and a port from 1 to 65535. No scheme, credentials, path, query or IPv6 literal. With `--delivery` it must be the pinned delivery registry, `registry.ai-sdlc-delivery.svc.cluster.local:5000` |
+| `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment) and differ from the chart's runtime namespace. It cannot be a cluster, platform or runtime namespace: `default`, `openshift`, `konflux`, `cert-manager`, `local-path-storage`, `kind-registry`, `build-service`, `integration-service`, `release-service`, any `kube-*`, `openshift-*`, `tekton-*` or `konflux-*` namespace, or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `ai-sdlc-browser`, `ai-sdlc-vuln-intake`, `ai-sdlc-platform`) |
+| `registry` | `host:port` with a port from 1 to 65535 and a cluster-local host: a Service DNS name (`name.namespace.svc` or `name.namespace.svc.cluster.local`) or a private (RFC 1918) IPv4 address. Loopback, link-local (including cloud metadata), unspecified and public addresses, `localhost`, short names, a scheme, credentials, a path, a query and IPv6 literals are refused. With `--delivery` it must be the pinned delivery registry, `registry.ai-sdlc-delivery.svc.cluster.local:5000` |
 | `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest. Each repository path component starts and ends with a lowercase letter or digit, separated only by `.`, `_`, `__` or dashes (OCI distribution) |
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
 | `modules` | 1–8 modules, with distinct names and distinct Deployments |
 | `modules[].name` | A `tekton.modules` entry (the Maven module the reviewed catalog builds) that is also a DNS label: it names the module's image repository. A manifest with `delivery` therefore needs a `tekton` section |
-| `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**` |
+| `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**`. A glob that a `publication.deny` pattern or the always-denied repository automation (`.github/**`, `**/.gitmodules`, `**/.gitattributes`, `**/CODEOWNERS`) fully covers is refused: it could never select its module |
 | `modules[].deployment`, `modules[].container` | DNS labels: the Deployment in `namespace` and the container whose image is replaced |
 | `modules[].port` | The container port the smoke checks reach: 1–65535 |
 | `modules[].smoke` | 1–4 distinct absolute request paths of at most 256 bytes, in canonical form (no `.` or `..` segments, `//` or trailing `/`), from `A-Z a-z 0-9 . _ ~ / -`: no host, query, fragment or percent-encoding. Each must answer 200 after a rollout |
@@ -449,17 +449,23 @@ Set `merge.rulesetID` to that value and run the same command again.
 
 **Delivery:** `--delivery` (or `"delivery": true` in the config file)
 enables the delivery station for the manifest's `delivery` section. It is off
-by default, and omitting it on a later install turns the station off. The
-installer refuses it, before any effect, without a manifest that declares
-`delivery`, when `delivery.namespace` differs from `--environment` (for an
-existing installation, the environment its authority policy is bound to),
-without `--merge` (delivery acts on merged changes) and without `--tekton-ci`
-(the reviewed catalog builds the images). It sets the chart's
-`delivery.enabled`, which refuses to render without merge and a bound manifest
-whose `delivery.namespace` equals the policy environment. The installer and
-the chart also refuse a `delivery.registry` other than the pinned delivery
-registry (`registry.ai-sdlc-delivery.svc.cluster.local:5000`). The option runs
-the [delivery controller](delivery-controller.md); its image pin
+by default, and omitting it on a later install turns the station off. Before
+any tool or cluster call (plan and local), the installer refuses it without a
+manifest that declares `delivery`, when `delivery.namespace` differs from
+`--environment`, without `--merge` (delivery acts on merged changes) and
+without `--tekton-ci` (the reviewed catalog builds the images). These checks
+read only the section's presence and namespace: `plan` does not run the strict
+field validation. With `--delivery`, `local` runs the pinned migrator's strict
+validation (every rule above) in a network-less container after the provider
+check and before the cluster is created or changed. On an existing
+installation the namespace is checked again against the environment its
+authority policy is bound to. The option sets the chart's `delivery.enabled`,
+which refuses to render without merge, without a bound manifest whose
+`delivery.namespace` equals the policy environment, or when that namespace is
+the runtime namespace. The installer and the chart also refuse a
+`delivery.registry` other than the pinned delivery registry
+(`registry.ai-sdlc-delivery.svc.cluster.local:5000`). The option runs the
+[delivery controller](delivery-controller.md); its image pin
 `delivery-images.json` (`tools/install_images.py --include-delivery`) must sit
 beside the image lock or be passed with `--delivery-images`. The plan and the
 installation record report `deliveryStation` with the namespace. `deliveryEnabled` keeps

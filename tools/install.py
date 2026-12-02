@@ -971,6 +971,15 @@ def _main(argv, stack):
     if not provider or not shutil.which(provider):
         raise ValueError('Install Docker or Podman, then rerun; the installer does not change host privileges.')
     run([provider, 'info'], stdout=subprocess.DEVNULL)
+    if delivery and args.command == 'local':
+        # The pinned migrator's strict manifest validation (delivery included)
+        # before any cluster, Secret or chart effect, with a throwaway policy
+        # for the same scope; nothing it generates is kept or printed.
+        lock = image_lock(args.images)
+        migrator = lock['image']['repository'] + '@' + lock['migrator']['digest']
+        project_install.compile_installation(run, provider, migrator,
+                                             identity_material(provider, migrator, args.repository, args.environment)['policy'],
+                                             project_manifest)
     openshift = args.platform == 'openshift'
     if args.command == 'local' and not openshift:
         host_prerequisites(args.configure_host)

@@ -71,6 +71,9 @@ var (
 	// port without leading zeros; the host is checked further below.
 	registryAddress = regexp.MustCompile(`^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*):([1-9][0-9]{0,4})$`)
 	numericLabel    = regexp.MustCompile(`^[0-9]+$`)
+	// serviceHost is a Kubernetes Service DNS name: service.namespace.svc,
+	// optionally followed by .cluster.local.
+	serviceHost = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc(\.cluster\.local)?$`)
 	// baseRepository is the repository of an image reference: one or more
 	// OCI distribution path components, each starting and ending with an
 	// alphanumeric character.
@@ -78,11 +81,17 @@ var (
 	// smokePath is an absolute path in a conservative character set: no
 	// query, fragment, percent-encoding or authority.
 	smokePath = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
-	// reservedNamespaces hold the cluster's or the runtime's own workloads;
-	// production is never one of them.
+	// reservedNamespaces hold the cluster's, the platform's or the runtime's
+	// own workloads (every namespace the chart, the installer and the deploy
+	// assets create or use); production is never one of them. The chart also
+	// refuses its own configurable runtime namespace.
 	reservedNamespaces = []string{"default", "ai-sdlc-runtime", "ai-sdlc-ci", "ai-sdlc-dependencies", "ai-sdlc-delivery",
-		"ai-sdlc-executors", "ai-sdlc-verifiers", "ai-sdlc-reviewers", "ai-sdlc-builds", "local-path-storage",
-		"tekton-pipelines", "tekton-pipelines-resolvers"}
+		"ai-sdlc-executors", "ai-sdlc-verifiers", "ai-sdlc-reviewers", "ai-sdlc-builds", "ai-sdlc-browser",
+		"ai-sdlc-vuln-intake", "ai-sdlc-platform", "kind-registry", "local-path-storage", "cert-manager", "openshift",
+		"konflux", "build-service", "integration-service", "release-service"}
+	// reservedNamespacePrefixes are platform namespace families: Kubernetes,
+	// OpenShift, Tekton (pipelines, resolvers, operator, results) and Konflux.
+	reservedNamespacePrefixes = []string{"kube-", "openshift-", "tekton-", "konflux-"}
 )
 
 // DeliverySection returns a copy of the manifest's delivery section, or false
@@ -151,9 +160,13 @@ func (module DeliveryModule) matchesAny(changed []string) bool {
 	return false
 }
 
-// ValidRegistry reports whether registry is host:port: a lowercase DNS name
-// or an IPv4 address, and a port from 1 to 65535, with no scheme, userinfo,
-// path, query or IPv6 literal.
+// ValidRegistry reports whether registry is host:port with a port from 1 to
+// 65535 and a cluster-local host: a Service DNS name (name.namespace.svc or
+// name.namespace.svc.cluster.local) or a private (RFC 1918) IPv4 address.
+// Loopback, link-local (including cloud metadata), unspecified and public
+// addresses, localhost, short names, a scheme, userinfo, a path, a query and
+// IPv6 literals are refused: images are pushed from inside the cluster and
+// must never leave it.
 func ValidRegistry(registry string) bool {
 	match := registryAddress.FindStringSubmatch(registry)
 	if match == nil {
@@ -168,10 +181,10 @@ func ValidRegistry(registry string) bool {
 	// must be an IPv4 address in dotted decimal. The pattern admits no ':',
 	// so only IPv4 parses, and ParseAddr refuses leading zeros.
 	if numericLabel.MatchString(labels[len(labels)-1]) {
-		_, err := netip.ParseAddr(host)
-		return err == nil
+		address, err := netip.ParseAddr(host)
+		return err == nil && address.IsPrivate()
 	}
-	return true
+	return serviceHost.MatchString(host)
 }
 
 // ValidSmokePath reports whether p is a clean absolute request path without
@@ -181,8 +194,15 @@ func ValidSmokePath(p string) bool {
 }
 
 func validNamespace(namespace string) bool {
-	return dnsLabel.MatchString(namespace) && !strings.HasPrefix(namespace, "kube-") &&
-		!slices.Contains(reservedNamespaces, namespace)
+	if !dnsLabel.MatchString(namespace) || slices.Contains(reservedNamespaces, namespace) {
+		return false
+	}
+	for _, prefix := range reservedNamespacePrefixes {
+		if strings.HasPrefix(namespace, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d Delivery) validate(m Manifest) error {
@@ -219,7 +239,7 @@ func (module DeliveryModule) validate(m Manifest) error {
 	}
 	seen := map[string]bool{}
 	for _, glob := range module.Paths {
-		if validGlob(glob) != nil || seen[glob] || !m.Publication.allowsGlob(glob) {
+		if validGlob(glob) != nil || seen[glob] || !m.Publication.allowsGlob(glob) || m.Publication.deniesGlob(glob) {
 			return ErrManifest
 		}
 		seen[glob] = true
@@ -240,6 +260,18 @@ func (module DeliveryModule) validate(m Manifest) error {
 func (p Publication) allowsGlob(glob string) bool {
 	for _, allow := range p.Allow {
 		if globWithin(glob, allow) {
+			return true
+		}
+	}
+	return false
+}
+
+// deniesGlob reports whether a deny pattern (the publication's or the
+// always-denied repository automation) covers every path glob matches: such
+// a glob could never select its module.
+func (p Publication) deniesGlob(glob string) bool {
+	for _, deny := range append(append([]string{}, alwaysDenied...), p.Deny...) {
+		if globWithin(glob, deny) {
 			return true
 		}
 	}
