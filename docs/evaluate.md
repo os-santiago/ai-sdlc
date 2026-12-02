@@ -150,13 +150,13 @@ an ownership record of the cluster exists that this run did not create.
 **One run per cluster.** For each cell the kit holds a lock,
 `<state>/ai-sdlc/<cluster>/eval-kit.lock`, so a second evaluation naming the
 same cluster stops instead of recreating it. Before the caches, run and
-report phases, the kit and the playbooks check that the live cluster is the
-one this run installed for the cell, and that its nodes still exist. If
-they are gone, the cluster phase runs again; a cell whose battery already
-ran is refused. A cell whose battery ran but whose report did not goes
-first on a resume, whatever the roles order, and no other cell's cluster
-phase runs while such a report is pending: the `kube-system` namespace UID, as
-recorded by the installer.
+report phases, the kit and the playbooks check two things. The live cluster
+must be the one this run installed for the cell, identified by the
+`kube-system` namespace UID the installer recorded. Its nodes must still
+exist. If they are gone, the cluster phase runs again; a cell whose battery
+already ran is refused. A cell whose battery ran but whose report did not
+goes first on a resume, whatever the roles order. No other cell's cluster
+phase runs while such a report is pending.
 
 If a cluster with the name exists and this run did not create it, the
 cluster phase stops. It prints that cluster's UID. To delete exactly that
@@ -224,7 +224,11 @@ A rerun refuses these cases instead of guessing:
 If the battery itself was interrupted, the rerun keeps the partial report as
 `battery-partial-<time>-<unique>.json` and runs the battery again. A
 report cut by an interrupted write is unreadable. It is kept as
-`battery-corrupt-<time>-<unique>.json` and left out of the joined report. The joined report
+`battery-corrupt-<time>-<unique>.json`. It is not joined, because it cannot
+be parsed. The joined report names it, is marked resumed, and warns that no
+first-attempt result of the cell can be trusted, because the attempts in
+that file are missing. An empty file left by an interrupted rename is named
+the same way. The joined report
 includes every partial report and is marked **resumed**. Each issue is
 scored by its latest run, and the report names the issues that ran more
 than once, so a retried issue never reads as a first-attempt success.

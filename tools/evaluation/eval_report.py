@@ -352,7 +352,7 @@ def current(factory, battery):
         return False
 
 
-def build(batteries, measure=None, factory=None, work=None, seeded=(), model_alias=None, release=None):
+def build(batteries, measure=None, factory=None, work=None, seeded=(), model_alias=None, release=None, unreadable=()):
     """The report from parsed inputs.
 
     batteries is a list of (name, digest, report); measure, factory and work
@@ -539,12 +539,16 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
     # A resumed run: an interrupted battery's report joined with the battery
     # that ran again. Each row is scored by its latest run, so its attempts
     # alone would hide the earlier runs' attempts; the rows count every run.
+    # An unreadable battery report (cut by an interrupted write) is a resumed
+    # run too: its attempts are missing, so it is named, never silently lost.
     batteries_seen = [src for src in sources if src['kind'] == 'battery']
-    if len(batteries_seen) > 1 and any(src['partial'] for src in batteries_seen):
+    if unreadable or (len(batteries_seen) > 1 and any(src['partial'] for src in batteries_seen)):
         report['resumed'] = {
             'partialBatteries': [src['name'] for src in batteries_seen if src['partial']],
             'issuesWithEarlierRuns': sorted(r['key'] for r in inside if (r['battery'] or {}).get('runs', 0) > 1),
         }
+        if unreadable:
+            report['resumed']['unreadableBatteries'] = sorted(unreadable)
     return report
 
 
@@ -709,7 +713,9 @@ def markdown(report):
         lines[lines.index('## Denominator'):lines.index('## Denominator')] = [
             '**Resumed run.** Interrupted battery reports joined: %s. Issues run more than once: %s. Each issue is scored '
             'by its latest run; its attempts and first-attempt result must be read across all runs (marked in the Attempts column).'
-            % (', '.join(r['partialBatteries']), ', '.join(r['issuesWithEarlierRuns']) or 'none'), '']
+            % (', '.join(r['partialBatteries']) or 'none', ', '.join(r['issuesWithEarlierRuns']) or 'none')
+            + (' Unreadable battery reports excluded: %s. Their attempts are missing here, so no first-attempt result of '
+               'this cell can be trusted.' % ', '.join(r['unreadableBatteries']) if r.get('unreadableBatteries') else ''), '']
     labels = (('seeded', 'Seeded'), ('triggered', 'Triggered'), ('finished', 'Finished'),
               ('inProgressOrIncomplete', 'In progress or incomplete'), ('inProgress', '- in progress'),
               ('incomplete', '- incomplete'), ('notTriggered', 'Not triggered'), ('delivered', 'Delivered'),
@@ -857,6 +863,9 @@ def main(argv=None, fetch=fetch_console):
                              'delivered or refused (repeatable; default: the battery issues)')
     parser.add_argument('--model-alias', type=alias, help='Model alias for batteries that do not record one')
     parser.add_argument('--release', help='Release for batteries that do not record an installation revision')
+    parser.add_argument('--unreadable-battery', type=Path, action='append', default=[],
+                        help='A battery report that cannot be read (for example cut by an interrupted write): named in '
+                             'the report, which is then marked resumed (repeatable)')
     parser.add_argument('--output', type=Path, required=True, help='Directory for eval-report.json and eval-report.md')
     args = parser.parse_args(argv)
     if args.fetch_console and (args.factory or args.work):
@@ -877,7 +886,8 @@ def main(argv=None, fetch=fetch_console):
             return path.name, digest, document
         batteries = [load(p) for p in args.battery]
         loaded = {name: load(getattr(args, name)) if getattr(args, name) else None for name in ('measure', 'factory', 'work')}
-        report = build(batteries, seeded=args.seeded, model_alias=args.model_alias, release=args.release, **loaded)
+        report = build(batteries, seeded=args.seeded, model_alias=args.model_alias, release=args.release,
+                       unreadable=[p.name for p in args.unreadable_battery], **loaded)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     text, md = render(report)

@@ -563,7 +563,9 @@ class PlaybookGuards(unittest.TestCase):
         self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
         self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
         argv = self.eval_calls('eval_report')[0]
-        self.assertEqual([a for a in argv if 'corrupt' in a], [])
+        # Named as unreadable (the report marks the run resumed), never joined as a battery.
+        self.assertEqual([a for a in argv if 'corrupt' in a and not a.startswith('--unreadable-battery=')], [])
+        self.assertEqual(len([a for a in argv if a.startswith('--unreadable-battery=')]), 1)
 
     def test_recreate_refuses_an_existing_cluster_the_kit_did_not_expect(self):
         self.assert_failed('cluster.yml', 'rerun with --confirm %s@uid-1' % CLUSTER, **self.recreate(ai_sdlc_expect_no_cluster=True))
@@ -680,13 +682,19 @@ class PlaybookGuards(unittest.TestCase):
         self.scenario['tables'] = []
         self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
         for stamp in ('20261201T020000Z', '20261201T010000Z'):
-            (self.cell / ('battery-partial-%s.json' % stamp)).write_text('{}')
+            (self.cell / ('battery-partial-%s.json' % stamp)).write_text('{"issues": []}')
+        # An empty reservation and a corrupt report are named as unreadable, never joined.
+        (self.cell / 'battery-partial-20261201T030000Z-x.json').write_text('')
+        (self.cell / 'battery-corrupt-20261201T040000Z-y.json').write_text('{"iss')
         self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
         argv = self.eval_calls('eval_report')[0]
         batteries = [a.split('=', 1)[1] if a.startswith('--battery=') else argv[i + 1]
                      for i, a in enumerate(argv) if a.startswith('--battery')]
         self.assertEqual(batteries, [str(self.cell / 'battery-partial-20261201T010000Z.json'),
                                      str(self.cell / 'battery-partial-20261201T020000Z.json'), str(self.cell / 'battery.json')])
+        unreadable = sorted(a.split('=', 1)[1] for a in argv if a.startswith('--unreadable-battery='))
+        self.assertEqual(unreadable, [str(self.cell / 'battery-corrupt-20261201T040000Z-y.json'),
+                                      str(self.cell / 'battery-partial-20261201T030000Z-x.json')])
 
     def test_report_rebuilds_from_saved_console_documents(self):
         self.eval_source()

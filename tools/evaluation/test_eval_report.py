@@ -163,6 +163,10 @@ class Golden(unittest.TestCase):
         md = eval_report.markdown(report)
         self.assertIn('**Resumed run.** Interrupted battery reports joined: b0.json', md)
         self.assertIn('1 (latest of 2 runs)', md)
+        # An unreadable report from an earlier interruption is named and marks the run resumed.
+        lost = build(rerun, unreadable=['battery-corrupt-x.json'])
+        self.assertEqual(lost['resumed']['unreadableBatteries'], ['battery-corrupt-x.json'])
+        self.assertIn('Unreadable battery reports excluded: battery-corrupt-x.json', eval_report.markdown(lost))
         # One battery, partial or not, is not a resumed run.
         self.assertNotIn('resumed', build(partial))
         self.assertNotIn('resumed', build(rerun))

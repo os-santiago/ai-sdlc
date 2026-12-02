@@ -79,9 +79,13 @@
     quiet: true
 
 # Every refusal above runs before anything is deleted.
-# Under the installer's lock, so no installer can start in between, and only
-# while the live cluster is still the one the ownership checks verified.
-- name: Delete the kind cluster
+# One section under the installer's lock, so no installer can start before
+# the last deletion: the cluster (only while its live UID is still the one
+# the ownership checks verified), then the shared directory, which kind
+# delete leaves with the old volumes' directories (never crossing file
+# systems), then the ownership record, which kind delete (here or earlier,
+# by hand) leaves behind and which describes no cluster any more.
+- name: Delete the cluster, its shared directory and its ownership record under the installer lock
   ansible.builtin.command:
     argv:
       - flock
@@ -92,50 +96,42 @@
       - sh
       - -c
       - >-
+        if [ "$7" = yes ]; then
         uid=$("$2" --kubeconfig "$3" --context "$4" --request-timeout=30s get namespace kube-system
-        -o jsonpath='{.metadata.uid}') || exit 76; [ "$uid" = "$1" ] || exit 77; exec "$5" delete cluster --name "$6"
+        -o jsonpath='{.metadata.uid}') || exit 76; [ "$uid" = "$1" ] || exit 77;
+        "$5" delete cluster --name "$6" || exit 78; fi;
+        if [ -n "$8" ]; then rm -rf --one-file-system -- "$8" || exit 79; fi;
+        if [ -n "$9" ]; then rm -f -- "$9" || exit 80; fi
       - sh
-      - "{{ ai_sdlc_cluster_uid.stdout }}"
+      - "{{ ai_sdlc_cluster_uid.stdout | default('') }}"
       - "{{ ai_sdlc_tools.kubectl }}"
       - "{{ ai_sdlc_kubeconfig }}"
       - "{{ ai_sdlc_kube_context }}"
       - "{{ ai_sdlc_tools.kind }}"
       - "{{ ai_sdlc_cluster }}"
+      - "{{ 'yes' if ai_sdlc_cluster_exists else 'no' }}"
+      - "{{ ai_sdlc_shared_dir if ai_sdlc_delete_shared_dir | bool and ai_sdlc_shared_stat.stat.exists | default(false) else '' }}"
+      - "{{ (ai_sdlc_state_dir + '/ownership.json') if ai_sdlc_marker != {} else '' }}"
   environment: "{{ ai_sdlc_environment }}"
   register: ai_sdlc_recreate_delete
-  when: ai_sdlc_cluster_exists
+  when: >-
+    ai_sdlc_cluster_exists or ai_sdlc_marker != {}
+    or (ai_sdlc_delete_shared_dir | bool and ai_sdlc_shared_stat.stat.exists | default(false))
   changed_when: true
   failed_when: false
 
-- name: Require the deletion of the verified cluster
+- name: Require the deletions
   ansible.builtin.assert:
     that: ai_sdlc_recreate_delete.rc | default(0) == 0
     fail_msg: >-
       {{ {75: 'An installer took ' + ai_sdlc_state_dir + '/ansible-install.lock; nothing was deleted.',
           76: 'Could not read the cluster identity again; nothing was deleted.',
-          77: ai_sdlc_cluster + ' is no longer the verified cluster; nothing was deleted.'}
-         .get(ai_sdlc_recreate_delete.rc | default(0), 'kind delete failed: ' + (ai_sdlc_recreate_delete.stderr | default(''))) }}
+          77: ai_sdlc_cluster + ' is no longer the verified cluster; nothing was deleted.',
+          78: 'kind delete failed: ' + (ai_sdlc_recreate_delete.stderr | default('')),
+          79: 'Removing ' + ai_sdlc_shared_dir + ' failed after the cluster was deleted.',
+          80: 'Removing the stale ownership record failed.'}
+         .get(ai_sdlc_recreate_delete.rc | default(0), 'deletion failed (exit ' + (ai_sdlc_recreate_delete.rc | default('?') | string) + ')') }}
     quiet: true
-
-# kind delete leaves the host directory and its caches; a new cluster would
-# otherwise see the old volumes' directories.
-- name: Delete the shared directory
-  when:
-    - ai_sdlc_delete_shared_dir | bool
-    - ai_sdlc_shared_stat.stat.exists
-  block:
-    - name: Remove the shared directory without crossing file systems
-      ansible.builtin.command:
-        argv: [rm, -rf, --one-file-system, --, "{{ ai_sdlc_shared_dir }}"]
-        removes: "{{ ai_sdlc_shared_dir }}"
-
-# kind delete (here or earlier, by hand) leaves the ownership record; one
-# whose cluster is gone describes nothing and is replaced by the installer.
-- name: Remove a stale ownership record
-  ansible.builtin.file:
-    path: "{{ ai_sdlc_state_dir }}/ownership.json"
-    state: absent
-  when: ai_sdlc_marker != {}
 
 - name: Record the deleted cluster
   ansible.builtin.set_fact:
