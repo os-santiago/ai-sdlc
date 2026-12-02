@@ -78,7 +78,14 @@ KIT_IDENTITY = ['-c', 'user.name=ai-sdlc evaluation kit', '-c', 'user.email=nore
 
 
 def run(argv, check=True, **kwargs):
-    """Run a command; tests replace this."""
+    """Run a command; tests replace this.
+
+    A command whose output is not captured writes its stdout to stderr, so
+    tool chatter (for example the URL `gh repo create` prints) never mixes
+    into the single JSON document this script writes on stdout.
+    """
+    if not kwargs.get('capture_output') and 'stdout' not in kwargs:
+        kwargs['stdout'] = sys.stderr
     return subprocess.run(argv, check=check, text=True, **kwargs)
 
 

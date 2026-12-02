@@ -521,3 +521,38 @@ class CliTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RunOutputTests(unittest.TestCase):
+    """The real run() keeps tool output off stdout, which carries the JSON."""
+
+    def test_uncaptured_command_output_goes_to_stderr(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err), \
+                mock.patch.object(subprocess, 'run') as real:
+            eval_repos.run(['gh', 'repo', 'create', 'o/r', '--public'])
+        self.assertIs(real.call_args.kwargs['stdout'], err)
+        self.assertEqual('', out.getvalue())
+
+    def test_captured_command_is_left_alone(self):
+        with mock.patch.object(subprocess, 'run') as real:
+            eval_repos.run(['gh', 'api', 'x'], capture_output=True)
+        self.assertNotIn('stdout', real.call_args.kwargs)
+        self.assertTrue(real.call_args.kwargs['capture_output'])
+
+    def test_explicit_stdout_is_kept(self):
+        sink = io.StringIO()
+        with mock.patch.object(subprocess, 'run') as real:
+            eval_repos.run(['git', 'status'], stdout=sink)
+        self.assertIs(real.call_args.kwargs['stdout'], sink)
+
+    def test_real_child_output_does_not_reach_stdout(self):
+        # A real child process, so the redirection is exercised end to end.
+        result = subprocess.run(
+            [sys.executable, '-c',
+             'import sys; sys.path.insert(0, %r); import eval_repos; '
+             'eval_repos.run([sys.executable, "-c", "print(\'https://github.com/o/r\')"]); '
+             'print("{}")' % str(Path(eval_repos.__file__).parent)],
+            capture_output=True, text=True, check=True)
+        self.assertEqual('{}\n', result.stdout)
+        self.assertIn('https://github.com/o/r', result.stderr)
