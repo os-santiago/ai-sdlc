@@ -10,6 +10,9 @@
 {{- if or (not .Values.merge.enabled) (not (kindIs "map" $deliveryManifest.delivery)) }}
 {{- fail "delivery requires merge and a project manifest with a delivery section" }}
 {{- end }}
+{{- if or (not $deliveryManifest.delivery.namespace) (not $deliveryPolicy.environment) }}
+{{- fail "delivery requires a namespace in the project manifest and an environment in the authority policy" }}
+{{- end }}
 {{- if ne (toString $deliveryManifest.delivery.namespace) (toString $deliveryPolicy.environment) }}
 {{- fail "delivery.namespace in the project manifest must equal the authority policy environment" }}
 {{- end }}

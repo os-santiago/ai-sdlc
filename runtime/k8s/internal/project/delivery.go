@@ -71,6 +71,10 @@ var (
 	// port without leading zeros; the host is checked further below.
 	registryAddress = regexp.MustCompile(`^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*):([1-9][0-9]{0,4})$`)
 	numericLabel    = regexp.MustCompile(`^[0-9]+$`)
+	// baseRepository is the repository of an image reference: one or more
+	// OCI distribution path components, each starting and ending with an
+	// alphanumeric character.
+	baseRepository = regexp.MustCompile(`^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$`)
 	// smokePath is an absolute path in a conservative character set: no
 	// query, fragment, percent-encoding or authority.
 	smokePath = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
@@ -184,6 +188,7 @@ func validNamespace(namespace string) bool {
 func (d Delivery) validate(m Manifest) error {
 	if !validNamespace(d.Namespace) || !ValidRegistry(d.Registry) ||
 		!pinnedImage.MatchString(d.BaseImage) || !strings.HasPrefix(d.BaseImage, d.Registry+"/") ||
+		!baseRepository.MatchString(strings.TrimPrefix(strings.SplitN(d.BaseImage, "@", 2)[0], d.Registry+"/")) ||
 		d.RolloutSeconds < MinDeliveryRolloutSeconds || d.RolloutSeconds > MaxDeliveryRolloutSeconds ||
 		d.SmokeSeconds < MinDeliverySmokeSeconds || d.SmokeSeconds > MaxDeliverySmokeSeconds ||
 		len(d.Modules) == 0 || len(d.Modules) > MaxDeliveryModules {

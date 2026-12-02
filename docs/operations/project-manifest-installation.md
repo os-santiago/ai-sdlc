@@ -409,7 +409,7 @@ digest of the base image you pushed to the registry.
 |---|---|
 | `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment). It cannot be `default`, a `kube-*` namespace or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `local-path-storage`, `tekton-pipelines`, `tekton-pipelines-resolvers`) |
 | `registry` | `host:port`: a lowercase cluster DNS name or an IPv4 address, and a port from 1 to 65535. No scheme, credentials, path, query or IPv6 literal |
-| `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest |
+| `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest. Each repository path component starts and ends with a lowercase letter or digit, separated only by `.`, `_`, `__` or dashes (OCI distribution) |
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
 | `modules` | 1–8 modules, with distinct names and distinct Deployments |

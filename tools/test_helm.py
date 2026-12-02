@@ -988,7 +988,10 @@ class ProjectManifestChartTests(unittest.TestCase):
                 ('no merge', dict(values({'enabled': True}, merge=False), publication={'enabled': True}), 'delivery requires merge'),
                 ('other namespace', values({'enabled': True}, manifest_json=other_namespace), 'must equal the authority policy environment'),
                 ('other environment', values({'enabled': True}, environment='ai-sdlc-staging'), 'must equal the authority policy environment'),
-                ('no environment', values({'enabled': True}, environment=None), 'must equal the authority policy environment')):
+                ('no environment', values({'enabled': True}, environment=None), 'and an environment in the authority policy'),
+                ('neither', values({'enabled': True}, environment=None, manifest_json=json.dumps(
+                    {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': {}}, separators=(',', ':'))),
+                 'requires a namespace in the project manifest')):
             with self.subTest(name):
                 refused = render(bad)
                 self.assertNotEqual(refused.returncode, 0)

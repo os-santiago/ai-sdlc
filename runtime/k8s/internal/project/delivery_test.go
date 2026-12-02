@@ -114,6 +114,18 @@ func TestInvalidDeliverySectionsAreRefused(t *testing.T) {
 		"base prefix host": func(m *Manifest) {
 			m.Delivery.BaseImage = deliveryRegistry + "0/base@sha256:" + strings.Repeat("b", 64)
 		},
+		"base underscore": func(m *Manifest) {
+			m.Delivery.BaseImage = deliveryRegistry + "/_base@sha256:" + strings.Repeat("b", 64)
+		},
+		"base dot end": func(m *Manifest) {
+			m.Delivery.BaseImage = deliveryRegistry + "/team/base.@sha256:" + strings.Repeat("b", 64)
+		},
+		"base triple under": func(m *Manifest) {
+			m.Delivery.BaseImage = deliveryRegistry + "/a___b@sha256:" + strings.Repeat("b", 64)
+		},
+		"base dash start": func(m *Manifest) {
+			m.Delivery.BaseImage = deliveryRegistry + "/team/-base@sha256:" + strings.Repeat("b", 64)
+		},
 		"base no repo": func(m *Manifest) { m.Delivery.BaseImage = deliveryRegistry + "@sha256:" + strings.Repeat("b", 64) },
 		// windows
 		"rollout low":  func(m *Manifest) { m.Delivery.RolloutSeconds = MinDeliveryRolloutSeconds - 1 },
@@ -259,6 +271,9 @@ func TestDeliveryBoundsAreInclusive(t *testing.T) {
 		"short host": func(m *Manifest) {
 			m.Delivery.Registry = "registry:5000"
 			m.Delivery.BaseImage = "registry:5000/library/base@sha256:" + strings.Repeat("c", 64)
+		},
+		"nested base": func(m *Manifest) {
+			m.Delivery.BaseImage = deliveryRegistry + "/team/super-heroes__jvm.base@sha256:" + strings.Repeat("c", 64)
 		},
 		"same allow glob":  func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"**/*.go"} },
 		"narrower literal": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/java/A.java"} },

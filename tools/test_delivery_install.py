@@ -222,6 +222,21 @@ class DeliveryConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     install_config.load(self.path)
 
+    def test_recorded_false_is_the_omitted_option(self):
+        # delivery: false is accepted wherever omitting it is: it requests nothing.
+        self.path.write_text(json.dumps(dict(self.full, delivery=False)))
+        args = install.argparse.Namespace(**{k: None for k in ('config', 'command', 'cluster', 'provider', 'repository', 'environment',
+                                                               'profile', 'images', 'independent_review', 'publication', 'merge',
+                                                               'project_manifest', 'delivery')})
+        args.config, args.command = self.path, 'local'
+        install_config.resolve(args)
+        self.assertIs(args.delivery, False)
+        output = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run'), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(install.main(['plan', '--config', str(self.path)]), 0)
+        self.assertNotIn('deliveryStation', json.loads(output.getvalue()))
+
     def test_recorded_option_plans_and_conflicts_with_the_command_line(self):
         self.path.write_text(json.dumps(dict(self.full, delivery=True)))
         output = io.StringIO()

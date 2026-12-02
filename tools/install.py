@@ -686,7 +686,7 @@ def _main(argv, stack):
     if args.external_review_repair and args.command in ('plan', 'local'):
         external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
     delivery = None
-    if args.delivery is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
+    if args.delivery and (args.command not in ('plan', 'local') or args.configure_prepared):
         # The prepared transition renders from its durable intent, which does
         # not record the option; refuse rather than silently omit it.
         raise ValueError('--delivery requires plan or local without --configure-prepared')
