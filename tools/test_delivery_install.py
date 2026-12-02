@@ -147,6 +147,7 @@ class DeliveryOptionTests(unittest.TestCase):
                      patch.object(install, 'shadow_intake_config', return_value={}), \
                      patch.object(install, 'configure_identities', side_effect=identities), \
                      patch('github_merge_install.reconcile', return_value={'RulesetID': 1}), \
+                     patch.object(install, 'configure_github_client'), \
                      patch.object(install, 'configure_publication_client', return_value='1'), \
                      patch.object(candidate_install, 'model_credentials', return_value='1'), \
                      patch.object(candidate_install, 'review_credentials'), \
