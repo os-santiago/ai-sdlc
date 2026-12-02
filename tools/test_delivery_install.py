@@ -117,12 +117,14 @@ class DeliveryOptionTests(unittest.TestCase):
     def test_local_install_passes_the_namespace_and_sets_the_values_switch(self):
         class ChartApplied(Exception):
             pass
-        def local(*options):
-            captured = {}
+        def local(*options, compile_error=None):
+            captured = {'events': []}
             with tempfile.TemporaryDirectory() as directory:
                 state = Path(directory) / 'ai-sdlc' / 'delivery-fixture'
                 def run(command, **kwargs):
                     argv = [str(v) for v in command]
+                    if argv[:2] == ['kind', 'create']:
+                        captured['events'].append('kind-create')
                     if argv[:3] == ['kind', 'get', 'clusters']:
                         return subprocess.CompletedProcess(argv, 0, '')
                     if argv[:3] == ['kind', 'export', 'kubeconfig']:
@@ -138,8 +140,16 @@ class DeliveryOptionTests(unittest.TestCase):
                 def identities(*args, **kwargs):
                     captured['delivery_namespace'] = kwargs.get('delivery_namespace')
                     return {'authority': {'policyJSON': json.dumps({'repository': REPOSITORY})}}
+                def compile_installation(run, provider, image, policy, manifest):
+                    captured['events'].append(('compile', image, policy, manifest['delivery']['namespace']))
+                    if compile_error:
+                        raise ValueError(compile_error)
+                def material(provider, image, repository, environment):
+                    return {'policy': {'repository': repository, 'environment': environment}}
                 import candidate_install
                 with patch.dict(os.environ, XDG_STATE_HOME=directory), \
+                     patch.object(install.project_install, 'compile_installation', side_effect=compile_installation), \
+                     patch.object(install, 'identity_material', side_effect=material), \
                      patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
                      patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
                      patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
@@ -154,14 +164,25 @@ class DeliveryOptionTests(unittest.TestCase):
                      patch.object(candidate_install, 'apply_source_credential'), \
                      patch.object(candidate_install, 'api_cidrs', return_value=['10.96.0.1/32']), \
                      patch('offline_runtime.install'), \
-                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ChartApplied):
+                     contextlib.redirect_stderr(io.StringIO()), \
+                     self.assertRaisesRegex(ValueError, compile_error) if compile_error else self.assertRaises(ChartApplied):
                     install.main(['local', '--cluster', 'delivery-fixture', '--provider', 'podman', '--github-auth', 'gh-cli',
                                   *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), *options])
             return captured
         on = local('--delivery')
+        lock = install.image_lock(install.LOCAL / 'images.lock.json')
+        migrator = lock['image']['repository'] + '@' + lock['migrator']['digest']
+        # The pinned migrator validates the manifest strictly before the cluster exists.
+        self.assertEqual(on['events'], [('compile', migrator, {'repository': REPOSITORY, 'environment': 'ai-sdlc-production'},
+                                         'ai-sdlc-production'), 'kind-create'])
+        refused = local('--delivery', compile_error='invalid project manifest')
+        self.assertEqual(refused['events'][-1][0], 'compile')
+        self.assertNotIn('kind-create', refused['events'])
+        self.assertNotIn('values', refused)
         self.assertEqual(on['delivery_namespace'], 'ai-sdlc-production')
         self.assertEqual(on['values']['delivery'], {'enabled': True})
         off = local()
+        self.assertEqual(off['events'], ['kind-create'])
         self.assertIsNone(off['delivery_namespace'])
         self.assertNotIn('delivery', off['values'])
 

@@ -16,6 +16,9 @@
 {{- if ne (toString $deliveryManifest.delivery.namespace) (toString $deliveryPolicy.environment) }}
 {{- fail "delivery.namespace in the project manifest must equal the authority policy environment" }}
 {{- end }}
+{{- if eq (toString $deliveryManifest.delivery.namespace) (include "ai-sdlc-k8s-runtime.namespace" .) }}
+{{- fail "delivery.namespace in the project manifest must not be the runtime namespace" }}
+{{- end }}
 {{- end }}
 {{- if .Values.publication.enabled }}
 {{- if or (ne .Values.runtime.mode "verification") (not .Values.review.enabled) }}

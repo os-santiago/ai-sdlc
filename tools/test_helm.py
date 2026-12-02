@@ -996,6 +996,15 @@ class ProjectManifestChartTests(unittest.TestCase):
                 refused = render(bad)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn(message, refused.stderr)
+        # A configurable runtime namespace equal to the delivery namespace is refused.
+        for args in (['--set', 'namespace.name=ai-sdlc-production'], ['--set', 'namespace.name=', '--namespace', 'ai-sdlc-production']):
+            with self.subTest(runtime=args), tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+                json.dump(values({'enabled': True}), file)
+                file.flush()
+                refused = subprocess.run([HELM, 'template', 'ai-sdlc', str(CHART), '--namespace', 'ai-sdlc-runtime', '-f', str(LOCAL),
+                                          '-f', file.name, *args], capture_output=True, text=True)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('must not be the runtime namespace', refused.stderr)
         # Without the switch the scope is not checked: a manifest may declare
         # delivery while the station stays off.
         self.assertEqual(render(values(manifest_json=other_namespace)).returncode, 0)

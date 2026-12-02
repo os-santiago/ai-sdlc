@@ -167,6 +167,16 @@ func TestInvalidDeliverySectionsAreRefused(t *testing.T) {
 				m.Delivery.Modules[0].Paths = append(m.Delivery.Modules[0].Paths, "rest-villains/src/main/java/p"+string(rune('a'+i))+"/**")
 			}
 		},
+		// Within the "**/*.go" allow pattern, but fully denied.
+		"path denied": func(m *Manifest) {
+			m.Publication.Deny = []string{"cmd/**"}
+			m.Delivery.Modules[0].Paths = []string{"cmd/x/**/*.go"}
+		},
+		"path automation": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{".github/**/*.go"} },
+		"path codeowners": func(m *Manifest) {
+			m.Publication.Allow = append(m.Publication.Allow, "**")
+			m.Delivery.Modules[0].Paths = []string{"docs/CODEOWNERS"}
+		},
 		// Within the "**/*.go" allow pattern, but not valid globs.
 		"path double double": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"cmd/**/**/x.go"} },
 		"path git within":    func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"cmd/.git/x.go"} },
@@ -216,16 +226,57 @@ func TestInvalidDeliverySectionsAreRefused(t *testing.T) {
 
 // Each invalid registry comes with a base image under it, so only the
 // registry rule can refuse it.
+// Every reserved namespace is refused by itself: the list is literal here,
+// so dropping an entry from the code fails its own case.
+func TestReservedDeliveryNamespacesAreRefused(t *testing.T) {
+	for _, namespace := range []string{
+		"default", "ai-sdlc-runtime", "ai-sdlc-ci", "ai-sdlc-dependencies", "ai-sdlc-delivery", "ai-sdlc-executors",
+		"ai-sdlc-verifiers", "ai-sdlc-reviewers", "ai-sdlc-builds", "ai-sdlc-browser", "ai-sdlc-vuln-intake",
+		"ai-sdlc-platform", "kind-registry", "local-path-storage", "cert-manager", "openshift", "konflux",
+		"build-service", "integration-service", "release-service",
+		// Prefix families.
+		"kube-system", "kube-public", "kube-node-lease", "kube-anything", "openshift-config", "openshift-monitoring",
+		"tekton-pipelines", "tekton-pipelines-resolvers", "tekton-operator", "tekton-results", "konflux-ui", "konflux-ci",
+	} {
+		t.Run(namespace, func(t *testing.T) {
+			m := withDelivery()
+			m.Delivery.Namespace = namespace
+			if err := parsesDelivery(t, m); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+	// Names that only resemble a reserved one stay valid.
+	for _, namespace := range []string{"ai-sdlc-production", "kubeprod", "openshiftprod", "tekton", "konfluxprod", "production"} {
+		m := withDelivery()
+		m.Delivery.Namespace = namespace
+		if err := parsesDelivery(t, m); err != nil {
+			t.Error(namespace, "refused")
+		}
+	}
+}
+
 func TestInvalidDeliveryRegistriesAreRefused(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	for _, registry := range []string{
-		"", "registry.example", "http://registry.example:5000", "user:pass@registry.example:5000",
-		"registry.example:5000/ns", "registry.example:5000?x=1", "registry.example:0", "registry.example:65536",
-		"registry.example:05000", "Registry.example:5000", "[::1]:5000", "10.96.0.300:5000", "10.96.5:5000",
-		"10.096.0.5:5000", "registry..example:5000", "-registry.example:5000", long + ".example:5000",
-		"registry.example :5000", "example.123:5000", strings.Repeat("a.", 127) + "a:5000", "registry.example:99999",
+		"", "registry.ns.svc", "http://registry.ns.svc:5000", "user:pass@registry.ns.svc:5000",
+		"registry.ns.svc:5000/ns", "registry.ns.svc:5000?x=1", "registry.ns.svc:0", "registry.ns.svc:65536",
+		"registry.ns.svc:05000", "Registry.ns.svc:5000", "[::1]:5000", "10.96.0.300:5000", "10.96.5:5000",
+		"10.096.0.5:5000", "registry..ns.svc:5000", "-registry.ns.svc:5000", long + ".ns.svc:5000",
+		"registry.ns.svc :5000", "example.123:5000", "registry.ns.svc:99999", "registry.ns.svc:5000:1",
+		// Not cluster-local: short names, localhost, other DNS names.
+		"registry:5000", "localhost:5000", "registry.example:5000", "registry.svc:5000", "a.b.c.svc:5000",
+		"registry.ns.svc.cluster:5000", "registry.ns.svc.cluster.local.evil.example:5000", "registry.ns.svc.example:5000",
+		"svc.cluster.local:5000",
+		// Loopback, unspecified, link-local and metadata, and public addresses.
+		"127.0.0.1:5000", "127.1.2.3:5000", "0.0.0.0:5000", "169.254.169.254:80", "169.254.0.1:5000",
+		"8.8.8.8:5000", "100.64.0.1:5000", "172.32.0.1:5000", "192.169.0.1:5000", "11.0.0.1:5000", "224.0.0.1:5000",
+		"255.255.255.255:5000",
 	} {
 		t.Run(registry, func(t *testing.T) {
+			if ValidRegistry(registry) {
+				t.Fatal("valid")
+			}
 			m := withDelivery()
 			m.Delivery.Registry = registry
 			m.Delivery.BaseImage = registry + "/base@sha256:" + strings.Repeat("b", 64)
@@ -268,9 +319,9 @@ func TestDeliveryBoundsAreInclusive(t *testing.T) {
 			m.Delivery.Registry = "10.96.0.50:5000"
 			m.Delivery.BaseImage = "10.96.0.50:5000/base@sha256:" + strings.Repeat("c", 64)
 		},
-		"short host": func(m *Manifest) {
-			m.Delivery.Registry = "registry:5000"
-			m.Delivery.BaseImage = "registry:5000/library/base@sha256:" + strings.Repeat("c", 64)
+		"short service": func(m *Manifest) {
+			m.Delivery.Registry = "registry.ai-sdlc-delivery.svc:5000"
+			m.Delivery.BaseImage = "registry.ai-sdlc-delivery.svc:5000/library/base@sha256:" + strings.Repeat("c", 64)
 		},
 		"nested base": func(m *Manifest) {
 			m.Delivery.BaseImage = deliveryRegistry + "/team/super-heroes__jvm.base@sha256:" + strings.Repeat("c", 64)
@@ -278,6 +329,10 @@ func TestDeliveryBoundsAreInclusive(t *testing.T) {
 		"same allow glob":  func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"**/*.go"} },
 		"narrower literal": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/java/A.java"} },
 		"narrower star":    func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/java/*/x.java"} },
+		"partly denied": func(m *Manifest) {
+			m.Publication.Deny = []string{"cmd/x/**"}
+			m.Delivery.Modules[0].Paths = []string{"cmd/**/*.go"}
+		},
 		"go within glob":   func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"cmd/**/*.go"} },
 		"shared container": func(m *Manifest) { m.Delivery.Modules[1].Container = "rest-villains" },
 	} {
@@ -292,15 +347,13 @@ func TestDeliveryBoundsAreInclusive(t *testing.T) {
 }
 
 func TestValidRegistry(t *testing.T) {
-	for registry, ok := range map[string]bool{
-		deliveryRegistry: true, "registry:5000": true, "10.96.0.5:5000": true, "registry.example:1": true,
-		"registry.example:65535": true,
-		"registry.example:65536": false, "10.96.0.5": false, "1.2.3.4.5:80": false, "1.2.3:80": false,
-		"example.123:5000": false, "registry.example:5000:1": false, "": false, ":5000": false,
-		"registry.example:": false, strings.Repeat("a.", 127) + "a:5000": false, "a_b:5000": false,
+	for _, registry := range []string{
+		deliveryRegistry, "registry.ai-sdlc-delivery.svc:5000", "r.n.svc:1", "r.n.svc:65535",
+		"10.96.0.5:5000", "10.0.0.0:5000", "10.255.255.255:5000", "172.16.0.1:5000", "172.31.255.255:5000",
+		"192.168.0.1:5000", "192.168.255.255:5000",
 	} {
-		if ValidRegistry(registry) != ok {
-			t.Error(registry, "want", ok)
+		if !ValidRegistry(registry) {
+			t.Error(registry, "refused")
 		}
 	}
 }
