@@ -92,8 +92,9 @@ its history, so removal is a deliberate operator action
 
 ## The catalog
 
-Four Tasks and three Pipelines in namespace `ai-sdlc-ci`. Each pipeline is
-`source-checkout` followed by one task and publishes `commit` and `summary`.
+Tasks and Pipelines in namespace `ai-sdlc-ci`. Each pipeline starts with
+`source-checkout` and publishes `commit` and `summary`; `ai-sdlc-maven-image`
+also publishes `image`.
 
 | Pipeline | Task | Network | Candidate code |
 | --- | --- | --- | --- |
@@ -101,6 +102,43 @@ Four Tasks and three Pipelines in namespace `ai-sdlc-ci`. Each pipeline is
 | `ai-sdlc-maven-dependencies` | `maven-dependencies` | DNS + public HTTPS | trusted base-branch head only |
 | `ai-sdlc-npm-lock-update` | `npm-lock-update` | DNS + public HTTPS | no (`--ignore-scripts`) |
 | `ai-sdlc-dependency-audit` | `dependency-audit` | DNS + public HTTPS | no (npm audit on copies; osv-scanner parses POMs) |
+| `ai-sdlc-maven-image` | `maven-build-test` (`-DskipTests -DskipITs`), then `oci-image-append` | none, then the delivery registry only (TCP 5000, no DNS) | yes in the build (offline, sandboxed); the append task runs none |
+
+**`ai-sdlc-maven-image`** builds the runtime image of one Quarkus module for
+the production delivery demo ([production-delivery.md](production-delivery.md)).
+`maven-build-test` packages offline under the sandbox (verify with tests
+skipped, dependencies only from the read-only cache), then
+**`oci-image-append`** refuses a build whose summary has a Maven exit code
+other than 0 or whose `target/quarkus-app` holds anything but regular files and
+directories, tars `lib/`, `*.jar`, `app/` and `quarkus/` under `/deployments`
+(owner and group 185, normalized modes without setuid, setgid or sticky bits, mtime 0, sorted, so the same output
+gives the same layer) with the catalog's pinned Maven image (GNU tar; BusyBox
+tar cannot set owners), and appends it with pinned `crane mutate --append` onto
+the runtime base pinned by digest, labelled
+`org.opencontainers.image.revision=<commit>` and
+`org.opencontainers.image.source`. It pushes `<module>:<commit>`, reads the
+tag and the revision label back, and returns
+`image=registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>@sha256:...`.
+Parameters: `repository`, `revision`, `module` (one lowercase segment, also
+the image name), `base-image` (a delivery registry image pinned by digest)
+and `registry-address` (the registry Service cluster IP and port). No container
+engine runs: buildah and kaniko need privileges that restricted Pod Security
+refuses, and `Dockerfile.jvm` installs packages. The base comes from the
+production Ansible role. Only cluster administrators may create these runs
+(admission); the push credential (`ai-sdlc-registry-push`, a Docker config
+Secret written by that role) is mounted read-only into the push step alone.
+Manual run:
+
+```bash
+python3 tools/tekton_ci_run.py maven-image --cluster ai-sdlc-quarkus \
+  --project runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json --module rest-villains \
+  --base-image registry.ai-sdlc-delivery.svc.cluster.local:5000/superheroes-jvm-base@sha256:<digest> \
+  --registry-address 10.96.200.50:5000 --wait 1800   # --revision defaults to the base-branch head
+```
+
+Measured 2026-12-02 on the quarkus cluster: rest-villains and rest-heroes at
+fork main each built and pushed in about 65 s, from the existing verify cache,
+with no missing dependency.
 
 **`source-checkout`** accepts `repository` (`owner/name`) and `revision`. The
 revision must be a full lowercase 40-character SHA; branch names and short
@@ -379,8 +417,9 @@ code, so the build and test phases are equally untrusted; they run only in
 
 - **No credentials.** The `ai-sdlc-ci-runner` ServiceAccount has no Role and
   `automountServiceAccountToken: false`, as does the namespace's `default`
-  account; the run's pod template repeats it. No Secret, `valueFrom` or
-  `envFrom` appears in any Task (tests enforce this).
+  account; the run's pod template repeats it. No `valueFrom` or `envFrom`
+  appears in any Task, and the only Secret volume is the registry push
+  credential, in the push step of `oci-image-append` (tests enforce this).
 - **Admission.** The `ai-sdlc-ci-pipelineruns` ValidatingAdmissionPolicy admits
   a PipelineRun in `ai-sdlc-ci` only when it references a catalog pipeline,
   uses the runner account without a token (also in per-task overrides), and
@@ -388,7 +427,10 @@ code, so the build and test phases are equally untrusted; they run only in
   (labels propagate to pods, where the network policy reads them), and binds
   only a fresh `source` claim (no data source or pre-bound volume) and a
   repository cache, read-only except for `maven-dependencies`. Only cluster
-  administrators may create `maven-dependencies` runs, which write a cache.
+  administrators may create `maven-dependencies` runs, which write a cache,
+  and `maven-image` runs, which push to the delivery registry; `maven-image`,
+  like `maven-build-test`, must run `build-test` under the sandbox runtime
+  class and the candidate quota.
   Admission cannot read GitHub or compute the claim digest, so the rules that
   a cache write uses the base-branch head and the repository's own claim are
   enforced by the callers (the run tool and the adapter).
@@ -418,7 +460,9 @@ code, so the build and test phases are equally untrusted; they run only in
   any address **outside** private, loopback, link-local, shared (100.64/10), benchmarking (198.18/15), IETF protocol (192.0.0/24)
   and multicast ranges. No pod can reach the Kubernetes API, node addresses,
   cluster Services, other pods or the host network. `maven-build-test` has no
-  network at all.
+  network at all. `oci-image-append` alone carries `ai-sdlc.io/ci-egress:
+  registry` (`ai-sdlc-ci-registry`): TCP 5000 to the delivery registry pods
+  and nothing else, not even DNS.
 
 **Remaining exposure, until the proxy exists:** `maven-dependencies` executes
 the base branch's build plugins and tests with public HTTPS egress. That code

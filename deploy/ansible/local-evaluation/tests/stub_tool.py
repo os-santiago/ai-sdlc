@@ -1,12 +1,15 @@
 """One stub for the host tools the playbooks call (podman, kind, kubectl,
-systemctl, gh, rm, python3), selected by its file name.
+systemctl, gh, rm, python3, htpasswd), selected by its file name.
 
 The test copies this file under each tool name with an absolute interpreter
 line. STUB_SCENARIO names a JSON file describing the fake host; every call
 is appended to STUB_CALLS as one JSON line ({"tool", "argv", "stdin"}).
 rm and python3 pass through to the real tools after logging, except for
-python3 tools/dependency_cache_install.py, which the scenario answers. gh repo
-view finds the repositories listed in the scenario's repos.
+python3 tools/dependency_cache_install.py and tools/tekton_ci_run.py, which the
+scenario answers. gh repo view finds the repositories listed in the scenario's
+repos. The production role's calls (kubectl diff/apply/create/rollout/
+port-forward, podman exec/build/login/push, htpasswd) record what they
+receive in the scenario, so a second run sees the first run's effects.
 """
 import json
 import os
@@ -49,6 +52,20 @@ def option(name):
 
 
 def podman(s):
+    if ARGS[:1] == ['exec']:
+        production_exec(s)
+        return
+    if ARGS[:1] == ['build']:
+        s.setdefault('builds', []).append(ARGS)
+        save(s)
+        return
+    if ARGS[:1] == ['login']:
+        log(sys.stdin.read())
+        return
+    if ARGS[:1] == ['push']:
+        with open(option('--digestfile'), 'w') as handle:
+            handle.write(s.get('pushDigest', 'sha256:' + 'e' * 64))
+        return
     if ARGS[:1] == ['ps']:
         print('\n'.join(s.get('containers', {})))
     elif ARGS[:1] == ['inspect']:
@@ -59,6 +76,69 @@ def podman(s):
         print(json.dumps(s['network']))
     else:
         sys.exit(2)
+
+
+def production_exec(s):
+    rest = [a for a in ARGS[1:] if a != '-i']
+    command = rest[1:]
+    if command[:1] == ['cat']:
+        content = s.get('nodeFiles', {}).get(command[1])
+        if content is None:
+            sys.exit(1)
+        sys.stdout.write(content)
+    elif command[:2] == ['sh', '-c']:
+        data = sys.stdin.read()
+        log(data)
+        s.setdefault('nodeFiles', {})[command[4] + '/hosts.toml'] = data
+        save(s)
+    elif command[:2] == ['crictl', 'pull']:
+        if s.get('pullFails'):
+            sys.exit(1)
+    else:
+        sys.exit(2)
+
+
+def production_kubectl(s, rest):
+    """The production role's kubectl calls; returns False when not one."""
+    if rest[:2] == ['get', 'node']:
+        print(json.dumps(s['productionNode']))
+    elif rest[:2] == ['get', 'pipeline.tekton.dev']:
+        print('pipeline.tekton.dev/' + rest[2] if rest[2] in s.get('pipelines', []) else '')
+    elif rest[:3] == ['get', 'service', 'registry']:
+        print(s.get('registryIP', ''), end='')
+    elif rest[:2] == ['get', 'secret']:
+        key = option('-n') + '/' + rest[2]
+        if key in s.get('secrets', {}):
+            # The table view, with the credential revision label column (-L).
+            print(rest[2] + '   Opaque   1   1m   ' + s.get('secretLabels', {}).get(key, ''))
+    elif rest[:2] == ['get', 'deployment']:
+        print(s.get('deployments', {}).get(rest[2], ''), end='')
+    elif rest[:1] == ['diff']:
+        log(sys.stdin.read())
+        sys.exit(s.get('diffRc', 1))
+    elif rest[:1] in (['apply'], ['create']):
+        data = sys.stdin.read()
+        log(data)
+        documents = [data] if data.lstrip().startswith('{') else []
+        for document in documents:
+            item = json.loads(document)
+            if item.get('kind') == 'Secret':
+                meta = item['metadata']
+                if rest[:1] == ['create'] and meta['namespace'] + '/' + meta['name'] in s.get('secrets', {}):
+                    sys.exit(1)
+                s.setdefault('secrets', {})[meta['namespace'] + '/' + meta['name']] = sorted(item.get('stringData', {}))
+                s.setdefault('secretLabels', {})[meta['namespace'] + '/' + meta['name']] = \
+                    meta.get('labels', {}).get('ai-sdlc.io/credential-revision', '')
+        save(s)
+    elif rest[:2] == ['rollout', 'status']:
+        pass
+    elif rest[:1] == ['port-forward']:
+        print('Forwarding from 127.0.0.1:%d -> 5000' % s['registryPort'], flush=True)
+        import time
+        time.sleep(60)
+    else:
+        return False
+    return True
 
 
 def kind(s):
@@ -79,6 +159,8 @@ def kubectl(s):
             del rest[index:index + 2]
     rest = [a for a in rest if not a.startswith('--request-timeout')]
     namespace = option('-n')
+    if production_kubectl(s, rest):
+        return
     if rest[:1] == ['exec']:
         if '-c' in rest:
             print('\n'.join(s.get('tables', [])))
@@ -142,7 +224,22 @@ def gh(s):
         sys.exit(2)
 
 
+def htpasswd(s):
+    sys.stdin.read()
+    print(ARGS[-1] + ':$2y$10$stubhash')
+
+
 def python3(s):
+    if ARGS[:1] == ['tools/tekton_ci_run.py']:
+        module = option('--module')
+        builds = s.setdefault('imageBuilds', [])
+        builds.append(ARGS)
+        save(s)
+        digest = s.get('imageDigests', {}).get(module, 'sha256:' + '%064x' % len(builds))
+        print(json.dumps({'passed': s.get('buildPasses', True), 'commit': option('--revision'),
+                          'image': 'registry.ai-sdlc-delivery.svc.cluster.local:5000/' + s.get('imageModule', module) + '@' + digest}))
+        sys.exit(s.get('buildExit', 0 if s.get('buildPasses', True) else 1))
+        return
     if ARGS[:1] != ['tools/dependency_cache_install.py']:
         os.execv(sys.executable, [sys.executable] + ARGS)
     action = ARGS[1]
@@ -156,12 +253,15 @@ def main():
     if TOOL == 'rm':
         log()
         os.execv(real('rm'), ['rm'] + ARGS)
-    if TOOL == 'python3' and ARGS[:1] != ['tools/dependency_cache_install.py']:
+    if TOOL == 'python3' and ARGS[:1] not in (['tools/dependency_cache_install.py'], ['tools/tekton_ci_run.py']):
         os.execv(sys.executable, [sys.executable] + ARGS)
-    if TOOL != 'kubectl' or ARGS[:1] != ['exec'] or '-c' in ARGS:
+    # Calls that read standard input log it themselves, once.
+    reads_stdin = ((TOOL == 'kubectl' and '-' in ARGS)
+                   or (TOOL == 'podman' and (ARGS[:1] == ['login'] or (ARGS[:1] == ['exec'] and 'sh' in ARGS))))
+    if not reads_stdin and (TOOL != 'kubectl' or ARGS[:1] != ['exec'] or '-c' in ARGS):
         log()
     {'podman': podman, 'kind': kind, 'kubectl': kubectl, 'systemctl': systemctl, 'gh': gh,
-     'python3': python3}[TOOL](load())
+     'python3': python3, 'htpasswd': htpasswd}[TOOL](load())
 
 
 if __name__ == '__main__':

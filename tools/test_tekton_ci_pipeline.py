@@ -3,6 +3,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -107,8 +108,8 @@ class ManifestTests(unittest.TestCase):
             ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-candidate-configmap-deletes'),
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmap-deletes'),
             ('NetworkPolicy', 'ai-sdlc-ci-fetch-dns'), ('NetworkPolicy', 'ai-sdlc-ci-fetch-https'),
-            ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'),
-            ('Task', 'source-checkout'), ('Task', 'apply-candidate'), ('Task', 'maven-build-test'), ('Task', 'maven-dependencies'),
+            ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'), ('NetworkPolicy', 'ai-sdlc-ci-registry'),
+            ('Task', 'oci-image-append'), ('Task', 'source-checkout'), ('Task', 'apply-candidate'), ('Task', 'maven-build-test'), ('Task', 'maven-dependencies'),
             ('Task', 'npm-lock-update'), ('Task', 'dependency-audit')] + [('Pipeline', p) for p in tekton.PIPELINES]))
         for doc in documents():
             if doc['kind'] not in ('Namespace', 'ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding', 'PriorityClass'):
@@ -200,7 +201,8 @@ class ManifestTests(unittest.TestCase):
         # Only build-test may claim the single candidate slot: a checkout or
         # npm task with the class would hold it without running candidate code.
         flat = ' '.join(' '.join(v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations']).split())
-        self.assertIn("(s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate' && object.spec.pipelineRef.name == 'ai-sdlc-maven-build-test' "
+        self.assertIn("(s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate' && "
+                      "object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-image'] "
                       "&& s.pipelineTaskName == 'build-test')", flat)
 
     def test_every_container_is_pinned_non_root_and_unprivileged(self):
@@ -222,10 +224,29 @@ class ManifestTests(unittest.TestCase):
                     self.assertNotIn('valueFrom', env, where + ': no Secret or API-derived values')
 
     def test_tasks_mount_only_bounded_empty_dirs(self):
-        for task in by_kind('Task').values():
+        for name, task in by_kind('Task').items():
             for volume in task['spec'].get('volumes', []):
-                self.assertEqual(set(volume) - {'name'}, {'emptyDir'}, task['metadata']['name'])
+                if (name, volume['name']) == ('oci-image-append', 'registry-auth'):
+                    continue
+                self.assertEqual(set(volume) - {'name'}, {'emptyDir'}, name)
                 self.assertIn('sizeLimit', volume['emptyDir'])
+
+    def test_only_the_push_step_mounts_the_registry_credential(self):
+        # The one Secret in the catalog: the delivery registry push
+        # credential, as a Docker config file, read-only, in the push step
+        # alone; the layer step reads the candidate-written workspace.
+        task = by_kind('Task')['oci-image-append']['spec']
+        secret = next(v for v in task['volumes'] if v['name'] == 'registry-auth')
+        self.assertEqual(secret, {'name': 'registry-auth', 'secret': {
+            'secretName': 'ai-sdlc-registry-push', 'defaultMode': 0o440,
+            'items': [{'key': '.dockerconfigjson', 'path': 'config.json'}]}})
+        mounts = {s['name']: [m for m in s.get('volumeMounts', []) if m['name'] == 'registry-auth'] for s in task['steps']}
+        self.assertEqual(mounts, {'layer': [], 'push': [{'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}]})
+        self.assertNotIn('registry-auth', json.dumps(task['stepTemplate']))
+        self.assertEqual({w['name']: w.get('readOnly') for w in task['workspaces']}, {'source': True})
+        for name, other in by_kind('Task').items():
+            if name != 'oci-image-append':
+                self.assertNotIn('secret', json.dumps(other['spec'].get('volumes', [])), name)
 
     def test_parameters_never_reach_script_text(self):
         # Parameters enter through env or argv; script substitution would let
@@ -261,7 +282,13 @@ class ManifestTests(unittest.TestCase):
                         self.assertTrue(next(t for t in task['workspaces'] if t['name'] == w['name']).get('optional'), w)
                 self.assertLessEqual({w['workspace'] for w in entry['workspaces']}, workspaces)
             candidate = any(w['name'] == 'candidate' for w in spec['workspaces'])
-            self.assertEqual({r['name'] for r in spec['results']}, {'commit', 'summary'} | ({'tree', 'candidate-sha256'} if candidate else set()))
+            image = pipeline['metadata']['name'] == 'ai-sdlc-maven-image'
+            self.assertEqual({r['name'] for r in spec['results']}, {'commit', 'summary'} | ({'tree', 'candidate-sha256'} if candidate else set())
+                             | ({'image'} if image else set()))
+            # Only the image pipeline reaches the push task, and only after
+            # the sandboxed build.
+            uses_push = [t['name'] for t in spec['tasks'] if t['taskRef']['name'] == 'oci-image-append']
+            self.assertEqual(uses_push, ['image'] if image else [], pipeline['metadata']['name'])
             # npm resolves URL specs and lockfile hosts from the diff under the
             # fetch egress; it takes no candidate until proxy-only egress.
             self.assertEqual(candidate, pipeline['metadata']['name'] == 'ai-sdlc-maven-build-test', pipeline['metadata']['name'])
@@ -293,6 +320,8 @@ class ManifestTests(unittest.TestCase):
             labels = task['metadata']['labels']
             if name in FETCH_TASKS:
                 self.assertEqual(labels.get('ai-sdlc.io/ci-egress'), 'fetch', name)
+            elif name == 'oci-image-append':
+                self.assertEqual(labels.get('ai-sdlc.io/ci-egress'), 'registry', name)
             else:
                 self.assertNotIn('ai-sdlc.io/ci-egress', labels, name + ' runs candidate code with no network')
         ports = set()
@@ -317,6 +346,12 @@ class ManifestTests(unittest.TestCase):
                                                      'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'dependency-proxy'}}}])
         self.assertEqual({p['port'] for p in proxy['egress'][0]['ports']}, {8080, 8081})
         self.assertEqual(len(proxy['egress']), 1, 'no DNS: callers pass the proxy cluster IP')
+        # The image push: the delivery registry pods on TCP 5000 only, no DNS.
+        self.assertEqual(policies['ai-sdlc-ci-registry']['spec'], {
+            'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'registry'}}, 'policyTypes': ['Egress'],
+            'egress': [{'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-delivery'}},
+                                'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'delivery-registry'}}}],
+                        'ports': [{'protocol': 'TCP', 'port': 5000}]}]})
 
     def test_sidecars_start_only_when_requested_and_bind_loopback(self):
         for sidecar in by_kind('Task')['maven-build-test']['spec']['sidecars']:
@@ -815,6 +850,151 @@ class ScriptTests(unittest.TestCase):
             self.assertEqual(check(*case), 0, case)
 
 
+class ImageTaskTests(unittest.TestCase):
+    """The oci-image-append steps, run locally: the layer step with GNU tar, the push step against a stub crane."""
+    BASE = runner.DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'b' * 64
+    OK_SUMMARY = '{"module":"rest-villains","mavenExitCode":0,"reports":0}'
+
+    def app(self, directory, module='rest-villains'):
+        app = Path(directory, 'source', module, 'target/quarkus-app')
+        for part in ('lib/main', 'app', 'quarkus'):
+            app.joinpath(part).mkdir(parents=True)
+        app.joinpath('quarkus-run.jar').write_text('run')
+        app.joinpath('lib/main/a.jar').write_text('a')
+        app.joinpath('app/rest-villains.jar').write_text('b')
+        app.joinpath('quarkus/generated-bytecode.jar').write_text('c')
+        return app
+
+    def layer(self, directory, **change):
+        work = Path(directory, 'work')
+        work.mkdir(exist_ok=True)
+        env = {'HOME': directory, 'SOURCE': directory + '/source', 'REPOSITORY': 'os-santiago/quarkus-super-heroes',
+               'REVISION': SHA, 'MODULE': 'rest-villains', 'BASE_IMAGE': self.BASE, 'REGISTRY_ADDRESS': '10.96.200.50:5000',
+               'BUILD_SUMMARY': self.OK_SUMMARY}
+        env.update(change)
+        text = step('oci-image-append', 'layer')['script'].replace('/work/', str(work) + '/')
+        return execute(text, env)
+
+    def test_layer_refuses_unsafe_inputs_before_reading_the_workspace(self):
+        cases = [dict(MODULE='Rest-Villains'), dict(MODULE='rest/villains'), dict(MODULE='../x'), dict(MODULE='a\nb'),
+                 dict(REVISION='main'), dict(REVISION=SHA.upper()), dict(REPOSITORY='x'), dict(REPOSITORY='a/b;id'),
+                 dict(BASE_IMAGE='docker.io/library/x@sha256:' + 'b' * 64),
+                 dict(BASE_IMAGE=runner.DELIVERY_REGISTRY + '/base:latest'),
+                 dict(BASE_IMAGE=self.BASE + '\nx'), dict(REGISTRY_ADDRESS='registry:5000'),
+                 dict(REGISTRY_ADDRESS='10.96.200.256:5000'), dict(REGISTRY_ADDRESS='10.96.200.50'),
+                 dict(REGISTRY_ADDRESS='10.96.200.50:5000\n')]
+        with tempfile.TemporaryDirectory() as directory:
+            self.app(directory)
+            for case in cases:
+                result = self.layer(directory, **case)
+                self.assertEqual(result.returncode, 2, (case, result.stderr))
+            self.assertFalse(Path(directory, 'work/layer.tar').exists())
+
+    def test_layer_refuses_a_failed_build_and_an_incomplete_or_linked_app(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            for summary in ('{"module":"rest-villains","mavenExitCode":1,"reports":0}', '', 'mavenExitCode:0',
+                            '{"mavenExitCode":10,"x":1}'):
+                result = self.layer(directory, BUILD_SUMMARY=summary)
+                self.assertEqual(result.returncode, 1, (summary, result.stderr))
+                self.assertIn('did not succeed', result.stderr)
+            secret = Path(directory, 'secret')
+            secret.write_text('credential')
+            for plant, remove in ((lambda: app.joinpath('lib/main/x.jar').symlink_to(secret), lambda: app.joinpath('lib/main/x.jar').unlink()),
+                                  (lambda: os.mkfifo(app.joinpath('app/fifo')), lambda: app.joinpath('app/fifo').unlink()),
+                                  (lambda: app.joinpath('extra.jar').symlink_to(secret), lambda: app.joinpath('extra.jar').unlink())):
+                plant()
+                result = self.layer(directory)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('non-regular', result.stderr)
+                remove()
+            app.joinpath('quarkus-run.jar').unlink()
+            result = self.layer(directory)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('quarkus-run.jar is missing', result.stderr)
+
+    def test_layer_holds_the_fast_jar_under_deployments_owned_by_185_and_is_reproducible(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.app(directory)
+            result = self.layer(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = Path(directory, 'work/layer.tar').read_bytes()
+            with tarfile.open(Path(directory, 'work/layer.tar')) as archive:
+                members = archive.getmembers()
+            self.assertEqual(sorted(m.name for m in members), sorted([
+                'deployments/app', 'deployments/app/rest-villains.jar', 'deployments/lib', 'deployments/lib/main',
+                'deployments/lib/main/a.jar', 'deployments/quarkus', 'deployments/quarkus/generated-bytecode.jar',
+                'deployments/quarkus-run.jar']))
+            self.assertEqual({(m.uid, m.gid, m.mtime) for m in members}, {(185, 185, 0)})
+            self.assertEqual({m.mode for m in members if m.isfile()}, {0o644})
+            self.assertEqual({m.mode for m in members if m.isdir()}, {0o755})
+            # The same build output gives the same bytes, whatever the times.
+            os.utime(app.joinpath('quarkus-run.jar'), (1, 1))
+            app.joinpath('lib/main/a.jar').chmod(0o600)
+            self.assertEqual(self.layer(directory).returncode, 0)
+            self.assertEqual(Path(directory, 'work/layer.tar').read_bytes(), first)
+        # Entries are sorted by name whatever order the build wrote them in,
+        # and setuid, setgid and sticky bits never reach the image.
+        names = ['%02d.jar' % n for n in range(24)]
+        orders = (names, list(reversed(names)), names[1::2] + names[0::2])
+        layers = []
+        for order in orders:
+            with tempfile.TemporaryDirectory() as directory:
+                app = self.app(directory)
+                for name in order:
+                    app.joinpath('lib/main', name).write_text(name)
+                app.joinpath('lib/main/00.jar').chmod(0o4755)
+                app.joinpath('lib/main').chmod(0o3775)
+                self.assertEqual(self.layer(directory).returncode, 0)
+                with tarfile.open(Path(directory, 'work/layer.tar')) as archive:
+                    members = archive.getmembers()
+                listed = [m.name.rsplit('/', 1)[1] for m in members if m.name.startswith('deployments/lib/main/')]
+                self.assertEqual(listed, sorted(listed), order[:3])
+                self.assertFalse([m.name for m in members if m.mode & 0o7000], 'special mode bits are cleared')
+                layers.append(Path(directory, 'work/layer.tar').read_bytes())
+        self.assertEqual(len(set(layers)), 1, 'the creation order does not change the layer')
+
+    def push(self, directory, mutate_out=None, served=None, config=None):
+        """Run the push step with a stub crane that logs its arguments."""
+        digest = 'sha256:' + 'c' * 64
+        log = Path(directory, 'crane.log')
+        Path(directory, 'crane').write_text(
+            '#!/bin/sh\necho "$*" >> "%s"\nfor a in "$@"; do case "$a" in mutate) echo "%s"; exit 0;; digest) echo "%s"; exit 0;;'
+            ' config) printf \'%%s\' \'%s\'; exit 0;; esac; done\nexit 3\n'
+            % (log, mutate_out or '10.96.200.50:5000/rest-villains@' + digest, served or digest,
+               config if config is not None else '{"config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}' % SHA))
+        Path(directory, 'crane').chmod(0o755)
+        text = step('oci-image-append', 'push')['script'].replace('#!/busybox/sh', '#!/bin/sh', 1)
+        env = {'HOME': directory, 'REPOSITORY': 'os-santiago/quarkus-super-heroes', 'REVISION': SHA, 'MODULE': 'rest-villains',
+               'BASE_IMAGE': self.BASE, 'REGISTRY_ADDRESS': '10.96.200.50:5000', 'RESULT': directory + '/result',
+               'DOCKER_CONFIG': directory}
+        result = execute(text, env, directory + ':')
+        return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_push_appends_onto_the_base_by_cluster_ip_and_returns_the_canonical_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self.push(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(directory, 'result').read_text(),
+                             runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'c' * 64)
+            self.assertEqual(calls[0], '--insecure mutate 10.96.200.50:5000/superheroes-jvm-base@sha256:' + 'b' * 64
+                             + ' --append /work/layer.tar --label org.opencontainers.image.revision=' + SHA
+                             + ' --label org.opencontainers.image.source=https://github.com/os-santiago/quarkus-super-heroes'
+                             + ' --tag 10.96.200.50:5000/rest-villains:' + SHA)
+            self.assertEqual(calls[1:], ['--insecure digest 10.96.200.50:5000/rest-villains:' + SHA,
+                                         '--insecure config 10.96.200.50:5000/rest-villains@sha256:' + 'c' * 64])
+
+    def test_push_refuses_a_missing_digest_a_moved_tag_and_a_missing_label(self):
+        for case in (dict(mutate_out='pushed'), dict(mutate_out='x@sha256:short'), dict(mutate_out='x@sha256:short', served='sha256:short'), dict(served='sha256:' + 'd' * 64),
+                     dict(config='{"config":{"Labels":{}}}'),
+                     dict(config='{"config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}' % ('0' * 40))):
+            with tempfile.TemporaryDirectory() as directory:
+                result, _ = self.push(directory, **case)
+                self.assertEqual(result.returncode, 1, (case, result.stderr))
+                self.assertFalse(Path(directory, 'result').exists(), case)
+
+
 class RunToolTests(unittest.TestCase):
     def test_build_test_run_is_read_only_and_can_be_sandboxed(self):
         pipeline = by_kind('Pipeline')['ai-sdlc-maven-build-test']['spec']
@@ -839,6 +1019,59 @@ class RunToolTests(unittest.TestCase):
         self.assertNotIn('taskRunSpecs', runner.maven_dependencies('a/b', SHA, '.', ['none'], [])['spec'],
                          'the offline gVisor class would cut the fetch task off')
         self.assertEqual(run['metadata']['labels']['ai-sdlc.io/repository'], 'os-santiago.quarkus-super-heroes')
+
+    def test_image_run_is_sandboxed_read_only_and_passes_only_with_its_own_image(self):
+        pipeline = by_kind('Pipeline')['ai-sdlc-maven-image']['spec']
+        base = runner.DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'b' * 64
+        run = runner.maven_image('os-santiago/quarkus-super-heroes', SHA, 'rest-villains', base, '10.96.200.50:5000',
+                                 runtime_class='ai-sdlc-offline')
+        spec = run['spec']
+        self.assertEqual(spec['pipelineRef'], {'name': 'ai-sdlc-maven-image'})
+        self.assertEqual({p['name'] for p in spec['params']}, {p['name'] for p in pipeline['params']})
+        self.assertEqual({w['name'] for w in spec['workspaces']}, {w['name'] for w in pipeline['workspaces']})
+        self.assertEqual(spec['workspaces'][1], {'name': 'maven-cache', 'persistentVolumeClaim': {
+            'claimName': tekton.cache_claim('os-santiago/quarkus-super-heroes'), 'readOnly': True}})
+        self.assertEqual(spec['taskRunSpecs'], [{'pipelineTaskName': 'build-test', 'podTemplate': dict(
+            spec['taskRunTemplate']['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate')}])
+        build = next(t for t in pipeline['tasks'] if t['name'] == 'build-test')
+        self.assertEqual({p['name']: p['value'] for p in build['params']},
+                         {'module': '$(params.module)', 'services': 'none', 'maven-args': ['-DskipTests', '-DskipITs']})
+        image = next(t for t in pipeline['tasks'] if t['name'] == 'image')
+        self.assertEqual(image['runAfter'], ['build-test'])
+        values = {p['name']: p['value'] for p in image['params']}
+        self.assertEqual(values['revision'], '$(tasks.checkout.results.commit)', 'the verified commit, not the request')
+        self.assertEqual(values['build-summary'], '$(tasks.build-test.results.summary)')
+        for bad in (dict(module='Rest'), dict(module='a/b'), dict(base='docker.io/x@sha256:' + 'b' * 64),
+                    dict(base=runner.DELIVERY_REGISTRY + '/base:1'), dict(address='registry:5000'),
+                    dict(address='10.96.200.50'), dict(address='10.96.200.050:5000'), dict(address='10.96.200.50:99999')):
+            args = dict(dict(module='rest-villains', base=base, address='10.96.200.50:5000'), **bad)
+            with self.assertRaises(ValueError, msg=bad):
+                runner.maven_image('a/b', SHA, args['module'], args['base'], args['address'])
+        good = runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'c' * 64
+        observed = {'succeeded': True, 'commit': SHA, 'image': good,
+                    'summary': {'module': 'rest-villains', 'mavenExitCode': 0}}
+        self.assertTrue(runner.passed(observed, SHA))
+        for change in (dict(image=None), dict(image=runner.DELIVERY_REGISTRY + '/rest-heroes@sha256:' + 'c' * 64),
+                       dict(image=good + 'x'), dict(image='10.96.200.50:5000/rest-villains@sha256:' + 'c' * 64),
+                       dict(summary={'module': 'rest-villains', 'mavenExitCode': 1}), dict(commit='0' * 40),
+                       dict(succeeded=False)):
+            self.assertFalse(runner.passed(dict(observed, **change), SHA), change)
+        done = {'metadata': {'name': 'x', 'namespace': 'ai-sdlc-ci', 'labels': {'ai-sdlc.io/pipeline': 'ai-sdlc-maven-image'}},
+                'status': {'conditions': [{'type': 'Succeeded', 'status': 'True'}],
+                           'results': [{'name': 'commit', 'value': SHA}, {'name': 'image', 'value': good},
+                                       {'name': 'summary', 'value': json.dumps(observed['summary'])}]}}
+        self.assertTrue(runner.passed(runner.summarize(done), SHA))
+        self.assertNotIn('image', runner.summarize(dict(done, metadata={'name': 'x'})), 'other pipelines report no image')
+        cli = ['maven-image', '--project', str(PROJECT), '--module', 'rest-villains', '--base-image', base,
+               '--registry-address', '10.96.200.50:5000']
+        with patch.object(runner, 'base_head', return_value=SHA) as head, patch.object(runner, 'connect', side_effect=ValueError('connect')):
+            with self.assertRaisesRegex(ValueError, 'connect'):
+                runner.main(cli)
+            head.assert_called_once_with('os-santiago/quarkus-super-heroes', 'main')
+        with self.assertRaisesRegex(ValueError, 'fixed arguments'):
+            runner.main(cli + ['--revision', SHA, '--maven-arg=-DskipTests=false'])
+        with self.assertRaisesRegex(ValueError, 'fixed arguments'):
+            runner.main(cli + ['--revision', SHA, '--services', 'postgres'])
 
     def test_audit_run_binds_its_pipeline_inputs_and_passes_when_complete(self):
         run = runner.dependency_audit('a/b', SHA, 'maven', 'rest-villains')

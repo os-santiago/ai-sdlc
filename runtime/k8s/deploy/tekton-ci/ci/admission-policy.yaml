@@ -3,8 +3,9 @@
 # propagate from the PipelineRun to its pods, where network-policy.yaml reads
 # them), and only the reviewed workspace bindings: a fresh source claim
 # without a data source, and a repository cache that is read-only except for
-# maven-dependencies. Writing a cache (maven-dependencies) is limited to
-# cluster administrators; that its revision is the current base-branch head
+# maven-dependencies. Writing a cache (maven-dependencies) and pushing an
+# image to the delivery registry (maven-image) are limited to cluster
+# administrators; that its revision is the current base-branch head
 # and its claim belongs to its repository is checked by the caller
 # (tools/tekton_ci_run.py, internal/tektontasks), because admission can
 # neither read GitHub nor compute the claim digest. Tekton accepts no inline
@@ -57,13 +58,14 @@ spec:
             (!has(s.podTemplate.runtimeClassName) || s.podTemplate.runtimeClassName in ['ai-sdlc-offline']) &&
             (!has(s.podTemplate.priorityClassName) ||
              (s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate' &&
-              object.spec.pipelineRef.name == 'ai-sdlc-maven-build-test' && s.pipelineTaskName == 'build-test')))) &&
+              object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-image'] && s.pipelineTaskName == 'build-test')))) &&
           (!has(s.stepSpecs) || s.stepSpecs.all(x, x.all(k, k in ['name', 'computeResources']))) &&
           (!has(s.sidecarSpecs) || s.sidecarSpecs.all(x, x.all(k, k in ['name', 'computeResources'])))))
       message: pod templates allow only automountServiceAccountToken, securityContext, the offline runtime class, on build-test alone the candidate priority class, and in the run template the CI-worker placement that Tekton's default pod template adds on a cluster with workers; step and sidecar overrides only computeResources
     - expression: >-
         has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
-        object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit']
+        object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
+                                         'ai-sdlc-maven-image']
       message: only the reviewed catalog pipelines may run
     - expression: >-
         has(object.spec.taskRunTemplate) && has(object.spec.taskRunTemplate.serviceAccountName) &&
@@ -87,13 +89,20 @@ spec:
         object.spec.pipelineRef.name != 'ai-sdlc-maven-dependencies' ||
         request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')
       message: only cluster administrators may run maven-dependencies, which writes a shared cache
+    # Its image task mounts the registry push credential. The delivery
+    # controller's identity is added here by the change that introduces it.
     - expression: >-
-        object.spec.pipelineRef.name != 'ai-sdlc-maven-build-test' ||
-        (has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.exists(s,
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-image' ||
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')
+      message: only cluster administrators may run maven-image, which pushes to the delivery registry
+    - expression: >-
+        !(object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-image']) ||
+        (has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.filter(s, s.pipelineTaskName == 'build-test').size() == 1 &&
+         object.spec.taskRunSpecs.exists(s,
           s.pipelineTaskName == 'build-test' && has(s.podTemplate) && has(s.podTemplate.runtimeClassName) &&
           s.podTemplate.runtimeClassName == 'ai-sdlc-offline' && has(s.podTemplate.priorityClassName) &&
           s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate'))
-      message: maven-build-test runs candidate code only under the ai-sdlc-offline sandbox and the candidate pod quota
+      message: maven-build-test and maven-image run candidate code (build-test) only under the ai-sdlc-offline sandbox and the candidate pod quota, with exactly one build-test override
     - expression: >-
         !has(object.spec.workspaces) || object.spec.workspaces.all(w,
           (w.name == 'source' && w.all(k, k in ['name', 'volumeClaimTemplate']) && has(w.volumeClaimTemplate.spec) &&

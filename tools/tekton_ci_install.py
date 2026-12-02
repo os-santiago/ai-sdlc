@@ -26,11 +26,14 @@ DESIRED = ROOT / 'runtime/k8s/deploy/tekton-ci'
 CI_DIR = DESIRED / 'ci'
 CI_FILES = ('namespace.yaml', 'serviceaccount.yaml', 'admission-policy.yaml', 'network-policy.yaml', 'resourcequota.yaml',
             'task-source-checkout.yaml', 'task-apply-candidate.yaml', 'task-maven-build-test.yaml', 'task-maven-dependencies.yaml',
-            'task-npm-lock-update.yaml', 'task-dependency-audit.yaml', 'pipeline-maven-build-test.yaml',
-            'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml')
-TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit')
+            'task-npm-lock-update.yaml', 'task-dependency-audit.yaml', 'task-oci-image-append.yaml', 'pipeline-maven-build-test.yaml',
+            'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml',
+            'pipeline-maven-image.yaml')
+TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit',
+         'oci-image-append')
 # The reviewed catalog pipelines.
-PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit')
+PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
+             'ai-sdlc-maven-image')
 CI_NAMESPACE = 'ai-sdlc-ci'
 FIELD_MANAGER = 'ai-sdlc-tekton-ci'
 OWNER_ANNOTATION = 'ai-sdlc.io/cluster-uid'
