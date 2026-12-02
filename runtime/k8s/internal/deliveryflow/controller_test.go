@@ -517,6 +517,31 @@ func TestLostClaimSendsNothingMore(t *testing.T) {
 	}
 }
 
+// An unverifiable merge record is left out of the next polls for an hour,
+// so it never holds back later merges, and is retried afterwards.
+func TestUnverifiableMergeDoesNotBlockLaterMerges(t *testing.T) {
+	h := newHarness(t)
+	bad := "merge-" + strings.Repeat("9", 64)
+	h.journal.addMerge(bad, nil, store.ErrDelivery)
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-idle" {
+		t.Fatal(state, err)
+	}
+	h.journal.addMerge("merge-"+strings.Repeat("a", 64), []string{"rest-villains/x"}, nil)
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-succeeded" {
+		t.Fatal(state, err)
+	}
+	if last := h.journal.excluded[len(h.journal.excluded)-1]; !slices.Equal(last, []string{bad}) {
+		t.Fatal("not excluded", h.journal.excluded)
+	}
+	h.clock = h.clock.Add(2 * time.Hour)
+	if _, err := h.c.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if last := h.journal.excluded[len(h.journal.excluded)-1]; len(last) != 0 {
+		t.Fatal("not retried after an hour", last)
+	}
+}
+
 // The registry address for CI pods comes from the pinned registry only.
 func TestRegistryAddressResolution(t *testing.T) {
 	lookup := func(addresses ...string) func(context.Context, string) ([]string, error) {

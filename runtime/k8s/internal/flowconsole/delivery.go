@@ -63,14 +63,15 @@ type journalOuterEvent struct {
 //   - a rollback is step rollback of stage deploy (started, then completed
 //     with rolled-back, or quarantined with rollback-uncertain or
 //     recovery-failed), followed by the module's failed deploy verdict with
-//     the failure it answered;
+//     the same diagnostic and the failure it answered as attribute reason;
 //   - a run stopped without a stage verdict is a verdict stopped-safely (for
 //     example superseded) or quarantined, with its reason;
 //   - a superseded run's lane also shows the newer run that carries its
-//     change, without a work item and with attribute carries set to the
-//     superseded revision;
+//     change (its run start and events), without a work item;
 //   - within a run and module, event times strictly increase, so the order
-//     never depends on event ids.
+//     never depends on event ids; every time is a database time of the
+//     journal (or 1 ms after the previous event), so no outer event is
+//     earlier than its merge.
 func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeliveryEffect) {
 	byRun := map[string]map[string]store.FlowDeliveryEffect{}
 	for _, e := range effects {
@@ -93,12 +94,12 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 	sort.Strings(merges)
 	for _, merge := range merges {
 		group := byMerge[merge]
-		plan := planEvent(group)
+		plan := deliveryPlanEvent(group)
 		for _, r := range group {
 			l := laneOf(r)
-			d.emitRun(l, plan, r, byRun[r.ID], "", r.ID)
+			d.emitRun(l, plan, r, byRun[r.ID], r.ID)
 		}
-		d.emitPlan(laneOf(group[0]), plan, group[0].Revision, "", merge)
+		d.emitPlan(laneOf(group[0]), plan, group[0].Revision, merge)
 	}
 	// A superseded run's lane shows the newer run of its module that carries
 	// its change.
@@ -117,14 +118,13 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		if carrier == nil {
 			continue
 		}
-		plan := planEvent(byMerge[carrier.MergeID])
-		carries := short(a.Revision)
+		plan := deliveryPlanEvent(byMerge[carrier.MergeID])
 		// On the superseded run's lane, without a work item (the carrier
 		// belongs to another flow).
 		lane := laneOf(a)
 		lane.workItem = ""
-		d.emitPlan(lane, plan, carrier.Revision, carries, a.ID, carrier.MergeID)
-		d.emitRun(lane, plan, *carrier, byRun[carrier.ID], carries, a.ID, carrier.ID)
+		d.emitPlan(lane, plan, carrier.Revision, a.ID, carrier.MergeID)
+		d.emitRun(lane, plan, *carrier, byRun[carrier.ID], a.ID, carrier.ID)
 	}
 }
 
@@ -134,8 +134,8 @@ func laneOf(r store.FlowDelivery) link {
 	return link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: 1}
 }
 
-// planEvent is the run-start event of one merge's runs.
-func planEvent(group []store.FlowDelivery) journalOuterEvent {
+// deliveryPlanEvent is the run-start event of one merge's runs.
+func deliveryPlanEvent(group []store.FlowDelivery) journalOuterEvent {
 	at := group[0].CreatedAt
 	var modules []string
 	for _, r := range group {
@@ -153,21 +153,21 @@ func planEvent(group []store.FlowDelivery) journalOuterEvent {
 	return journalOuterEvent{stage: stageBuild, step: "plan", kind: flowevent.KindStarted, at: at, attributes: []string{"modules", joined, "moduleCount", strconv.Itoa(len(modules))}}
 }
 
-func (d *deriver) emitPlan(l link, plan journalOuterEvent, revision, carries string, key ...string) {
+func (d *deriver) emitPlan(l link, plan journalOuterEvent, revision string, key ...string) {
 	d.emit(l, plan.stage, plan.step, plan.kind, "", plan.at, 0, 0,
-		attrs(append([]string{"revision", short(revision), "carries", carries}, plan.attributes...)...), append([]string{"plan"}, key...)...)
+		attrs(append([]string{"revision", short(revision)}, plan.attributes...)...), append([]string{"plan"}, key...)...)
 }
 
 // emitRun emits one module's run after its plan event, with strictly
 // increasing times.
-func (d *deriver) emitRun(l link, plan journalOuterEvent, r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect, carries string, key ...string) {
+func (d *deriver) emitRun(l link, plan journalOuterEvent, r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect, key ...string) {
 	last := plan.at
 	for _, e := range runEvents(r, effects) {
 		if !e.at.After(last) {
 			e.at = last.Add(time.Millisecond)
 		}
 		last = e.at
-		pairs := append([]string{"module", r.Module, "revision", short(r.Revision), "carries", carries}, e.attributes...)
+		pairs := append([]string{"module", r.Module, "revision", short(r.Revision)}, e.attributes...)
 		d.emit(l, e.stage, e.step, e.kind, e.diagnostic, e.at, e.duration, 0, attrs(pairs...), append(append([]string{}, key...), e.step, e.kind)...)
 	}
 }
@@ -275,7 +275,7 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 			add(stageDeploy, "rollback", flowevent.KindQuarantined, r.Reason, finished, 0, "image", image, "rollback", "uncertain", "reason", r.Cause)
 		}
 		outcome := map[bool]string{true: "succeeded", false: "uncertain"}[r.Reason == "rolled-back"]
-		add(stageDeploy, "verdict", flowevent.KindFailed, r.Cause, finished, total, "image", image, "rollout", rollout, "rollback", outcome)
+		add(stageDeploy, "verdict", flowevent.KindFailed, r.Reason, finished, total, "image", image, "reason", r.Cause, "rollout", rollout, "rollback", outcome)
 		return out
 	}
 	stage := r.Stage

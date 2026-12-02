@@ -148,16 +148,27 @@ func sanitize(err error) error {
 // UndeliveredMerges lists the merged records of repository merged at or
 // after since that have no delivery run yet, oldest first, at most limit.
 // The ids are candidates only: ReadDeliverySource verifies each record.
-func (db *DB) UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int) ([]string, error) {
-	if limit < 1 || limit > 100 || !deliveryRepo.MatchString(repository) {
+// exclude names merges the caller could not verify recently, so they never
+// hold back the merges after them.
+func (db *DB) UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int, exclude ...string) ([]string, error) {
+	if limit < 1 || limit > 100 || !deliveryRepo.MatchString(repository) || len(exclude) > 1000 {
 		return nil, ErrDelivery
+	}
+	for _, id := range exclude {
+		if !mergeIDPattern.MatchString(id) {
+			return nil, ErrDelivery
+		}
+	}
+	if exclude == nil {
+		exclude = []string{}
 	}
 	var ids []string
 	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT f.merge_id FROM merged_records f JOIN merge_requests m ON m.id=f.merge_id
  JOIN publication_requests p ON p.id=m.publication_id
  WHERE p.repository=$1 AND f.merged_at>=$2 AND NOT EXISTS(SELECT 1 FROM delivery_runs d WHERE d.merge_id=f.merge_id)
- ORDER BY f.merged_at, f.merge_id LIMIT $3`, repository, since, limit)
+ AND NOT (f.merge_id = ANY($4::text[]))
+ ORDER BY f.merged_at, f.merge_id LIMIT $3`, repository, since, limit, exclude)
 		if err != nil {
 			return err
 		}
@@ -217,7 +228,9 @@ func deliveryChangedPaths(ctx context.Context, tx *sql.Tx, mergeID string, sourc
  SELECT p.payload,p.repository,c.delta_sha256,c.delta FROM lineage l JOIN publication_requests p ON p.id=l.publication_id
  JOIN execution_candidates c ON c.request_id=p.candidate_id ORDER BY l.depth`, mergeID, maxDeliveryLineage)
 	if err != nil {
-		return nil, ErrDeliveryChangedPaths
+		// A failed read is retried on the next poll; only rows that were
+		// read and do not verify are ErrDeliveryChangedPaths.
+		return nil, ErrDelivery
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
@@ -226,7 +239,7 @@ func deliveryChangedPaths(ctx context.Context, tx *sql.Tx, mergeID string, sourc
 		var payload, delta []byte
 		var repository, deltaDigest string
 		if rows.Scan(&payload, &repository, &deltaDigest, &delta) != nil {
-			return nil, ErrDeliveryChangedPaths
+			return nil, ErrDelivery
 		}
 		// The publication command's binding fields (internal/publication;
 		// that package depends on this one). The payload was verified when
@@ -249,7 +262,10 @@ func deliveryChangedPaths(ctx context.Context, tx *sql.Tx, mergeID string, sourc
 		}
 		publications++
 	}
-	if rows.Err() != nil || publications == 0 || len(seen) == 0 {
+	if rows.Err() != nil {
+		return nil, ErrDelivery
+	}
+	if publications == 0 || len(seen) == 0 {
 		return nil, ErrDeliveryChangedPaths
 	}
 	paths := make([]string, 0, len(seen))
@@ -351,6 +367,11 @@ func (db *DB) ClaimDelivery(ctx context.Context, lease time.Duration) (DeliveryR
 	var run DeliveryRun
 	found := false
 	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+		// Another claimer may win the module's single claim (the partial
+		// unique index of 0052): that is contention, not an error.
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT claim`); err != nil {
+			return err
+		}
 		token := NewID()
 		row := tx.QueryRowContext(ctx, `UPDATE delivery_runs SET state='claimed',claim_token=$1,claim_until=clock_timestamp()+make_interval(secs=>$2),updated_at=clock_timestamp()
  WHERE id=(SELECT q.id FROM delivery_runs q WHERE q.state='queued'
@@ -360,6 +381,11 @@ func (db *DB) ClaimDelivery(ctx context.Context, lease time.Duration) (DeliveryR
 			token, lease.Seconds())
 		err := row.Scan(&run.ID, &run.MergeID, &run.Module, &run.Repository, &run.IssueNumber, &run.SourceSHA, &run.MergeRecordSHA256, &run.MergedAt,
 			&run.State, &run.Stage, &run.Reason, &run.Cause, &run.Token, &run.ClaimUntil)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			_, err = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT claim`)
+			return err
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -531,17 +557,43 @@ func (db *DB) FinishDelivery(ctx context.Context, run *DeliveryRun, state, reaso
 func (db *DB) RecoverDeliveries(ctx context.Context) (int, error) {
 	n := 0
 	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE delivery_runs d SET
- state=CASE WHEN EXISTS(SELECT 1 FROM delivery_effects e WHERE e.run_id=d.id AND e.kind IN ('patch','rollback') AND e.outcome NOT IN ('not-sent','failed')) THEN 'quarantined' ELSE 'stopped' END,
- reason=CASE WHEN EXISTS(SELECT 1 FROM delivery_effects e WHERE e.run_id=d.id AND e.kind IN ('patch','rollback') AND e.outcome NOT IN ('not-sent','failed')) THEN 'uncertain' ELSE 'expired' END,
- finished_at=clock_timestamp(),updated_at=clock_timestamp()
- WHERE d.state='claimed' AND d.claim_until<=clock_timestamp()`)
+		// Lock the lapsed runs first. An effect intent written under the
+		// claim holds the same row lock, so it has committed before this
+		// returns, and the effect read below (a later statement, a new
+		// snapshot) sees it.
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM delivery_runs WHERE state='claimed' AND claim_until<=clock_timestamp() ORDER BY id FOR UPDATE`)
 		if err != nil {
 			return err
 		}
-		rows, err := result.RowsAffected()
-		n = int(rows)
-		return err
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			var sent bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_effects WHERE run_id=$1 AND kind IN ('patch','rollback') AND outcome NOT IN ('not-sent','failed'))`, id).Scan(&sent); err != nil {
+				return err
+			}
+			state, reason := DeliveryStopped, "expired"
+			if sent {
+				state, reason = DeliveryQuarantined, "uncertain"
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE delivery_runs SET state=$2,reason=$3,finished_at=clock_timestamp(),updated_at=clock_timestamp()
+ WHERE id=$1 AND state='claimed' AND claim_until<=clock_timestamp()`, id, state, reason); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, ErrDelivery

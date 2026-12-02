@@ -108,7 +108,7 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 	buf.WriteString("# ai-sdlc.flow-event/v3 events derived by TestDeliveryEventsPinTheOuterLoopContract: rest-heroes delivered, rest-villains rolled back after a smoke failure, and an older rest-villains merge superseded\n")
 	// Each lane's events, per module (the run-start event has none), in
 	// order: stage/step/kind/diagnostic, with the revision's first 4 hex
-	// characters and the carried revision when shown on another lane.
+	// characters, marked no-work-item when shown on another flow's lane.
 	sequences := map[string][]string{}
 	var last flowevent.Event
 	for _, e := range events {
@@ -160,13 +160,14 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 				t.Fatal("module count", e)
 			}
 		}
-		if c := e.Attributes["carries"]; c != "" {
-			entry += " carries=" + c[:4]
-			if e.WorkItem != "" {
-				t.Fatal("a carried run on another flow's work item", e)
-			}
-		} else if e.WorkItem == "" || e.Attempt != 1 {
-			t.Fatal("a run without its work item or delivery attempt 1", e)
+		if e.Attributes["carries"] != "" {
+			t.Fatal("carries is not part of the contract", e)
+		}
+		if e.WorkItem == "" {
+			// A carried run on another flow's lane.
+			entry += " no-work-item"
+		} else if e.Attempt != 1 {
+			t.Fatal("a delivery attempt other than 1", e)
 		}
 		sequences[lane] = append(sequences[lane], entry)
 		line, err := json.Marshal(e)
@@ -188,15 +189,15 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 	villains := func(carries string) []string {
 		return append(delivered("0a1b", carries), "0a1b production-verify/smoke/progressed/smoke-failed"+carries,
 			"0a1b production-verify/verdict/failed/smoke-failed"+carries, "0a1b deploy/rollback/started"+carries,
-			"0a1b deploy/rollback/completed/rolled-back"+carries, "0a1b deploy/verdict/failed/smoke-failed"+carries)
+			"0a1b deploy/rollback/completed/rolled-back"+carries, "0a1b deploy/verdict/failed/rolled-back"+carries)
 	}
 	want := map[string][]string{
 		"51/":              {"0a1b build/plan/started modules=rest-heroes:rest-villains"},
 		"51/rest-heroes":   heroes,
 		"51/rest-villains": villains(""),
 		// The superseded run, then the newer run that carries its change.
-		"50/":              {"fedc build/plan/started modules=rest-villains", "0a1b build/plan/started modules=rest-heroes:rest-villains carries=fedc"},
-		"50/rest-villains": append([]string{"fedc build/verdict/stopped-safely/superseded"}, villains(" carries=fedc")...),
+		"50/":              {"fedc build/plan/started modules=rest-villains", "0a1b build/plan/started modules=rest-heroes:rest-villains no-work-item"},
+		"50/rest-villains": append([]string{"fedc build/verdict/stopped-safely/superseded"}, villains(" no-work-item")...),
 	}
 	if len(sequences) != len(want) {
 		t.Fatal("lanes", sequences)
@@ -216,7 +217,7 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 			lane51 = append(lane51, e)
 		}
 	}
-	if e := outerProgress(lane51, "rest-villains"); e.Stage != "deploy" || e.Step != "verdict" || e.Kind != flowevent.KindFailed || e.Diagnostic != "smoke-failed" ||
+	if e := outerProgress(lane51, "rest-villains"); e.Stage != "deploy" || e.Step != "verdict" || e.Kind != flowevent.KindFailed || e.Diagnostic != "rolled-back" || e.Attributes["reason"] != "smoke-failed" ||
 		e.Attributes["rollback"] != "succeeded" {
 		t.Fatal("the rolled-back run does not stop at deploy", e)
 	}
@@ -251,9 +252,9 @@ func TestDeliveryVerdictsForEveryStop(t *testing.T) {
 		{"digest mismatch", store.DeliveryFailed, store.StageRelease, "digest-mismatch", "", []string{"pipeline-run", "release:digest-mismatch"}, []string{"release/verdict/failed/digest-mismatch"}},
 		{"patch refused", store.DeliveryFailed, store.StageDeploy, "patch-precondition", "", []string{"pipeline-run", "release", "patch:patch-precondition"}, []string{"deploy/verdict/failed/patch-precondition"}},
 		{"rollout timeout rolled back", store.DeliveryFailed, store.StageDeploy, "rolled-back", "rollout-timeout", []string{"pipeline-run", "release", "patch", "rollout:rollout-timeout", "rollback", "recovery"},
-			[]string{"deploy/rollout/progressed/rollout-timeout", "deploy/rollback/completed/rolled-back", "deploy/verdict/failed/rollout-timeout"}},
+			[]string{"deploy/rollout/progressed/rollout-timeout", "deploy/rollback/completed/rolled-back", "deploy/verdict/failed/rolled-back"}},
 		{"rollback uncertain", store.DeliveryQuarantined, store.StageProductionVerify, "rollback-uncertain", "smoke-failed", []string{"pipeline-run", "release", "patch", "rollout", "smoke:smoke-failed", "rollback:patch-precondition"},
-			[]string{"deploy/rollback/quarantined/rollback-uncertain", "deploy/verdict/failed/smoke-failed"}},
+			[]string{"deploy/rollback/quarantined/rollback-uncertain", "deploy/verdict/failed/rollback-uncertain"}},
 		{"environment mismatch", store.DeliveryStopped, store.StageBuild, "environment-mismatch", "", nil, []string{"build/verdict/stopped-safely/environment-mismatch"}},
 		{"no changed paths", store.DeliveryStopped, store.StageBuild, "no-changed-paths", "", nil, []string{"build/verdict/stopped-safely/no-changed-paths"}},
 		{"lapsed claim", store.DeliveryQuarantined, store.StageDeploy, "uncertain", "", []string{"pipeline-run", "release"}, []string{"deploy/verdict/quarantined/uncertain"}},
@@ -279,5 +280,88 @@ func TestDeliveryVerdictsForEveryStop(t *testing.T) {
 				t.Fatal("the run does not end with one stopping verdict", newest, verdicts)
 			}
 		})
+	}
+}
+
+// outerFlowOf merges a delivered inner flow (issue, its work item) with the
+// outer events this package derives from journal runs on that lane, and
+// returns the factory flow with the outer loop configured.
+func outerFlowOf(t *testing.T, issue int, journal func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect)) FactoryFlow {
+	t.Helper()
+	b := newFB(t, issue).admitted().stage(1, "execution", C(), "").delivered(1)
+	lane := func(r *store.FlowDelivery) {
+		r.Repository, r.WorkItem, r.Attempt = "example-org/service", b.item, 1
+		if r.Issue == 0 {
+			r.Issue = issue
+		}
+	}
+	runs, effects := journal(b.at.Add(time.Second), lane)
+	events := append(append([]flowevent.Event{}, b.events...), Derive(store.FlowJournal{ObservedAt: b.at.Add(time.Hour), Deliveries: runs, DeliveryEffects: effects}, DeriveOptions{})...)
+	flowevent.Sort(events)
+	doc := FactoryFor(events, Status{}, events[len(events)-1].Time.Add(time.Minute), DeriveOptions{OuterLoop: true})
+	for _, f := range doc.Flows {
+		if f.Issue == issue {
+			return f
+		}
+	}
+	t.Fatal("no flow", issue)
+	return FactoryFlow{}
+}
+
+// The derived events drive the console's progress bar (#940, #944) as the
+// contract says: a two-module delivery reaches production-verified, a
+// villains rollback stops at deployed, and a superseded run is decided by
+// the carrying run shown on its lane.
+func TestDeliveryEventsDriveTheProgressBar(t *testing.T) {
+	full := []string{store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke}
+	two := func(villains store.FlowDelivery, villainsEffects []store.FlowDeliveryEffect) func(time.Time, func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+		return func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+			heroes, heroesEffects := deliveryRun(base, 0, "rest-heroes", heroesSHA, heroesImg, store.DeliverySucceeded, store.StageProductionVerify, "", "", full...)
+			if villains.ID == "" {
+				villains, villainsEffects = deliveryRun(base, 0, "rest-villains", villainsSHA, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "", full...)
+			}
+			lane(&heroes)
+			lane(&villains)
+			return []store.FlowDelivery{heroes, villains}, append(heroesEffects, villainsEffects...)
+		}
+	}
+	delivered := outerFlowOf(t, 61, two(store.FlowDelivery{}, nil))
+	if bar(delivered) != "rrrrrrrrrrr" || delivered.Progress.Reached != 11 || delivered.Progress.Total != 11 || delivered.Progress.Revision != villainsSHA[:12] ||
+		delivered.Progress.PlanUnknown {
+		t.Fatal("two-module delivery", bar(delivered), delivered.Progress)
+	}
+	rolledBack := outerFlowOf(t, 62, func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+		villains, effects := deliveryRun(base, 0, "rest-villains", villainsSHA, villainsImg, store.DeliveryFailed, store.StageProductionVerify, "rolled-back", "smoke-failed",
+			store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, "smoke:smoke-failed", store.EffectRollback, store.EffectRecovery)
+		return two(villains, effects)(base, lane)
+	})
+	if rolledBack.Progress.StoppedAt != MilestoneDeployed || rolledBack.Progress.Module != "rest-villains" || rolledBack.Progress.Reached != 9 ||
+		rolledBack.Progress.Cause != "rolled-back" || bar(rolledBack) != "rrrrrrrrrfp" {
+		t.Fatal("villains rollback", bar(rolledBack), rolledBack.Progress)
+	}
+	if milestoneOf(t, rolledBack, MilestoneProductionVerified).State == MilestoneReached || milestoneOf(t, rolledBack, MilestoneDeployed).State == MilestoneReached {
+		t.Fatal("a rolled-back run reached deployed or production", bar(rolledBack))
+	}
+	// Issue 63's merge is superseded by issue 64's (both modules); its lane
+	// shows the carrying run, which decides.
+	superseded := func(carrying bool) FactoryFlow {
+		return outerFlowOf(t, 63, func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+			old, _ := deliveryRun(base, 0, "rest-villains", olderSHA, "", store.DeliveryStopped, store.StageBuild, "superseded", "")
+			old.MergedAt = base.Add(-30 * time.Second)
+			lane(&old)
+			if !carrying {
+				return []store.FlowDelivery{old}, nil
+			}
+			newer, effects := deliveryRun(base.Add(10*time.Second), 64, "rest-villains", villainsSHA, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "", full...)
+			lane(&newer)
+			newer.WorkItem, newer.MergedAt = "00000000-0000-4000-8000-000000000064", old.MergedAt.Add(10*time.Second)
+			return []store.FlowDelivery{old, newer}, effects
+		})
+	}
+	if f := superseded(false); !f.Progress.Superseded || f.Progress.StoppedAt != "" || f.Progress.Reached != 7 {
+		t.Fatal("superseded before the carrying run", bar(f), f.Progress)
+	}
+	if f := superseded(true); f.Progress.Superseded || f.Progress.Reached != 11 || f.Progress.Revision != villainsSHA[:12] {
+		t.Fatal("superseded run decided by the carrying run", bar(f), f.Progress)
 	}
 }

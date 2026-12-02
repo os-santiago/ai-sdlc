@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
 	"strconv"
 	"time"
 
@@ -63,7 +64,14 @@ type Controller struct {
 	Sleep func(ctx context.Context, d time.Duration) error
 	// Log receives one bounded line per transition (no content, no secret).
 	Log func(string)
+	// unverified holds merges whose record could not be read or verified,
+	// with when; they are left out of the next polls for unverifiedRetry so
+	// they never hold back the merges after them.
+	unverified map[string]time.Time
 }
+
+// unverifiedRetry is how long an unverifiable merge is left out.
+const unverifiedRetry = time.Hour
 
 func (c *Controller) now() time.Time {
 	if c.Now != nil {
@@ -154,7 +162,16 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 
 // enqueue records the runs of every new verified merge of the repository.
 func (c *Controller) enqueue(ctx context.Context, inst Installed) error {
-	ids, err := c.Journal.UndeliveredMerges(ctx, inst.Repository, c.now().Add(-c.settings().Window), 20)
+	var exclude []string
+	for id, at := range c.unverified {
+		if c.now().Sub(at) < unverifiedRetry {
+			exclude = append(exclude, id)
+		} else {
+			delete(c.unverified, id)
+		}
+	}
+	sort.Strings(exclude)
+	ids, err := c.Journal.UndeliveredMerges(ctx, inst.Repository, c.now().Add(-c.settings().Window), 20, exclude...)
 	if err != nil {
 		return err
 	}
@@ -164,6 +181,12 @@ func (c *Controller) enqueue(ctx context.Context, inst Installed) error {
 			// An unverifiable record is never delivered; it is retried on
 			// the next poll and stays visible as undelivered.
 			c.log("delivery-unverified-merge")
+			if c.unverified == nil {
+				c.unverified = map[string]time.Time{}
+			}
+			if len(c.unverified) < 1000 {
+				c.unverified[id] = c.now()
+			}
 			continue
 		}
 		if source.Repository != inst.Repository {

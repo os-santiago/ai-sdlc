@@ -50,6 +50,9 @@ CREATE TABLE delivery_runs (
     CHECK ((cause <> '') = (reason IN ('rolled-back', 'rollback-uncertain', 'recovery-failed')))
 );
 CREATE INDEX delivery_runs_module ON delivery_runs (repository, module, merged_at);
+-- At most one claimed run per module: two deliveries never patch the same
+-- Deployment at once, even for merges with the same merge time.
+CREATE UNIQUE INDEX delivery_runs_one_claim ON delivery_runs (repository, module) WHERE state = 'claimed';
 CREATE TABLE delivery_effects (
     run_id text NOT NULL REFERENCES delivery_runs(id),
     kind text NOT NULL CHECK (kind IN ('pipeline-run', 'release', 'patch', 'rollout', 'smoke', 'rollback', 'recovery')),

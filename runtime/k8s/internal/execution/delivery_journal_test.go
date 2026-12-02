@@ -484,7 +484,7 @@ func TestFlowConsoleDerivesTheDeliveryJournal(t *testing.T) {
 		t.Fatal("no outer-loop events")
 	}
 	last := outer[len(outer)-1]
-	if last.Stage != "deploy" || last.Step != "verdict" || last.Kind != flowevent.KindFailed || last.Diagnostic != "smoke-failed" ||
+	if last.Stage != "deploy" || last.Step != "verdict" || last.Kind != flowevent.KindFailed || last.Diagnostic != "rolled-back" || last.Attributes["reason"] != "smoke-failed" ||
 		last.Attributes["module"] != "rest-villains" || last.Attributes["revision"] != d.source.SourceSHA[:12] || last.Attributes["image"] != strings.Repeat("c", 12) ||
 		last.Issue != d.source.IssueNumber {
 		t.Fatal("outer verdict", last)
@@ -494,4 +494,55 @@ func TestFlowConsoleDerivesTheDeliveryJournal(t *testing.T) {
 func digestOf(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// Two merges of a module at the same merge time both queue; concurrent
+// claimers still get at most one claimed run of the module (0052's partial
+// unique index), and an excluded merge is not listed.
+func TestDeliveryOneClaimPerModuleUnderTies(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if ids, err := d.delivery.UndeliveredMerges(ctx, d.source.Repository, time.Now().Add(-time.Hour), 10, d.mergeID); err != nil || len(ids) != 0 {
+		t.Fatal("an excluded merge was listed", ids, err)
+	}
+	if _, err := d.delivery.UndeliveredMerges(ctx, d.source.Repository, time.Now().Add(-time.Hour), 10, "not-a-merge"); err == nil {
+		t.Fatal("an invalid exclusion was accepted")
+	}
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	tie := d.fakeMerge(t, "merge-"+strings.Repeat("3", 64), d.source.MergedAt)
+	if err := d.delivery.EnqueueDelivery(ctx, tie, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 3; round++ {
+		var wg sync.WaitGroup
+		claimed := make(chan bool, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+				if err != nil {
+					t.Error(err)
+				}
+				claimed <- ok
+			}()
+		}
+		wg.Wait()
+		close(claimed)
+		n := 0
+		for ok := range claimed {
+			if ok {
+				n++
+			}
+		}
+		if (round == 0 && n != 1) || (round > 0 && n != 0) {
+			t.Fatal("claims of one module", round, n)
+		}
+	}
+	var claimed int
+	if err := d.f.Admin.Pool.QueryRow(`SELECT count(*) FROM delivery_runs WHERE module='rest-villains' AND state='claimed'`).Scan(&claimed); err != nil || claimed != 1 {
+		t.Fatal(claimed, err)
+	}
 }

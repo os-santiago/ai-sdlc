@@ -49,6 +49,7 @@ type memoryJournal struct {
 	order    []string // "kind" or "kind=outcome[:diagnostic]"
 	lose     func(op string) bool
 	enqueued [][]store.DeliveryPlan
+	excluded [][]string
 }
 
 func newJournal() *memoryJournal {
@@ -63,12 +64,13 @@ func (m *memoryJournal) addMerge(id string, paths []string, err error) {
 	m.paths[id], m.pathErr[id] = paths, err
 }
 
-func (m *memoryJournal) UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int) ([]string, error) {
+func (m *memoryJournal) UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int, exclude ...string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.excluded = append(m.excluded, exclude)
 	var out []string
 	for _, id := range m.merges {
-		if !slices.ContainsFunc(m.runs, func(r *store.DeliveryRun) bool { return r.MergeID == id }) && !slices.ContainsFunc(m.enqueued, func(p []store.DeliveryPlan) bool { return false }) {
+		if !slices.ContainsFunc(m.runs, func(r *store.DeliveryRun) bool { return r.MergeID == id }) && !slices.Contains(exclude, id) {
 			out = append(out, id)
 		}
 	}

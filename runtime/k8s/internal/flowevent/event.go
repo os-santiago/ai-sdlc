@@ -145,9 +145,9 @@ var attributeKeys = map[string]bool{
 	// a run's module names sorted and joined by ":" and moduleCount counts
 	// them.
 	"module": true, "revision": true, "image": true, "rollout": true, "rollback": true,
-	// v3: the modules a delivery run selected (its run-start event), and the
-	// revision of the superseded run whose lane a newer run is shown on.
-	"modules": true, "moduleCount": true, "carries": true,
+	// v3: the modules a delivery run selected and their count (its run-start
+	// event).
+	"modules": true, "moduleCount": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

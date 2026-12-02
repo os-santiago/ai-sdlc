@@ -21,7 +21,7 @@ import (
 
 // Journal is the delivery journal (*store.DB implements it).
 type Journal interface {
-	UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int) ([]string, error)
+	UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int, exclude ...string) ([]string, error)
 	ReadDeliverySource(ctx context.Context, mergeID string) (store.MergedBuildSource, []string, error)
 	EnqueueDelivery(ctx context.Context, source store.MergedBuildSource, plans []store.DeliveryPlan) error
 	ClaimDelivery(ctx context.Context, lease time.Duration) (store.DeliveryRun, bool, error)

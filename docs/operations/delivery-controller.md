@@ -97,7 +97,14 @@ poll does three things:
      A run already in progress continues. An older merge found after a newer
      one is recorded already superseded.
 3. **Claim and deliver** at most one run, oldest first. A module never has two
-   claimed runs. The scope is checked again at claim time.
+   claimed runs: a partial unique index enforces it, even under ties of
+   merge time. The scope is checked again at claim time.
+
+A merged record that cannot be read or verified is left out of the next
+polls for an hour, so it never holds back later merges. A failed read of the
+changed paths is retried; only rows that were read and do not verify record
+`no-changed-paths`. Every Kubernetes, Tekton and registry call is bounded
+(30 seconds), so an unanswered request never holds the poll loop.
 
 A run moves through four stages:
 
@@ -105,7 +112,7 @@ A run moves through four stages:
 | --- | --- | --- |
 | `build` | `pipeline-run`: a PipelineRun named after the run (see the shape below) | `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
 | `release` | `release`: checks, then the unsigned release record (below) | `digest-mismatch`, `revision-mismatch`, `registry-unavailable` |
-| `deploy` | `patch`: the conditional JSON Patch (below), then `rollout` | `patch-precondition`, `patch-failed`; an unknown patch outcome quarantines as `uncertain` with the intent left open |
+| `deploy` | `patch`: the conditional JSON Patch (below), then `rollout` | `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
 | `production-verify` | `smoke`: HTTP smoke checks (below) | `smoke-failed` |
 
 The `build` PipelineRun has this shape:
@@ -135,7 +142,8 @@ image digests are not recorded: the reviewed Tasks pin them.
 The `deploy` patch is a conditional JSON Patch on the module's Deployment in
 the production namespace:
 
-- it tests the Deployment UID, the container's name at its index, and its
+- it tests the Deployment UID, the observed generation, the container's name
+  at its index, and its
   current image;
 - then it replaces only that image with the released digest.
 
@@ -144,7 +152,10 @@ is verified within `rolloutSeconds`:
 
 - the new generation is observed;
 - every replica is updated, ready and available;
-- every ready, non-terminating pod's `imageID` digest is the release;
+- the Deployment is still the patched object (same UID, at or after the
+  patched generation); another object under the name fails the rollout;
+- every ready, non-terminating pod's `imageID` digest is the release, over
+  every page of the pod list;
 - a `ProgressDeadlineExceeded` condition fails at once (`rollout-failed`);
 - running out of time fails as `rollout-timeout`.
 
@@ -158,10 +169,12 @@ The `production-verify` smoke checks:
 
 If the rollout or the smoke checks fail, the controller rolls back **once**:
 
-1. The `rollback` effect: a conditional patch that tests that the container
-   still runs the released image, then restores the observed previous image.
-2. The `recovery` effect: the rollout to the previous image (by its digest,
-   or not the release's when it was a tag), then the smoke checks again.
+1. The `rollback` effect: a conditional patch that tests that the Deployment
+   is still the object and generation the delivery patch produced and runs
+   the released image, then restores the observed previous image.
+2. The `recovery` effect: the rollout to the previous image's digest
+   (recorded before the delivery patch; a delivery whose previous digest is
+   unknown never starts), then the smoke checks again.
 
 Outcomes:
 
@@ -268,7 +281,15 @@ revision, always 1, because nothing is retried.
 The rules a consumer can rely on:
 
 - **Rollback.** After a rollback, the module's newest event is the deploy
-  `verdict`, failed with the cause.
+  `verdict`, failed with the rollback's diagnostic (`rolled-back`,
+  `rollback-uncertain` or `recovery-failed`), with the failure it answered as
+  attribute `reason`.
+- **Clock.** Every event time is a database time of the journal
+  (`clock_timestamp()` of the run, effect and finish rows), or 1 ms after the
+  module's previous event. No outer event is earlier than its merge, and no
+  event uses the controller's clock.
+- **Blocks.** The controller emits no resumable block (an uncertain outcome
+  is a terminal quarantine), so it never needs a `retried` event.
 - **Stops.** A run stopped without a stage verdict is a `verdict` of the
   stage where it stopped:
   - kind `stopped-safely`: `superseded`, `environment-mismatch`,
@@ -279,8 +300,8 @@ The rules a consumer can rely on:
   controller never retries a run.
 - **Supersede.** `stopped-safely` with `superseded` ends the older run. That
   run's lane then also shows the newer run of the module, which carries the
-  older change: its run start and its events, without a work item, with
-  attribute `carries` set to the superseded revision.
+  older change: its run start and its events, without a work item. There is
+  no `carries` attribute: the newer revision decides.
 - **Ordering.** Within a lane and module, event times strictly increase (an
   event that would share an instant is moved 1 ms later). The order never
   depends on event ids, which are stable digests of the journal facts.
@@ -336,6 +357,9 @@ push credential stays mounted only in the `oci-image-append` push step.
   cluster is a separate validation step.
 - **The release record is unsigned.**
 - One delivery at a time (one replica).
+- The runtime namespace must be `ai-sdlc-runtime`: the CI admission rule and
+  the registry ingress admit the controller there, and the chart refuses
+  another.
 - A merge older than the window is never delivered.
 - An unrelated human merge is delivered only through its own merged record.
 - Every rollout resets the demo data (`%prod` drop-and-create with
