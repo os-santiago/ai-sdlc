@@ -133,3 +133,14 @@ test('a milestone description says its state, time or inference, and cause', () 
   assert.strictEqual(progress.describe({ name: 'built', state: 'not-configured' }, t, stamp), 'Built · not configured');
   assert.strictEqual(progress.describe({ name: 'built', state: '<x>' }, t, stamp), 'Built · pending');
 });
+
+test('an outer stop or block names its module, and each module has a line', () => {
+  const t = translator('en');
+  const f = flow('rrrrrrrrrfp', { reached: 9, total: 11, stoppedAt: 'deployed', cause: 'rollout-failed', module: 'rest-villains' });
+  assert.strictEqual(progress.summary(f, t), 'stopped at Deployed: rollout-failed (rest-villains)');
+  const b = flow('rrrrrrrrrbp', { reached: 9, total: 11, current: 'deployed', module: 'rest-villains' }, { deployed: { diagnostic: 'rollback', module: 'rest-villains' } });
+  assert.strictEqual(progress.summary(b, t), '9 of 11 · blocked at Deployed: rollback (rest-villains)');
+  assert.strictEqual(progress.describe({ name: 'deployed', state: 'failed', diagnostic: 'rolled-back', module: 'rest-heroes' }, t, (x) => x), 'Deployed · failed: rolled-back (rest-heroes)');
+  assert.strictEqual(progress.moduleLine({ module: 'rest-villains', state: 'failed', milestone: 'deployed', diagnostic: 'rollout-failed' }, t), 'rest-villains: failed · Deployed: rollout-failed');
+  assert.strictEqual(progress.moduleLine({ module: 'rest-heroes', state: 'reached', milestone: 'production-verified' }, translator('es')), 'rest-heroes: alcanzado · Verificado en producción');
+});

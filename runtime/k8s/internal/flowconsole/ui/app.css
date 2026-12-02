@@ -483,3 +483,7 @@ body[data-route="flow"] > :not(.top):not(.flowview) { display: none !important; 
 .pg-gap { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .pg-diag { color: var(--diag-text); overflow-wrap: anywhere; }
 .pg-attempt { color: var(--text-muted); }
+.fv-modules h3 { margin: 16px 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .5px; color: var(--text-secondary); font-weight: 600; }
+.fv-modules ul { margin: 0; padding-left: 18px; font-size: 13px; }
+.pg-module.failed, .pg-module.stopped { color: var(--bad-text); }
+.pg-module.blocked { color: var(--warn-text); }

@@ -1566,7 +1566,7 @@
     $('fv-links').textContent = '';
     link($('fv-links'), PROGRESS.issueURL(repository, issue), t('flow.issue', { n: issue }));
     if (!f) {
-      chip.hidden = true; badge.hidden = true; $('fv-outer').hidden = true;
+      chip.hidden = true; badge.hidden = true; $('fv-outer').hidden = true; $('fv-modules-box').hidden = true;
       $('fv-summary').textContent = flowState === 'missing' ? t('flow.missing') : flowState === 'error' ? '' : t('flow.loading');
       $('fv-activity').textContent = '';
       $('fv-read').textContent = '';
@@ -1588,6 +1588,12 @@
     const production = PROGRESS.productionURL(d.productionUrl);
     if (production) link($('fv-links'), production, t('flow.production'));
     PROGRESS.stepper($('fv-stepper'), f, t, fmtStamp, fmtDuration);
+    // Each module of the newest delivery run (outer loop).
+    const modules = Array.isArray(f.modules) ? f.modules : [];
+    $('fv-modules-box').hidden = !modules.length;
+    $('fv-modules-title').textContent = t('flow.modules', { r: (f.progress && f.progress.revision) || '' });
+    $('fv-modules').textContent = '';
+    for (const m of modules) html('li', 'pg-module ' + (PROGRESS.STATES.indexOf(m.state) >= 0 ? m.state : 'pending'), PROGRESS.moduleLine(m, t), $('fv-modules'));
     $('fv-outer').hidden = !!d.outerLoop;
     $('fv-read').textContent = t('flow.read', { t: fmtStamp(d.window.now) });
   }

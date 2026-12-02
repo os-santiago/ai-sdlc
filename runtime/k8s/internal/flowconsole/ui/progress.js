@@ -34,11 +34,12 @@
   function summary(flow, t) {
     const p = flow && flow.progress;
     if (!p || !p.total) return '';
-    if (p.stoppedAt) return t('pg.stopped', { m: milestoneLabel(p.stoppedAt, t), cause: causeLabel(p.cause, t) });
+    const module = p.module ? ' (' + p.module + ')' : '';
+    if (p.stoppedAt) return t('pg.stopped', { m: milestoneLabel(p.stoppedAt, t), cause: causeLabel(p.cause, t) }) + module;
     const k = p.reached || 0;
     if (p.current) {
       const m = find(flow, p.current) || {};
-      if (m.state === 'blocked') return t('pg.blocked', { k, n: p.total, m: milestoneLabel(p.current, t), why: m.diagnostic || t('pg.blocked.why') });
+      if (m.state === 'blocked') return t('pg.blocked', { k, n: p.total, m: milestoneLabel(p.current, t), why: m.diagnostic || t('pg.blocked.why') }) + module;
       const sub = m.sub === 'external-review' ? t('pg.sub.external-review') : '';
       return t('pg.current', { k, n: p.total, m: milestoneLabel(p.current, t) }) + (sub ? ' · ' + sub : '');
     }
@@ -61,7 +62,17 @@
     let text = milestoneLabel(m.name, t) + ' · ' + t('pg.state.' + state);
     if (state === 'reached') text += m.at ? ' ' + stamp(m.at) : ' · ' + t('pg.inferred');
     if (m.diagnostic && (state === 'failed' || state === 'stopped' || state === 'blocked')) text += ': ' + causeLabel(m.diagnostic, t);
+    if (m.module) text += ' (' + m.module + ')';
     if (m.attempt > 1) text += ' · ' + t('fx.attempt', { n: m.attempt });
+    return text;
+  }
+
+  // One module's line in the per-flow view: where it is in the newest
+  // delivery run and why.
+  function moduleLine(m, t) {
+    const state = STATES.indexOf(m.state) >= 0 ? m.state : 'pending';
+    let text = t('flow.module', { module: m.module || '–', state: t('pg.state.' + state), m: milestoneLabel(m.milestone, t) });
+    if (m.diagnostic && (state === 'failed' || state === 'stopped' || state === 'blocked')) text += ': ' + causeLabel(m.diagnostic, t);
     return text;
   }
 
@@ -103,7 +114,7 @@
     return typeof raw === 'string' && raw.length <= 512 && PRODUCTION.test(raw) ? raw : null;
   }
 
-  const api = { MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
+  const api = { MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, moduleLine, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_PROGRESS = api;
   if (typeof document === 'undefined') return;

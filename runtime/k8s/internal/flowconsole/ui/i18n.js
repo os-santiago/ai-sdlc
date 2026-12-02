@@ -151,6 +151,7 @@ window.FLOW_I18N = {
     'flow.outer.off': 'The milestones after merged need the delivery loop, which is not configured here.',
     'flow.def': 'Each milestone comes from a recorded flow event. The bar follows the newest attempt: after a repair the milestones from Verified on start again. There is no time estimate.',
     'fx.d.progress': 'Progress',
+    'flow.modules': 'Modules of the delivery run {r}', 'flow.module': '{module}: {state} · {m}',
   },
   es: {
     'title': 'Flujo AI-SDLC', 'subtitle': 'línea de tiempo de solo lectura del flujo autónomo',
@@ -300,5 +301,6 @@ window.FLOW_I18N = {
     'flow.outer.off': 'Los hitos posteriores a la fusión requieren el ciclo de entrega, que no está configurado aquí.',
     'flow.def': 'Cada hito proviene de un evento de flujo registrado. La barra sigue el intento más reciente: tras una reparación, los hitos desde Verificado comienzan de nuevo. No hay estimación de tiempo.',
     'fx.d.progress': 'Progreso',
+    'flow.modules': 'Módulos de la ejecución de entrega {r}', 'flow.module': '{module}: {state} · {m}',
   },
 };

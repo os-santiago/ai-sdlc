@@ -62,7 +62,28 @@ func outerEvent(b *fb, dt time.Duration, stage, kind, diagnostic string) {
 	b.at = b.at.Add(dt)
 	b.events = append(b.events, flowevent.Event{Version: "ai-sdlc.flow-event/v3", ID: flowevent.NewID("outer-test", strconv.Itoa(b.issue), strconv.Itoa(len(b.events))),
 		Time: b.at, Component: "delivery-controller", Repository: "example-org/service", Issue: b.issue, WorkItem: b.item, Attempt: 1,
-		Stage: stage, Step: "verdict", Kind: kind, Work: flowevent.WorkAutomated, Diagnostic: diagnostic})
+		Stage: stage, Step: "verdict", Kind: kind, Work: flowevent.WorkAutomated, Diagnostic: diagnostic,
+		Attributes: map[string]string{AttributeModule: "rest-heroes", AttributeRevision: "0123456789ab"}})
+}
+
+// deliveryEvent is a v3 outer event of one module and revision with its
+// step.
+func deliveryEvent(b *fb, dt time.Duration, module, revision, stage, step, kind, diagnostic string) {
+	outerEvent(b, dt, stage, kind, diagnostic)
+	e := &b.events[len(b.events)-1]
+	e.Step, e.Attributes = step, map[string]string{AttributeModule: module, AttributeRevision: revision}
+}
+
+// deliver runs one module of a revision through the outer stages up to and
+// including last, each with a pipeline step and its verdict.
+func deliver(b *fb, module, revision string, last int) {
+	for n, stage := range []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify} {
+		if InnerMilestones+n > last {
+			return
+		}
+		deliveryEvent(b, time.Second, module, revision, stage, "pipeline", flowevent.KindStarted, "")
+		deliveryEvent(b, time.Second, module, revision, stage, OuterStepVerdict, flowevent.KindCompleted, "")
+	}
 }
 
 func TestMilestonesAreTheContractedOrder(t *testing.T) {
@@ -308,7 +329,7 @@ func TestProgressOuterLoop(t *testing.T) {
 	failed := append([]flowevent.Event(nil), b.events...)
 	outerEvent(b, time.Minute, StageProductionVerify, flowevent.KindCompleted, "")
 	f = flowWith(t, b.events, true)
-	if bar(f) != "rrrrrrrrrrr" || f.Progress != (FactoryProgress{Reached: 11, Total: 11}) || f.Outcome != OutcomeDelivered {
+	if bar(f) != "rrrrrrrrrrr" || f.Progress != (FactoryProgress{Reached: 11, Total: 11, Revision: "0123456789ab"}) || f.Outcome != OutcomeDelivered {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
 	completed := map[string]time.Time{}
@@ -332,7 +353,7 @@ func TestProgressOuterLoop(t *testing.T) {
 	s.events, s.at = failed, b.at
 	outerEvent(s, time.Minute, StageProductionVerify, flowevent.KindFailed, "smoke-failed")
 	g := flowWith(t, s.events, true)
-	if bar(g) != "rrrrrrrrrrf" || g.Progress != (FactoryProgress{Reached: 10, Total: 11, StoppedAt: MilestoneProductionVerified, Cause: "smoke-failed"}) || g.Outcome != OutcomeDelivered {
+	if bar(g) != "rrrrrrrrrrf" || g.Progress != (FactoryProgress{Reached: 10, Total: 11, StoppedAt: MilestoneProductionVerified, Cause: "smoke-failed", Revision: "0123456789ab", Module: "rest-heroes"}) || g.Outcome != OutcomeDelivered {
 		t.Fatalf("%s %+v", bar(g), g.Progress)
 	}
 	// A deploy stopped without a verdict, then retried and running: in
@@ -656,7 +677,7 @@ func TestProgressOuterLoopFollowsTheNewestRun(t *testing.T) {
 	outerEvent(b, time.Minute, StageBuild, flowevent.KindStarted, "")
 	outerEvent(b, time.Minute, StageBuild, flowevent.KindFailed, "image-push-failed")
 	f := flowWith(t, b.events, true)
-	if bar(f) != "rrrrrrrfppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, StoppedAt: MilestoneBuilt, Cause: "image-push-failed"}) {
+	if bar(f) != "rrrrrrrfppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, StoppedAt: MilestoneBuilt, Cause: "image-push-failed", Revision: "0123456789ab", Module: "rest-heroes"}) {
 		t.Fatalf("a failed re-run still reads delivered to production: %s %+v", bar(f), f.Progress)
 	}
 
@@ -669,7 +690,7 @@ func TestProgressOuterLoopFollowsTheNewestRun(t *testing.T) {
 	}
 	outerEvent(d, time.Minute, StageBuild, flowevent.KindStarted, "")
 	f = flowWith(t, d.events, true)
-	if bar(f) != "rrrrrrrcppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Current: MilestoneBuilt}) {
+	if bar(f) != "rrrrrrrcppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Current: MilestoneBuilt, Revision: "0123456789ab"}) {
 		t.Fatalf("a running rebuild reads stopped: %s %+v", bar(f), f.Progress)
 	}
 	outerEvent(d, time.Minute, StageBuild, flowevent.KindCompleted, "")
@@ -691,7 +712,7 @@ func TestProgressStartedMilestoneIsNotInferred(t *testing.T) {
 		}
 	}
 	f := flowWith(t, events, false)
-	if m := milestoneOf(t, f, MilestoneVerified); bar(f)[:7] != "rrrcrcp" || m.Inferred || m.At != nil {
+	if m := milestoneOf(t, f, MilestoneVerified); bar(f)[:7] != "rrrcrpp" || m.Inferred || m.At != nil || f.Progress.Current != MilestoneVerified {
 		t.Fatalf("%s %+v", bar(f), m)
 	}
 	// Without any verification event in the window, it is inferred.
@@ -732,18 +753,224 @@ func TestProgressRepairBadgeIsAName(t *testing.T) {
 	}
 }
 
-// F3 in the outer loop: an earlier stage without any event in the window
-// is inferred; one whose events only started shows current.
+// The outer loop is never inferred: its run lies after the merge, inside
+// the window. A milestone the run skipped stays the current one.
 func TestProgressOuterInference(t *testing.T) {
 	b := newFB(t, 137).admitted().stage(1, "execution", C(), "").delivered(1)
 	outerEvent(b, time.Minute, StageRelease, flowevent.KindCompleted, "")
-	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrircp" || milestoneOf(t, f, MilestoneBuilt).At != nil {
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.Current != MilestoneBuilt {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
+	// A deploy refusal after a build without a release: released is
+	// pending, not inferred.
 	s := newFB(t, 138).admitted().stage(1, "execution", C(), "").delivered(1)
-	outerEvent(s, time.Minute, StageBuild, flowevent.KindStarted, "")
-	outerEvent(s, time.Minute, StageRelease, flowevent.KindCompleted, "")
-	if f := flowWith(t, s.events, true); bar(f) != "rrrrrrrcrcp" {
+	outerEvent(s, time.Minute, StageBuild, flowevent.KindCompleted, "")
+	outerEvent(s, time.Minute, StageDeploy, flowevent.KindFailed, "rollout-failed")
+	if f := flowWith(t, s.events, true); bar(f) != "rrrrrrrrpfp" || f.Progress.StoppedAt != MilestoneDeployed {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+const (
+	revA = "aaaaaaaaaaaa"
+	revB = "bbbbbbbbbbbb"
+)
+
+func moduleOf(t *testing.T, f FactoryFlow, name string) FactoryModule {
+	t.Helper()
+	for _, m := range f.Modules {
+		if m.Module == name {
+			return m
+		}
+	}
+	t.Fatal("no module", name, f.Modules)
+	return FactoryModule{}
+}
+
+// N1: each module of the newest run is a run of its own and the flow shows
+// the worst: a milestone is reached only once every module reached it, and
+// a failed module stops the bar with its name.
+func TestProgressOuterModulesWorstState(t *testing.T) {
+	b := newFB(t, 140).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 10)
+	deliver(b, "rest-villains", revA, 8)
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, "rollout", flowevent.KindProgressed, "")
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrrrcp" || f.Progress.Current != MilestoneDeployed || f.Progress.Revision != revA {
+		t.Fatalf("a milestone one module has not reached reads reached: %s %+v", bar(f), f.Progress)
+	}
+	if h, v := moduleOf(t, f, "rest-heroes"), moduleOf(t, f, "rest-villains"); h.State != MilestoneReached || h.Milestone != MilestoneProductionVerified ||
+		v.State != MilestoneCurrent || v.Milestone != MilestoneDeployed {
+		t.Fatalf("%+v", f.Modules)
+	}
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+	f = flowWith(t, b.events, true)
+	want := FactoryProgress{Reached: 9, Total: 11, StoppedAt: MilestoneDeployed, Cause: "rollout-failed", Revision: revA, Module: "rest-villains"}
+	if bar(f) != "rrrrrrrrrfp" || f.Progress != want || milestoneOf(t, f, MilestoneDeployed).Module != "rest-villains" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	if v := moduleOf(t, f, "rest-villains"); v.State != MilestoneFailed || v.Milestone != MilestoneDeployed || v.Diagnostic != "rollout-failed" || v.At == nil {
+		t.Fatalf("%+v", v)
+	}
+	if moduleOf(t, f, "rest-heroes").State != MilestoneReached {
+		t.Fatalf("%+v", f.Modules)
+	}
+	// Without the outer loop no module is reported.
+	if g := flowWith(t, b.events, false); g.Modules != nil || g.Progress.Revision != "" {
+		t.Fatalf("%+v", g.Modules)
+	}
+}
+
+// N2: only a verdict reaches or stops a milestone; a progress step that
+// failed is still progress.
+func TestProgressOuterOnlyVerdictsDecide(t *testing.T) {
+	b := newFB(t, 141).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageBuild, "pipeline", flowevent.KindStarted, "")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageBuild, "push", flowevent.KindFailed, "push-retry")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageBuild, "push", flowevent.KindCompleted, "")
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.StoppedAt != "" {
+		t.Fatalf("a progress step decided a milestone: %s %+v", bar(f), f.Progress)
+	}
+}
+
+// N2: a rollback after a failed smoke check blocks deployed while it runs
+// and stops there once it ended, with its cause and module.
+func TestProgressRollbackAfterAFailure(t *testing.T) {
+	b := newFB(t, 142).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 10)
+	deliver(b, "rest-villains", revA, 9)
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageProductionVerify, "smoke", flowevent.KindProgressed, "")
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepRollback, flowevent.KindStarted, "")
+	f := flowWith(t, b.events, true)
+	m := milestoneOf(t, f, MilestoneDeployed)
+	if bar(f) != "rrrrrrrrrbp" || m.State != MilestoneBlocked || m.Diagnostic != OuterStepRollback || m.Module != "rest-villains" || f.Progress.Reached != 9 {
+		t.Fatalf("a running rollback reads running or reached: %s %+v %+v", bar(f), m, f.Progress)
+	}
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepRollback, flowevent.KindCompleted, DiagnosticRolledBack)
+	f = flowWith(t, b.events, true)
+	want := FactoryProgress{Reached: 9, Total: 11, StoppedAt: MilestoneDeployed, Cause: DiagnosticRolledBack, Revision: revA, Module: "rest-villains"}
+	if bar(f) != "rrrrrrrrrsp" || f.Progress != want {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// An uncertain rollback stops with its own cause.
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepRollback, flowevent.KindStoppedSafely, DiagnosticRollbackUncertain)
+	if f := flowWith(t, b.events, true); f.Progress.Cause != DiagnosticRollbackUncertain || f.Progress.StoppedAt != MilestoneDeployed {
+		t.Fatalf("%+v", f.Progress)
+	}
+}
+
+// N2: a rollback after full production undoes deployed and
+// production-verified.
+func TestProgressRollbackAfterFullProduction(t *testing.T) {
+	b := newFB(t, 143).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 10)
+	deliver(b, "rest-villains", revA, 10)
+	if f := flowWith(t, b.events, true); f.Progress.Reached != 11 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	deliveryEvent(b, time.Minute, "rest-heroes", revA, StageDeploy, OuterStepRollback, flowevent.KindCompleted, DiagnosticRolledBack)
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrrrsp" || f.Progress.Cause != DiagnosticRolledBack || f.Progress.Module != "rest-heroes" || f.Progress.Reached != 9 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// N3: runs are ordered by their revision's first event; an older run's
+// superseded stop that arrives after the newer build is neither progress
+// nor a stop.
+func TestProgressSupersededRunAfterANewerBuild(t *testing.T) {
+	b := newFB(t, 144).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 8)
+	deliveryEvent(b, time.Second, "rest-heroes", revB, StageBuild, "pipeline", flowevent.KindStarted, "")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindStoppedSafely, DiagnosticSuperseded)
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrcppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Current: MilestoneBuilt, Revision: revB}) {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// The newest run superseded with no newer one stops.
+	deliveryEvent(b, time.Second, "rest-heroes", revB, StageBuild, "pipeline", flowevent.KindStoppedSafely, DiagnosticSuperseded)
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneBuilt || f.Progress.Cause != DiagnosticSuperseded {
+		t.Fatalf("%+v", f.Progress)
+	}
+}
+
+// N4: an outer event at the merge instant counts.
+func TestProgressOuterEventAtTheMergeInstant(t *testing.T) {
+	b := newFB(t, 145).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(b, 0, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrrcpp" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// A deploy started after a build without a release: released is the
+// current milestone and deployed stays pending (one current only).
+func TestProgressDeployWithoutRelease(t *testing.T) {
+	b := newFB(t, 146).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, "patch", flowevent.KindStarted, "")
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrrcpp" || f.Progress.Current != MilestoneReleased || strings.Count(bar(f), "c") != 1 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// N1: of two stopped modules the bar stops at the earlier milestone.
+func TestProgressOuterEarliestStopWins(t *testing.T) {
+	b := newFB(t, 147).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 8)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageBuild, OuterStepVerdict, flowevent.KindFailed, "image-push-failed")
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrfppp" || f.Progress.Module != "rest-villains" || f.Progress.Cause != "image-push-failed" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// A revision outside the contract's form is not reported.
+	c := newFB(t, 148).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(c, time.Second, "rest-heroes", "NOT-A-SHA", StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+	if g := flowWith(t, c.events, true); g.Progress.Revision != "" || bar(g) != "rrrrrrrrcpp" {
+		t.Fatalf("%s %+v", bar(g), g.Progress)
+	}
+}
+
+// N5: two milestones the head started but did not reach: the first is the
+// current one, the second pending; a block keeps its place.
+func TestProgressOneCurrentOnly(t *testing.T) {
+	b := newFB(t, 149).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").stage(1, "review", C(), "").stage(1, "publication", C(), "")
+	var events []flowevent.Event
+	for _, e := range b.events {
+		if !((e.Stage == "verification" || e.Stage == "review") && e.Step == "verdict") {
+			events = append(events, e)
+		}
+	}
+	f := flowWith(t, events, false)
+	if bar(f)[:7] != "rrrcprp" || f.Progress.Current != MilestoneVerified || strings.Count(bar(f), "c") != 1 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	k := newFB(t, 150).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").stage(1, "review", C(), "").
+		add(time.Second, 1, "publication", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "publication", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 1, "publication", "lease", flowevent.KindBlocked, "lease-lapsed")
+	var blocked []flowevent.Event
+	for _, e := range k.events {
+		if !(e.Stage == "verification" && e.Step == "verdict") {
+			blocked = append(blocked, e)
+		}
+	}
+	g := flowWith(t, blocked, false)
+	if bar(g)[:7] != "rrrprbp" || g.Progress.Current != MilestonePRPublished || milestoneOf(t, g, MilestonePRPublished).Diagnostic != "lease-lapsed" {
+		t.Fatalf("%s %+v", bar(g), g.Progress)
+	}
+}
+
+// N1: a module that stops does not make the milestones before its stop
+// reached for the other modules.
+func TestProgressOuterStopDoesNotReachForOtherModules(t *testing.T) {
+	b := newFB(t, 151).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 7)
+	deliver(b, "rest-villains", revA, 8)
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrrpfp" || f.Progress.Reached != 8 || f.Progress.Module != "rest-villains" {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
 }
