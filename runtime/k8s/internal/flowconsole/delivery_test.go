@@ -156,9 +156,17 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 		}
 		if e.Step == "plan" {
 			entry += " modules=" + e.Attributes["modules"]
+			if n := strings.Count(e.Attributes["modules"], ":") + 1; e.Attributes["moduleCount"] != strconv.Itoa(n) {
+				t.Fatal("module count", e)
+			}
 		}
 		if c := e.Attributes["carries"]; c != "" {
 			entry += " carries=" + c[:4]
+			if e.WorkItem != "" {
+				t.Fatal("a carried run on another flow's work item", e)
+			}
+		} else if e.WorkItem == "" || e.Attempt != 1 {
+			t.Fatal("a run without its work item or delivery attempt 1", e)
 		}
 		sequences[lane] = append(sequences[lane], entry)
 		line, err := json.Marshal(e)
@@ -183,11 +191,11 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 			"0a1b deploy/rollback/completed/rolled-back"+carries, "0a1b deploy/verdict/failed/smoke-failed"+carries)
 	}
 	want := map[string][]string{
-		"51/":              {"0a1b build/plan/started modules=rest-heroes.rest-villains"},
+		"51/":              {"0a1b build/plan/started modules=rest-heroes:rest-villains"},
 		"51/rest-heroes":   heroes,
 		"51/rest-villains": villains(""),
 		// The superseded run, then the newer run that carries its change.
-		"50/":              {"fedc build/plan/started modules=rest-villains", "0a1b build/plan/started modules=rest-heroes.rest-villains carries=fedc"},
+		"50/":              {"fedc build/plan/started modules=rest-villains", "0a1b build/plan/started modules=rest-heroes:rest-villains carries=fedc"},
 		"50/rest-villains": append([]string{"fedc build/verdict/stopped-safely/superseded"}, villains(" carries=fedc")...),
 	}
 	if len(sequences) != len(want) {
@@ -245,7 +253,7 @@ func TestDeliveryVerdictsForEveryStop(t *testing.T) {
 		{"rollout timeout rolled back", store.DeliveryFailed, store.StageDeploy, "rolled-back", "rollout-timeout", []string{"pipeline-run", "release", "patch", "rollout:rollout-timeout", "rollback", "recovery"},
 			[]string{"deploy/rollout/progressed/rollout-timeout", "deploy/rollback/completed/rolled-back", "deploy/verdict/failed/rollout-timeout"}},
 		{"rollback uncertain", store.DeliveryQuarantined, store.StageProductionVerify, "rollback-uncertain", "smoke-failed", []string{"pipeline-run", "release", "patch", "rollout", "smoke:smoke-failed", "rollback:patch-precondition"},
-			[]string{"deploy/rollback/failed/rollback-uncertain", "deploy/verdict/failed/smoke-failed"}},
+			[]string{"deploy/rollback/quarantined/rollback-uncertain", "deploy/verdict/failed/smoke-failed"}},
 		{"environment mismatch", store.DeliveryStopped, store.StageBuild, "environment-mismatch", "", nil, []string{"build/verdict/stopped-safely/environment-mismatch"}},
 		{"no changed paths", store.DeliveryStopped, store.StageBuild, "no-changed-paths", "", nil, []string{"build/verdict/stopped-safely/no-changed-paths"}},
 		{"lapsed claim", store.DeliveryQuarantined, store.StageDeploy, "uncertain", "", []string{"pipeline-run", "release"}, []string{"deploy/verdict/quarantined/uncertain"}},

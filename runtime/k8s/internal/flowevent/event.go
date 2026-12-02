@@ -142,12 +142,12 @@ var attributeKeys = map[string]bool{
 	// v3: the outer loop. module is the delivered module, revision the
 	// merged commit and image the released digest, each as its first 12 hex
 	// characters; rollout and rollback are bounded outcome names; modules lists
-	// a run's module names sorted and joined with "." (module names are DNS
-	// labels, so "." cannot occur in one).
+	// a run's module names sorted and joined by ":" and moduleCount counts
+	// them.
 	"module": true, "revision": true, "image": true, "rollout": true, "rollback": true,
 	// v3: the modules a delivery run selected (its run-start event), and the
 	// revision of the superseded run whose lane a newer run is shown on.
-	"modules": true, "carries": true,
+	"modules": true, "moduleCount": true, "carries": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

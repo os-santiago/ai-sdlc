@@ -190,6 +190,12 @@ func Plan(d project.Delivery, changed []string, guard string, noPaths bool) []st
 	modules := d.Modules
 	if reason == "" {
 		modules = d.SelectModules(changed)
+		// The run start lists the modules in one bounded attribute value
+		// (sorted names joined by ":", at most 64 characters): a run whose
+		// plan cannot be stated is stopped, never delivered without it.
+		if !ModulePlanFits(modules) {
+			reason = "module-plan-too-long"
+		}
 	}
 	plans := make([]store.DeliveryPlan, 0, len(modules))
 	for _, module := range modules {
@@ -688,4 +694,14 @@ func (c *Controller) rollback(ctx context.Context, inst Installed, module projec
 		return "claim-lost", ErrDeliveryFlow
 	}
 	return c.finish(ctx, run, store.DeliveryFailed, "rolled-back", cause)
+}
+
+// ModulePlanFits reports whether the modules' run-start list (names sorted
+// and joined by ":") fits one flow-event attribute value (64 characters).
+func ModulePlanFits(modules []project.DeliveryModule) bool {
+	n := -1
+	for _, module := range modules {
+		n += len(module.Name) + 1
+	}
+	return n <= 64
 }

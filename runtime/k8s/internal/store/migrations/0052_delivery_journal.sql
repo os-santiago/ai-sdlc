@@ -31,7 +31,7 @@ CREATE TABLE delivery_runs (
     state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'claimed', 'succeeded', 'failed', 'stopped', 'quarantined')),
     stage text NOT NULL DEFAULT 'build' CHECK (stage IN ('build', 'release', 'deploy', 'production-verify')),
     reason text NOT NULL DEFAULT '' CHECK (reason IN ('', 'superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths',
-        'module-unknown', 'expired', 'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
+        'module-plan-too-long', 'module-unknown', 'expired', 'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
         'revision-mismatch', 'patch-precondition', 'patch-failed', 'rolled-back', 'rollback-uncertain', 'recovery-failed')),
     -- What a rollback answered: the rollout or smoke failure it undid.
     cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'rollout-timeout', 'rollout-failed', 'smoke-failed')),
@@ -81,7 +81,7 @@ CREATE POLICY delivery_run_reader ON delivery_runs FOR SELECT USING (current_use
 -- queued, or already stopped (superseded, or refused before any effect).
 CREATE POLICY delivery_run_writer ON delivery_runs FOR INSERT
     WITH CHECK (current_user = 'aisdlc_delivery_controller' AND claim_token IS NULL
-        AND (state = 'queued' OR (state = 'stopped' AND reason IN ('superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths', 'module-unknown')))
+        AND (state = 'queued' OR (state = 'stopped' AND reason IN ('superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths', 'module-plan-too-long', 'module-unknown')))
         AND EXISTS (SELECT 1 FROM merged_records f WHERE f.merge_id = delivery_runs.merge_id AND f.merged_at = delivery_runs.merged_at));
 -- Only open runs change; a finished run is history.
 CREATE POLICY delivery_run_progress ON delivery_runs FOR UPDATE

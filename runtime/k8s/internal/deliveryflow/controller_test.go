@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -147,6 +148,31 @@ func TestModuleSelectionFollowsChangedPaths(t *testing.T) {
 		if !slices.Equal(got, c.want) {
 			t.Fatal(c.paths, got)
 		}
+	}
+}
+
+// A run whose module list does not fit the run-start attribute (64
+// characters, sorted names joined by ":") is a recorded stop.
+func TestModulePlanTooLongStops(t *testing.T) {
+	d := testDelivery()
+	long := strings.Repeat("m", 30)
+	d.Modules = append(d.Modules, project.DeliveryModule{Name: long + "1", Paths: []string{"x/**"}}, project.DeliveryModule{Name: long + "2", Paths: []string{"y/**"}})
+	plans := Plan(d, []string{"pom.xml"}, "", false)
+	if len(plans) != 4 {
+		t.Fatal(plans)
+	}
+	for _, plan := range plans {
+		if plan.Reason != "module-plan-too-long" {
+			t.Fatal(plan)
+		}
+	}
+	// One module of them still fits.
+	if plans := Plan(d, []string{"x/a"}, "", false); len(plans) != 1 || plans[0].Reason != "" {
+		t.Fatal(plans)
+	}
+	if !ModulePlanFits([]project.DeliveryModule{{Name: strings.Repeat("a", 32)}, {Name: strings.Repeat("b", 31)}}) ||
+		ModulePlanFits([]project.DeliveryModule{{Name: strings.Repeat("a", 32)}, {Name: strings.Repeat("b", 32)}}) {
+		t.Fatal("64-character bound")
 	}
 }
 

@@ -70,7 +70,7 @@ const (
 )
 
 // DeliveryReasons is the closed reason vocabulary of a finished run.
-var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-unknown", "expired",
+var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown", "expired",
 	"uncertain", "build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch", "patch-precondition",
 	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed"}
 
@@ -83,7 +83,7 @@ var DeliveryEffectDiagnostics = []string{"build-failed", "build-timeout", "image
 
 // preClaimStops are the reasons a run may be recorded already stopped,
 // before any claim or effect.
-var preClaimStops = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-unknown"}
+var preClaimStops = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown"}
 
 var (
 	deliveryModule    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)

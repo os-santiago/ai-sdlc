@@ -88,7 +88,10 @@ poll does three things:
        `no-changed-paths`;
      - a namespace that is not the policy environment:
        `environment-mismatch`;
-     - a registry other than the pinned one: `registry-mismatch`.
+     - a registry other than the pinned one: `registry-mismatch`;
+     - selected modules whose names, sorted and joined by `:`, do not fit in
+       64 characters (the run-start event's `modules` value):
+       `module-plan-too-long`.
    - **Supersede.** One run is recorded per (merge, module). A newer merge
      stops the queued runs of older merges of the same module (`superseded`).
      A run already in progress continues. An older merge found after a newer
@@ -239,10 +242,16 @@ Every event:
   digest's first 12 hex characters, once the module's image exists.
 
 **Run start.** Each run (one merge's revision) starts with stage `build`,
-step `plan`, kind `started`, with `revision` and `modules`: the run's module
-names, sorted and joined with `.`. Module names are DNS labels, so a `.`
-cannot occur inside one. A comma is not allowed in attribute values. A list
-longer than 64 characters omits `modules`.
+step `plan`, kind `started`. It carries `revision`, `modules` (the run's
+module names sorted and joined by `:`) and `moduleCount`. It comes before
+any module event of that revision. The flow-event value pattern rules out
+commas, and the list must fit in 64 characters. A merge whose selected
+modules do not fit is not delivered: every module is recorded stopped with
+`module-plan-too-long`.
+
+**Lane and attempt.** Events are on the merged issue's lane with the
+delivered work item. `attempt` is the module's delivery attempt within the
+revision, always 1, because nothing is retried.
 
 **Steps** after the run start, per module:
 
@@ -254,7 +263,7 @@ longer than 64 characters omits `modules`.
 | `rollout` (deploy) | started, progressed | the rollout check; a failed rollout is progressed with `rollout-timeout` or `rollout-failed` and attribute `rollout` |
 | `smoke` (production-verify) | started, progressed | the smoke checks; a failure is progressed with `smoke-failed` |
 | `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed` |
-| `rollback` (deploy) | started; then completed with `rolled-back`, or failed with `rollback-uncertain` or `recovery-failed` | after a failed rollout or smoke check; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
+| `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout or smoke check; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
 
 The rules a consumer can rely on:
 
@@ -263,14 +272,15 @@ The rules a consumer can rely on:
 - **Stops.** A run stopped without a stage verdict is a `verdict` of the
   stage where it stopped:
   - kind `stopped-safely`: `superseded`, `environment-mismatch`,
-    `registry-mismatch`, `no-changed-paths`, `module-unknown`, `expired`;
+    `registry-mismatch`, `no-changed-paths`, `module-plan-too-long`,
+    `module-unknown`, `expired`;
   - kind `quarantined`: `uncertain`.
 - **No retries.** Nothing is `started` or `waiting` after a stop: the
   controller never retries a run.
-- **Supersede.** The lane of a run superseded by a newer merge also shows the
-  newer run of that module (its run start and its events), with attribute
-  `carries` set to the superseded revision. The newer run carries the older
-  change.
+- **Supersede.** `stopped-safely` with `superseded` ends the older run. That
+  run's lane then also shows the newer run of the module, which carries the
+  older change: its run start and its events, without a work item, with
+  attribute `carries` set to the superseded revision.
 - **Ordering.** Within a lane and module, event times strictly increase (an
   event that would share an instant is moved 1 ms later). The order never
   depends on event ids, which are stable digests of the journal facts.

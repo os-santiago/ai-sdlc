@@ -2,6 +2,7 @@ package flowconsole
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,8 +52,8 @@ type journalOuterEvent struct {
 //   - component delivery-controller; stages build, release, deploy,
 //     production-verify;
 //   - a run (one merge's revision) starts with build/plan started, carrying
-//     revision and modules (the selected module names, sorted and joined
-//     with "."); every later event carries revision and module, and image
+//     revision, modules (the selected module names, sorted and joined by
+//     ":", at most 64 characters) and moduleCount; every later event carries revision and module, and image
 //     once the module's image exists;
 //   - progress steps pipeline, push, patch, rollout and smoke, kind started
 //     or progressed (a failed rollout or smoke check is progressed with its
@@ -60,13 +61,14 @@ type journalOuterEvent struct {
 //   - each stage a module reaches ends with step verdict, completed or failed
 //     with its closed diagnostic;
 //   - a rollback is step rollback of stage deploy (started, then completed
-//     with rolled-back, or failed with rollback-uncertain or
+//     with rolled-back, or quarantined with rollback-uncertain or
 //     recovery-failed), followed by the module's failed deploy verdict with
 //     the failure it answered;
 //   - a run stopped without a stage verdict is a verdict stopped-safely (for
 //     example superseded) or quarantined, with its reason;
 //   - a superseded run's lane also shows the newer run that carries its
-//     change, with attribute carries set to the superseded revision;
+//     change, without a work item and with attribute carries set to the
+//     superseded revision;
 //   - within a run and module, event times strictly increase, so the order
 //     never depends on event ids.
 func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeliveryEffect) {
@@ -93,7 +95,7 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		group := byMerge[merge]
 		plan := planEvent(group)
 		for _, r := range group {
-			l := link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: r.Attempt}
+			l := laneOf(r)
 			d.emitRun(l, plan, r, byRun[r.ID], "", r.ID)
 		}
 		d.emitPlan(laneOf(group[0]), plan, group[0].Revision, "", merge)
@@ -117,13 +119,19 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		}
 		plan := planEvent(byMerge[carrier.MergeID])
 		carries := short(a.Revision)
-		d.emitPlan(laneOf(a), plan, carrier.Revision, carries, a.ID, carrier.MergeID)
-		d.emitRun(laneOf(a), plan, *carrier, byRun[carrier.ID], carries, a.ID, carrier.ID)
+		// On the superseded run's lane, without a work item (the carrier
+		// belongs to another flow).
+		lane := laneOf(a)
+		lane.workItem = ""
+		d.emitPlan(lane, plan, carrier.Revision, carries, a.ID, carrier.MergeID)
+		d.emitRun(lane, plan, *carrier, byRun[carrier.ID], carries, a.ID, carrier.ID)
 	}
 }
 
+// laneOf is the run's lane: the merged issue and work item. Attempt is the
+// module's delivery attempt within the revision, always 1 (no run is retried).
 func laneOf(r store.FlowDelivery) link {
-	return link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: r.Attempt}
+	return link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: 1}
 }
 
 // planEvent is the run-start event of one merge's runs.
@@ -137,7 +145,12 @@ func planEvent(group []store.FlowDelivery) journalOuterEvent {
 		modules = append(modules, r.Module)
 	}
 	sort.Strings(modules)
-	return journalOuterEvent{stage: stageBuild, step: "plan", kind: flowevent.KindStarted, at: at, attributes: []string{"modules", strings.Join(modules, ".")}}
+	joined := strings.Join(modules, ":")
+	if len(joined) > 64 {
+		// Never delivered (module-plan-too-long); the console reads an unknown plan.
+		joined = ""
+	}
+	return journalOuterEvent{stage: stageBuild, step: "plan", kind: flowevent.KindStarted, at: at, attributes: []string{"modules", joined, "moduleCount", strconv.Itoa(len(modules))}}
 }
 
 func (d *deriver) emitPlan(l link, plan journalOuterEvent, revision, carries string, key ...string) {
@@ -259,7 +272,7 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 		if r.Reason == "rolled-back" {
 			add(stageDeploy, "rollback", flowevent.KindCompleted, "rolled-back", finished, 0, "image", image, "rollback", "succeeded", "reason", r.Cause)
 		} else {
-			add(stageDeploy, "rollback", flowevent.KindFailed, r.Reason, finished, 0, "image", image, "rollback", "uncertain", "reason", r.Cause)
+			add(stageDeploy, "rollback", flowevent.KindQuarantined, r.Reason, finished, 0, "image", image, "rollback", "uncertain", "reason", r.Cause)
 		}
 		outcome := map[bool]string{true: "succeeded", false: "uncertain"}[r.Reason == "rolled-back"]
 		add(stageDeploy, "verdict", flowevent.KindFailed, r.Cause, finished, total, "image", image, "rollout", rollout, "rollback", outcome)
