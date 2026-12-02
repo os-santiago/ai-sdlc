@@ -85,7 +85,7 @@ def run(argv, check=True, **kwargs):
     into the single JSON document this script writes on stdout.
     """
     if not kwargs.get('capture_output') and 'stdout' not in kwargs:
-        kwargs['stdout'] = sys.stderr
+        kwargs['stdout'] = 2  # the stderr file descriptor, even if sys.stderr is replaced
     return subprocess.run(argv, check=check, text=True, **kwargs)
 
 
@@ -276,7 +276,7 @@ def confirm_ruleset(repository, ruleset_id):
 
 def run_installer(argv):
     """Run the installer, passing its output through; return (code, stderr)."""
-    process = subprocess.Popen(argv, stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen(argv, stdout=2, stderr=subprocess.PIPE, text=True)
     lines = []
     for line in process.stderr:
         sys.stderr.write(line)

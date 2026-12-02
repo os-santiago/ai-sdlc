@@ -519,10 +519,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(install.call_args.args[2], ['local', '--cluster', 'c'])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class RunOutputTests(unittest.TestCase):
     """The real run() keeps tool output off stdout, which carries the JSON."""
 
@@ -531,7 +527,7 @@ class RunOutputTests(unittest.TestCase):
         with mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err), \
                 mock.patch.object(subprocess, 'run') as real:
             eval_repos.run(['gh', 'repo', 'create', 'o/r', '--public'])
-        self.assertIs(real.call_args.kwargs['stdout'], err)
+        self.assertEqual(2, real.call_args.kwargs['stdout'])
         self.assertEqual('', out.getvalue())
 
     def test_captured_command_is_left_alone(self):
@@ -556,3 +552,8 @@ class RunOutputTests(unittest.TestCase):
             capture_output=True, text=True, check=True)
         self.assertEqual('{}\n', result.stdout)
         self.assertIn('https://github.com/o/r', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
