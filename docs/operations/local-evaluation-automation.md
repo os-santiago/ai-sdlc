@@ -12,7 +12,12 @@ reimplement them:
 - `./install.sh` for tools, clusters and upgrades;
 - `tools/install_images.py` for the image lock;
 - `tools/dependency_cache_install.py` and `tools/tekton_ci_run.py` for the
-  caches.
+  caches;
+- `tools/evaluation/` (`eval_repos.py`, `seed.py`, `run_battery.py`,
+  `eval_report.py`) for evaluation runs.
+
+`./install.sh eval` drives them from one configuration file; see
+[Evaluate](../evaluate.md).
 
 Cluster work that fits Tekton stays in the [Tekton CI](tekton-ci.md) catalog.
 
@@ -20,13 +25,16 @@ Cluster work that fits Tekton stays in the [Tekton CI](tekton-ci.md) catalog.
 
 | Playbook | What it does |
 | --- | --- |
-| `images.yml` | Waits for the `containers` run of `ai_sdlc_revision` on `main`, then writes its image lock with `install_images.py` (skipped when the lock exists) |
-| `cluster.yml` | Creates the cluster or upgrades it in place (`ai_sdlc_cluster_action=install`), or deletes and recreates it (`recreate`). Runs `./install.sh local` with `ai_sdlc_install_flags` |
+| `images.yml` | Run mode (default): waits for the `containers` run of `ai_sdlc_revision` on `main`, then writes its image lock with `install_images.py` (skipped when the lock exists). Release-lock mode (`ai_sdlc_images_mode=release-lock`): uses the lock at `ai_sdlc_images_lock` as is, after checking that it and its console pin name `ai_sdlc_revision` |
+| `cluster.yml` | Creates the cluster or upgrades it in place (`ai_sdlc_cluster_action=install`), or deletes and recreates it (`recreate`). Runs `./install.sh local` with `ai_sdlc_install_flags`, or `eval_repos.py install` with a per-run manifest (`ai_sdlc_eval_manifest`) |
 | `allowlist.yml` | Adds the cluster's node addresses to `allowedClients` in the model service configuration, optionally prunes stale ones, and restarts the unit when the list changed |
 | `caches.yml` | Restores or fills the Tekton Maven cache, then restores and seals the verification dependency cache |
 | `rearm.yml` | Removes and re-adds the intake label on chosen issues (opt-in) |
 | `measure.yml` | Reads outcomes from the runtime database (read-only) and writes a JSON and a Markdown report |
-| `site.yml` | Runs images, cluster (allowlisting while it installs), caches and, when opted in, re-arm |
+| `corpus.yml` | Creates this run's repository for one corpus role with `eval_repos.py create` (or reuses the one this run recorded), then seeds the role's corpus issues with `seed.py` |
+| `run.yml` | Runs `run_battery.py --corpus` over the cell's seeded issues; a finished battery report is never run again |
+| `report.yml` | Runs the measure role, fetches the flow console's `/api/factory` and `/api/work`, and joins them with the battery report (`eval_report.py`); an existing report is kept |
+| `site.yml` | Runs images, cluster and caches; the host allowlist (while the installer runs) and re-arm only when opted in |
 
 ## Run it
 
@@ -56,8 +64,18 @@ ansible-playbook measure.yml -e @examples/quarkus.yml -e ai_sdlc_measure_since=2
 ```
 
 `examples/quarkus.yml` records the flag set of the quarkus-super-heroes
-evaluation. Copy it for another environment. Override single values with
-`-e`, for example the cache backup paths.
+evaluation, including `ai_sdlc_site_allowlist: true` for the host model
+service of that environment. Copy it for another environment. Override
+single values with `-e`, for example the cache backup paths.
+
+The evaluation playbooks take one cell at a time (`ai_sdlc_eval_role`); the
+kit writes their variables to `<output>/<role>/ansible-vars.json`:
+
+```bash
+ansible-playbook corpus.yml -e @<output>/go/ansible-vars.json
+ansible-playbook run.yml -e @<output>/go/ansible-vars.json
+ansible-playbook report.yml -e @<output>/go/ansible-vars.json
+```
 
 ## Variables
 
@@ -72,16 +90,20 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_source_dir` | this checkout | Repository whose installer and tools run |
 | `ai_sdlc_source_checkout`, `ai_sdlc_source_worktree` | `false`, `<work dir>/source` | Run the tools from a separate worktree detached at `ai_sdlc_revision`, so the checkout running the playbooks is never switched. Refused when the worktree has local changes |
 | `ai_sdlc_state_root` | `$XDG_STATE_HOME/ai-sdlc` or `~/.local/state/ai-sdlc` | Installer state root. The cluster's state directory, kubeconfig and shared directory are always `<root>/<cluster>`, `<root>/<cluster>/kubeconfig` and `<root>/<cluster>/shared`; they are not inputs |
+| `ai_sdlc_expect_no_cluster` | `false` | The caller expects no cluster of this name: an existing one is refused. An ownership record whose cluster is gone is stale; the recreate removes it after its other steps, and the installer writes a new one |
+| `ai_sdlc_expected_cluster_uid` | empty | `kube-system` UID of the cluster the caller expects. Every ownership check (recreate, caches, run, report) then refuses another cluster of the same name; `./install.sh eval` sets it from its run records |
 | `ai_sdlc_tool_paths` | resolved | kind and kubectl paths. Empty: `./install.sh tools`, or in check mode the installer's tool cache without downloading |
 | `ai_sdlc_data_dir` | `~/.local/share/ai-sdlc-e2e` | Image locks, manifests and model upstream files |
+| `ai_sdlc_images_mode` | `run` | `run` (lock a `containers` run) or `release-lock` (use the lock at `ai_sdlc_images_lock` as is) |
 | `ai_sdlc_images_run_id` | looked up | `containers` run of the revision |
 | `ai_sdlc_images_wait_minutes` | `120` | How long to wait for that run |
 | `ai_sdlc_cluster_action` | `install` | `install` (create or upgrade in place) or `recreate` |
 | `ai_sdlc_confirm_destroy` | empty | Must equal `ai_sdlc_cluster` for `recreate` |
 | `ai_sdlc_delete_shared_dir` | `true` | On recreate, also delete `<state>/shared` |
 | `ai_sdlc_install_flags` | `{}` | `./install.sh local` flags: `name: value`. `true` adds the bare flag, `false` omits it, a list repeats it. `--cluster` and `--provider` come from the variables above |
+| `ai_sdlc_eval_manifest` | empty | Filled per-run manifest (`ai-sdlc-eval-<role>-<run id>.project.json`). The installer then runs as `eval_repos.py install --manifest <it> -- local ...`, which takes `--repository` and `--project-manifest` from it; `ai_sdlc_install_flags` must not set either |
 | `ai_sdlc_install_timeout_minutes` | `60` | Installer time limit |
-| `ai_sdlc_allowlist_during_install` | `false` (`true` in `site.yml`) | Allowlist the nodes as soon as they exist, while the installer runs |
+| `ai_sdlc_allowlist_during_install` | `false` (in `site.yml`: `ai_sdlc_site_allowlist`) | Allowlist the nodes as soon as they exist, while the installer runs |
 | `ai_sdlc_maas_config` | `/etc/ai-sdlc-local-maas/config.json` | Model service configuration |
 | `ai_sdlc_maas_unit`, `ai_sdlc_maas_restart` | `ai-sdlc-local-maas`, `true` | Unit restarted after a change, or when it is not active or started before the configuration's last change |
 | `ai_sdlc_allowlist_backup`, `ai_sdlc_allowlist_backup_keep` | `true`, `5` | Backup copy before a change; only the newest copies are kept |
@@ -100,8 +122,13 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_dependency_cache_storage_class`, `ai_sdlc_dependency_cache_access_mode` | `ai-sdlc-shared`, `ReadWriteMany` | Work claim class and access mode |
 | `ai_sdlc_rearm` | `false` | Opt-in for `rearm.yml` and the re-arm step of `site.yml` |
 | `ai_sdlc_rearm_repository`, `ai_sdlc_rearm_issues`, `ai_sdlc_rearm_label` | empty, `[]`, `ai-sdlc:shadow` | Issues to re-arm |
-| `ai_sdlc_measure_since`, `ai_sdlc_measure_output_dir` | all, `<work dir>/measurements` | Report window and directory |
-| `ai_sdlc_site_images`, `ai_sdlc_site_cluster`, `ai_sdlc_site_allowlist`, `ai_sdlc_site_caches` | `true` | Stages `site.yml` runs |
+| `ai_sdlc_measure_since`, `ai_sdlc_measure_output_dir` | all, `<work dir>/measurements` (`<cell dir>/measure` in `report.yml`) | Report window and directory |
+| `ai_sdlc_eval_run_id`, `ai_sdlc_eval_role`, `ai_sdlc_eval_owner` | required, required, `os-santiago` | The cell: per-run repository `<owner>/ai-sdlc-eval-<role>-<run id>` |
+| `ai_sdlc_eval_corpus_version` | `v1` | Corpus under `tools/evaluation/corpus/` of the checkout the tools run from |
+| `ai_sdlc_eval_cell_dir`, `ai_sdlc_eval_repos_dir` | under `<work dir>/evaluation/<run id>/` | The cell's records (`repository.json`, `seed.jsonl`, `battery.json`, `measure/`, `report/`), and `eval_repos.py --work-dir` |
+| `ai_sdlc_eval_cell`, `ai_sdlc_eval_attempts`, `ai_sdlc_eval_timeout_minutes`, `ai_sdlc_eval_settle_minutes` | required, `2`, `15`, `5` | `run_battery.py` model label and budget |
+| `ai_sdlc_site_images`, `ai_sdlc_site_cluster`, `ai_sdlc_site_caches` | `true` | Stages `site.yml` runs |
+| `ai_sdlc_site_allowlist` | `false` | Opt-in: allowlist the nodes in the host model service from `site.yml`. It is specific to a host that runs `ai-sdlc-local-maas` |
 
 ## Safety
 
@@ -120,7 +147,10 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   - the nodes mount exactly that directory;
   - it is a real directory with an ownership record beside it.
 
-  `rm` never crosses file systems.
+  `rm` never crosses file systems. The recreate also refuses while an
+  installer holds `<state>/ansible-install.lock` (one started by an
+  interrupted playbook keeps running), and it removes the ownership record
+  of a cluster that is gone, which `kind delete` leaves behind.
 - **One installer at a time.** The installer runs under `flock` on
   `<state>/ansible-install.lock`, so a rerun cannot start a second one while
   an earlier run is still going. If the playbook fails while the installer
@@ -171,6 +201,22 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   be allowlisted again. The unit restarts after a change, or when it is not
   active or started before the configuration's last change, so a failed
   restart is retried.
+- **Per-run repositories.** `corpus.yml` creates `<owner>/ai-sdlc-eval-<role>-<run id>`
+  and records `eval_repos.py create`'s report in the cell directory. A rerun
+  reuses only a repository this run recorded. An existing repository without
+  that record is refused (it may be someone else's or half-created), and so
+  is a recorded one that no longer exists. Seeding is idempotent: issues are
+  matched by title and label, and a conflict creates nothing.
+- **Evaluation records.** `run.yml` never reruns a battery whose report has
+  its summary. A partial report is kept as `battery-partial-<time>-<unique>.json` (an unreadable one as `battery-corrupt-...`, never joined)
+  before the battery runs again. `report.yml` passes every partial report
+  to `eval_report.py` as an extra `--battery`, which marks the joined report
+  as resumed. It keeps an existing joined report. It rebuilds from saved console documents when both exist, and
+  fetches again when only one does.
+- **Release locks.** In release-lock mode the lock must be a regular file
+  (not a symbolic link) whose image tag is `ai_sdlc_revision`. With the
+  console included, `console-images.json` beside it must name the same
+  revision. Nothing is downloaded or written.
 - **Outward actions.** Re-arming edits GitHub issues through the existing `gh`
   session. It runs only with `ai_sdlc_rearm=true`. The label is removed only from issues
   that carry it, and a failed removal stops the play before any label is
@@ -232,7 +278,8 @@ It also runs the tests in `tests/`:
   - the report template.
 - `test_playbook_guards.py` runs the real playbooks against stub host tools
   (`tests/stub_tool.py`: podman, kind, kubectl, systemctl, gh,
-  `dependency_cache_install.py`), a temporary `XDG_STATE_HOME` and a fake
+  `dependency_cache_install.py`), stub evaluation tools
+  (`tests/stub_eval_tool.py`), a temporary `XDG_STATE_HOME` and a fake
   installer. It covers:
   - every recreate guard: confirmation, marker, cluster UID, shared mount,
     symbolic links in the path, `--one-file-system`, check mode, the
@@ -243,7 +290,14 @@ It also runs the tests in `tests/`:
   - caches: shared storage required, a claim bound elsewhere, a directory
     symbolic link, restore once, forced restore over planted links, never
     sealing an empty cache, and leaving a sealed one alone;
-  - the re-arm opt-in, the hidden `gh` session, the `site.yml` gates;
+  - the re-arm opt-in, the hidden `gh` session, the `site.yml` gates, and the
+    allowlist left off by default;
+  - the evaluation playbooks: one repository creation and an idempotent
+    reseed, the refusal of an unrecorded or vanished repository, check mode,
+    one battery per cell (a partial report kept), the joined report from the
+    measurement and the console (kept on rerun, rebuilt from saved
+    documents), the release-lock checks, and the installer through
+    `eval_repos.py install`;
   - the read-only measurement transaction.
 
 ```bash

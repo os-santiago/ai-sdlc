@@ -1,0 +1,82 @@
+---
+- name: Validate the battery inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_eval_cell is match('^[a-z0-9][a-z0-9-]{0,39}$')
+      - ai_sdlc_eval_attempts | int >= 1
+      - ai_sdlc_eval_timeout_minutes | int >= 1
+      - ai_sdlc_eval_settle_minutes | int >= 0
+    fail_msg: Set ai_sdlc_eval_cell (a short lowercase model label) and a positive attempt budget and timeout.
+    quiet: true
+
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+
+- name: Read the seeded issues
+  ansible.builtin.include_role:
+    name: evaluation
+    tasks_from: seeded
+
+- name: Check for an earlier battery report
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_eval_battery }}"
+  register: ai_sdlc_eval_battery_stat
+
+# A finished report has its summary: never run the battery twice for it.
+# Anything else is kept aside and the battery runs again: a partial report
+# as battery-partial-*.json, which report.yml joins, and an unreadable one
+# (cut by an interrupted write) as battery-corrupt-*.json, which it does not.
+- name: Read the earlier battery report
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_battery_state: >-
+      {{ (lookup('ansible.builtin.file', ai_sdlc_eval_battery) | ai_sdlc_battery_state)
+         if ai_sdlc_eval_battery_stat.stat.exists else 'absent' }}
+
+- name: Record whether the battery is done
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_battery_done: "{{ ai_sdlc_eval_battery_state == 'finished' }}"
+
+# Kept under a unique name (two interruptions in one second never collide).
+- name: Name the kept report
+  ansible.builtin.tempfile:
+    state: file
+    path: "{{ ai_sdlc_eval_cell_dir }}"
+    prefix: "battery-{{ ai_sdlc_eval_battery_state }}-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-"
+    suffix: .json
+  register: ai_sdlc_eval_partial_name
+  when: ai_sdlc_eval_battery_stat.stat.exists and not ai_sdlc_eval_battery_done and not ansible_check_mode
+
+- name: Keep the earlier battery report
+  ansible.builtin.command:
+    argv: [mv, --force, --, "{{ ai_sdlc_eval_battery }}", "{{ ai_sdlc_eval_partial_name.path }}"]
+  changed_when: true
+  when: ai_sdlc_eval_battery_stat.stat.exists and not ai_sdlc_eval_battery_done and not ansible_check_mode
+
+- name: Run the battery against the corpus
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', 'tools/evaluation/run_battery.py', '--repository', ai_sdlc_eval_repository,
+          '--issues', ai_sdlc_eval_issues | map(attribute='number') | map('string') | join(','),
+          '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig,
+          '--attempts', ai_sdlc_eval_attempts | string, '--timeout-minutes', ai_sdlc_eval_timeout_minutes | string,
+          '--settle-minutes', ai_sdlc_eval_settle_minutes | string, '--corpus', ai_sdlc_eval_corpus,
+          '--cell-model-path', ai_sdlc_eval_cell, '--image-lock', ai_sdlc_images_lock, '--output', ai_sdlc_eval_battery]
+         + (['--installation-revision', ai_sdlc_revision] if ai_sdlc_revision != '' else []) }}
+    chdir: "{{ ai_sdlc_run_dir }}"
+  environment: "{{ ai_sdlc_environment }}"
+  register: ai_sdlc_eval_battery_run
+  changed_when: true
+  when: not ai_sdlc_eval_battery_done
+
+- name: Keep the battery output
+  ansible.builtin.copy:
+    content: "{{ ai_sdlc_eval_battery_run.stdout }}\n"
+    dest: "{{ ai_sdlc_eval_cell_dir }}/battery.log"
+    mode: "0600"
+  when: not ai_sdlc_eval_battery_done and not ansible_check_mode
+
+- name: Report the battery
+  ansible.builtin.debug:
+    msg: "{{ 'Battery report kept: ' if ai_sdlc_eval_battery_done else 'Battery report: ' }}{{ ai_sdlc_eval_battery }}"

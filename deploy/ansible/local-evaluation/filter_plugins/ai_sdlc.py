@@ -1,4 +1,5 @@
 """Filters of the local-evaluation playbooks."""
+import json
 import re
 
 FLAG = re.compile(r'[a-z][a-z0-9]*(-[a-z0-9]+)*')
@@ -55,7 +56,48 @@ def mounts_under(mountinfo, directory):
     return found
 
 
+def seeded_issues(definitions, record, repository):
+    """The issues seed.py reported for repository (its JSON lines in record),
+    as {id, number, expect} in corpus order. A definition without an issue
+    number in that repository is left out, so the caller can name it."""
+    numbers = {}
+    for line in str(record).splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            continue
+        number = row.get('number')
+        if (row.get('repository') == repository and isinstance(row.get('id'), str)
+                and isinstance(number, int) and not isinstance(number, bool) and number > 0):
+            numbers.setdefault(row['id'], number)
+    return [{'id': d['id'], 'number': numbers[d['id']], 'expect': d['expect']}
+            for d in definitions if d.get('id') in numbers]
+
+
+def seeded_args(issues, repository):
+    """eval_report.py --seeded OWNER/NAME#ISSUE=EXPECT arguments."""
+    argv = []
+    for issue in issues:
+        argv.extend(['--seeded', '%s#%d=%s' % (repository, issue['number'], issue['expect'])])
+    return argv
+
+
+def battery_state(text):
+    """finished (a JSON object with its summary), partial (a JSON object
+    without one, which eval_report.py can join) or corrupt (unreadable, for
+    example cut by an interrupted write, which it cannot)."""
+    try:
+        report = json.loads(str(text))
+    except ValueError:
+        return 'corrupt'
+    if not isinstance(report, dict):
+        return 'corrupt'
+    return 'finished' if isinstance(report.get('summary'), dict) else 'partial'
+
+
 class FilterModule:
     def filters(self):
         return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools,
-                'ai_sdlc_mounts_under': mounts_under}
+                'ai_sdlc_mounts_under': mounts_under, 'ai_sdlc_seeded_issues': seeded_issues,
+                'ai_sdlc_seeded_args': seeded_args, 'ai_sdlc_battery_state': battery_state}

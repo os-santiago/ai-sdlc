@@ -192,6 +192,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(report['stopped'], 'runtime-blocked')
         self.assertEqual(report['summary']['issues'], 0)
 
+    def test_an_interrupted_report_write_keeps_the_previous_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'report.json'
+            run_battery.write_report(output, '{"complete": true}\n')
+            with mock.patch('run_battery.os.replace', side_effect=OSError('interrupted')):
+                with self.assertRaises(OSError):
+                    run_battery.write_report(output, '{"partial": ')
+            self.assertEqual(json.loads(output.read_text()), {'complete': True})
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['report.json'])
+
     def test_label_is_removed_after_the_last_attempt(self):
         github = FakeGitHub()
         with tempfile.TemporaryDirectory() as directory, \

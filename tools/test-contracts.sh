@@ -14,6 +14,11 @@ with open("spec/local-install.schema.json", encoding="utf-8") as source:
 Draft202012Validator.check_schema(schema)
 with open("examples/homedir.local-install.json", encoding="utf-8") as source:
     Draft202012Validator(schema).validate(json.load(source))
+with open("spec/evaluation.schema.json", encoding="utf-8") as source:
+    schema = json.load(source)
+Draft202012Validator.check_schema(schema)
+with open("examples/evaluation.json", encoding="utf-8") as source:
+    Draft202012Validator(schema).validate(json.load(source))
 with open("spec/flow-event.schema.json", encoding="utf-8") as source:
     schema = json.load(source)
 Draft202012Validator.check_schema(schema)

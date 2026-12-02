@@ -51,3 +51,24 @@
     fail_msg: "{{ ai_sdlc_cluster }} is not the cluster its ownership record names; refusing to touch it."
     quiet: true
   when: ai_sdlc_cluster_exists
+
+# ./install.sh eval names the cluster it recorded for this run: a cluster of
+# the same name installed since (another run, by hand) is a different one.
+- name: Refuse a cluster other than the expected one
+  ansible.builtin.assert:
+    that: not ai_sdlc_cluster_exists or ai_sdlc_cluster_uid.stdout == ai_sdlc_expected_cluster_uid
+    fail_msg: >-
+      {{ ai_sdlc_cluster }} is cluster {{ ai_sdlc_cluster_uid.stdout | default('?') }}, not
+      {{ ai_sdlc_expected_cluster_uid }}, the one this evaluation run recorded; refusing to touch it.
+    quiet: true
+  when: ai_sdlc_expected_cluster_uid | default('') != ''
+
+- name: Refuse an existing cluster the caller did not expect
+  ansible.builtin.assert:
+    that: not ai_sdlc_cluster_exists
+    fail_msg: >-
+      {{ ai_sdlc_cluster }} exists (cluster {{ ai_sdlc_cluster_uid.stdout | default('?') }}) and this evaluation run
+      did not create it; refusing to recreate it. To delete exactly that cluster, rerun with
+      --confirm {{ ai_sdlc_cluster }}@{{ ai_sdlc_cluster_uid.stdout | default('?') }}.
+    quiet: true
+  when: ai_sdlc_expect_no_cluster | bool

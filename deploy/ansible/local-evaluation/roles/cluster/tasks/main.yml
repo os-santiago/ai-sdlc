@@ -7,10 +7,25 @@
     fail_msg: ai_sdlc_cluster_action must be install or recreate, and ai_sdlc_install_flags a mapping.
     quiet: true
 
+- name: Validate the evaluation manifest
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_eval_manifest is abs
+      - ai_sdlc_eval_manifest | basename is match('^ai-sdlc-eval-(go|python|java)-[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?\\.project\\.json$')
+      - "'repository' not in ai_sdlc_install_flags"
+      - "'project-manifest' not in ai_sdlc_install_flags"
+    fail_msg: >-
+      ai_sdlc_eval_manifest must be the absolute path of an ai-sdlc-eval-<role>-<run id>.project.json manifest, and
+      ai_sdlc_install_flags must not set repository or project-manifest (both come from that manifest).
+    quiet: true
+  when: ai_sdlc_eval_manifest != ''
+
 - name: Build the installer arguments
   ansible.builtin.set_fact:
     ai_sdlc_install_argv: >-
-      {{ ['./install.sh', 'local', '--cluster', ai_sdlc_cluster, '--provider', ai_sdlc_provider]
+      {{ (['python3', 'tools/evaluation/eval_repos.py', 'install', '--manifest', ai_sdlc_eval_manifest, '--']
+          if ai_sdlc_eval_manifest != '' else ['./install.sh'])
+         + ['local', '--cluster', ai_sdlc_cluster, '--provider', ai_sdlc_provider]
          + (ai_sdlc_install_flags | ai_sdlc_install_argv) }}
     ai_sdlc_install_log_file: "{{ ai_sdlc_install_log }}"
     ai_sdlc_install_pid_file: "{{ ai_sdlc_work_dir }}/install.pid"
@@ -101,7 +116,7 @@
         cmd: >-
           pid=$(cat {{ ai_sdlc_install_pid_file | quote }} 2>/dev/null) &&
           grep -qaF -e {{ ai_sdlc_install_pid_file | quote }} "/proc/$pid/cmdline" 2>/dev/null &&
-          grep -qaF -e install.sh "/proc/$pid/cmdline" &&
+          grep -qaF -e install.sh -e tools/evaluation/eval_repos.py "/proc/$pid/cmdline" &&
           echo "$pid $(ps -o pgid= -p "$pid")" || true
       register: ai_sdlc_install_process
       changed_when: false

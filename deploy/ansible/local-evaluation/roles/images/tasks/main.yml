@@ -5,15 +5,27 @@
     fail_msg: images.yml needs ai_sdlc_revision, the full main commit whose images to lock.
     quiet: true
 
+- name: Validate the image mode
+  ansible.builtin.assert:
+    that: ai_sdlc_images_mode in ['run', 'release-lock']
+    fail_msg: ai_sdlc_images_mode must be run or release-lock.
+    quiet: true
+
+- name: Use a release lock
+  ansible.builtin.include_tasks: release-lock.yml
+  when: ai_sdlc_images_mode == 'release-lock'
+
 - name: Check for an existing image lock
   ansible.builtin.stat:
     path: "{{ ai_sdlc_images_lock }}"
   register: ai_sdlc_images_lock_stat
+  when: ai_sdlc_images_mode == 'run'
 
 - name: Check for the console image pin
   ansible.builtin.stat:
     path: "{{ ai_sdlc_images_dir }}/console-images.json"
   register: ai_sdlc_images_console_stat
+  when: ai_sdlc_images_mode == 'run'
 
 # install_images.py refuses an existing directory, so an existing set that
 # lacks the console pin cannot be completed in place.
@@ -24,10 +36,10 @@
       {{ ai_sdlc_images_dir }} has an image lock but no console-images.json; set ai_sdlc_images_dir to a new
       directory (or remove that one) and rerun.
     quiet: true
-  when: ai_sdlc_images_lock_stat.stat.exists
+  when: ai_sdlc_images_mode == 'run' and ai_sdlc_images_lock_stat.stat.exists
 
 - name: Build the image lock
-  when: not ai_sdlc_images_lock_stat.stat.exists
+  when: ai_sdlc_images_mode == 'run' and not ai_sdlc_images_lock_stat.stat.exists
   block:
     - name: Find the containers run of the revision
       ansible.builtin.command:

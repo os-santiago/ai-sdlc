@@ -5,7 +5,8 @@ The test copies this file under each tool name with an absolute interpreter
 line. STUB_SCENARIO names a JSON file describing the fake host; every call
 is appended to STUB_CALLS as one JSON line ({"tool", "argv", "stdin"}).
 rm and python3 pass through to the real tools after logging, except for
-python3 tools/dependency_cache_install.py, which the scenario answers.
+python3 tools/dependency_cache_install.py, which the scenario answers. gh repo
+view finds the repositories listed in the scenario's repos.
 """
 import json
 import os
@@ -86,6 +87,12 @@ def kubectl(s):
             print(json.dumps(s['measurement']))
         return
     if rest[:3] == ['get', 'namespace', 'kube-system']:
+        if s.get('uidSequence'):
+            # Successive reads see successive clusters (one replaced in between).
+            uid = s['uidSequence'].pop(0) if len(s['uidSequence']) > 1 else s['uidSequence'][0]
+            save(s)
+            print(uid, end='')
+            return
         print(s.get('uid', ''), end='')
     elif rest[:2] == ['get', 'pvc']:
         claim = s.get('pvcs', {}).get('%s/%s' % (namespace, rest[2]))
@@ -120,6 +127,14 @@ def gh(s):
         print(SESSION_MARKER, file=sys.stderr)
     elif ARGS[:2] == ['issue', 'view']:
         print('\n'.join(s.get('issueLabels', {}).get(ARGS[2], ['ai-sdlc:shadow'])))
+    elif ARGS[:2] == ['repo', 'view']:
+        if s.get('repoViewError'):
+            print(s['repoViewError'], file=sys.stderr)
+            sys.exit(1)
+        if ARGS[2] not in s.get('repos', []):
+            print("GraphQL: Could not resolve to a Repository with the name '%s'." % ARGS[2], file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({'name': ARGS[2].split('/', 1)[1]}))
     elif ARGS[:2] == ['issue', 'edit']:
         if '--remove-label' in ARGS and ARGS[2] in s.get('failRemove', []):
             sys.exit(1)

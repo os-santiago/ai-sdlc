@@ -223,6 +223,10 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 - the wall time, from the first attempt's start to the last attempt's end;
 - the cell: release, image lock digest, model alias and corpus. Batteries
   from different cells are refused.
+- `resumed`, only when a partial battery report is joined with another
+  battery (an interrupted run resumed): the partial reports, and the issues
+  run more than once. Each issue is scored by its latest run, and its
+  Attempts cell then says of how many runs.
 
 Observed states say what happened (`delivered`, `stopped` with its stage
 and reason, `in-progress`, `incomplete`, `not-triggered`), never whether it
@@ -259,5 +263,18 @@ The same inputs give byte-identical output; the golden files under
 `AI_SDLC_UPDATE_EVAL_REPORT=1`, and the console documents they join are
 checked against the Go code by `TestEvalReportFixtures` in
 `runtime/k8s/internal/flowconsole`.
+
+## One command: the evaluation kit
+
+`kit.py` (`./install.sh eval --config eval.json`) drives all of the above
+from one `ai-sdlc.io/evaluation/v1` configuration
+([schema](../../spec/evaluation.schema.json)). For each corpus role it
+creates and seeds a per-run repository, recreates the cluster and installs
+with that repository's manifest, then runs the battery and builds the joined
+report, through the local-evaluation playbooks. `--check` prints the plan
+without effects. A rerun skips the phases already done, and every phase is
+timestamped. The front end is standard library, but the run needs Ansible: the
+kit installs the hash-pinned `deploy/ansible/local-evaluation/kit-requirements.txt`
+into a virtual environment. See [Evaluate](../../docs/evaluate.md).
 
 Tests: `python3 -m unittest discover -s tools/evaluation -p 'test_*.py'`.

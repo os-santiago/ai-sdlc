@@ -1,0 +1,10 @@
+---
+# Run tools/evaluation/run_battery.py --corpus over this cell's seeded issues
+# (outward: labels the issues). A finished battery report is never rerun.
+- name: Run the evaluation battery
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - evaluation
+    - battery

@@ -511,6 +511,12 @@ def _main(argv, stack):
     if selected and selected[0] == 'supply-chain':
         import supply_chain_install
         return supply_chain_install.main(selected[1:])
+    if selected and selected[0] == 'eval':
+        # The evaluation kit: its front end is standard library, but the run
+        # itself drives the local-evaluation Ansible playbooks.
+        sys.path.insert(0, str(ROOT / 'tools' / 'evaluation'))
+        import kit
+        return kit.main(selected[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain', 'build-foundation', 'release-target', 'registry-node', 'initial-runtime'])
     parser.add_argument('--configure-host', action='store_true', help='Raise inotify limits to committed minima for this boot; requires root')

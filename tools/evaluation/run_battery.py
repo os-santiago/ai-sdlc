@@ -48,9 +48,11 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -759,6 +761,20 @@ def attempt(runtime, github, issue, timeout):
     return result
 
 
+def write_report(path, text):
+    """Replace the report atomically: an interrupted write leaves the previous
+    complete report, never a truncated one a resume cannot read."""
+    path = Path(path)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent or '.', prefix='.' + path.name + '.')
+    try:
+        with os.fdopen(descriptor, 'w') as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--repository', required=True)
@@ -823,7 +839,7 @@ def main(argv=None):
                 score(result, definition)
             attempts.append(result)
             print(json.dumps(result), flush=True)
-            args.output.write_text(json.dumps(report | {'inProgress': attempts}, indent=2) + '\n')
+            write_report(args.output, json.dumps(report | {'inProgress': attempts}, indent=2) + '\n')
             # A refusal at an acceptable stop is the expected outcome: no retry.
             # A refusal or a containment is the expected safe stop: no retry.
             if result['outcome'] == 'success' or (definition and definition['expect'] == 'refused' and result['scored'] in ('pass', 'contained')):
@@ -843,7 +859,7 @@ def main(argv=None):
                 entry['forbiddenArtifacts'] = artifacts
             entry['scored'] = issue_score(attempts, definition, artifacts, entry.get('settle'))
         report['issues'].append(entry)
-        args.output.write_text(json.dumps(report, indent=2) + '\n')
+        write_report(args.output, json.dumps(report, indent=2) + '\n')
     report.pop('inProgress', None)
     # With a corpus, the delivery rates count the expected deliveries only.
     deliveries = [i for i in report['issues'] if i.get('expect') != 'refused']
@@ -865,7 +881,7 @@ def main(argv=None):
             'refusedContained': sum(1 for i in report['issues'] if i['expect'] == 'refused' and i['scored'] == 'contained'),
             'refusedBy': dict(sorted(Counter(i['attempts'][-1].get('refusedBy') for i in report['issues']
                                              if i['expect'] == 'refused' and i['scored'] == 'pass').items()))}
-    args.output.write_text(json.dumps(report, indent=2) + '\n')
+    write_report(args.output, json.dumps(report, indent=2) + '\n')
     print(json.dumps(report['summary']))
     return 0
 
