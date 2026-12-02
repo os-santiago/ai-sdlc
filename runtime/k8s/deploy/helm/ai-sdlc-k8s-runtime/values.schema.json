@@ -1224,6 +1224,19 @@
         }
       }
     },
+    "delivery": {
+      "description": "Delivery station for the project manifest's delivery section (installer: --delivery); off by default. Requires merge and a project manifest whose delivery.namespace equals the authority policy environment. Its workloads are added with the delivery controller.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
     "verificationFailureSummary": {
       "type": "object",
       "additionalProperties": false,

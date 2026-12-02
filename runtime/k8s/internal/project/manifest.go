@@ -43,6 +43,9 @@ type Manifest struct {
 	// Tekton is optional and omitted when absent (canonical form and digest
 	// unchanged); see tekton.go.
 	Tekton *Tekton `json:"tekton,omitempty"`
+	// Delivery is optional and omitted when absent (canonical form and
+	// digest unchanged); see delivery.go.
+	Delivery *Delivery `json:"delivery,omitempty"`
 }
 
 // Verification runs the repository's own tests in the sandboxed verifier.
@@ -609,6 +612,9 @@ func (m Manifest) Validate() error {
 		}
 	}
 	if m.Tekton != nil && m.Tekton.validate(m) != nil {
+		return ErrManifest
+	}
+	if m.Delivery != nil && m.Delivery.validate(m) != nil {
 		return ErrManifest
 	}
 	if m.Publication.validate() != nil || m.Merge.validate() != nil || len(m.Recipes) > 8 {

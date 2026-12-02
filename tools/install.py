@@ -251,7 +251,7 @@ def identity_material(provider, image, repository, environment):
     return json.loads(result.stdout)
 
 
-def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False):
+def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None):
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     if build and (not merge or repository != 'os-santiago/saferus' or environment != 'ai-sdlc-production'):
@@ -346,6 +346,10 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
             if policy.get('keys', {}).get(key_id) != material['policy']['keys'][key_id]:
                 raise ValueError('Existing authority policy and component identity differ; restore or rotate through reviewed configuration')
         material['policy'] = policy
+    # The delivery station acts only in the environment the authority policy
+    # is bound to: an existing installation keeps its reviewed environment.
+    if delivery_namespace is not None and material['policy'].get('environment') != delivery_namespace:
+        raise ValueError('The project manifest delivery.namespace must equal the authority policy environment')
     if freeze is not None:
         if type(freeze) is not bool or material['policy'].get('autonomy') not in ('shadow', 'auto-pr', 'auto-merge-low'):
             raise ValueError('Unsupported installation authority ceiling')
@@ -556,6 +560,7 @@ def _main(argv, stack):
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
+    parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
     parser.add_argument('--dependency-proxy', help='Deploy the in-cluster dependency proxy for maven, npm or maven,npm (docs/operations/dependency-cache.md); omitting it on a later install removes it')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
@@ -680,6 +685,17 @@ def _main(argv, stack):
         raise ValueError('External review actors and resolution require --external-review-repair')
     if args.external_review_repair and args.command in ('plan', 'local'):
         external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
+    delivery = None
+    if args.delivery and (args.command not in ('plan', 'local') or args.configure_prepared):
+        # The prepared transition renders from its durable intent, which does
+        # not record the option; refuse rather than silently omit it.
+        raise ValueError('--delivery requires plan or local without --configure-prepared')
+    if args.delivery:
+        delivery = project_install.delivery_scope(project_manifest, args.environment)
+        if not args.merge:
+            raise ValueError('Delivery acts on merged changes: --delivery requires --merge')
+        if not args.tekton_ci:
+            raise ValueError('Delivery builds with the reviewed Tekton catalog: --delivery requires --tekton-ci')
     if getattr(args, 'admission_feedback', None) and not args.publication:
         raise ValueError('Admission feedback requires publication')
     if getattr(args, 'admission_feedback', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
@@ -819,7 +835,12 @@ def _main(argv, stack):
                     preview_json = json.dumps(project_manifest, sort_keys=True, separators=(',', ':'))
                     preview_values['project'] = {'manifestJSON': preview_json}
                     preview_values['authority'] = {'policyJSON': json.dumps({'repository': args.repository,
-                        'projectSHA256': hashlib.sha256(preview_json.encode()).hexdigest()})}
+                        'projectSHA256': hashlib.sha256(preview_json.encode()).hexdigest(),
+                        # As the installed policy does; the chart checks
+                        # delivery.namespace against it.
+                        'environment': args.environment})}
+            if delivery:
+                preview_values['delivery'] = {'enabled': True}
             if dependency_proxy is not None:
                 preview_values['dependencyProxy'] = dependency_proxy
             if args.flow_console:
@@ -853,6 +874,7 @@ def _main(argv, stack):
                              if args.external_review_repair else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
@@ -879,6 +901,15 @@ def _main(argv, stack):
     if not provider or not shutil.which(provider):
         raise ValueError('Install Docker or Podman, then rerun; the installer does not change host privileges.')
     run([provider, 'info'], stdout=subprocess.DEVNULL)
+    if delivery and args.command == 'local':
+        # The pinned migrator's strict manifest validation (delivery included)
+        # before any cluster, Secret or chart effect, with a throwaway policy
+        # for the same scope; nothing it generates is kept or printed.
+        lock = image_lock(args.images)
+        migrator = lock['image']['repository'] + '@' + lock['migrator']['digest']
+        project_install.compile_installation(run, provider, migrator,
+                                             identity_material(provider, migrator, args.repository, args.environment)['policy'],
+                                             project_manifest)
     openshift = args.platform == 'openshift'
     if args.command == 'local' and not openshift:
         host_prerequisites(args.configure_host)
@@ -1091,9 +1122,13 @@ def _main(argv, stack):
     public_values = configure_identities(kubectl, provider, image_lock(args.images),
                                          cluster_uid, args.repository, args.environment,
                                          freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
-                                         project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair))
+                                         project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair),
+                                         delivery_namespace=delivery['namespace'] if delivery else None)
     if dependency_proxy is not None:
         public_values['dependencyProxy'] = dependency_proxy
+    if delivery:
+        # Only with the option: default values, and so renders, are unchanged.
+        public_values['delivery'] = {'enabled': True}
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
         public_values['console'] = {'enabled': True, 'digest': console_digest}
@@ -1195,6 +1230,7 @@ def _main(argv, stack):
                              if args.external_review_repair else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),

@@ -65,6 +65,10 @@
       "type": "boolean",
       "description": "Explicit low-risk authenticated merge; requires verified publication and native strict protection."
     },
+    "delivery": {
+      "type": "boolean",
+      "description": "Enable the delivery station for the project manifest's delivery section (installer: --delivery); disabled by default. Requires projectManifest and merge; the installer also requires --tekton-ci and a delivery.namespace equal to environment."
+    },
     "platform": {
       "enum": [
         "kind",
@@ -77,6 +81,12 @@
       "minLength": 1,
       "pattern": "^[^\\u0000]+$",
       "description": "Reviewed public build desired state path; requires the Konflux Saferus verification/review/publication/merge scope."
+    },
+    "projectManifest": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\u0000]+$",
+      "description": "Reviewed ai-sdlc.project/v1 manifest path, relative to this file, for a repository that is not a built-in reference (installer: --project-manifest); requires the verification profile."
     },
     "reviewRepair": {
       "type": "boolean",
@@ -198,14 +208,25 @@
           },
           "profile": {
             "const": "verification"
+          }
+        },
+        "anyOf": [
+          {
+            "properties": {
+              "repository": {
+                "enum": [
+                  "os-santiago/homedir",
+                  "os-santiago/saferus"
+                ]
+              }
+            }
           },
-          "repository": {
-            "enum": [
-              "os-santiago/homedir",
-              "os-santiago/saferus"
+          {
+            "required": [
+              "projectManifest"
             ]
           }
-        }
+        ]
       }
     },
     {
@@ -444,6 +465,51 @@
         "properties": {
           "runtimeClass": {
             "const": "ai-sdlc-offline"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "projectManifest"
+        ]
+      },
+      "then": {
+        "properties": {
+          "profile": {
+            "const": "verification"
+          },
+          "repository": {
+            "not": {
+              "enum": [
+                "os-santiago/homedir",
+                "os-santiago/saferus"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "delivery"
+        ],
+        "properties": {
+          "delivery": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "projectManifest",
+          "merge"
+        ],
+        "properties": {
+          "merge": {
+            "const": true
           }
         }
       }

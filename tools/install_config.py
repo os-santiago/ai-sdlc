@@ -27,9 +27,9 @@ def load(path):
     fields = {'apiVersion', 'kind', 'cluster', 'provider', 'repository',
               'environment', 'profile', 'images'}
     budget = ('generationSeconds', 'generationSteps', 'generationAnswerTokens')
-    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'platform', 'buildBundle', 'projectManifest', 'runtimeClass', *budget} != fields:
+    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'delivery', 'platform', 'buildBundle', 'projectManifest', 'runtimeClass', *budget} != fields:
         raise ValueError('Installation configuration requires exactly the documented fields')
-    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', *budget)):
+    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'delivery', *budget)):
         raise ValueError('Installation configuration fields must be strings')
     if 'projectManifest' in config and (not config['projectManifest'] or '\x00' in config['projectManifest']
             or config['profile'] != 'verification' or config['repository'] in ('os-santiago/homedir', 'os-santiago/saferus')):
@@ -65,6 +65,12 @@ def load(path):
         raise ValueError('Publication requires verification, independent review and a reviewed repository')
     if 'merge' in config and (type(config['merge']) is not bool or (config['merge'] and config.get('publication') is not True)):
         raise ValueError('Merge requires explicit verified publication')
+    # The delivery station (--delivery). The installer also requires
+    # --tekton-ci and checks the manifest's delivery.namespace against the
+    # environment once it reads the manifest.
+    if 'delivery' in config and (type(config['delivery']) is not bool or (config['delivery'] and (
+            'projectManifest' not in config or config.get('merge') is not True))):
+        raise ValueError('Delivery requires a boolean, a project manifest and merge')
     if 'externalReviewRepair' in config and (type(config['externalReviewRepair']) is not bool or (config['externalReviewRepair'] and (
             config.get('publication') is not True or config.get('merge') is not True or config.get('independentReview') is not True))):
         raise ValueError('External review repair requires a boolean, publication, merge and independent review')
@@ -122,7 +128,7 @@ def resolve(args):
             raise ValueError('CLI option conflicts with installation configuration: ' + key)
         # Status and credential operations address the same scope without
         # changing the installed profile or requesting shadow activation.
-        if key in ('build_bundle', 'generation_seconds', 'generation_steps', 'generation_answer_tokens', 'runtime_class') and args.command not in ('plan', 'local'):
+        if key in ('build_bundle', 'delivery', 'generation_seconds', 'generation_steps', 'generation_answer_tokens', 'runtime_class') and args.command not in ('plan', 'local'):
             continue
         if key != 'profile' or args.command in ('plan', 'local'):
             setattr(args, key, value)
