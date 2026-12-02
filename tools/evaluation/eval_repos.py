@@ -18,7 +18,10 @@ Subcommands (standard library plus the gh and git CLIs):
   delete   Delete a per-run repository, only with --yes, only for an
            ai-sdlc-eval-<role>-<runid> name under the expected owner that
            GitHub resolves to exactly that name (no rename redirect), that is
-           not a fork and that carries the kit's description and topic.
+           not a fork and that carries the kit's description and topic. The
+           delete names the checked repository's numeric id, so a rename
+           between the check and the delete cannot redirect it, and the id
+           must then be gone (HTTP 404).
 
 See tools/evaluation/corpus/v1/manifests/README.md.
 """
@@ -166,6 +169,11 @@ def passed_flag(installer_args, flag):
 def java_copy(git, checkout):
     """Commit the removal of JAVA_COPY_REMOVALS on the copy's main."""
     present = [path for path in JAVA_COPY_REMOVALS if (Path(checkout) / path).is_file()]
+    if not present:
+        # Visible, never silent: a baseline without these files needs no
+        # commit, but a renamed file would escape the removal.
+        print('eval_repos: the Java copy removes nothing; none of %s is in the baseline' % ', '.join(JAVA_COPY_REMOVALS),
+              file=sys.stderr)
     if present:
         run(git + ['rm', '--quiet', '--'] + present)
         run(git + KIT_IDENTITY + ['commit', '--quiet', '-m',
@@ -206,8 +214,12 @@ def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=
     head = run(git + ['rev-parse', 'HEAD'], capture_output=True).stdout.strip()
     if removed and run(git + ['rev-parse', 'HEAD^'], capture_output=True).stdout.strip() != commit:
         raise ValueError('The copy commit is not directly on the baseline commit')
+    # The tree the copy's main holds: the baseline tree unless the copy commit changed it.
+    head_tree = run(git + ['rev-parse', 'HEAD^{tree}'], capture_output=True).stdout.strip() if removed else tree
     # Create the empty repository with the kit's marker first, then push, so
-    # a failed push leaves a repository the guarded delete accepts.
+    # a failed push leaves a repository the guarded delete accepts. The
+    # create stays outside the cleanup: when it fails (for example the name
+    # was taken meanwhile), nothing of this run exists to delete.
     run(['gh', 'repo', 'create', repository, '--public',
          '--description', '%s%s (%s at %s); deletable' % (DESCRIPTION_MARKER, run_id, source, baseline)])
     try:
@@ -232,7 +244,7 @@ def create(role, run_id, work_dir, owner=OWNER, baseline=BASELINE, manifest_out=
         raise ValueError('%s; the half-created repository %s was deleted' % (error, repository)) from error
     write_json(manifest_path, manifest)
     report = {'repository': repository, 'role': role, 'source': source, 'baseline': baseline,
-              'commit': commit, 'tree': tree, 'head': head, 'label': LABEL, 'manifest': str(manifest_path),
+              'commit': commit, 'tree': tree, 'head': head, 'headTree': head_tree, 'label': LABEL, 'manifest': str(manifest_path),
               'seed': '--repository %s=%s' % (role, repository)}
     if removed:
         report['removed'] = removed
@@ -319,8 +331,16 @@ def delete(repository, yes, owner=OWNER):
             or TOPIC not in (live.get('topics') or [])):
         raise ValueError('Refusing %s: it lacks the kit marker (description %r and topic %r)'
                          % (repository, DESCRIPTION_MARKER, TOPIC))
-    run(['gh', 'repo', 'delete', repository, '--yes'])
-    return {'deleted': repository}
+    repository_id = live.get('id')
+    if type(repository_id) is not int or repository_id <= 0:
+        raise ValueError('Refusing %s: GitHub reports no repository id (%r)' % (repository, repository_id))
+    # By id: a rename after the checks cannot point the delete elsewhere.
+    run(['gh', 'api', '-X', 'DELETE', 'repositories/%d' % repository_id], capture_output=True)
+    gone = run(['gh', 'api', 'repositories/%d' % repository_id], check=False, capture_output=True)
+    if gone.returncode == 0 or 'HTTP 404' not in (gone.stderr or ''):
+        raise ValueError('%s (id %d) is not confirmed deleted: reading it back did not answer HTTP 404; check it by hand'
+                         % (repository, repository_id))
+    return {'deleted': repository, 'id': repository_id}
 
 
 def main(argv=None):

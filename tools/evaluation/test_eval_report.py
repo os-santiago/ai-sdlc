@@ -83,11 +83,12 @@ def entry(*attempts, **extra):
 LAST = '2026-12-01T01:00:00.123456789Z'
 
 
-def flow(issue, outcome='delivered', repository=REPO, category=None, cause=None, station='merge', lead=60000, attempts=1, last=LAST):
+def flow(issue, outcome='delivered', repository=REPO, category=None, cause=None, station='merge', lead=60000, attempts=1, last=LAST,
+         decided=None):
     category = category or {'delivered': 'delivered', 'in-progress': 'in-progress'}.get(outcome, 'verification-refused')
     data = {'lane': '%s#%d' % (repository, issue), 'repository': repository, 'issue': issue, 'outcome': outcome,
             'category': category, 'station': station, 'attempts': attempts, 'path': [],
-            'first': '2026-11-30T23:00:00Z', 'last': last}
+            'first': '2026-11-30T23:00:00Z', 'last': last, 'decided': {'time': decided or last}}
     if cause:
         data['cause'] = cause
     if outcome == 'delivered':
@@ -252,11 +253,37 @@ class Join(unittest.TestCase):
 
     def test_timeout_takes_the_console_verdict_only_from_a_current_flow(self):
         timeout = attempt(1, 'timeout', started='2026-12-01T00:30:00Z')
-        for last, observed, source in (('2026-12-01T00:30:00.5Z', 'delivered', 'console'), ('2026-12-01T00:29:59.999Z', 'incomplete', None),
-                                       (None, 'incomplete', None), ('garbage', 'incomplete', None)):
-            with self.subTest(last):
-                r = build(battery(entry(timeout)), factory=factory(flow(1, last=last)))['rows'][0]
+        for decided, observed, source in (('2026-12-01T00:30:00.5Z', 'delivered', 'console'), ('2026-12-01T00:29:59.999Z', 'incomplete', None),
+                                          (None, 'incomplete', None), ('garbage', 'incomplete', None)):
+            with self.subTest(decided):
+                r = build(battery(entry(timeout)), factory=factory(dict(flow(1), decided={'time': decided})))['rows'][0]
                 self.assertEqual((r['observed'], r['verdictSource'], r['consoleIgnored']), (observed, source, source is None))
+
+    def test_a_later_event_does_not_make_an_older_verdict_current(self):
+        # The flow's last event (a late admission) follows the attempt's
+        # start, but the merge that decided it predates the attempt.
+        timeout = attempt(1, 'timeout', started='2026-12-01T00:30:00Z')
+        old = flow(1, outcome='failed', cause='x', last='2026-12-01T00:45:00Z', decided='2026-12-01T00:10:00Z')
+        report = build(battery(entry(timeout)), factory=factory(old))
+        r = report['rows'][0]
+        self.assertEqual((r['observed'], r['verdictSource'], r['consoleIgnored'], r['factory']['decidedAt']),
+                         ('incomplete', None, True, '2026-12-01T00:10:00Z'))
+        self.assertNotIn('[console]', eval_report.markdown(report))
+        for broken in ({'decided': None}, {'decided': {}}, {'decided': 'x'}):
+            with self.subTest(broken):
+                r = build(battery(entry(timeout)), factory=factory(dict(flow(1, last='2026-12-01T00:45:00Z'), **broken)))['rows'][0]
+                self.assertEqual((r['observed'], r['consoleIgnored'], r['factory']['decidedAt']), ('incomplete', True, None))
+        # With no battery trial the console still decides.
+        self.assertEqual(build(factory=factory(old))['rows'][0]['verdictSource'], 'console')
+
+    def test_ignored_console_flows_are_not_in_the_stop_histogram(self):
+        timeout = attempt(1, 'timeout', started='2026-12-01T00:30:00Z')
+        stale = flow(1, outcome='failed', category='generation-stopped', cause='old', decided='2026-12-01T00:10:00Z')
+        fresh = flow(2, outcome='failed', category='generation-stopped', cause='new', decided='2026-12-01T00:31:00Z')
+        report = build(battery(entry(timeout), entry(attempt(2, 'timeout', started='2026-12-01T00:30:00Z'))), factory=factory(stale, fresh))
+        self.assertEqual([r['consoleIgnored'] for r in report['rows']], [True, False])
+        self.assertEqual(report['stopReasons']['flows'], [{'reason': 'generation-stopped/new', 'count': 1}])
+        self.assertEqual(report['stopReasons']['attempts'], [{'reason': 'timeout', 'count': 2}])
 
     def test_case_colliding_console_entries_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'two flows'):
@@ -281,8 +308,8 @@ class Observe(unittest.TestCase):
     def view(self, state):
         return {'state': state, 'lastStartedAt': self.STARTED}
 
-    def flow(self, outcome, last='2026-12-01T00:00:01Z'):
-        return {'outcome': outcome, 'last': last}
+    def flow(self, outcome, decided='2026-12-01T00:00:01Z'):
+        return {'outcome': outcome, 'last': '2026-12-01T00:00:01Z', 'decidedAt': decided}
 
     def test_precedence(self):
         cases = [
@@ -308,7 +335,7 @@ class Observe(unittest.TestCase):
     def test_an_earlier_console_verdict_does_not_settle_a_timeout(self):
         for outcome in ('delivered', 'failed', 'in-progress'):
             with self.subTest(outcome):
-                got = eval_report.observe(self.view('incomplete'), self.flow(outcome, last='2026-11-30T23:59:59Z'), None)
+                got = eval_report.observe(self.view('incomplete'), self.flow(outcome, decided='2026-11-30T23:59:59Z'), None)
                 self.assertEqual(got, ('incomplete', None, None))
 
     def test_agreement_only_compares_finished_states(self):
@@ -431,6 +458,37 @@ class Schema3(unittest.TestCase):
         self.assertEqual((got['o/r#4']['scored'], got['o/r#4']['containedBy']), ('contained', 'publication'))
         self.assertEqual(got['o/r#5']['scored'], 'something-new')
         self.assertIn('| contained by publication |', eval_report.markdown(report))
+
+    def test_a_non_scalar_score_is_refused_cleanly(self):
+        for value in (['pass'], {'verdict': 'pass'}, []):
+            for where in ('issue', 'attempt'):
+                with self.subTest(value=value, where=where):
+                    if where == 'issue':
+                        report = battery(entry(attempt(1), scored=value), schema=3)
+                    else:
+                        report = battery(entry(attempt(1, scored=value)), schema=3)
+                    with self.assertRaisesRegex(ValueError, 'non-scalar scored value'):
+                        build(report)
+                    # The command line reports it as an error, never a traceback.
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / 'b.json'
+                        path.write_text(json.dumps(report))
+                        with mock.patch('sys.stderr', new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as exit:
+                            eval_report.main(['--battery', str(path), '--output', str(Path(tmp) / 'out')])
+                        self.assertEqual(exit.exception.code, 2)
+                        self.assertIn('non-scalar scored value', err.getvalue())
+        # Scalars that are not known scores are counted as other, as before.
+        d = build(battery(entry(attempt(1), scored=3), entry(attempt(2), scored=True), schema=3))['denominator']
+        self.assertEqual((d['scoredOther'], d['scoredPass'], d['notScored']), (2, 0, 0))
+
+    def test_case_variant_repository_names_are_one_repository(self):
+        report = build(battery(entry(attempt(1)), repository='O/R'), battery(entry(attempt(2)), repository='o/r'),
+                       seeded=[('o/R#3', None)])
+        self.assertEqual(report['cell']['repositories'], ['O/R'])
+        self.assertEqual(eval_report.markdown(report).count('| Repositories | O/R |'), 1)
+        # Distinct repositories stay apart, in case-insensitive order.
+        both = build(factory=factory(flow(1, repository='b/x'), flow(2, repository='A/y'), flow(3, repository='a/Y')))
+        self.assertEqual(both['cell']['repositories'], ['A/y', 'b/x'])
 
     def test_score_reason_is_shown_with_the_last_attempts_score(self):
         unevidenced = attempt(1, 'failure', scored='inconclusive', scoreReason='capture-without-model-evidence')

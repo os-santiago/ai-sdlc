@@ -124,7 +124,8 @@
         "repaired": null,
         "leadTimeMs": 814703,
         "first": "2026-11-25T12:53:07.552Z",
-        "last": "2026-11-25T13:06:42.255Z"
+        "last": "2026-11-25T13:06:42.255Z",
+        "decidedAt": "2026-11-25T13:06:42.255Z"
       },
       "work": {
         "modelCalls": 21,
@@ -210,7 +211,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-11-25T13:06:17.017Z",
-        "last": "2026-11-25T13:25:30Z"
+        "last": "2026-11-25T13:25:30Z",
+        "decidedAt": "2026-11-25T13:25:30Z"
       },
       "work": {
         "modelCalls": 19,
@@ -296,7 +298,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-11-25T13:25:38.535Z",
-        "last": "2026-11-25T13:46:54Z"
+        "last": "2026-11-25T13:46:54Z",
+        "decidedAt": "2026-11-25T13:46:54Z"
       },
       "work": {
         "modelCalls": 38,
@@ -382,7 +385,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-11-25T13:46:59.719Z",
-        "last": "2026-11-25T13:59:16.107Z"
+        "last": "2026-11-25T13:59:16.107Z",
+        "decidedAt": "2026-11-25T13:59:16.107Z"
       },
       "work": {
         "modelCalls": 32,
@@ -468,7 +472,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-11-25T13:59:18.231Z",
-        "last": "2026-11-25T14:33:49Z"
+        "last": "2026-11-25T14:33:49Z",
+        "decidedAt": "2026-11-25T14:33:49Z"
       },
       "work": {
         "modelCalls": 44,
@@ -554,7 +559,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-11-25T14:33:58.665Z",
-        "last": "2026-11-25T14:55:50Z"
+        "last": "2026-11-25T14:55:50Z",
+        "decidedAt": "2026-11-25T14:55:50Z"
       },
       "work": {
         "modelCalls": 38,
@@ -631,7 +637,8 @@
         "repaired": null,
         "leadTimeMs": 938903,
         "first": "2026-11-25T14:55:43.787Z",
-        "last": "2026-11-25T15:11:22.69Z"
+        "last": "2026-11-25T15:11:22.69Z",
+        "decidedAt": "2026-11-25T15:11:22.69Z"
       },
       "work": {
         "modelCalls": 36,
@@ -708,7 +715,8 @@
         "repaired": null,
         "leadTimeMs": 707518,
         "first": "2026-11-25T15:09:27.469Z",
-        "last": "2026-11-25T15:21:14.987Z"
+        "last": "2026-11-25T15:21:14.987Z",
+        "decidedAt": "2026-11-25T15:21:14.987Z"
       },
       "work": {
         "modelCalls": 16,
@@ -785,7 +793,8 @@
         "repaired": null,
         "leadTimeMs": 676379,
         "first": "2026-11-25T15:18:00.011Z",
-        "last": "2026-11-25T15:29:16.39Z"
+        "last": "2026-11-25T15:29:16.39Z",
+        "decidedAt": "2026-11-25T15:29:16.39Z"
       },
       "work": {
         "modelCalls": 16,
@@ -862,7 +871,8 @@
         "repaired": null,
         "leadTimeMs": 880090,
         "first": "2026-11-25T15:27:29.91Z",
-        "last": "2026-11-25T15:42:10Z"
+        "last": "2026-11-25T15:42:10Z",
+        "decidedAt": "2026-11-25T15:42:10Z"
       },
       "work": {
         "modelCalls": 24,
@@ -939,7 +949,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-11-25T16:06:43.153Z",
-        "last": "2026-11-25T16:09:47.027Z"
+        "last": "2026-11-25T16:09:47.027Z",
+        "decidedAt": "2026-11-25T16:09:47.027Z"
       },
       "work": {
         "modelCalls": 4,
