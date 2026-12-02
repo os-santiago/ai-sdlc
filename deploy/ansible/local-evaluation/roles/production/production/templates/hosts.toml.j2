@@ -1,7 +1,0 @@
-# Written by the ai-sdlc production role: the delivery registry's Service
-# name, which this node cannot resolve, served by its fixed cluster IP over
-# plain HTTP (pull and resolve only).
-server = "http://{{ ai_sdlc_production_registry_cluster_ip }}:5000"
-
-[host."http://{{ ai_sdlc_production_registry_cluster_ip }}:5000"]
-  capabilities = ["pull", "resolve"]
