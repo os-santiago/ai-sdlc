@@ -840,10 +840,15 @@ func TestProgressRollbackAfterAFailure(t *testing.T) {
 	deliver(b, "rest-heroes", revA, 10)
 	deliver(b, "rest-villains", revA, 9)
 	deliveryEvent(b, time.Second, "rest-villains", revA, StageProductionVerify, "smoke", flowevent.KindProgressed, "")
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageProductionVerify, OuterStepVerdict, flowevent.KindFailed, "smoke-failed")
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneProductionVerified || f.Progress.Cause != "smoke-failed" || f.Progress.Module != "rest-villains" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
 	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepRollback, flowevent.KindStarted, "")
 	f := flowWith(t, b.events, true)
 	m := milestoneOf(t, f, MilestoneDeployed)
-	if bar(f) != "rrrrrrrrrbp" || m.State != MilestoneBlocked || m.Diagnostic != OuterStepRollback || m.Module != "rest-villains" || f.Progress.Reached != 9 {
+	if bar(f) != "rrrrrrrrrbp" || m.State != MilestoneBlocked || m.Diagnostic != OuterStepRollback || m.Module != "rest-villains" || f.Progress.Reached != 9 ||
+		m.At == nil || !m.At.Equal(b.at) {
 		t.Fatalf("a running rollback reads running or reached: %s %+v %+v", bar(f), m, f.Progress)
 	}
 	deliveryEvent(b, time.Second, "rest-villains", revA, StageDeploy, OuterStepRollback, flowevent.KindCompleted, DiagnosticRolledBack)
@@ -972,5 +977,101 @@ func TestProgressOuterStopDoesNotReachForOtherModules(t *testing.T) {
 	f := flowWith(t, b.events, true)
 	if bar(f) != "rrrrrrrrpfp" || f.Progress.Reached != 8 || f.Progress.Module != "rest-villains" {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// Review follow-ups: same-instant ordering, a delivered flow without its
+// start, a module diagnostic after a retry, the active block and its time,
+// and the decided event of a flow in progress.
+func TestProgressReviewFollowUps(t *testing.T) {
+	// A verdict and its run's start at the same instant, in either id order.
+	for _, order := range [][2]string{{"pipeline", OuterStepVerdict}, {OuterStepVerdict, "pipeline"}} {
+		b := newFB(t, 160).admitted().stage(1, "execution", C(), "").delivered(1)
+		for i, step := range order {
+			kind := flowevent.KindStarted
+			if step == OuterStepVerdict {
+				kind = flowevent.KindCompleted
+			}
+			dt := time.Second
+			if i == 1 {
+				dt = 0
+			}
+			deliveryEvent(b, dt, "rest-heroes", revA, StageBuild, step, kind, "")
+		}
+		if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrrcpp" {
+			t.Fatalf("order %v: %s", order, bar(f))
+		}
+	}
+	// Only the publication and merge verdicts are retained.
+	d := newFB(t, 161).admitted().stage(1, "execution", C(), "").delivered(1)
+	var tail []flowevent.Event
+	for _, e := range d.events {
+		if e.Step == "verdict" && (e.Stage == "publication" || e.Stage == "merge") {
+			tail = append(tail, e)
+		}
+	}
+	if f := flowWith(t, tail, false); f.Outcome != OutcomeDelivered || milestoneOf(t, f, MilestonePRPublished).State != MilestoneReached || f.Progress.Reached != 7 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// A deploy retried after its failure no longer reports the failure.
+	r := newFB(t, 162).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(r, "rest-heroes", revA, 8)
+	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, "patch", flowevent.KindStarted, "")
+	if f := flowWith(t, r.events, true); moduleOf(t, f, "rest-heroes").Diagnostic != "" || f.Progress.Current != MilestoneDeployed {
+		t.Fatalf("%+v %+v", f.Modules, f.Progress)
+	}
+	// The block that holds the flow, not a replaced work item's late one,
+	// with its time and attempt.
+	k := newFB(t, 163).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	older := k.item
+	k.item = "00000000-0000-4000-8000-000000000163"
+	k.add(time.Second, 0, "admission", "decision", C(), "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", C(), "").add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").add(time.Minute, 1, "execution", "lease", flowevent.KindBlocked, "lease-lapsed")
+	blockedAt := k.at
+	k.item = older
+	k.add(time.Minute, 1, "execution", "stop", flowevent.KindQuarantined, "cleanup-uncertain")
+	f := flowWith(t, k.events, false)
+	if m := milestoneOf(t, f, MilestoneGenerating); f.State != "blocked" || m.State != MilestoneBlocked || m.Diagnostic != "lease-lapsed" || m.At == nil || !m.At.Equal(blockedAt) || m.Attempt != 1 {
+		t.Fatalf("%s %+v", bar(f), m)
+	}
+	// A flow in progress is decided by its own newest event, not an outer one.
+	o := newFB(t, 164).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "")
+	own := o.events[len(o.events)-1]
+	outerEvent(o, time.Minute, StageBuild, flowevent.KindStarted, "")
+	if f := flowWith(t, o.events, true); f.Outcome != OutcomeInProgress || f.Decided.ID != own.ID {
+		t.Fatalf("%+v", f.Decided)
+	}
+}
+
+// More review follow-ups: a stop and its run's start at the same instant;
+// a lane block while work runs; a work item planned as blocked.
+func TestProgressBlocksAndSameInstantStops(t *testing.T) {
+	for _, order := range [][2]string{{"pipeline", OuterStepVerdict}, {OuterStepVerdict, "pipeline"}} {
+		b := newFB(t, 165).admitted().stage(1, "execution", C(), "").delivered(1)
+		for i, step := range order {
+			kind, dt := flowevent.KindStarted, time.Second
+			if step == OuterStepVerdict {
+				kind = flowevent.KindFailed
+			}
+			if i == 1 {
+				dt = 0
+			}
+			deliveryEvent(b, dt, "rest-heroes", revA, StageBuild, step, kind, "image-push-failed")
+		}
+		if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneBuilt {
+			t.Fatalf("order %v: %s %+v", order, bar(f), f.Progress)
+		}
+	}
+	w := newFB(t, 166).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").add(time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+	if f := flowWith(t, w.events, false); f.State != "blocked" || milestoneOf(t, f, MilestoneGenerating).Diagnostic != "needs-clarification" {
+		t.Fatalf("%s %+v", bar(f), f.Milestones[2])
+	}
+	pl := newFB(t, 167).add(0, 0, "intake", "observed", C(), "").add(time.Second, 0, "admission", "decision", C(), "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", C(), "", "status", "blocked")
+	if f := flowWith(t, pl.events, false); f.State != "blocked" || milestoneOf(t, f, MilestoneGenerating).At == nil || !milestoneOf(t, f, MilestoneGenerating).At.Equal(pl.at) {
+		t.Fatalf("%s %+v", bar(f), f.Milestones[2])
 	}
 }

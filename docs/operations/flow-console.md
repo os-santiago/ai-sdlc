@@ -455,7 +455,11 @@ The v2 contract does not carry them yet; the console maps them as soon as
 they arrive, with no other change. Until the outer loop is configured
 (`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`, Helm
 `console.outerLoop: true`) they are `not-configured` and the bar counts 7
-milestones; with it, 11. Outer-loop events follow a delivery: they never
+milestones; with it, 11. The flag only changes how the bars count: it
+does not make the console read v3 events. The journal collector still
+derives v2 events and fixtures accept v2 (or v1) only, so the outer
+milestones advance only once a source delivers v3 outer events to the
+factory (the delivery journal of #936). Outer-loop events follow a delivery: they never
 change a flow's outcome, category, station or path (*delivered* keeps
 meaning merged).
 
@@ -566,9 +570,15 @@ the first attempt.
   escapes, at most 512 bytes. A fragment is refused, even an empty `#`, and
   so are backslashes, quotes, angle brackets, spaces, control and non-ASCII
   characters.
+- The Timeline and Factory bars come from the `/api/factory` list, which
+  holds at most 1,000 flows (newest first). An older lane in the Timeline
+  shows no bar; its detail panel still links to its flow view, which reads
+  the flow through `?lane=`.
 - Live updates: after each live `flows` message the page refetches
   `/api/factory` (or `?lane=` in the per-flow view), batched to at most one
-  request per 1.5 s.
+  request per 1.5 s. Reads are numbered, so a read that started earlier
+  never replaces a later one in the Timeline, the Factory view or the flow
+  view.
 
 ## Event contract: `ai-sdlc.flow-event/v2`
 

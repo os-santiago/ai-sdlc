@@ -84,7 +84,16 @@
     return [f.state === 'blocked' ? 'blocked' : 'inflight', t('fx.out.inprogress')];
   }
 
-  let doc = null, timer = null, pending = false;
+  let doc = null, timer = null, pending = false, applied = 0;
+  // A read applies only when it started after the one shown.
+  function apply(d, seq) {
+    if (!d || d.version !== 'ai-sdlc.flow-factory/v1' || seq < applied) return false;
+    applied = seq;
+    doc = d;
+    $('fx-error').hidden = true;
+    render();
+    return true;
+  }
   const FLOW_ROWS = 200;
 
   function tile(parent, label, value, note, help) {
@@ -250,6 +259,8 @@
     const opened = new Set(Array.from(list.querySelectorAll('details[open]'), (d) => d.dataset.lane));
     const active = document.activeElement;
     const focusedLane = active && list.contains(active) && active.closest('details') ? active.closest('details').dataset.lane : null;
+    // The flow view link keeps its focus too, not only the summary.
+    const focusedLink = focusedLane !== null && active.classList.contains('flow-open');
     let refocus = null;
     list.textContent = '';
     const flows = d.flows.slice(0, FLOW_ROWS);
@@ -285,6 +296,7 @@
         el('dt', null, t('fx.d.progress'), dl);
         const a = el('a', 'flow-open', t('flow.open'), el('dd', null, null, dl));
         a.href = route;
+        if (focusedLink && f.lane === focusedLane) refocus = a;
       }
       if (f.outcome === 'failed') row(t('fx.d.origin'), stationLabel(f.station, t) + ' · ' + causeLabel(f.cause, t));
       if (f.trigger) row(t('fx.d.trigger'), stationLabel(f.trigger.station, t) + ' · ' + causeLabel(f.trigger.cause, t));
@@ -312,6 +324,7 @@
   function load() {
     if (pending) return;
     pending = true;
+    const seq = root.FLOW_PROGRESS ? root.FLOW_PROGRESS.nextRead() : 0;
     // A failed or unexpected response keeps the last document and says so;
     // the next valid one clears the notice.
     fetch('api/factory', { cache: 'no-store' }).then((r) => {
@@ -320,9 +333,7 @@
     }).then((d) => {
       if (!d || d.version !== 'ai-sdlc.flow-factory/v1') throw new Error('unexpected document');
       pending = false;
-      doc = d;
-      $('fx-error').hidden = true;
-      render();
+      apply(d, seq);
     }).catch(() => { pending = false; $('fx-error').hidden = false; });
   }
 
@@ -342,11 +353,7 @@
   // The timeline refetches /api/factory after live messages (app.js): the
   // same read refreshes this view.
   window.addEventListener('flow-factory', (ev) => {
-    const d = ev.detail;
-    if (!d || d.version !== 'ai-sdlc.flow-factory/v1') return;
-    doc = d;
-    $('fx-error').hidden = true;
-    render();
+    if (ev.detail) apply(ev.detail.doc, ev.detail.seq);
   });
   // Re-render in the page's language when the language toggle changes it.
   new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });

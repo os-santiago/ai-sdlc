@@ -1212,12 +1212,16 @@
     const add = (k, v) => { html('dt', null, k, meta); html('dd', null, v, meta); };
     if (lane.repository) add(t('panel.repo'), lane.repository);
     add(t('panel.status'), t('status.' + lane.status));
+    // The flow view link does not need this flow in the factory read (a lane
+    // past its 1,000 flows still has its own ?lane= read).
     const flow = progress.flows.get(lane.key), route = PROGRESS.laneRoute(lane.key);
-    if (flow && flow.progress) {
+    if ((flow && flow.progress) || route) {
       html('dt', null, t('fx.d.progress'), meta);
       const dd = html('dd', 'panel-progress', null, meta);
-      PROGRESS.bar(dd, flow, t, fmtStamp);
-      html('span', null, PROGRESS.summary(flow, t), dd);
+      if (flow && flow.progress) {
+        PROGRESS.bar(dd, flow, t, fmtStamp);
+        html('span', null, PROGRESS.summary(flow, t), dd);
+      }
       if (route) {
         const a = html('a', 'flow-open', t('flow.open'), dd);
         a.href = route;
@@ -1507,9 +1511,9 @@
   const FACTORY_VERSION = 'ai-sdlc.flow-factory/v1';
   // flows: lane -> FactoryFlow of the last /api/factory read. The read is
   // batched: live messages within PROGRESS_DELAY share one refetch.
-  const progress = { flows: new Map(), timer: null, pending: false, again: false };
+  const progress = { flows: new Map(), timer: null, pending: false, again: false, applied: 0 };
   const PROGRESS_DELAY = 1500;
-  let route = null, flowDoc = null, flowState = 'loading';
+  let route = null, flowDoc = null, flowState = 'loading', flowRead = 0;
   function getJSON(url) {
     return fetch(url, { cache: 'no-store' }).then((r) => {
       if (r.status === 404) return null;
@@ -1524,11 +1528,15 @@
   function loadProgress() {
     if (progress.pending) { progress.again = true; return; }
     progress.pending = true;
+    const seq = PROGRESS.nextRead();
     getJSON('api/factory').then((d) => {
       if (!d || d.version !== FACTORY_VERSION || !Array.isArray(d.flows)) throw new Error('unexpected document');
+      // The factory view (factory.js) renders the same read, if it is newer
+      // than the one it shows.
+      window.dispatchEvent(new CustomEvent('flow-factory', { detail: { doc: d, seq } }));
+      if (seq < progress.applied) return;
+      progress.applied = seq;
       progress.flows = new Map(d.flows.map((f) => [f.lane, f]));
-      // The factory view (factory.js) renders the same read.
-      window.dispatchEvent(new CustomEvent('flow-factory', { detail: d }));
       schedule();
     }).catch(() => { /* the bars keep the last read */ }).finally(() => {
       progress.pending = false;
@@ -1538,14 +1546,17 @@
   function loadFlow() {
     const lane = route;
     if (!lane) return;
+    // Only the newest read of the view applies: an earlier one that ends
+    // later is dropped.
+    const seq = ++flowRead;
     getJSON('api/factory?lane=' + encodeURIComponent(lane)).then((d) => {
-      if (lane !== route) return;
+      if (seq !== flowRead || lane !== route) return;
       if (d === null) { flowDoc = null; flowState = 'missing'; } else {
         if (d.version !== FACTORY_VERSION || !d.flow || d.flow.lane !== lane) throw new Error('unexpected document');
         flowDoc = d; flowState = 'ok';
       }
       renderFlow();
-    }).catch(() => { if (lane === route) { flowState = flowDoc ? 'stale' : 'error'; renderFlow(); } });
+    }).catch(() => { if (seq === flowRead && lane === route) { flowState = flowDoc ? 'stale' : 'error'; renderFlow(); } });
   }
   function link(parent, href, value) {
     const a = html('a', null, value, parent);

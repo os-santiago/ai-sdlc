@@ -114,7 +114,12 @@
     return typeof raw === 'string' && raw.length <= 512 && PRODUCTION.test(raw) ? raw : null;
   }
 
-  const api = { MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, moduleLine, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
+  // Reads of /api/factory are numbered across the timeline and the factory
+  // view, so a read started earlier never replaces a later one.
+  let reads = 0;
+  function nextRead() { return ++reads; }
+
+  const api = { nextRead, MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, moduleLine, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_PROGRESS = api;
   if (typeof document === 'undefined') return;

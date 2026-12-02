@@ -181,6 +181,11 @@ type FactoryFlow struct {
 	// Modules is each module's state in the newest delivery run (outer
 	// loop only).
 	Modules []FactoryModule `json:"modules,omitempty"`
+
+	// block is the event that blocks a flow in progress (State blocked).
+	block *flowevent.Event
+	// mergedItem is the work item of the merge that delivered the flow.
+	mergedItem string
 }
 
 // FactoryStation is one station's figures over the window. Durations are
@@ -484,6 +489,7 @@ func (c laneContext) station(e flowevent.Event) string {
 type position struct {
 	station, state string
 	at             time.Time
+	event          *flowevent.Event // the event that put the work item there
 }
 
 // birth reports the event at which a work item is known to exist and to be
@@ -627,24 +633,24 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		p := positions[e.WorkItem]
 		switch {
 		case e.Kind == flowevent.KindWaiting && e.Diagnostic != "stale-wait":
-			p = position{station, "queued", e.Time}
+			p = position{station, "queued", e.Time, e}
 		case e.Kind == flowevent.KindStarted || e.Kind == flowevent.KindRetried:
-			p = position{station, "working", e.Time}
+			p = position{station, "working", e.Time, e}
 		case e.Kind == flowevent.KindProgressed && station == "repair":
-			p = position{"repair", "queued", e.Time}
+			p = position{"repair", "queued", e.Time, e}
 		case e.Kind == flowevent.KindProgressed:
-			p = position{station, "working", e.Time}
+			p = position{station, "working", e.Time, e}
 		case e.Stage == "planning" && e.Kind == flowevent.KindCompleted && e.Attributes["status"] == "blocked":
 			// A work item planned as blocked (waiting for a person, or for a
 			// dependency that failed) is blocked before generation until its
 			// work starts.
-			p = position{nextStation[station], "blocked", e.Time}
+			p = position{nextStation[station], "blocked", e.Time, e}
 		case e.Kind == flowevent.KindCompleted:
-			p = position{nextStation[station], "queued", e.Time}
+			p = position{nextStation[station], "queued", e.Time, e}
 		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
-			p = position{station, "blocked", e.Time}
+			p = position{station, "blocked", e.Time, e}
 		case stopKind(e.Kind):
-			p = position{station, "stopped", e.Time}
+			p = position{station, "stopped", e.Time, e}
 		default:
 			continue
 		}
@@ -657,6 +663,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 	switch {
 	case delivered != nil:
 		f.Outcome, f.Category, f.Station, f.Decided = OutcomeDelivered, CategoryDelivered, "merge", ref(*delivered)
+		f.mergedItem = delivered.WorkItem
 	case quarantine != nil:
 		f.Outcome, f.Category, f.Station, f.Cause, f.Decided = OutcomeFailed, CategoryQuarantined, ctx.station(*quarantine), cause(*quarantine), ref(*quarantine)
 		if stop != nil {
@@ -677,7 +684,16 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			f.Trigger = &FactoryCause{Station: ctx.station(*trigger), Cause: cause(*trigger)}
 		}
 	default:
-		f.Outcome, f.Category, f.Decided = OutcomeInProgress, CategoryInProgress, ref(events[len(events)-1])
+		// The newest event of the flow's own (v2) stages: an outer-loop
+		// event never stands for a flow in progress.
+		last := events[len(events)-1]
+		for i := len(events) - 1; i >= 0; i-- {
+			if !outerStage(events[i].Stage) {
+				last = events[i]
+				break
+			}
+		}
+		f.Outcome, f.Category, f.Decided = OutcomeInProgress, CategoryInProgress, ref(last)
 		// The newest running work item, else intake and admission, else the
 		// newest other work item; ties keep the first work item in key
 		// order, so the same history always gives the same station.
@@ -702,14 +718,17 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			}
 		}
 		if p.station == "" {
-			p = position{"admission", "queued", f.Last}
+			p = position{"admission", "queued", f.Last, nil}
 		}
 		if p.state == "stopped" {
 			p.state = "queued"
 		}
 		f.Station, f.State = p.station, p.state
+		if p.state == "blocked" {
+			f.block = p.event
+		}
 		if laneBlock != nil {
-			f.State = "blocked"
+			f.State, f.block = "blocked", laneBlock
 		}
 	}
 	return f
@@ -882,7 +901,15 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 			end(MilestoneBlocked, n, e.Diagnostic, e)
 		case e.Kind == flowevent.KindStarted || e.Kind == flowevent.KindWaiting || e.Kind == flowevent.KindRetried:
 			// The stage runs (again, for a retry or a new pipeline): it and
-			// the stages after it start over.
+			// the stages after it start over. A start at the same instant as
+			// the stage's verdict or stop belongs to that run (same-instant
+			// events are ordered by id) and undoes nothing.
+			if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
+				break
+			}
+			if r.state != "" && r.pos == n && !r.at.Before(e.Time) {
+				break
+			}
 			clear(n)
 			r.state = ""
 		}
@@ -1008,6 +1035,11 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			seen[e.WorkItem], head, born = true, e.WorkItem, e.Time
 		}
 	}
+	if head == "" && f.Outcome == OutcomeDelivered && f.mergedItem != "" {
+		// No start of the delivered work item is retained: its merge names
+		// the lineage head.
+		head = f.mergedItem
+	}
 	var since time.Time
 	if head != "" {
 		for _, e := range cycle {
@@ -1087,6 +1119,8 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 	stopAttempt := 0
 	outerBlocked, outerTop := false, -1
 	blockDiagnostic, blockModule, revision := "", "", ""
+	var blockAt time.Time
+	blockAttempt := 0
 	var modules []FactoryModule
 	var run []*flowevent.Event
 	if outer && len(outerEvents) > 0 {
@@ -1151,7 +1185,10 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			default:
 				low = min(low, pos)
 			}
-			m := FactoryModule{Module: name(r.name), State: r.state, Diagnostic: r.diag}
+			m := FactoryModule{Module: name(r.name), State: r.state}
+			if r.state != "" {
+				m.Diagnostic = r.diag
+			}
 			pos := r.position()
 			switch {
 			case r.state != "":
@@ -1174,6 +1211,7 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			stop, stopCause, stopAt, stopAttempt, stopModule = worst.pos, worst.diag, worst.at, worst.attempt, worst.name
 		case block != nil:
 			outerTop, outerBlocked, blockDiagnostic, blockModule = block.pos, true, block.diag, block.name
+			blockAt, blockAttempt = block.at, block.attempt
 		case low < len(Milestones):
 			outerTop = low
 		}
@@ -1206,7 +1244,9 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			current = n
 		}
 		top = current - 1
-		blockDiagnostic = blockedDiagnostic(cycle)
+		if f.block != nil {
+			blockDiagnostic, blockAt, blockAttempt = f.block.Diagnostic, f.block.Time, f.block.Attempt
+		}
 	case outerTop >= 0:
 		current, blocked = outerTop, outerBlocked
 		top = current - 1
@@ -1284,6 +1324,10 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		if blocked {
 			m.State, m.Diagnostic = MilestoneBlocked, blockDiagnostic
 			m.Module, p.Module = name(blockModule), name(blockModule)
+			if !blockAt.IsZero() {
+				at := blockAt
+				m.At, m.Attempt = &at, blockAttempt
+			}
 		}
 		if current == 6 {
 			m.Sub = sub
@@ -1310,16 +1354,6 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		}
 	}
 	return ms, p, modules
-}
-
-// blockedDiagnostic is the diagnostic of the newest block or quarantine.
-func blockedDiagnostic(events []flowevent.Event) string {
-	for i := len(events) - 1; i >= 0; i-- {
-		if k := events[i].Kind; k == flowevent.KindBlocked || k == flowevent.KindQuarantined {
-			return events[i].Diagnostic
-		}
-	}
-	return ""
 }
 
 // Factory computes the factory document over events (any order), read at
