@@ -43,6 +43,7 @@
       const sub = m.sub === 'external-review' ? t('pg.sub.external-review') : '';
       return t('pg.current', { k, n: p.total, m: milestoneLabel(p.current, t) }) + (sub ? ' · ' + sub : '');
     }
+    if (p.superseded) return t('pg.superseded', { k, n: p.total });
     const reached = (flow.milestones || []).filter((m) => m.state === 'reached');
     const last = reached.length ? reached[reached.length - 1].name : '';
     return t('pg.done', { k, n: p.total, m: last ? milestoneLabel(last, t) : '' });
@@ -73,6 +74,7 @@
     const state = STATES.indexOf(m.state) >= 0 ? m.state : 'pending';
     let text = t('flow.module', { module: m.module || '–', state: t('pg.state.' + state), m: milestoneLabel(m.milestone, t) });
     if (m.diagnostic && (state === 'failed' || state === 'stopped' || state === 'blocked')) text += ': ' + causeLabel(m.diagnostic, t);
+    else if (m.diagnostic === 'superseded') text += ' · ' + t('pg.superseded.module');
     return text;
   }
 

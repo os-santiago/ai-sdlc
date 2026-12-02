@@ -465,44 +465,75 @@ meaning merged).
 
 #### Outer-loop event contract (flow-event v3, for `delivery-controller`)
 
-The console reads outer events by these rules (constants in
-`internal/flowconsole/factory.go`):
+This section is the single source the delivery controller follows. The
+console implements it in `internal/flowconsole/factory.go` (the constants
+`OuterStep*`, `Attribute*` and `Diagnostic*`).
+
+**Fields of every outer event**
 
 | Field | Rule |
 |---|---|
-| `component` | `delivery-controller`; an outer-stage event from any other component is ignored. |
+| `component` | `delivery-controller`. An outer-stage event from any other component is ignored. |
 | `stage` | `build`, `release`, `deploy` or `production-verify` (milestones 8 to 11). |
-| `attributes.module` | The deployed module, for example `rest-villains` or `rest-heroes`. |
-| `attributes.revision` | The merge commit (12 lowercase hex characters). It names the delivery run. |
-| `workItem`, `repository`, `issue` | The delivered flow's lane; the work item is the delivered one, or absent. |
-| step `verdict`, kind `completed` | The module reached the stage's milestone. |
-| step `verdict`, kind `failed` (or `stopped-safely`) | The module stopped at the stage; the cause is the diagnostic (else the `reason` or `status` attribute). |
-| progress steps (`pipeline`, `push`, `patch`, `rollout`, `smoke`, ...) | Progress only. Kind `started`, `waiting` or `retried` after a verdict of the same stage, or after a stop, starts that stage and the ones after it over (a retry or a new pipeline). A progress step never reaches or stops a milestone, even when it failed. |
-| step `rollback` | A rollback of the module's deploy. While it runs (`started`, `progressed`), deployed is `blocked` with diagnostic `rollback`. Once it ended, deployed stops with cause `rolled-back` (kind `completed`, or diagnostic `rolled-back`) or `rollback-uncertain` (diagnostic `rollback-uncertain`, or kind `failed`). In both cases deployed and production-verified are not reached, even after full production. |
-| kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It counts only in the newest run, where it is a stop. |
-| `blocked`, `quarantined` | Blocks the module at the stage, with its diagnostic. |
+| `attributes.revision` | **Required.** The merge commit as exactly 12 lowercase hex characters. It names the delivery run. An event without a valid revision is ignored. |
+| `attributes.module` | **Required**, except on the run-start event. The deployed module as a flow-event name (for example `rest-villains`). An event without a valid module is ignored. |
+| `attempt` | The module's delivery attempt within the revision: 1 for the first, plus 1 for each new pipeline. It is unrelated to the work item's attempt, and it never moves the bar's lineage head or the flow's attempt count. |
+| `workItem`, `repository`, `issue` | The flow's lane. The work item is the delivered one, or absent. A carried run on another flow's lane carries no work item. |
 
-How the console reads them:
+**Events**
 
-- **Window.** Outer events count only at or after the flow's merge instant
-  (its deciding event's time), and only for the lineage head's work item or
-  without a work item.
-- **Runs.** The events are grouped by `revision`, and the revisions are
-  ordered by their first event. Only the newest revision counts, so a
-  superseded older run's late events are neither progress nor a stop.
-- **Modules.** Within that run, each `module` is followed on its own. The
-  flow shows the worst module:
-  - a milestone is reached only once every module reached it (at the
-    latest module's verdict);
+| Event | Meaning |
+|---|---|
+| step `plan`, kind `started`, stage `build` | **Run start**, emitted once per revision before any module event. It carries `revision` and `attributes.modules`: the selected module names, sorted and joined by `:`. A comma cannot be used because attribute values match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`, which also limits the list to 64 characters. It needs no `module`. The console expects exactly these modules: a module that has not emitted yet keeps every outer milestone from being reached. An invalid list names no module, and then the console counts only the modules that have emitted. |
+| step `verdict`, kind `completed` | The module reached the stage's milestone. Only a verdict reaches a milestone. |
+| step `verdict`, kind `failed` or `stopped-safely` | The module stopped at the stage. The cause is the diagnostic, else the `reason` or `status` attribute. Only a verdict stops a milestone. |
+| progress steps: `pipeline`, `push` (build), `patch`, `rollout` (deploy), `smoke` (production-verify) | Progress only. A progress step never reaches, stops or clears a milestone, even when it failed or waits. |
+| **Retry**: kind `retried` at a stage, or step `pipeline` kind `started` at `build` with an `attempt` above all the module's earlier events | Restarts that stage and the stages after it. It clears a stop or block only when it is at or before the stopped stage. No other `started` or `waiting` event clears a stop or a block: a smoke wait, a build cleanup or a rollout during a rollback changes nothing. |
+| step `rollback` (stage `deploy`) | A rollback of the module's deploy. While it runs (`started`, `progressed`, `waiting`), deployed is `blocked` with diagnostic `rollback`. Once ended, it stops at deployed, with cause `rolled-back` for kind `completed` or `stopped-safely` or diagnostic `rolled-back`, or with the event's own diagnostic (`rollback-uncertain`, `recovery-failed`, ...) for kind `failed` or `quarantined` or diagnostic `rollback-uncertain`. Deployed and production-verified are then not reached, even after full production. |
+| kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. |
+| kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. |
+
+**Superseded runs.** When revision B replaces revision A's run, the
+controller emits B's run on every flow lane whose change B includes:
+- on A's lane, without a work item and with `attributes.carries` set to A's
+  revision (informational: the console follows the lane);
+- or only on A's lane.
+
+On a lane whose newest run is superseded and no newer revision has shown
+yet, the outer milestones are all pending. The bar reads *superseded,
+waiting for the carrying run* (`progress.superseded`). Once the carrying
+revision's run shows on the lane, it decides like any newer run.
+
+**Ordering**
+
+- Outer events count only at or after the flow's merge instant (its
+  deciding event's time), and only with the lineage head's work item or
+  none.
+- Events are ordered by time, then event id; outer stages share one stage
+  rank. Revisions are ordered by their first valid event the same way:
+  time, then event id. The newest revision is the run that counts.
+- Same-instant rule: within a module, the controller gives every event a
+  strictly later time than the previous one, and the verdict is the
+  newest event of its stage. Events at the same instant are ordered by
+  their id, which is a hash, so the order is arbitrary. The console only
+  guarantees that a retry at the same instant as its stage's verdict or
+  stop undoes neither.
+
+How the console reads a run:
+
+- **Modules.** Each module of the newest run (the run-start event's list,
+  plus any other module that emitted) is followed on its own, and the flow
+  shows the worst one:
+  - a milestone is reached only once every module reached it, at the latest
+    module's verdict;
   - a failed or stopped module stops the bar at its milestone, for example
     *stopped at Deployed: rollout-failed (rest-villains)*
     (`progress.stoppedAt`, `progress.cause`, `progress.module`);
   - otherwise a blocked module blocks it;
-  - otherwise the bar is at the earliest module's first unreached
-    milestone.
-- **Per-module detail.** `flows[].modules` lists each module's state and
-  milestone, and the per-flow view shows them. `progress.revision` is the
-  run's revision.
+  - otherwise the bar is at the earliest module's first unreached milestone.
+- **Per-module detail.** `flows[].modules` lists each module's state,
+  milestone and active diagnostic, and the per-flow view shows them.
+  `progress.revision` is the run's revision.
 - **No inference.** The run lies after the merge, inside the window, so an
   outer milestone it skipped is never inferred. For example, after a build
   and a deploy start without a release, Released is current and Deployed is

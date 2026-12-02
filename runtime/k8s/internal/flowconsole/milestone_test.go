@@ -364,7 +364,7 @@ func TestProgressOuterLoop(t *testing.T) {
 	if h := flowWith(t, d.events, true); bar(h) != "rrrrrrrrrsp" || h.Progress.StoppedAt != MilestoneDeployed {
 		t.Fatalf("%s %+v", bar(h), h.Progress)
 	}
-	outerEvent(d, time.Minute, StageDeploy, flowevent.KindStarted, "")
+	outerEvent(d, time.Minute, StageDeploy, flowevent.KindRetried, "")
 	if h := flowWith(t, d.events, true); bar(h) != "rrrrrrrrrcp" || h.Progress.Current != MilestoneDeployed {
 		t.Fatalf("%s %+v", bar(h), h.Progress)
 	}
@@ -624,7 +624,7 @@ func TestOuterEventsLeaveTheV2ClassificationUnchanged(t *testing.T) {
 	if bar(f) != "rrrrrrrnnnn" || f.Progress != (FactoryProgress{Reached: 7, Total: 7}) {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
-	outerEvent(b, time.Minute, StageBuild, flowevent.KindStarted, "")
+	outerEvent(b, time.Minute, StageBuild, flowevent.KindRetried, "")
 	if f := flowWith(t, b.events, false); bar(f) != "rrrrrrrnnnn" || f.Progress != (FactoryProgress{Reached: 7, Total: 7}) {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
@@ -688,7 +688,9 @@ func TestProgressOuterLoopFollowsTheNewestRun(t *testing.T) {
 	if f := flowWith(t, d.events, true); bar(f) != "rrrrrrrrrfp" || f.Progress.StoppedAt != MilestoneDeployed {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
-	outerEvent(d, time.Minute, StageBuild, flowevent.KindStarted, "")
+	// A rebuild: a new attempt's pipeline at build.
+	deliveryEvent(d, time.Minute, "rest-heroes", "0123456789ab", StageBuild, OuterStepPipeline, flowevent.KindStarted, "")
+	d.events[len(d.events)-1].Attempt = 2
 	f = flowWith(t, d.events, true)
 	if bar(f) != "rrrrrrrcppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Current: MilestoneBuilt, Revision: "0123456789ab"}) {
 		t.Fatalf("a running rebuild reads stopped: %s %+v", bar(f), f.Progress)
@@ -892,10 +894,13 @@ func TestProgressSupersededRunAfterANewerBuild(t *testing.T) {
 	if bar(f) != "rrrrrrrcppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Current: MilestoneBuilt, Revision: revB}) {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
-	// The newest run superseded with no newer one stops.
-	deliveryEvent(b, time.Second, "rest-heroes", revB, StageBuild, "pipeline", flowevent.KindStoppedSafely, DiagnosticSuperseded)
-	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneBuilt || f.Progress.Cause != DiagnosticSuperseded {
-		t.Fatalf("%+v", f.Progress)
+	// G3: the newest run superseded with no carrying run on the lane yet:
+	// neither a stop nor progress, every outer milestone pending.
+	deliveryEvent(b, time.Second, "rest-heroes", revB, StageBuild, OuterStepVerdict, flowevent.KindStoppedSafely, DiagnosticSuperseded)
+	f = flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrpppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Revision: revB, Superseded: true}) ||
+		moduleOf(t, f, "rest-heroes").Diagnostic != DiagnosticSuperseded {
+		t.Fatalf("%s %+v %+v", bar(f), f.Progress, f.Modules)
 	}
 }
 
@@ -930,10 +935,10 @@ func TestProgressOuterEarliestStopWins(t *testing.T) {
 	if bar(f) != "rrrrrrrfppp" || f.Progress.Module != "rest-villains" || f.Progress.Cause != "image-push-failed" {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
-	// A revision outside the contract's form is not reported.
+	// G4: an event whose revision is outside the contract's form is ignored.
 	c := newFB(t, 148).admitted().stage(1, "execution", C(), "").delivered(1)
 	deliveryEvent(c, time.Second, "rest-heroes", "NOT-A-SHA", StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
-	if g := flowWith(t, c.events, true); g.Progress.Revision != "" || bar(g) != "rrrrrrrrcpp" {
+	if g := flowWith(t, c.events, true); g.Progress.Revision != "" || bar(g) != "rrrrrrrcppp" {
 		t.Fatalf("%s %+v", bar(g), g.Progress)
 	}
 }
@@ -1017,7 +1022,7 @@ func TestProgressReviewFollowUps(t *testing.T) {
 	r := newFB(t, 162).admitted().stage(1, "execution", C(), "").delivered(1)
 	deliver(r, "rest-heroes", revA, 8)
 	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
-	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, "patch", flowevent.KindStarted, "")
+	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, "patch", flowevent.KindRetried, "")
 	if f := flowWith(t, r.events, true); moduleOf(t, f, "rest-heroes").Diagnostic != "" || f.Progress.Current != MilestoneDeployed {
 		t.Fatalf("%+v %+v", f.Modules, f.Progress)
 	}
@@ -1073,5 +1078,167 @@ func TestProgressBlocksAndSameInstantStops(t *testing.T) {
 		add(time.Second, 1, "planning", "work-item", C(), "", "status", "blocked")
 	if f := flowWith(t, pl.events, false); f.State != "blocked" || milestoneOf(t, f, MilestoneGenerating).At == nil || !milestoneOf(t, f, MilestoneGenerating).At.Equal(pl.at) {
 		t.Fatalf("%s %+v", bar(f), f.Milestones[2])
+	}
+}
+
+// planRun emits a revision's run-start event naming its modules.
+func planRun(b *fb, revision, modules string) {
+	deliveryEvent(b, time.Second, "", revision, StageBuild, OuterStepPlan, flowevent.KindStarted, "")
+	e := &b.events[len(b.events)-1]
+	e.Attributes = map[string]string{AttributeRevision: revision, AttributeModules: modules}
+}
+
+// G1: the run-start event names the expected modules; one that has not
+// emitted yet keeps every milestone from being reached.
+func TestProgressExpectedModules(t *testing.T) {
+	b := newFB(t, 170).admitted().stage(1, "execution", C(), "").delivered(1)
+	planRun(b, revA, "rest-heroes:rest-villains")
+	deliver(b, "rest-heroes", revA, 10)
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrcppp" || f.Progress.Current != MilestoneBuilt || len(f.Modules) != 2 {
+		t.Fatalf("one module read as the whole run: %s %+v %+v", bar(f), f.Progress, f.Modules)
+	}
+	if v := moduleOf(t, f, "rest-villains"); v.State != MilestoneCurrent || v.Milestone != MilestoneBuilt {
+		t.Fatalf("%+v", v)
+	}
+	deliver(b, "rest-villains", revA, 10)
+	if f := flowWith(t, b.events, true); f.Progress.Reached != 11 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// An invalid list names no module: the emitted ones count.
+	c := newFB(t, 171).admitted().stage(1, "execution", C(), "").delivered(1)
+	planRun(c, revA, "rest-heroes:Rest_Villains")
+	deliver(c, "rest-heroes", revA, 10)
+	if f := flowWith(t, c.events, true); f.Progress.Reached != 11 || len(f.Modules) != 1 {
+		t.Fatalf("%s %+v %+v", bar(f), f.Progress, f.Modules)
+	}
+	// The run-start event alone: the run is at built.
+	d := newFB(t, 172).admitted().stage(1, "execution", C(), "").delivered(1)
+	planRun(d, revA, "rest-heroes")
+	if f := flowWith(t, d.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.Revision != revA {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// G2: only a retry the contract names clears a stop or block.
+func TestProgressOnlyNamedRetriesClearAStop(t *testing.T) {
+	failedDeploy := func(issue int) *fb {
+		b := newFB(t, issue).admitted().stage(1, "execution", C(), "").delivered(1)
+		deliver(b, "rest-heroes", revA, 8)
+		deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+		return b
+	}
+	stopped := func(b *fb, what string) {
+		t.Helper()
+		if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneDeployed || f.Progress.Cause != "rollout-failed" {
+			t.Fatalf("%s cleared the stop: %s %+v", what, bar(f), f.Progress)
+		}
+	}
+	b := failedDeploy(173)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageProductionVerify, "smoke", flowevent.KindWaiting, "")
+	stopped(b, "a smoke wait")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, "rollout", flowevent.KindStarted, "")
+	stopped(b, "a rollout start")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageProductionVerify, "smoke", flowevent.KindRetried, "")
+	stopped(b, "a retry after the stop's stage")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageBuild, OuterStepPipeline, flowevent.KindStarted, "")
+	stopped(b, "a pipeline start of the same attempt")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, "patch", flowevent.KindRetried, "")
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != "" || f.Progress.Current != MilestoneDeployed {
+		t.Fatalf("a deploy retry did not clear the stop: %s %+v", bar(f), f.Progress)
+	}
+	// A build cleanup wait after a build failure does not clear it.
+	c := newFB(t, 174).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(c, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+	deliveryEvent(c, time.Second, "rest-heroes", revA, StageBuild, "cleanup", flowevent.KindWaiting, "")
+	if f := flowWith(t, c.events, true); f.Progress.StoppedAt != MilestoneBuilt {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// A new attempt's pipeline does.
+	deliveryEvent(c, time.Second, "rest-heroes", revA, StageBuild, OuterStepPipeline, flowevent.KindStarted, "")
+	c.events[len(c.events)-1].Attempt = 2
+	if f := flowWith(t, c.events, true); f.Progress.StoppedAt != "" || f.Progress.Current != MilestoneBuilt || f.Attempts != 1 || f.Progress.Attempt != 0 {
+		t.Fatalf("%s %+v attempts %d", bar(f), f.Progress, f.Attempts)
+	}
+	// A rollout start during a rollback keeps deployed blocked.
+	r := failedDeploy(175)
+	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, OuterStepRollback, flowevent.KindStarted, "")
+	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, "rollout", flowevent.KindStarted, "")
+	if f := flowWith(t, r.events, true); milestoneOf(t, f, MilestoneDeployed).State != MilestoneBlocked {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// A quarantined rollback stops with its own diagnostic.
+	deliveryEvent(r, time.Second, "rest-heroes", revA, StageDeploy, OuterStepRollback, flowevent.KindQuarantined, "recovery-failed")
+	if f := flowWith(t, r.events, true); f.Progress.StoppedAt != MilestoneDeployed || f.Progress.Cause != "recovery-failed" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// G3: a superseded run is followed by the carrying run when it shows on
+// the lane.
+func TestProgressCarryingRunDecides(t *testing.T) {
+	b := newFB(t, 176).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 7)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageRelease, OuterStepVerdict, flowevent.KindStoppedSafely, DiagnosticSuperseded)
+	if f := flowWith(t, b.events, true); !f.Progress.Superseded || bar(f) != "rrrrrrrpppp" || f.Progress.StoppedAt != "" || f.Progress.Current != "" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// The carrying revision's run on this lane (no work item, carries A).
+	planRun(b, revB, "rest-heroes")
+	b.events[len(b.events)-1].WorkItem = ""
+	b.events[len(b.events)-1].Attributes[AttributeCarries] = revA
+	deliver(b, "rest-heroes", revB, 8)
+	if f := flowWith(t, b.events, true); f.Progress.Superseded || bar(f) != "rrrrrrrrrcp" || f.Progress.Revision != revB {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// G4: events without a valid revision or module are ignored (the
+// run-start event needs no module); revisions whose first events share an
+// instant are ordered by event id.
+func TestProgressRevisionRules(t *testing.T) {
+	b := newFB(t, 177).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(b, time.Second, "", revA, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+	deliveryEvent(b, time.Second, "rest-heroes", "", StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+	deliveryEvent(b, time.Second, "Rest Heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+	deliveryEvent(b, time.Second, "rest-heroes", "0123456789abcdef", StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.StoppedAt != "" || f.Progress.Revision != "" || f.Modules != nil {
+		t.Fatalf("an invalid outer event counted: %s %+v", bar(f), f.Progress)
+	}
+	for _, ids := range [][2]string{{"000000000000000000000001", "000000000000000000000002"}, {"000000000000000000000002", "000000000000000000000001"}} {
+		c := newFB(t, 178).admitted().stage(1, "execution", C(), "").delivered(1)
+		deliveryEvent(c, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+		c.events[len(c.events)-1].ID = ids[0]
+		deliveryEvent(c, 0, "rest-heroes", revB, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+		c.events[len(c.events)-1].ID = ids[1]
+		want := revB
+		if ids[0] > ids[1] {
+			want = revA
+		}
+		if f := flowWith(t, c.events, true); f.Progress.Revision != want {
+			t.Fatalf("ids %v: %+v", ids, f.Progress)
+		}
+	}
+}
+
+// G1 and G2 edges: only the exact run-start event names modules, and a
+// pipeline start counts as a retry only at build.
+func TestProgressContractEdges(t *testing.T) {
+	b := newFB(t, 179).admitted().stage(1, "execution", C(), "").delivered(1)
+	for _, ev := range []struct{ stage, kind string }{{StageBuild, flowevent.KindCompleted}, {StageRelease, flowevent.KindStarted}} {
+		deliveryEvent(b, time.Second, "", revA, ev.stage, OuterStepPlan, ev.kind, "")
+		b.events[len(b.events)-1].Attributes = map[string]string{AttributeRevision: revA, AttributeModules: "rest-heroes:rest-villains"}
+	}
+	deliver(b, "rest-heroes", revA, 10)
+	if f := flowWith(t, b.events, true); f.Progress.Reached != 11 || len(f.Modules) != 1 {
+		t.Fatalf("a non-plan event named modules: %s %+v", bar(f), f.Modules)
+	}
+	c := newFB(t, 180).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(c, "rest-heroes", revA, 8)
+	deliveryEvent(c, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+	deliveryEvent(c, time.Second, "rest-heroes", revA, StageDeploy, OuterStepPipeline, flowevent.KindStarted, "")
+	c.events[len(c.events)-1].Attempt = 2
+	if f := flowWith(t, c.events, true); f.Progress.StoppedAt != MilestoneDeployed {
+		t.Fatalf("a pipeline start outside build cleared the stop: %s %+v", bar(f), f.Progress)
 	}
 }

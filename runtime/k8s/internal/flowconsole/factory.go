@@ -536,7 +536,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		if e.Issue > 0 {
 			f.Issue = e.Issue
 		}
-		if e.Attempt > f.Attempts {
+		if e.Attempt > f.Attempts && !outerStage(e.Stage) {
 			f.Attempts = e.Attempt
 		}
 		if label(*e) || outerStage(e.Stage) {
@@ -812,12 +812,16 @@ const ComponentDeliveryController = "delivery-controller"
 // diagnostic superseded ends a run a newer revision replaced.
 const (
 	OuterStepVerdict            = "verdict"
+	OuterStepPlan               = "plan"
+	OuterStepPipeline           = "pipeline"
 	OuterStepRollback           = "rollback"
 	DiagnosticRolledBack        = "rolled-back"
 	DiagnosticRollbackUncertain = "rollback-uncertain"
 	DiagnosticSuperseded        = "superseded"
 	AttributeModule             = "module"
 	AttributeRevision           = "revision"
+	AttributeModules            = "modules"
+	AttributeCarries            = "carries"
 )
 
 // FactoryModule is one module's state in the flow's newest delivery run:
@@ -834,13 +838,15 @@ type FactoryModule struct {
 
 // moduleRun is one module's progress through the outer stages of a run.
 type moduleRun struct {
-	name    string
-	reached map[int]*flowevent.Event
-	state   string // "", or blocked, failed or stopped at pos
-	pos     int
-	diag    string
-	at      time.Time
-	attempt int
+	name       string
+	reached    map[int]*flowevent.Event
+	state      string // "", or blocked, failed or stopped at pos
+	pos        int
+	diag       string
+	at         time.Time
+	attempt    int
+	newest     int  // the highest attempt of the module's events so far
+	superseded bool // a newer revision replaced the run
 }
 
 // position is where the module is: its block or stop, else its first
@@ -876,18 +882,25 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 		switch {
 		case e.Step == OuterStepRollback:
 			// A rollback undoes the deploy: deployed (and anything after it)
-			// is not reached; an ended rollback stops there, a running one
-			// blocks it.
+			// is not reached. A running rollback blocks it; an ended one
+			// stops there: rolled-back, or its own diagnostic (for example
+			// rollback-uncertain or recovery-failed) when it failed or was
+			// quarantined.
 			switch {
-			case e.Diagnostic == DiagnosticRollbackUncertain || e.Kind == flowevent.KindFailed:
-				end(MilestoneStopped, deploy, DiagnosticRollbackUncertain, e)
+			case e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindQuarantined || e.Diagnostic == DiagnosticRollbackUncertain:
+				diag := DiagnosticRollbackUncertain
+				if e.Diagnostic != "" && flowevent.IsName(e.Diagnostic) {
+					diag = e.Diagnostic
+				}
+				end(MilestoneStopped, deploy, diag, e)
 			case e.Diagnostic == DiagnosticRolledBack || e.Kind == flowevent.KindCompleted || e.Kind == flowevent.KindStoppedSafely:
 				end(MilestoneStopped, deploy, DiagnosticRolledBack, e)
 			default:
 				end(MilestoneBlocked, deploy, OuterStepRollback, e)
 			}
 		case e.Kind == flowevent.KindStoppedSafely && e.Diagnostic == DiagnosticSuperseded:
-			end(MilestoneStopped, n, DiagnosticSuperseded, e)
+			// Neither a stop nor progress: the carrying run decides.
+			r.superseded = true
 		case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
 			clear(n)
 			r.reached[n], r.state = e, ""
@@ -899,25 +912,60 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 			end(state, n, cause(*e), e)
 		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
 			end(MilestoneBlocked, n, e.Diagnostic, e)
-		case e.Kind == flowevent.KindStarted || e.Kind == flowevent.KindWaiting || e.Kind == flowevent.KindRetried:
-			// The stage runs (again, for a retry or a new pipeline): it and
-			// the stages after it start over. A start at the same instant as
-			// the stage's verdict or stop belongs to that run (same-instant
-			// events are ordered by id) and undoes nothing.
+		case retry(e, r.newest):
+			// A retry the contract names (kind retried, or a new attempt's
+			// pipeline at build) restarts its stage and the stages after
+			// it, and clears a stop or block at or after that stage. A retry
+			// at the same instant as the stage's verdict or stop belongs to
+			// that run and undoes nothing. No other start or wait (a smoke
+			// wait, a cleanup, a rollout during a rollback) clears anything.
 			if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
 				break
 			}
-			if r.state != "" && r.pos == n && !r.at.Before(e.Time) {
+			if r.state != "" && (n > r.pos || !r.at.Before(e.Time)) {
 				break
 			}
 			clear(n)
 			r.state = ""
 		}
+		r.newest = max(r.newest, e.Attempt)
 	}
 	return r
 }
 
-var revisionPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+// retry reports a retry the contract names: kind retried at any stage, or
+// a pipeline started at build for an attempt newer than every earlier
+// event of the module.
+func retry(e *flowevent.Event, newest int) bool {
+	return e.Kind == flowevent.KindRetried ||
+		(e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted && e.Attempt > newest)
+}
+
+// revisionPattern is the outer events' revision: the 12-hex merge commit.
+var revisionPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// planEvent reports the run-start event of a revision: stage build, step
+// plan, kind started, with the expected modules.
+func planEvent(e *flowevent.Event) bool {
+	return e.Stage == StageBuild && e.Step == OuterStepPlan && e.Kind == flowevent.KindStarted
+}
+
+// plannedModules reads a run-start event's modules attribute: module names
+// joined by ':' (the attribute value pattern admits no comma), each a valid
+// name. An invalid list names no module.
+func plannedModules(e *flowevent.Event) []string {
+	raw := e.Attributes[AttributeModules]
+	if raw == "" {
+		return nil
+	}
+	list := strings.Split(raw, ":")
+	for _, m := range list {
+		if !flowevent.IsName(m) {
+			return nil
+		}
+	}
+	return list
+}
 
 // stageMilestone is the milestone index a stage's work reaches or stops at.
 var stageMilestone = map[string]int{
@@ -975,6 +1023,10 @@ type FactoryProgress struct {
 	// that stopped or blocks the outer loop (outer loop only).
 	Revision string `json:"revision,omitempty"`
 	Module   string `json:"module,omitempty"`
+	// Superseded says the newest delivery run was superseded and the
+	// carrying run has not shown on this flow yet: the outer milestones
+	// are pending.
+	Superseded bool `json:"superseded,omitempty"`
 }
 
 func verdictCompleted(e flowevent.Event, stage string) bool {
@@ -1042,8 +1094,10 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 	}
 	var since time.Time
 	if head != "" {
+		// The outer loop's attempt is the delivery run's, not the work
+		// item's: it never moves the head.
 		for _, e := range cycle {
-			if e.WorkItem == head && e.Attempt > headAttempt {
+			if e.WorkItem == head && e.Attempt > headAttempt && !outerStage(e.Stage) {
 				headAttempt = e.Attempt
 			}
 		}
@@ -1123,38 +1177,66 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 	blockAttempt := 0
 	var modules []FactoryModule
 	var run []*flowevent.Event
+	supersededRun := false
 	if outer && len(outerEvents) > 0 {
-		first := map[string]time.Time{}
+		// Valid events only: a revision always, and a module except on the
+		// run-start event. Revisions are ordered by their first event
+		// (time, then event id: the lane's order), the newest decides.
+		var valid []*flowevent.Event
 		for _, e := range outerEvents {
-			r := e.Attributes[AttributeRevision]
-			if _, ok := first[r]; !ok {
-				first[r] = e.Time
+			if revisionPattern.MatchString(e.Attributes[AttributeRevision]) && (planEvent(e) || flowevent.IsName(e.Attributes[AttributeModule])) {
+				valid = append(valid, e)
 			}
-			if t := first[r]; t.After(first[revision]) || (t.Equal(first[revision]) && r > revision) {
-				revision = r
+		}
+		var newest *flowevent.Event
+		seenRevision := map[string]bool{}
+		for _, e := range valid {
+			if r := e.Attributes[AttributeRevision]; !seenRevision[r] {
+				seenRevision[r] = true
+				if newest == nil || e.Time.After(newest.Time) || (e.Time.Equal(newest.Time) && e.ID > newest.ID) {
+					newest = e
+				}
 			}
+		}
+		if newest != nil {
+			revision = newest.Attributes[AttributeRevision]
 		}
 		byModule := map[string][]*flowevent.Event{}
 		var names []string
-		for _, e := range outerEvents {
+		var planned []string
+		for _, e := range valid {
 			if e.Attributes[AttributeRevision] != revision {
 				continue
 			}
 			run = append(run, e)
+			if planEvent(e) {
+				planned = plannedModules(e)
+				continue
+			}
 			m := e.Attributes[AttributeModule]
 			if byModule[m] == nil {
 				names = append(names, m)
 			}
 			byModule[m] = append(byModule[m], e)
 		}
+		// The run-start event names the modules the run expects: one that
+		// has not emitted yet keeps every milestone from being reached.
+		for _, m := range planned {
+			if byModule[m] == nil {
+				byModule[m] = []*flowevent.Event{}
+				names = append(names, m)
+			}
+		}
 		sort.Strings(names)
 		runs := make([]*moduleRun, 0, len(names))
 		for _, m := range names {
-			runs = append(runs, runModule(m, byModule[m]))
+			r := runModule(m, byModule[m])
+			runs = append(runs, r)
+			supersededRun = supersededRun || r.superseded
 		}
 		// A milestone is reached once every module reached it, at the
-		// latest module's verdict.
-		for n := InnerMilestones; n < len(Milestones); n++ {
+		// latest module's verdict; a superseded run reaches none.
+		for n := InnerMilestones; n < len(Milestones) && !supersededRun; n++ {
 			var at *flowevent.Event
 			for _, r := range runs {
 				e := r.reached[n]
@@ -1191,6 +1273,8 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			}
 			pos := r.position()
 			switch {
+			case supersededRun:
+				m.State, m.Diagnostic, m.At, pos = MilestonePending, DiagnosticSuperseded, nil, InnerMilestones
 			case r.state != "":
 				at := r.at
 				m.At = &at
@@ -1203,6 +1287,8 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			modules = append(modules, m)
 		}
 		switch {
+		case supersededRun:
+			// Pending until the carrying run (a newer revision) shows.
 		case worst != nil:
 			stopKindOf = flowevent.KindStoppedSafely
 			if worst.state == MilestoneFailed {
@@ -1247,6 +1333,8 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		if f.block != nil {
 			blockDiagnostic, blockAt, blockAttempt = f.block.Diagnostic, f.block.Time, f.block.Attempt
 		}
+	case supersededRun:
+		current = -1
 	case outerTop >= 0:
 		current, blocked = outerTop, outerBlocked
 		top = current - 1
@@ -1307,9 +1395,7 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		current = started
 	}
 	p := FactoryProgress{Total: total}
-	if revisionPattern.MatchString(revision) {
-		p.Revision = revision
-	}
+	p.Revision, p.Superseded = revision, supersededRun
 	if stop >= 0 {
 		m := &ms[stop]
 		m.State, m.At, m.Attempt, m.Diagnostic, m.Inferred = MilestoneStopped, &stopAt, stopAttempt, stopCause, false
