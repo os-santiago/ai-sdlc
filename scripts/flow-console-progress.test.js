@@ -144,3 +144,20 @@ test('an outer stop or block names its module, and each module has a line', () =
   assert.strictEqual(progress.moduleLine({ module: 'rest-villains', state: 'failed', milestone: 'deployed', diagnostic: 'rollout-failed' }, t), 'rest-villains: failed · Deployed: rollout-failed');
   assert.strictEqual(progress.moduleLine({ module: 'rest-heroes', state: 'reached', milestone: 'production-verified' }, translator('es')), 'rest-heroes: alcanzado · Verificado en producción');
 });
+
+test('a superseded run reads as waiting for the carrying run, never stopped', () => {
+  const t = translator('en');
+  const f = flow('rrrrrrrpppp', { reached: 7, total: 11, superseded: true });
+  assert.strictEqual(progress.summary(f, t), '7 of 11 · superseded, waiting for the carrying run');
+  assert.doesNotMatch(progress.summary(f, t), /stopped/);
+  assert.strictEqual(progress.summary(f, translator('es')), '7 de 11 · reemplazada, esperando la ejecución que la incluye');
+  assert.strictEqual(progress.moduleLine({ module: 'rest-heroes', state: 'pending', milestone: 'built', diagnostic: 'superseded' }, t),
+    'rest-heroes: pending · Built · superseded, waiting for the carrying run');
+});
+
+test('a run without a module plan reads module plan unknown', () => {
+  const f = flow('rrrrrrrbppp', { reached: 7, total: 11, current: 'built', planUnknown: true }, { built: { diagnostic: 'module-plan-unknown' } });
+  assert.strictEqual(progress.summary(f, translator('en')), '7 of 11 · module plan unknown');
+  assert.strictEqual(progress.summary(f, translator('es')), '7 de 11 · plan de módulos desconocido');
+  assert.strictEqual(progress.describe(f.milestones[7], translator('en'), (x) => x), 'Built · blocked: module plan unknown');
+});

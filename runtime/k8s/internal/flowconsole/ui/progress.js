@@ -23,6 +23,7 @@
   // except the two that say the events named none.
   function causeLabel(cause, t) {
     if (cause === 'reason-not-recorded') return t('fx.cause.not-recorded');
+    if (cause === 'module-plan-unknown') return t('pg.planunknown.cause');
     if (cause === 'unknown' || !cause) return t('fx.cause.unknown');
     return cause;
   }
@@ -37,12 +38,14 @@
     const module = p.module ? ' (' + p.module + ')' : '';
     if (p.stoppedAt) return t('pg.stopped', { m: milestoneLabel(p.stoppedAt, t), cause: causeLabel(p.cause, t) }) + module;
     const k = p.reached || 0;
+    if (p.planUnknown && p.current) return t('pg.planunknown', { k, n: p.total });
     if (p.current) {
       const m = find(flow, p.current) || {};
       if (m.state === 'blocked') return t('pg.blocked', { k, n: p.total, m: milestoneLabel(p.current, t), why: m.diagnostic || t('pg.blocked.why') }) + module;
       const sub = m.sub === 'external-review' ? t('pg.sub.external-review') : '';
       return t('pg.current', { k, n: p.total, m: milestoneLabel(p.current, t) }) + (sub ? ' · ' + sub : '');
     }
+    if (p.superseded) return t('pg.superseded', { k, n: p.total });
     const reached = (flow.milestones || []).filter((m) => m.state === 'reached');
     const last = reached.length ? reached[reached.length - 1].name : '';
     return t('pg.done', { k, n: p.total, m: last ? milestoneLabel(last, t) : '' });
@@ -73,6 +76,7 @@
     const state = STATES.indexOf(m.state) >= 0 ? m.state : 'pending';
     let text = t('flow.module', { module: m.module || '–', state: t('pg.state.' + state), m: milestoneLabel(m.milestone, t) });
     if (m.diagnostic && (state === 'failed' || state === 'stopped' || state === 'blocked')) text += ': ' + causeLabel(m.diagnostic, t);
+    else if (m.diagnostic === 'superseded') text += ' · ' + t('pg.superseded.module');
     return text;
   }
 
