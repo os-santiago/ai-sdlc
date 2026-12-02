@@ -111,7 +111,7 @@ skipped, dependencies only from the read-only cache), then
 **`oci-image-append`** refuses a build whose summary has a Maven exit code
 other than 0 or whose `target/quarkus-app` holds anything but regular files and
 directories, tars `lib/`, `*.jar`, `app/` and `quarkus/` under `/deployments`
-(owner and group 185, normalized modes, mtime 0, sorted, so the same output
+(owner and group 185, normalized modes without setuid, setgid or sticky bits, mtime 0, sorted, so the same output
 gives the same layer) with the catalog's pinned Maven image (GNU tar; BusyBox
 tar cannot set owners), and appends it with pinned `crane mutate --append` onto
 the runtime base pinned by digest, labelled

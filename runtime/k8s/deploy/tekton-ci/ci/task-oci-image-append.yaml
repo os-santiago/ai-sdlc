@@ -8,7 +8,8 @@
 # once on the host and pinned by digest; this task only adds
 # /deployments/{lib,*.jar,app,quarkus}, owned by 185 as Dockerfile.jvm's
 # COPY --chown=185 sets them, with a reproducible tar (sorted names, fixed
-# mtime, normalized modes), so the same build output yields the same layer.
+# mtime, normalized modes without setuid, setgid or sticky bits), so the
+# same build output yields the same layer.
 #
 # The workspace was written by candidate code (Maven plugins). This task runs
 # none of it: the layer step only reads regular files and directories and
@@ -156,7 +157,7 @@ spec:
           jars+=("$name")
         done
         tar --create --file /work/layer.tar --format=gnu --sort=name --mtime=@0 \
-          --owner=185 --group=185 --numeric-owner --mode='u+rwX,go+rX,go-w' \
+          --owner=185 --group=185 --numeric-owner --mode='u+rwX,go+rX,go-w,a-st' \
           --transform='s,^,deployments/,' -C "$app" lib "${jars[@]}" app quarkus
         echo "Layer for $MODULE: $(wc -c < /work/layer.tar) bytes, $(tar -tf /work/layer.tar | wc -l) entries"
     - name: push

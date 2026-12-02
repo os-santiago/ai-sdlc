@@ -102,11 +102,12 @@ spec:
       message: only cluster administrators and the delivery controller may run maven-image, which pushes to the delivery registry
     - expression: >-
         !(object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-image']) ||
-        (has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.exists(s,
+        (has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.filter(s, s.pipelineTaskName == 'build-test').size() == 1 &&
+         object.spec.taskRunSpecs.exists(s,
           s.pipelineTaskName == 'build-test' && has(s.podTemplate) && has(s.podTemplate.runtimeClassName) &&
           s.podTemplate.runtimeClassName == 'ai-sdlc-offline' && has(s.podTemplate.priorityClassName) &&
           s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate'))
-      message: maven-build-test and maven-image run candidate code (build-test) only under the ai-sdlc-offline sandbox and the candidate pod quota
+      message: maven-build-test and maven-image run candidate code (build-test) only under the ai-sdlc-offline sandbox and the candidate pod quota, with exactly one build-test override
     - expression: >-
         !has(object.spec.workspaces) || object.spec.workspaces.all(w,
           (w.name == 'source' && w.all(k, k in ['name', 'volumeClaimTemplate']) && has(w.volumeClaimTemplate.spec) &&

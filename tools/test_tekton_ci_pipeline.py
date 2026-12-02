@@ -934,6 +934,26 @@ class ImageTaskTests(unittest.TestCase):
             app.joinpath('lib/main/a.jar').chmod(0o600)
             self.assertEqual(self.layer(directory).returncode, 0)
             self.assertEqual(Path(directory, 'work/layer.tar').read_bytes(), first)
+        # Entries are sorted by name whatever order the build wrote them in,
+        # and setuid, setgid and sticky bits never reach the image.
+        names = ['%02d.jar' % n for n in range(24)]
+        orders = (names, list(reversed(names)), names[1::2] + names[0::2])
+        layers = []
+        for order in orders:
+            with tempfile.TemporaryDirectory() as directory:
+                app = self.app(directory)
+                for name in order:
+                    app.joinpath('lib/main', name).write_text(name)
+                app.joinpath('lib/main/00.jar').chmod(0o4755)
+                app.joinpath('lib/main').chmod(0o3775)
+                self.assertEqual(self.layer(directory).returncode, 0)
+                with tarfile.open(Path(directory, 'work/layer.tar')) as archive:
+                    members = archive.getmembers()
+                listed = [m.name.rsplit('/', 1)[1] for m in members if m.name.startswith('deployments/lib/main/')]
+                self.assertEqual(listed, sorted(listed), order[:3])
+                self.assertFalse([m.name for m in members if m.mode & 0o7000], 'special mode bits are cleared')
+                layers.append(Path(directory, 'work/layer.tar').read_bytes())
+        self.assertEqual(len(set(layers)), 1, 'the creation order does not change the layer')
 
     def push(self, directory, mutate_out=None, served=None, config=None):
         """Run the push step with a stub crane that logs its arguments."""

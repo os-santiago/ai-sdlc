@@ -109,7 +109,8 @@ def production_kubectl(s, rest):
     elif rest[:2] == ['get', 'secret']:
         key = option('-n') + '/' + rest[2]
         if key in s.get('secrets', {}):
-            print(rest[2] + '   Opaque   1   1m')
+            # The table view, with the credential revision label column (-L).
+            print(rest[2] + '   Opaque   1   1m   ' + s.get('secretLabels', {}).get(key, ''))
     elif rest[:2] == ['get', 'deployment']:
         print(s.get('deployments', {}).get(rest[2], ''), end='')
     elif rest[:1] == ['diff']:
@@ -126,6 +127,8 @@ def production_kubectl(s, rest):
                 if rest[:1] == ['create'] and meta['namespace'] + '/' + meta['name'] in s.get('secrets', {}):
                     sys.exit(1)
                 s.setdefault('secrets', {})[meta['namespace'] + '/' + meta['name']] = sorted(item.get('stringData', {}))
+                s.setdefault('secretLabels', {})[meta['namespace'] + '/' + meta['name']] = \
+                    meta.get('labels', {}).get('ai-sdlc.io/credential-revision', '')
         save(s)
     elif rest[:2] == ['rollout', 'status']:
         pass

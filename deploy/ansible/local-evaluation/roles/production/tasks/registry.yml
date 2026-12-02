@@ -28,9 +28,12 @@
     ai_sdlc_production_secret_namespace: "{{ ai_sdlc_production_registry_namespace }}"
     ai_sdlc_production_secret_name: registry-htpasswd
 
-# bcrypt with a fresh salt: written only when absent or after a new credential.
+# Both credential Secrets carry the credential's revision as a label, so a
+# run interrupted between the two writes (or a rotated credential) rewrites
+# whichever one differs, and the registry and CI never stay out of step.
+# bcrypt uses a fresh salt, so the htpasswd Secret is written only then.
 - name: Write the registry htpasswd Secret
-  when: not ai_sdlc_production_secret_exists or ai_sdlc_production_credential_new
+  when: ai_sdlc_production_secret_revision != ai_sdlc_production_credential_revision
   block:
     - name: Hash the push password
       ansible.builtin.command:
@@ -47,7 +50,8 @@
         stdin: >-
           {{ {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
               'metadata': {'name': 'registry-htpasswd', 'namespace': ai_sdlc_production_registry_namespace,
-                           'labels': {'app.kubernetes.io/part-of': 'ai-sdlc'}},
+                           'labels': {'app.kubernetes.io/part-of': 'ai-sdlc',
+                                      'ai-sdlc.io/credential-revision': ai_sdlc_production_credential_revision}},
               'stringData': {'htpasswd': ai_sdlc_production_htpasswd.stdout | trim + '\n'}} | to_json }}
       changed_when: true
       no_log: true
@@ -66,13 +70,14 @@
     stdin: >-
       {{ {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'kubernetes.io/dockerconfigjson',
           'metadata': {'name': 'ai-sdlc-registry-push', 'namespace': 'ai-sdlc-ci',
-                       'labels': {'app.kubernetes.io/part-of': 'ai-sdlc'}},
+                       'labels': {'app.kubernetes.io/part-of': 'ai-sdlc',
+                                  'ai-sdlc.io/credential-revision': ai_sdlc_production_credential_revision}},
           'stringData': {'.dockerconfigjson': {'auths': {ai_sdlc_production_registry_address: {
               'auth': (ai_sdlc_production_credential.user + ':' + ai_sdlc_production_credential.password) | b64encode}}} | to_json}}
          | to_json }}
   changed_when: true
   no_log: true
-  when: not ai_sdlc_production_secret_exists or ai_sdlc_production_credential_new
+  when: ai_sdlc_production_secret_revision != ai_sdlc_production_credential_revision
 
 - name: Read the node address the registry admits
   ansible.builtin.set_fact:
