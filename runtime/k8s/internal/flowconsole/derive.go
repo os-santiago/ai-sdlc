@@ -21,6 +21,11 @@ type DeriveOptions struct {
 	// StaleWait marks a queued stage as stale once it waited this long
 	// without a claim. Zero uses DefaultStaleWait.
 	StaleWait time.Duration
+	// OuterLoop makes the factory's progress bars count the delivery
+	// milestones after merged (built, released, deployed,
+	// production-verified); without it they are not-configured. It changes
+	// no derived event.
+	OuterLoop bool
 }
 
 // DefaultStaleWait is the default stale-wait threshold.

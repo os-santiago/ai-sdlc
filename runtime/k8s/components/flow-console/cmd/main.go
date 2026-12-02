@@ -55,6 +55,8 @@ func run() error {
 	limit := flag.Int("limit", 5000, "rows per journal table per poll")
 	capacity := flag.Int("capacity", 50000, "retained events")
 	replay := flag.Int("replay", 5000, "events replayed to a new browser before live updates")
+	outer := flag.Bool("outer-loop", os.Getenv("AI_SDLC_FLOW_CONSOLE_OUTER_LOOP") == "true", "count the delivery milestones after merged (built, released, deployed, production-verified) in the progress bars")
+	production := flag.String("production-url", os.Getenv("AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL"), "production address linked from the flow view (absolute http or https URL); empty shows none")
 	synthetic := flag.Int("fixture-synthetic", 0, "instead of a fixture file, generate this many synthetic work items over the last day (UI load testing)")
 	flag.Parse()
 	if v := os.Getenv("AI_SDLC_FLOW_CONSOLE_LIMIT"); v != "" {
@@ -66,6 +68,9 @@ func run() error {
 	}
 	if *poll < time.Second || *poll > time.Minute || *window < time.Minute || *window > 7*24*time.Hour || *stale < time.Minute || *limit < 1 || *limit > 20000 || *capacity < 100 || *capacity > 1000000 || *replay < 1 || *replay > 50000 {
 		return errors.New("flow console limits out of range")
+	}
+	if *production != "" && !flowconsole.ValidProductionURL(*production) {
+		return errors.New("invalid production URL: use an absolute http or https URL without credentials")
 	}
 	databaseURL := os.Getenv("DATABASE_URL")
 	if *synthetic < 0 || *synthetic > 5000 {
@@ -140,7 +145,7 @@ func run() error {
 	}
 	server := &http.Server{
 		Addr:              *listen,
-		Handler:           (&flowconsole.Server{Hub: hub, Ready: ready.Load, Replay: *replay, StaleWait: *stale}).Handler(),
+		Handler:           (&flowconsole.Server{Hub: hub, Ready: ready.Load, Replay: *replay, StaleWait: *stale, OuterLoop: *outer, ProductionURL: *production}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,

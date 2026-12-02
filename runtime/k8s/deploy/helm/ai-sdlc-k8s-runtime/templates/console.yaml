@@ -64,6 +64,12 @@ spec:
             - {name: AI_SDLC_FLOW_CONSOLE_POLL, value: {{ printf "%ds" (int .Values.console.pollSeconds) | quote }}}
             - {name: AI_SDLC_FLOW_CONSOLE_WINDOW, value: {{ printf "%dh" (int .Values.console.windowHours) | quote }}}
             - {name: AI_SDLC_FLOW_CONSOLE_STALE_WAIT, value: {{ printf "%dm" (int .Values.console.staleWaitMinutes) | quote }}}
+            {{- if .Values.console.outerLoop }}
+            - {name: AI_SDLC_FLOW_CONSOLE_OUTER_LOOP, value: "true"}
+            {{- end }}
+            {{- with .Values.console.productionUrl }}
+            - {name: AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL, value: {{ . | quote }}}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: {{ .Values.console.databaseSecret }}, key: uri}

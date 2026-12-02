@@ -108,10 +108,82 @@ func TestUIFactoryViewKnowsEveryStation(t *testing.T) {
 	if !strings.Contains(page, `<script src="factory.js"></script>`) || !strings.Contains(page, `data-view="factory"`) || !strings.Contains(js, "'api/factory'") {
 		t.Fatal("factory view not wired")
 	}
-	if strings.Count(page, "<script") != 4 || regexp.MustCompile(`\son[a-z]+=`).MatchString(page) {
+	if strings.Count(page, "<script") != 5 || regexp.MustCompile(`\son[a-z]+=`).MatchString(page) {
 		t.Fatal("inline script or handler in index.html")
 	}
 	if strings.Contains(js, "innerHTML") || strings.Contains(js, "insertAdjacentHTML") || strings.Contains(js, "eval(") {
 		t.Fatal("factory.js inserts HTML")
+	}
+}
+
+// The progress bars and the per-flow view know every milestone and state of
+// the server, name each in both languages, are wired into the timeline, the
+// factory rows and the #/flow/ route, and stay CSP-safe: same-origin script
+// files only, no HTML insertion and no time-based percentage.
+func TestUIProgressKnowsEveryMilestone(t *testing.T) {
+	read := func(name string) string {
+		raw, err := uiFS.ReadFile("ui/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js, app, factory, i18n, page := read("progress.js"), read("app.js"), read("factory.js"), read("i18n.js"), read("index.html")
+	list := func(name string) []string {
+		m := regexp.MustCompile(`const ` + name + ` = \[([^\]]*)\]`).FindStringSubmatch(js)
+		if m == nil {
+			t.Fatal("no", name, "in progress.js")
+		}
+		var out []string
+		for _, s := range strings.Split(m[1], ",") {
+			out = append(out, strings.Trim(strings.TrimSpace(s), "'"))
+		}
+		return out
+	}
+	if !slices.Equal(list("MILESTONES"), Milestones) {
+		t.Fatal("progress.js milestones differ from the server", list("MILESTONES"))
+	}
+	states := []string{MilestoneReached, MilestoneCurrent, MilestoneBlocked, MilestoneFailed, MilestoneStopped, MilestonePending, MilestoneNotConfigured}
+	if !slices.Equal(list("STATES"), states) {
+		t.Fatal("progress.js states differ from the server", list("STATES"))
+	}
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		for _, m := range Milestones {
+			if !strings.Contains(table, "'pg.m."+m+"':") {
+				t.Error("milestone without a name", m)
+			}
+		}
+		for _, s := range states {
+			if !strings.Contains(table, "'pg.state."+s+"':") {
+				t.Error("state without a name", s)
+			}
+		}
+		for _, key := range []string{"pg.current", "pg.stopped", "pg.blocked", "pg.done", "pg.repair", "pg.attempt", "flow.issue", "flow.pulls", "flow.production"} {
+			if !strings.Contains(table, "'"+key+"':") {
+				t.Error("missing string", key)
+			}
+		}
+	}
+	if !strings.Contains(page, `<script src="progress.js"></script>`) || strings.Index(page, `<script src="progress.js">`) > strings.Index(page, `<script src="app.js">`) ||
+		!strings.Contains(page, `id="flowview"`) || !strings.Contains(page, `id="fv-stepper"`) {
+		t.Fatal("progress not wired into index.html")
+	}
+	if !strings.Contains(app, "PROGRESS.bar(row") || !strings.Contains(app, "'hashchange'") || !strings.Contains(app, "'api/factory?lane='") ||
+		!strings.Contains(app, "refreshProgress()") || !strings.Contains(factory, "P.bar(bar") {
+		t.Fatal("progress bars or the flow route not wired")
+	}
+	for name, src := range map[string]string{"progress.js": js, "app.js": app, "factory.js": factory} {
+		if strings.Contains(src, "innerHTML") || strings.Contains(src, "insertAdjacentHTML") || strings.Contains(src, "eval(") || strings.Contains(src, "document.write") {
+			t.Fatal(name, "inserts HTML")
+		}
+	}
+	// The page accepts a production URL only in the console's grammar.
+	if !strings.Contains(js, "const PRODUCTION = /"+strings.ReplaceAll(ProductionURLPattern, "/", `\/`)+"/;") {
+		t.Fatal("progress.js production URL grammar differs from the console's")
+	}
+	// "k of N", never a percentage of elapsed time.
+	if strings.Contains(js, "%") && regexp.MustCompile(`\* ?100|'%'`).MatchString(js) {
+		t.Fatal("progress.js computes a percentage")
 	}
 }

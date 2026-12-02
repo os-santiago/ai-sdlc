@@ -16,6 +16,11 @@
 // a glyph and a text label, bars draw model calls as ticks along the bottom
 // edge and Tekton tool runs as ticks along the top edge, and the work strip
 // above the filters totals both, overall and per work item.
+//
+// Progress: every lane label carries its flow's progress bar (progress.js)
+// from /api/factory, refetched (batched) after each live message, and
+// #/flow/<owner>/<repo>/<n> opens the per-flow view with its large stepper
+// from /api/factory?lane=.
 (function () {
   'use strict';
 
@@ -133,6 +138,7 @@
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
   function fmtUTC(t) { return new Date(t).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC'); }
+  function fmtStamp(iso) { const v = Date.parse(iso); return fmtDate(v) + ' ' + fmtClock(v, true); }
   const tzOffset = (() => {
     const m = -new Date().getTimezoneOffset(), sign = m >= 0 ? '+' : '−', a = Math.abs(m);
     return 'UTC' + sign + pad(Math.floor(a / 60)) + ':' + pad(a % 60);
@@ -1041,6 +1047,8 @@
       const summary = laneSummary(lane, now);
       const line = html('div', 'label-sub ' + summary.cls, summary.text, row);
       line.title = summary.text;
+      const flow = progress.flows.get(lane.key);
+      if (flow && flow.milestones) PROGRESS.bar(row, flow, t, fmtStamp);
       row.setAttribute('aria-label', t('lane.aria', { who: lane.issue ? t('lane.issue', { n: lane.issue }) : t('lane.workitem'), chip: chipText, summary: summary.text }));
     });
 
@@ -1205,6 +1213,21 @@
     const add = (k, v) => { html('dt', null, k, meta); html('dd', null, v, meta); };
     if (lane.repository) add(t('panel.repo'), lane.repository);
     add(t('panel.status'), t('status.' + lane.status));
+    // The flow view link does not need this flow in the factory read (a lane
+    // past its 1,000 flows still has its own ?lane= read).
+    const flow = progress.flows.get(lane.key), route = PROGRESS.laneRoute(lane.key);
+    if ((flow && flow.progress) || route) {
+      html('dt', null, t('fx.d.progress'), meta);
+      const dd = html('dd', 'panel-progress', null, meta);
+      if (flow && flow.progress) {
+        PROGRESS.bar(dd, flow, t, fmtStamp);
+        html('span', null, PROGRESS.summary(flow, t), dd);
+      }
+      if (route) {
+        const a = html('a', 'flow-open', t('flow.open'), dd);
+        a.href = route;
+      }
+    }
     add(t('panel.now'), laneSummary(lane, Date.now()).text);
     add(t('panel.attempts'), String(Math.max(lane.attempts, 1)));
     if (lane.delivery !== null) add(t('panel.ttd'), fmtDuration(lane.delivery));
@@ -1484,6 +1507,127 @@
     requestAnimationFrame(() => { pending = false; render(); });
   }
 
+  // ---------- progress and the per-flow view (progress.js) ----------
+  const PROGRESS = window.FLOW_PROGRESS;
+  const FACTORY_VERSION = 'ai-sdlc.flow-factory/v1';
+  // flows: lane -> FactoryFlow of the last /api/factory read. The read is
+  // batched: live messages within PROGRESS_DELAY share one refetch.
+  const progress = { flows: new Map(), timer: null, pending: false, again: false, applied: 0 };
+  const PROGRESS_DELAY = 1500;
+  let route = null, flowDoc = null, flowState = 'loading', flowRead = 0;
+  function getJSON(url) {
+    return fetch(url, { cache: 'no-store' }).then((r) => {
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error('status ' + r.status);
+      return r.json();
+    });
+  }
+  function refreshProgress() {
+    if (progress.timer) return;
+    progress.timer = setTimeout(() => { progress.timer = null; route ? loadFlow() : loadProgress(); }, PROGRESS_DELAY);
+  }
+  function loadProgress() {
+    if (progress.pending) { progress.again = true; return; }
+    progress.pending = true;
+    const seq = PROGRESS.nextRead();
+    getJSON('api/factory').then((d) => {
+      if (!d || d.version !== FACTORY_VERSION || !Array.isArray(d.flows)) throw new Error('unexpected document');
+      // The factory view (factory.js) renders the same read, if it is newer
+      // than the one it shows.
+      window.dispatchEvent(new CustomEvent('flow-factory', { detail: { doc: d, seq } }));
+      if (seq < progress.applied) return;
+      progress.applied = seq;
+      progress.flows = new Map(d.flows.map((f) => [f.lane, f]));
+      schedule();
+    }).catch(() => { /* the bars keep the last read */ }).finally(() => {
+      progress.pending = false;
+      if (progress.again) { progress.again = false; refreshProgress(); }
+    });
+  }
+  function loadFlow() {
+    const lane = route;
+    if (!lane) return;
+    // Only the newest read of the view applies: an earlier one that ends
+    // later is dropped.
+    const seq = ++flowRead;
+    getJSON('api/factory?lane=' + encodeURIComponent(lane)).then((d) => {
+      if (seq !== flowRead || lane !== route) return;
+      if (d === null) { flowDoc = null; flowState = 'missing'; } else {
+        if (d.version !== FACTORY_VERSION || !d.flow || d.flow.lane !== lane) throw new Error('unexpected document');
+        flowDoc = d; flowState = 'ok';
+      }
+      renderFlow();
+    }).catch(() => { if (seq === flowRead && lane === route) { flowState = flowDoc ? 'stale' : 'error'; renderFlow(); } });
+  }
+  function link(parent, href, value) {
+    const a = html('a', null, value, parent);
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    return a;
+  }
+  function renderFlow() {
+    if (!route) return;
+    const [repository, number] = route.split('#'), issue = Number(number);
+    const d = flowDoc, f = d && d.flow;
+    $('fv-title').textContent = t('flow.title', { name: '#' + issue });
+    $('fv-repo').textContent = repository;
+    $('fv-error').hidden = flowState !== 'error' && flowState !== 'stale';
+    const chip = $('fv-outcome'), badge = $('fv-badge');
+    $('fv-stepper').textContent = '';
+    $('fv-links').textContent = '';
+    link($('fv-links'), PROGRESS.issueURL(repository, issue), t('flow.issue', { n: issue }));
+    if (!f) {
+      chip.hidden = true; badge.hidden = true; $('fv-outer').hidden = true; $('fv-modules-box').hidden = true;
+      $('fv-summary').textContent = flowState === 'missing' ? t('flow.missing') : flowState === 'error' ? '' : t('flow.loading');
+      $('fv-activity').textContent = '';
+      $('fv-read').textContent = '';
+      return;
+    }
+    chip.hidden = false;
+    if (f.outcome === 'delivered') { chip.className = 'chip delivered'; chip.textContent = t('fx.out.delivered'); }
+    else if (f.outcome === 'failed') { chip.className = 'chip failed'; chip.textContent = t('fx.out.failed'); }
+    else { chip.className = 'chip ' + (f.state === 'blocked' ? 'blocked' : 'inflight'); chip.textContent = t('fx.out.inprogress'); }
+    badge.textContent = PROGRESS.badge(f, t);
+    badge.hidden = !badge.textContent;
+    $('fv-summary').textContent = PROGRESS.summary(f, t);
+    const station = t('fx.st.' + f.station);
+    $('fv-activity').textContent = f.outcome === 'in-progress'
+      ? t('flow.now') + ': ' + t('flow.activity', { station, state: t('fx.state.' + (f.state || 'queued')) })
+      : t('flow.ended', { t: fmtStamp(f.decided.time) });
+    const published = (f.milestones || []).some((m) => m.name === 'pr-published' && m.state === 'reached') || (f.path || []).indexOf('publication') >= 0;
+    if (published) link($('fv-links'), PROGRESS.pullsURL(repository, issue), t('flow.pulls'));
+    const production = PROGRESS.productionURL(d.productionUrl);
+    if (production) link($('fv-links'), production, t('flow.production'));
+    PROGRESS.stepper($('fv-stepper'), f, t, fmtStamp, fmtDuration);
+    // Each module of the newest delivery run (outer loop).
+    const modules = Array.isArray(f.modules) ? f.modules : [];
+    $('fv-modules-box').hidden = !modules.length;
+    $('fv-modules-title').textContent = t('flow.modules', { r: (f.progress && f.progress.revision) || '' });
+    $('fv-modules').textContent = '';
+    for (const m of modules) html('li', 'pg-module ' + (PROGRESS.STATES.indexOf(m.state) >= 0 ? m.state : 'pending'), PROGRESS.moduleLine(m, t), $('fv-modules'));
+    $('fv-outer').hidden = !!d.outerLoop;
+    $('fv-read').textContent = t('flow.read', { t: fmtStamp(d.window.now) });
+  }
+  function applyRoute() {
+    const next = PROGRESS.routeLane(location.hash);
+    if (next !== route) { flowDoc = null; flowState = 'loading'; }
+    route = next;
+    document.body.dataset.route = route ? 'flow' : '';
+    $('flowview').hidden = !route;
+    if (route) { renderFlow(); loadFlow(); window.scrollTo(0, 0); $('fv-title').focus({ preventScroll: true }); return; }
+    // Back on the timeline (or the factory view): bars from a fresh read.
+    loadProgress();
+    window.dispatchEvent(new Event('resize'));
+  }
+  window.addEventListener('hashchange', applyRoute);
+  // The view switch leaves the per-flow view.
+  document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => {
+    if (!route) return;
+    history.pushState(null, '', location.pathname + location.search);
+    applyRoute();
+  }));
+
   // ---------- stream ----------
   function setSource(value, cls) {
     $('source-text').textContent = value;
@@ -1515,7 +1659,7 @@
       try { batch = JSON.parse(m.data); } catch (_) { /* ignore malformed */ }
       if (Array.isArray(batch)) for (const item of batch) if (item && item.event && typeof item.event.time === 'string') addEvent(item.event);
       // During the replay only a counter updates; the page renders once at "ready".
-      if (!state.replaying) schedule();
+      if (!state.replaying) { schedule(); refreshProgress(); }
       else setSource(t('src.loading', { n: state.events.size }), 'live');
     });
     stream.addEventListener('status', (m) => { try { state.status = JSON.parse(m.data); describeStatus(); } catch (_) { /* ignore */ } });
@@ -1523,7 +1667,7 @@
       try { const c = JSON.parse(m.data).cursor; if (c) cursor = String(c); } catch (_) { /* ignore */ }
       state.replaying = false;
       if (!document.body.dataset.readyMs) document.body.dataset.readyMs = String(Math.round(performance.now()));
-      state.connected = true; describeStatus(); schedule();
+      state.connected = true; describeStatus(); schedule(); refreshProgress();
       const open = params.get('open');
       if (open && state.lanes.has(open) && !state.selected) openPanel(open);
     });
@@ -1593,6 +1737,7 @@
     $('funnel').textContent = '';
     legend();
     describeStatus();
+    renderFlow();
   }
   function remember(key, value) { try { localStorage.setItem(key, value); } catch (_) { /* storage unavailable */ } }
   function recall(key) { try { return localStorage.getItem(key); } catch (_) { return null; } }
@@ -1629,6 +1774,7 @@
     state.filter.status = initialStatus;
     document.querySelectorAll('#status-filter button').forEach((o) => o.setAttribute('aria-pressed', String(o.dataset.status === initialStatus)));
   }
+  applyRoute();
   connect();
   // Advance the now line and open bars.
   setInterval(schedule, 5000);

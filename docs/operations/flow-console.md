@@ -410,6 +410,172 @@ tooltips and the *Definitions* panel).
   (newest first); every count, rate and percentile covers all retained
   events.
 
+## Progress bar
+
+Every flow also has a **progress bar** from issue to production, computed on
+the server with the factory document (`flows[].milestones` and
+`flows[].progress` of `/api/factory`). It shows under each Timeline lane,
+under each row of the Factory view's flow list, and, larger, in the
+per-flow view `#/flow/<owner>/<repo>/<n>` (the *Open the flow view* link in
+the detail panel and in each factory flow; the address can be shared).
+
+![Per-flow view of a repaired delivery on the synthetic load fixture](flow-console-progress-flow.png)
+
+In Spanish: [flow-console-progress-flow-es.png](flow-console-progress-flow-es.png).
+The Timeline lanes and the Factory flow rows with their bars:
+[English](flow-console-progress.png), [Spanish](flow-console-progress-es.png);
+[Factory, English](flow-console-progress-factory.png),
+[Factory, Spanish](flow-console-progress-factory-es.png). With
+`-outer-loop`, a flow refused at verification shows eleven milestones:
+[flow-console-progress-flow-outer.png](flow-console-progress-flow-outer.png).
+The screenshots use `-fixture-synthetic 160` (generated events, not a real
+journal) and `-production-url https://heroes.example.test/`.
+
+### Milestones
+
+Each milestone is reached only by a retained flow event, in this order:
+
+| # | Milestone | Reached by |
+|---|---|---|
+| 1 | `issue-received` | the first `intake` event of the flow (for a reopened issue, the newest intake event up to the event that restarted its work) |
+| 2 | `admitted` | the `admission/decision` completed that admitted the lineage head (the newest one before it was planned) |
+| 3 | `generating` | an `execution` started (claim) of the lineage head: its newest attempt's, else its first |
+| 4 | `verified` | `verification/verdict` completed |
+| 5 | `reviewed` | `review/verdict` completed |
+| 6 | `pr-published` | `publication/verdict` completed |
+| 7 | `merged` | `merge/verdict` completed, or the merge that delivered the flow; an external review round is its sub-state (*external review round*) |
+| 8 | `built` | an event completed of stage `build` |
+| 9 | `released` | an event completed of stage `release` |
+| 10 | `deployed` | an event completed of stage `deploy` |
+| 11 | `production-verified` | an event completed of stage `production-verify` |
+
+Milestones 8 to 11 belong to the outer loop: flow-event v3 stages `build`,
+`release`, `deploy` and `production-verify`, owned by `delivery-controller`.
+The journal collector derives them from the delivery journal (migration
+0052, [delivery controller](delivery-controller.md#flow-events)). Until the
+outer loop is configured (`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`,
+Helm `console.outerLoop: true`) they are `not-configured` and the bar counts 7
+milestones; with it, 11. The flag only changes how the bars count. Outer-loop events follow a delivery: they never
+change a flow's outcome, category, station or path (*delivered* keeps
+meaning merged).
+
+#### Outer-loop event contract (flow-event v3, for `delivery-controller`)
+
+The console reads outer events by these rules (constants in
+`internal/flowconsole/factory.go`):
+
+| Field | Rule |
+|---|---|
+| `component` | `delivery-controller`; an outer-stage event from any other component is ignored. |
+| `stage` | `build`, `release`, `deploy` or `production-verify` (milestones 8 to 11). |
+| `attributes.module` | The deployed module, for example `rest-villains` or `rest-heroes`. |
+| `attributes.revision` | The merge commit (12 lowercase hex characters). It names the delivery run. |
+| `workItem`, `repository`, `issue` | The delivered flow's lane; the work item is the delivered one, or absent. |
+| step `verdict`, kind `completed` | The module reached the stage's milestone. |
+| step `verdict`, kind `failed` (or `stopped-safely`) | The module stopped at the stage; the cause is the diagnostic (else the `reason` or `status` attribute). |
+| progress steps (`pipeline`, `push`, `patch`, `rollout`, `smoke`, ...) | Progress only. Kind `started`, `waiting` or `retried` after a verdict of the same stage, or after a stop, starts that stage and the ones after it over (a retry or a new pipeline). A progress step never reaches or stops a milestone, even when it failed. |
+| step `rollback` | A rollback of the module's deploy. While it runs (`started`, `progressed`), deployed is `blocked` with diagnostic `rollback`. Once it ended, deployed stops with cause `rolled-back` (kind `completed`, or diagnostic `rolled-back`) or `rollback-uncertain` (diagnostic `rollback-uncertain`, or kind `failed`). In both cases deployed and production-verified are not reached, even after full production. |
+| kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It counts only in the newest run, where it is a stop. |
+| `blocked`, `quarantined` | Blocks the module at the stage, with its diagnostic. |
+
+How the console reads them:
+
+- **Window.** Outer events count only at or after the flow's merge instant
+  (its deciding event's time), and only for the lineage head's work item or
+  without a work item.
+- **Runs.** The events are grouped by `revision`, and the revisions are
+  ordered by their first event. Only the newest revision counts, so a
+  superseded older run's late events are neither progress nor a stop.
+- **Modules.** Within that run, each `module` is followed on its own. The
+  flow shows the worst module:
+  - a milestone is reached only once every module reached it (at the
+    latest module's verdict);
+  - a failed or stopped module stops the bar at its milestone, for example
+    *stopped at Deployed: rollout-failed (rest-villains)*
+    (`progress.stoppedAt`, `progress.cause`, `progress.module`);
+  - otherwise a blocked module blocks it;
+  - otherwise the bar is at the earliest module's first unreached
+    milestone.
+- **Per-module detail.** `flows[].modules` lists each module's state and
+  milestone, and the per-flow view shows them. `progress.revision` is the
+  run's revision.
+- **No inference.** The run lies after the merge, inside the window, so an
+  outer milestone it skipped is never inferred. For example, after a build
+  and a deploy start without a release, Released is current and Deployed is
+  pending.
+
+**Lineage head.** The bar follows the flow's newest work item and its newest
+attempt. After a repair (verification, review or external review) or another
+attempt, the milestones from `verified` on count only that attempt's events
+(and the external review, merge and outer-loop events after it started), so
+they return to `pending`, and the bar carries a badge such as *verification
+repair, attempt 2*. A reopened issue whose work started again begins a new
+cycle.
+
+**States.** Each milestone is one of:
+
+- `reached`, with the time of its event (and its attempt). A milestone
+  before a reached one is `inferred` (reached, without a time) only when the
+  window holds no event of its stages at all. Inference stops at the first
+  milestone the lineage head started but did not reach: that milestone is
+  the bar's current one (pending if the bar stopped or is blocked), so
+  there is never more than one current milestone, and the unreached
+  milestones after it are pending. A milestone whose events all belong to a
+  replaced work item stays `pending`;
+- `current`: the milestone the flow works towards (the one after the highest
+  reached);
+- `blocked`: a current milestone held by a lapsed lease, a passed deadline or
+  a person needed, with the block's diagnostic. A block of a stage whose
+  milestone was reached at its start (generating) blocks that milestone;
+- `failed` or `stopped`: where a terminal flow ended (its deciding event's
+  stage: execution stops at generating, verification and its repair
+  decisions at verified, external review and merge at merged), with the
+  flow's cause; `failed` for a refusal, `stopped` for a stop without a
+  verdict or a quarantine. A flow in progress never has a failed or stopped
+  milestone;
+- `pending`, or `not-configured` (outer loop off).
+
+`progress` summarizes it: `reached` of `total`, the `current` milestone, or
+`stoppedAt` and `cause`, plus the head's `attempt` and `repair` when it is not
+the first attempt.
+
+### Reading it
+
+- The bar never shows a time-based percentage: it reads *k of N* and the
+  milestone's name (*3 of 7 · Verified*), or for a terminal failure *stopped
+  at Verified: terminal-rejection*; a block reads *2 of 7 · blocked at
+  Generating: lease-lapsed*.
+- Segments are coloured by state and also textured (blocked hatched, failed
+  and stopped notched); every segment has a tooltip and the bar an
+  accessible label with its reading.
+- The per-flow view lists every milestone with its time, the time since the
+  previous milestone, its attempt and diagnostic; what the flow does now (its
+  station and state, as in the Factory view); links to the issue, to the pull
+  requests of the issue (a forge search for the factory's branches
+  `ai-sdlc/issue-<n>-…`: flow events carry no pull request number) once a
+  publication happened (GitHub's `head:` qualifier matches branch-name
+  prefixes; `head:ai-sdlc/issue-1-` does not match issue 14's branches), and
+  to production when the console has `-production-url`
+  (`AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL`, Helm `console.productionUrl`).
+  Without it no production link is shown. The URL grammar
+  (`flowconsole.ProductionURLPattern`) is shared verbatim by the console,
+  the chart's values schema and the page, so a value the chart admits never
+  stops the console: a lowercase `http` or `https` scheme, an ASCII host
+  name or IPv4 address (no IPv6 literal, no credentials), an optional port
+  1 to 65535, an optional path and query of URL characters and percent
+  escapes, at most 512 bytes. A fragment is refused, even an empty `#`, and
+  so are backslashes, quotes, angle brackets, spaces, control and non-ASCII
+  characters.
+- The Timeline and Factory bars come from the `/api/factory` list, which
+  holds at most 1,000 flows (newest first). An older lane in the Timeline
+  shows no bar; its detail panel still links to its flow view, which reads
+  the flow through `?lane=`.
+- Live updates: after each live `flows` message the page refetches
+  `/api/factory` (or `?lane=` in the per-flow view), batched to at most one
+  request per 1.5 s. Reads are numbered, so a read that started earlier
+  never replaces a later one in the Timeline, the Factory view or the flow
+  view.
+
 ## Event contract: `ai-sdlc.flow-event/v3`
 
 Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
@@ -424,6 +590,8 @@ form. It must use v2 stages and attributes only, and carry `work`. The
 contract document's `accepts` lists v3, v2 and v1. The description of v2
 below still holds for v3, except that `version` is `ai-sdlc.flow-event/v3`
 when served.
+
+## Event contract: `ai-sdlc.flow-event/v2`
 
 The console consumes and serves events in one bounded format, defined by
 [`spec/flow-event.schema.json`](../../spec/flow-event.schema.json) and enforced
@@ -523,7 +691,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with lead time, lead p50/p90) and `incidents` (total, open, at most 500 items). Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with lead time, lead p50/p90) and `incidents` (total, open, at most 500 items). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -638,6 +806,8 @@ not support it yet.
      pollSeconds: 3
      windowHours: 24
      staleWaitMinutes: 10
+     outerLoop: false        # progress bars count built..production-verified (needs delivery-controller)
+     productionUrl: ""       # production link of the per-flow view; empty shows none
    ```
 
 With `console.enabled: false` (the default) nothing renders and recorded
@@ -927,3 +1097,12 @@ ready.
   components and publishes its identity as a separate `console-image-`
   artifact class, which `tools/install_images.py` never selects, so installer
   image locks are unchanged.
+- **Progress bar** (issue #933): `console.outerLoop` (default `false`) and
+  `console.productionUrl` (default empty) are optional; with their defaults
+  the chart renders exactly as before. No migration, role, grant, policy or
+  event changes: the milestones are derived from the events the console
+  already serves. `/api/factory` stays `ai-sdlc.flow-factory/v1` and only
+  gains fields (`flows[].milestones`, `flows[].progress`, `outerLoop`,
+  `productionUrl`) and the `?lane=` query; the eval-report fixtures were
+  regenerated for the new fields. Timeline lanes are 4 px taller to fit the
+  bar.

@@ -2,6 +2,7 @@ package flowconsole
 
 import (
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,6 +66,22 @@ type FactoryDocument struct {
 	Bottleneck *FactoryBottleneck `json:"bottleneck,omitempty"`
 	Lots       FactoryLots        `json:"lots"`
 	Incidents  FactoryIncidents   `json:"incidents"`
+	// OuterLoop says whether the flows' progress bars count the delivery
+	// milestones after merged (DeriveOptions.OuterLoop).
+	OuterLoop bool `json:"outerLoop"`
+	// ProductionURL is the console's configured production address, shown
+	// as a link once a flow reaches production. Empty when not configured.
+	ProductionURL string `json:"productionUrl,omitempty"`
+}
+
+// FactoryFlowDocument is the /api/factory?lane=<lane> body: one flow, with
+// the window of its lane's retained events.
+type FactoryFlowDocument struct {
+	Version       string        `json:"version"`
+	Window        FactoryWindow `json:"window"`
+	OuterLoop     bool          `json:"outerLoop"`
+	ProductionURL string        `json:"productionUrl,omitempty"`
+	Flow          FactoryFlow   `json:"flow"`
 }
 
 // FactoryWindow is what the figures cover: the retained events from From
@@ -157,6 +174,18 @@ type FactoryFlow struct {
 	First         time.Time     `json:"first"`
 	Last          time.Time     `json:"last"`
 	LeadTimeMs    *int64        `json:"leadTimeMs,omitempty"`
+	// Milestones and Progress are the flow's progress bar from issue to
+	// production (see Milestones).
+	Milestones []FactoryMilestone `json:"milestones"`
+	Progress   FactoryProgress    `json:"progress"`
+	// Modules is each module's state in the newest delivery run (outer
+	// loop only).
+	Modules []FactoryModule `json:"modules,omitempty"`
+
+	// block is the event that blocks a flow in progress (State blocked).
+	block *flowevent.Event
+	// mergedItem is the work item of the merge that delivered the flow.
+	mergedItem string
 }
 
 // FactoryStation is one station's figures over the window. Durations are
@@ -315,7 +344,7 @@ func stopKind(kind string) bool {
 // forwarded repair, or an external review round or child.
 func start(e flowevent.Event) bool {
 	switch {
-	case label(e) || e.Stage == "intake":
+	case label(e) || e.Stage == "intake" || outerStage(e.Stage):
 		return false
 	case e.Kind == flowevent.KindWaiting:
 		return e.Diagnostic != "stale-wait"
@@ -460,6 +489,7 @@ func (c laneContext) station(e flowevent.Event) string {
 type position struct {
 	station, state string
 	at             time.Time
+	event          *flowevent.Event // the event that put the work item there
 }
 
 // birth reports the event at which a work item is known to exist and to be
@@ -509,7 +539,10 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		if e.Attempt > f.Attempts {
 			f.Attempts = e.Attempt
 		}
-		if label(*e) {
+		if label(*e) || outerStage(e.Stage) {
+			// The outer loop follows a delivery and never decides one
+			// (delivered keeps meaning merged): only the progress bar
+			// reads its events.
 			continue
 		}
 		station := ctx.station(*e)
@@ -600,24 +633,24 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		p := positions[e.WorkItem]
 		switch {
 		case e.Kind == flowevent.KindWaiting && e.Diagnostic != "stale-wait":
-			p = position{station, "queued", e.Time}
+			p = position{station, "queued", e.Time, e}
 		case e.Kind == flowevent.KindStarted || e.Kind == flowevent.KindRetried:
-			p = position{station, "working", e.Time}
+			p = position{station, "working", e.Time, e}
 		case e.Kind == flowevent.KindProgressed && station == "repair":
-			p = position{"repair", "queued", e.Time}
+			p = position{"repair", "queued", e.Time, e}
 		case e.Kind == flowevent.KindProgressed:
-			p = position{station, "working", e.Time}
+			p = position{station, "working", e.Time, e}
 		case e.Stage == "planning" && e.Kind == flowevent.KindCompleted && e.Attributes["status"] == "blocked":
 			// A work item planned as blocked (waiting for a person, or for a
 			// dependency that failed) is blocked before generation until its
 			// work starts.
-			p = position{nextStation[station], "blocked", e.Time}
+			p = position{nextStation[station], "blocked", e.Time, e}
 		case e.Kind == flowevent.KindCompleted:
-			p = position{nextStation[station], "queued", e.Time}
+			p = position{nextStation[station], "queued", e.Time, e}
 		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
-			p = position{station, "blocked", e.Time}
+			p = position{station, "blocked", e.Time, e}
 		case stopKind(e.Kind):
-			p = position{station, "stopped", e.Time}
+			p = position{station, "stopped", e.Time, e}
 		default:
 			continue
 		}
@@ -630,6 +663,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 	switch {
 	case delivered != nil:
 		f.Outcome, f.Category, f.Station, f.Decided = OutcomeDelivered, CategoryDelivered, "merge", ref(*delivered)
+		f.mergedItem = delivered.WorkItem
 	case quarantine != nil:
 		f.Outcome, f.Category, f.Station, f.Cause, f.Decided = OutcomeFailed, CategoryQuarantined, ctx.station(*quarantine), cause(*quarantine), ref(*quarantine)
 		if stop != nil {
@@ -650,7 +684,16 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			f.Trigger = &FactoryCause{Station: ctx.station(*trigger), Cause: cause(*trigger)}
 		}
 	default:
-		f.Outcome, f.Category, f.Decided = OutcomeInProgress, CategoryInProgress, ref(events[len(events)-1])
+		// The newest event of the flow's own (v2) stages: an outer-loop
+		// event never stands for a flow in progress.
+		last := events[len(events)-1]
+		for i := len(events) - 1; i >= 0; i-- {
+			if !outerStage(events[i].Stage) {
+				last = events[i]
+				break
+			}
+		}
+		f.Outcome, f.Category, f.Decided = OutcomeInProgress, CategoryInProgress, ref(last)
 		// The newest running work item, else intake and admission, else the
 		// newest other work item; ties keep the first work item in key
 		// order, so the same history always gives the same station.
@@ -675,17 +718,642 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			}
 		}
 		if p.station == "" {
-			p = position{"admission", "queued", f.Last}
+			p = position{"admission", "queued", f.Last, nil}
 		}
 		if p.state == "stopped" {
 			p.state = "queued"
 		}
 		f.Station, f.State = p.station, p.state
+		if p.state == "blocked" {
+			f.block = p.event
+		}
 		if laneBlock != nil {
-			f.State = "blocked"
+			f.State, f.block = "blocked", laneBlock
 		}
 	}
 	return f
+}
+
+// Milestones of a flow from issue to production, in order: the progress
+// bar. Each is reached only by a retained flow event:
+//   - issue-received: the first intake event of the flow's current cycle;
+//   - admitted: the admission decision completed that admitted the lineage
+//     head (the newest one before it was planned);
+//   - generating: an execution started (claim) of the lineage head;
+//   - verified, reviewed, pr-published, merged: the verdict completed of
+//     verification, review, publication and merge (merged is also the
+//     flow's own delivery, the merge that decided it);
+//   - built, released, deployed, production-verified: an event completed of
+//     the outer-loop stages build, release, deploy and production-verify
+//     (flow-event v3, owned by delivery-controller), counted only with
+//     DeriveOptions.OuterLoop; without it they are not-configured.
+//
+// The lineage head is the flow's newest work item and its newest attempt:
+// after a repair or another attempt, the milestones from verified on count
+// only that attempt's events (and the external review, merge and outer-loop
+// events that came after it started), so they return to pending.
+const (
+	MilestoneIssueReceived      = "issue-received"
+	MilestoneAdmitted           = "admitted"
+	MilestoneGenerating         = "generating"
+	MilestoneVerified           = "verified"
+	MilestoneReviewed           = "reviewed"
+	MilestonePRPublished        = "pr-published"
+	MilestoneMerged             = "merged"
+	MilestoneBuilt              = "built"
+	MilestoneReleased           = "released"
+	MilestoneDeployed           = "deployed"
+	MilestoneProductionVerified = "production-verified"
+)
+
+// Milestones lists every milestone in order.
+var Milestones = []string{MilestoneIssueReceived, MilestoneAdmitted, MilestoneGenerating, MilestoneVerified, MilestoneReviewed,
+	MilestonePRPublished, MilestoneMerged, MilestoneBuilt, MilestoneReleased, MilestoneDeployed, MilestoneProductionVerified}
+
+// InnerMilestones counts the milestones up to merged: the bar's length
+// without the outer loop.
+const InnerMilestones = 7
+
+// Milestone states. Failed and stopped (a refusal and a stop without a
+// verdict) mark where a terminal flow ended, with its cause; a flow in
+// progress is never failed or stopped. Current is the milestone the flow
+// works towards; blocked is a current milestone that needs a person or whose
+// lease lapsed.
+const (
+	MilestoneReached       = "reached"
+	MilestoneCurrent       = "current"
+	MilestoneBlocked       = "blocked"
+	MilestoneFailed        = "failed"
+	MilestoneStopped       = "stopped"
+	MilestonePending       = "pending"
+	MilestoneNotConfigured = "not-configured"
+)
+
+// Stages of the outer loop (flow-event v3, owned by delivery-controller).
+// The v2 contract does not carry them yet; once their events arrive, kind
+// completed reaches the milestone and failed or stopped-safely stops there.
+const (
+	StageBuild            = "build"
+	StageRelease          = "release"
+	StageDeploy           = "deploy"
+	StageProductionVerify = "production-verify"
+)
+
+// ComponentDeliveryController owns the outer-loop stages: an outer-stage
+// event from any other component is ignored.
+const ComponentDeliveryController = "delivery-controller"
+
+// Outer-loop vocabulary (flow-event v3, delivery-controller; see
+// docs/operations/flow-console.md, Progress bar). Every outer event carries
+// the attributes module and revision (the merge commit, which names the
+// delivery run). Only step verdict (completed or failed) reaches or stops a
+// milestone; step rollback is a rollback of the deploy (diagnostic
+// rolled-back or rollback-uncertain once it ended); stopped-safely with
+// diagnostic superseded ends a run a newer revision replaced.
+const (
+	OuterStepVerdict            = "verdict"
+	OuterStepRollback           = "rollback"
+	DiagnosticRolledBack        = "rolled-back"
+	DiagnosticRollbackUncertain = "rollback-uncertain"
+	DiagnosticSuperseded        = "superseded"
+	AttributeModule             = "module"
+	AttributeRevision           = "revision"
+)
+
+// FactoryModule is one module's state in the flow's newest delivery run:
+// where it is (Milestone) and how (State: reached once it reached
+// production-verified, else current, blocked, failed or stopped), with the
+// diagnostic of a block or stop and the time of its newest deciding event.
+type FactoryModule struct {
+	Module     string     `json:"module"`
+	State      string     `json:"state"`
+	Milestone  string     `json:"milestone"`
+	Diagnostic string     `json:"diagnostic,omitempty"`
+	At         *time.Time `json:"at,omitempty"`
+}
+
+// moduleRun is one module's progress through the outer stages of a run.
+type moduleRun struct {
+	name    string
+	reached map[int]*flowevent.Event
+	state   string // "", or blocked, failed or stopped at pos
+	pos     int
+	diag    string
+	at      time.Time
+	attempt int
+}
+
+// position is where the module is: its block or stop, else its first
+// unreached outer milestone (len(Milestones) once it reached every one).
+func (r *moduleRun) position() int {
+	if r.state != "" {
+		return r.pos
+	}
+	n := InnerMilestones
+	for r.reached[n] != nil {
+		n++
+	}
+	return n
+}
+
+// runModule follows one module's events of a run, in order.
+func runModule(name string, events []*flowevent.Event) *moduleRun {
+	r := &moduleRun{name: name, reached: map[int]*flowevent.Event{}}
+	deploy := stageMilestone[StageDeploy]
+	clear := func(from int) {
+		for n := range r.reached {
+			if n >= from {
+				delete(r.reached, n)
+			}
+		}
+	}
+	end := func(state string, n int, diag string, e *flowevent.Event) {
+		clear(n)
+		r.state, r.pos, r.diag, r.at, r.attempt = state, n, diag, e.Time, e.Attempt
+	}
+	for _, e := range events {
+		n := stageMilestone[e.Stage]
+		switch {
+		case e.Step == OuterStepRollback:
+			// A rollback undoes the deploy: deployed (and anything after it)
+			// is not reached; an ended rollback stops there, a running one
+			// blocks it.
+			switch {
+			case e.Diagnostic == DiagnosticRollbackUncertain || e.Kind == flowevent.KindFailed:
+				end(MilestoneStopped, deploy, DiagnosticRollbackUncertain, e)
+			case e.Diagnostic == DiagnosticRolledBack || e.Kind == flowevent.KindCompleted || e.Kind == flowevent.KindStoppedSafely:
+				end(MilestoneStopped, deploy, DiagnosticRolledBack, e)
+			default:
+				end(MilestoneBlocked, deploy, OuterStepRollback, e)
+			}
+		case e.Kind == flowevent.KindStoppedSafely && e.Diagnostic == DiagnosticSuperseded:
+			end(MilestoneStopped, n, DiagnosticSuperseded, e)
+		case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
+			clear(n)
+			r.reached[n], r.state = e, ""
+		case e.Step == OuterStepVerdict && stopKind(e.Kind):
+			state := MilestoneStopped
+			if e.Kind == flowevent.KindFailed {
+				state = MilestoneFailed
+			}
+			end(state, n, cause(*e), e)
+		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
+			end(MilestoneBlocked, n, e.Diagnostic, e)
+		case e.Kind == flowevent.KindStarted || e.Kind == flowevent.KindWaiting || e.Kind == flowevent.KindRetried:
+			// The stage runs (again, for a retry or a new pipeline): it and
+			// the stages after it start over. A start at the same instant as
+			// the stage's verdict or stop belongs to that run (same-instant
+			// events are ordered by id) and undoes nothing.
+			if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
+				break
+			}
+			if r.state != "" && r.pos == n && !r.at.Before(e.Time) {
+				break
+			}
+			clear(n)
+			r.state = ""
+		}
+	}
+	return r
+}
+
+var revisionPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// stageMilestone is the milestone index a stage's work reaches or stops at.
+var stageMilestone = map[string]int{
+	"intake": 0, "admission": 1, "planning": 1, "execution": 2, "verification": 3, "review": 4, "publication": 5,
+	"external-review": 6, "merge": 6, StageBuild: 7, StageRelease: 8, StageDeploy: 9, StageProductionVerify: 10,
+}
+
+// outerStage reports a stage of the outer loop.
+func outerStage(stage string) bool { return stageMilestone[stage] >= InnerMilestones }
+
+// verdictMilestone is the milestone index a stage's verdict completed reaches.
+var verdictMilestone = map[string]int{"verification": 3, "review": 4, "publication": 5, "merge": 6}
+
+// stationMilestone is the milestone index a flow in progress at a station
+// works on; repair has none (it returns to the head's next milestone).
+var stationMilestone = map[string]int{"intake": 0, "admission": 1, "generation": 2, "verification": 3, "review": 4, "publication": 5, "external-review": 6, "merge": 6}
+
+// attemptStages are the stages whose events belong to one attempt: after a
+// newer attempt starts, only its own events count for the milestones.
+var attemptStages = map[string]bool{"execution": true, "verification": true, "review": true, "publication": true}
+
+// FactoryMilestone is one milestone of a flow's progress bar. At and Attempt
+// are those of the event that reached, blocked or stopped it. Inferred marks
+// a milestone reached without a retained event of its own because a later
+// milestone was reached (its event fell outside the window). Sub names a
+// sub-state of the current milestone: external-review while merged waits
+// for an external review round.
+type FactoryMilestone struct {
+	Name       string     `json:"name"`
+	State      string     `json:"state"`
+	At         *time.Time `json:"at,omitempty"`
+	Attempt    int        `json:"attempt,omitempty"`
+	Diagnostic string     `json:"diagnostic,omitempty"`
+	Inferred   bool       `json:"inferred,omitempty"`
+	Sub        string     `json:"sub,omitempty"`
+	// Module names the module that stopped or blocks an outer milestone.
+	Module string `json:"module,omitempty"`
+}
+
+// FactoryProgress summarizes the bar: Reached of Total milestones (Total is
+// InnerMilestones, or every milestone with the outer loop), the Current one,
+// or where a terminal flow stopped and its Cause. Attempt is the lineage
+// head's attempt when it is not the first, and Repair the repair that
+// started it (verification, review or external-review), when one did.
+// There is no time-based percentage.
+type FactoryProgress struct {
+	Reached   int    `json:"reached"`
+	Total     int    `json:"total"`
+	Current   string `json:"current,omitempty"`
+	StoppedAt string `json:"stoppedAt,omitempty"`
+	Cause     string `json:"cause,omitempty"`
+	Attempt   int    `json:"attempt,omitempty"`
+	Repair    string `json:"repair,omitempty"`
+	// Revision is the newest delivery run's revision and Module the module
+	// that stopped or blocks the outer loop (outer loop only).
+	Revision string `json:"revision,omitempty"`
+	Module   string `json:"module,omitempty"`
+}
+
+func verdictCompleted(e flowevent.Event, stage string) bool {
+	return e.Stage == stage && e.Step == "verdict" && e.Kind == flowevent.KindCompleted
+}
+
+// progress derives a classified flow's milestones from its lane's events,
+// sorted by Sort.
+func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMilestone, FactoryProgress, []FactoryModule) {
+	total := InnerMilestones
+	if outer {
+		total = len(Milestones)
+	}
+	ms := make([]FactoryMilestone, len(Milestones))
+	for i, name := range Milestones {
+		ms[i] = FactoryMilestone{Name: name, State: MilestonePending}
+		if i >= total {
+			ms[i].State = MilestoneNotConfigured
+		}
+	}
+	reach := func(i int, at time.Time, attempt int) {
+		if i < total && ms[i].State != MilestoneReached {
+			ms[i].State, ms[i].At, ms[i].Attempt = MilestoneReached, &at, attempt
+		}
+	}
+
+	// The current cycle: a delivery after which work started again (a
+	// reopened issue) begins a new one, as in classify.
+	// Its issue was received at its first intake event, or for a later
+	// cycle at the newest intake event up to the event that restarted work
+	// (the earlier ones observed the delivered issue being closed).
+	from, merged, restart := 0, -1, -1
+	for i, e := range events {
+		switch {
+		case verdictCompleted(e, "merge"):
+			merged = i
+		case merged >= 0 && !label(e) && e.Stage != "merge" && (start(e) || (e.Stage == "admission" && stopKind(e.Kind))):
+			from, merged, restart = merged+1, -1, i
+		}
+	}
+	cycle := events[from:]
+	if restart >= 0 {
+		for i := restart; i >= from; i-- {
+			if events[i].Stage == "intake" {
+				reach(0, events[i].Time, 0)
+				break
+			}
+		}
+	}
+
+	// The lineage head: the newest work item born, its newest attempt, and
+	// the first event of that attempt.
+	head, headAttempt := "", 0
+	var born time.Time
+	seen := map[string]bool{}
+	for _, e := range cycle {
+		if birth(e) && !seen[e.WorkItem] {
+			seen[e.WorkItem], head, born = true, e.WorkItem, e.Time
+		}
+	}
+	if head == "" && f.Outcome == OutcomeDelivered && f.mergedItem != "" {
+		// No start of the delivered work item is retained: its merge names
+		// the lineage head.
+		head = f.mergedItem
+	}
+	var since time.Time
+	if head != "" {
+		for _, e := range cycle {
+			if e.WorkItem == head && e.Attempt > headAttempt {
+				headAttempt = e.Attempt
+			}
+		}
+		for _, e := range cycle {
+			if e.WorkItem == head && e.Attempt == headAttempt {
+				since = e.Time
+				break
+			}
+		}
+	}
+	inHead := func(e flowevent.Event) bool {
+		if e.WorkItem != head || head == "" || e.Time.Before(since) {
+			return false
+		}
+		return e.Attempt >= headAttempt || !attemptStages[e.Stage]
+	}
+
+	var admitted, claim, firstClaim *flowevent.Event
+	sub := ""
+	var outerEvents []*flowevent.Event // the outer loop from the delivery on, in order
+	for i := range cycle {
+		e := &cycle[i]
+		switch {
+		case e.Stage == "intake":
+			reach(0, e.Time, 0)
+		case e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindCompleted:
+			if head == "" || !e.Time.After(born) {
+				admitted = e
+			}
+		case e.Stage == "execution" && e.Kind == flowevent.KindStarted && head != "" && e.WorkItem == head:
+			if firstClaim == nil {
+				firstClaim = e
+			}
+			if claim == nil && e.Attempt == headAttempt {
+				claim = e
+			}
+		}
+		if n, ok := verdictMilestone[e.Stage]; ok && e.Step == "verdict" && e.Kind == flowevent.KindCompleted && inHead(*e) {
+			reach(n, e.Time, e.Attempt)
+		}
+		if e.Stage == "external-review" && e.Step == "round" && inHead(*e) {
+			sub = ""
+			if e.Kind == flowevent.KindStarted || e.Kind == flowevent.KindBlocked {
+				sub = "external-review"
+			}
+		}
+		if outerStage(e.Stage) && e.Component == ComponentDeliveryController && (e.WorkItem == "" || e.WorkItem == head) &&
+			f.Outcome == OutcomeDelivered && !e.Time.Before(f.Decided.Time) {
+			outerEvents = append(outerEvents, e)
+		}
+	}
+	if admitted != nil {
+		reach(1, admitted.Time, 0)
+	}
+	if claim == nil {
+		claim = firstClaim
+	}
+	if claim != nil {
+		reach(2, claim.Time, claim.Attempt)
+	}
+	if f.Outcome == OutcomeDelivered {
+		reach(6, f.Decided.Time, f.Decided.Attempt)
+	}
+
+	// The outer loop: delivery runs from the merge on, each named by its
+	// revision and made of one run per module. Only the newest run counts
+	// (revisions ordered by their first event), so a superseded older run
+	// is neither progress nor a stop. The flow shows the worst module: a
+	// milestone is reached once every module reached it, a failed or stopped
+	// module stops the bar, a blocked one blocks it.
+	stop, stopKindOf, stopCause, stopModule := -1, "", "", ""
+	var stopAt time.Time
+	stopAttempt := 0
+	outerBlocked, outerTop := false, -1
+	blockDiagnostic, blockModule, revision := "", "", ""
+	var blockAt time.Time
+	blockAttempt := 0
+	var modules []FactoryModule
+	var run []*flowevent.Event
+	if outer && len(outerEvents) > 0 {
+		first := map[string]time.Time{}
+		for _, e := range outerEvents {
+			r := e.Attributes[AttributeRevision]
+			if _, ok := first[r]; !ok {
+				first[r] = e.Time
+			}
+			if t := first[r]; t.After(first[revision]) || (t.Equal(first[revision]) && r > revision) {
+				revision = r
+			}
+		}
+		byModule := map[string][]*flowevent.Event{}
+		var names []string
+		for _, e := range outerEvents {
+			if e.Attributes[AttributeRevision] != revision {
+				continue
+			}
+			run = append(run, e)
+			m := e.Attributes[AttributeModule]
+			if byModule[m] == nil {
+				names = append(names, m)
+			}
+			byModule[m] = append(byModule[m], e)
+		}
+		sort.Strings(names)
+		runs := make([]*moduleRun, 0, len(names))
+		for _, m := range names {
+			runs = append(runs, runModule(m, byModule[m]))
+		}
+		// A milestone is reached once every module reached it, at the
+		// latest module's verdict.
+		for n := InnerMilestones; n < len(Milestones); n++ {
+			var at *flowevent.Event
+			for _, r := range runs {
+				e := r.reached[n]
+				if e == nil {
+					at = nil
+					break
+				}
+				if at == nil || e.Time.After(at.Time) {
+					at = e
+				}
+			}
+			if at != nil {
+				reach(n, at.Time, at.Attempt)
+			}
+		}
+		var worst, block *moduleRun
+		low := len(Milestones)
+		for _, r := range runs {
+			switch pos := r.position(); {
+			case r.state == MilestoneFailed || r.state == MilestoneStopped:
+				if worst == nil || pos < worst.pos {
+					worst = r
+				}
+			case r.state == MilestoneBlocked:
+				if block == nil || pos < block.pos {
+					block = r
+				}
+			default:
+				low = min(low, pos)
+			}
+			m := FactoryModule{Module: name(r.name), State: r.state}
+			if r.state != "" {
+				m.Diagnostic = r.diag
+			}
+			pos := r.position()
+			switch {
+			case r.state != "":
+				at := r.at
+				m.At = &at
+			case pos >= len(Milestones):
+				m.State, pos = MilestoneReached, len(Milestones)-1
+			default:
+				m.State = MilestoneCurrent
+			}
+			m.Milestone = Milestones[pos]
+			modules = append(modules, m)
+		}
+		switch {
+		case worst != nil:
+			stopKindOf = flowevent.KindStoppedSafely
+			if worst.state == MilestoneFailed {
+				stopKindOf = flowevent.KindFailed
+			}
+			stop, stopCause, stopAt, stopAttempt, stopModule = worst.pos, worst.diag, worst.at, worst.attempt, worst.name
+		case block != nil:
+			outerTop, outerBlocked, blockDiagnostic, blockModule = block.pos, true, block.diag, block.name
+			blockAt, blockAttempt = block.at, block.attempt
+		case low < len(Milestones):
+			outerTop = low
+		}
+	}
+	// Where the bar is: the stop, else the milestone after the highest
+	// reached one (or the reached milestone a block holds back).
+	top := -1
+	for i := 0; i < total; i++ {
+		if ms[i].State == MilestoneReached {
+			top = i
+		}
+	}
+	if f.Outcome == OutcomeFailed {
+		// A terminal flow stops at its deciding event's stage; an event of
+		// no known stage stops at the milestone after the highest reached.
+		n, ok := stageMilestone[f.Decided.Stage]
+		if !ok || n >= InnerMilestones {
+			n = min(top+1, InnerMilestones-1)
+		}
+		stop, stopKindOf, stopCause, stopAt, stopAttempt = n, f.Decided.Kind, f.Cause, f.Decided.Time, f.Decided.Attempt
+	}
+	current, blocked := -1, false
+	switch {
+	case stop >= 0:
+		top = stop - 1
+	case f.Outcome == OutcomeInProgress && f.State == "blocked":
+		blocked = true
+		current = top + 1
+		if n, ok := stationMilestone[f.Station]; ok && n <= top {
+			current = n
+		}
+		top = current - 1
+		if f.block != nil {
+			blockDiagnostic, blockAt, blockAttempt = f.block.Diagnostic, f.block.Time, f.block.Attempt
+		}
+	case outerTop >= 0:
+		current, blocked = outerTop, outerBlocked
+		top = current - 1
+	default:
+		current = top + 1
+	}
+	// A milestone before the bar's position that was not reached is
+	// inferred only when the window holds no event of its stages at all
+	// (they fell out of it): with an event of the lineage head it shows that
+	// it was started (current), with events only of a replaced work item it
+	// stays pending.
+	seenOf := func(i int) (own, other bool) {
+		if i >= InnerMilestones {
+			// The delivery run lies after the merge, inside the window: an
+			// outer milestone it did not reach is never inferred.
+			return false, true
+		}
+		for _, e := range cycle {
+			if n, ok := stageMilestone[e.Stage]; !ok || n != i || label(e) {
+				continue
+			}
+			if e.WorkItem == "" || (i <= 2 && e.WorkItem == head) || (i > 2 && inHead(e)) {
+				own = true
+			} else {
+				other = true
+			}
+		}
+		return own, other
+	}
+	// Inference stops at the first milestone the head started but did not
+	// reach: it is the bar's current one (pending when the bar stopped or is
+	// blocked), and the unreached milestones after it are pending.
+	started := -1
+	for i := 0; i < total; i++ {
+		switch {
+		case i <= top && ms[i].State != MilestoneReached:
+			switch own, other := seenOf(i); {
+			case started >= 0:
+				ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestonePending}
+			case own:
+				started = i
+				ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestonePending}
+			case other:
+				ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestonePending}
+			default:
+				// Reached without a retained event of its own: a later
+				// milestone was.
+				ms[i].State, ms[i].Inferred = MilestoneReached, true
+			}
+		case i > top && i != stop && ms[i].State == MilestoneReached:
+			ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestonePending}
+		}
+	}
+	if started >= 0 && stop < 0 && !blocked {
+		if current >= 0 && current < total {
+			ms[current] = FactoryMilestone{Name: ms[current].Name, State: MilestonePending}
+		}
+		current = started
+	}
+	p := FactoryProgress{Total: total}
+	if revisionPattern.MatchString(revision) {
+		p.Revision = revision
+	}
+	if stop >= 0 {
+		m := &ms[stop]
+		m.State, m.At, m.Attempt, m.Diagnostic, m.Inferred = MilestoneStopped, &stopAt, stopAttempt, stopCause, false
+		if stopKindOf == flowevent.KindFailed {
+			m.State = MilestoneFailed
+		}
+		p.StoppedAt, p.Cause = m.Name, stopCause
+		m.Module, p.Module = name(stopModule), name(stopModule)
+	} else if current >= 0 && current < total {
+		m := &ms[current]
+		*m = FactoryMilestone{Name: m.Name, State: MilestoneCurrent}
+		if blocked {
+			m.State, m.Diagnostic = MilestoneBlocked, blockDiagnostic
+			m.Module, p.Module = name(blockModule), name(blockModule)
+			if !blockAt.IsZero() {
+				at := blockAt
+				m.At, m.Attempt = &at, blockAttempt
+			}
+		}
+		if current == 6 {
+			m.Sub = sub
+		}
+		p.Current = m.Name
+	}
+	for i := 0; i < total; i++ {
+		if ms[i].State == MilestoneReached {
+			p.Reached++
+		}
+	}
+	if headAttempt > 1 {
+		p.Attempt = headAttempt
+		for _, e := range cycle {
+			if e.WorkItem == head && e.Attempt == headAttempt && e.Stage == "execution" && e.Step == "attempt" && e.Kind == flowevent.KindRetried {
+				p.Repair = e.Attributes["repair"]
+			}
+		}
+		if p.Repair == "" {
+			p.Repair = newLaneContext(cycle).children[head+"/"+strconv.Itoa(headAttempt)]
+		}
+		if !flowevent.IsName(p.Repair) {
+			p.Repair = ""
+		}
+	}
+	return ms, p, modules
 }
 
 // Factory computes the factory document over events (any order), read at
@@ -697,13 +1365,20 @@ func Factory(events []flowevent.Event, status Status, now time.Time) FactoryDocu
 // FactoryWith is Factory with the console's stale-wait threshold, which
 // flags open waits (the collector's own stale-wait marker wins when present).
 func FactoryWith(events []flowevent.Event, status Status, now time.Time, staleWait time.Duration) FactoryDocument {
+	return FactoryFor(events, status, now, DeriveOptions{StaleWait: staleWait})
+}
+
+// FactoryFor is Factory with the console's options: its stale-wait
+// threshold and whether the progress bars count the outer loop.
+func FactoryFor(events []flowevent.Event, status Status, now time.Time, options DeriveOptions) FactoryDocument {
+	staleWait := options.StaleWait
 	if staleWait <= 0 {
 		staleWait = DefaultStaleWait
 	}
 	now = now.UTC()
 	list := append([]flowevent.Event(nil), events...)
 	flowevent.Sort(list)
-	doc := FactoryDocument{Version: FactoryVersion, Failures: []FactoryFailure{}, Flows: []FactoryFlow{},
+	doc := FactoryDocument{Version: FactoryVersion, Failures: []FactoryFailure{}, Flows: []FactoryFlow{}, OuterLoop: options.OuterLoop,
 		Window: FactoryWindow{Now: now, Events: len(list), Source: status.Source, Span: status.Window, Truncated: status.Truncated},
 		Lots:   FactoryLots{Buckets: []FactoryBucket{}, Deliveries: []FactoryDelivery{}}, Incidents: FactoryIncidents{Items: []FactoryIncident{}}}
 	if len(list) > 0 {
@@ -731,6 +1406,7 @@ func FactoryWith(events []flowevent.Event, status Status, now time.Time, staleWa
 	for _, k := range lanes {
 		lane := byLane[k]
 		f := classify(k, lane)
+		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
 		y := &doc.Yield
 		y.Flows++
 		switch f.Outcome {
@@ -826,6 +1502,23 @@ func FactoryWith(events []flowevent.Event, status Status, now time.Time, staleWa
 	}
 	doc.Flows = flows
 	return doc
+}
+
+// FactoryLane is the factory flow of one lane (flowevent.Event.Lane) over
+// events, with the window of that lane's events, or false when no retained
+// event belongs to it.
+func FactoryLane(events []flowevent.Event, lane string, status Status, now time.Time, options DeriveOptions) (FactoryFlowDocument, bool) {
+	var own []flowevent.Event
+	for _, e := range events {
+		if e.Lane() == lane {
+			own = append(own, e)
+		}
+	}
+	if len(own) == 0 {
+		return FactoryFlowDocument{}, false
+	}
+	doc := FactoryFor(own, status, now, options)
+	return FactoryFlowDocument{Version: FactoryVersion, Window: doc.Window, OuterLoop: doc.OuterLoop, Flow: doc.Flows[0]}, true
 }
 
 // stationWork is the work class of each station from the contract's
