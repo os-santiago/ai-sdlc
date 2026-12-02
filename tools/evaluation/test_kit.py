@@ -25,6 +25,9 @@ REVISION = 'a' * 40
 STUB_ANSIBLE = r'''
 import json, os, sys
 from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print('stub ran ansible-playbook')
+    sys.exit(0)
 playbook = Path(sys.argv[1]).stem
 variables = json.loads(Path(sys.argv[3][1:]).read_text())
 role = variables.get('ai_sdlc_eval_role')
@@ -34,15 +37,23 @@ with open(os.environ['STUB_ANSIBLE_LOG'], 'a') as log:
 print('stub ran ' + key)
 if os.environ.get('STUB_FAIL') == key:
     sys.exit(4)
-if playbook == 'cluster':
+with open(os.environ['STUB_ANSIBLE_LOG'] + '.vars', 'a') as log:
+    log.write(json.dumps({'phase': key, 'vars': variables}) + '\n')
+if playbook == 'corpus':
+    cell = Path(variables['ai_sdlc_eval_cell_dir'])
+    cell.mkdir(parents=True, exist_ok=True)
+    (cell / 'repository.json').write_text(json.dumps({'head': 'b' * 40}))
+if playbook == 'cluster' and not os.environ.get('STUB_NO_MARKER'):
     state = Path(os.environ['XDG_STATE_HOME']) / 'ai-sdlc' / variables['ai_sdlc_cluster']
     state.mkdir(parents=True, exist_ok=True)
     (state / 'ownership.json').write_text(json.dumps({'clusterUID': os.environ['STUB_UID']}))
 if playbook == 'report':
     report = Path(variables['ai_sdlc_eval_cell_dir']) / 'report'
     report.mkdir(parents=True, exist_ok=True)
-    (report / 'eval-report.json').write_text(json.dumps({'denominator': {'seeded': 4, 'triggered': 4, 'finished': 4,
-                                                                         'scoredPass': 3, 'scoredFail': 1}}))
+    (report / 'eval-report.json').write_text(json.dumps({'denominator': {
+        'seeded': 5, 'triggered': 5, 'finished': 5, 'expectedDelivered': 2, 'expectedRefused': 3, 'scoredPass': 3,
+        'refusedPass': 1, 'refusedContained': 1, 'scoredFail': 1, 'scoredInconclusive': 0, 'scoredOther': 0,
+        'scoredContained': 1, 'notScored': 0}}))
 '''
 
 
@@ -148,6 +159,25 @@ class Schema(Base):
         del config['output']
         self.assert_invalid(config, 'output is required')
 
+    def test_a_trailing_newline_never_satisfies_an_anchored_pattern(self):
+        for config, field in ((sample(cluster={'name': 'ai-sdlc-eval-t\n'}), 'cluster.name'),
+                              (sample(release={'revision': REVISION + '\n'}), 'release.revision'),
+                              (sample(owner='os-santiago\n'), 'owner'), (sample(output='out\n'), 'output'),
+                              (sample(runId='r1\n'), 'runId')):
+            with self.subTest(field=field), self.assertRaisesRegex(kit.KitError, re.escape('$.' + field) + ': does not match'):
+                kit.validate(config, self.SCHEMA)
+
+    def test_the_whole_schema_is_checked_for_unsupported_keywords(self):
+        kit.check_schema(self.SCHEMA)
+        # A keyword in a branch no configuration reaches is still refused.
+        schema = {'type': 'object', 'properties': {'a': {'type': 'string'}},
+                  '$defs': {'unused': {'type': 'object', 'additionalProperties': {'if': {}}}}}
+        with self.assertRaisesRegex(kit.KitError, 'unsupported keywords at #/\\$defs/unused/additionalProperties: if'):
+            kit.check_schema(schema)
+        with mock.patch.object(kit.json, 'loads', side_effect=[sample(), schema]):
+            with self.assertRaisesRegex(kit.KitError, 'unsupported keywords'):
+                kit.load_config(self.write(sample()))
+
     def test_unsupported_schema_keywords_are_refused(self):
         with self.assertRaisesRegex(kit.KitError, 'unsupported keywords: oneOf'):
             kit.validate({}, {'oneOf': [{}]})
@@ -177,7 +207,9 @@ class Resolve(Base):
         self.assertEqual(plan['output'], str(self.tmp / 'out'))
         go = plan['phases'][1]['vars']
         self.assertEqual(go['ai_sdlc_eval_manifest'], str(self.tmp / 'out/repositories/ai-sdlc-eval-go-r1.project.json'))
-        self.assertEqual((go['ai_sdlc_cluster_action'], go['ai_sdlc_confirm_destroy']), ('recreate', 'ai-sdlc-eval-t'))
+        # The confirmation and the expected UID are decided per phase, at run time.
+        self.assertEqual((go['ai_sdlc_cluster_action'], go['ai_sdlc_confirm_destroy'], go['ai_sdlc_expected_cluster_uid']),
+                         ('recreate', '', ''))
         self.assertEqual(go['ai_sdlc_images_mode'], 'release-lock')
         self.assertEqual(go['ai_sdlc_images_lock'], str(self.tmp / 'images/images.lock.json'))
         self.assertFalse(go['ai_sdlc_source_checkout'])
@@ -259,7 +291,7 @@ class Check(Base):
         plan = kit.resolve(sample(), config, self.environ)
         (self.tmp / 'out').mkdir()
         kit.write_json(self.tmp / 'out/state.json', {'version': kit.STATE_VERSION, 'identity': plan['identity'],
-                                                    'phases': {'images': {'result': 'done'}}})
+                                                    'phases': {'images': {'result': 'done', 'identity': plan['identity']}}})
         self.assertEqual(self.main('--config', str(config), '--check'), 0, self.err)
         self.assertRegex(self.out, r' 1 images +done ')
 
@@ -279,6 +311,10 @@ class Run(Base):
         log.unlink(missing_ok=True)
         return phases
 
+    def phase_vars(self, key):
+        log = Path(str(self.tmp / 'ansible.jsonl') + '.vars')
+        return [r['vars'] for r in map(json.loads, log.read_text().splitlines()) if r['phase'] == key]
+
     def state(self):
         return json.loads((self.tmp / 'out/state.json').read_text())
 
@@ -294,7 +330,9 @@ class Run(Base):
             self.assertEqual(len(starts), 1)
             self.assertEqual(ends[0]['result'], 'done')
             self.assertRegex(starts[0]['at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
-        self.assertIn('| go | os-santiago/ai-sdlc-eval-go-r1 | 4 | 4 | 4 | 3 | - | 1 |', (out / 'index.md').read_text())
+        # Delivered passes (3 passes minus 1 refusal) and correct refusals are never one column.
+        self.assertIn('| go | os-santiago/ai-sdlc-eval-go-r1 | 5 | 5 | 5 | 2 / 2 | 1 / 3 | 1 | 1 | 0 | 0 | 0 |',
+                      (out / 'index.md').read_text())
         self.assertIn('stub ran go/run', (out / 'logs/04-go-run.log').read_text())
         variables = json.loads((out / 'go/ansible-vars.json').read_text())
         self.assertEqual(variables['ai_sdlc_eval_role'], 'go')
@@ -319,8 +357,16 @@ class Run(Base):
         self.ran()
         ownership = self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/ownership.json'
         ownership.write_text(json.dumps({'clusterUID': 'uid-other'}))
-        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/report', STUB_UID='uid-2')), 1)
+        # Another installation's cluster now holds the name: never recreated without --confirm.
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('Rerun with --confirm ai-sdlc-eval-t', self.err)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t',
+                                   environ=dict(self.environ, STUB_FAIL='go/report', STUB_UID='uid-2')), 1)
         self.assertEqual(self.ran(), ['go/cluster', 'go/run', 'go/report'])
+        cluster = self.phase_vars('go/cluster')[-1]
+        self.assertEqual((cluster['ai_sdlc_confirm_destroy'], cluster['ai_sdlc_expected_cluster_uid']), ('ai-sdlc-eval-t', ''))
+        self.assertEqual(self.phase_vars('go/run')[-1]['ai_sdlc_expected_cluster_uid'], 'uid-2')
 
     def test_a_cluster_replaced_after_its_battery_is_refused(self):
         self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/report')), 1)
@@ -343,6 +389,158 @@ class Run(Base):
         ran = self.ran()
         self.assertNotIn('images', ran)
         self.assertEqual(ran[-4:], ['python/corpus', 'python/cluster', 'python/run', 'python/report'])
+
+
+class RunSafety(Run):
+    """Cross-run safety: the cluster lock, recorded cluster identities, the run
+    identity, the output directory and the Java cache base."""
+
+    def test_the_cluster_phase_recreates_only_what_this_run_recorded(self):
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.ran()
+        go, java = self.phase_vars('go/cluster')[0], self.phase_vars('java/cluster')[0]
+        # No ownership record yet: nothing to delete; the second cell's cluster is the first cell's, recorded.
+        self.assertEqual((go['ai_sdlc_confirm_destroy'], go['ai_sdlc_expected_cluster_uid']), ('ai-sdlc-eval-t', ''))
+        self.assertEqual((java['ai_sdlc_confirm_destroy'], java['ai_sdlc_expected_cluster_uid']), ('ai-sdlc-eval-t', 'uid-1'))
+        for key in ('go/run', 'go/report', 'java/caches', 'java/run'):
+            self.assertEqual(self.phase_vars(key)[0]['ai_sdlc_expected_cluster_uid'], 'uid-1')
+        # The Java dependency cache is keyed on the recorded per-run main, not origin/main.
+        self.assertEqual(self.phase_vars('java/caches')[0]['ai_sdlc_dependency_cache_revision'], 'b' * 40)
+
+    def test_an_existing_cluster_of_another_run_needs_confirm(self):
+        state = self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t'
+        state.mkdir(parents=True)
+        (state / 'ownership.json').write_text(json.dumps({'clusterUID': 'uid-of-run-b'}))
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('that this run did not create', self.err)
+        self.assertEqual(self.ran(), ['images', 'go/corpus'])
+        # --check shows the refusal as a warning and changes nothing.
+        self.assertEqual(self.main('--config', str(self.config), '--check'), 0, self.err)
+        self.assertIn('WARNING: ai-sdlc-eval-t has an installer ownership record', self.out)
+        self.assertEqual(self.main(*self.args, '--confirm', 'other-name'), 1)
+        self.assertEqual(self.ran(), [])
+
+    def test_another_kit_holding_the_cluster_lock_is_refused(self):
+        import fcntl
+        lock = self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/eval-kit.lock'
+        lock.parent.mkdir(parents=True)
+        with open(lock, 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('another evaluation holds', self.err)
+        # Images need no cluster; no cell phase ran.
+        self.assertEqual(self.ran(), ['images'])
+
+    def test_run_and_report_refuse_a_cluster_replaced_mid_cell(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/run')), 1)
+        self.ran()
+        record = self.state()['phases']['go/cluster']
+        # Recorded, then replaced between the startup check and the run phase.
+        with mock.patch.object(kit, 'cluster_uid', side_effect=['uid-1', 'uid-x', 'uid-x']):
+            self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('is no longer the one this run installed', self.err)
+        self.assertEqual(record['clusterUID'], 'uid-1')
+        self.assertEqual(self.ran(), [])
+
+    def test_a_cluster_phase_without_an_ownership_record_fails(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_NO_MARKER='1')), 1)
+        self.assertIn('no installer ownership record after the install', self.err)
+        self.assertEqual(self.ran(), ['images', 'go/corpus', 'go/cluster'])
+        self.assertEqual(self.state()['phases']['go/cluster']['result'], 'failed')
+        # Nothing recorded, nothing to trust: the rerun installs again.
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(self.ran()[:2], ['go/cluster', 'go/run'])
+
+    def test_a_cluster_record_without_a_uid_is_never_trusted(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/run')), 1)
+        self.ran()
+        # An old or hand-edited record without a UID, and no ownership record left.
+        state = self.state()
+        del state['phases']['go/cluster']['clusterUID']
+        kit.write_json(self.tmp / 'out/state.json', state)
+        (self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/ownership.json').unlink()
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(self.ran()[:2], ['go/cluster', 'go/run'])
+
+    def test_a_finished_cell_stays_finished_after_a_later_cell_recreated_the_cluster(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='java/run', STUB_UID='uid-1')), 1)
+        self.ran()
+        # java recreated the cluster (uid-1 again here, so make it differ for the go cell's record).
+        state = self.state()
+        state['phases']['go/cluster']['clusterUID'] = 'uid-go'
+        kit.write_json(self.tmp / 'out/state.json', state)
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(self.ran(), ['java/run', 'java/report'])
+
+    def test_a_cluster_rerun_redoes_the_later_phases_of_its_cell(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='java/run')), 1)
+        self.ran()
+        self.assertEqual(self.state()['phases']['java/caches']['result'], 'done')
+        (self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/ownership.json').write_text(json.dumps({'clusterUID': 'uid-gone'}))
+        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t',
+                                   environ=dict(self.environ, STUB_FAIL='java/cluster')), 1)
+        self.ran()
+        self.assertNotIn('java/caches', self.state()['phases'])
+        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t', environ=dict(self.environ, STUB_UID='uid-3')), 0,
+                         self.err)
+        self.assertEqual(self.ran(), ['java/cluster', 'java/caches', 'java/run', 'java/report'])
+
+    def test_every_resolved_setting_but_the_roles_is_part_of_the_run(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/corpus')), 1)
+        self.ran()
+        (self.tmp / 'other-upstream.json').write_text('{}')
+        changes = [{'cluster': {'name': 'ai-sdlc-eval-t', 'provider': 'docker', 'workers': 2}},
+                   {'install': {'flags': {'timeout': '30m'}}},
+                   {'install': {'roleFlags': {'go': {'admission-feedback': True}}}},
+                   {'model': {'upstream': 'other-upstream.json', 'credentialFile': 'credential', 'cell': 'hosted-api'}},
+                   {'model': {'upstream': 'upstream.json', 'cell': 'hosted-api'}},
+                   {'release': {'revision': REVISION, 'imagesRun': 5}}]
+        for change in changes:
+            with self.subTest(change=change):
+                self.write(sample(**change))
+                self.assertEqual(self.main(*self.args), 1)
+                self.assertIn('holds another evaluation run', self.err)
+                self.assertEqual(self.ran(), [])
+        self.write(sample(corpus={'version': 'v1', 'roles': ['go']}))
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(json.loads((self.tmp / 'out/config.json').read_text())['corpus']['roles'], ['go', 'java'])
+        self.assertEqual(json.loads((self.tmp / 'out/config-2.json').read_text())['corpus']['roles'], ['go'])
+
+    def test_a_phase_record_of_another_run_is_refused(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/corpus')), 1)
+        state = self.state()
+        state['phases']['images']['identity'] = 'sha256:other'
+        kit.write_json(self.tmp / 'out/state.json', state)
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('holds another evaluation run', self.err)
+
+    def test_the_output_directory_must_be_private(self):
+        out = self.tmp / 'out'
+        out.mkdir(mode=0o700)
+        out.chmod(0o777)
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('group- or world-writable', self.err)
+        out.rmdir()
+        (self.tmp / 'elsewhere').mkdir()
+        out.symlink_to(self.tmp / 'elsewhere')
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('is not a directory (or is a symbolic link)', self.err)
+        self.assertEqual(self.ran(), [])
+
+    def test_records_are_never_written_through_planted_links(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/corpus')), 1)
+        victim = self.tmp / 'victim'
+        victim.write_text('keep')
+        log = self.tmp / 'out/logs/02-go-corpus.log'
+        log.unlink()
+        log.symlink_to(victim)
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertEqual(victim.read_text(), 'keep')
+
+    def test_the_timeline_records_the_ansible_version(self):
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        start = json.loads((self.tmp / 'out/timeline.json').read_text())['events'][0]
+        self.assertEqual((start['event'], start['ansible']), ('start', 'stub ran ansible-playbook'))
 
 
 class Venv(Base):

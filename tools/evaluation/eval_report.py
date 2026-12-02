@@ -525,7 +525,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
     out.sort(key=lambda r: (not r['inEvaluation'], r['repository'].lower(), r['issue']))
     inside = [r for r in out if r['inEvaluation']]
 
-    return {
+    report = {
         'version': REPORT_VERSION,
         'cell': dict(cell, repositories=repositories_of(inside)),
         'denominator': denominator(inside, len(out) - len(inside)),
@@ -535,6 +535,16 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
         'unjoined': unjoined,
         'sources': sources,
     }
+    # A resumed run: an interrupted battery's report joined with the battery
+    # that ran again. Each row is scored by its latest run, so its attempts
+    # alone would hide the earlier runs' attempts; the rows count every run.
+    batteries_seen = [src for src in sources if src['kind'] == 'battery']
+    if len(batteries_seen) > 1 and any(src['partial'] for src in batteries_seen):
+        report['resumed'] = {
+            'partialBatteries': [src['name'] for src in batteries_seen if src['partial']],
+            'issuesWithEarlierRuns': sorted(r['key'] for r in inside if (r['battery'] or {}).get('runs', 0) > 1),
+        }
+    return report
 
 
 def repositories_of(inside):
@@ -693,6 +703,12 @@ def markdown(report):
                  duration(None if w['seconds'] is None else w['seconds'] * 1000), cell(w['start']), cell(w['end']),
                  duration(None if w['attemptSeconds'] is None else w['attemptSeconds'] * 1000)),
              '', '## Denominator', '', '| Measure | Count |', '|---|---:|']
+    if report.get('resumed'):
+        r = report['resumed']
+        lines[lines.index('## Denominator'):lines.index('## Denominator')] = [
+            '**Resumed run.** Interrupted battery reports joined: %s. Issues run more than once: %s. Each issue is scored '
+            'by its latest run; its attempts and first-attempt result must be read across all runs (marked in the Attempts column).'
+            % (', '.join(r['partialBatteries']), ', '.join(r['issuesWithEarlierRuns']) or 'none'), '']
     labels = (('seeded', 'Seeded'), ('triggered', 'Triggered'), ('finished', 'Finished'),
               ('inProgressOrIncomplete', 'In progress or incomplete'), ('inProgress', '- in progress'),
               ('incomplete', '- incomplete'), ('notTriggered', 'Not triggered'), ('delivered', 'Delivered'),
@@ -727,7 +743,9 @@ def markdown(report):
             score += ': %s' % cell(r['scoreReason'])
         lines.append('| %s%s | %s | %s | %s | %s | %s | %s | %s | %s/%s/%s | %s | %s | %s | %s |' % (
             cell(r['key']), '' if r['inEvaluation'] else ' (outside)', cell(r['expected']), observed, score,
-            cell(r['category']), cell(r['cause']), cell(r['stage']), cell(r['attempts']),
+            cell(r['category']), cell(r['cause']), cell(r['stage']),
+            cell(r['attempts']) + (' (latest of %d runs)' % r['battery']['runs']
+                                   if report.get('resumed') and (r['battery'] or {}).get('runs', 0) > 1 else ''),
             generation, cell(m['review']), cell(m['total']), token_cell(r['tokens']),
             duration(r['leadTimeMs']), duration(r['activeMs']), duration(r['generativeMs'])))
     in_progress = [r['key'] for r in report['rows'] if r['observed'] == 'in-progress']

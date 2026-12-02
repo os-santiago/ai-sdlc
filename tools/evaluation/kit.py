@@ -27,6 +27,8 @@ deploy/ansible/local-evaluation/kit-requirements.txt into a virtual
 environment under the user cache (or uses --ansible-playbook).
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -34,8 +36,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -108,6 +112,32 @@ def _is_type(value, name):
     raise KitError('Unsupported schema type %r' % name)
 
 
+def _anchored(pattern):
+    """A trailing $ also matches before a final newline in Python; JSON Schema
+    (ECMA 262) means the end of the string, so the kit uses \\Z."""
+    if pattern.endswith('$') and not pattern.endswith('\\$'):
+        return pattern[:-1] + r'\Z'
+    return pattern
+
+
+def check_schema(schema, where='#'):
+    """Refuse, once and for the whole schema, any keyword this validator does
+    not implement, including in branches no configuration reaches."""
+    if not isinstance(schema, dict):
+        raise KitError('%s: a schema must be an object' % where)
+    unknown = set(schema) - JSON_KEYWORDS
+    if unknown:
+        raise KitError('Schema uses unsupported keywords at %s: %s' % (where, ', '.join(sorted(unknown))))
+    for keyword in ('properties', '$defs'):
+        for name, child in schema.get(keyword, {}).items():
+            check_schema(child, '%s/%s/%s' % (where, keyword, name))
+    for keyword in ('items', 'not', 'propertyNames'):
+        if keyword in schema:
+            check_schema(schema[keyword], '%s/%s' % (where, keyword))
+    if isinstance(schema.get('additionalProperties'), dict):
+        check_schema(schema['additionalProperties'], where + '/additionalProperties')
+
+
 def validate(value, schema, root=None, where='$'):
     """Validate value against the JSON Schema subset the evaluation schema uses.
 
@@ -134,7 +164,7 @@ def validate(value, schema, root=None, where='$'):
     if isinstance(value, str):
         if len(value) < schema.get('minLength', 0) or len(value) > schema.get('maxLength', len(value)):
             raise KitError('%s: length out of range' % where)
-        if 'pattern' in schema and not re.search(schema['pattern'], value):
+        if 'pattern' in schema and not re.search(_anchored(schema['pattern']), value):
             raise KitError('%s: does not match %s' % (where, schema['pattern']))
     if _is_type(value, 'number'):
         if 'minimum' in schema and value < schema['minimum']:
@@ -183,7 +213,9 @@ def load_config(path):
         config = json.loads(data, object_pairs_hook=_unique)
     except json.JSONDecodeError as error:
         raise KitError('%s is not JSON: %s' % (path, error)) from None
-    validate(config, json.loads(SCHEMA.read_text()))
+    schema = json.loads(SCHEMA.read_text())
+    check_schema(schema)
+    validate(config, schema)
     return config, 'sha256:' + hashlib.sha256(data).hexdigest()
 
 
@@ -301,8 +333,12 @@ def resolve(config, config_path, environ=None, head=None):
             'ai_sdlc_eval_settle_minutes': config['run']['settleMinutes'],
             # A fresh cluster per cell; the ai-sdlc-eval- name (schema) is the
             # confirmation, and the ownership checks still apply.
+            # The kit sets the confirmation and the expected cluster UID per
+            # phase (execute): only for a cluster this run recorded, or with
+            # --confirm.
             'ai_sdlc_cluster_action': 'recreate',
-            'ai_sdlc_confirm_destroy': cluster,
+            'ai_sdlc_confirm_destroy': '',
+            'ai_sdlc_expected_cluster_uid': '',
             'ai_sdlc_eval_manifest': str(repositories_dir / (name + '.project.json')),
             'ai_sdlc_install_flags': flags,
             'ai_sdlc_allowlist_during_install': bool(allowlist['enabled']),
@@ -333,9 +369,11 @@ def resolve(config, config_path, environ=None, head=None):
         cells.append({'role': role, 'repository': repository, 'dir': str(cell_dir),
                       'issues': [d['id'] for d in definitions],
                       'expect': {d['id']: d['expect'] for d in definitions}, 'installer': installer})
-    identity = {key: config[key] for key in ('runId', 'owner', 'run')}
-    identity.update(revision=release['revision'], corpus=config['corpus']['version'], cell=config['model']['cell'],
-                    cluster=cluster)
+    # Every resolved setting except the roles list, so a role can join a run
+    # later but nothing else can change under it.
+    identity = {key: config[key] for key in ('runId', 'owner', 'run', 'model', 'cluster')}
+    identity.update(release={k: v for k, v in release.items() if k not in ('imagesLock', 'imagesRun')}, images=images,
+                    corpus=config['corpus']['version'], install=config.get('install', {}))
     return {'config': config, 'output': str(output), 'images': images, 'phases': phases, 'cells': cells,
             'stateRoot': str(state_root(environ)), 'head': head,
             'identity': 'sha256:' + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()}
@@ -355,23 +393,51 @@ def read_json(path, default):
         return default
 
 
-def write_json(path, value, mode=0o600):
+def write_text(path, text, mode=0o600):
+    """Write atomically through a new temporary file (mkstemp: O_EXCL and
+    O_NOFOLLOW), so nothing planted in the directory is written through."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name('.' + path.name + '.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(descriptor, 'w') as handle:
-        handle.write(json.dumps(value, indent=2, sort_keys=True) + '\n')
-    os.replace(temporary, path)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
+    try:
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, 'w') as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def write_json(path, value, mode=0o600):
+    write_text(path, json.dumps(value, indent=2, sort_keys=True) + '\n', mode)
+
+
+def check_output_dir(output):
+    """The output directory holds the run's records and logs: it must be a
+    real directory of this user that no other user can write."""
+    try:
+        info = os.lstat(output)
+    except FileNotFoundError:
+        os.makedirs(output, mode=0o700)
+        info = os.lstat(output)
+    if not stat.S_ISDIR(info.st_mode):
+        raise KitError('%s is not a directory (or is a symbolic link)' % output)
+    if info.st_uid != os.getuid():
+        raise KitError('%s is not owned by the current user' % output)
+    if info.st_mode & 0o022:
+        raise KitError('%s is group- or world-writable; use chmod go-w or another output directory' % output)
 
 
 def load_state(plan):
     state = read_json(Path(plan['output']) / 'state.json', None)
     if state is None:
         return {'version': STATE_VERSION, 'identity': plan['identity'], 'phases': {}}
-    if state.get('version') != STATE_VERSION or state.get('identity') != plan['identity']:
+    mixed = {r.get('identity') for r in state.get('phases', {}).values()} - {plan['identity']}
+    if state.get('version') != STATE_VERSION or state.get('identity') != plan['identity'] or mixed:
         raise KitError('%s holds another evaluation run (run id, owner, revision, corpus, model cell, cluster or run '
-                       'budget differ); use a new output directory or restore the original values' % plan['output'])
+                       'budget, model, images, installer flags or provider differ); use a new output directory or '
+                       'restore the original values' % plan['output'])
     return state
 
 
@@ -469,21 +535,29 @@ def run_playbook(ansible, phase, log_path, out, environ):
     argv = [str(ansible), str(PLAYBOOKS / phase['playbook']), '-e', '@' + phase['varsFile']]
     environment = dict(environ, ANSIBLE_CONFIG=str(PLAYBOOKS / 'ansible.cfg'), ANSIBLE_NOCOLOR='1')
     Path(log_path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(log_path, 'w') as log:
-        process = subprocess.Popen(argv, cwd=PLAYBOOKS, env=environment, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True)
-        for line in process.stdout:
-            out.write(line)
-            log.write(line)
-        return process.wait()
+    descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w') as log:
+        with subprocess.Popen(argv, cwd=PLAYBOOKS, env=environment, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as process:
+            for line in process.stdout:
+                out.write(line)
+                log.write(line)
+            return process.wait()
 
 
 # -- plan and run ---------------------------------------------------------------------
 
 
-def render_plan(plan, status, ansible_note, config_path, digest):
+def render_plan(plan, status, ansible_note, config_path, digest, recreate=None):
     config, images = plan['config'], plan['images']
-    lines = ['ai-sdlc evaluation plan (--check: nothing is created, installed or run)',
+    warnings = []
+    if plan['phases'][0]['vars']['ai_sdlc_source_checkout']:
+        warnings.append('WARNING: this checkout is at %s, not release.revision %s: the issues below come from this '
+                        'checkout\'s corpus, but the run uses the corpus and tools at the revision.'
+                        % (plan['head'] or 'an unknown revision', config['release']['revision']))
+    if recreate:
+        warnings.append('WARNING: ' + recreate)
+    lines = ['ai-sdlc evaluation plan (--check: nothing is created, installed or run)'] + warnings + [
              'config:   %s (%s)' % (config_path, digest),
              'run:      %s, owner %s, corpus %s, roles %s' % (config['runId'], config['owner'], config['corpus']['version'],
                                                           ', '.join(config['corpus']['roles'])),
@@ -529,62 +603,183 @@ def render_plan(plan, status, ansible_note, config_path, digest):
 
 def write_index(plan):
     rows = ['# Evaluation run %s' % plan['config']['runId'], '',
-            '| Role | Repository | Seeded | Triggered | Finished | Pass | Contained | Fail | Inconclusive | Report |',
-            '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |']
+            'Expected deliveries and expected refusals are counted apart: a correct refusal is never a delivery.', '',
+            '| Role | Repository | Seeded | Triggered | Finished | Delivered (pass / expected) | Refused (pass / expected) '
+            '| Contained by a later gate | Fail | Inconclusive | Other score | Not scored | Report |',
+            '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |']
+
+    def ratio(passed, expected):
+        return '-' if passed is None or expected is None else '%s / %s' % (passed, expected)
+
     for cell in plan['cells']:
         report = read_json(Path(cell['dir']) / 'report' / 'eval-report.json', {})
         d = report.get('denominator', {}) if isinstance(report, dict) else {}
-        rows.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | [%s](%s/report/eval-report.md) |' % (
-            cell['role'], cell['repository'], *(d.get(k, '-') for k in ('seeded', 'triggered', 'finished', 'scoredPass',
-                                                                          'scoredContained', 'scoredFail', 'scoredInconclusive')),
-            cell['role'], cell['role']))
+        passed, refused = d.get('scoredPass'), d.get('refusedPass')
+        delivered = passed - refused if isinstance(passed, int) and isinstance(refused, int) else None
+        resumed = ' (resumed)' if isinstance(report, dict) and report.get('resumed') else ''
+        rows.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | [%s](%s/report/eval-report.md)%s |' % (
+            cell['role'], cell['repository'], *(d.get(k, '-') for k in ('seeded', 'triggered', 'finished')),
+            ratio(delivered, d.get('expectedDelivered')), ratio(refused, d.get('expectedRefused')),
+            *(d.get(k, '-') for k in ('refusedContained', 'scoredFail', 'scoredInconclusive', 'scoredOther', 'notScored')),
+            cell['role'], cell['role'], resumed))
     rows += ['', 'Each cell is reported on its own; see each report for the cell, the scores and the stop reasons.', '']
     path = Path(plan['output']) / 'index.md'
-    path.write_text('\n'.join(rows))
+    write_text(path, '\n'.join(rows))
     return path
 
 
-def execute(plan, ansible, out, environ=None):
+class ClusterLock:
+    """One kit at a time per cluster: flock on <state>/<cluster>/eval-kit.lock,
+    held for a whole cell, so two runs naming one cluster never recreate it
+    under each other."""
+
+    def __init__(self, plan):
+        self.path = Path(plan['stateRoot']) / plan['config']['cluster']['name'] / 'eval-kit.lock'
+        self.handle = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.handle = os.fdopen(descriptor, 'w')
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.handle.close()
+            raise KitError('another evaluation holds %s; wait for it, or use another cluster name' % self.path) from None
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()
+
+
+def recorded_uids(state):
+    return {r.get('clusterUID') for k, r in state.get('phases', {}).items()
+            if k.endswith('/cluster') and r.get('result') == 'done' and r.get('clusterUID')}
+
+
+def recreate_decision(plan, state, confirm):
+    """(confirmation, expected UID) for recreating the cluster, or a refusal.
+
+    No ownership record: nothing installer-owned to delete. A record whose UID
+    this run recorded: this run's own cluster. Anything else needs --confirm
+    with the cluster's name."""
+    name, uid = plan['config']['cluster']['name'], cluster_uid(plan)
+    if uid is None:
+        return name, ''
+    if uid in recorded_uids(state):
+        return name, uid
+    if confirm == name:
+        return name, ''
+    raise KitError('%s has an installer ownership record (cluster UID %s) that this run did not create; recreating it '
+                   'deletes that cluster. Rerun with --confirm %s to allow it.' % (name, uid, name))
+
+
+def phase_variables(plan, phase, state, confirm):
+    variables = dict(phase['vars'])
+    role = phase['role']
+    if phase['name'] == 'cluster':
+        variables['ai_sdlc_confirm_destroy'], variables['ai_sdlc_expected_cluster_uid'] = recreate_decision(plan, state, confirm)
+    elif phase['name'] in ('caches', 'run', 'report'):
+        recorded = state['phases'].get(role + '/cluster', {}).get('clusterUID')
+        if not recorded or cluster_uid(plan) != recorded:
+            raise KitError('the %s cluster is no longer the one this run installed for the %s cell (ownership UID %s, '
+                           'recorded %s); refusing to run or report against another cluster'
+                           % (plan['config']['cluster']['name'], role, cluster_uid(plan), recorded))
+        variables['ai_sdlc_expected_cluster_uid'] = recorded
+    if phase['name'] == 'caches':
+        # The dependency cache key uses the per-run repository's recorded main
+        # (the corpus baseline, plus the kit's removal commit for java), never
+        # the moving origin/main.
+        record = read_json(Path(variables['ai_sdlc_eval_cell_dir']) / 'repository.json', {})
+        head = record.get('head') if isinstance(record, dict) else None
+        if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head):
+            raise KitError('%s/repository.json records no baseline head; rerun the corpus phase'
+                           % variables['ai_sdlc_eval_cell_dir'])
+        variables['ai_sdlc_dependency_cache_revision'] = head
+    return variables
+
+
+def ansible_version(ansible):
+    try:
+        result = subprocess.run([str(ansible), '--version'], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return 'unknown'
+    first = (result.stdout or '').splitlines()
+    return first[0].strip() if result.returncode == 0 and first else 'unknown'
+
+
+def save_config(output, config):
+    """Keep every configuration the run used: config.json is the first, later
+    ones (a role added) are config-<n>.json beside it, never overwritten."""
+    path = output / 'config.json'
+    previous = read_json(path, None)
+    if previous is None:
+        write_json(path, config)
+    elif previous != config:
+        number = 2
+        while (output / ('config-%d.json' % number)).exists():
+            if read_json(output / ('config-%d.json' % number), None) == config:
+                return
+            number += 1
+        write_json(output / ('config-%d.json' % number), config)
+
+
+def execute(plan, ansible, out, environ=None, confirm=None):
     environ = os.environ if environ is None else environ
     output = Path(plan['output'])
+    check_output_dir(output)
     state = load_state(plan)
     status = phase_status(plan, state)
-    output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    write_json(output / 'config.json', plan['config'])
-    written = set()
-    for phase in plan['phases']:
-        if phase['varsFile'] not in written:
-            write_json(phase['varsFile'], phase['vars'])
-            written.add(phase['varsFile'])
+    save_config(output, plan['config'])
     timeline = Timeline(plan, out)
-    timeline.event('kit', 'start', identity=plan['identity'][:19])
-    for index, phase in enumerate(plan['phases'], 1):
-        key = phase['key']
-        if status[key] == 'done':
-            timeline.event(key, 'skip', reason='done')
+    timeline.event('kit', 'start', identity=plan['identity'][:19], ansible=ansible_version(ansible))
+    phases = list(enumerate(plan['phases'], 1))
+    cells = [[p for p in phases if p[1]['role'] is None]]
+    for cell in plan['cells']:
+        cells.append([p for p in phases if p[1]['role'] == cell['role']])
+    for group in cells:
+        pending = [p for p in group if status[p[1]['key']] != 'done']
+        for _, phase in group:
+            if status[phase['key']] == 'done':
+                timeline.event(phase['key'], 'skip', reason='done')
+        if not pending:
             continue
-        started = time.monotonic()
-        timeline.event(key, 'start', playbook=phase['playbook'])
-        log_path = output / 'logs' / ('%02d-%s.log' % (index, key.replace('/', '-')))
-        code = run_playbook(ansible, phase, log_path, out, environ)
-        seconds = int(time.monotonic() - started)
-        record = {'result': 'done' if code == 0 else 'failed', 'finishedAt': now(), 'seconds': seconds, 'log': str(log_path)}
-        if phase['name'] == 'cluster' and code == 0:
-            record['clusterUID'] = cluster_uid(plan)
-        state['phases'][key] = record
-        if phase['name'] == 'cluster':
-            # Later phases of this cell ran on another cluster: redo them.
-            for later in ('caches', 'run', 'report'):
-                state['phases'].pop(phase['role'] + '/' + later, None)
-        write_json(output / 'state.json', state)
-        timeline.event(key, 'end', result=record['result'], seconds=seconds)
-        if code != 0:
-            timeline.event('kit', 'stop', failed=key)
-            raise KitError('phase %s failed (exit %d); log %s. Fix the cause and rerun the same command: finished phases are skipped.'
-                           % (key, code, log_path))
+        lock = ClusterLock(plan) if group[0][1]['role'] else contextlib.nullcontext()
+        with lock:
+            for index, phase in pending:
+                run_phase(plan, phase, index, state, timeline, ansible, out, environ, confirm)
     index = write_index(plan)
     timeline.event('kit', 'end', index=str(index))
     return index
+
+
+def run_phase(plan, phase, index, state, timeline, ansible, out, environ, confirm):
+    output, key = Path(plan['output']), phase['key']
+    write_json(phase['varsFile'], phase_variables(plan, phase, state, confirm))
+    started = time.monotonic()
+    timeline.event(key, 'start', playbook=phase['playbook'])
+    log_path = output / 'logs' / ('%02d-%s.log' % (index, key.replace('/', '-')))
+    code = run_playbook(ansible, phase, log_path, out, environ)
+    seconds = int(time.monotonic() - started)
+    record = {'result': 'done' if code == 0 else 'failed', 'finishedAt': now(), 'seconds': seconds, 'log': str(log_path),
+              'identity': plan['identity']}
+    if phase['name'] == 'cluster' and code == 0:
+        record['clusterUID'] = cluster_uid(plan)
+        if not record['clusterUID']:
+            record['result'], code = 'failed', 1
+            record['error'] = 'no installer ownership record after the install'
+    state['phases'][key] = record
+    if phase['name'] == 'cluster':
+        # Later phases of this cell ran on another cluster: redo them.
+        for later in ('caches', 'run', 'report'):
+            state['phases'].pop(phase['role'] + '/' + later, None)
+    write_json(output / 'state.json', state)
+    timeline.event(key, 'end', result=record['result'], seconds=seconds)
+    if code != 0:
+        timeline.event('kit', 'stop', failed=key)
+        raise KitError('phase %s failed (%s); log %s. Fix the cause and rerun the same command: finished phases are skipped.'
+                       % (key, record.get('error') or 'exit %d' % code, log_path))
 
 
 def main(argv=None, out=None, environ=None):
@@ -596,6 +791,8 @@ def main(argv=None, out=None, environ=None):
     parser.add_argument('--check', action='store_true', help='Print the plan; create, install and run nothing')
     parser.add_argument('--venv', type=Path, help='Virtual environment for the pinned Ansible (default: under the user cache)')
     parser.add_argument('--ansible-playbook', type=Path, help='Use this ansible-playbook instead of the kit\'s virtual environment')
+    parser.add_argument('--confirm', metavar='CLUSTER',
+                        help='Allow recreating an existing installer-owned cluster of this name that this run did not create')
     args = parser.parse_args(argv)
     try:
         config, digest = load_config(args.config)
@@ -608,12 +805,18 @@ def main(argv=None, out=None, environ=None):
                                 'would be created with pip --require-hashes from %s' % REQUIREMENTS.relative_to(ROOT))
             ansible = None
         if args.check:
-            out.write(render_plan(plan, phase_status(plan, load_state(plan)), note, args.config, digest))
+            state = load_state(plan)
+            try:
+                recreate_decision(plan, state, args.confirm)
+                recreate = None
+            except KitError as refusal:
+                recreate = str(refusal)
+            out.write(render_plan(plan, phase_status(plan, state), note, args.config, digest, recreate))
             return 0
         if ansible is None:
             print('Preparing Ansible: %s' % note, file=out, flush=True)
             ansible = ensure_venv(venv)
-        index = execute(plan, ansible, out, environ)
+        index = execute(plan, ansible, out, environ, args.confirm)
         print('Evaluation reports: %s' % index, file=out)
         return 0
     except (ValueError, evalcorpus.CorpusError, OSError, subprocess.CalledProcessError) as error:

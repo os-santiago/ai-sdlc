@@ -71,6 +71,15 @@ The schema is [`spec/evaluation.schema.json`](../spec/evaluation.schema.json)
 configuration file's directory. No field holds a credential: credential
 files are named by path only.
 
+[`examples/evaluation.json`](../examples/evaluation.json) is this sample. It
+does not pass `--check` as shipped. Copy it to a directory of your own, set
+`release.revision`, and create the files it names beside it:
+
+- `images/images.lock.json` and `images/console-images.json`, the image lock
+  of that revision (or replace `imagesLock` with `imagesRun`);
+- `model-upstream.json`;
+- `model-credential`. Remove `credentialFile` if your model needs no key.
+
 ```json
 {
   "apiVersion": "ai-sdlc.io/evaluation/v1",
@@ -106,7 +115,7 @@ files are named by path only.
 | `corpus.roles` | Roles to evaluate, one cell each, in this order |
 | `model.upstream`, `model.credentialFile` | Passed to the installer |
 | `model.cell` | Model label of the cell in every report, for example `hosted-api` or `local-llama` |
-| `cluster.name` | kind cluster, recreated for every cell. Only `ai-sdlc-eval-*` names are accepted, so the kit never recreates a cluster that another workflow uses. The installer's ownership checks still apply |
+| `cluster.name` | kind cluster, recreated for every cell. Only `ai-sdlc-eval-*` names are accepted, so the kit never recreates a cluster that another workflow uses. Without asking, the kit recreates only a cluster this run recorded installing. An existing installer-owned cluster of that name that this run did not create needs `--confirm <name>` (see [Run it](#run-it)). The installer's ownership checks still apply |
 | `cluster.provider`, `cluster.workers` | `podman` (default) or `docker`; workers (default 2) |
 | `cluster.hostAllowlist` | Opt-in, `{"enabled": true, "keep": [...], "pruneNetwork": "..."}`: allowlist the node addresses in a host model service (`ai-sdlc-local-maas`) while the installer runs. Leave it out unless your host runs that service |
 | `run.attempts`, `run.timeoutMinutes`, `run.settleMinutes` | Battery budget (defaults 2, 15, 5). A corpus definition's own timeout raises `timeoutMinutes` |
@@ -133,6 +142,23 @@ Java cells never use external review repair; `eval_repos.py` refuses it.
 ./install.sh eval --config eval.json
 ```
 
+`--check` warns when this checkout is not at `release.revision`. The issues
+it lists come from this checkout's corpus, but the run uses the corpus and
+tools at the revision. It also warns when the run would need `--confirm`.
+
+**One run per cluster.** For each cell the kit holds a lock,
+`<state>/ai-sdlc/<cluster>/eval-kit.lock`, so a second evaluation naming the
+same cluster stops instead of recreating it. Before the caches, run and
+report phases, the kit and the playbooks check that the live cluster is the
+one this run installed for the cell: the `kube-system` namespace UID, as
+recorded by the installer. If an existing installer-owned cluster has the
+name and this run did not create it, the first cluster phase stops. Rerun
+with `--confirm <cluster name>` to allow deleting that cluster.
+
+The output directory must belong to you and must not be group- or
+world-writable. The kit writes its records through new temporary files and
+never follows a symbolic link it finds there.
+
 Every phase prints a UTC timestamp when it starts, ends or is skipped. The
 same events are recorded in `<output>/timeline.json`.
 
@@ -147,16 +173,25 @@ created:
 
 A rerun refuses these cases instead of guessing:
 
-- an output directory that belongs to another run (different run id, owner,
-  revision, corpus, model cell, cluster or budget). Adding a role to the
-  same run is allowed;
+- an output directory that belongs to another run. Any resolved setting
+  other than the roles list makes it another run: run id, owner, release
+  and images, corpus version, model (upstream and credential file paths,
+  cell), cluster (name, provider, workers, allowlist), budget, or installer
+  flags. Adding a role to the same run is allowed. Every configuration
+  used is kept: `config.json` first, then `config-2.json`, and so on;
 - a repository with this run's name that this run did not create;
 - a cell whose cluster was replaced after its battery ran. Its runtime data
-  is gone, so start a new run.
+  is gone, so start a new run;
+- a cell whose cluster changed between phases (another run or a manual
+  reinstall).
 
 If the battery itself was interrupted, the rerun keeps the partial report as
-`battery-partial-<time>.json` and runs the battery again. Issues it already
-delivered stay closed. For a clean measurement, start a new run id.
+`battery-partial-<time>.json` and runs the battery again. The joined report
+includes every partial report and is marked **resumed**. Each issue is
+scored by its latest run, and the report names the issues that ran more
+than once, so a retried issue never reads as a first-attempt success.
+Issues the interrupted battery already delivered stay closed. For a clean
+measurement, start a new run id.
 
 After the run, delete the per-run repositories:
 
@@ -172,7 +207,7 @@ The last cell's cluster is left running for inspection. Delete it with
 ```text
 <output>/
   index.md                    one row per role: seeded, triggered, finished, scores
-  timeline.json               every phase's start, end or skip, in UTC
+  timeline.json               every phase's start, end or skip, in UTC, and the Ansible version
   state.json                  finished phases, for the rerun
   logs/NN-<role>-<phase>.log  each playbook's output
   <role>/
@@ -186,6 +221,15 @@ The last cell's cluster is left running for inspection. Delete it with
 ```
 
 Each role is its own cell. Start with `<role>/report/eval-report.md`:
+
+In `index.md`, deliveries and refusals have separate columns:
+
+- Delivered: expected deliveries that merged, out of those expected.
+- Refused: expected refusals that were refused, out of those expected.
+- Contained: stopped by a later gate.
+- Fail, Inconclusive, Other score and Not scored.
+
+A resumed cell is marked.
 
 - **Denominator.** Issues seeded, triggered and finished. Expected deliveries
   and expected refusals are counted apart.

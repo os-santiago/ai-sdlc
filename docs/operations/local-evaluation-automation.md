@@ -90,6 +90,7 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_source_dir` | this checkout | Repository whose installer and tools run |
 | `ai_sdlc_source_checkout`, `ai_sdlc_source_worktree` | `false`, `<work dir>/source` | Run the tools from a separate worktree detached at `ai_sdlc_revision`, so the checkout running the playbooks is never switched. Refused when the worktree has local changes |
 | `ai_sdlc_state_root` | `$XDG_STATE_HOME/ai-sdlc` or `~/.local/state/ai-sdlc` | Installer state root. The cluster's state directory, kubeconfig and shared directory are always `<root>/<cluster>`, `<root>/<cluster>/kubeconfig` and `<root>/<cluster>/shared`; they are not inputs |
+| `ai_sdlc_expected_cluster_uid` | empty | `kube-system` UID of the cluster the caller expects. Every ownership check (recreate, caches, run, report) then refuses another cluster of the same name; `./install.sh eval` sets it from its run records |
 | `ai_sdlc_tool_paths` | resolved | kind and kubectl paths. Empty: `./install.sh tools`, or in check mode the installer's tool cache without downloading |
 | `ai_sdlc_data_dir` | `~/.local/share/ai-sdlc-e2e` | Image locks, manifests and model upstream files |
 | `ai_sdlc_images_mode` | `run` | `run` (lock a `containers` run) or `release-lock` (use the lock at `ai_sdlc_images_lock` as is) |
@@ -204,8 +205,9 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   matched by title and label, and a conflict creates nothing.
 - **Evaluation records.** `run.yml` never reruns a battery whose report has
   its summary. A partial report is kept as `battery-partial-<time>.json`
-  before the battery runs again. `report.yml` keeps an existing joined
-  report. It rebuilds from saved console documents when both exist, and
+  before the battery runs again. `report.yml` passes every partial report
+  to `eval_report.py` as an extra `--battery`, which marks the joined report
+  as resumed. It keeps an existing joined report. It rebuilds from saved console documents when both exist, and
   fetches again when only one does.
 - **Release locks.** In release-lock mode the lock must be a regular file
   (not a symbolic link) whose image tag is `ai_sdlc_revision`. With the

@@ -9,6 +9,15 @@
     path: "{{ ai_sdlc_eval_report_dir }}/eval-report.json"
   register: ai_sdlc_eval_report_stat
 
+# An interrupted battery left battery-partial-<time>.json (run.yml); its
+# attempts belong in the report, which then marks the run as resumed.
+- name: Find the reports of interrupted batteries
+  ansible.builtin.find:
+    paths: "{{ ai_sdlc_eval_cell_dir }}"
+    patterns: battery-partial-*.json
+    file_type: file
+  register: ai_sdlc_eval_partials
+
 - name: Check for saved console documents
   ansible.builtin.stat:
     path: "{{ ai_sdlc_eval_report_dir }}/{{ item }}.json"
@@ -32,7 +41,9 @@
 - name: Build the joined report
   ansible.builtin.command:
     argv: >-
-      {{ ['python3', 'tools/evaluation/eval_report.py', '--battery', ai_sdlc_eval_battery,
+      {{ ['python3', 'tools/evaluation/eval_report.py']
+         + (ai_sdlc_eval_partials.files | map(attribute='path') | sort | map('regex_replace', '^', '--battery=') | list)
+         + ['--battery', ai_sdlc_eval_battery,
           '--measure', ai_sdlc_measure_output_dir + '/report-' + ai_sdlc_measure_stamp + '.json']
          + (['--factory', ai_sdlc_eval_report_dir + '/factory.json', '--work', ai_sdlc_eval_report_dir + '/work.json']
             if ai_sdlc_eval_console_stat.results | selectattr('stat.exists') | list | length == 2

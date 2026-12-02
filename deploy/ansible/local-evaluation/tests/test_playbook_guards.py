@@ -213,6 +213,13 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.install_log.read_text().split(),
                          ['local', '--cluster', CLUSTER, '--provider', 'podman', '--repository', REPOSITORY])
 
+    def test_recreate_refuses_a_cluster_other_than_the_expected_one(self):
+        self.assert_failed('cluster.yml', 'the one this evaluation run recorded', **self.recreate(ai_sdlc_expected_cluster_uid='uid-9'))
+        self.assert_nothing_deleted()
+        self.assertEqual(self.run_playbook('cluster.yml', **self.recreate(ai_sdlc_expected_cluster_uid='uid-1')), 0,
+                         self.output[-3000:])
+        self.assertEqual(len(self.called('kind', 'delete', 'cluster')), 1)
+
     def test_check_mode_changes_nothing(self):
         self.assertEqual(self.run_playbook('cluster.yml', check=True, **self.recreate()), 0, self.output[-3000:])
         self.assert_nothing_deleted()
@@ -520,6 +527,16 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('corpus.yml', 'which no longer exists', **self.eval_vars())
         self.assertEqual(self.eval_calls('seed'), [])
 
+    def test_corpus_refuses_a_record_of_another_repository(self):
+        self.eval_source()
+        self.assertEqual(self.run_playbook('corpus.yml', **self.eval_vars()), 0, self.output[-3000:])
+        record = self.cell / 'repository.json'
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), repository='os-santiago/ai-sdlc-eval-go-other')))
+        self.scenario['repos'] = [self.EVAL_REPOSITORY]
+        self.eval_log.unlink()
+        self.assert_failed('corpus.yml', 'does not record ' + self.EVAL_REPOSITORY, **self.eval_vars())
+        self.assertEqual(self.eval_calls('seed'), [])
+
     def test_corpus_check_mode_creates_nothing(self):
         self.eval_source()
         self.assertEqual(self.run_playbook('corpus.yml', check=True, **self.eval_vars()), 0, self.output[-3000:])
@@ -564,6 +581,12 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('run.yml', 'lacks issue numbers for ' + self.go_ids[-1], **self.eval_vars())
         self.assertEqual(self.eval_calls('run_battery'), [])
 
+    def test_run_refuses_a_cluster_other_than_the_recorded_one(self):
+        self.eval_source()
+        self.seed_record()
+        self.assert_failed('run.yml', 'the one this evaluation run recorded', **self.eval_vars(ai_sdlc_expected_cluster_uid='uid-9'))
+        self.assertEqual(self.eval_calls('run_battery'), [])
+
     def test_run_refuses_a_cluster_without_its_ownership_record(self):
         self.eval_source()
         self.seed_record()
@@ -593,6 +616,20 @@ class PlaybookGuards(unittest.TestCase):
         self.eval_log.unlink()
         self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
         self.assertEqual(self.eval_calls('eval_report'), [])
+
+    def test_report_joins_the_attempts_of_an_interrupted_battery(self):
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        for stamp in ('20261201T020000Z', '20261201T010000Z'):
+            (self.cell / ('battery-partial-%s.json' % stamp)).write_text('{}')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        argv = self.eval_calls('eval_report')[0]
+        batteries = [a.split('=', 1)[1] if a.startswith('--battery=') else argv[i + 1]
+                     for i, a in enumerate(argv) if a.startswith('--battery')]
+        self.assertEqual(batteries, [str(self.cell / 'battery-partial-20261201T010000Z.json'),
+                                     str(self.cell / 'battery-partial-20261201T020000Z.json'), str(self.cell / 'battery.json')])
 
     def test_report_rebuilds_from_saved_console_documents(self):
         self.eval_source()

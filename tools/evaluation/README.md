@@ -223,6 +223,10 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
 - the wall time, from the first attempt's start to the last attempt's end;
 - the cell: release, image lock digest, model alias and corpus. Batteries
   from different cells are refused.
+- `resumed`, only when a partial battery report is joined with another
+  battery (an interrupted run resumed): the partial reports, and the issues
+  run more than once. Each issue is scored by its latest run, and its
+  Attempts cell then says of how many runs.
 
 Observed states say what happened (`delivered`, `stopped` with its stage
 and reason, `in-progress`, `incomplete`, `not-triggered`), never whether it

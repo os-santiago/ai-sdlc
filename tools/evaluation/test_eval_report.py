@@ -141,6 +141,20 @@ class Golden(unittest.TestCase):
                         path.write_bytes(data)
                     self.assertEqual(data, path.read_bytes(), '%s/%s differs from the expected file' % (name, filename))
 
+    def test_a_resumed_run_is_marked_and_counts_the_earlier_runs(self):
+        # The interrupted battery failed issue 1 once; the rerun delivered it at its first attempt.
+        partial = battery(progress=[attempt(1, 'failure', started='2026-12-01T00:00:00Z')], summary=False)
+        rerun = battery(entry(attempt(1, started='2026-12-01T02:00:00Z')), entry(attempt(2, started='2026-12-01T03:00:00Z')))
+        report = build(partial, rerun)
+        self.assertEqual(report['resumed'], {'partialBatteries': ['b0.json'], 'issuesWithEarlierRuns': [REPO + '#1']})
+        self.assertEqual(rows(report)[REPO + '#1']['battery']['runs'], 2)
+        md = eval_report.markdown(report)
+        self.assertIn('**Resumed run.** Interrupted battery reports joined: b0.json', md)
+        self.assertIn('1 (latest of 2 runs)', md)
+        # One battery, partial or not, is not a resumed run.
+        self.assertNotIn('resumed', build(partial))
+        self.assertNotIn('resumed', build(rerun))
+
     def test_partial_battery_keeps_the_running_issue(self):
         report = json.loads((EXPECTED / 'battery-29-partial' / 'eval-report.json').read_text())
         running = rows(report)['os-santiago/ai-sdlc-sample#195']

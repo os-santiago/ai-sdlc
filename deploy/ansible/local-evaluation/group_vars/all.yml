@@ -21,6 +21,10 @@ ai_sdlc_source_checkout: false
 ai_sdlc_source_worktree: "{{ ai_sdlc_work_dir }}/source"
 # Repository that publishes the component images.
 ai_sdlc_github_repository: os-santiago/ai-sdlc
+# UID (kube-system namespace) of the cluster the caller expects; every
+# ownership check refuses another cluster of the same name. Empty: no
+# expectation (./install.sh eval sets it from its run records).
+ai_sdlc_expected_cluster_uid: ""
 # Client tool paths (kind, kubectl, ...). Empty: resolved with
 # ./install.sh tools (in check mode: the verified cache, without downloads).
 ai_sdlc_tool_paths: {}
