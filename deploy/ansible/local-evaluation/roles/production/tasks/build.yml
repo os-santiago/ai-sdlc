@@ -1,0 +1,77 @@
+---
+# One ai-sdlc-maven-image run (tools/tekton_ci_run.py, which checks the
+# cluster's ownership record and refuses a run that did not push the
+# module's own image at the requested commit).
+- name: Resolve the bootstrap revision
+  when: ai_sdlc_production_bootstrap_revision is not defined
+  block:
+    - name: Read the base-branch head
+      ansible.builtin.command:
+        argv:
+          - git
+          - ls-remote
+          - --
+          - https://github.com/{{ ai_sdlc_production_repository }}.git
+          - refs/heads/{{ ai_sdlc_production_base_branch }}
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      register: ai_sdlc_production_head
+      changed_when: false
+      when: ai_sdlc_production_revision == ''
+
+    - name: Record the bootstrap revision
+      ansible.builtin.set_fact:
+        ai_sdlc_production_bootstrap_revision: >-
+          {{ ai_sdlc_production_revision or (ai_sdlc_production_head.stdout.split() | first | default('')) }}
+
+    - name: Require a full bootstrap revision
+      ansible.builtin.assert:
+        that: ai_sdlc_production_bootstrap_revision is match('^[0-9a-f]{40}$')
+        fail_msg: Cannot read the head of {{ ai_sdlc_production_repository }} {{ ai_sdlc_production_base_branch }}.
+        quiet: true
+
+- name: Run ai-sdlc-maven-image for {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv:
+      - python3
+      - tools/tekton_ci_run.py
+      - maven-image
+      - --cluster
+      - "{{ ai_sdlc_cluster }}"
+      - --project
+      - "{{ ai_sdlc_production_project }}"
+      - --repository
+      - "{{ ai_sdlc_production_repository }}"
+      - --module
+      - "{{ ai_sdlc_production_module.name }}"
+      - --revision
+      - "{{ ai_sdlc_production_bootstrap_revision }}"
+      - --base-image
+      - "{{ ai_sdlc_production_base_image }}"
+      - --registry-address
+      - "{{ ai_sdlc_production_registry_address }}"
+      - --wait
+      - "{{ ai_sdlc_production_build_wait_seconds }}"
+    chdir: "{{ ai_sdlc_run_dir }}"
+  environment: "{{ ai_sdlc_environment }}"
+  register: ai_sdlc_production_build
+  changed_when: true
+
+- name: Record the bootstrap image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_module_image: "{{ (ai_sdlc_production_build.stdout | from_json).image }}"
+
+- name: Require the module's own pushed image
+  ansible.builtin.assert:
+    that:
+      - (ai_sdlc_production_build.stdout | from_json).passed | default(false)
+      - ai_sdlc_production_module_image is match(ai_sdlc_production_module_pattern)
+    fail_msg: "{{ ai_sdlc_production_module.name }} was not built and pushed: {{ ai_sdlc_production_build.stdout | truncate(400) }}"
+    quiet: true
+  vars:
+    ai_sdlc_production_module_pattern: >-
+      ^{{ (ai_sdlc_production_registry_host + ':5000/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
+
+- name: Report the bootstrap image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_production_module.name }} at {{ ai_sdlc_production_bootstrap_revision }}: {{ ai_sdlc_production_module_image }}"

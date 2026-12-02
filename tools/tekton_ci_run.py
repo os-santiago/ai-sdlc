@@ -8,11 +8,14 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
   maven-dependencies  fill the shared Maven cache; current base-branch head only
   npm-lock-update     update an npm lockfile with scripts disabled
   dependency-audit    known vulnerabilities of an npm lockfile or Maven module
+  maven-image         package one module offline and push its runtime image to
+                      the delivery registry by digest (cluster administrators)
 
 Inputs are validated before any cluster access, and each PipelineRun
 references an installed pipeline (Tekton refuses inline specifications).
 """
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -32,6 +35,13 @@ REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}'
 REVISION = re.compile(r'[0-9a-f]{40}')
 PATH = re.compile(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 MIRROR = re.compile(r'https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/-]*)?')
+# The delivery registry (deploy/ansible/local-evaluation/roles/production):
+# images are named by its Service DNS name, which the production node
+# resolves through containerd's hosts.toml; CI pods reach it by cluster IP.
+DELIVERY_REGISTRY = 'registry.ai-sdlc-delivery.svc.cluster.local:5000'
+IMAGE_NAME = r'[a-z0-9]+(?:[._-][a-z0-9]+)*'
+IMAGE_MODULE = re.compile(IMAGE_NAME)
+BASE_IMAGE = re.compile(re.escape(DELIVERY_REGISTRY) + '/' + IMAGE_NAME + '(?:/' + IMAGE_NAME + r')*@sha256:[0-9a-f]{64}')
 MAVEN_ARG = re.compile(r'-[A-Za-z][A-Za-z0-9_.:=,!*/@+-]{0,199}')
 # npm update takes package names only and stays within package.json ranges.
 NPM_PACKAGE = re.compile(r'(?:@[a-z0-9][a-z0-9._-]{0,100}/)?[a-z0-9][a-z0-9._-]{0,100}')
@@ -41,7 +51,7 @@ NPM_PACKAGE = re.compile(r'(?:@[a-z0-9][a-z0-9._-]{0,100}/)?[a-z0-9][a-z0-9._-]{
 # refuses a build-test run without it). The class has
 # network=none, so fetch tasks (trusted base inputs, or npm with scripts
 # disabled) always use the default runtime.
-SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test'}
+SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test', 'ai-sdlc-maven-image': 'build-test'}
 # Candidate-code pods carry this class; a ResourceQuota allows one at a time.
 CANDIDATE_PRIORITY = 'ai-sdlc-ci-candidate'
 POD_SECURITY = {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
@@ -165,6 +175,30 @@ def maven_build_test(repository, revision, module, services, maven_args, runtime
                         module, runtime_class)
 
 
+def validate_registry_address(value):
+    host, _, port = value.rpartition(':')
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        address = None
+    if address is None or not re.fullmatch(r'[1-9][0-9]{0,4}', port) or int(port) > 65535:
+        raise ValueError('Registry address must be the registry Service cluster IP and port (IPv4:port)')
+    return value
+
+
+def maven_image(repository, revision, module, base_image, registry_address, runtime_class=None):
+    if not IMAGE_MODULE.fullmatch(module):
+        raise ValueError('maven-image modules are one lowercase path segment (the image repository name)')
+    if not BASE_IMAGE.fullmatch(base_image):
+        raise ValueError('Base image must be a delivery registry image pinned by digest: ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
+    return pipeline_run('ai-sdlc-maven-image', repository, revision,
+                        [{'name': 'module', 'value': module},
+                         {'name': 'base-image', 'value': base_image},
+                         {'name': 'registry-address', 'value': validate_registry_address(registry_address)}],
+                        [{'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton_ci_install.cache_claim(repository.lower()), 'readOnly': True}}],
+                        module, runtime_class)
+
+
 def maven_dependencies(repository, revision, module, services, maven_args, mirror_url=''):
     if mirror_url and not MIRROR.fullmatch(mirror_url):
         raise ValueError('Invalid Maven mirror URL')
@@ -224,6 +258,15 @@ def passed(observed, revision):
     commit and its tool reported exit code 0. The tasks publish a summary even
     when the tool fails, so the pipeline's own verdict is not enough."""
     summary = observed.get('summary') or {}
+    if 'image' in observed:
+        # An image run passes only with the pushed image of its own module.
+        module = summary.get('module')
+        image = observed.get('image')
+        built = (type(module) is str and IMAGE_MODULE.fullmatch(module) is not None and isinstance(image, str)
+                 and re.fullmatch(re.escape(DELIVERY_REGISTRY + '/' + module) + r'@sha256:[0-9a-f]{64}', image) is not None)
+        code = summary.get('mavenExitCode')
+        return (observed.get('succeeded') is True and observed.get('commit') == revision and built
+                and type(code) is int and code == 0)
     if 'complete' in summary:
         # An audit passes when it completed; findings are its output, not a failure.
         return observed.get('succeeded') is True and observed.get('commit') == revision and summary.get('complete') is True
@@ -242,9 +285,13 @@ def summarize(pipeline_run_object):
         except ValueError:
             summary = None
     meta = pipeline_run_object.get('metadata', {})
-    return {'pipelineRun': meta.get('namespace', '') + '/' + meta.get('name', ''), 'uid': meta.get('uid'),
-            'succeeded': {'True': True, 'False': False}.get(condition.get('status')),
-            'reason': condition.get('reason'), 'commit': results.get('commit'), 'summary': summary}
+    observed = {'pipelineRun': meta.get('namespace', '') + '/' + meta.get('name', ''), 'uid': meta.get('uid'),
+                'succeeded': {'True': True, 'False': False}.get(condition.get('status')),
+                'reason': condition.get('reason'), 'commit': results.get('commit'), 'summary': summary}
+    if meta.get('labels', {}).get('ai-sdlc.io/pipeline') == 'ai-sdlc-maven-image':
+        image = results.get('image')
+        observed['image'] = image if isinstance(image, str) and len(image) <= 300 else None
+    return observed
 
 
 def cancel(kubectl, name):
@@ -358,16 +405,21 @@ def render_from_args(args, project):
     maven_args = args.maven_arg if args.maven_arg is not None else (entry['mavenArgs'] if entry else [])
     if args.pipeline == 'maven-build-test':
         return maven_build_test(repository, args.revision, args.module, services, maven_args, runtime_class)
+    if args.pipeline == 'maven-image':
+        if args.services or args.maven_arg is not None:
+            raise ValueError('maven-image packages with fixed arguments and no services')
+        return maven_image(repository, args.revision, args.module, args.base_image or '', args.registry_address or '',
+                           runtime_class)
     return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('pipeline', choices=['maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit'])
+    parser.add_argument('pipeline', choices=['maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit', 'maven-image'])
     parser.add_argument('--cluster', default='ai-sdlc')
     parser.add_argument('--project', type=Path, help='Catalog, for example ' + str((PROJECTS / 'quarkus-super-heroes.json').relative_to(ROOT)))
     parser.add_argument('--repository', help='owner/name; defaults to the catalog repository')
-    parser.add_argument('--revision', help='Full 40-character commit SHA; maven-dependencies defaults to the base-branch head')
+    parser.add_argument('--revision', help='Full 40-character commit SHA; maven-dependencies and maven-image default to the base-branch head')
     parser.add_argument('--module', default='.')
     parser.add_argument('--services', help='Comma-separated services; defaults to the catalog entry or none')
     parser.add_argument('--maven-arg', action='append', default=None, help='Extra Maven switch; replaces the catalog arguments')
@@ -378,7 +430,9 @@ def main(argv=None):
     parser.add_argument('--package', action='append', help='npm-lock-update update mode: a package name (npm update takes no versions)')
     parser.add_argument('--registry-url', default='', help='npm-lock-update: registry or proxy URL')
     parser.add_argument('--allow-unverified', action='store_true', help='Run a catalog module whose status is unverified')
-    parser.add_argument('--runtime-class', default=SANDBOX, help='maven-build-test: sandbox RuntimeClass (default ai-sdlc-offline)')
+    parser.add_argument('--base-image', help='maven-image: runtime base, ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
+    parser.add_argument('--registry-address', help='maven-image: delivery registry Service cluster IP and port (IPv4:port)')
+    parser.add_argument('--runtime-class', default=SANDBOX, help='maven-build-test, maven-image: sandbox RuntimeClass (default ai-sdlc-offline)')
     parser.add_argument('--wait', type=int, default=0, metavar='SECONDS', help='Wait up to SECONDS for completion (0: do not wait)')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-z][a-z0-9-]{0,35}', args.cluster) or not 0 <= args.wait <= 7200:
@@ -392,6 +446,10 @@ def main(argv=None):
         args.revision = args.revision or head
         if args.revision != head:
             raise ValueError('maven-dependencies must use the current base-branch head')
+    if args.pipeline == 'maven-image' and not args.revision:
+        if project is None:
+            raise ValueError('maven-image needs --revision or the project catalog to name its base branch')
+        args.revision = base_head(project['repository'], project['baseBranch'])
     if not args.revision:
         raise ValueError('--revision is required')
     if args.pipeline in ('npm-lock-update', 'dependency-audit') and not args.directory:

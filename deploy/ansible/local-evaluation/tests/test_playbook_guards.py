@@ -11,6 +11,7 @@ Run from the repository root:
 import fcntl
 import glob
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[2]
-TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3')
+TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd')
 CLUSTER = 'stub-test'
 REPOSITORY = 'Example/App'
 TEKTON_CLAIM = 'ai-sdlc-ci-maven-cache-' + hashlib.sha256(REPOSITORY.lower().encode()).hexdigest()[:16]
@@ -120,7 +122,8 @@ class PlaybookGuards(unittest.TestCase):
                            STUB_EVAL_LOG=str(self.eval_log))
         self.calls_file.write_text('')
         command = ['ansible-playbook', str(ROOT / playbook), '-e', '@' + str(self.tmp / 'vars.json')]
-        result = subprocess.run(command + (['--check'] if check else []) + (['-vv'] if verbose else []), cwd=ROOT, env=environment,
+        verbosity = ['-' + 'v' * verbose] if isinstance(verbose, int) and not isinstance(verbose, bool) and verbose else (['-vv'] if verbose else [])
+        result = subprocess.run(command + (['--check'] if check else []) + verbosity, cwd=ROOT, env=environment,
                                 capture_output=True, text=True, timeout=600)
         self.output = result.stdout + result.stderr
         self.calls = [json.loads(line) for line in self.calls_file.read_text().splitlines()]
@@ -809,6 +812,246 @@ class PlaybookGuards(unittest.TestCase):
         self.assertIn("(convert_from(e.payload, 'UTF8')::jsonb ->> 'issueNumber') ~ '^[0-9]{1,9}$'", listing)
         self.assertIn('END AS "issueNumber"', listing)
 
+
+    # -- production ----------------------------------------------------------
+
+    BASE_DIGEST = 'sha256:' + 'e' * 64
+    PRODUCTION_REVISION = 'a' * 40
+
+    def serve(self):
+        """A local HTTP server in the NodePort range: the smoke checks' target
+        and, by HEAD, the registry behind the stub port-forward."""
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200 if test.served_digest else 404)
+                if test.served_digest:
+                    self.send_header('Docker-Content-Digest', test.served_digest)
+                self.end_headers()
+
+            def do_GET(self):
+                body = b'<html>{"status":"UP"}</html>'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        for port in range(31500, 32767):
+            try:
+                server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            except OSError:
+                continue
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return port
+        self.skipTest('no free port in the NodePort range')
+
+    def production(self, **variables):
+        self.served_digest = ''
+        ports = [self.serve(), self.serve()]
+        self.scenario.update({
+            'productionNode': {'metadata': {'name': CLUSTER + '-control-plane'}, 'spec': {},
+                               'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}},
+            'pipelines': ['ai-sdlc-maven-image'], 'registryPort': ports[0], 'pushDigest': self.BASE_DIGEST})
+        values = {'ai_sdlc_production_revision': self.PRODUCTION_REVISION, 'ai_sdlc_production_smoke_seconds': 5,
+                  'ai_sdlc_production_modules': [
+                      {'name': 'rest-villains', 'port': 8084, 'node_port': ports[0], 'database_service': 'villains-db',
+                       'database': 'villains_database', 'database_user': 'superbad', 'datasource': 'jdbc',
+                       'smoke': '/api/villains/random'},
+                      {'name': 'rest-heroes', 'port': 8083, 'node_port': ports[1], 'database_service': 'heroes-db',
+                       'database': 'heroes_database', 'database_user': 'superman', 'datasource': 'reactive',
+                       'smoke': '/api/heroes/random'}]}
+        values.update(variables)
+        return values
+
+    def run_production(self, values, check=False, verbose=False):
+        code = self.run_playbook('production.yml', check=check, verbose=verbose, **values)
+        self.scenario = json.loads((self.tmp / 'scenario.json').read_text())
+        return code
+
+    def kubectl_stdin(self, verb):
+        return [c['stdin'] for c in self.calls if c['tool'] == 'kubectl' and verb in c['argv'] and c['stdin'] is not None]
+
+    def credential(self):
+        return json.loads((self.state / 'production/registry-push.json').read_text())
+
+    def assert_no_production_write(self):
+        self.assertEqual(self.kubectl_stdin('apply') + self.kubectl_stdin('create'), [])
+        self.assertEqual([c for c in self.called('podman', 'exec') if 'sh' in c['argv']], [])
+        self.assertEqual(self.scenario.get('imageBuilds', []), [])
+
+    def test_production_bootstraps_once_without_printing_the_credential(self):
+        values = self.production()
+        # -vvv shows module arguments, so a task that carried the credential without no_log would show it.
+        self.assertEqual(self.run_production(values, verbose=3), 0, self.output[-3000:])
+        credential = self.credential()
+        self.assertEqual(stat.S_IMODE((self.state / 'production/registry-push.json').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.state / 'production').stat().st_mode), 0o700)
+        self.assertRegex(credential['password'], r'^[A-Za-z0-9]{40}$')
+        auth = __import__('base64').b64encode(('ai-sdlc-ci:' + credential['password']).encode()).decode()
+        for secret in (credential['password'], auth):
+            self.assertNotIn(secret, self.output)
+        # The password reaches only htpasswd, the CI push Secret and podman login, by standard input.
+        holders = [c for c in self.calls if c['stdin'] and (credential['password'] in c['stdin'] or auth in c['stdin'])]
+        self.assertEqual(sorted((c['tool'], c['argv'][0] if c['tool'] == 'podman' else '') for c in holders),
+                         [('kubectl', ''), ('podman', 'login')])
+        self.assertTrue(all(credential['password'] not in ' '.join(c['argv']) for c in self.calls))
+        self.assertEqual(sorted(self.scenario['secrets']), ['ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd',
+                                                           'ai-sdlc-production/rest-heroes-database',
+                                                           'ai-sdlc-production/rest-villains-database'])
+        push = next(json.loads(d) for d in self.kubectl_stdin('apply') if '"ai-sdlc-registry-push"' in d)
+        self.assertEqual(push['type'], 'kubernetes.io/dockerconfigjson')
+        self.assertEqual(list(json.loads(push['stringData']['.dockerconfigjson'])['auths']), ['10.96.200.50:5000'])
+        # The node maps the Service name to the fixed cluster IP.
+        hosts = self.scenario['nodeFiles']['/etc/containerd/certs.d/registry.ai-sdlc-delivery.svc.cluster.local:5000/hosts.toml']
+        self.assertIn('server = "http://10.96.200.50:5000"', hosts)
+        self.assertIn('[host."http://10.96.200.50:5000"]', hosts)
+        manifests = '\n'.join(self.kubectl_stdin('apply'))
+        self.assertIn('clusterIP: 10.96.200.50', manifests)
+        self.assertIn('cidr: 127.0.0.1/32', manifests, 'the registry admits the production node')
+        self.assertIn('ai-sdlc.io/credential-revision: "%s"' % credential['revision'], manifests)
+        # One maven-image run per module, from the pinned base, at the revision.
+        base = 'registry.ai-sdlc-delivery.svc.cluster.local:5000/superheroes-jvm-base@' + self.BASE_DIGEST
+        builds = self.scenario['imageBuilds']
+        self.assertEqual([b[b.index('--module') + 1] for b in builds], ['rest-villains', 'rest-heroes'])
+        for build in builds:
+            value = lambda flag: build[build.index(flag) + 1]
+            self.assertEqual((value('--base-image'), value('--registry-address'), value('--revision'), value('--cluster')),
+                             (base, '10.96.200.50:5000', self.PRODUCTION_REVISION, CLUSTER))
+        for module, digest in (('rest-villains', '%064x' % 1), ('rest-heroes', '%064x' % 2)):
+            self.assertIn('image: registry.ai-sdlc-delivery.svc.cluster.local:5000/%s@sha256:%s' % (module, digest), manifests)
+        self.assertIn('QUARKUS_DATASOURCE_REACTIVE_URL', manifests)
+        self.assertIn('value: postgresql://heroes-db:5432/heroes_database', manifests)
+        self.assertIn('value: jdbc:postgresql://villains-db:5432/villains_database', manifests)
+        self.assertEqual(manifests.count('name: QUARKUS_OTEL_SDK_DISABLED'), 2)
+        self.assertEqual(manifests.count('kubernetes.io/hostname: ' + CLUSTER + '-control-plane'), 5)
+        self.assertNotIn('get-data', manifests)
+        self.assertNotIn('initContainers', manifests)
+        self.assertEqual(len(self.scenario['builds']), 1, 'the base is built once')
+        self.assertEqual(json.loads((self.state / 'production/base-image.json').read_text())['digest'], self.BASE_DIGEST)
+
+        # A rerun changes nothing: the credential, the base the registry still
+        # serves, the images the Deployments run and the node mapping stay.
+        self.served_digest = self.BASE_DIGEST
+        self.scenario.update({'registryIP': '10.96.200.50', 'diffRc': 0, 'imageBuilds': [], 'builds': [],
+                              'deployments': {m: 'registry.ai-sdlc-delivery.svc.cluster.local:5000/%s@sha256:%s' % (m, 'f' * 64)
+                                              for m in ('rest-villains', 'rest-heroes')}})
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        self.assertEqual(self.credential(), credential)
+        self.assert_no_production_write()
+        self.assertEqual(self.scenario['builds'], [])
+        self.assertEqual(self.kubectl_stdin('diff')[-1].count('@sha256:' + 'f' * 64), 1, 'the running image is kept')
+        self.assertRegex(self.output, r'changed=0 ')
+
+    def test_production_rotates_the_credential_when_its_file_is_removed(self):
+        values = self.production()
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        first = self.credential()
+        (self.state / 'production/registry-push.json').unlink()
+        self.scenario.update({'registryIP': '10.96.200.50', 'deployments': {
+            m: 'registry.ai-sdlc-delivery.svc.cluster.local:5000/%s@sha256:%s' % (m, 'f' * 64) for m in ('rest-villains', 'rest-heroes')}})
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        second = self.credential()
+        self.assertNotEqual(first['password'], second['password'])
+        applied = self.kubectl_stdin('apply')
+        self.assertEqual(sum('"registry-htpasswd"' in d for d in applied), 1)
+        self.assertEqual(sum('"ai-sdlc-registry-push"' in d for d in applied), 1)
+        self.assertIn('ai-sdlc.io/credential-revision: "%s"' % second['revision'], '\n'.join(applied))
+        self.assertEqual(self.kubectl_stdin('create'), [], 'database Secrets are kept')
+
+    def test_production_refuses_check_mode(self):
+        self.assertNotEqual(self.run_production(self.production(), check=True), 0)
+        self.assertIn('no preview mode', self.output)
+        self.assert_no_production_write()
+
+    def test_production_refuses_unpinned_images_and_bad_addresses_before_any_change(self):
+        for change, message in ((dict(ai_sdlc_production_registry_cluster_ip='10.96.300.1'), 'Invalid production inputs'),
+                                (dict(ai_sdlc_production_postgres_image='docker.io/library/postgres:18'), 'Invalid production inputs'),
+                                (dict(ai_sdlc_production_registry_host='registry.example.com'), 'Invalid production inputs'),
+                                (dict(ai_sdlc_production_revision='main'), 'Invalid production inputs')):
+            self.assertNotEqual(self.run_production(self.production(**change)), 0)
+            self.assertIn(message, self.output)
+            self.assert_no_production_write()
+        values = self.production()
+        values['ai_sdlc_production_modules'][1]['datasource'] = 'mongodb'
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Invalid production module rest-heroes', self.output)
+        values = self.production()
+        values['ai_sdlc_production_modules'][0]['node_port'] = 8080
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Invalid production module rest-villains', self.output)
+        self.assert_no_production_write()
+        self.assertFalse((self.state / 'production').exists())
+
+    def test_production_refuses_a_cluster_it_does_not_own(self):
+        values = self.production()
+        self.write_marker(clusterUID='uid-9')
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('is not the cluster its ownership record names', self.output)
+        self.assert_no_production_write()
+
+    def test_production_refuses_a_tainted_node_and_a_missing_pipeline(self):
+        values = self.production()
+        self.scenario['productionNode']['spec']['taints'] = [{'key': 'ai-sdlc.io/sandbox', 'value': 'true', 'effect': 'NoSchedule'}]
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('is tainted', self.output)
+        self.assert_no_production_write()
+        self.scenario['productionNode']['spec'] = {}
+        self.scenario['pipelines'] = []
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Require the image pipeline', self.output)
+        self.assert_no_production_write()
+
+    def test_production_refuses_a_registry_at_another_address_before_writing_secrets(self):
+        values = self.production()
+        self.scenario['registryIP'] = '10.96.7.7'
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('already has cluster IP 10.96.7.7', self.output)
+        self.assertEqual([d for d in self.kubectl_stdin('apply') if '"kind": "Secret"' in d], [])
+
+    def test_production_refuses_a_readable_or_linked_credential_file(self):
+        values = self.production()
+        directory = self.state / 'production'
+        directory.mkdir(mode=0o700)
+        credential = directory / 'registry-push.json'
+        credential.write_text(json.dumps({'user': 'ai-sdlc-ci', 'password': 'p' * 40, 'revision': 'a' * 16}))
+        credential.chmod(0o644)
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('must be a regular file with mode 0600', self.output)
+        credential.unlink()
+        elsewhere = self.tmp / 'elsewhere.json'
+        elsewhere.write_text('{}')
+        elsewhere.chmod(0o600)
+        credential.symlink_to(elsewhere)
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('must be a regular file with mode 0600', self.output)
+        self.assertEqual([d for d in self.kubectl_stdin('apply') if '"kind": "Secret"' in d], [])
+
+    def test_production_refuses_a_failed_build_and_deploys_nothing(self):
+        values = self.production()
+        self.scenario['buildPasses'] = False
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertEqual(len(self.scenario['imageBuilds']), 1)
+        self.assertEqual([d for d in self.kubectl_stdin('apply') if 'kind: Deployment' in d and 'rest-villains' in d], [])
+        # A tool result that does not pass, or names another module's image,
+        # is refused even when the tool exits 0.
+        for change in ({'buildExit': 0}, {'buildPasses': True, 'imageModule': 'rest-heroes'}):
+            self.scenario.update(dict({'imageBuilds': []}, **change))
+            self.assertNotEqual(self.run_production(values), 0)
+            self.assertIn('rest-villains was not built and pushed', self.output)
+            self.assertEqual([d for d in self.kubectl_stdin('apply') if 'kind: Deployment' in d and 'rest-villains' in d], [])
+
+    def test_production_refuses_a_node_that_cannot_pull_from_the_registry(self):
+        values = self.production()
+        self.scenario['pullFails'] = True
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Pull the base image on the production node', self.output)
+        self.assertEqual(self.scenario.get('imageBuilds', []), [])
 
 if __name__ == '__main__':
     unittest.main()

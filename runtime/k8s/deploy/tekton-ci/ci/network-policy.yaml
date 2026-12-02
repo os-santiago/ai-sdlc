@@ -4,7 +4,9 @@
 # pods; they may use cluster DNS and public HTTPS (TCP 443) to non-private
 # addresses. Private, link-local, shared and loopback ranges are excluded, so
 # no pod reaches the Kubernetes API, node addresses or cluster Services.
-# maven-build-test carries no label and has no network at all. Enforcement
+# maven-build-test carries no label and has no network at all.
+# oci-image-append alone carries ai-sdlc.io/ci-egress: registry and reaches
+# only the delivery registry (ai-sdlc-ci-registry below). Enforcement
 # can start a few seconds after a pod starts; tasks that run code wait for it.
 # Sidecar services (for example PostgreSQL) are reached over the pod's own
 # loopback interface, which NetworkPolicy does not filter.
@@ -107,3 +109,31 @@ spec:
           port: 8080
         - protocol: TCP
           port: 8081
+---
+# The image push of ai-sdlc-maven-image: pods labelled ai-sdlc.io/ci-egress:
+# registry (only the oci-image-append task) reach the delivery registry pods
+# on TCP 5000, and nothing else, not even DNS: the caller passes the registry
+# Service's cluster IP. The registry's own policy admits these pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-sdlc-ci-registry
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  podSelector:
+    matchLabels:
+      ai-sdlc.io/ci-egress: registry
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-sdlc-delivery
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: delivery-registry
+      ports:
+        - protocol: TCP
+          port: 5000

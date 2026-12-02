@@ -1,0 +1,128 @@
+---
+# The production baseline of the delivery demo, in order: inputs, cluster
+# ownership, the push credential, the registry, the production node's
+# containerd mapping, the runtime base image, the bootstrap images and the
+# modules, then a smoke check from this host. Every step is idempotent: a
+# rerun keeps the credential, the base image and the images the Deployments
+# run (ai_sdlc_production_rebuild builds new ones).
+- name: Validate the production inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_registry_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_registry_host == 'registry.' + ai_sdlc_production_registry_namespace + '.svc.cluster.local'
+      - ai_sdlc_production_registry_cluster_ip is match('^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$')
+      - ai_sdlc_production_registry_image is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - ai_sdlc_production_postgres_image is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - ai_sdlc_production_base_from is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - ai_sdlc_production_base_repository is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
+      - ai_sdlc_production_registry_user is match('^[a-z0-9][a-z0-9-]{0,31}$')
+      - ai_sdlc_production_repository is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$')
+      - ai_sdlc_production_revision == '' or ai_sdlc_production_revision is match('^[0-9a-f]{40}$')
+      - ai_sdlc_production_modules | length > 0
+      - ai_sdlc_production_modules | map(attribute='name') | unique | length == ai_sdlc_production_modules | length
+      - ai_sdlc_production_modules | map(attribute='node_port') | unique | length == ai_sdlc_production_modules | length
+    fail_msg: >-
+      Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
+      an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty) and distinct modules.
+    quiet: true
+
+- name: Validate the modules
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
+      - item.database_service is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - item.database is match('^[a-z_][a-z0-9_]{0,62}$')
+      - item.database_user is match('^[a-z_][a-z0-9_]{0,62}$')
+      - item.datasource in ['jdbc', 'reactive']
+      - item.port | int > 0 and item.port | int < 65536
+      - item.node_port | int >= 30000 and item.node_port | int <= 32767
+      - item.smoke is match('^/[A-Za-z0-9/_.-]*$')
+    fail_msg: >-
+      Invalid production module {{ item.name | default('?') }}: name, database names, datasource (jdbc or reactive),
+      port, NodePort (30000-32767) or smoke path.
+    quiet: true
+  loop: "{{ ai_sdlc_production_modules }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+
+- name: Derive the production paths and names
+  ansible.builtin.set_fact:
+    ai_sdlc_production_state_dir: "{{ ai_sdlc_state_dir }}/production"
+    ai_sdlc_production_node_name: "{{ ai_sdlc_production_node or ai_sdlc_cluster + '-control-plane' }}"
+    ai_sdlc_production_registry_address: "{{ ai_sdlc_production_registry_cluster_ip }}:5000"
+
+- name: Read the production node
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'node', ai_sdlc_production_node_name, '-o', 'json'] }}"
+  register: ai_sdlc_production_node_raw
+  changed_when: false
+  check_mode: false
+
+- name: Record the production node address
+  ansible.builtin.set_fact:
+    ai_sdlc_production_node_ip: >-
+      {{ (ai_sdlc_production_node_raw.stdout | from_json).status.addresses
+         | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | first | default('') }}
+    ai_sdlc_production_node_taints: "{{ (ai_sdlc_production_node_raw.stdout | from_json).spec.taints | default([]) }}"
+
+- name: Require a schedulable production node with an address
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_node_ip is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+      - ai_sdlc_production_node_taints | selectattr('effect', 'in', ['NoSchedule', 'NoExecute']) | list | length == 0
+    fail_msg: >-
+      {{ ai_sdlc_production_node_name }} has no IPv4 InternalIP or is tainted; the production workloads carry no
+      tolerations. Set ai_sdlc_production_node to an untainted node.
+    quiet: true
+
+- name: Require the image pipeline
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'pipeline.tekton.dev', 'ai-sdlc-maven-image', '-n', 'ai-sdlc-ci', '-o', 'name', '--ignore-not-found'] }}"
+  register: ai_sdlc_production_pipeline
+  changed_when: false
+  check_mode: false
+  failed_when: ai_sdlc_production_pipeline.rc != 0 or ai_sdlc_production_pipeline.stdout == ''
+
+- name: Prepare the push credential
+  ansible.builtin.include_tasks: credential.yml
+
+- name: Reconcile the delivery registry
+  ansible.builtin.include_tasks: registry.yml
+
+- name: Map the registry name on the production node
+  ansible.builtin.include_tasks: node.yml
+
+- name: Make the runtime base image present
+  ansible.builtin.include_tasks: base.yml
+
+- name: Create the production namespace
+  ansible.builtin.include_tasks: namespace.yml
+  vars:
+    ai_sdlc_production_namespace_name: "{{ ai_sdlc_production_namespace }}"
+
+- name: Reconcile the production default-deny policy
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    ai_sdlc_production_manifest: "{{ lookup('ansible.builtin.template', 'production.yaml.j2') }}"
+    ai_sdlc_production_manifest_name: production default-deny policy
+
+- name: Deploy each module
+  ansible.builtin.include_tasks: module.yml
+  loop: "{{ ai_sdlc_production_modules }}"
+  loop_control:
+    loop_var: ai_sdlc_production_module
+    label: "{{ ai_sdlc_production_module.name }}"
+
+- name: Report the production URLs
+  ansible.builtin.debug:
+    msg: >-
+      {{ ai_sdlc_production_modules | map(attribute='name')
+         | zip(ai_sdlc_production_modules | map(attribute='node_port')
+               | map('regex_replace', '^', 'http://' + ai_sdlc_production_node_ip + ':') | map('regex_replace', '$', '/'))
+         | map('join', ' -> ') | list }}

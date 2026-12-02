@@ -1,0 +1,87 @@
+# Build the runtime image of one Quarkus module at an immutable commit:
+# check out the commit, package it offline under the sandbox (the
+# maven-build-test task with -DskipTests -DskipITs, so verify stops after
+# packaging and the dependencies come only from the read-only shared cache),
+# then append target/quarkus-app to the pinned runtime base and push it to the
+# delivery registry (oci-image-append). The image result is the pushed
+# reference pinned by digest. Admission allows only cluster administrators to
+# run it, because its last task holds the registry push credential.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-image
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Package one Maven module offline at an immutable SHA and push its runtime image by digest.
+  params:
+    - name: repository
+      type: string
+    - name: revision
+      type: string
+    - name: module
+      type: string
+    - name: base-image
+      type: string
+    - name: registry-address
+      type: string
+  workspaces:
+    - name: source
+    - name: maven-cache
+  tasks:
+    - name: checkout
+      taskRef:
+        name: source-checkout
+      params:
+        - name: repository
+          value: $(params.repository)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: source
+    - name: build-test
+      runAfter: [checkout]
+      taskRef:
+        name: maven-build-test
+      params:
+        - name: module
+          value: $(params.module)
+        - name: services
+          value: none
+        - name: maven-args
+          value: ["-DskipTests", "-DskipITs"]
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: image
+      runAfter: [build-test]
+      taskRef:
+        name: oci-image-append
+      params:
+        - name: repository
+          value: $(params.repository)
+        # The commit the checkout task verified, not the requested value.
+        - name: revision
+          value: $(tasks.checkout.results.commit)
+        - name: module
+          value: $(params.module)
+        - name: base-image
+          value: $(params.base-image)
+        - name: registry-address
+          value: $(params.registry-address)
+        - name: build-summary
+          value: $(tasks.build-test.results.summary)
+      workspaces:
+        - name: source
+          workspace: source
+  results:
+    - name: commit
+      value: $(tasks.checkout.results.commit)
+    - name: summary
+      value: $(tasks.build-test.results.summary)
+    - name: image
+      value: $(tasks.image.results.image)
