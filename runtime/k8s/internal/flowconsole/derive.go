@@ -1,5 +1,5 @@
 // Package flowconsole is the read-only flow console: it derives
-// ai-sdlc.flow-event/v1 events from the authoritative journal (or replays a
+// ai-sdlc.flow-event/v3 events from the authoritative journal (or replays a
 // recorded fixture), keeps a bounded cursor-addressed history, and serves it
 // as Server-Sent Events, a JSON snapshot and an embedded static UI.
 //
@@ -60,6 +60,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
+	d.deliveries(j.Deliveries, j.DeliveryEffects)
 	// Admissions last: a rejection is labelled from the work events above.
 	d.admissions(j.Admissions, d.mergedIssues(j.Merges), d.workTransitions())
 	flowevent.Sort(d.out)

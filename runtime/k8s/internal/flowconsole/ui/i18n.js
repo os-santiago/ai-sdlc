@@ -82,6 +82,10 @@ window.FLOW_I18N = {
     'src.partial': ' · some journals not granted yet (tool runs, external review, repairs or verification stops)',
     'lg.generative': 'Generative: model calls (bottom ticks) and captured model output', 'lg.automated': 'Automated: Tekton tool runs (top edge) and every other step',
     'stage.external-review': 'external review', 'verb.external-review': 'repairing review', 'noun.external-review': 'external review',
+    'stage.build': 'build', 'verb.build': 'building', 'noun.build': 'build',
+    'stage.release': 'release', 'verb.release': 'releasing', 'noun.release': 'release',
+    'stage.deploy': 'deploy', 'verb.deploy': 'deploying', 'noun.deploy': 'deployment',
+    'stage.production-verify': 'verify production', 'verb.production-verify': 'verifying production', 'noun.production-verify': 'production verification',
     'lg.cluster': 'Nearby markers (count)', 'lg.calls': 'Model calls (ticks)', 'lg.chip': 'Short run (stage initial)', 'lg.attempt': 'Next attempt begins',
     // Factory view (factory.js, /api/factory).
     'view.aria': 'View', 'view.timeline': 'Timeline', 'view.factory': 'Factory', 'view.factory.title': 'The flow as a factory: yield, stations, bottleneck, lots and incidents',
@@ -215,6 +219,10 @@ window.FLOW_I18N = {
     'src.partial': ' · algunos diarios aún sin permiso (herramientas, revisión externa, reparaciones o detenciones de verificación)',
     'lg.generative': 'Generativo: llamadas al modelo (marcas abajo) y salida del modelo capturada', 'lg.automated': 'Automatizado: ejecuciones de herramientas Tekton (borde superior) y todo otro paso',
     'stage.external-review': 'revisión externa', 'verb.external-review': 'reparando revisión', 'noun.external-review': 'revisión externa',
+    'stage.build': 'construir', 'verb.build': 'construyendo', 'noun.build': 'construcción',
+    'stage.release': 'liberar', 'verb.release': 'liberando', 'noun.release': 'liberación',
+    'stage.deploy': 'desplegar', 'verb.deploy': 'desplegando', 'noun.deploy': 'despliegue',
+    'stage.production-verify': 'verificar producción', 'verb.production-verify': 'verificando producción', 'noun.production-verify': 'verificación en producción',
     'lg.cluster': 'Marcas cercanas (cantidad)', 'lg.calls': 'Llamadas al modelo (marcas)', 'lg.chip': 'Ejecución corta (inicial de la etapa)', 'lg.attempt': 'Comienza el siguiente intento',
     // Vista de fábrica (factory.js, /api/factory).
     'view.aria': 'Vista', 'view.timeline': 'Línea de tiempo', 'view.factory': 'Fábrica', 'view.factory.title': 'El flujo como fábrica: rendimiento, estaciones, cuello de botella, lotes e incidentes',

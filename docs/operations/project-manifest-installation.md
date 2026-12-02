@@ -408,7 +408,7 @@ digest of the base image you pushed to the registry.
 | Field | Rule |
 |---|---|
 | `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment). It cannot be `default`, a `kube-*` namespace or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `local-path-storage`, `tekton-pipelines`, `tekton-pipelines-resolvers`) |
-| `registry` | `host:port`: a lowercase cluster DNS name or an IPv4 address, and a port from 1 to 65535. No scheme, credentials, path, query or IPv6 literal |
+| `registry` | `host:port`: a lowercase cluster DNS name or an IPv4 address, and a port from 1 to 65535. No scheme, credentials, path, query or IPv6 literal. With `--delivery` it must be the pinned delivery registry, `registry.ai-sdlc-delivery.svc.cluster.local:5000` |
 | `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest. Each repository path component starts and ends with a lowercase letter or digit, separated only by `.`, `_`, `__` or dashes (OCI distribution) |
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
@@ -456,9 +456,13 @@ existing installation, the environment its authority policy is bound to),
 without `--merge` (delivery acts on merged changes) and without `--tekton-ci`
 (the reviewed catalog builds the images). It sets the chart's
 `delivery.enabled`, which refuses to render without merge and a bound manifest
-whose `delivery.namespace` equals the policy environment. The station's
-workloads come with the delivery controller; the plan and the installation
-record report `deliveryStation` with the namespace. `deliveryEnabled` keeps
+whose `delivery.namespace` equals the policy environment. The installer and
+the chart also refuse a `delivery.registry` other than the pinned delivery
+registry (`registry.ai-sdlc-delivery.svc.cluster.local:5000`). The option runs
+the [delivery controller](delivery-controller.md); its image pin
+`delivery-images.json` (`tools/install_images.py --include-delivery`) must sit
+beside the image lock or be passed with `--delivery-images`. The plan and the
+installation record report `deliveryStation` with the namespace. `deliveryEnabled` keeps
 its meaning (autonomous issue-to-production delivery) and stays `false`.
 
 An installation keeps the manifest it was installed with. Supplying a different

@@ -168,7 +168,9 @@ spec:
   policyTypes: [Ingress, Egress]
 ---
 # Pushes come only from the CI image task (ai-sdlc.io/ci-egress: registry);
-# pulls come from the production node's containerd, by node address. Egress
+# pulls come from the production node's containerd, by node address, and the
+# delivery controller reads manifests and image configurations (anonymous:
+# it holds no push credential) to verify a release. Egress
 # is a policy type without rules: the registry reaches nothing (an explicit
 # empty list would make every server-side apply a change).
 apiVersion: networking.k8s.io/v1
@@ -191,6 +193,12 @@ spec:
           podSelector:
             matchLabels:
               ai-sdlc.io/ci-egress: registry
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-sdlc-runtime
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: delivery-controller
 {% for address in ai_sdlc_production_registry_node_addresses %}
         - ipBlock:
             cidr: {{ address }}/32

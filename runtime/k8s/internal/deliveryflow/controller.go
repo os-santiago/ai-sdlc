@@ -1,0 +1,691 @@
+package deliveryflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/deployment"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// ErrDeliveryFlow is the controller's single sanitized error.
+var ErrDeliveryFlow = errors.New("delivery reconciliation stopped safely")
+
+// Installed is the reviewed scope loaded on every poll: the authority
+// policy's repository and environment, and the bound manifest's delivery
+// section.
+type Installed struct {
+	Repository  string
+	Environment string
+	Delivery    project.Delivery
+}
+
+// Settings are the controller's installation values (chart or installer),
+// never taken from the manifest.
+type Settings struct {
+	// Registry is the pinned delivery registry (host:port). A manifest whose
+	// delivery.registry differs is refused: the controller builds, pushes
+	// (through the CI task's credential) and reads only this registry.
+	Registry string
+	// RegistryAddress, when set, is the registry's IPv4:port for CI pods;
+	// otherwise Registry's host is resolved.
+	RegistryAddress string
+	RuntimeClass    string
+	// Window bounds how old a merge may be to be delivered.
+	Window time.Duration
+	// Lease is the claim lease, renewed on every observation.
+	Lease time.Duration
+	// Poll is the observation interval while a build, rollout or smoke
+	// check is pending.
+	Poll time.Duration
+	// BuildTimeout bounds the image pipeline (it has its own 1h timeout).
+	BuildTimeout time.Duration
+}
+
+// Controller runs one delivery at a time.
+type Controller struct {
+	Journal   Journal
+	Load      func() (Installed, error)
+	Pipelines Pipelines
+	Registry  Registry
+	Cluster   Cluster
+	Prober    Prober
+	// Lookup resolves the registry host when Settings.RegistryAddress is empty.
+	Lookup   func(context.Context, string) ([]string, error)
+	Settings Settings
+	// Now and Sleep are the clock (tests replace them).
+	Now   func() time.Time
+	Sleep func(ctx context.Context, d time.Duration) error
+	// Log receives one bounded line per transition (no content, no secret).
+	Log func(string)
+}
+
+func (c *Controller) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *Controller) sleep(ctx context.Context, d time.Duration) error {
+	if c.Sleep != nil {
+		return c.Sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Controller) log(s string) {
+	if c.Log != nil {
+		c.Log(s)
+	}
+}
+
+func (c *Controller) settings() Settings {
+	s := c.Settings
+	if s.Window <= 0 {
+		s.Window = 6 * time.Hour
+	}
+	if s.Lease <= 0 {
+		s.Lease = 2 * time.Minute
+	}
+	if s.Poll <= 0 {
+		s.Poll = 5 * time.Second
+	}
+	if s.BuildTimeout <= 0 {
+		s.BuildTimeout = 70 * time.Minute
+	}
+	return s
+}
+
+// guard returns the pre-claim stop reason that refuses every delivery of the
+// installed scope, or "".
+func (c *Controller) guard(inst Installed) string {
+	if inst.Delivery.RequireEnvironment(inst.Environment) != nil {
+		return "environment-mismatch"
+	}
+	// An unset pinned registry never equals a valid manifest registry.
+	if inst.Delivery.Registry != c.Settings.Registry {
+		return "registry-mismatch"
+	}
+	return ""
+}
+
+// PollOnce recovers lapsed claims, records the runs of new merges, then
+// claims and delivers at most one run. It returns a bounded state name.
+func (c *Controller) PollOnce(ctx context.Context) (string, error) {
+	if c.Journal == nil || c.Load == nil {
+		return "", ErrDeliveryFlow
+	}
+	if n, err := c.Journal.RecoverDeliveries(ctx); err != nil {
+		return "", ErrDeliveryFlow
+	} else if n > 0 {
+		c.log("delivery-recovered runs=" + strconv.Itoa(n))
+	}
+	inst, err := c.Load()
+	if err != nil {
+		return "", ErrDeliveryFlow
+	}
+	if err := c.enqueue(ctx, inst); err != nil {
+		return "", ErrDeliveryFlow
+	}
+	run, ok, err := c.Journal.ClaimDelivery(ctx, c.settings().Lease)
+	if err != nil {
+		return "", ErrDeliveryFlow
+	}
+	if !ok {
+		return "delivery-idle", nil
+	}
+	state, err := c.deliver(ctx, inst, &run)
+	c.log("delivery-" + state + " module=" + run.Module + " revision=" + run.SourceSHA[:12])
+	return "delivery-" + state, err
+}
+
+// enqueue records the runs of every new verified merge of the repository.
+func (c *Controller) enqueue(ctx context.Context, inst Installed) error {
+	ids, err := c.Journal.UndeliveredMerges(ctx, inst.Repository, c.now().Add(-c.settings().Window), 20)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		source, paths, err := c.Journal.ReadDeliverySource(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrDeliveryChangedPaths) {
+			// An unverifiable record is never delivered; it is retried on
+			// the next poll and stays visible as undelivered.
+			c.log("delivery-unverified-merge")
+			continue
+		}
+		if source.Repository != inst.Repository {
+			continue
+		}
+		plans := Plan(inst.Delivery, paths, c.guard(inst), err != nil)
+		if err := c.Journal.EnqueueDelivery(ctx, source, plans); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Plan chooses the runs of one merge. A refusal of the scope (guard) or a
+// merge without verified changed paths stops every declared module (a
+// recorded stop, never a delivery). Otherwise the modules whose paths match
+// a changed path are queued; a real, non-empty change that matches no
+// module path (a shared file) queues every module.
+func Plan(d project.Delivery, changed []string, guard string, noPaths bool) []store.DeliveryPlan {
+	reason := guard
+	if reason == "" && (noPaths || len(changed) == 0) {
+		reason = "no-changed-paths"
+	}
+	modules := d.Modules
+	if reason == "" {
+		modules = d.SelectModules(changed)
+	}
+	plans := make([]store.DeliveryPlan, 0, len(modules))
+	for _, module := range modules {
+		plans = append(plans, store.DeliveryPlan{Module: module.Name, Reason: reason})
+	}
+	return plans
+}
+
+// errClaimLost aborts a delivery whose claim lapsed: nothing more is sent;
+// recovery ends the run.
+var errClaimLost = errors.New("delivery claim lost")
+
+func (c *Controller) renew(ctx context.Context, run *store.DeliveryRun) error {
+	if err := c.Journal.RenewDelivery(ctx, run, c.settings().Lease); err != nil {
+		return errClaimLost
+	}
+	return nil
+}
+
+// finish ends the run and returns its state name.
+func (c *Controller) finish(ctx context.Context, run *store.DeliveryRun, state, reason, cause string) (string, error) {
+	if err := c.Journal.FinishDelivery(ctx, run, state, reason, cause); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if reason == "" {
+		return state, nil
+	}
+	return state + "-" + reason, nil
+}
+
+func (c *Controller) complete(ctx context.Context, run *store.DeliveryRun, kind string, o store.DeliveryOutcome) error {
+	if err := c.Journal.CompleteDeliveryEffect(ctx, run, kind, o); err != nil {
+		return errClaimLost
+	}
+	return nil
+}
+
+func failed(diagnostic string) store.DeliveryOutcome {
+	return store.DeliveryOutcome{Outcome: store.OutcomeFailed, Diagnostic: diagnostic}
+}
+
+// deliver runs one claimed run to a terminal state.
+func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.DeliveryRun) (string, error) {
+	module, ok := inst.Delivery.Module(run.Module)
+	// The scope is checked again at claim time: the manifest or policy may
+	// have changed since the run was queued.
+	if reason := c.guard(inst); reason != "" || run.Repository != inst.Repository {
+		if reason == "" {
+			reason = "environment-mismatch"
+		}
+		return c.finish(ctx, run, store.DeliveryStopped, reason, "")
+	}
+	if !ok {
+		return c.finish(ctx, run, store.DeliveryStopped, "module-unknown", "")
+	}
+	image, state, err := c.build(ctx, inst, module, run)
+	if image == "" {
+		return state, err
+	}
+	if state, err := c.release(ctx, inst, module, run, image); state != "" {
+		return state, err
+	}
+	return c.deploy(ctx, inst, module, run, image)
+}
+
+// build runs the image pipeline and returns the image pinned by digest, or
+// the terminal state.
+func (c *Controller) build(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun) (string, string, error) {
+	s := c.settings()
+	address := s.RegistryAddress
+	if address == "" {
+		lookup := c.Lookup
+		if lookup == nil {
+			return "", "claim-lost", ErrDeliveryFlow
+		}
+		resolved, err := ResolveRegistryAddress(ctx, s.Registry, lookup)
+		if err != nil {
+			state, err := c.finish(ctx, run, store.DeliveryFailed, "registry-unavailable", "")
+			return "", state, err
+		}
+		address = resolved
+	}
+	request := ImageRequest{Name: PipelineRunName(run.ID), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA, Module: module.Name,
+		BaseImage: inst.Delivery.BaseImage, Registry: s.Registry, RegistryAddress: address, RuntimeClass: s.RuntimeClass}
+	object, err := request.PipelineRun()
+	if err != nil {
+		state, err := c.finish(ctx, run, store.DeliveryFailed, "build-failed", "")
+		return "", state, err
+	}
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectPipelineRun, store.DeliveryIntent{ResourceName: request.Name}); err != nil {
+		return "", "claim-lost", ErrDeliveryFlow
+	}
+	name, uid, err := c.Pipelines.Create(ctx, object)
+	if err != nil || name != request.Name {
+		if c.complete(ctx, run, store.EffectPipelineRun, failed("build-failed")) != nil {
+			return "", "claim-lost", ErrDeliveryFlow
+		}
+		state, err := c.finish(ctx, run, store.DeliveryFailed, "build-failed", "")
+		return "", state, err
+	}
+	deadline := c.now().Add(s.BuildTimeout)
+	repository := s.Registry + "/" + module.Name
+	for {
+		if current, err := c.Pipelines.Get(ctx, name); err == nil {
+			outcome, done, err := ObserveImageRun(current)
+			if done {
+				digest := ImageDigest(outcome.Image, repository)
+				if err != nil || !outcome.Succeeded || !outcome.Passed || outcome.Commit != run.SourceSHA || digest == "" || outcome.Name != name {
+					// A build that packaged (Maven passed, at the requested
+					// commit) but returned no image of this module failed
+					// in the push task.
+					diagnostic := "build-failed"
+					if err == nil && outcome.Passed && outcome.Commit == run.SourceSHA && outcome.Name == name {
+						diagnostic = "image-push-failed"
+					}
+					if c.complete(ctx, run, store.EffectPipelineRun, store.DeliveryOutcome{Outcome: store.OutcomeFailed, Diagnostic: diagnostic, ResourceUID: validUID(uid)}) != nil {
+						return "", "claim-lost", ErrDeliveryFlow
+					}
+					state, err := c.finish(ctx, run, store.DeliveryFailed, diagnostic, "")
+					return "", state, err
+				}
+				if c.complete(ctx, run, store.EffectPipelineRun, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, ResourceUID: validUID(uid), Image: outcome.Image}) != nil {
+					return "", "claim-lost", ErrDeliveryFlow
+				}
+				return outcome.Image, "", nil
+			}
+		}
+		if !c.now().Before(deadline) {
+			if c.complete(ctx, run, store.EffectPipelineRun, store.DeliveryOutcome{Outcome: store.OutcomeFailed, Diagnostic: "build-timeout", ResourceUID: validUID(uid)}) != nil {
+				return "", "claim-lost", ErrDeliveryFlow
+			}
+			state, err := c.finish(ctx, run, store.DeliveryFailed, "build-timeout", "")
+			return "", state, err
+		}
+		if c.sleep(ctx, s.Poll) != nil || c.renew(ctx, run) != nil {
+			return "", "claim-lost", ErrDeliveryFlow
+		}
+	}
+}
+
+func validUID(uid string) string {
+	if len(uid) == 36 {
+		return uid
+	}
+	return ""
+}
+
+// Release is the unsigned release record of one delivered image.
+type Release struct {
+	Version           string    `json:"version"`
+	Signed            bool      `json:"signed"`
+	RunID             string    `json:"runID"`
+	MergeID           string    `json:"mergeID"`
+	MergeRecordSHA256 string    `json:"mergeRecordSHA256"`
+	Repository        string    `json:"repository"`
+	IssueNumber       int       `json:"issueNumber"`
+	SourceSHA         string    `json:"sourceSHA"`
+	Module            string    `json:"module"`
+	Pipeline          string    `json:"pipeline"`
+	PipelineRun       string    `json:"pipelineRun"`
+	BaseImage         string    `json:"baseImage"`
+	Image             string    `json:"image"`
+	RevisionLabel     string    `json:"revisionLabel"`
+	VerifiedAt        time.Time `json:"verifiedAt"`
+}
+
+// ReleaseVersion names the unsigned release record contract.
+const ReleaseVersion = "ai-sdlc.delivery-release/v1"
+
+// release verifies the pushed image in the pinned registry and records the
+// unsigned release. It returns "" when the run continues.
+func (c *Controller) release(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun, image string) (string, error) {
+	if err := c.Journal.AdvanceDelivery(ctx, run, store.StageRelease); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectRelease, store.DeliveryIntent{Image: image}); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	stop := func(diagnostic string) (string, error) {
+		if c.complete(ctx, run, store.EffectRelease, failed(diagnostic)) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryFailed, diagnostic, "")
+	}
+	facts, err := c.Registry.Inspect(ctx, image, run.SourceSHA)
+	if err != nil {
+		return stop("registry-unavailable")
+	}
+	if digestOf(facts.TagDigest) == "" || digestOf(facts.TagDigest) != ImageDigest(image, c.Settings.Registry+"/"+module.Name) {
+		return stop("digest-mismatch")
+	}
+	if facts.Revision != run.SourceSHA {
+		return stop("revision-mismatch")
+	}
+	record, _ := json.Marshal(Release{Version: ReleaseVersion, Signed: false, RunID: run.ID, MergeID: run.MergeID, MergeRecordSHA256: run.MergeRecordSHA256,
+		Repository: run.Repository, IssueNumber: run.IssueNumber, SourceSHA: run.SourceSHA, Module: module.Name, Pipeline: ImagePipeline,
+		PipelineRun: PipelineRunName(run.ID), BaseImage: inst.Delivery.BaseImage, Image: image, RevisionLabel: facts.Revision, VerifiedAt: c.now().UTC()})
+	if c.complete(ctx, run, store.EffectRelease, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, Image: image, Record: record}) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	return "", nil
+}
+
+// observed is the Deployment state the patch is conditioned on.
+type observed struct {
+	uid       string
+	index     int
+	image     string
+	digest    string // the running pods' image digest before the patch, when uniform
+	selector  map[string]string
+	generated int64
+}
+
+func (c *Controller) observe(ctx context.Context, namespace string, module project.DeliveryModule) (observed, error) {
+	d, err := c.Cluster.GetDeployment(ctx, namespace, module.Deployment)
+	if err != nil {
+		return observed{}, err
+	}
+	index := slices.IndexFunc(d.Containers, func(x Container) bool { return x.Name == module.Container })
+	if index < 0 || len(d.Selector) == 0 {
+		return observed{}, ErrPrecondition
+	}
+	o := observed{uid: d.UID, index: index, image: d.Containers[index].Image, selector: d.Selector, generated: d.Generation}
+	o.digest = digestOf(o.image)
+	if o.digest == "" {
+		// A tag reference: the pods' uniform image ID identifies it.
+		if pods, err := c.Cluster.ListPods(ctx, namespace, d.Selector); err == nil {
+			for _, pod := range pods {
+				for _, status := range pod.Containers {
+					if status.Name == module.Container && pod.Ready && !pod.Terminating {
+						if digest := digestOf(status.ImageID); o.digest == "" {
+							o.digest = digest
+						} else if digest != o.digest {
+							o.digest = ""
+							return o, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return o, nil
+}
+
+// patch replaces the container image from current to target, conditioned on
+// the observed Deployment. It returns applied=true when the image is target
+// afterwards, ErrPrecondition when the API server refused the condition,
+// and an uncertain error when neither can be established.
+func (c *Controller) patch(ctx context.Context, namespace string, module project.DeliveryModule, o observed, current, target string) error {
+	raw, err := deployment.CompileImagePatch(deployment.ImagePatch{UID: o.uid, Index: o.index, Container: module.Container, Current: current, Image: target})
+	if err != nil {
+		return ErrPrecondition
+	}
+	err = c.Cluster.PatchDeployment(ctx, namespace, module.Deployment, raw)
+	if err == nil || errors.Is(err, ErrPrecondition) {
+		return err
+	}
+	// An ambiguous failure (a lost response): read back what is running.
+	d, readErr := c.Cluster.GetDeployment(ctx, namespace, module.Deployment)
+	if readErr == nil && d.UID == o.uid && o.index < len(d.Containers) && d.Containers[o.index].Name == module.Container {
+		switch d.Containers[o.index].Image {
+		case target:
+			return nil
+		case current:
+			return errPatchNotApplied
+		}
+	}
+	return errPatchUncertain
+}
+
+var (
+	errPatchNotApplied = errors.New("patch not applied")
+	errPatchUncertain  = errors.New("patch outcome unknown")
+)
+
+// rollout waits until the Deployment's new generation is fully rolled out
+// and every ready pod runs digest (or, with an empty digest, none runs
+// avoid). It returns "" on success or the diagnostic rollout-timeout or
+// rollout-failed; errClaimLost aborts.
+func (c *Controller) rollout(ctx context.Context, run *store.DeliveryRun, namespace string, module project.DeliveryModule, digest, avoid string, seconds int) (string, error) {
+	s := c.settings()
+	deadline := c.now().Add(time.Duration(seconds) * time.Second)
+	for {
+		d, err := c.Cluster.GetDeployment(ctx, namespace, module.Deployment)
+		if err == nil {
+			if d.ProgressDeadlineExceeded && d.ObservedGeneration >= d.Generation {
+				return "rollout-failed", nil
+			}
+			if rolledOut(d) {
+				if pods, err := c.Cluster.ListPods(ctx, namespace, d.Selector); err == nil && podsRun(pods, module.Container, digest, avoid, d.Replicas) {
+					return "", nil
+				}
+			}
+		}
+		if !c.now().Before(deadline) {
+			return "rollout-timeout", nil
+		}
+		if c.sleep(ctx, s.Poll) != nil || c.renew(ctx, run) != nil {
+			return "", errClaimLost
+		}
+	}
+}
+
+func rolledOut(d Deployment) bool {
+	return d.Replicas > 0 && d.ObservedGeneration >= d.Generation && d.UpdatedReplicas == d.Replicas && d.ReadyReplicas == d.Replicas &&
+		d.AvailableReplicas == d.Replicas && d.UnavailableReplicas == 0 && len(d.Selector) > 0
+}
+
+// podsRun reports that at least replicas ready, non-terminating pods run the
+// container with digest (when set), and that no ready pod runs another
+// digest (when digest is set) or avoid (when it is not).
+func podsRun(pods []Pod, container, digest, avoid string, replicas int32) bool {
+	matching := int32(0)
+	for _, pod := range pods {
+		if !pod.Ready || pod.Terminating {
+			continue
+		}
+		for _, status := range pod.Containers {
+			if status.Name != container {
+				continue
+			}
+			running := digestOf(status.ImageID)
+			switch {
+			case running == "":
+				return false
+			case digest != "" && running != digest:
+				return false
+			case digest == "" && running == avoid:
+				return false
+			}
+			matching++
+		}
+	}
+	return matching >= replicas
+}
+
+// smoke requests every smoke path through the module's Service DNS name
+// (the Deployment name in the production namespace, on the module port)
+// until one round answers 200 everywhere or seconds pass. It returns ""
+// on success or smoke-failed; errClaimLost aborts.
+func (c *Controller) smoke(ctx context.Context, run *store.DeliveryRun, namespace string, module project.DeliveryModule, seconds int) (string, error) {
+	s := c.settings()
+	deadline := c.now().Add(time.Duration(seconds) * time.Second)
+	base := "http://" + module.Deployment + "." + namespace + ".svc.cluster.local:" + strconv.Itoa(module.Port)
+	for {
+		passed := true
+		for _, path := range module.Smoke {
+			request, cancel := context.WithTimeout(ctx, 5*time.Second)
+			status, err := c.Prober.Get(request, base+path)
+			cancel()
+			if err != nil || status != 200 {
+				passed = false
+				break
+			}
+		}
+		if passed {
+			return "", nil
+		}
+		if !c.now().Before(deadline) {
+			return "smoke-failed", nil
+		}
+		if c.sleep(ctx, s.Poll) != nil || c.renew(ctx, run) != nil {
+			return "", errClaimLost
+		}
+	}
+}
+
+// deploy patches, verifies the rollout and production, and rolls back once.
+func (c *Controller) deploy(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun, image string) (string, error) {
+	namespace := inst.Delivery.Namespace
+	digest := digestOf(image)
+	if err := c.Journal.AdvanceDelivery(ctx, run, store.StageDeploy); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	// A Deployment already on the released image is refused by the patch
+	// compiler (current == image), like any other precondition.
+	o, err := c.observe(ctx, namespace, module)
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectPatch, store.DeliveryIntent{ResourceName: module.Deployment, PreviousImage: o.image, Image: image}); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if err != nil {
+		if c.complete(ctx, run, store.EffectPatch, failed("patch-precondition")) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryFailed, "patch-precondition", "")
+	}
+	switch err := c.patch(ctx, namespace, module, o, o.image, image); {
+	case errors.Is(err, ErrPrecondition):
+		if c.complete(ctx, run, store.EffectPatch, failed("patch-precondition")) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryFailed, "patch-precondition", "")
+	case errors.Is(err, errPatchNotApplied):
+		if c.complete(ctx, run, store.EffectPatch, failed("patch-failed")) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryFailed, "patch-failed", "")
+	case err != nil:
+		// Production may run the new image or not: leave the intent open
+		// and quarantine the run for a person.
+		return c.finish(ctx, run, store.DeliveryQuarantined, "uncertain", "")
+	}
+	if c.complete(ctx, run, store.EffectPatch, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, ResourceUID: o.uid}) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectRollout, store.DeliveryIntent{Image: image}); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	diagnostic, err := c.rollout(ctx, run, namespace, module, digest, "", inst.Delivery.RolloutSeconds)
+	if err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if diagnostic != "" {
+		if c.complete(ctx, run, store.EffectRollout, failed(diagnostic)) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.rollback(ctx, inst, module, run, o, image, diagnostic)
+	}
+	if c.complete(ctx, run, store.EffectRollout, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if err := c.Journal.AdvanceDelivery(ctx, run, store.StageProductionVerify); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectSmoke, store.DeliveryIntent{}); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	diagnostic, err = c.smoke(ctx, run, namespace, module, inst.Delivery.SmokeSeconds)
+	if err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if diagnostic != "" {
+		if c.complete(ctx, run, store.EffectSmoke, failed(diagnostic)) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.rollback(ctx, inst, module, run, o, image, diagnostic)
+	}
+	if c.complete(ctx, run, store.EffectSmoke, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	return c.finish(ctx, run, store.DeliverySucceeded, "", "")
+}
+
+// rollback restores the observed previous image once, conditioned on the
+// Deployment still running the released image, then verifies the recovery
+// (rollout to the previous image and the smoke checks). The journal refuses
+// a second rollback of the run.
+func (c *Controller) rollback(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun, before observed, image, cause string) (string, error) {
+	namespace := inst.Delivery.Namespace
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectRollback, store.DeliveryIntent{ResourceName: module.Deployment, PreviousImage: before.image}); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	quarantine := func(diagnostic, reason string) (string, error) {
+		if diagnostic != "" && c.complete(ctx, run, store.EffectRollback, failed(diagnostic)) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryQuarantined, reason, cause)
+	}
+	current, err := c.observe(ctx, namespace, module)
+	if err != nil || current.uid != before.uid || current.index != before.index || current.image != image {
+		return quarantine("patch-precondition", "rollback-uncertain")
+	}
+	switch err := c.patch(ctx, namespace, module, current, image, before.image); {
+	case errors.Is(err, ErrPrecondition):
+		return quarantine("patch-precondition", "rollback-uncertain")
+	case errors.Is(err, errPatchNotApplied):
+		return quarantine("patch-failed", "rollback-uncertain")
+	case err != nil:
+		return quarantine("", "rollback-uncertain")
+	}
+	if c.complete(ctx, run, store.EffectRollback, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, ResourceUID: before.uid}) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectRecovery, store.DeliveryIntent{}); err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	diagnostic, err := c.rollout(ctx, run, namespace, module, before.digest, digestOf(image), inst.Delivery.RolloutSeconds)
+	if err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	reason := "rollback-uncertain"
+	if diagnostic == "" {
+		reason = "recovery-failed"
+		diagnostic, err = c.smoke(ctx, run, namespace, module, inst.Delivery.SmokeSeconds)
+		if err != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+	}
+	if diagnostic != "" {
+		if c.complete(ctx, run, store.EffectRecovery, failed(diagnostic)) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryQuarantined, reason, cause)
+	}
+	if c.complete(ctx, run, store.EffectRecovery, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	return c.finish(ctx, run, store.DeliveryFailed, "rolled-back", cause)
+}

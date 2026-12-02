@@ -1,0 +1,107 @@
+package deliveryflow
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// The registry adapter reads the revision tag's digest and the image's
+// revision label from an in-memory registry over plain HTTP.
+func TestHTTPRegistryReadsTagDigestAndRevisionLabel(t *testing.T) {
+	server := httptest.NewServer(registry.New())
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	img, err := random.Image(64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := img.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Config.Labels = map[string]string{revisionLabelName: testSHA}
+	img, err = mutate.ConfigFile(img, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, err := name.NewTag(host+"/rest-villains:"+testSHA, name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(tag, img); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := HTTPRegistry{Registry: host}
+	facts, err := r.Inspect(context.Background(), host+"/rest-villains@"+digest.String(), testSHA)
+	if err != nil || facts.TagDigest != digest.String() || facts.Revision != testSHA {
+		t.Fatal(facts, err)
+	}
+	// Another tag (another revision) is not there.
+	if _, err := r.Inspect(context.Background(), host+"/rest-villains@"+digest.String(), strings.Repeat("d", 40)); err == nil {
+		t.Fatal("a missing revision tag was inspected")
+	}
+	// A digest the registry does not hold.
+	if _, err := r.Inspect(context.Background(), host+"/rest-villains@sha256:"+strings.Repeat("0", 64), testSHA); err == nil {
+		t.Fatal("a missing manifest was inspected")
+	}
+}
+
+func TestHTTPProberDoesNotFollowRedirects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/q/health/ready":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(strings.Repeat("x", 1<<17)))
+		case "/moved":
+			http.Redirect(w, r, "/q/health/ready", http.StatusFound)
+		default:
+			w.WriteHeader(503)
+		}
+	}))
+	defer server.Close()
+	for path, want := range map[string]int{"/q/health/ready": 200, "/moved": 302, "/api/villains/random": 503} {
+		if got, err := (HTTPProber{}).Get(context.Background(), server.URL+path); err != nil || got != want {
+			t.Fatal(path, got, err)
+		}
+	}
+	u, _ := url.Parse(server.URL)
+	u.Host = "127.0.0.1:1"
+	if _, err := (HTTPProber{}).Get(context.Background(), u.String()); err == nil {
+		t.Fatal("an unreachable service answered")
+	}
+}
+
+func TestDeploymentConversion(t *testing.T) {
+	replicas := int32(2)
+	d := deploymentOf(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{UID: deployUID, Generation: 4},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "v"}},
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "rest-villains", Image: oldImage}}}}},
+		Status: appsv1.DeploymentStatus{ObservedGeneration: 4, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded"}}}})
+	if d.UID != deployUID || d.Replicas != 2 || !rolledOut(d) || !d.ProgressDeadlineExceeded || d.Selector["app"] != "v" || d.Containers[0].Image != oldImage {
+		t.Fatal(d)
+	}
+	// A selector with expressions is not a plain label set: no pod list.
+	expressions := deploymentOf(&appsv1.Deployment{Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "v"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "x", Operator: metav1.LabelSelectorOpExists}}}}})
+	if expressions.Selector != nil || rolledOut(expressions) {
+		t.Fatal(expressions)
+	}
+}

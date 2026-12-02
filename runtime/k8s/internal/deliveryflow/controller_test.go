@@ -1,0 +1,584 @@
+package deliveryflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+type harness struct {
+	journal   *memoryJournal
+	pipelines *fakePipelines
+	registry  *fakeRegistry
+	cluster   *fakeCluster
+	prober    *fakeProber
+	installed Installed
+	clock     time.Time
+	c         *Controller
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	h := &harness{journal: newJournal(), pipelines: &fakePipelines{}, registry: &fakeRegistry{facts: ImageFacts{TagDigest: "sha256:" + newDigest, Revision: testSHA}},
+		cluster: newCluster(), prober: &fakeProber{}, clock: time.Date(2026, 12, 2, 12, 5, 0, 0, time.UTC)}
+	h.installed = Installed{Repository: testRepo, Environment: "ai-sdlc-production", Delivery: testDelivery()}
+	h.prober.image = func() string { return h.cluster.running }
+	h.pipelines.status = func(name string) map[string]any { return finishedRun(name, "True", testSHA, newImage, 0) }
+	h.c = &Controller{Journal: h.journal, Load: func() (Installed, error) { return h.installed, nil }, Pipelines: h.pipelines, Registry: h.registry,
+		Cluster: h.cluster, Prober: h.prober, Settings: Settings{Registry: testRegistry, RegistryAddress: "10.96.200.50:5000", RuntimeClass: "ai-sdlc-offline", Poll: 5 * time.Second},
+		Now: func() time.Time { return h.clock },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			h.clock = h.clock.Add(d)
+			h.cluster.observe()
+			return nil
+		}}
+	return h
+}
+
+// deliverVillains records one merge that changed only rest-villains and
+// delivers it.
+func (h *harness) deliverVillains(t *testing.T) (string, *store.DeliveryRun) {
+	t.Helper()
+	h.journal.addMerge("merge-"+strings.Repeat("a", 64), []string{"rest-villains/src/main/java/Villain.java"}, nil)
+	state, err := h.c.PollOnce(context.Background())
+	if err != nil && !errors.Is(err, ErrDeliveryFlow) {
+		t.Fatal(err)
+	}
+	return state, h.journal.run("rest-villains")
+}
+
+func (h *harness) order() string { return strings.Join(h.journal.order, ",") }
+
+func TestDeliveryBuildsReleasesDeploysAndVerifies(t *testing.T) {
+	h := newHarness(t)
+	state, run := h.deliverVillains(t)
+	if state != "delivery-succeeded" || run.State != store.DeliverySucceeded || run.Stage != store.StageProductionVerify {
+		t.Fatal(state, run)
+	}
+	if h.journal.run("rest-heroes") != nil {
+		t.Fatal("an unchanged module was delivered")
+	}
+	if got := h.order(); got != "pipeline-run,pipeline-run=succeeded,release,release=succeeded,patch,patch=succeeded,rollout,rollout=succeeded,smoke,smoke=succeeded" {
+		t.Fatal("effects", got)
+	}
+	// The PipelineRun is the reviewed image pipeline at the merged revision.
+	if len(h.pipelines.created) != 1 {
+		t.Fatal("pipeline runs", h.pipelines.created)
+	}
+	created := h.pipelines.created[0]
+	spec := created["spec"].(map[string]any)
+	params := map[string]string{}
+	for _, p := range spec["params"].([]any) {
+		params[p.(map[string]any)["name"].(string)] = p.(map[string]any)["value"].(string)
+	}
+	if spec["pipelineRef"].(map[string]any)["name"] != "ai-sdlc-maven-image" || params["repository"] != testRepo || params["revision"] != testSHA ||
+		params["module"] != "rest-villains" || params["base-image"] != testDelivery().BaseImage || params["registry-address"] != "10.96.200.50:5000" ||
+		created["metadata"].(map[string]any)["name"] != PipelineRunName(run.ID) || created["metadata"].(map[string]any)["namespace"] != "ai-sdlc-ci" {
+		t.Fatal("pipeline run", created)
+	}
+	template := spec["taskRunTemplate"].(map[string]any)
+	sandboxed := spec["taskRunSpecs"].([]any)[0].(map[string]any)
+	cache := spec["workspaces"].([]any)[1].(map[string]any)["persistentVolumeClaim"].(map[string]any)
+	if template["serviceAccountName"] != "ai-sdlc-ci-runner" || template["podTemplate"].(map[string]any)["automountServiceAccountToken"] != false ||
+		sandboxed["pipelineTaskName"] != "build-test" || sandboxed["podTemplate"].(map[string]any)["runtimeClassName"] != "ai-sdlc-offline" ||
+		sandboxed["podTemplate"].(map[string]any)["priorityClassName"] != "ai-sdlc-ci-candidate" || cache["readOnly"] != true {
+		t.Fatal("pipeline run pods", spec)
+	}
+	// The registry is asked for the module's revision tag and the image.
+	if !slices.Equal(h.registry.calls, []string{newImage + "|" + testSHA}) {
+		t.Fatal("registry", h.registry.calls)
+	}
+	// One conditional patch of the named container only.
+	if len(h.cluster.patches) != 1 {
+		t.Fatal("patches", len(h.cluster.patches))
+	}
+	var ops []map[string]any
+	if err := json.Unmarshal(h.cluster.patches[0], &ops); err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"op":"test","path":"/metadata/uid","value":"` + deployUID + `"},{"op":"test","path":"/spec/template/spec/containers/1/name","value":"rest-villains"},` +
+		`{"op":"test","path":"/spec/template/spec/containers/1/image","value":"` + oldImage + `"},{"op":"replace","path":"/spec/template/spec/containers/1/image","value":"` + newImage + `"}]`
+	if string(h.cluster.patches[0]) != want {
+		t.Fatal("patch", string(h.cluster.patches[0]))
+	}
+	// Smoke checks go through the Service DNS name on the module port.
+	if !slices.Contains(h.prober.urls, "http://rest-villains.ai-sdlc-production.svc.cluster.local:8084/q/health/ready") ||
+		!slices.Contains(h.prober.urls, "http://rest-villains.ai-sdlc-production.svc.cluster.local:8084/api/villains/random") {
+		t.Fatal("smoke", h.prober.urls)
+	}
+	// The unsigned release record binds the merge, the run and the image.
+	record := h.journal.effects[run.ID][store.EffectRelease].Record
+	var release Release
+	if err := json.Unmarshal(record, &release); err != nil || release.Version != ReleaseVersion || release.Signed || release.Image != newImage ||
+		release.SourceSHA != testSHA || release.RevisionLabel != testSHA || release.MergeRecordSHA256 != strings.Repeat("b", 64) || release.PipelineRun != PipelineRunName(run.ID) {
+		t.Fatal("release record", string(record), err)
+	}
+	// Idle afterwards: the merge has its run.
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-idle" {
+		t.Fatal(state, err)
+	}
+}
+
+// A change to both modules delivers both; a change only to a shared file
+// delivers every module; a change to one delivers only it.
+func TestModuleSelectionFollowsChangedPaths(t *testing.T) {
+	d := testDelivery()
+	for _, c := range []struct {
+		paths []string
+		want  []string
+	}{
+		{[]string{"rest-heroes/pom.xml"}, []string{"rest-heroes"}},
+		{[]string{"rest-heroes/pom.xml", "rest-villains/pom.xml"}, []string{"rest-villains", "rest-heroes"}},
+		{[]string{"pom.xml"}, []string{"rest-villains", "rest-heroes"}},
+	} {
+		var got []string
+		for _, plan := range Plan(d, c.paths, "", false) {
+			if plan.Reason != "" {
+				t.Fatal("selected module stopped", plan)
+			}
+			got = append(got, plan.Module)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Fatal(c.paths, got)
+		}
+	}
+}
+
+// A merge without verified changed paths (unreadable lineage, or an empty
+// list) is a recorded stop of every module, never "deliver everything".
+func TestMissingChangedPathsStopInsteadOfDeliveringEverything(t *testing.T) {
+	for name, merge := range map[string]func(*memoryJournal){
+		"unverified": func(j *memoryJournal) {
+			j.addMerge("merge-"+strings.Repeat("c", 64), nil, store.ErrDeliveryChangedPaths)
+		},
+		"empty": func(j *memoryJournal) { j.addMerge("merge-"+strings.Repeat("c", 64), []string{}, nil) },
+		"nil":   func(j *memoryJournal) { j.addMerge("merge-"+strings.Repeat("c", 64), nil, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			merge(h.journal)
+			if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-idle" {
+				t.Fatal(state, err)
+			}
+			if len(h.journal.runs) != 2 {
+				t.Fatal("every declared module must be recorded", h.journal.runs)
+			}
+			for _, r := range h.journal.runs {
+				if r.State != store.DeliveryStopped || r.Reason != "no-changed-paths" {
+					t.Fatal("not a recorded stop", r)
+				}
+			}
+			if len(h.pipelines.created) != 0 {
+				t.Fatal("built without changed paths")
+			}
+		})
+	}
+	// Plan alone: no paths, or the error, stop every module.
+	for _, plans := range [][]store.DeliveryPlan{Plan(testDelivery(), nil, "", false), Plan(testDelivery(), []string{}, "", false), Plan(testDelivery(), []string{"x"}, "", true)} {
+		if len(plans) != 2 || plans[0].Reason != "no-changed-paths" || plans[1].Reason != "no-changed-paths" {
+			t.Fatal(plans)
+		}
+	}
+}
+
+// The controller refuses to deliver when the manifest's namespace is not the
+// policy environment, or its registry is not the pinned one: at enqueue and
+// again at claim time.
+func TestScopeRefusals(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(*harness)
+		reason string
+	}{
+		"environment": {func(h *harness) { h.installed.Environment = "ai-sdlc-staging" }, "environment-mismatch"},
+		"registry":    {func(h *harness) { h.installed.Delivery.Registry = "registry.example.net:5000" }, "registry-mismatch"},
+		"pinned":      {func(h *harness) { h.c.Settings.Registry = "registry.example.net:5000" }, "registry-mismatch"},
+		"unpinned":    {func(h *harness) { h.c.Settings.Registry = "" }, "registry-mismatch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			c.change(h)
+			_, run := h.deliverVillains(t)
+			if run == nil || run.State != store.DeliveryStopped || run.Reason != c.reason || len(h.pipelines.created) != 0 || len(h.registry.calls) != 0 {
+				t.Fatal(run, h.pipelines.created)
+			}
+		})
+		t.Run(name+"-at-claim", func(t *testing.T) {
+			h := newHarness(t)
+			h.journal.addMerge("merge-"+strings.Repeat("a", 64), []string{"rest-villains/x"}, nil)
+			if err := h.c.enqueue(context.Background(), h.installed); err != nil {
+				t.Fatal(err)
+			}
+			c.change(h)
+			if _, err := h.c.PollOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			run := h.journal.run("rest-villains")
+			if run.State != store.DeliveryStopped || run.Reason != c.reason || len(h.pipelines.created) != 0 {
+				t.Fatal(run)
+			}
+		})
+	}
+	// A module removed from the manifest after it was queued.
+	h := newHarness(t)
+	h.journal.addMerge("merge-"+strings.Repeat("a", 64), []string{"rest-villains/x"}, nil)
+	if err := h.c.enqueue(context.Background(), h.installed); err != nil {
+		t.Fatal(err)
+	}
+	h.installed.Delivery.Modules = h.installed.Delivery.Modules[1:]
+	if _, err := h.c.PollOnce(context.Background()); err != nil || h.journal.run("rest-villains").Reason != "module-unknown" {
+		t.Fatal(h.journal.run("rest-villains"), err)
+	}
+}
+
+func TestBuildOutcomes(t *testing.T) {
+	for name, c := range map[string]struct {
+		status func(name string) map[string]any
+		reason string
+	}{
+		"maven failed": {func(n string) map[string]any { return finishedRun(n, "False", testSHA, "", 1) }, "build-failed"},
+		"push failed":  {func(n string) map[string]any { return finishedRun(n, "False", testSHA, "", 0) }, "image-push-failed"},
+		"other commit": {func(n string) map[string]any { return finishedRun(n, "True", strings.Repeat("d", 40), newImage, 0) }, "build-failed"},
+		"foreign registry": {func(n string) map[string]any {
+			return finishedRun(n, "True", testSHA, "evil.example/rest-villains@sha256:"+newDigest, 0)
+		}, "image-push-failed"},
+		"other module": {func(n string) map[string]any {
+			return finishedRun(n, "True", testSHA, testRegistry+"/rest-heroes@sha256:"+newDigest, 0)
+		}, "image-push-failed"},
+		"other run":                      {func(n string) map[string]any { return finishedRun("other", "True", testSHA, newImage, 0) }, "build-failed"},
+		"never finishes":                 {nil, "build-timeout"},
+		"maven failed but run succeeded": {func(n string) map[string]any { return finishedRun(n, "True", testSHA, newImage, 1) }, "build-failed"},
+		"run failed with an image":       {func(n string) map[string]any { return finishedRun(n, "False", testSHA, newImage, 0) }, "image-push-failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.pipelines.status = c.status
+			_, run := h.deliverVillains(t)
+			if run.State != store.DeliveryFailed || run.Reason != c.reason || run.Stage != store.StageBuild || len(h.registry.calls) != 0 || len(h.cluster.patches) != 0 {
+				t.Fatal(run, h.order())
+			}
+		})
+	}
+	h := newHarness(t)
+	h.pipelines.createErr = errors.New("admission denied")
+	if _, run := h.deliverVillains(t); run.Reason != "build-failed" || h.order() != "pipeline-run,pipeline-run=failed:build-failed" {
+		t.Fatal(run, h.order())
+	}
+}
+
+// The release requires the registry's tag digest to equal the pipeline
+// result and the image's revision label to equal the merged commit.
+func TestReleaseRefusesAMismatchedImage(t *testing.T) {
+	for name, c := range map[string]struct {
+		facts  ImageFacts
+		err    error
+		reason string
+	}{
+		"digest":      {ImageFacts{TagDigest: "sha256:" + strings.Repeat("0", 64), Revision: testSHA}, nil, "digest-mismatch"},
+		"no digest":   {ImageFacts{TagDigest: "", Revision: testSHA}, nil, "digest-mismatch"},
+		"revision":    {ImageFacts{TagDigest: "sha256:" + newDigest, Revision: strings.Repeat("d", 40)}, nil, "revision-mismatch"},
+		"no label":    {ImageFacts{TagDigest: "sha256:" + newDigest}, nil, "revision-mismatch"},
+		"unavailable": {ImageFacts{}, ErrRegistry, "registry-unavailable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.registry.facts, h.registry.err = c.facts, c.err
+			_, run := h.deliverVillains(t)
+			if run.State != store.DeliveryFailed || run.Reason != c.reason || run.Stage != store.StageRelease || len(h.cluster.patches) != 0 ||
+				!strings.HasSuffix(h.order(), "release,release=failed:"+c.reason) {
+				t.Fatal(run, h.order())
+			}
+		})
+	}
+}
+
+// A Deployment that changed since it was observed is never overwritten, and
+// nothing is rolled back.
+func TestPatchPreconditionFailureStopsWithoutRollback(t *testing.T) {
+	for name, change := range map[string]func(*harness){
+		"refused":           func(h *harness) { h.cluster.patchErr = func(int) error { return ErrPrecondition } },
+		"container missing": func(h *harness) { h.cluster.deployment.Containers = h.cluster.deployment.Containers[:1] },
+		"already released":  func(h *harness) { h.cluster.deployment.Containers[1].Image = newImage },
+		"unreadable":        func(h *harness) { h.cluster.getErr = errors.New("forbidden") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			change(h)
+			_, run := h.deliverVillains(t)
+			if run.State != store.DeliveryFailed || run.Reason != "patch-precondition" || !strings.HasSuffix(h.order(), "patch,patch=failed:patch-precondition") ||
+				len(h.cluster.patches) > 1 {
+				t.Fatal(run, h.order())
+			}
+		})
+	}
+}
+
+// A lost patch response is resolved by reading the Deployment back.
+func TestAmbiguousPatchIsReadBack(t *testing.T) {
+	h := newHarness(t)
+	h.cluster.patchErr = func(n int) error {
+		if n == 0 {
+			return errAmbiguous
+		}
+		return nil
+	}
+	h.cluster.apply = func(int) bool { return true }
+	if _, run := h.deliverVillains(t); run.State != store.DeliverySucceeded {
+		t.Fatal("an applied patch whose response was lost", run, h.order())
+	}
+	h = newHarness(t)
+	h.cluster.patchErr = func(int) error { return errAmbiguous }
+	h.cluster.apply = func(int) bool { return false }
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryFailed || run.Reason != "patch-failed" {
+		t.Fatal("a patch that did not apply", run, h.order())
+	}
+	h = newHarness(t)
+	h.cluster.patchErr = func(int) error { h.cluster.getErr = errors.New("unreachable"); return errAmbiguous }
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" ||
+		h.journal.effects[run.ID][store.EffectPatch] != nil {
+		t.Fatal("an unknown patch outcome must quarantine with the intent open", run, h.order())
+	}
+}
+
+// A rollout that does not finish within rolloutSeconds is rolled back once,
+// conditionally, and the recovery is verified.
+func TestRolloutTimeoutRollsBackOnce(t *testing.T) {
+	h := newHarness(t)
+	h.cluster.rollout = func(image string) (bool, bool) { return image != newImage, false }
+	_, run := h.deliverVillains(t)
+	if run.State != store.DeliveryFailed || run.Reason != "rolled-back" || run.Cause != "rollout-timeout" || run.Stage != store.StageDeploy {
+		t.Fatal(run, h.order())
+	}
+	if got := h.order(); got != "pipeline-run,pipeline-run=succeeded,release,release=succeeded,patch,patch=succeeded,rollout,rollout=failed:rollout-timeout,rollback,rollback=succeeded,recovery,recovery=succeeded" {
+		t.Fatal(got)
+	}
+	if len(h.cluster.patches) != 2 || h.cluster.deployment.Containers[1].Image != oldImage {
+		t.Fatal("not rolled back to the observed image")
+	}
+	want := `[{"op":"test","path":"/metadata/uid","value":"` + deployUID + `"},{"op":"test","path":"/spec/template/spec/containers/1/name","value":"rest-villains"},` +
+		`{"op":"test","path":"/spec/template/spec/containers/1/image","value":"` + newImage + `"},{"op":"replace","path":"/spec/template/spec/containers/1/image","value":"` + oldImage + `"}]`
+	if string(h.cluster.patches[1]) != want {
+		t.Fatal("rollback patch", string(h.cluster.patches[1]))
+	}
+	// A progress deadline is a failed rollout, at once.
+	h = newHarness(t)
+	h.cluster.rollout = func(image string) (bool, bool) { return image != newImage, image == newImage }
+	if _, run := h.deliverVillains(t); run.Reason != "rolled-back" || run.Cause != "rollout-failed" {
+		t.Fatal(run, h.order())
+	}
+}
+
+// Failed smoke checks roll back once; the recovery passes them again.
+func TestSmokeFailureRollsBackOnce(t *testing.T) {
+	h := newHarness(t)
+	h.prober.status = func(url, image string) int {
+		if image == newDigest && strings.HasSuffix(url, "/random") {
+			return 500
+		}
+		return 200
+	}
+	_, run := h.deliverVillains(t)
+	if run.State != store.DeliveryFailed || run.Reason != "rolled-back" || run.Cause != "smoke-failed" || run.Stage != store.StageProductionVerify {
+		t.Fatal(run, h.order())
+	}
+	if !strings.HasSuffix(h.order(), "smoke,smoke=failed:smoke-failed,rollback,rollback=succeeded,recovery,recovery=succeeded") || len(h.cluster.patches) != 2 {
+		t.Fatal(h.order())
+	}
+	if h.cluster.running != digestOf(oldImage) {
+		t.Fatal("production does not run the previous image")
+	}
+}
+
+// A rollback that cannot be applied, or whose recovery fails, quarantines.
+func TestRollbackFailureQuarantines(t *testing.T) {
+	failingSmoke := func(url, image string) int {
+		if image == newDigest {
+			return 503
+		}
+		return 200
+	}
+	for name, c := range map[string]struct {
+		change func(*harness)
+		reason string
+		suffix string
+	}{
+		"rollback refused": {func(h *harness) {
+			h.cluster.patchErr = func(n int) error {
+				if n == 1 {
+					return ErrPrecondition
+				}
+				return nil
+			}
+		}, "rollback-uncertain", "rollback,rollback=failed:patch-precondition"},
+		"changed meanwhile": {func(h *harness) {
+			h.prober.status = func(url, image string) int {
+				h.cluster.deployment.Containers[1].Image = "someone/else@sha256:" + strings.Repeat("7", 64)
+				return 503
+			}
+		}, "rollback-uncertain", "rollback,rollback=failed:patch-precondition"},
+		"rollback lost": {func(h *harness) {
+			h.cluster.patchErr = func(n int) error {
+				if n == 1 {
+					h.cluster.getErr = errors.New("unreachable")
+					return errAmbiguous
+				}
+				return nil
+			}
+		}, "rollback-uncertain", "smoke=failed:smoke-failed,rollback"},
+		"recovery rollout": {func(h *harness) {
+			h.cluster.rollout = func(image string) (bool, bool) { return image == newImage, false }
+		}, "rollback-uncertain", "recovery,recovery=failed:rollout-timeout"},
+		"recovery smoke": {func(h *harness) {
+			h.prober.status = func(url, image string) int { return 503 }
+		}, "recovery-failed", "recovery,recovery=failed:smoke-failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prober.status = failingSmoke
+			c.change(h)
+			_, run := h.deliverVillains(t)
+			if run.State != store.DeliveryQuarantined || run.Reason != c.reason || run.Cause != "smoke-failed" || !strings.HasSuffix(h.order(), c.suffix) {
+				t.Fatal(run, h.order())
+			}
+			if strings.Count(h.order(), "rollback,") > 1 || len(h.cluster.patches) > 2 {
+				t.Fatal("more than one rollback", h.order())
+			}
+		})
+	}
+}
+
+// The journal refuses a second rollback of the same run: the controller
+// never sends one.
+func TestSecondRollbackIsRefusedByTheJournal(t *testing.T) {
+	h := newHarness(t)
+	h.prober.status = func(url, image string) int { return 503 }
+	_, run := h.deliverVillains(t)
+	claimed := *run
+	claimed.State = store.DeliveryClaimed
+	h.journal.run("rest-villains").State = store.DeliveryClaimed
+	if err := h.journal.BeginDeliveryEffect(context.Background(), &claimed, store.EffectRollback, store.DeliveryIntent{}); !errors.Is(err, store.ErrDeliveryEffectRecorded) {
+		t.Fatal(err)
+	}
+}
+
+// A lost claim stops the delivery before its next effect.
+func TestLostClaimSendsNothingMore(t *testing.T) {
+	h := newHarness(t)
+	h.journal.lose = func(op string) bool { return op == "begin:patch" }
+	state, run := h.deliverVillains(t)
+	if state != "delivery-claim-lost" || len(h.cluster.patches) != 0 || run.State != store.DeliveryClaimed {
+		t.Fatal(state, run, h.order())
+	}
+	h = newHarness(t)
+	h.pipelines.status = nil
+	h.journal.lose = func(op string) bool { return op == "renew" }
+	if state, _ := h.deliverVillains(t); state != "delivery-claim-lost" || len(h.registry.calls) != 0 {
+		t.Fatal(state, h.order())
+	}
+}
+
+// The registry address for CI pods comes from the pinned registry only.
+func TestRegistryAddressResolution(t *testing.T) {
+	lookup := func(addresses ...string) func(context.Context, string) ([]string, error) {
+		return func(_ context.Context, host string) ([]string, error) {
+			if host != "registry.ai-sdlc-delivery.svc.cluster.local" {
+				return nil, errors.New("unexpected host")
+			}
+			return addresses, nil
+		}
+	}
+	if got, err := ResolveRegistryAddress(context.Background(), testRegistry, lookup("10.96.200.50")); err != nil || got != "10.96.200.50:5000" {
+		t.Fatal(got, err)
+	}
+	for _, bad := range [][]string{{}, {"fd00::1"}, {"10.96.200.50", "10.96.200.51"}} {
+		if _, err := ResolveRegistryAddress(context.Background(), testRegistry, lookup(bad...)); err == nil {
+			t.Fatal("ambiguous or missing address accepted", bad)
+		}
+	}
+	if got, err := ResolveRegistryAddress(context.Background(), "10.96.200.50:5000", nil); err != nil || got != "10.96.200.50:5000" {
+		t.Fatal(got, err)
+	}
+	// Without an override, the controller resolves and refuses failures.
+	h := newHarness(t)
+	h.c.Settings.RegistryAddress = ""
+	h.c.Lookup = lookup()
+	if _, run := h.deliverVillains(t); run.Reason != "registry-unavailable" || len(h.pipelines.created) != 0 {
+		t.Fatal(run)
+	}
+	h = newHarness(t)
+	h.c.Settings.RegistryAddress = ""
+	h.c.Lookup = lookup("10.96.200.50")
+	if _, run := h.deliverVillains(t); run.State != store.DeliverySucceeded {
+		t.Fatal(run, h.order())
+	}
+}
+
+// The registry adapter refuses any image outside the pinned registry.
+func TestHTTPRegistryRefusesForeignReferences(t *testing.T) {
+	r := HTTPRegistry{Registry: testRegistry}
+	for _, image := range []string{"evil.example:5000/rest-villains@sha256:" + newDigest, testRegistry + ".evil.example/x@sha256:" + newDigest, testRegistry + "/x:latest"} {
+		if _, err := r.Inspect(context.Background(), image, testSHA); !errors.Is(err, ErrRegistry) {
+			t.Fatal("foreign reference inspected", image, err)
+		}
+	}
+	if _, err := (HTTPRegistry{}).Inspect(context.Background(), newImage, testSHA); !errors.Is(err, ErrRegistry) {
+		t.Fatal("unpinned registry used")
+	}
+	if _, err := r.Inspect(context.Background(), newImage, "latest"); !errors.Is(err, ErrRegistry) {
+		t.Fatal("a mutable tag is inspected")
+	}
+}
+
+func TestImageRequestValidation(t *testing.T) {
+	good := ImageRequest{Name: PipelineRunName(store.DeliveryRunID("merge-"+strings.Repeat("a", 64), "rest-villains")), RunID: store.DeliveryRunID("merge-"+strings.Repeat("a", 64), "rest-villains"),
+		Repository: testRepo, Revision: testSHA, Module: "rest-villains", BaseImage: testDelivery().BaseImage, Registry: testRegistry,
+		RegistryAddress: "10.96.200.50:5000", RuntimeClass: "ai-sdlc-offline"}
+	if _, err := good.PipelineRun(); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*ImageRequest){
+		"revision":     func(r *ImageRequest) { r.Revision = "main" },
+		"base":         func(r *ImageRequest) { r.BaseImage = "docker.io/base@sha256:" + strings.Repeat("e", 64) },
+		"unpinned":     func(r *ImageRequest) { r.BaseImage = testRegistry + "/base:latest" },
+		"address":      func(r *ImageRequest) { r.RegistryAddress = "registry:5000" },
+		"ipv6":         func(r *ImageRequest) { r.RegistryAddress = "[fd00::1]:5000" },
+		"module":       func(r *ImageRequest) { r.Module = "../x" },
+		"repository":   func(r *ImageRequest) { r.Repository = "x" },
+		"runtimeClass": func(r *ImageRequest) { r.RuntimeClass = "" },
+	} {
+		bad := good
+		change(&bad)
+		if _, err := bad.PipelineRun(); err == nil {
+			t.Error("accepted", name)
+		}
+	}
+}
+
+// Pods: a ready pod running another digest, or an unknown image ID, fails
+// the rollout check; terminating and unready pods are ignored.
+func TestPodsRun(t *testing.T) {
+	pod := func(ready bool, terminating bool, id string) Pod {
+		return Pod{Ready: ready, Terminating: terminating, Containers: []PodContainer{{Name: "app", ImageID: id}}}
+	}
+	a, b := "sha256:"+strings.Repeat("a", 64), "x@sha256:"+strings.Repeat("b", 64)
+	if !podsRun([]Pod{pod(true, false, a), pod(false, false, b), pod(true, true, b)}, "app", strings.Repeat("a", 64), "", 1) {
+		t.Fatal("ready pod on the digest")
+	}
+	for name, pods := range map[string][]Pod{
+		"other digest": {pod(true, false, a), pod(true, false, b)},
+		"no image id":  {pod(true, false, "")},
+		"too few":      {pod(false, false, a)},
+	} {
+		if podsRun(pods, "app", strings.Repeat("a", 64), "", 1) {
+			t.Error("accepted", name)
+		}
+	}
+	if podsRun([]Pod{pod(true, false, b)}, "app", "", strings.Repeat("b", 64), 1) || !podsRun([]Pod{pod(true, false, a)}, "app", "", strings.Repeat("b", 64), 1) {
+		t.Fatal("rollback without a known previous digest")
+	}
+}

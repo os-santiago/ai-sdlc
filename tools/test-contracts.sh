@@ -30,14 +30,22 @@ for event in events:
     validator.validate(event)
 for invalid in ({**events[0], "prompt": "x"}, {**events[0], "kind": "succeeded"}, {**events[0], "attributes": {"token": "x"}}):
     assert not validator.is_valid(invalid)
-# v2 recordings carry the work class; v1 recordings above stay valid.
+# v3 recordings (with the outer loop) and v2 recordings carry the work
+# class; v1 recordings above stay valid.
 current = []
-for fixture in ("reopened-issue.jsonl", "refused-then-withdrawn.jsonl", "factory-live-2026-12-01.jsonl"):
+for fixture in ("reopened-issue.jsonl", "refused-then-withdrawn.jsonl", "delivery-outer-loop.jsonl"):
     with open("runtime/k8s/components/flow-console/fixtures/" + fixture, encoding="utf-8") as source:
         current += [json.loads(line) for line in source if line.strip() and not line.startswith("#")]
-assert current and all(event["version"] == "ai-sdlc.flow-event/v2" for event in current)
-for event in current:
+assert current and all(event["version"] == "ai-sdlc.flow-event/v3" for event in current)
+assert any(event["component"] == "delivery-controller" for event in current)
+with open("runtime/k8s/components/flow-console/fixtures/factory-live-2026-12-01.jsonl", encoding="utf-8") as source:
+    previous = [json.loads(line) for line in source if line.strip() and not line.startswith("#")]
+assert previous and all(event["version"] == "ai-sdlc.flow-event/v2" for event in previous)
+for event in current + previous:
     validator.validate(event)
+outer = next(event for event in current if event["component"] == "delivery-controller")
+for invalid in ({**outer, "component": "release-manager"}, {**outer, "version": "ai-sdlc.flow-event/v2"}, {**previous[0], "attributes": {"module": "rest-villains"}}):
+    assert not validator.is_valid(invalid), invalid
 v2 = current[0]
 call = {**v2, "component": "worker", "stage": "execution", "step": "model-call", "kind": "progressed", "work": "generative", "attributes": {"sequence": "1"}}
 validator.validate(call)

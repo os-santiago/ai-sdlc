@@ -1,0 +1,320 @@
+# Delivery controller
+
+Status: **alpha**. The release record is **unsigned**.
+
+The delivery controller is the outer loop of the production delivery demo
+(epic #938): it carries every merged change of the installed repository to
+production. For each module the change touched it builds an image with the
+reviewed Tekton pipeline `ai-sdlc-maven-image`, verifies the image in the
+delivery registry, records an unsigned release, patches the module's
+Deployment, verifies the rollout and runs HTTP smoke checks. If the rollout or
+the smoke checks fail, it rolls back once.
+
+It is deterministic. It calls no model, reads no issue text, has no inbox and
+no signing identity, and acts only on verified merged records.
+
+It does not change what "delivered" means: the flow console still counts a
+merge as delivered. Production verification is a separate fact (the
+`production-verify` stage).
+
+## Enable it
+
+The controller is off by default; off, nothing renders.
+
+```bash
+./install.sh local --profile verification --independent-review --publication --merge \
+  --tekton-ci --project-manifest project.json --delivery \
+  --images <lock>/images.lock.json   # delivery-images.json beside it
+```
+
+Requirements:
+
+- `--merge` and `--tekton-ci`.
+- A project manifest with a `delivery` section
+  ([project-manifest-installation.md](project-manifest-installation.md#delivery)).
+  The section has two constraints:
+  - `delivery.namespace` must equal the authority policy environment
+    (`--environment`, `ai-sdlc-production` by default);
+  - `delivery.registry` must be the pinned registry
+    `registry.ai-sdlc-delivery.svc.cluster.local:5000`.
+- The production baseline ([production-delivery.md](production-delivery.md)):
+  the registry, the base image and the Deployments.
+- The controller image pin `delivery-images.json` beside the image lock.
+  Write it with `tools/install_images.py --include-delivery` from the same
+  signed main publication as the lock, or pass it with `--delivery-images`.
+
+The installer and the chart each check the scope again, and so does the
+controller on every poll.
+
+The installer creates the database credential the same way as the flow
+console's:
+
+- a `delivery-controller` entry in the migrator's `passwords.json`;
+- the Secret `ai-sdlc-delivery-database` holding the URL.
+
+A later install without `--delivery` does three things:
+
+- drops the `passwords.json` entry, so the migrator sets the role `NOLOGIN`
+  and revokes its privileges;
+- deletes the Secret;
+- removes the workloads.
+
+## What it does
+
+The controller runs one poll every 5 seconds (`AI_SDLC_DELIVERY_POLL`). Each
+poll does three things:
+
+1. **Recover.** A claim whose lease lapsed (the lease is renewed on every
+   observation) is never claimed again:
+   - if a `patch` or `rollback` may have been sent, the run is quarantined as
+     `uncertain`;
+   - otherwise it stops as `expired`.
+2. **Enqueue.** It reads the merged records of the policy repository, merged
+   within `delivery.windowHours` (6 by default), that have no delivery run.
+   For each one:
+   - **Verification.** `store.ReadDeliverySource` checks the record exactly as
+     `ReadMergedBuildSource` does (archived signed authority, receipt and
+     evidence digests). The source SHA is the merge commit.
+   - **Changed paths.** They come from the candidate delta of the merged
+     publication. For an external-review republication, the round lineage
+     back to the first publication is included. Each delta must be the one its
+     signed publication command binds.
+   - **Module selection.** A module is selected when one of its `paths` globs
+     matches a changed path. A real, non-empty change that matches no module
+     path (for example the root `pom.xml`) selects every module.
+   - **No delivery is guessed.** These cases record a stop for every declared
+     module and never deliver all of them:
+     - a merge whose changed paths cannot be read or verified, or are empty:
+       `no-changed-paths`;
+     - a namespace that is not the policy environment:
+       `environment-mismatch`;
+     - a registry other than the pinned one: `registry-mismatch`.
+   - **Supersede.** One run is recorded per (merge, module). A newer merge
+     stops the queued runs of older merges of the same module (`superseded`).
+     A run already in progress continues. An older merge found after a newer
+     one is recorded already superseded.
+3. **Claim and deliver** at most one run, oldest first. A module never has two
+   claimed runs. The scope is checked again at claim time.
+
+A run moves through four stages:
+
+| Stage | Effect (journaled as intent, then outcome) | Refusals |
+| --- | --- | --- |
+| `build` | `pipeline-run`: a PipelineRun named after the run (see the shape below) | `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
+| `release` | `release`: checks, then the unsigned release record (below) | `digest-mismatch`, `revision-mismatch`, `registry-unavailable` |
+| `deploy` | `patch`: the conditional JSON Patch (below), then `rollout` | `patch-precondition`, `patch-failed`; an unknown patch outcome quarantines as `uncertain` with the intent left open |
+| `production-verify` | `smoke`: HTTP smoke checks (below) | `smoke-failed` |
+
+The `build` PipelineRun has this shape:
+
+- named after the run, in `ai-sdlc-ci`;
+- parameters: `repository` (the policy repository), `revision` (the merge
+  commit), `module`, `base-image` (the manifest's) and `registry-address`;
+- the registry address is the pinned registry's Service IPv4 and port,
+  resolved by the controller (CI pods have no DNS), or the chart's
+  `delivery.registryAddress`;
+- the token-free runner account, restricted pods, build-test under the
+  offline sandbox and the candidate quota class, and the repository's Maven
+  cache mounted read-only.
+
+The `release` step checks two things in the pinned registry:
+
+- the revision tag `<module>:<merge commit>` resolves to the digest the
+  pipeline returned;
+- the image's `org.opencontainers.image.revision` label equals the merge
+  commit.
+
+The unsigned release record (`ai-sdlc.delivery-release/v1`, `signed: false`)
+binds the run, the merge and its record digest, the PipelineRun, the base
+image and the image by digest. The PipelineRun UID is in the effect row. Task
+image digests are not recorded: the reviewed Tasks pin them.
+
+The `deploy` patch is a conditional JSON Patch on the module's Deployment in
+the production namespace:
+
+- it tests the Deployment UID, the container's name at its index, and its
+  current image;
+- then it replaces only that image with the released digest.
+
+A Deployment changed since it was observed is never overwritten. The rollout
+is verified within `rolloutSeconds`:
+
+- the new generation is observed;
+- every replica is updated, ready and available;
+- every ready, non-terminating pod's `imageID` digest is the release;
+- a `ProgressDeadlineExceeded` condition fails at once (`rollout-failed`);
+- running out of time fails as `rollout-timeout`.
+
+The `production-verify` smoke checks:
+
+- one round of `GET http://<deployment>.<namespace>.svc.cluster.local:<port><path>`
+  for every smoke path;
+- every request must answer 200, with no redirects, no proxy and a 5 second
+  timeout;
+- rounds repeat until one passes, within `smokeSeconds`.
+
+If the rollout or the smoke checks fail, the controller rolls back **once**:
+
+1. The `rollback` effect: a conditional patch that tests that the container
+   still runs the released image, then restores the observed previous image.
+2. The `recovery` effect: the rollout to the previous image (by its digest,
+   or not the release's when it was a tag), then the smoke checks again.
+
+Outcomes:
+
+- `failed / rolled-back`, with the cause `rollout-timeout`, `rollout-failed`
+  or `smoke-failed`;
+- `quarantined / rollback-uncertain` (the rollback was refused, lost, or its
+  rollout did not finish);
+- `quarantined / recovery-failed` (production still fails its smoke checks
+  after the rollback).
+
+The journal's primary key is (run, kind), so a second rollback of a run is
+refused.
+
+## Journal (migration 0052)
+
+`delivery_runs`:
+
+- one row per (merge, module), inserted only for a merged record at its merge
+  time;
+- states `queued`, `claimed` (exactly once, under a fresh token), then one
+  terminal state: `succeeded`, `failed`, `stopped` or `quarantined`;
+- every terminal state other than `succeeded` carries a closed reason, and a
+  rollback also carries its cause;
+- terminal rows are immutable (row policy).
+
+`delivery_effects`:
+
+- one row per (run, kind);
+- written as an intent under the live claim before the effect is sent;
+- completed once with `succeeded`, `failed` (with a closed diagnostic) or
+  `not-sent`;
+- the release effect carries the release record.
+
+The role `aisdlc_delivery_controller` exists only while `passwords.json`
+names it. Its grants (`store.deliveryPrivileges`):
+
+- Owns the journal through column grants and the 0052 row policies.
+- Reads:
+  - `merged_records` and `merge_requests`;
+  - `id, candidate_id, repository, payload` of `publication_requests`;
+  - `request_id, delta_sha256, delta` of `execution_candidates`;
+  - the round lineage columns of `external_review_rounds`.
+- Two column grants exist only because another row policy's subquery needs
+  them, and they show no row: `external_repair_executions` and
+  `execution_requests` both force row security, and no policy names this
+  role.
+- It holds no outbox, inbox, nonce or identity privilege.
+
+The flow console reads these columns (`store.flowConsoleColumns`):
+
+- runs: id, merge, module, repository, issue, merge commit, state, stage,
+  reason, cause and times;
+- effects: kind, outcome, diagnostic, image and times.
+
+It never reads the claim token, PipelineRun or Deployment names and UIDs, the
+previous image or the release record.
+
+Upgrade fence: 0052 is admitted as missing by its own reviewed list
+(`DeliveryJournalMigrations`), and a claimed run is in-flight work that the
+configuration fence refuses.
+
+## Flow events
+
+The console derives `ai-sdlc.flow-event/v3` events from the journal. v2 and
+v1 recordings still decode. The progress bar's milestones 8 to 11 (built,
+released, deployed, production-verified) rely on this contract.
+
+Every event:
+
+- has component `delivery-controller` and stage `build`, `release`, `deploy`
+  or `production-verify`;
+- is on the merged issue's lane (repository and issue, with the merged
+  candidate's work item and attempt when readable);
+- carries the attribute `module` and the attribute `revision`, the first 12
+  hex characters of the merge commit, which identify the run;
+- carries `image`, the released digest's first 12 hex characters, once the
+  image exists.
+
+Steps:
+
+| Step | Kinds | When |
+| --- | --- | --- |
+| `pipeline` (build) | started | the PipelineRun intent |
+| `push` (build) | progressed | the pipeline returned the image |
+| `patch` (deploy) | started, progressed | the patch intent, then the applied patch |
+| `rollout` (deploy) | started, progressed | the rollout check; a failed rollout is progressed with `rollout-timeout` or `rollout-failed` and attribute `rollout` |
+| `smoke` (production-verify) | started, progressed | the smoke checks; a failure is progressed with `smoke-failed` |
+| `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed` |
+| `rollback` (deploy) | completed with `rolled-back`; quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout or smoke check; attributes `rollback` and `reason` (the cause) |
+
+The rules a consumer can rely on:
+
+- After a rollback, the run's newest event is the deploy `verdict`, failed
+  with the cause. A smoke failure therefore shows a failed production-verify
+  verdict, then the rollback, then the failed deploy verdict.
+- A run stopped without a stage verdict is a `verdict` of the stage where it
+  stopped:
+  - stopped-safely: `superseded`, `environment-mismatch`,
+    `registry-mismatch`, `no-changed-paths`, `module-unknown`, `expired`;
+  - quarantined: `uncertain`.
+- A progress step that ends together with its stage's verdict is placed 1 ms
+  before it, so the verdict is always the newest event. The id order never
+  decides.
+
+The fixture `runtime/k8s/components/flow-console/fixtures/delivery-outer-loop.jsonl`
+records the pinned contract: a two-module delivery in which rest-heroes is
+verified and rest-villains is rolled back after a smoke failure, plus a
+superseded older run. `TestDeliveryEventsPinTheOuterLoopContract` checks it.
+
+## Kubernetes authority
+
+The chart's `templates/delivery.yaml` renders only with `delivery.enabled`.
+
+**Production namespace.** A Role grants:
+
+- `get/list/watch` on `deployments`, `replicasets` and `pods`;
+- `patch` on `deployments` limited to the manifest modules' Deployment names
+  (`resourceNames`).
+
+**`ai-sdlc-ci`.** A Role grants only `create/get/watch` on `pipelineruns`:
+no update, cancel, TaskRuns or Pods. Two admission policies limit what it
+creates:
+
+- the catalog policy `ai-sdlc-ci-pipelineruns` admits `ai-sdlc-maven-image`
+  only for cluster administrators and this service account;
+- the chart's `ai-sdlc-delivery-controller-pipelineruns` requires, for this
+  account:
+  - the pipeline `ai-sdlc-maven-image`;
+  - the policy repository;
+  - a manifest module;
+  - the manifest base image.
+
+**NetworkPolicy.** No ingress. Egress to:
+
+- DNS and the database;
+- the Kubernetes API (`candidate.apiServerCIDRs`, or
+  `delivery.apiServerCIDRs`);
+- the delivery registry pods (`ai-sdlc-delivery`, port 5000);
+- the module ports in the production namespace.
+
+The registry's own policy (production role) admits the controller's pods.
+
+**Credentials.** The controller mounts no Secret: no identity, no push
+credential, no forge credential. Pulls from the registry are anonymous. The
+push credential stays mounted only in the `oci-image-append` push step.
+
+## Limits
+
+- **Alpha.** It has been tested with unit tests, DB-backed tests and fake
+  Kubernetes, Tekton and registry clients. The end-to-end run on the live
+  cluster is a separate validation step.
+- **The release record is unsigned.**
+- One delivery at a time (one replica).
+- A merge older than the window is never delivered.
+- An unrelated human merge is delivered only through its own merged record.
+- Every rollout resets the demo data (`%prod` drop-and-create with
+  `import.sql`).
+- The registry speaks plain HTTP inside the cluster (demo grade).
+- Task image digests are not part of the release record.

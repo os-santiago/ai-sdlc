@@ -1,0 +1,348 @@
+package deliveryflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+const (
+	testRegistry = "registry.ai-sdlc-delivery.svc.cluster.local:5000"
+	testRepo     = "example-org/super-heroes"
+	testSHA      = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
+	oldImage     = testRegistry + "/rest-villains@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	newDigest    = "f05cd7148a30fd9d39ee8d4f7e9dd2fd11ad9e953729238b73eaa44a498c34aa"
+	newImage     = testRegistry + "/rest-villains@sha256:" + newDigest
+	runUID       = "6f1c1b0e-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
+	deployUID    = "7a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d"
+)
+
+func testDelivery() project.Delivery {
+	return project.Delivery{Namespace: "ai-sdlc-production", Registry: testRegistry,
+		BaseImage: testRegistry + "/superheroes-jvm-base@sha256:" + strings.Repeat("e", 64), RolloutSeconds: 60, SmokeSeconds: 20,
+		Modules: []project.DeliveryModule{
+			{Name: "rest-villains", Paths: []string{"rest-villains/**"}, Deployment: "rest-villains", Container: "rest-villains", Port: 8084, Smoke: []string{"/q/health/ready", "/api/villains/random"}},
+			{Name: "rest-heroes", Paths: []string{"rest-heroes/**"}, Deployment: "rest-heroes", Container: "rest-heroes", Port: 8083, Smoke: []string{"/q/health/ready", "/api/heroes/random"}},
+		}}
+}
+
+// memoryJournal is an in-memory Journal with the store's claim and
+// at-most-once effect semantics (the DB-backed tests in internal/execution
+// exercise the real one).
+type memoryJournal struct {
+	mu       sync.Mutex
+	merges   []string
+	sources  map[string]store.MergedBuildSource
+	paths    map[string][]string
+	pathErr  map[string]error
+	runs     []*store.DeliveryRun
+	effects  map[string]map[string]*store.DeliveryOutcome // run -> kind -> outcome (nil while in intent)
+	intents  map[string]map[string]store.DeliveryIntent
+	order    []string // "kind" or "kind=outcome[:diagnostic]"
+	lose     func(op string) bool
+	enqueued [][]store.DeliveryPlan
+}
+
+func newJournal() *memoryJournal {
+	return &memoryJournal{sources: map[string]store.MergedBuildSource{}, paths: map[string][]string{}, pathErr: map[string]error{},
+		effects: map[string]map[string]*store.DeliveryOutcome{}, intents: map[string]map[string]store.DeliveryIntent{}}
+}
+
+func (m *memoryJournal) addMerge(id string, paths []string, err error) {
+	m.merges = append(m.merges, id)
+	m.sources[id] = store.MergedBuildSource{Version: "ai-sdlc.merged-build-source/v1", MergeID: id, MergeRecordSHA256: strings.Repeat("b", 64),
+		Repository: testRepo, IssueNumber: 51, SourceSHA: testSHA, MergedAt: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	m.paths[id], m.pathErr[id] = paths, err
+}
+
+func (m *memoryJournal) UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, id := range m.merges {
+		if !slices.ContainsFunc(m.runs, func(r *store.DeliveryRun) bool { return r.MergeID == id }) && !slices.ContainsFunc(m.enqueued, func(p []store.DeliveryPlan) bool { return false }) {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryJournal) ReadDeliverySource(ctx context.Context, mergeID string) (store.MergedBuildSource, []string, error) {
+	return m.sources[mergeID], m.paths[mergeID], m.pathErr[mergeID]
+}
+
+func (m *memoryJournal) EnqueueDelivery(ctx context.Context, source store.MergedBuildSource, plans []store.DeliveryPlan) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.enqueued = append(m.enqueued, plans)
+	for _, plan := range plans {
+		run := &store.DeliveryRun{ID: store.DeliveryRunID(source.MergeID, plan.Module), MergeID: source.MergeID, Module: plan.Module, Repository: source.Repository,
+			IssueNumber: source.IssueNumber, SourceSHA: source.SourceSHA, MergeRecordSHA256: source.MergeRecordSHA256, MergedAt: source.MergedAt,
+			State: store.DeliveryQueued, Stage: store.StageBuild, Reason: plan.Reason}
+		if plan.Reason != "" {
+			run.State = store.DeliveryStopped
+		}
+		m.runs = append(m.runs, run)
+	}
+	return nil
+}
+
+func (m *memoryJournal) ClaimDelivery(ctx context.Context, lease time.Duration) (store.DeliveryRun, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.runs {
+		if r.State == store.DeliveryQueued {
+			r.State, r.Token = store.DeliveryClaimed, fmt.Sprintf("00000000-0000-4000-8000-%012d", len(m.order))
+			return *r, true, nil
+		}
+	}
+	return store.DeliveryRun{}, false, nil
+}
+
+func (m *memoryJournal) find(run *store.DeliveryRun, op string) (*store.DeliveryRun, error) {
+	if m.lose != nil && m.lose(op) {
+		return nil, store.ErrDeliveryClaimLost
+	}
+	for _, r := range m.runs {
+		if r.ID == run.ID && r.State == store.DeliveryClaimed && r.Token == run.Token {
+			return r, nil
+		}
+	}
+	return nil, store.ErrDeliveryClaimLost
+}
+
+func (m *memoryJournal) RenewDelivery(ctx context.Context, run *store.DeliveryRun, lease time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.find(run, "renew")
+	return err
+}
+
+func (m *memoryJournal) AdvanceDelivery(ctx context.Context, run *store.DeliveryRun, stage string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.find(run, "advance")
+	if err != nil {
+		return err
+	}
+	r.Stage, run.Stage = stage, stage
+	return nil
+}
+
+func (m *memoryJournal) BeginDeliveryEffect(ctx context.Context, run *store.DeliveryRun, kind string, intent store.DeliveryIntent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := m.find(run, "begin:"+kind); err != nil {
+		return err
+	}
+	if m.effects[run.ID] == nil {
+		m.effects[run.ID], m.intents[run.ID] = map[string]*store.DeliveryOutcome{}, map[string]store.DeliveryIntent{}
+	}
+	if _, ok := m.effects[run.ID][kind]; ok {
+		return store.ErrDeliveryEffectRecorded
+	}
+	m.effects[run.ID][kind], m.intents[run.ID][kind] = nil, intent
+	m.order = append(m.order, kind)
+	return nil
+}
+
+func (m *memoryJournal) CompleteDeliveryEffect(ctx context.Context, run *store.DeliveryRun, kind string, o store.DeliveryOutcome) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := m.find(run, "complete:"+kind); err != nil {
+		return err
+	}
+	current, ok := m.effects[run.ID][kind]
+	if !ok || current != nil || (o.Outcome == store.OutcomeFailed) != (o.Diagnostic != "") {
+		return store.ErrDelivery
+	}
+	m.effects[run.ID][kind] = &o
+	entry := kind + "=" + o.Outcome
+	if o.Diagnostic != "" {
+		entry += ":" + o.Diagnostic
+	}
+	m.order = append(m.order, entry)
+	return nil
+}
+
+func (m *memoryJournal) FinishDelivery(ctx context.Context, run *store.DeliveryRun, state, reason, cause string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.find(run, "finish")
+	if err != nil {
+		return err
+	}
+	if state == store.DeliverySucceeded && r.Stage != store.StageProductionVerify {
+		return store.ErrDelivery
+	}
+	r.State, r.Reason, r.Cause = state, reason, cause
+	run.State, run.Reason, run.Cause = state, reason, cause
+	return nil
+}
+
+func (m *memoryJournal) RecoverDeliveries(ctx context.Context) (int, error) { return 0, nil }
+
+func (m *memoryJournal) run(module string) *store.DeliveryRun {
+	for _, r := range m.runs {
+		if r.Module == module {
+			return r
+		}
+	}
+	return nil
+}
+
+// fakePipelines records created runs and serves a scripted outcome.
+type fakePipelines struct {
+	created   []map[string]any
+	createErr error
+	// status is the finished run's object (nil keeps it running).
+	status func(name string) map[string]any
+}
+
+func (p *fakePipelines) Create(ctx context.Context, object map[string]any) (string, string, error) {
+	if p.createErr != nil {
+		return "", "", p.createErr
+	}
+	p.created = append(p.created, object)
+	return object["metadata"].(map[string]any)["name"].(string), runUID, nil
+}
+
+func (p *fakePipelines) Get(ctx context.Context, name string) (map[string]any, error) {
+	if p.status == nil {
+		return map[string]any{"metadata": map[string]any{"name": name, "uid": runUID}}, nil
+	}
+	return p.status(name), nil
+}
+
+func finishedRun(name, succeeded, commit, image string, exitCode int) map[string]any {
+	summary, _ := json.Marshal(map[string]any{"module": "rest-villains", "mavenExitCode": exitCode, "reports": 0, "tests": 0, "failures": 0, "errors": 0,
+		"skipped": 0, "failingTests": []string{}, "compilerErrors": []string{}, "missingDependencies": false, "truncated": false})
+	results := []any{map[string]any{"name": "commit", "value": commit}, map[string]any{"name": "summary", "value": string(summary)}}
+	if image != "" {
+		results = append(results, map[string]any{"name": "image", "value": image})
+	}
+	return map[string]any{"metadata": map[string]any{"name": name, "uid": runUID},
+		"status": map[string]any{"conditions": []any{map[string]any{"type": "Succeeded", "status": succeeded}}, "results": results}}
+}
+
+type fakeRegistry struct {
+	facts ImageFacts
+	err   error
+	calls []string
+}
+
+func (r *fakeRegistry) Inspect(ctx context.Context, image, tag string) (ImageFacts, error) {
+	r.calls = append(r.calls, image+"|"+tag)
+	return r.facts, r.err
+}
+
+// fakeCluster is one Deployment whose rollout follows the patched image
+// after a scripted number of observations.
+type fakeCluster struct {
+	deployment Deployment
+	// running is the image digest the ready pods run.
+	running string
+	patches [][]byte
+	// patchErr returns the error of the n-th patch (0-based), if any.
+	patchErr func(n int) error
+	// apply decides whether a patch takes effect (default: yes).
+	apply func(n int) bool
+	// rollout decides, per observation of the patched image, whether pods
+	// run it yet; failed makes the Deployment report a progress deadline.
+	rollout func(image string) (ready bool, failed bool)
+	getErr  error
+}
+
+func newCluster() *fakeCluster {
+	return &fakeCluster{deployment: Deployment{UID: deployUID, Generation: 3, ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1,
+		AvailableReplicas: 1, Selector: map[string]string{"app.kubernetes.io/name": "rest-villains"},
+		Containers: []Container{{Name: "sidecar", Image: "busybox"}, {Name: "rest-villains", Image: oldImage}}}, running: digestOf(oldImage)}
+}
+
+func (c *fakeCluster) GetDeployment(ctx context.Context, namespace, name string) (Deployment, error) {
+	if c.getErr != nil {
+		return Deployment{}, c.getErr
+	}
+	d := c.deployment
+	d.Containers = slices.Clone(d.Containers)
+	return d, nil
+}
+
+func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) error {
+	n := len(c.patches)
+	c.patches = append(c.patches, patch)
+	if c.patchErr != nil {
+		if err := c.patchErr(n); err != nil && !(c.apply != nil && c.apply(n)) {
+			return err
+		} else if err != nil {
+			c.applyPatch(patch)
+			return err
+		}
+	}
+	if c.apply != nil && !c.apply(n) {
+		return nil
+	}
+	c.applyPatch(patch)
+	return nil
+}
+
+func (c *fakeCluster) applyPatch(patch []byte) {
+	var ops []map[string]any
+	_ = json.Unmarshal(patch, &ops)
+	for _, op := range ops {
+		if op["op"] == "replace" {
+			path := op["path"].(string)
+			index := int(path[len("/spec/template/spec/containers/")] - '0')
+			c.deployment.Containers[index].Image = op["value"].(string)
+			c.deployment.Generation++
+		}
+	}
+}
+
+func (c *fakeCluster) ListPods(ctx context.Context, namespace string, selector map[string]string) ([]Pod, error) {
+	return []Pod{{Name: "rest-villains-1", Ready: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "docker.io/x@sha256:" + c.running, Ready: true}}},
+		{Name: "rest-villains-0", Ready: false, Terminating: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "sha256:" + strings.Repeat("9", 64)}}}}, nil
+}
+
+// observe advances the fake rollout: called from the clock on every sleep.
+func (c *fakeCluster) observe() {
+	image := c.deployment.Containers[1].Image
+	ready, failed := true, false
+	if c.rollout != nil {
+		ready, failed = c.rollout(image)
+	}
+	c.deployment.ProgressDeadlineExceeded = failed
+	if ready && !failed {
+		c.deployment.ObservedGeneration = c.deployment.Generation
+		c.running = digestOf(image)
+	} else {
+		c.deployment.ObservedGeneration = c.deployment.Generation
+		c.deployment.UpdatedReplicas = 0
+		return
+	}
+	c.deployment.UpdatedReplicas = c.deployment.Replicas
+}
+
+type fakeProber struct {
+	status func(url string, image string) int
+	urls   []string
+	image  func() string
+}
+
+func (p *fakeProber) Get(ctx context.Context, url string) (int, error) {
+	p.urls = append(p.urls, url)
+	if p.status == nil {
+		return 200, nil
+	}
+	return p.status(url, p.image()), nil
+}
+
+var errAmbiguous = errors.New("connection reset")

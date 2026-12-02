@@ -1,0 +1,301 @@
+{{- if .Values.delivery.enabled }}
+{{- /* Delivery controller (docs/operations/delivery-controller.md): builds,
+releases, deploys and verifies in production each merged change of the
+project manifest's delivery section. publication.yaml already refuses
+delivery without merge, without a manifest delivery section, or with a
+delivery.namespace other than the authority policy environment. The
+controller reads the journal as the dedicated aisdlc_delivery_controller role
+(URL from delivery.databaseSecret), creates only ai-sdlc-maven-image
+PipelineRuns in ai-sdlc-ci (RBAC plus the admission policy below), reads only
+the pinned delivery registry, and patches only the manifest's Deployments in
+the production namespace. It holds no signing identity, no push credential
+and no forge credential. */}}
+{{- $manifest := .Values.project.manifestJSON | default "{}" | fromJson }}
+{{- $policy := .Values.authority.policyJSON | default "{}" | fromJson }}
+{{- /* Scope refusals are publication.yaml's; render only within scope. */}}
+{{- if and .Values.merge.enabled (kindIs "map" $manifest.delivery) $policy.environment (eq (toString $manifest.delivery.namespace) (toString $policy.environment)) }}
+{{- $delivery := $manifest.delivery }}
+{{- $namespace := toString $delivery.namespace }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- fail "delivery.enabled requires networkPolicy.enabled" }}
+{{- end }}
+{{- $apiServerCIDRs := .Values.delivery.apiServerCIDRs | default .Values.candidate.apiServerCIDRs }}
+{{- if lt (len $apiServerCIDRs) 1 }}
+{{- fail "delivery requires candidate.apiServerCIDRs (or delivery.apiServerCIDRs) for the controller's Kubernetes API egress" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?:[1-9][0-9]{0,4}$" .Values.delivery.registry) }}
+{{- fail "delivery.registry must be the pinned delivery registry as host:port" }}
+{{- end }}
+{{- if ne (toString $delivery.registry) .Values.delivery.registry }}
+{{- fail "the project manifest's delivery.registry must equal the pinned delivery.registry" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.delivery.databaseSecret) }}
+{{- fail "delivery.databaseSecret must name the Secret holding the delivery controller's database URL" }}
+{{- end }}
+{{- $deployments := list }}
+{{- $ports := list }}
+{{- $modules := list }}
+{{- range $delivery.modules }}
+{{- $deployments = append $deployments (toString .deployment) }}
+{{- $ports = append $ports (int .port) }}
+{{- $modules = append $modules (toString .name) }}
+{{- end }}
+{{- if not $deployments }}
+{{- fail "delivery requires at least one manifest delivery module" }}
+{{- end }}
+{{- $sa := "ai-sdlc-delivery-controller" }}
+{{- $runtimeNamespace := include "ai-sdlc-k8s-runtime.namespace" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $runtimeNamespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Production: observe the rollout (Deployments, ReplicaSets, Pods) and patch
+# only the manifest's Deployments. Nothing else in the namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: {{ toJson $deployments }}
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
+---
+# CI: create and read PipelineRuns only (no update, patch, delete or cancel,
+# no TaskRuns or Pods). The admission policy below limits what it creates.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [tekton.dev]
+    resources: [pipelineruns]
+    verbs: [create, get, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
+---
+# The controller's PipelineRuns: only the reviewed image pipeline, for the
+# policy's repository, a manifest module, the manifest's base image and the
+# pinned registry. The catalog policy (ai-sdlc-ci-pipelineruns) still applies
+# every other rule (fields, runner account, sandbox, workspaces).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-delivery-controller-pipelineruns
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [tekton.dev]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [pipelineruns]
+  matchConditions:
+    - name: delivery-controller
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $runtimeNamespace $sa | quote }}
+  variables:
+    - name: params
+      expression: "has(object.spec.params) ? object.spec.params : []"
+  validations:
+    - expression: has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) && object.spec.pipelineRef.name == 'ai-sdlc-maven-image'
+      message: the delivery controller runs only the ai-sdlc-maven-image pipeline
+    - expression: >-
+        variables.params.exists(p, p.name == 'repository' && p.value == {{ toString $policy.repository | quote }}) &&
+        variables.params.exists(p, p.name == 'module' && p.value in {{ toJson $modules }}) &&
+        variables.params.exists(p, p.name == 'base-image' && p.value == {{ toString $delivery.baseImage | quote }})
+      message: the delivery controller builds only the policy repository's manifest modules on the manifest base image
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-delivery-controller-pipelineruns
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  policyName: ai-sdlc-delivery-controller-pipelineruns
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ai-sdlc-k8s-runtime.fullname" . }}-delivery-controller
+  namespace: {{ $runtimeNamespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+    app.kubernetes.io/component: delivery-controller
+spec:
+  # One delivery at a time: the journal's claims are exclusive anyway.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: delivery-controller
+  template:
+    metadata:
+      labels:
+        {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: delivery-controller
+      annotations:
+        checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/project: {{ .Values.project.manifestJSON | sha256sum }}
+    spec:
+      serviceAccountName: {{ $sa }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        {{- if not .Values.openshift.enabled }}
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- end }}
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: delivery-controller
+          image: "{{ .Values.image.repository }}{{ if .Values.delivery.digest }}@{{ .Values.delivery.digest }}{{ else }}:delivery-controller-{{ .Values.image.tag }}{{ end }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - configMapRef: {name: {{ include "ai-sdlc-k8s-runtime.fullname" . }}-config}
+          env:
+            - {name: AI_SDLC_HTTP_ADDRESS, value: ":8092"}
+            - {name: AI_SDLC_DELIVERY_REGISTRY, value: {{ .Values.delivery.registry | quote }}}
+            {{- with .Values.delivery.registryAddress }}
+            - {name: AI_SDLC_DELIVERY_REGISTRY_ADDRESS, value: {{ . | quote }}}
+            {{- end }}
+            - {name: AI_SDLC_DELIVERY_RUNTIME_CLASS, value: {{ .Values.delivery.runtimeClass | quote }}}
+            - {name: AI_SDLC_DELIVERY_WINDOW, value: {{ printf "%dh" (int .Values.delivery.windowHours) | quote }}}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.delivery.databaseSecret }}, key: uri}
+          ports:
+            - {name: http, containerPort: 8092}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10, timeoutSeconds: 3}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 10, periodSeconds: 20}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          resources:
+            {{- toYaml .Values.delivery.resources | nindent 12 }}
+          volumeMounts:
+            - {name: authority, mountPath: /etc/ai-sdlc/authority, readOnly: true}
+            - {name: project, mountPath: /etc/ai-sdlc/project, readOnly: true}
+            - {name: kubernetes, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+        - name: authority
+          configMap: {name: {{ .Values.authority.policyConfigMap }}}
+        - name: project
+          configMap: {name: {{ include "ai-sdlc-k8s-runtime.projectConfigName" . }}}
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+---
+# No ingress (probes come from the kubelet). Egress: DNS, the database, the
+# Kubernetes API, the pinned delivery registry (read only: no push
+# credential is mounted here) and the manifest modules' ports in the
+# production namespace for the smoke checks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $runtimeNamespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: delivery-controller
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+{{- if .Values.openshift.enabled }}
+    {{- include "ai-sdlc-k8s-runtime.openshiftDNSEgress" . | nindent 4 }}
+{{- else }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+{{- end }}
+    {{- if .Values.postgres.local.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: postgres
+      ports: [{protocol: TCP, port: 5432}]
+    {{- end }}
+    {{- range .Values.networkPolicy.databaseEgressCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 5432}]
+    {{- end }}
+    {{- range $apiServerCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.delivery.registryNamespace }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/component: delivery-registry}
+      ports: [{protocol: TCP, port: {{ (splitList ":" .Values.delivery.registry) | last | int }}}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $namespace }}}
+      ports:
+        {{- range ($ports | uniq) }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+{{- end }}
+{{- end }}

@@ -108,7 +108,17 @@ def delivery_scope(manifest, environment):
     if delivery.get('namespace') != environment:
         raise ValueError('The project manifest delivery.namespace must equal the authority environment ('
                          + environment + ')')
+    # The delivery controller builds for, and reads from, only the pinned
+    # registry (the chart's delivery.registry); a manifest naming another is
+    # refused here, by the chart and by the controller.
+    if delivery.get('registry') != DELIVERY_REGISTRY:
+        raise ValueError('The project manifest delivery.registry must be the pinned delivery registry (' + DELIVERY_REGISTRY + ')')
     return {'namespace': delivery['namespace']}
+
+
+# The pinned in-cluster delivery registry (deploy/ansible production role,
+# runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime values delivery.registry).
+DELIVERY_REGISTRY = 'registry.ai-sdlc-delivery.svc.cluster.local:5000'
 
 
 def merge_value(manifest):

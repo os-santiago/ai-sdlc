@@ -66,7 +66,7 @@ func refusedThenWithdrawnJournal() store.FlowJournal {
 func TestRefusedThenWithdrawnFixture(t *testing.T) {
 	events := Derive(refusedThenWithdrawnJournal(), DeriveOptions{})
 	var buf bytes.Buffer
-	buf.WriteString("# ai-sdlc.flow-event/v2 events derived by TestRefusedThenWithdrawnFixture: two attempts refused in verification, each followed by a rejection of the issue's unlabelled revision\n")
+	buf.WriteString("# ai-sdlc.flow-event/v3 events derived by TestRefusedThenWithdrawnFixture: two attempts refused in verification, each followed by a rejection of the issue's unlabelled revision\n")
 	steps := map[string]int{}
 	var refusals []flowevent.Event
 	for _, e := range events {

@@ -1,28 +1,30 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/os-santiago/ai-sdlc/spec/flow-event.schema.json",
-  "title": "ai-sdlc.flow-event/v2",
-  "description": "One bounded, derived observation of the autonomous flow for the read-only flow console (docs/operations/flow-console.md). It never carries source code, prompts, model output, issue or review text, tokens or credentials. runtime/k8s/internal/flowevent enforces the same contract, including that component owns stage. Version 2 adds work (the classification of stage and step), the external-review stage and the attributes round, childAttempt, reply and repair (the parent kind of a repair child generation, or a verification repair decision). Recorded ai-sdlc.flow-event/v1 lines (no work, v1 stages and attributes) stay valid recordings, classified on read.",
+  "title": "ai-sdlc.flow-event/v3",
+  "description": "One bounded, derived observation of the autonomous flow for the read-only flow console (docs/operations/flow-console.md). It never carries source code, prompts, model output, issue or review text, tokens or credentials. runtime/k8s/internal/flowevent enforces the same contract, including that component owns stage. Version 2 adds work (the classification of stage and step), the external-review stage and the attributes round, childAttempt, reply and repair (the parent kind of a repair child generation, or a verification repair decision). Version 3 adds the outer-loop stages build, release, deploy and production-verify, owned by component delivery-controller, and the attributes module, revision, image, rollout and rollback (docs/operations/delivery-controller.md#flow-events). Recorded ai-sdlc.flow-event/v2 lines (v2 stages and attributes, with work) and ai-sdlc.flow-event/v1 lines (no work, v1 stages and attributes) stay valid recordings, classified on read.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "id", "time", "component", "stage", "kind"],
   "anyOf": [{"required": ["issue"]}, {"required": ["workItem"]}],
   "allOf": [
-    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v2"}}}, "then": {"required": ["work"]}},
-    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v1"}}}, "then": {"not": {"required": ["work"]}, "properties": {"stage": {"not": {"const": "external-review"}}, "attributes": {"propertyNames": {"not": {"enum": ["round", "childAttempt", "reply", "repair"]}}}}}},
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v3"}}}, "then": {"required": ["work"]}},
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v2"}}}, "then": {"required": ["work"], "properties": {"stage": {"not": {"enum": ["build", "release", "deploy", "production-verify"]}}, "attributes": {"propertyNames": {"not": {"enum": ["module", "revision", "image", "rollout", "rollback"]}}}}}},
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v1"}}}, "then": {"not": {"required": ["work"]}, "properties": {"stage": {"not": {"enum": ["external-review", "build", "release", "deploy", "production-verify"]}}, "attributes": {"propertyNames": {"not": {"enum": ["round", "childAttempt", "reply", "repair", "module", "revision", "image", "rollout", "rollback"]}}}}}},
+    {"if": {"properties": {"stage": {"enum": ["build", "release", "deploy", "production-verify"]}}}, "then": {"properties": {"component": {"const": "delivery-controller"}}}},
     {"if": {"required": ["work"], "properties": {"work": {"const": "generative"}}}, "then": {"$ref": "#/$defs/generativeStep"}},
     {"if": {"required": ["work"], "properties": {"work": {"const": "automated"}}}, "then": {"not": {"$ref": "#/$defs/generativeStep"}}}
   ],
   "properties": {
-    "version": {"enum": ["ai-sdlc.flow-event/v2", "ai-sdlc.flow-event/v1"]},
+    "version": {"enum": ["ai-sdlc.flow-event/v3", "ai-sdlc.flow-event/v2", "ai-sdlc.flow-event/v1"]},
     "id": {"type": "string", "pattern": "^[a-f0-9]{24}$", "description": "Stable id derived from the journal identity of the fact; consumers de-duplicate by id."},
     "time": {"type": "string", "format": "date-time", "description": "When the fact happened (RFC 3339, UTC)."},
-    "component": {"enum": ["intake", "admission-controller", "orchestrator", "worker", "verifier", "release-manager"]},
+    "component": {"enum": ["intake", "admission-controller", "orchestrator", "worker", "verifier", "release-manager", "delivery-controller"]},
     "repository": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}$"},
     "issue": {"type": "integer", "minimum": 1, "maximum": 1073741824},
     "workItem": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
     "attempt": {"type": "integer", "minimum": 1, "maximum": 1000},
-    "stage": {"enum": ["intake", "admission", "planning", "execution", "verification", "review", "publication", "external-review", "merge"]},
+    "stage": {"enum": ["intake", "admission", "planning", "execution", "verification", "review", "publication", "external-review", "merge", "build", "release", "deploy", "production-verify"]},
     "step": {"$ref": "#/$defs/name"},
     "kind": {"enum": ["started", "progressed", "completed", "failed", "stopped-safely", "waiting", "retried", "quarantined", "degraded", "blocked"]},
     "work": {"enum": ["generative", "automated"], "description": "generative: a model call of generation or review, or the captured model output (execution/candidate); automated: every other step, done by pre-built deterministic automation."},
@@ -32,7 +34,7 @@
     "attributes": {
       "type": "object",
       "maxProperties": 8,
-      "propertyNames": {"enum": ["phase", "exitCode", "reason", "decision", "risk", "status", "changes", "modelCalls", "sequence", "inputBytes", "outputBytes", "responseStatus", "cleanup", "cleanupAttempts", "generation", "previousAttempt", "waitedMs", "effects", "source", "effect", "round", "childAttempt", "reply", "repair"]},
+      "propertyNames": {"enum": ["phase", "exitCode", "reason", "decision", "risk", "status", "changes", "modelCalls", "sequence", "inputBytes", "outputBytes", "responseStatus", "cleanup", "cleanupAttempts", "generation", "previousAttempt", "waitedMs", "effects", "source", "effect", "round", "childAttempt", "reply", "repair", "module", "revision", "image", "rollout", "rollback"]},
       "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"}
     }
   },

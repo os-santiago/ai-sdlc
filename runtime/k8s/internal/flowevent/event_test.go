@@ -19,24 +19,26 @@ func TestValidateAcceptsTheContractAndRejectsEverythingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]func(*Event){
-		"version":         func(e *Event) { e.Version = "ai-sdlc.flow-event/v3" },
-		"legacy version":  func(e *Event) { e.Version = LegacyVersion },
-		"no work":         func(e *Event) { e.Work = "" },
-		"wrong work":      func(e *Event) { e.Work = WorkGenerative },
-		"unknown work":    func(e *Event) { e.Work = "manual" },
-		"automated call":  func(e *Event) { e.Step, e.Diagnostic = "model-call", "" },
-		"id":              func(e *Event) { e.ID = "not-an-id" },
-		"time":            func(e *Event) { e.Time = time.Time{} },
-		"stage":           func(e *Event) { e.Stage = "deploy" },
-		"component":       func(e *Event) { e.Component = "verifier" },
-		"kind":            func(e *Event) { e.Kind = "succeeded" },
-		"repository":      func(e *Event) { e.Repository = "Not/Valid Repo" },
-		"work item":       func(e *Event) { e.WorkItem = "x" },
-		"no lane":         func(e *Event) { e.Issue, e.WorkItem = 0, "" },
-		"diagnostic":      func(e *Event) { e.Diagnostic = "Worker exit: see prompt" },
-		"step":            func(e *Event) { e.Step = strings.Repeat("a", 81) },
-		"attribute key":   func(e *Event) { e.Attributes = map[string]string{"prompt": "x"} },
-		"attribute value": func(e *Event) { e.Attributes = map[string]string{"reason": "contains spaces and text"} },
+		"version":          func(e *Event) { e.Version = "ai-sdlc.flow-event/v4" },
+		"previous version": func(e *Event) { e.Version = PreviousVersion },
+		"legacy version":   func(e *Event) { e.Version = LegacyVersion },
+		"no work":          func(e *Event) { e.Work = "" },
+		"wrong work":       func(e *Event) { e.Work = WorkGenerative },
+		"unknown work":     func(e *Event) { e.Work = "manual" },
+		"automated call":   func(e *Event) { e.Step, e.Diagnostic = "model-call", "" },
+		"id":               func(e *Event) { e.ID = "not-an-id" },
+		"time":             func(e *Event) { e.Time = time.Time{} },
+		"stage":            func(e *Event) { e.Stage = "rollout" },
+		"outer stage":      func(e *Event) { e.Stage = "deploy" },
+		"component":        func(e *Event) { e.Component = "verifier" },
+		"kind":             func(e *Event) { e.Kind = "succeeded" },
+		"repository":       func(e *Event) { e.Repository = "Not/Valid Repo" },
+		"work item":        func(e *Event) { e.WorkItem = "x" },
+		"no lane":          func(e *Event) { e.Issue, e.WorkItem = 0, "" },
+		"diagnostic":       func(e *Event) { e.Diagnostic = "Worker exit: see prompt" },
+		"step":             func(e *Event) { e.Step = strings.Repeat("a", 81) },
+		"attribute key":    func(e *Event) { e.Attributes = map[string]string{"prompt": "x"} },
+		"attribute value":  func(e *Event) { e.Attributes = map[string]string{"reason": "contains spaces and text"} },
 		"attribute count": func(e *Event) {
 			e.Attributes = map[string]string{"phase": "a", "exitCode": "1", "reason": "r", "decision": "d", "risk": "r", "status": "s", "changes": "1", "modelCalls": "1", "sequence": "1"}
 		},
@@ -106,8 +108,52 @@ func TestDecodeUpgradesLegacyEventsAndRefusesV2FieldsInThem(t *testing.T) {
 	}
 }
 
+// The outer-loop stages (v3) are owned by the delivery controller only, and
+// carry the module, revision, image, rollout and rollback attributes.
+func TestOuterStagesBelongToTheDeliveryController(t *testing.T) {
+	for _, stage := range OuterStages {
+		e := valid()
+		e.Stage, e.Component, e.Step, e.Kind, e.Diagnostic = stage, "delivery-controller", "rollout", KindFailed, "rolled-back"
+		e.Attributes = map[string]string{"module": "rest-villains", "revision": "0123456789ab", "image": "abcdef012345", "rollout": "timeout", "rollback": "succeeded"}
+		if err := e.Validate(); err != nil || ComponentOf(stage) != "delivery-controller" || Classify(stage, e.Step) != WorkAutomated {
+			t.Fatal(stage, err)
+		}
+		e.Component = "release-manager"
+		if e.Validate() == nil {
+			t.Fatal("another component owns", stage)
+		}
+	}
+	if strings.Join(Stages[len(Stages)-4:], ",") != strings.Join(OuterStages, ",") {
+		t.Fatal("outer stages are not last in flow order")
+	}
+}
+
+// A recorded v2 line decodes as the same fact in v3 form, id unchanged; a v2
+// line using a v3 stage or attribute is refused.
+func TestDecodeUpgradesPreviousEventsAndRefusesV3FieldsInThem(t *testing.T) {
+	merge := `{"version":"ai-sdlc.flow-event/v2","id":"` + NewID("merge") + `","time":"2026-11-25T12:00:00Z","component":"release-manager","issue":1,"stage":"merge","step":"verdict","kind":"completed","work":"automated","attributes":{"round":"1"}}`
+	events, err := Decode(strings.NewReader(merge + "\n"))
+	if err != nil || len(events) != 1 || events[0].Version != Version || events[0].ID != NewID("merge") || events[0].Work != WorkAutomated || events[0].Attributes["round"] != "1" {
+		t.Fatal("previous event not upgraded", events, err)
+	}
+	for name, input := range map[string]string{
+		"v3 stage in v2":     strings.Replace(strings.Replace(merge, `"merge"`, `"deploy"`, 1), `"release-manager"`, `"delivery-controller"`, 1),
+		"v3 attribute in v2": strings.Replace(merge, `"round"`, `"module"`, 1),
+		"v2 without work":    strings.Replace(merge, `"work":"automated",`, "", 1),
+	} {
+		if _, err := Decode(strings.NewReader(input)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// The same line as v3 is the current contract.
+	current := strings.Replace(strings.Replace(strings.Replace(merge, "flow-event/v2", "flow-event/v3", 1), `"merge"`, `"deploy"`, 1), `"release-manager"`, `"delivery-controller"`, 1)
+	if _, err := Decode(strings.NewReader(current)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDecodeRejectsUnknownFieldsDuplicatesAndOversizedLines(t *testing.T) {
-	good := `{"version":"ai-sdlc.flow-event/v2","id":"` + NewID("a") + `","time":"2026-11-25T12:00:00Z","component":"intake","issue":1,"stage":"intake","kind":"completed","work":"automated"}`
+	good := `{"version":"ai-sdlc.flow-event/v3","id":"` + NewID("a") + `","time":"2026-11-25T12:00:00Z","component":"intake","issue":1,"stage":"intake","kind":"completed","work":"automated"}`
 	events, err := Decode(strings.NewReader("# comment\n\n" + good + "\n"))
 	if err != nil || len(events) != 1 {
 		t.Fatal(events, err)

@@ -280,14 +280,36 @@ publication:
 admissionFeedback:
   enabled: false
 
-# Delivery station (docs/operations/project-manifest-installation.md#delivery):
-# build, release, deploy and verify in production each merged change of the
-# project manifest's delivery section. Off by default; requires merge and a
-# project manifest whose delivery.namespace equals the authority policy
-# environment (installer: --delivery). Its workloads come with the delivery
-# controller; until then the switch only checks that scope.
+# Delivery station (docs/operations/delivery-controller.md): build, release,
+# deploy and verify in production each merged change of the project
+# manifest's delivery section. Off by default; requires merge, network
+# policy, a project manifest whose delivery.namespace equals the authority
+# policy environment and whose delivery.registry equals registry below
+# (installer: --delivery). Enabled, it runs the delivery controller with the
+# dedicated aisdlc_delivery_controller database role (add a
+# "delivery-controller" password to the migrator's passwords.json and create
+# databaseSecret with that role's postgresql:// URL under key "uri").
 delivery:
   enabled: false
+  digest: ""
+  # The pinned delivery registry (host:port): the controller builds for,
+  # and reads image facts from, this registry only, and refuses a manifest
+  # naming another.
+  registry: registry.ai-sdlc-delivery.svc.cluster.local:5000
+  # IPv4:port of the registry Service for CI pods (no DNS there); empty
+  # resolves registry's host from the controller.
+  registryAddress: ""
+  registryNamespace: ai-sdlc-delivery
+  runtimeClass: ai-sdlc-offline
+  databaseSecret: ai-sdlc-delivery-database
+  # Merges older than this are not delivered (for example on first enable).
+  windowHours: 6
+  # Kubernetes API egress of the controller; empty uses
+  # candidate.apiServerCIDRs (set by the installer).
+  apiServerCIDRs: []
+  resources:
+    requests: {cpu: 25m, memory: 48Mi}
+    limits: {cpu: 250m, memory: 256Mi}
 
 # Verification failure summaries (docs/operations/verification-failure-summary.md):
 # record the failing test names and compiler error locations of a

@@ -8,7 +8,7 @@ spec:
   podSelector:
     matchLabels:
       {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 6 }}
-    {{- if or .Values.build.enabled .Values.backup.enabled .Values.console.enabled }}
+    {{- if or .Values.build.enabled .Values.backup.enabled .Values.console.enabled .Values.delivery.enabled }}
     matchExpressions:
       {{- if .Values.build.enabled }}
       - {key: app.kubernetes.io/component, operator: NotIn, values: [build-controller]}
@@ -24,6 +24,11 @@ spec:
       {{- end }}
       {{- if .Values.console.enabled }}
       - {key: app.kubernetes.io/component, operator: NotIn, values: [flow-console]}
+      {{- end }}
+      {{- if .Values.delivery.enabled }}
+      {{- /* The delivery controller has its own policy (delivery.yaml) and
+      never reaches or is reached on a component port. */}}
+      - {key: app.kubernetes.io/component, operator: NotIn, values: [delivery-controller]}
       {{- end }}
     {{- end }}
   policyTypes: [Ingress, Egress]

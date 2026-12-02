@@ -93,6 +93,11 @@ class IdentityInstallationTests(unittest.TestCase):
 
     def test_delivery_namespace_must_equal_the_policy_environment(self):
         material, secrets, resource = fixture()
+        # An installation that already holds the delivery controller's credential.
+        password = 'delivery' + 'q' * 40
+        secrets[installer.DELIVERY_SECRET] = {'password': password, 'uri': installer.delivery_uri(password)}
+        passwords = json.loads(secrets['ai-sdlc-database-roles']['passwords.json'])
+        secrets['ai-sdlc-database-roles'] = {'passwords.json': json.dumps(dict(passwords, **{'delivery-controller': password}))}
         result = self.configure(material, secrets, resource, delivery_namespace='production-test')
         self.assertEqual(json.loads(result['authority']['policyJSON'])['environment'], 'production-test')
         lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc'}, 'migrator': {'digest': 'sha256:' + 'a' * 64}}
@@ -227,6 +232,66 @@ class IdentityInstallationTests(unittest.TestCase):
         _, create, extend = self.run_console(secrets, False)
         create.assert_not_called()
         self.assertEqual(json.loads(extend.call_args.args[3]['passwords.json']), base)
+
+    def run_delivery(self, secrets, delivery):
+        material, _, resource = fixture()
+        lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc'}, 'migrator': {'digest': 'sha256:' + 'a' * 64}}
+        with patch.object(installer, 'identity_material', return_value=material), \
+             patch.object(installer, 'owned_secret', side_effect=lambda k, n, u: secrets.get(n)), \
+             patch.object(installer, 'read_resource', return_value=resource), \
+             patch.object(installer, 'run') as run, \
+             patch.object(installer, 'create_owned_secret') as create, \
+             patch.object(installer, 'extend_owned_role_secret') as extend:
+            result = installer.configure_identities([], 'podman', lock, 'owned-uid', 'example/project', 'production-test',
+                                                    delivery_namespace='production-test' if delivery else None)
+        self.assertNotIn('password', json.dumps(result))
+        for call in run.call_args_list:
+            self.assertNotIn('postgresql://', ' '.join(map(str, call.args[0])))
+        return create, extend
+
+    def test_delivery_credential_is_created_reused_and_withdrawn(self):
+        _, secrets, _ = fixture()
+        base = json.loads(secrets['ai-sdlc-database-roles']['passwords.json'])
+        create, extend = self.run_delivery(secrets, True)
+        self.assertEqual([c.args[1] for c in create.call_args_list], [installer.DELIVERY_SECRET])
+        created = create.call_args.args[2]
+        self.assertRegex(created['password'], r'^[A-Za-z0-9_-]{32,128}$')
+        self.assertEqual(created['uri'], 'postgresql://aisdlc_delivery_controller:' + created['password'] + '@ai-sdlc-postgres:5432/ai_sdlc?sslmode=disable')
+        upgraded = json.loads(extend.call_args.args[3]['passwords.json'])
+        self.assertEqual(upgraded, dict(base, **{'delivery-controller': created['password']}))
+        secrets[installer.DELIVERY_SECRET] = created
+        secrets['ai-sdlc-database-roles'] = {'passwords.json': json.dumps(upgraded)}
+        create, extend = self.run_delivery(secrets, True)
+        create.assert_not_called()
+        extend.assert_not_called()
+        create, extend = self.run_delivery(secrets, False)
+        create.assert_not_called()
+        self.assertEqual(json.loads(extend.call_args.args[3]['passwords.json']), base)
+        # A Secret whose URL names another role, or an entry that differs, fails.
+        for conflict in ('uri', 'entry'):
+            with self.subTest(conflict=conflict):
+                _, broken, _ = fixture()
+                password = 'delivery' + 'q' * 40
+                broken[installer.DELIVERY_SECRET] = {'password': password, 'uri': installer.delivery_uri(password)}
+                passwords = json.loads(broken['ai-sdlc-database-roles']['passwords.json'])
+                passwords['delivery-controller'] = password if conflict == 'uri' else 'other' + 'q' * 40
+                broken['ai-sdlc-database-roles'] = {'passwords.json': json.dumps(passwords)}
+                if conflict == 'uri':
+                    broken[installer.DELIVERY_SECRET]['uri'] = 'postgresql://aisdlc_worker:x@elsewhere/ai_sdlc'
+                with self.assertRaises(ValueError):
+                    self.run_delivery(broken, True)
+
+    def test_delivery_secret_removal_requires_ownership(self):
+        calls = []
+        owned = {'type': 'Opaque', 'metadata': {'annotations': {'ai-sdlc.io/cluster-uid': 'owned-uid'}}}
+        api = SimpleNamespace(read_resource=lambda k, kind, n: owned, run=lambda args, **kw: calls.append(args))
+        self.assertTrue(installer.remove_delivery_credential(['kubectl'], 'owned-uid', api))
+        self.assertEqual(calls, [['kubectl', 'delete', 'secret', installer.DELIVERY_SECRET, '-n', installer.NAMESPACE, '--wait=true']])
+        for resource in (None, {'type': 'Opaque', 'metadata': {'annotations': {'ai-sdlc.io/cluster-uid': 'other'}}}):
+            calls.clear()
+            api.read_resource = lambda k, kind, n, r=resource: r
+            self.assertFalse(installer.remove_delivery_credential(['kubectl'], 'owned-uid', api))
+            self.assertEqual(calls, [])
 
     def test_flow_console_credential_conflicts_fail_before_effects(self):
         for conflict in ('uri', 'entry'):

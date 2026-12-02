@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -28,13 +28,13 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 30; n <= len(catalog); n++ {
-		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)) {
+		if configurationSource(catalog[:n]) != (n >= len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)) {
 			t.Fatal("configuration source", n)
 		}
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-10].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-11].Filename}) {
 		t.Fatal("tool journal migration misclassified")
 	}
 	// 0043 and 0044 add tables too, and 0046 extends the same journal:
@@ -42,23 +42,23 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") ||
 		slices.Contains(RelaxationMigrations, "0044_external_review_repair.sql") || slices.Contains(ToolJournalMigrations, "0044_external_review_repair.sql") ||
 		slices.Contains(RelaxationMigrations, "0046_external_review_declaration.sql") || slices.Contains(AdmissionFeedbackMigrations, "0046_external_review_declaration.sql") ||
-		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-9].Filename, catalog[len(catalog)-8].Filename, catalog[len(catalog)-6].Filename}) {
+		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-10].Filename, catalog[len(catalog)-9].Filename, catalog[len(catalog)-7].Filename}) {
 		t.Fatal("external review migration misclassified")
 	}
 	// 0045 adds a table too: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0045_admission_feedback.sql") || slices.Contains(ToolJournalMigrations, "0045_admission_feedback.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0045_admission_feedback.sql") ||
-		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-7].Filename}) {
+		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-8].Filename}) {
 		t.Fatal("admission feedback migration misclassified")
 	}
 	// 0047 only adds the flow console's SELECT policies: a relaxation.
-	if !slices.Contains(RelaxationMigrations, "0047_flow_console_work_reader.sql") || catalog[len(catalog)-5].Filename != "0047_flow_console_work_reader.sql" {
+	if !slices.Contains(RelaxationMigrations, "0047_flow_console_work_reader.sql") || catalog[len(catalog)-6].Filename != "0047_flow_console_work_reader.sql" {
 		t.Fatal("flow console work reader migration misclassified")
 	}
 	// 0048 adds a table: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0048_verification_failure.sql") || slices.Contains(ToolJournalMigrations, "0048_verification_failure.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0048_verification_failure.sql") || slices.Contains(AdmissionFeedbackMigrations, "0048_verification_failure.sql") ||
-		!slices.Equal(VerificationFailureMigrations, []string{catalog[len(catalog)-4].Filename}) {
+		!slices.Equal(VerificationFailureMigrations, []string{catalog[len(catalog)-5].Filename}) {
 		t.Fatal("verification failure migration misclassified")
 	}
 	// 0049 adds tables and alters repair lineage: admitted only by its own
@@ -66,14 +66,14 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0049_verification_repair.sql") || slices.Contains(ToolJournalMigrations, "0049_verification_repair.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0049_verification_repair.sql") || slices.Contains(AdmissionFeedbackMigrations, "0049_verification_repair.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0049_verification_repair.sql") ||
-		!slices.Equal(VerificationRepairMigrations, []string{catalog[len(catalog)-3].Filename}) {
+		!slices.Equal(VerificationRepairMigrations, []string{catalog[len(catalog)-4].Filename}) {
 		t.Fatal("verification repair migration misclassified")
 	}
 	// 0050 adds a table: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0050_verification_stops.sql") || slices.Contains(ToolJournalMigrations, "0050_verification_stops.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0050_verification_stops.sql") || slices.Contains(AdmissionFeedbackMigrations, "0050_verification_stops.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0050_verification_stops.sql") || slices.Contains(VerificationRepairMigrations, "0050_verification_stops.sql") ||
-		!slices.Equal(VerificationStopMigrations, []string{catalog[len(catalog)-2].Filename, catalog[len(catalog)-1].Filename}) {
+		!slices.Equal(VerificationStopMigrations, []string{catalog[len(catalog)-3].Filename, catalog[len(catalog)-2].Filename}) {
 		t.Fatal("verification stop migration misclassified")
 	}
 	// 0051 only narrows the stop record's writer policy: admitted by the
@@ -81,8 +81,18 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0051_verification_stop_writer.sql") || slices.Contains(ToolJournalMigrations, "0051_verification_stop_writer.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0051_verification_stop_writer.sql") || slices.Contains(AdmissionFeedbackMigrations, "0051_verification_stop_writer.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0051_verification_stop_writer.sql") || slices.Contains(VerificationRepairMigrations, "0051_verification_stop_writer.sql") ||
-		catalog[len(catalog)-1].Filename != "0051_verification_stop_writer.sql" {
+		catalog[len(catalog)-2].Filename != "0051_verification_stop_writer.sql" {
 		t.Fatal("verification stop writer migration misclassified")
+	}
+	// 0052 adds the delivery journal: admitted only by its own reviewed list.
+	for _, list := range [][]string{RelaxationMigrations, ToolJournalMigrations, ExternalReviewMigrations, AdmissionFeedbackMigrations,
+		VerificationFailureMigrations, VerificationRepairMigrations, VerificationStopMigrations} {
+		if slices.Contains(list, "0052_delivery_journal.sql") {
+			t.Fatal("delivery journal migration misclassified")
+		}
+	}
+	if !slices.Equal(DeliveryJournalMigrations, []string{catalog[len(catalog)-1].Filename}) || catalog[len(catalog)-1].Filename != "0052_delivery_journal.sql" {
+		t.Fatal("delivery journal migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)
@@ -201,6 +211,15 @@ func configurationFenceAt(t *testing.T, count int) {
 	// (50); a recorded stop is history, never in-flight work.
 	if slices.Contains(tables, "verification_stops") != (count >= 50) {
 		t.Fatal("verification stop record fenced by a source without it", count)
+	}
+	// The delivery journal is fenced only by a source that has it (52).
+	for _, table := range deliveryJournalTables {
+		if slices.Contains(tables, table) != (count >= 52) {
+			t.Fatal("delivery journal fenced by a source without it", count, table)
+		}
+	}
+	if count >= 52 {
+		deliveryJournalFenceAt(t, db, source, tables)
 	}
 	history := append(append(slices.Clone(browserUpgradeTables), "review_feedback"), slices.DeleteFunc(slices.Clone(repairUpgradeTables), func(s string) bool { return s == "repair_model_budgets" })...)
 	for _, table := range history {
@@ -418,6 +437,51 @@ func admissionFeedbackFenceAt(t *testing.T, db *DB, source []MigrationIdentity, 
 		tx.Rollback()
 		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
 			t.Fatal("admission feedback row", state, err)
+		}
+	}
+}
+
+// deliveryJournalFenceAt checks that a claimed delivery run is in flight and
+// that queued and finished runs (and their effects) are history.
+func deliveryJournalFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tables []string) {
+	t.Helper()
+	ctx := context.Background()
+	for state, admitted := range map[string]bool{"queued": true, "succeeded": true, "stopped": true, "quarantined": true, "claimed": false} {
+		tx, err := db.Pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The fixture has no signed merged record; the foreign key trigger is
+		// skipped inside the rolled-back transaction (superuser test admin).
+		if _, err = tx.Exec(`SET LOCAL session_replication_role = replica`); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		token, until, finished, reason := "NULL", "NULL", "NULL", "''"
+		switch state {
+		case "claimed":
+			token, until = "gen_random_uuid()", "clock_timestamp()+interval '1 minute'"
+		case "succeeded":
+			token, until, finished = "gen_random_uuid()", "clock_timestamp()", "clock_timestamp()"
+		case "stopped":
+			finished, reason = "clock_timestamp()", "'superseded'"
+		case "quarantined":
+			token, until, finished, reason = "gen_random_uuid()", "clock_timestamp()", "clock_timestamp()", "'uncertain'"
+		}
+		stage := "build"
+		if state == "succeeded" {
+			stage = "production-verify"
+		}
+		if _, err = tx.Exec(`INSERT INTO delivery_runs(id,merge_id,module,repository,issue_number,source_sha,merge_record_sha256,merged_at,state,stage,reason,claim_token,claim_until,finished_at)
+ VALUES('delivery-'||repeat('a',64),'merge-'||repeat('b',64),'rest-villains','o/r',1,repeat('c',40),repeat('d',64),clock_timestamp(),$1,$2,`+reason+`,`+token+`,`+until+`,`+finished+`)`, state, stage); err != nil {
+			tx.Rollback()
+			t.Fatal(state, err)
+		}
+		f := &UpgradeFence{tx: tx, source: source, tables: tables, configurationHistory: true}
+		err = f.inspectHistory(ctx)
+		tx.Rollback()
+		if (err == nil) != admitted || (!admitted && !errors.Is(err, ErrUpgradeFenceHistory)) {
+			t.Fatal("delivery run", state, err)
 		}
 	}
 }

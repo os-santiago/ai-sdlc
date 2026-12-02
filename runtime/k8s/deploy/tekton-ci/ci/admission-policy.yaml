@@ -89,12 +89,17 @@ spec:
         object.spec.pipelineRef.name != 'ai-sdlc-maven-dependencies' ||
         request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')
       message: only cluster administrators may run maven-dependencies, which writes a shared cache
-    # Its image task mounts the registry push credential. The delivery
-    # controller's identity is added here by the change that introduces it.
+    # Its image task mounts the registry push credential. Besides cluster
+    # administrators, only the delivery controller's service account may run
+    # it (docs/operations/delivery-controller.md); that account may run
+    # nothing else, and only for its own repository, modules and base image
+    # (the chart's ai-sdlc-delivery-controller-pipelineruns policy). It never
+    # holds the credential: the push task mounts it.
     - expression: >-
         object.spec.pipelineRef.name != 'ai-sdlc-maven-image' ||
-        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')
-      message: only cluster administrators may run maven-image, which pushes to the delivery registry
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
+      message: only cluster administrators and the delivery controller may run maven-image, which pushes to the delivery registry
     - expression: >-
         !(object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-image']) ||
         (has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.exists(s,

@@ -1,0 +1,108 @@
+// Package deliveryflow is the delivery controller's deterministic outer loop
+// (docs/operations/delivery-controller.md): for each verified merged record
+// of the installed repository it selects the modules the change touched,
+// builds each into an image with the reviewed Tekton pipeline
+// ai-sdlc-maven-image, verifies the pushed image in the pinned delivery
+// registry, records an unsigned release, patches the module's production
+// Deployment conditionally, verifies the rollout by pod image digest, runs
+// HTTP smoke checks, and rolls back at most once when the rollout or the
+// smoke checks fail. No model is involved and no issue content is read.
+//
+// Every effect is journaled (store, migration 0052) as an intent under the
+// run's live claim before it is sent, and completed once with its outcome.
+package deliveryflow
+
+import (
+	"context"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// Journal is the delivery journal (*store.DB implements it).
+type Journal interface {
+	UndeliveredMerges(ctx context.Context, repository string, since time.Time, limit int) ([]string, error)
+	ReadDeliverySource(ctx context.Context, mergeID string) (store.MergedBuildSource, []string, error)
+	EnqueueDelivery(ctx context.Context, source store.MergedBuildSource, plans []store.DeliveryPlan) error
+	ClaimDelivery(ctx context.Context, lease time.Duration) (store.DeliveryRun, bool, error)
+	RenewDelivery(ctx context.Context, run *store.DeliveryRun, lease time.Duration) error
+	AdvanceDelivery(ctx context.Context, run *store.DeliveryRun, stage string) error
+	BeginDeliveryEffect(ctx context.Context, run *store.DeliveryRun, kind string, intent store.DeliveryIntent) error
+	CompleteDeliveryEffect(ctx context.Context, run *store.DeliveryRun, kind string, outcome store.DeliveryOutcome) error
+	FinishDelivery(ctx context.Context, run *store.DeliveryRun, state, reason, cause string) error
+	RecoverDeliveries(ctx context.Context) (int, error)
+}
+
+// Pipelines creates and reads PipelineRuns in the CI namespace; the
+// controller's identity may do nothing else there (no cancel, no TaskRuns).
+// tektontasks.DynamicCluster implements it.
+type Pipelines interface {
+	Create(ctx context.Context, object map[string]any) (name, uid string, err error)
+	Get(ctx context.Context, name string) (map[string]any, error)
+}
+
+// ImageFacts is what the registry serves for a released image.
+type ImageFacts struct {
+	// TagDigest is the manifest digest ("sha256:<hex>") the module's
+	// revision tag resolves to.
+	TagDigest string
+	// Revision is the image's org.opencontainers.image.revision label,
+	// read from the configuration of the manifest fetched by digest.
+	Revision string
+}
+
+// Registry reads image facts from the pinned delivery registry only.
+type Registry interface {
+	Inspect(ctx context.Context, image, tag string) (ImageFacts, error)
+}
+
+// Container is one container of a Deployment's pod template.
+type Container struct {
+	Name, Image string
+}
+
+// Deployment is the observed state of a production Deployment.
+type Deployment struct {
+	UID                 string
+	Generation          int64
+	ObservedGeneration  int64
+	Replicas            int32
+	UpdatedReplicas     int32
+	ReadyReplicas       int32
+	AvailableReplicas   int32
+	UnavailableReplicas int32
+	// ProgressDeadlineExceeded is the Progressing=False condition.
+	ProgressDeadlineExceeded bool
+	Selector                 map[string]string
+	Containers               []Container
+}
+
+// PodContainer is one container status of a pod.
+type PodContainer struct {
+	Name, ImageID string
+	Ready         bool
+}
+
+// Pod is one pod selected by a Deployment.
+type Pod struct {
+	Name        string
+	Ready       bool
+	Terminating bool
+	Containers  []PodContainer
+}
+
+// Cluster reads and conditionally patches Deployments, and lists pods, in
+// the production namespace.
+type Cluster interface {
+	GetDeployment(ctx context.Context, namespace, name string) (Deployment, error)
+	// PatchDeployment applies a JSON Patch; ErrPrecondition reports a patch
+	// the API server refused (a failed test operation or a conflict), so
+	// nothing changed.
+	PatchDeployment(ctx context.Context, namespace, name string, patch []byte) error
+	ListPods(ctx context.Context, namespace string, selector map[string]string) ([]Pod, error)
+}
+
+// Prober performs one bounded HTTP GET and returns the status code.
+type Prober interface {
+	Get(ctx context.Context, url string) (int, error)
+}
