@@ -25,8 +25,9 @@ ai_sdlc_github_repository: os-santiago/ai-sdlc
 # ownership check refuses another cluster of the same name. Empty: no
 # expectation (./install.sh eval sets it from its run records).
 ai_sdlc_expected_cluster_uid: ""
-# The caller saw no installer-owned cluster of this name: refuse one that
-# appeared since (./install.sh eval, before a recreate it did not confirm).
+# The caller expects no cluster of this name (./install.sh eval, before a
+# recreate it neither recorded nor confirmed by UID): an existing one is
+# refused; an ownership record whose cluster is gone is stale and replaced.
 ai_sdlc_expect_no_cluster: false
 # Client tool paths (kind, kubectl, ...). Empty: resolved with
 # ./install.sh tools (in check mode: the verified cache, without downloads).

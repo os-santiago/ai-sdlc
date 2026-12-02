@@ -63,13 +63,12 @@
     quiet: true
   when: ai_sdlc_expected_cluster_uid | default('') != ''
 
-- name: Refuse a cluster that appeared since the caller looked
+- name: Refuse an existing cluster the caller did not expect
   ansible.builtin.assert:
-    that:
-      - not ai_sdlc_cluster_exists
-      - ai_sdlc_marker == {}
+    that: not ai_sdlc_cluster_exists
     fail_msg: >-
-      {{ ai_sdlc_cluster }} (or its ownership record) appeared after this evaluation run found none; refusing to
-      recreate it. Rerun with --confirm {{ ai_sdlc_cluster }} if it may be deleted.
+      {{ ai_sdlc_cluster }} exists (cluster {{ ai_sdlc_cluster_uid.stdout | default('?') }}) and this evaluation run
+      did not create it; refusing to recreate it. To delete exactly that cluster, rerun with
+      --confirm {{ ai_sdlc_cluster }}@{{ ai_sdlc_cluster_uid.stdout | default('?') }}.
     quiet: true
   when: ai_sdlc_expect_no_cluster | bool

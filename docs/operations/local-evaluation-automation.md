@@ -90,6 +90,7 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_source_dir` | this checkout | Repository whose installer and tools run |
 | `ai_sdlc_source_checkout`, `ai_sdlc_source_worktree` | `false`, `<work dir>/source` | Run the tools from a separate worktree detached at `ai_sdlc_revision`, so the checkout running the playbooks is never switched. Refused when the worktree has local changes |
 | `ai_sdlc_state_root` | `$XDG_STATE_HOME/ai-sdlc` or `~/.local/state/ai-sdlc` | Installer state root. The cluster's state directory, kubeconfig and shared directory are always `<root>/<cluster>`, `<root>/<cluster>/kubeconfig` and `<root>/<cluster>/shared`; they are not inputs |
+| `ai_sdlc_expect_no_cluster` | `false` | The caller expects no cluster of this name: an existing one is refused. An ownership record whose cluster is gone is stale; the recreate removes it after its other steps, and the installer writes a new one |
 | `ai_sdlc_expected_cluster_uid` | empty | `kube-system` UID of the cluster the caller expects. Every ownership check (recreate, caches, run, report) then refuses another cluster of the same name; `./install.sh eval` sets it from its run records |
 | `ai_sdlc_tool_paths` | resolved | kind and kubectl paths. Empty: `./install.sh tools`, or in check mode the installer's tool cache without downloading |
 | `ai_sdlc_data_dir` | `~/.local/share/ai-sdlc-e2e` | Image locks, manifests and model upstream files |
@@ -146,7 +147,10 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   - the nodes mount exactly that directory;
   - it is a real directory with an ownership record beside it.
 
-  `rm` never crosses file systems.
+  `rm` never crosses file systems. The recreate also refuses while an
+  installer holds `<state>/ansible-install.lock` (one started by an
+  interrupted playbook keeps running), and it removes the ownership record
+  of a cluster that is gone, which `kind delete` leaves behind.
 - **One installer at a time.** The installer runs under `flock` on
   `<state>/ansible-install.lock`, so a rerun cannot start a second one while
   an earlier run is still going. If the playbook fails while the installer

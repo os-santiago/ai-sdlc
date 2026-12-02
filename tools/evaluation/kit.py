@@ -696,23 +696,45 @@ def recorded_uids(state):
             if k.endswith('/cluster') and r.get('clusterUID')}
 
 
-def recreate_decision(plan, state, confirm):
-    """(confirmation, expected UID) for recreating the cluster, or a refusal.
+def confirmed_uid(plan, confirm):
+    """The cluster UID --confirm <cluster>@<uid> allows deleting, or None."""
+    if confirm is None:
+        return None
+    name, _, uid = confirm.partition('@')
+    if name != plan['config']['cluster']['name'] or not re.fullmatch(r'[A-Za-z0-9-]{1,64}', uid):
+        raise KitError('--confirm takes %s@<cluster UID>, exactly as the warning prints it'
+                       % plan['config']['cluster']['name'])
+    return uid
 
-    No ownership record: nothing installer-owned to delete. A record whose UID
-    this run recorded: this run's own cluster. Anything else needs --confirm
-    with the cluster's name."""
+
+def recreate_decision(plan, state, confirm):
+    """(confirmation, expected UID, expect no cluster) for recreating the cluster.
+
+    The playbook deletes only a cluster whose live UID is the expected one: a
+    cluster this run recorded, or the exact one --confirm <cluster>@<uid>
+    names. Otherwise it expects no cluster: an existing one is refused, and an
+    ownership record whose cluster is gone (kind delete leaves it) is stale,
+    so nothing needs deleting and the record is replaced. A confirmation that
+    names another UID deletes nothing, so a stale one is harmless."""
     name, uid = plan['config']['cluster']['name'], cluster_uid(plan)
-    if uid is None:
-        # Nothing installer-owned now; the playbook refuses one that appears
-        # before it runs (ai_sdlc_expect_no_cluster), unless confirmed.
-        return name, '', confirm != name
-    if uid in recorded_uids(state):
+    allowed = confirmed_uid(plan, confirm)
+    if uid is not None and (uid in recorded_uids(state) or uid == allowed):
         return name, uid, False
-    if confirm == name:
-        return name, '', False
-    raise KitError('%s has an installer ownership record (cluster UID %s) that this run did not create; recreating it '
-                   'deletes that cluster. Rerun with --confirm %s to allow it.' % (name, uid, name))
+    if uid is not None and allowed is not None:
+        raise KitError('--confirm names cluster UID %s, but the ownership record of %s now names %s; nothing was '
+                       'deleted. Check that cluster, then confirm its UID.' % (allowed, name, uid))
+    return name, '', True
+
+
+def confirm_warning(plan, state, confirm):
+    """The --check warning for an ownership record this run did not create."""
+    uid = cluster_uid(plan)
+    if uid is None or uid in recorded_uids(state) or uid == confirmed_uid(plan, confirm):
+        return None
+    name = plan['config']['cluster']['name']
+    return ('%s has an installer ownership record (cluster UID %s) that this run did not create. If that cluster still '
+            'exists, the cluster phase stops; to delete exactly it, rerun with --confirm %s@%s. If it was already '
+            'deleted (kind delete), the stale record is replaced and nothing needs confirming.' % (name, uid, name, uid))
 
 
 def phase_variables(plan, phase, state, confirm):
@@ -847,8 +869,9 @@ def main(argv=None, out=None, environ=None):
     parser.add_argument('--check', action='store_true', help='Print the plan; create, install and run nothing')
     parser.add_argument('--venv', type=Path, help='Virtual environment for the pinned Ansible (default: under the user cache)')
     parser.add_argument('--ansible-playbook', type=Path, help='Use this ansible-playbook instead of the kit\'s virtual environment')
-    parser.add_argument('--confirm', metavar='CLUSTER',
-                        help='Allow recreating an existing installer-owned cluster of this name that this run did not create')
+    parser.add_argument('--confirm', metavar='CLUSTER@UID',
+                        help='Allow deleting exactly this existing installer-owned cluster (name and kube-system UID, as '
+                             'the warning prints them), which this run did not create')
     args = parser.parse_args(argv)
     # The playbooks run with the playbook directory as working directory.
     for name in ('ansible_playbook', 'venv'):
@@ -857,6 +880,7 @@ def main(argv=None, out=None, environ=None):
     try:
         config, digest = load_config(args.config)
         plan = resolve(config, args.config, environ)
+        confirmed_uid(plan, args.confirm)
         if args.ansible_playbook:
             note, ansible = 'using %s' % args.ansible_playbook, args.ansible_playbook
         else:
@@ -868,7 +892,7 @@ def main(argv=None, out=None, environ=None):
             state = load_state(plan)
             try:
                 recreate_decision(plan, state, args.confirm)
-                recreate = None
+                recreate = confirm_warning(plan, state, args.confirm)
             except KitError as refusal:
                 recreate = str(refusal)
             out.write(render_plan(plan, phase_status(plan, state), note, args.config, digest, recreate))

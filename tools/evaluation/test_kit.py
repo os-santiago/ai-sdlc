@@ -383,15 +383,21 @@ class Run(Base):
         self.ran()
         ownership = self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/ownership.json'
         ownership.write_text(json.dumps({'clusterUID': 'uid-other'}))
-        # Another installation's cluster now holds the name: never recreated without --confirm.
-        self.assertEqual(self.main(*self.args), 1)
-        self.assertIn('Rerun with --confirm ai-sdlc-eval-t', self.err)
-        self.assertEqual(self.ran(), [])
-        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t',
+        # Another installation's record now holds the name. Without a confirmation the playbook
+        # expects no cluster: it refuses an existing one and replaces only a stale record.
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/cluster')), 1)
+        self.ran()
+        cluster = self.phase_vars('go/cluster')[-1]
+        self.assertEqual((cluster['ai_sdlc_expected_cluster_uid'], cluster['ai_sdlc_expect_no_cluster']), ('', True))
+        # A foreign UID is never recorded as this run's, even after a failed cluster phase.
+        self.assertNotIn('clusterUID', self.state()['phases']['go/cluster'])
+        # Confirmed by UID: only that exact cluster may be deleted.
+        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t@uid-other',
                                    environ=dict(self.environ, STUB_FAIL='go/report', STUB_UID='uid-2')), 1)
         self.assertEqual(self.ran(), ['go/cluster', 'go/run', 'go/report'])
         cluster = self.phase_vars('go/cluster')[-1]
-        self.assertEqual((cluster['ai_sdlc_confirm_destroy'], cluster['ai_sdlc_expected_cluster_uid']), ('ai-sdlc-eval-t', ''))
+        self.assertEqual((cluster['ai_sdlc_confirm_destroy'], cluster['ai_sdlc_expected_cluster_uid'],
+                          cluster['ai_sdlc_expect_no_cluster']), ('ai-sdlc-eval-t', 'uid-other', False))
         self.assertEqual(self.phase_vars('go/run')[-1]['ai_sdlc_expected_cluster_uid'], 'uid-2')
 
     def test_a_cluster_replaced_after_its_battery_is_refused(self):
@@ -437,14 +443,23 @@ class RunSafety(Run):
         state = self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t'
         state.mkdir(parents=True)
         (state / 'ownership.json').write_text(json.dumps({'clusterUID': 'uid-of-run-b'}))
-        self.assertEqual(self.main(*self.args), 1)
-        self.assertIn('that this run did not create', self.err)
-        self.assertEqual(self.ran(), ['images', 'go/corpus'])
-        # --check shows the refusal as a warning and changes nothing.
+        # --check names the UID to confirm and changes nothing.
         self.assertEqual(self.main('--config', str(self.config), '--check'), 0, self.err)
-        self.assertIn('WARNING: ai-sdlc-eval-t has an installer ownership record', self.out)
-        self.assertEqual(self.main(*self.args, '--confirm', 'other-name'), 1)
-        self.assertEqual(self.ran(), [])
+        self.assertIn('WARNING: ai-sdlc-eval-t has an installer ownership record (cluster UID uid-of-run-b)', self.out)
+        self.assertIn('--confirm ai-sdlc-eval-t@uid-of-run-b', self.out)
+        # A confirmation by name only, of another cluster, or of another UID deletes nothing.
+        for confirm, message in (('ai-sdlc-eval-t', 'takes ai-sdlc-eval-t@<cluster UID>'),
+                                 ('other-name@uid-of-run-b', 'takes ai-sdlc-eval-t@<cluster UID>'),
+                                 ('ai-sdlc-eval-t@uid-stale', 'now names uid-of-run-b; nothing was deleted')):
+            with self.subTest(confirm=confirm):
+                self.assertEqual(self.main(*self.args, '--confirm', confirm), 1)
+                self.assertIn(message, self.err)
+                self.assertNotIn('go/cluster', self.ran())
+        # Unconfirmed, the cluster phase expects no cluster (the playbook refuses an existing one).
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.ran()
+        go = self.phase_vars('go/cluster')[-1]
+        self.assertEqual((go['ai_sdlc_expected_cluster_uid'], go['ai_sdlc_expect_no_cluster']), ('', True))
 
     def test_another_kit_holding_the_cluster_lock_is_refused(self):
         import fcntl
@@ -503,11 +518,11 @@ class RunSafety(Run):
         self.ran()
         self.assertEqual(self.state()['phases']['java/caches']['result'], 'done')
         (self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/ownership.json').write_text(json.dumps({'clusterUID': 'uid-gone'}))
-        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t',
+        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t@uid-gone',
                                    environ=dict(self.environ, STUB_FAIL='java/cluster')), 1)
         self.ran()
         self.assertNotIn('java/caches', self.state()['phases'])
-        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t', environ=dict(self.environ, STUB_UID='uid-3')), 0,
+        self.assertEqual(self.main(*self.args, '--confirm', 'ai-sdlc-eval-t@uid-gone', environ=dict(self.environ, STUB_UID='uid-3')), 0,
                          self.err)
         self.assertEqual(self.ran(), ['java/cluster', 'java/caches', 'java/run', 'java/report'])
 
@@ -613,6 +628,18 @@ class RunSafety(Run):
         args = list(self.args)
         args[args.index('--ansible-playbook') + 1] = 'ansible-playbook'
         self.assertEqual(self.main(*args), 0, self.err)
+
+    def test_records_are_never_written_through_planted_temporary_names(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/corpus')), 1)
+        victim = self.tmp / 'victim'
+        victim.write_text('keep')
+        out = self.tmp / 'out'
+        for name in ('state.json', 'timeline.json', 'index.md', 'config.json'):
+            for planted in ('.%s.tmp' % name, '%s.tmp' % name, '.%s' % name):
+                (out / planted).unlink(missing_ok=True)
+                (out / planted).symlink_to(victim)
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(victim.read_text(), 'keep')
 
     def test_the_timeline_records_the_ansible_version(self):
         self.assertEqual(self.main(*self.args), 0, self.err)

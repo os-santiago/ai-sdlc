@@ -33,13 +33,22 @@
       {{ ai_sdlc_eval_battery_stat.stat.exists
          and lookup('ansible.builtin.file', ai_sdlc_eval_battery) | ai_sdlc_battery_finished }}
 
-# An interrupted battery left a partial report: keep it beside the new one.
+# An interrupted battery left a partial report: keep it beside the new one,
+# under a unique name (two interruptions in one second never collide).
+- name: Name the kept partial report
+  ansible.builtin.tempfile:
+    state: file
+    path: "{{ ai_sdlc_eval_cell_dir }}"
+    prefix: "battery-partial-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-"
+    suffix: .json
+  register: ai_sdlc_eval_partial_name
+  when: ai_sdlc_eval_battery_stat.stat.exists and not ai_sdlc_eval_battery_done and not ansible_check_mode
+
 - name: Keep a partial battery report
   ansible.builtin.command:
-    argv: [mv, --no-clobber, --, "{{ ai_sdlc_eval_battery }}",
-           "{{ ai_sdlc_eval_cell_dir }}/battery-partial-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}.json"]
+    argv: [mv, --force, --, "{{ ai_sdlc_eval_battery }}", "{{ ai_sdlc_eval_partial_name.path }}"]
   changed_when: true
-  when: ai_sdlc_eval_battery_stat.stat.exists and not ai_sdlc_eval_battery_done
+  when: ai_sdlc_eval_battery_stat.stat.exists and not ai_sdlc_eval_battery_done and not ansible_check_mode
 
 - name: Run the battery against the corpus
   ansible.builtin.command:

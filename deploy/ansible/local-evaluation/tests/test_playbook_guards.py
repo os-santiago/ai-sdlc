@@ -553,14 +553,28 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(len(self.eval_calls('run_battery')), 1)
         self.assertEqual(len(glob.glob(str(self.cell / 'battery-partial-*.json'))), 1)
 
-    def test_recreate_refuses_a_cluster_that_appeared_after_the_kit_looked(self):
-        self.assert_failed('cluster.yml', 'appeared after this evaluation run found none', **self.recreate(ai_sdlc_expect_no_cluster=True))
+    def test_recreate_refuses_an_existing_cluster_the_kit_did_not_expect(self):
+        self.assert_failed('cluster.yml', 'rerun with --confirm %s@uid-1' % CLUSTER, **self.recreate(ai_sdlc_expect_no_cluster=True))
         self.assert_nothing_deleted()
-        # Only an ownership record appeared (no cluster yet): refused too.
+        self.assertTrue((self.state / 'ownership.json').exists())
+
+    def test_a_stale_ownership_record_is_replaced_without_deleting_anything(self):
+        # kind delete leaves <state>/<cluster>/ownership.json behind: nothing to delete, no confirmation.
         self.scenario['clusters'] = []
-        self.assert_failed('cluster.yml', 'appeared after this evaluation run found none', **self.recreate(ai_sdlc_expect_no_cluster=True))
-        self.assertTrue(self.shared.is_dir())
-        self.assertFalse(self.install_log.exists())
+        for key in ('n1', 'n2'):
+            self.scenario['containers'].pop(key)
+        self.assertEqual(self.run_playbook('cluster.yml', **self.recreate(ai_sdlc_expect_no_cluster=True)), 0,
+                         self.output[-3000:])
+        self.assertEqual(self.called('kind', 'delete'), [])
+        self.assertFalse((self.state / 'ownership.json').exists())
+        self.assertTrue(self.install_log.exists())
+
+    def test_recreate_refuses_while_an_installer_holds_the_cluster_lock(self):
+        # An installer an interrupted playbook started still runs: its cluster is never deleted under it.
+        with open(self.state / 'ansible-install.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_failed('cluster.yml', 'An installer still holds', **self.recreate(ai_sdlc_expected_cluster_uid='uid-1'))
+        self.assert_nothing_deleted()
 
     def test_corpus_check_mode_creates_nothing(self):
         self.eval_source()
@@ -599,6 +613,12 @@ class PlaybookGuards(unittest.TestCase):
         partial = glob.glob(str(self.cell / 'battery-partial-*.json'))
         self.assertEqual(len(partial), 1)
         self.assertIn('inProgress', json.loads(Path(partial[0]).read_text()))
+        # A unique name, not only the second: two interruptions in one second never collide.
+        self.assertRegex(Path(partial[0]).name, r'^battery-partial-\d{8}T\d{6}Z-[A-Za-z0-9_]+\.json$')
+        (self.cell / 'battery.json').write_text(json.dumps({'issues': [], 'inProgress': [{'second': True}]}))
+        self.eval_log.unlink()
+        self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(len(glob.glob(str(self.cell / 'battery-partial-*.json'))), 2)
 
     def test_run_requires_every_definition_seeded(self):
         self.eval_source()

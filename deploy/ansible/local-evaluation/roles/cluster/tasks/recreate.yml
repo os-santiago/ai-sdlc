@@ -54,6 +54,30 @@
     quiet: true
   when: ai_sdlc_delete_shared_dir | bool and ai_sdlc_shared_stat.stat.exists
 
+# An installer started by an earlier, interrupted playbook may still be
+# running (its job outlives the playbook); never delete its cluster.
+- name: Check the state directory
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_state_dir }}"
+  register: ai_sdlc_recreate_state_stat
+
+- name: Refuse while an installer holds the cluster lock
+  ansible.builtin.command:
+    argv: [flock, --nonblock, --conflict-exit-code, "75", "{{ ai_sdlc_state_dir }}/ansible-install.lock", "true"]
+  register: ai_sdlc_recreate_lock
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: ai_sdlc_recreate_state_stat.stat.isdir | default(false)
+
+- name: Require no installer running for the cluster
+  ansible.builtin.assert:
+    that: ai_sdlc_recreate_lock.rc | default(0) == 0
+    fail_msg: >-
+      An installer still holds {{ ai_sdlc_state_dir }}/ansible-install.lock (for example one an interrupted playbook
+      started); refusing to delete {{ ai_sdlc_cluster }} under it. Wait for it or stop it, then rerun.
+    quiet: true
+
 # Every refusal above runs before anything is deleted.
 - name: Delete the kind cluster
   ansible.builtin.command:
@@ -73,6 +97,14 @@
       ansible.builtin.command:
         argv: [rm, -rf, --one-file-system, --, "{{ ai_sdlc_shared_dir }}"]
         removes: "{{ ai_sdlc_shared_dir }}"
+
+# kind delete (here or earlier, by hand) leaves the ownership record; one
+# whose cluster is gone describes nothing and is replaced by the installer.
+- name: Remove a stale ownership record
+  ansible.builtin.file:
+    path: "{{ ai_sdlc_state_dir }}/ownership.json"
+    state: absent
+  when: ai_sdlc_marker != {}
 
 - name: Record the deleted cluster
   ansible.builtin.set_fact:

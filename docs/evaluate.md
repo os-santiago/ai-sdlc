@@ -115,7 +115,7 @@ does not pass `--check` as shipped. Copy it to a directory of your own, set
 | `corpus.roles` | Roles to evaluate, one cell each, in this order |
 | `model.upstream`, `model.credentialFile` | Passed to the installer |
 | `model.cell` | Model label of the cell in every report, for example `hosted-api` or `local-llama` |
-| `cluster.name` | kind cluster, recreated for every cell. Only `ai-sdlc-eval-*` names are accepted, so the kit never recreates a cluster that another workflow uses. Without asking, the kit recreates only a cluster this run recorded installing. An existing installer-owned cluster of that name that this run did not create needs `--confirm <name>` (see [Run it](#run-it)). The installer's ownership checks still apply |
+| `cluster.name` | kind cluster, recreated for every cell. Only `ai-sdlc-eval-*` names are accepted. That is a naming restriction, not a protection. Without asking, the kit recreates only a cluster this run recorded installing. Deleting an existing installer-owned cluster that this run did not create needs `--confirm <name>@<cluster UID>`, which allows that exact cluster only (see [Run it](#run-it)). The installer's ownership checks still apply |
 | `cluster.provider`, `cluster.workers` | `podman` (default) or `docker`; workers (default 2, at most 4 as the installer allows). The kit's default shared storage needs at least one worker; a `go` or `python` cell can drop it with the install flag `shared-storage: false`, a `java` cell cannot |
 | `cluster.hostAllowlist` | Opt-in, `{"enabled": true, "keep": [...], "pruneNetwork": "..."}`: allowlist the node addresses in a host model service (`ai-sdlc-local-maas`) while the installer runs. Leave it out unless your host runs that service |
 | `run.attempts`, `run.timeoutMinutes`, `run.settleMinutes` | Battery budget (defaults 2, 15, 5). A corpus definition's own timeout raises `timeoutMinutes` |
@@ -144,24 +144,40 @@ Java cells never use external review repair; `eval_repos.py` refuses it.
 
 `--check` warns when this checkout is not at `release.revision`. The issues
 it lists come from this checkout's corpus, but the run uses the corpus and
-tools at the revision. It also warns when the run would need `--confirm`.
+tools at the revision. It also warns, with the exact `--confirm` value, when
+an ownership record of the cluster exists that this run did not create.
 
 **One run per cluster.** For each cell the kit holds a lock,
 `<state>/ai-sdlc/<cluster>/eval-kit.lock`, so a second evaluation naming the
 same cluster stops instead of recreating it. Before the caches, run and
 report phases, the kit and the playbooks check that the live cluster is the
 one this run installed for the cell: the `kube-system` namespace UID, as
-recorded by the installer. If an existing installer-owned cluster has the
-name and this run did not create it, the first cluster phase stops. Rerun
-with `--confirm <cluster name>` to allow deleting that cluster.
+recorded by the installer.
+
+If a cluster with the name exists and this run did not create it, the
+cluster phase stops. It prints that cluster's UID. To delete exactly that
+cluster, rerun with `--confirm <cluster>@<UID>`. The confirmation is bound
+to that UID:
+
+- the playbook deletes the cluster only if its live UID is still the
+  confirmed one;
+- a `--confirm` copied from an earlier command, naming another UID, deletes
+  nothing.
+
+Do not reuse an old `--confirm` when resuming without checking the UID the
+warning prints now. If the record remains but its cluster is gone (for
+example after `kind delete`), nothing needs deleting. No confirmation is
+needed, and the stale record is replaced. The recreate also stops while an
+installer still holds the cluster's install lock, for example one an
+interrupted run started.
 
 One kit at a time uses an output directory: a second one on the same
 directory stops (`<output>/.eval-kit.lock`). Kits sharing the Ansible cache
 wait for each other while the virtual environment is created. If the
 cluster's install fails after the cluster exists, that cluster is recorded
 as this run's, so the rerun recreates it without `--confirm`. If no
-cluster existed when the kit looked, a cluster that appears before the
-playbook runs is refused.
+installer-owned cluster existed when the kit looked, a cluster that
+appears before the playbook runs is refused.
 
 The output directory must belong to you and must not be group- or
 world-writable. The kit writes its records through new temporary files and
@@ -208,7 +224,10 @@ python3 tools/evaluation/eval_repos.py delete --repository os-santiago/ai-sdlc-e
 ```
 
 The last cell's cluster is left running for inspection. Delete it with
-`kind delete cluster --name ai-sdlc-eval-a` when you are done.
+`kind delete cluster --name ai-sdlc-eval-a` when you are done. The
+installer's ownership record stays in `<state>/ai-sdlc/ai-sdlc-eval-a/`.
+A later run treats it as stale (its cluster is gone) and replaces it
+without asking.
 
 ## Read the report
 
