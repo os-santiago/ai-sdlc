@@ -77,7 +77,7 @@ var flowConsoleColumns = map[string][]string{
 	// closed diagnostic, released image digest and times. The claim token,
 	// the PipelineRun and Deployment names and uids, the previous image and
 	// the release record are never granted.
-	"delivery_runs":    {"id", "merge_id", "module", "repository", "issue_number", "source_sha", "state", "stage", "reason", "cause", "created_at", "updated_at", "finished_at"},
+	"delivery_runs":    {"id", "merge_id", "module", "repository", "issue_number", "source_sha", "merged_at", "state", "stage", "reason", "cause", "created_at", "updated_at", "finished_at"},
 	"delivery_effects": {"run_id", "kind", "image", "outcome", "diagnostic", "created_at", "completed_at"},
 }
 
@@ -251,10 +251,11 @@ type FlowReviewReply struct {
 // on the merged candidate's lane: the issue, and the work item and attempt
 // when the merge chain is readable.
 type FlowDelivery struct {
-	ID string
+	ID, MergeID string
 	FlowLink
 	Issue                       int
 	Module, Revision            string
+	MergedAt                    time.Time
 	State, Stage, Reason, Cause string
 	CreatedAt, UpdatedAt        time.Time
 	FinishedAt                  *time.Time
@@ -721,17 +722,17 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 // deliveries reads the delivery journal: runs created since the window
 // start, on the merged candidate's lane when the merge chain is readable.
 func (r *flowReader) deliveries(j *FlowJournal) {
-	r.query(`SELECT d.id,COALESCE(x.work_item_uuid::text,''),COALESCE(x.attempt,0),d.repository,d.issue_number,d.module,d.source_sha,d.state,d.stage,d.reason,d.cause,
+	r.query(`SELECT d.id,d.merge_id,d.merged_at,COALESCE(x.work_item_uuid::text,''),COALESCE(x.attempt,0),d.repository,d.issue_number,d.module,d.source_sha,d.state,d.stage,d.reason,d.cause,
  d.created_at,d.updated_at,d.finished_at
  FROM delivery_runs d LEFT JOIN merge_requests m ON m.id=d.merge_id LEFT JOIN publication_requests p ON p.id=m.publication_id
  LEFT JOIN execution_requests x ON x.id=p.candidate_id WHERE d.created_at>=$1 ORDER BY d.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowDelivery
 		var finished sql.NullTime
-		if err := rows.Scan(&v.ID, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Module, &v.Revision, &v.State, &v.Stage, &v.Reason, &v.Cause,
+		if err := rows.Scan(&v.ID, &v.MergeID, &v.MergedAt, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Module, &v.Revision, &v.State, &v.Stage, &v.Reason, &v.Cause,
 			&v.CreatedAt, &v.UpdatedAt, &finished); err != nil {
 			return err
 		}
-		v.CreatedAt, v.UpdatedAt, v.FinishedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC(), timePtr(finished)
+		v.CreatedAt, v.UpdatedAt, v.FinishedAt, v.MergedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC(), timePtr(finished), v.MergedAt.UTC()
 		j.Deliveries = append(j.Deliveries, v)
 		return nil
 	})

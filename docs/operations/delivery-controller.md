@@ -224,7 +224,8 @@ configuration fence refuses.
 
 The console derives `ai-sdlc.flow-event/v3` events from the journal. v2 and
 v1 recordings still decode. The progress bar's milestones 8 to 11 (built,
-released, deployed, production-verified) rely on this contract.
+released, deployed, production-verified) read them by the outer-loop rules
+in [flow-console.md](flow-console.md) ("Outer-loop event contract").
 
 Every event:
 
@@ -232,12 +233,18 @@ Every event:
   or `production-verify`;
 - is on the merged issue's lane (repository and issue, with the merged
   candidate's work item and attempt when readable);
-- carries the attribute `module` and the attribute `revision`, the first 12
-  hex characters of the merge commit, which identify the run;
-- carries `image`, the released digest's first 12 hex characters, once the
-  image exists.
+- carries the attribute `revision`, the first 12 hex characters of the merge
+  commit, which identifies the delivery run;
+- carries `module` (except the run start), and `image`, the released
+  digest's first 12 hex characters, once the module's image exists.
 
-Steps:
+**Run start.** Each run (one merge's revision) starts with stage `build`,
+step `plan`, kind `started`, with `revision` and `modules`: the run's module
+names, sorted and joined with `.`. Module names are DNS labels, so a `.`
+cannot occur inside one. A comma is not allowed in attribute values. A list
+longer than 64 characters omits `modules`.
+
+**Steps** after the run start, per module:
 
 | Step | Kinds | When |
 | --- | --- | --- |
@@ -247,26 +254,33 @@ Steps:
 | `rollout` (deploy) | started, progressed | the rollout check; a failed rollout is progressed with `rollout-timeout` or `rollout-failed` and attribute `rollout` |
 | `smoke` (production-verify) | started, progressed | the smoke checks; a failure is progressed with `smoke-failed` |
 | `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed` |
-| `rollback` (deploy) | completed with `rolled-back`; quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout or smoke check; attributes `rollback` and `reason` (the cause) |
+| `rollback` (deploy) | started; then completed with `rolled-back`, or failed with `rollback-uncertain` or `recovery-failed` | after a failed rollout or smoke check; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
 
 The rules a consumer can rely on:
 
-- After a rollback, the run's newest event is the deploy `verdict`, failed
-  with the cause. A smoke failure therefore shows a failed production-verify
-  verdict, then the rollback, then the failed deploy verdict.
-- A run stopped without a stage verdict is a `verdict` of the stage where it
-  stopped:
-  - stopped-safely: `superseded`, `environment-mismatch`,
+- **Rollback.** After a rollback, the module's newest event is the deploy
+  `verdict`, failed with the cause.
+- **Stops.** A run stopped without a stage verdict is a `verdict` of the
+  stage where it stopped:
+  - kind `stopped-safely`: `superseded`, `environment-mismatch`,
     `registry-mismatch`, `no-changed-paths`, `module-unknown`, `expired`;
-  - quarantined: `uncertain`.
-- A progress step that ends together with its stage's verdict is placed 1 ms
-  before it, so the verdict is always the newest event. The id order never
-  decides.
+  - kind `quarantined`: `uncertain`.
+- **No retries.** Nothing is `started` or `waiting` after a stop: the
+  controller never retries a run.
+- **Supersede.** The lane of a run superseded by a newer merge also shows the
+  newer run of that module (its run start and its events), with attribute
+  `carries` set to the superseded revision. The newer run carries the older
+  change.
+- **Ordering.** Within a lane and module, event times strictly increase (an
+  event that would share an instant is moved 1 ms later). The order never
+  depends on event ids, which are stable digests of the journal facts.
 
 The fixture `runtime/k8s/components/flow-console/fixtures/delivery-outer-loop.jsonl`
 records the pinned contract: a two-module delivery in which rest-heroes is
 verified and rest-villains is rolled back after a smoke failure, plus a
-superseded older run. `TestDeliveryEventsPinTheOuterLoopContract` checks it.
+superseded older run with the newer run shown on its lane.
+`TestDeliveryEventsPinTheOuterLoopContract` checks the exact sequence of each
+lane.
 
 ## Kubernetes authority
 

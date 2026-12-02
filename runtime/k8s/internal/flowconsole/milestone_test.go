@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -97,14 +98,20 @@ func TestMilestonesAreTheContractedOrder(t *testing.T) {
 			t.Error("outer stage", stage, stageMilestone[stage])
 		}
 	}
-	// The v2 contract is unchanged: the outer stages are not v2 stages.
+	// v3: exactly the outer stages map to the outer milestones, and the
+	// delivery controller owns them.
 	for _, stage := range flowevent.Stages {
-		if stageMilestone[stage] >= InnerMilestones {
-			t.Error("v2 stage mapped to an outer milestone", stage)
+		if (stageMilestone[stage] >= InnerMilestones) != slices.Contains(flowevent.OuterStages, stage) {
+			t.Error("stage mapped to the wrong loop", stage)
 		}
 	}
-	if flowevent.ComponentOf(StageBuild) != "" || flowevent.Version != "ai-sdlc.flow-event/v2" {
-		t.Fatal("the v2 contract changed")
+	for _, stage := range flowevent.OuterStages {
+		if flowevent.ComponentOf(stage) != ComponentDeliveryController {
+			t.Fatal("outer stage owner", stage)
+		}
+	}
+	if flowevent.Version != "ai-sdlc.flow-event/v3" {
+		t.Fatal("the contract version changed")
 	}
 }
 

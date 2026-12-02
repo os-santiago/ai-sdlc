@@ -1,6 +1,7 @@
 package flowconsole
 
 import (
+	"sort"
 	"strings"
 	"time"
 
@@ -36,28 +37,38 @@ func short(s string) string {
 // rollbackReasons are the run reasons of a delivery that rolled back.
 var rollbackReasons = map[string]bool{"rolled-back": true, "rollback-uncertain": true, "recovery-failed": true}
 
+// journalOuterEvent is one derived outer-loop event before it is placed on a lane.
+type journalOuterEvent struct {
+	stage, step, kind, diagnostic string
+	at                            time.Time
+	duration                      int64
+	attributes                    []string
+}
+
 // deliveries maps the delivery journal (0052) to the v3 outer-loop events,
-// on the merged issue's lane. The contract, which the console's progress bar
-// relies on (docs/operations/delivery-controller.md#flow-events):
+// on the merged issue's lane. The contract (docs/operations/delivery-controller.md#flow-events,
+// and the console's outer-loop rules in docs/operations/flow-console.md):
 //   - component delivery-controller; stages build, release, deploy,
-//     production-verify; every event carries module and revision (the
-//     merged commit's first 12 hex characters, which identify the run), and
-//     image (the released digest's first 12) once there is one;
+//     production-verify;
+//   - a run (one merge's revision) starts with build/plan started, carrying
+//     revision and modules (the selected module names, sorted and joined
+//     with "."); every later event carries revision and module, and image
+//     once the module's image exists;
 //   - progress steps pipeline, push, patch, rollout and smoke, kind started
 //     or progressed (a failed rollout or smoke check is progressed with its
-//     diagnostic);
-//   - each stage a run reaches ends with step verdict: completed, or failed
-//     with its closed diagnostic (build-failed, build-timeout,
-//     image-push-failed, registry-unavailable, digest-mismatch,
-//     revision-mismatch, patch-precondition, patch-failed, rollout-timeout,
-//     rollout-failed, smoke-failed);
-//   - a rollback is step rollback of stage deploy: completed with diagnostic
-//     rolled-back, or quarantined with rollback-uncertain or
-//     recovery-failed; the run's deploy verdict is then failed, with the
-//     failure the rollback answered;
-//   - a run stopped before or without a verdict (superseded, scope refusals,
-//     a lapsed claim) is a verdict stopped-safely, or quarantined when
-//     production may have changed, with its reason.
+//     diagnostic); nothing is started after a stop (no retry exists);
+//   - each stage a module reaches ends with step verdict, completed or failed
+//     with its closed diagnostic;
+//   - a rollback is step rollback of stage deploy (started, then completed
+//     with rolled-back, or failed with rollback-uncertain or
+//     recovery-failed), followed by the module's failed deploy verdict with
+//     the failure it answered;
+//   - a run stopped without a stage verdict is a verdict stopped-safely (for
+//     example superseded) or quarantined, with its reason;
+//   - a superseded run's lane also shows the newer run that carries its
+//     change, with attribute carries set to the superseded revision;
+//   - within a run and module, event times strictly increase, so the order
+//     never depends on event ids.
 func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeliveryEffect) {
 	byRun := map[string]map[string]store.FlowDeliveryEffect{}
 	for _, e := range effects {
@@ -66,17 +77,91 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		}
 		byRun[e.Run][e.Kind] = e
 	}
+	byMerge := map[string][]store.FlowDelivery{}
+	var merges []string
 	for _, r := range runs {
 		if r.Issue < 1 {
 			continue
 		}
-		d.delivery(r, byRun[r.ID])
+		if byMerge[r.MergeID] == nil {
+			merges = append(merges, r.MergeID)
+		}
+		byMerge[r.MergeID] = append(byMerge[r.MergeID], r)
+	}
+	sort.Strings(merges)
+	for _, merge := range merges {
+		group := byMerge[merge]
+		plan := planEvent(group)
+		for _, r := range group {
+			l := link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: r.Attempt}
+			d.emitRun(l, plan, r, byRun[r.ID], "", r.ID)
+		}
+		d.emitPlan(laneOf(group[0]), plan, group[0].Revision, "", merge)
+	}
+	// A superseded run's lane shows the newer run of its module that carries
+	// its change.
+	for _, a := range runs {
+		if a.Issue < 1 || a.Reason != "superseded" {
+			continue
+		}
+		var carrier *store.FlowDelivery
+		for i := range runs {
+			b := &runs[i]
+			if b.Repository == a.Repository && b.Module == a.Module && b.MergedAt.After(a.MergedAt) && b.Issue > 0 &&
+				(carrier == nil || b.MergedAt.Before(carrier.MergedAt)) {
+				carrier = b
+			}
+		}
+		if carrier == nil {
+			continue
+		}
+		plan := planEvent(byMerge[carrier.MergeID])
+		carries := short(a.Revision)
+		d.emitPlan(laneOf(a), plan, carrier.Revision, carries, a.ID, carrier.MergeID)
+		d.emitRun(laneOf(a), plan, *carrier, byRun[carrier.ID], carries, a.ID, carrier.ID)
 	}
 }
 
-func (d *deriver) delivery(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect) {
-	l := link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: r.Attempt}
-	revision := short(r.Revision)
+func laneOf(r store.FlowDelivery) link {
+	return link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: r.Attempt}
+}
+
+// planEvent is the run-start event of one merge's runs.
+func planEvent(group []store.FlowDelivery) journalOuterEvent {
+	at := group[0].CreatedAt
+	var modules []string
+	for _, r := range group {
+		if r.CreatedAt.Before(at) {
+			at = r.CreatedAt
+		}
+		modules = append(modules, r.Module)
+	}
+	sort.Strings(modules)
+	return journalOuterEvent{stage: stageBuild, step: "plan", kind: flowevent.KindStarted, at: at, attributes: []string{"modules", strings.Join(modules, ".")}}
+}
+
+func (d *deriver) emitPlan(l link, plan journalOuterEvent, revision, carries string, key ...string) {
+	d.emit(l, plan.stage, plan.step, plan.kind, "", plan.at, 0, 0,
+		attrs(append([]string{"revision", short(revision), "carries", carries}, plan.attributes...)...), append([]string{"plan"}, key...)...)
+}
+
+// emitRun emits one module's run after its plan event, with strictly
+// increasing times.
+func (d *deriver) emitRun(l link, plan journalOuterEvent, r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect, carries string, key ...string) {
+	last := plan.at
+	for _, e := range runEvents(r, effects) {
+		if !e.at.After(last) {
+			e.at = last.Add(time.Millisecond)
+		}
+		last = e.at
+		pairs := append([]string{"module", r.Module, "revision", short(r.Revision), "carries", carries}, e.attributes...)
+		d.emit(l, e.stage, e.step, e.kind, e.diagnostic, e.at, e.duration, 0, attrs(pairs...), append(append([]string{}, key...), e.step, e.kind)...)
+	}
+}
+
+// runEvents lists one module's outer events in order.
+func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect) []journalOuterEvent {
+	var out []journalOuterEvent
 	image := ""
 	if e, ok := effects[store.EffectPipelineRun]; ok && e.Outcome == store.OutcomeSucceeded {
 		image = short(e.Image)
@@ -84,11 +169,8 @@ func (d *deriver) delivery(r store.FlowDelivery, effects map[string]store.FlowDe
 	if e, ok := effects[store.EffectRelease]; ok && e.Outcome == store.OutcomeSucceeded {
 		image = short(e.Image)
 	}
-	attributes := func(pairs ...string) map[string]string {
-		return attrs(append([]string{"module", r.Module, "revision", revision}, pairs...)...)
-	}
-	emit := func(stage, step, kind, diagnostic string, at time.Time, duration int64, pairs ...string) {
-		d.emit(l, stage, step, kind, diagnostic, at, duration, 0, attributes(pairs...), r.ID)
+	add := func(stage, step, kind, diagnostic string, at time.Time, duration int64, pairs ...string) {
+		out = append(out, journalOuterEvent{stage, step, kind, diagnostic, at, duration, pairs})
 	}
 	completed := func(e store.FlowDeliveryEffect) (time.Time, int64, bool) {
 		if e.CompletedAt == nil {
@@ -96,23 +178,19 @@ func (d *deriver) delivery(r store.FlowDelivery, effects map[string]store.FlowDe
 		}
 		return *e.CompletedAt, ms(e.CompletedAt.Sub(e.CreatedAt)), true
 	}
-	// A progress step that finished with its stage's verdict is placed just
-	// before the verdict, so the verdict is the stage's newest event.
-	before := func(at time.Time) time.Time { return at.Add(-time.Millisecond) }
-	// stopped records the stages that already ended with a failed verdict.
 	stopped := map[string]bool{}
 	verdict := func(stage, kind, diagnostic string, at time.Time, duration int64, pairs ...string) {
-		emit(stage, "verdict", kind, diagnostic, at, duration, pairs...)
+		add(stage, "verdict", kind, diagnostic, at, duration, pairs...)
 		if kind != flowevent.KindCompleted {
 			stopped[stage] = true
 		}
 	}
 	if e, ok := effects[store.EffectPipelineRun]; ok {
-		emit(stageBuild, "pipeline", flowevent.KindStarted, "", e.CreatedAt, 0)
+		add(stageBuild, "pipeline", flowevent.KindStarted, "", e.CreatedAt, 0)
 		if at, duration, done := completed(e); done {
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
-				emit(stageBuild, "push", flowevent.KindProgressed, "", before(at), 0, "image", short(e.Image))
+				add(stageBuild, "push", flowevent.KindProgressed, "", at, 0, "image", short(e.Image))
 				verdict(stageBuild, flowevent.KindCompleted, "", at, duration, "image", short(e.Image))
 			case store.OutcomeFailed:
 				verdict(stageBuild, flowevent.KindFailed, e.Diagnostic, at, duration)
@@ -130,84 +208,74 @@ func (d *deriver) delivery(r store.FlowDelivery, effects map[string]store.FlowDe
 		}
 	}
 	if e, ok := effects[store.EffectPatch]; ok {
-		emit(stageDeploy, "patch", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
+		add(stageDeploy, "patch", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
 		if at, duration, done := completed(e); done {
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
-				emit(stageDeploy, "patch", flowevent.KindProgressed, "", at, duration, "image", image)
+				add(stageDeploy, "patch", flowevent.KindProgressed, "", at, duration, "image", image)
 			case store.OutcomeFailed:
 				verdict(stageDeploy, flowevent.KindFailed, e.Diagnostic, at, duration, "image", image)
 			}
 		}
 	}
 	if e, ok := effects[store.EffectRollout]; ok {
-		emit(stageDeploy, "rollout", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
+		add(stageDeploy, "rollout", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
 		if at, duration, done := completed(e); done {
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
-				emit(stageDeploy, "rollout", flowevent.KindProgressed, "", before(at), duration, "image", image, "rollout", "ready")
+				add(stageDeploy, "rollout", flowevent.KindProgressed, "", at, duration, "image", image, "rollout", "ready")
 				verdict(stageDeploy, flowevent.KindCompleted, "", at, duration, "image", image)
 			case store.OutcomeFailed:
-				emit(stageDeploy, "rollout", flowevent.KindProgressed, e.Diagnostic, at, duration, "image", image, "rollout", strings.TrimPrefix(e.Diagnostic, "rollout-"))
+				add(stageDeploy, "rollout", flowevent.KindProgressed, e.Diagnostic, at, duration, "image", image, "rollout", strings.TrimPrefix(e.Diagnostic, "rollout-"))
 			}
 		}
 	}
 	if e, ok := effects[store.EffectSmoke]; ok {
-		emit(stageProductionVerify, "smoke", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
+		add(stageProductionVerify, "smoke", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
 		if at, duration, done := completed(e); done {
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
-				emit(stageProductionVerify, "smoke", flowevent.KindProgressed, "", before(at), duration, "image", image)
+				add(stageProductionVerify, "smoke", flowevent.KindProgressed, "", at, duration, "image", image)
 				verdict(stageProductionVerify, flowevent.KindCompleted, "", at, duration, "image", image)
 			case store.OutcomeFailed:
-				emit(stageProductionVerify, "smoke", flowevent.KindProgressed, e.Diagnostic, before(at), duration, "image", image)
+				add(stageProductionVerify, "smoke", flowevent.KindProgressed, e.Diagnostic, at, duration, "image", image)
 				verdict(stageProductionVerify, flowevent.KindFailed, e.Diagnostic, at, duration, "image", image)
 			}
 		}
 	}
+	if e, ok := effects[store.EffectRollback]; ok {
+		add(stageDeploy, "rollback", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image, "rollback", "started", "reason", r.Cause)
+	}
 	if r.FinishedAt == nil || r.State == store.DeliverySucceeded {
-		return
+		return out
 	}
 	finished := *r.FinishedAt
 	total := ms(finished.Sub(r.CreatedAt))
 	if rollbackReasons[r.Reason] {
-		// The rollback, then the deploy verdict strictly after it, so the
-		// verdict is the run's newest event.
-		at := finished
-		for _, kind := range []string{store.EffectRollback, store.EffectRecovery} {
-			if e, ok := effects[kind]; ok {
-				if done, _, ok := completed(e); ok && done.Before(finished) {
-					at = done
-				}
-			}
-		}
-		if !at.Before(finished) {
-			at = finished.Add(-time.Millisecond)
-		}
 		rollout := ""
 		if strings.HasPrefix(r.Cause, "rollout-") {
 			rollout = strings.TrimPrefix(r.Cause, "rollout-")
 		}
-		outcome := "uncertain"
 		if r.Reason == "rolled-back" {
-			outcome = "succeeded"
-			emit(stageDeploy, "rollback", flowevent.KindCompleted, "rolled-back", at, 0, "image", image, "rollback", outcome, "reason", r.Cause)
+			add(stageDeploy, "rollback", flowevent.KindCompleted, "rolled-back", finished, 0, "image", image, "rollback", "succeeded", "reason", r.Cause)
 		} else {
-			emit(stageDeploy, "rollback", flowevent.KindQuarantined, r.Reason, at, 0, "image", image, "rollback", outcome, "reason", r.Cause)
+			add(stageDeploy, "rollback", flowevent.KindFailed, r.Reason, finished, 0, "image", image, "rollback", "uncertain", "reason", r.Cause)
 		}
-		emit(stageDeploy, "verdict", flowevent.KindFailed, r.Cause, finished, total, "image", image, "rollout", rollout, "rollback", outcome)
-		return
+		outcome := map[bool]string{true: "succeeded", false: "uncertain"}[r.Reason == "rolled-back"]
+		add(stageDeploy, "verdict", flowevent.KindFailed, r.Cause, finished, total, "image", image, "rollout", rollout, "rollback", outcome)
+		return out
 	}
 	stage := r.Stage
 	if flowevent.ComponentOf(stage) != "delivery-controller" {
 		stage = stageBuild
 	}
 	if stopped[stage] {
-		return
+		return out
 	}
 	kind := map[string]string{store.DeliveryFailed: flowevent.KindFailed, store.DeliveryStopped: flowevent.KindStoppedSafely,
 		store.DeliveryQuarantined: flowevent.KindQuarantined}[r.State]
 	if kind != "" {
 		verdict(stage, kind, r.Reason, finished, total, "image", image)
 	}
+	return out
 }

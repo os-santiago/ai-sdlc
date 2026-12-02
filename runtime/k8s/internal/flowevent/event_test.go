@@ -139,6 +139,8 @@ func TestDecodeUpgradesPreviousEventsAndRefusesV3FieldsInThem(t *testing.T) {
 	for name, input := range map[string]string{
 		"v3 stage in v2":     strings.Replace(strings.Replace(merge, `"merge"`, `"deploy"`, 1), `"release-manager"`, `"delivery-controller"`, 1),
 		"v3 attribute in v2": strings.Replace(merge, `"round"`, `"module"`, 1),
+		"v3 modules in v2":   strings.Replace(merge, `"round"`, `"modules"`, 1),
+		"v3 carries in v2":   strings.Replace(merge, `"round"`, `"carries"`, 1),
 		"v2 without work":    strings.Replace(merge, `"work":"automated",`, "", 1),
 	} {
 		if _, err := Decode(strings.NewReader(input)); err == nil {
