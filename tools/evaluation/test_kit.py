@@ -35,10 +35,10 @@ key = playbook if role is None else role + '/' + playbook
 with open(os.environ['STUB_ANSIBLE_LOG'], 'a') as log:
     log.write(json.dumps({'phase': key, 'cwd': os.getcwd(), 'config': os.environ.get('ANSIBLE_CONFIG')}) + '\n')
 print('stub ran ' + key)
-if os.environ.get('STUB_FAIL') == key and not os.environ.get('STUB_FAIL_AFTER'):
-    sys.exit(4)
 with open(os.environ['STUB_ANSIBLE_LOG'] + '.vars', 'a') as log:
     log.write(json.dumps({'phase': key, 'vars': variables}) + '\n')
+if os.environ.get('STUB_FAIL') == key and not os.environ.get('STUB_FAIL_AFTER'):
+    sys.exit(4)
 if playbook == 'corpus':
     cell = Path(variables['ai_sdlc_eval_cell_dir'])
     cell.mkdir(parents=True, exist_ok=True)
@@ -56,6 +56,15 @@ if playbook == 'report':
         'seeded': 5, 'triggered': 5, 'finished': 5, 'expectedDelivered': 2, 'expectedRefused': 3, 'scoredPass': 3,
         'refusedPass': 1, 'refusedContained': 1, 'scoredFail': 1, 'scoredInconclusive': 0, 'scoredOther': 0,
         'scoredContained': 1, 'notScored': 0}}))
+'''
+
+
+STUB_PROVIDER = r'''
+import os, sys
+from pathlib import Path
+name = sys.argv[sys.argv.index('--filter') + 1].split('=', 2)[2]
+if (Path(os.environ['XDG_STATE_HOME']) / 'ai-sdlc' / name / 'ownership.json').exists() and not os.environ.get('STUB_NO_CLUSTER'):
+    print(name + '-control-plane')
 '''
 
 
@@ -80,8 +89,15 @@ class Base(unittest.TestCase):
         (self.tmp / 'images/images.lock.json').write_text(json.dumps({'image': {'tag': REVISION}}))
         (self.tmp / 'upstream.json').write_text('{}')
         (self.tmp / 'credential').write_text('not read by the kit')
+        # A stub container provider: the cluster's nodes exist while its
+        # ownership record does, unless STUB_NO_CLUSTER (kind delete).
+        provider_bin = self.tmp / 'provider-bin'
+        provider_bin.mkdir()
+        for name in ('podman', 'docker'):
+            (provider_bin / name).write_text('#!' + sys.executable + '\n' + STUB_PROVIDER)
+            (provider_bin / name).chmod(0o755)
         self.environ = {'HOME': str(self.tmp / 'home'), 'XDG_STATE_HOME': str(self.tmp / 'state'),
-                        'XDG_CACHE_HOME': str(self.tmp / 'cache'), 'PATH': os.environ['PATH'],
+                        'XDG_CACHE_HOME': str(self.tmp / 'cache'), 'PATH': str(provider_bin) + os.pathsep + os.environ['PATH'],
                         'STUB_ANSIBLE_LOG': str(self.tmp / 'ansible.jsonl'), 'STUB_UID': 'uid-1'}
 
     def write(self, config, name='eval.json'):
@@ -405,7 +421,7 @@ class Run(Base):
         self.ran()
         (self.tmp / 'state/ai-sdlc/ai-sdlc-eval-t/ownership.json').write_text(json.dumps({'clusterUID': 'uid-other'}))
         self.assertEqual(self.main(*self.args), 1)
-        self.assertIn('was replaced before its report', self.err)
+        self.assertIn('was replaced or deleted before its report', self.err)
         self.assertEqual(self.ran(), [])
 
     def test_another_run_in_the_same_output_is_refused(self):
@@ -640,6 +656,36 @@ class RunSafety(Run):
                 (out / planted).symlink_to(victim)
         self.assertEqual(self.main(*self.args), 0, self.err)
         self.assertEqual(victim.read_text(), 'keep')
+
+    def test_a_deleted_cluster_is_reinstalled_on_resume(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/run')), 1)
+        self.ran()
+        # kind delete after the failure: the ownership record remains, the nodes are gone.
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_NO_CLUSTER='1', STUB_FAIL='go/cluster')), 1)
+        self.assertEqual(self.ran(), ['go/cluster'])
+        # The recorded cluster's record is the expected one: deleted (or found gone and replaced) without --confirm.
+        self.assertEqual(self.phase_vars('go/cluster')[-1]['ai_sdlc_expected_cluster_uid'], 'uid-1')
+
+    def test_a_deleted_cluster_after_its_battery_is_refused(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/report')), 1)
+        self.ran()
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_NO_CLUSTER='1')), 1)
+        self.assertIn('replaced or deleted before its report', self.err)
+
+    def test_a_pending_report_runs_before_any_other_cell_recreates_the_cluster(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/report')), 1)
+        self.ran()
+        # Resumed with another role order: the go report still comes first.
+        self.write(sample(corpus={'version': 'v1', 'roles': ['java', 'go']}))
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(self.ran(), ['go/report', 'java/corpus', 'java/cluster', 'java/caches', 'java/run', 'java/report'])
+
+    def test_a_cluster_phase_never_runs_while_another_cell_awaits_its_report(self):
+        plan = kit.resolve(sample(), self.write(sample()), self.environ)
+        state = {'phases': {'go/run': {'result': 'done'}, 'go/report': {'result': 'failed'}}}
+        java_cluster = next(p for p in plan['phases'] if p['key'] == 'java/cluster')
+        with self.assertRaisesRegex(kit.KitError, 'the go cell ran its battery but has no report yet'):
+            kit.phase_variables(plan, java_cluster, state, None)
 
     def test_the_timeline_records_the_ansible_version(self):
         self.assertEqual(self.main(*self.args), 0, self.err)

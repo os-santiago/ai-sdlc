@@ -79,12 +79,43 @@
     quiet: true
 
 # Every refusal above runs before anything is deleted.
+# Under the installer's lock, so no installer can start in between, and only
+# while the live cluster is still the one the ownership checks verified.
 - name: Delete the kind cluster
   ansible.builtin.command:
-    argv: ["{{ ai_sdlc_tools.kind }}", delete, cluster, --name, "{{ ai_sdlc_cluster }}"]
+    argv:
+      - flock
+      - --nonblock
+      - --conflict-exit-code
+      - "75"
+      - "{{ ai_sdlc_state_dir }}/ansible-install.lock"
+      - sh
+      - -c
+      - >-
+        uid=$("$2" --kubeconfig "$3" --context "$4" --request-timeout=30s get namespace kube-system
+        -o jsonpath='{.metadata.uid}') || exit 76; [ "$uid" = "$1" ] || exit 77; exec "$5" delete cluster --name "$6"
+      - sh
+      - "{{ ai_sdlc_cluster_uid.stdout }}"
+      - "{{ ai_sdlc_tools.kubectl }}"
+      - "{{ ai_sdlc_kubeconfig }}"
+      - "{{ ai_sdlc_kube_context }}"
+      - "{{ ai_sdlc_tools.kind }}"
+      - "{{ ai_sdlc_cluster }}"
   environment: "{{ ai_sdlc_environment }}"
+  register: ai_sdlc_recreate_delete
   when: ai_sdlc_cluster_exists
   changed_when: true
+  failed_when: false
+
+- name: Require the deletion of the verified cluster
+  ansible.builtin.assert:
+    that: ai_sdlc_recreate_delete.rc | default(0) == 0
+    fail_msg: >-
+      {{ {75: 'An installer took ' + ai_sdlc_state_dir + '/ansible-install.lock; nothing was deleted.',
+          76: 'Could not read the cluster identity again; nothing was deleted.',
+          77: ai_sdlc_cluster + ' is no longer the verified cluster; nothing was deleted.'}
+         .get(ai_sdlc_recreate_delete.rc | default(0), 'kind delete failed: ' + (ai_sdlc_recreate_delete.stderr | default(''))) }}
+    quiet: true
 
 # kind delete leaves the host directory and its caches; a new cluster would
 # otherwise see the old volumes' directories.

@@ -220,6 +220,11 @@ class PlaybookGuards(unittest.TestCase):
                          self.output[-3000:])
         self.assertEqual(len(self.called('kind', 'delete', 'cluster')), 1)
 
+    def test_recreate_deletes_nothing_when_the_cluster_changes_before_the_delete(self):
+        self.scenario['uidSequence'] = ['uid-1', 'uid-2']
+        self.assert_failed('cluster.yml', 'is no longer the verified cluster; nothing was deleted', **self.recreate())
+        self.assert_nothing_deleted()
+
     def test_check_mode_changes_nothing(self):
         self.assertEqual(self.run_playbook('cluster.yml', check=True, **self.recreate()), 0, self.output[-3000:])
         self.assert_nothing_deleted()
@@ -551,7 +556,14 @@ class PlaybookGuards(unittest.TestCase):
         (self.cell / 'battery.json').write_text('{"schemaVersion": 3, "iss')
         self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
         self.assertEqual(len(self.eval_calls('run_battery')), 1)
-        self.assertEqual(len(glob.glob(str(self.cell / 'battery-partial-*.json'))), 1)
+        # Kept as corrupt, never as a partial report the joined report would choke on.
+        self.assertEqual(glob.glob(str(self.cell / 'battery-partial-*.json')), [])
+        self.assertEqual(len(glob.glob(str(self.cell / 'battery-corrupt-*.json'))), 1)
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        argv = self.eval_calls('eval_report')[0]
+        self.assertEqual([a for a in argv if 'corrupt' in a], [])
 
     def test_recreate_refuses_an_existing_cluster_the_kit_did_not_expect(self):
         self.assert_failed('cluster.yml', 'rerun with --confirm %s@uid-1' % CLUSTER, **self.recreate(ai_sdlc_expect_no_cluster=True))

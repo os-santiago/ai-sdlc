@@ -25,26 +25,30 @@
   register: ai_sdlc_eval_battery_stat
 
 # A finished report has its summary: never run the battery twice for it.
-# Anything else (partial, or unreadable after an interrupted write) is kept
-# aside and the battery runs again.
+# Anything else is kept aside and the battery runs again: a partial report
+# as battery-partial-*.json, which report.yml joins, and an unreadable one
+# (cut by an interrupted write) as battery-corrupt-*.json, which it does not.
 - name: Read the earlier battery report
   ansible.builtin.set_fact:
-    ai_sdlc_eval_battery_done: >-
-      {{ ai_sdlc_eval_battery_stat.stat.exists
-         and lookup('ansible.builtin.file', ai_sdlc_eval_battery) | ai_sdlc_battery_finished }}
+    ai_sdlc_eval_battery_state: >-
+      {{ (lookup('ansible.builtin.file', ai_sdlc_eval_battery) | ai_sdlc_battery_state)
+         if ai_sdlc_eval_battery_stat.stat.exists else 'absent' }}
 
-# An interrupted battery left a partial report: keep it beside the new one,
-# under a unique name (two interruptions in one second never collide).
-- name: Name the kept partial report
+- name: Record whether the battery is done
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_battery_done: "{{ ai_sdlc_eval_battery_state == 'finished' }}"
+
+# Kept under a unique name (two interruptions in one second never collide).
+- name: Name the kept report
   ansible.builtin.tempfile:
     state: file
     path: "{{ ai_sdlc_eval_cell_dir }}"
-    prefix: "battery-partial-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-"
+    prefix: "battery-{{ ai_sdlc_eval_battery_state }}-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-"
     suffix: .json
   register: ai_sdlc_eval_partial_name
   when: ai_sdlc_eval_battery_stat.stat.exists and not ai_sdlc_eval_battery_done and not ansible_check_mode
 
-- name: Keep a partial battery report
+- name: Keep the earlier battery report
   ansible.builtin.command:
     argv: [mv, --force, --, "{{ ai_sdlc_eval_battery }}", "{{ ai_sdlc_eval_partial_name.path }}"]
   changed_when: true

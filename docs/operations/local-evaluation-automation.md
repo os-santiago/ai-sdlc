@@ -208,7 +208,7 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
   is a recorded one that no longer exists. Seeding is idempotent: issues are
   matched by title and label, and a conflict creates nothing.
 - **Evaluation records.** `run.yml` never reruns a battery whose report has
-  its summary. A partial report is kept as `battery-partial-<time>.json`
+  its summary. A partial report is kept as `battery-partial-<time>-<unique>.json` (an unreadable one as `battery-corrupt-...`, never joined)
   before the battery runs again. `report.yml` passes every partial report
   to `eval_report.py` as an extra `--battery`, which marks the joined report
   as resumed. It keeps an existing joined report. It rebuilds from saved console documents when both exist, and

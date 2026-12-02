@@ -62,7 +62,7 @@
       "required": ["name"],
       "properties": {
         "name": {
-          "description": "kind cluster recreated for every cell. Only ai-sdlc-eval-* names are accepted (a naming restriction, not a protection). The kit recreates an existing installer-owned cluster without asking only when this run recorded its UID; any other needs --confirm <name>.",
+          "description": "kind cluster recreated for every cell. Only ai-sdlc-eval-* names are accepted (a naming restriction, not a protection). The kit recreates an existing installer-owned cluster without asking only when this run recorded its UID; any other existing cluster needs --confirm <name>@<cluster UID>, which allows deleting that exact cluster only.",
           "type": "string",
           "pattern": "^ai-sdlc-eval-[a-z0-9]([a-z0-9-]{0,21}[a-z0-9])?$"
         },

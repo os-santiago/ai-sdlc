@@ -470,12 +470,27 @@ def cluster_uid(plan):
     return marker.get('clusterUID') if isinstance(marker, dict) else None
 
 
-def phase_status(plan, state):
+def cluster_exists(plan, environ):
+    """Whether kind nodes of the cluster exist (True or False), read from the
+    container provider; None when the provider cannot be asked."""
+    config = plan['config']['cluster']
+    try:
+        result = subprocess.run([config['provider'], 'ps', '-a', '--filter', 'label=io.x-k8s.kind.cluster=' + config['name'],
+                                 '--format', '{{.Names}}'], capture_output=True, text=True, timeout=60, env=dict(environ))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return bool(result.stdout.strip())
+
+
+def phase_status(plan, state, exists=None):
     """'done' or 'pending' for every phase key; refuses a resume that would mix clusters.
 
     A cell whose report is done is complete. Otherwise its phases after the
     cluster count as done only while the cluster is still the one its cluster
-    phase installed (same ownership UID).
+    phase installed (same ownership UID) and still exists (exists is not
+    False: kind delete leaves the ownership record behind).
     """
     phases, status = state.get('phases', {}), {}
     done = {key for key, record in phases.items() if record.get('result') == 'done'}
@@ -486,7 +501,8 @@ def phase_status(plan, state):
             status[key] = 'done' if key in done or (role and role + '/report' in done) else 'pending'
             continue
         cluster = phases.get(role + '/cluster', {})
-        valid = role + '/cluster' in done and cluster.get('clusterUID') is not None and cluster.get('clusterUID') == uid
+        valid = (role + '/cluster' in done and cluster.get('clusterUID') is not None and cluster.get('clusterUID') == uid
+                 and exists is not False)
         if phase['name'] == 'corpus':
             status[key] = 'done' if key in done else 'pending'
         elif phase['name'] == 'cluster':
@@ -494,8 +510,8 @@ def phase_status(plan, state):
         else:
             status[key] = 'done' if valid and key in done else 'pending'
             if phase['name'] == 'run' and key in done and not valid:
-                raise KitError('the cluster that ran the %s cell was replaced before its report, so its runtime data '
-                               'is gone; start a new run (new runId and output)' % role)
+                raise KitError('the cluster that ran the %s cell was replaced or deleted before its report, so its '
+                               'runtime data is gone; start a new run (new runId and output)' % role)
     return status
 
 
@@ -689,6 +705,12 @@ class ClusterLock:
         self.handle.close()
 
 
+def awaiting_report(state, role):
+    phases = state.get('phases', {})
+    return (phases.get(role + '/run', {}).get('result') == 'done'
+            and phases.get(role + '/report', {}).get('result') != 'done')
+
+
 def recorded_uids(state):
     """Cluster UIDs this run's cluster phases installed, including one whose
     install failed after the cluster existed: that cluster is this run's too."""
@@ -741,6 +763,10 @@ def phase_variables(plan, phase, state, confirm):
     variables = dict(phase['vars'])
     role = phase['role']
     if phase['name'] == 'cluster':
+        waiting = [cell['role'] for cell in plan['cells'] if cell['role'] != role and awaiting_report(state, cell['role'])]
+        if waiting:
+            raise KitError('the %s cell ran its battery but has no report yet; recreating the cluster for %s would '
+                           'destroy its runtime data. Rerun so its report completes first.' % (waiting[0], role))
         (variables['ai_sdlc_confirm_destroy'], variables['ai_sdlc_expected_cluster_uid'],
          variables['ai_sdlc_expect_no_cluster']) = recreate_decision(plan, state, confirm)
     elif phase['name'] in ('caches', 'run', 'report'):
@@ -803,13 +829,16 @@ def execute(plan, ansible, out, environ=None, confirm=None):
 
 def _execute(plan, ansible, out, environ, confirm, output):
     state = load_state(plan)
-    status = phase_status(plan, state)
+    status = phase_status(plan, state, cluster_exists(plan, environ))
     save_config(output, plan['config'])
     timeline = Timeline(plan, out)
     timeline.event('kit', 'start', identity=plan['identity'][:19], ansible=ansible_version(ansible))
     phases = list(enumerate(plan['phases'], 1))
     cells = [[p for p in phases if p[1]['role'] is None]]
-    for cell in plan['cells']:
+    # A cell whose battery ran but whose report did not goes first: its
+    # report needs the cluster, which any other cell's cluster phase recreates.
+    order = sorted(plan['cells'], key=lambda cell: not awaiting_report(state, cell['role']))
+    for cell in order:
         cells.append([p for p in phases if p[1]['role'] == cell['role']])
     for group in cells:
         pending = [p for p in group if status[p[1]['key']] != 'done']
@@ -895,7 +924,8 @@ def main(argv=None, out=None, environ=None):
                 recreate = confirm_warning(plan, state, args.confirm)
             except KitError as refusal:
                 recreate = str(refusal)
-            out.write(render_plan(plan, phase_status(plan, state), note, args.config, digest, recreate))
+            out.write(render_plan(plan, phase_status(plan, state, cluster_exists(plan, environ)), note, args.config,
+                                  digest, recreate))
             return 0
         if ansible is None:
             print('Preparing Ansible: %s' % note, file=out, flush=True)

@@ -87,6 +87,12 @@ def kubectl(s):
             print(json.dumps(s['measurement']))
         return
     if rest[:3] == ['get', 'namespace', 'kube-system']:
+        if s.get('uidSequence'):
+            # Successive reads see successive clusters (one replaced in between).
+            uid = s['uidSequence'].pop(0) if len(s['uidSequence']) > 1 else s['uidSequence'][0]
+            save(s)
+            print(uid, end='')
+            return
         print(s.get('uid', ''), end='')
     elif rest[:2] == ['get', 'pvc']:
         claim = s.get('pvcs', {}).get('%s/%s' % (namespace, rest[2]))

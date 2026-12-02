@@ -151,7 +151,11 @@ an ownership record of the cluster exists that this run did not create.
 `<state>/ai-sdlc/<cluster>/eval-kit.lock`, so a second evaluation naming the
 same cluster stops instead of recreating it. Before the caches, run and
 report phases, the kit and the playbooks check that the live cluster is the
-one this run installed for the cell: the `kube-system` namespace UID, as
+one this run installed for the cell, and that its nodes still exist. If
+they are gone, the cluster phase runs again; a cell whose battery already
+ran is refused. A cell whose battery ran but whose report did not goes
+first on a resume, whatever the roles order, and no other cell's cluster
+phase runs while such a report is pending: the `kube-system` namespace UID, as
 recorded by the installer.
 
 If a cluster with the name exists and this run did not create it, the
@@ -175,7 +179,15 @@ One kit at a time uses an output directory: a second one on the same
 directory stops (`<output>/.eval-kit.lock`). Kits sharing the Ansible cache
 wait for each other while the virtual environment is created. If the
 cluster's install fails after the cluster exists, that cluster is recorded
-as this run's, so the rerun recreates it without `--confirm`. If no
+as this run's, so the rerun recreates it without `--confirm`. That applies
+only once the installer has written its ownership record. If the install
+fails before that (for example `kind create cluster` leaves nodes and
+exits), the rerun refuses the unowned cluster, and `--confirm` cannot
+override that check. Check the nodes with
+`<provider> ps -a --filter label=io.x-k8s.kind.cluster=<cluster>`. If they
+are that failed install's, delete them with
+`KIND_EXPERIMENTAL_PROVIDER=<provider> kind delete cluster --name <cluster>`,
+then rerun. If no
 installer-owned cluster existed when the kit looked, a cluster that
 appears before the playbook runs is refused.
 
@@ -210,7 +222,9 @@ A rerun refuses these cases instead of guessing:
   reinstall).
 
 If the battery itself was interrupted, the rerun keeps the partial report as
-`battery-partial-<time>.json` and runs the battery again. The joined report
+`battery-partial-<time>-<unique>.json` and runs the battery again. A
+report cut by an interrupted write is unreadable. It is kept as
+`battery-corrupt-<time>-<unique>.json` and left out of the joined report. The joined report
 includes every partial report and is marked **resumed**. Each issue is
 scored by its latest run, and the report names the issues that ran more
 than once, so a retried issue never reads as a first-attempt success.
@@ -224,7 +238,9 @@ python3 tools/evaluation/eval_repos.py delete --repository os-santiago/ai-sdlc-e
 ```
 
 The last cell's cluster is left running for inspection. Delete it with
-`kind delete cluster --name ai-sdlc-eval-a` when you are done. The
+`KIND_EXPERIMENTAL_PROVIDER=podman kind delete cluster --name ai-sdlc-eval-a` when you are done.
+Use the provider from `cluster.provider`: without it, kind may pick Docker
+and miss, or delete, another cluster. The
 installer's ownership record stays in `<state>/ai-sdlc/ai-sdlc-eval-a/`.
 A later run treats it as stale (its cluster is gone) and replaces it
 without asking.

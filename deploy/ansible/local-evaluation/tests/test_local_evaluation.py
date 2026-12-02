@@ -194,11 +194,13 @@ class SeededIssues(unittest.TestCase):
         self.assertEqual(filters.seeded_args(issues, 'o/r'), ['--seeded', 'o/r#5=delivered', '--seeded', 'o/r#7=refused'])
 
 
-class BatteryFinished(unittest.TestCase):
-    def test_only_a_report_with_its_summary_is_finished(self):
-        self.assertTrue(filters.battery_finished('{"summary": {"issues": 1}}'))
-        for text in ('{"issues": []}', '{"schemaVersion": 3, "iss', '', '[]', '{"summary": null}'):
-            self.assertFalse(filters.battery_finished(text), text)
+class BatteryState(unittest.TestCase):
+    def test_finished_partial_and_corrupt_reports_are_told_apart(self):
+        self.assertEqual(filters.battery_state('{"summary": {"issues": 1}}'), 'finished')
+        for text in ('{"issues": []}', '{"summary": null}'):
+            self.assertEqual(filters.battery_state(text), 'partial', text)
+        for text in ('{"schemaVersion": 3, "iss', '', '[]'):
+            self.assertEqual(filters.battery_state(text), 'corrupt', text)
 
 
 class AllowlistRole(unittest.TestCase):
