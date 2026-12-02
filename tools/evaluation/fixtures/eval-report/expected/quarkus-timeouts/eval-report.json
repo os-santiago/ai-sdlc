@@ -46,12 +46,7 @@
         "count": 2
       }
     ],
-    "flows": [
-      {
-        "reason": "verification-refused/reason-not-recorded",
-        "count": 1
-      }
-    ]
+    "flows": []
   },
   "rows": [
     {
@@ -120,7 +115,8 @@
         "repaired": null,
         "leadTimeMs": null,
         "first": "2026-12-01T08:12:35.850378Z",
-        "last": "2026-12-01T08:20:38.452483Z"
+        "last": "2026-12-01T08:20:38.452483Z",
+        "decidedAt": "2026-12-01T08:20:38.452483Z"
       },
       "work": {
         "modelCalls": 14,
@@ -197,7 +193,8 @@
         "repaired": null,
         "leadTimeMs": 1965548,
         "first": "2026-12-01T08:12:37.59434Z",
-        "last": "2026-12-01T08:46:30.762544Z"
+        "last": "2026-12-01T08:46:30.762544Z",
+        "decidedAt": "2026-12-01T08:45:23.143299Z"
       },
       "work": {
         "modelCalls": 13,
@@ -252,7 +249,8 @@
         "repaired": true,
         "leadTimeMs": null,
         "first": "2026-12-01T08:12:34.132786Z",
-        "last": "2026-12-01T08:42:17.154688Z"
+        "last": "2026-12-01T08:42:17.154688Z",
+        "decidedAt": "2026-12-01T08:42:17.154688Z"
       },
       "work": {
         "modelCalls": 20,

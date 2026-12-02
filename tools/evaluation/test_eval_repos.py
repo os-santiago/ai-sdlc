@@ -17,11 +17,13 @@ import project_install  # noqa: E402
 COMMIT = 'a' * 40
 TREE = 'b' * 40
 COPY = 'e' * 40
+COPY_TREE = '9' * 40
 REPO = 'os-santiago/ai-sdlc-eval-go-r1'
+REPO_ID = 4242
 
 
-def completed(argv, stdout='', returncode=0):
-    return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr='')
+def completed(argv, stdout='', returncode=0, stderr=''):
+    return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
 
 
 def rule(ruleset_id, name=eval_repos.MERGE_NAME, source=REPO, source_type='Repository'):
@@ -29,18 +31,25 @@ def rule(ruleset_id, name=eval_repos.MERGE_NAME, source=REPO, source_type='Repos
 
 
 def marked(repository=REPO, **changes):
-    live = {'full_name': repository, 'fork': False, 'topics': [eval_repos.TOPIC],
+    live = {'id': REPO_ID, 'full_name': repository, 'fork': False, 'topics': [eval_repos.TOPIC],
             'description': eval_repos.DESCRIPTION_MARKER + 'r1 (os-santiago/ai-sdlc-sample at eval-v1); deletable'}
     live.update(changes)
     return live
+
+
+# The guarded delete's two calls: by id, then the read-back that must be a 404.
+DELETED = [['gh', 'api', '-X', 'DELETE', 'repositories/%d' % REPO_ID], ['gh', 'api', 'repositories/%d' % REPO_ID]]
 
 
 class FakeCommands:
     """Records gh and git calls; nothing reaches GitHub or the network."""
 
     def __init__(self, exists=False, remote_main=None, tagged=COMMIT, rulesets=None, live=None, actions='true',
-                 fail=None, files=(), parent=COMMIT):
+                 fail=None, files=(), parent=COMMIT, survives_delete=False, readback_error=None):
         self.calls = []
+        # What reading a repository back by id answers after its delete.
+        self.survives_delete, self.readback_error = survives_delete, readback_error
+        self.deleted = set()
         self.exists = exists
         self.remote_main = remote_main
         self.tagged = tagged
@@ -66,9 +75,22 @@ class FakeCommands:
         if argv[:1] == ['git'] and 'commit' in argv:
             self.head = COPY
         if argv[:1] == ['git'] and 'rev-parse' in argv:
-            return completed(argv, {'HEAD^{tree}': TREE, 'HEAD^': self.parent}.get(argv[-1], self.head) + '\n')
+            tree = COPY_TREE if self.head == COPY else TREE
+            return completed(argv, {'HEAD^{tree}': tree, 'HEAD^': self.parent}.get(argv[-1], self.head) + '\n')
         if argv[:1] == ['git'] and 'ls-remote' in argv:
             return completed(argv, self.tagged + '\trefs/tags/eval-v1^{}\n' if self.tagged else '')
+        if argv[:2] == ['gh', 'api'] and any(arg.startswith('repositories/') for arg in argv):
+            repository_id = next(arg for arg in argv if arg.startswith('repositories/')).split('/', 1)[1]
+            if '-X' in argv:
+                if not self.survives_delete:
+                    self.deleted.add(repository_id)
+                return completed(argv)
+            if self.readback_error:
+                code, stderr = self.readback_error if isinstance(self.readback_error, tuple) else (1, self.readback_error)
+                return completed(argv, json.dumps(marked()) if code == 0 else '', returncode=code, stderr=stderr)
+            if repository_id in self.deleted:
+                return completed(argv, '{"message":"Not Found"}', returncode=1, stderr='gh: Not Found (HTTP 404)\n')
+            return completed(argv, json.dumps(marked()))
         if argv[:2] == ['gh', 'api']:
             path = next(arg for arg in argv[2:] if arg.startswith('repos/'))
             if path.endswith('/commits/main'):
@@ -198,8 +220,8 @@ class CreateTests(unittest.TestCase):
         manifest = json.loads(Path(report['manifest']).read_text())
         self.assertEqual(manifest['repository'], repository)
         self.assertEqual(manifest['merge']['rulesetID'], 1)
-        self.assertEqual((report['commit'], report['tree'], report['head'], report['seed']),
-                         (COMMIT, TREE, COMMIT, '--repository go=' + repository))
+        self.assertEqual((report['commit'], report['tree'], report['head'], report['headTree'], report['seed']),
+                         (COMMIT, TREE, COMMIT, TREE, '--repository go=' + repository))
         self.assertNotIn('tektonProject', report)
         self.assertNotIn('removed', report)
 
@@ -216,6 +238,11 @@ class CreateTests(unittest.TestCase):
         self.assertLess(fake.calls.index(commits[0]), names.index('gh repo create'))
         self.assertEqual((report['commit'], report['head'], report['removed']),
                          (COMMIT, COPY, list(eval_repos.JAVA_COPY_REMOVALS)))
+        # The copy's own tree, read after its commit, next to the baseline tree.
+        self.assertEqual((report['tree'], report['headTree']), (TREE, COPY_TREE))
+        tree_reads = [i for i, call in enumerate(fake.calls) if call[-1:] == ['HEAD^{tree}']]
+        self.assertEqual(len(tree_reads), 2)
+        self.assertLess(fake.calls.index(commits[0]), tree_reads[1])
         catalog = json.loads(Path(report['tektonProject']).read_text())
         self.assertEqual(catalog['repository'], 'os-santiago/ai-sdlc-eval-java-r1')
         self.assertEqual(report['source'], 'os-santiago/quarkus-super-heroes')
@@ -228,9 +255,20 @@ class CreateTests(unittest.TestCase):
 
     def test_java_copy_without_those_files_makes_no_commit(self):
         fake = FakeCommands()
-        report = self.create(fake, role='java')
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            report = self.create(fake, role='java')
         self.assertEqual([call for call in fake.calls if 'commit' in call], [])
-        self.assertEqual(report['head'], COMMIT)
+        self.assertEqual((report['head'], report['headTree']), (COMMIT, TREE))
+        self.assertIn('the Java copy removes nothing', err.getvalue())
+        for name in eval_repos.JAVA_COPY_REMOVALS:
+            self.assertIn(name, err.getvalue())
+        # A copy that removes files logs nothing about it.
+        shutil.rmtree(self.work / 'ai-sdlc-eval-java-r1', ignore_errors=True)
+        for path in self.work.glob('*.json'):
+            path.unlink()
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.create(FakeCommands(files=eval_repos.JAVA_COPY_REMOVALS), role='java')
+        self.assertEqual(err.getvalue(), '')
 
     def test_refuses_an_existing_repository_before_any_write(self):
         fake = FakeCommands(exists=True)
@@ -254,7 +292,7 @@ class CreateTests(unittest.TestCase):
                     self.create(fake)
                 self.assertEqual(fake.find('gh', 'label', 'create'), [])
                 self.assertIn(['gh', 'api', 'repos/' + REPO], fake.calls)
-                self.assertEqual(fake.calls[-1], ['gh', 'repo', 'delete', REPO, '--yes'])
+                self.assertEqual(fake.calls[-2:], DELETED)
                 self.assertEqual(list(self.work.glob('*.json')), [])
                 shutil.rmtree(self.work / 'ai-sdlc-eval-go-r1', ignore_errors=True)
 
@@ -263,7 +301,29 @@ class CreateTests(unittest.TestCase):
         fake = FakeCommands(fail=['gh', 'repo', 'edit'], live=marked(topics=[]))
         with self.assertRaisesRegex(ValueError, 'NOT deleted.*gh repo delete %s --yes' % REPO):
             self.create(fake)
-        self.assertEqual(fake.find('gh', 'repo', 'delete'), [])
+        self.assertEqual(fake.find('gh', 'api', '-X'), [])
+
+    def test_a_failed_create_deletes_nothing(self):
+        # The name was taken between the check and the create: the cleanup
+        # must not run against a repository this run did not create.
+        fake = FakeCommands(fail=['gh', 'repo', 'create'])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.create(fake)
+        self.assertEqual(fake.calls[-1][:3], ['gh', 'repo', 'create'])
+        self.assertEqual(fake.find('gh', 'api'), [])
+        self.assertEqual(list(self.work.glob('*.json')), [])
+
+    def test_origin_is_repointed_to_the_new_repository_before_the_push(self):
+        fake = FakeCommands()
+        self.create(fake)
+        git = ['git', '-C', str(self.work / 'ai-sdlc-eval-go-r1')]
+        remotes = [call[len(git):] for call in fake.calls if call[:len(git)] == git and call[len(git):len(git) + 1] in (['remote'], ['push'])]
+        self.assertEqual(remotes, [['remote', 'remove', 'origin'],
+                                   ['remote', 'add', 'origin', 'https://github.com/%s.git' % REPO],
+                                   ['push', '--quiet', 'origin', 'main']])
+        # The clone's origin (the baseline repository) is gone before any remote write.
+        names = [' '.join(call[:3]) for call in fake.calls]
+        self.assertLess(fake.calls.index(git + ['remote', 'remove', 'origin']), names.index('gh repo create'))
 
     def test_refuses_an_existing_manifest_before_any_command(self):
         (self.work / 'ai-sdlc-eval-go-r1.project.json').write_text('{}')
@@ -390,7 +450,31 @@ class DeleteTests(unittest.TestCase):
     def test_deletes_a_marked_evaluation_repository_with_yes(self):
         fake = FakeCommands()
         self.delete(fake)
-        self.assertEqual(fake.calls, [['gh', 'api', 'repos/' + REPO], ['gh', 'repo', 'delete', REPO, '--yes']])
+        self.assertEqual(self.delete(FakeCommands()), {'deleted': REPO, 'id': REPO_ID})
+        self.assertEqual(fake.calls, [['gh', 'api', 'repos/' + REPO]] + DELETED)
+
+    def test_a_delete_is_confirmed_by_reading_the_id_back(self):
+        for fake in (FakeCommands(survives_delete=True), FakeCommands(readback_error='gh: Bad credentials (HTTP 401)\n'),
+                     FakeCommands(readback_error='connection reset\n'),
+                     # An answer is an answer, whatever its warnings say.
+                     FakeCommands(readback_error=(0, 'warning: HTTP 404 from a mirror\n'))):
+            with self.subTest(fake.readback_error), self.assertRaisesRegex(ValueError, 'not confirmed deleted'):
+                self.delete(fake)
+            self.assertEqual(fake.calls[-2:], DELETED)
+
+    def test_a_delete_by_id_that_fails_is_reported(self):
+        fake = FakeCommands(fail=['gh', 'api', '-X', 'DELETE'])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.delete(fake)
+        self.assertEqual(fake.find('gh', 'repo', 'delete'), [])
+
+    def test_refuses_a_repository_without_a_valid_id(self):
+        for repository_id in (None, 0, -1, '4242', True, 4.0):
+            live = {k: v for k, v in marked().items() if k != 'id'} if repository_id is None else marked(id=repository_id)
+            fake = FakeCommands(live=live)
+            with self.subTest(repository_id), self.assertRaisesRegex(ValueError, 'Refusing.*no repository id'):
+                self.delete(fake)
+            self.assertEqual(fake.find('gh', 'api', '-X'), [])
 
     def test_refuses_names_owner_and_missing_yes_before_any_command(self):
         fake = FakeCommands()
@@ -402,7 +486,7 @@ class DeleteTests(unittest.TestCase):
                 self.delete(fake, name)
         self.assertEqual(fake.calls, [])
         self.delete(fake, 'someone/ai-sdlc-eval-go-r1', owner='someone')
-        self.assertEqual(fake.calls[-1], ['gh', 'repo', 'delete', 'someone/ai-sdlc-eval-go-r1', '--yes'])
+        self.assertEqual(fake.calls[-2:], DELETED)
 
     def test_refuses_a_live_repository_that_is_not_the_kits(self):
         cases = {
@@ -418,7 +502,7 @@ class DeleteTests(unittest.TestCase):
             fake = FakeCommands(live=live)
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Refusing'):
                 self.delete(fake)
-            self.assertEqual(fake.find('gh', 'repo', 'delete'), [])
+            self.assertEqual(fake.find('gh', 'api', '-X'), [])
 
     def test_cli_delete_without_yes_fails(self):
         fake = FakeCommands()
