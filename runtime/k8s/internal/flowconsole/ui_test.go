@@ -178,6 +178,10 @@ func TestUIProgressKnowsEveryMilestone(t *testing.T) {
 			t.Fatal(name, "inserts HTML")
 		}
 	}
+	// The page accepts a production URL only in the console's grammar.
+	if !strings.Contains(js, "const PRODUCTION = /"+strings.ReplaceAll(ProductionURLPattern, "/", `\/`)+"/;") {
+		t.Fatal("progress.js production URL grammar differs from the console's")
+	}
 	// "k of N", never a percentage of elapsed time.
 	if strings.Contains(js, "%") && regexp.MustCompile(`\* ?100|'%'`).MatchString(js) {
 		t.Fatal("progress.js computes a percentage")

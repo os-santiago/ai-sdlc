@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -456,7 +458,9 @@ func TestFactoryLaneIsServed(t *testing.T) {
 	if resp, raw := get(""); json.Unmarshal(raw, &all) != nil || resp.StatusCode != http.StatusOK || !all.OuterLoop || all.ProductionURL != "https://heroes.example.test/" || len(all.Flows[0].Milestones) != len(Milestones) {
 		t.Fatalf("%d %+v", resp.StatusCode, all.Flows)
 	}
-	for _, bad := range []string{"?lane=", "?lane=x", "?lane=%3Cscript%3E", "?lane=a%2Fb%230", "?lane=work-item%2Fnope", "?lane=a&lane=b", "?lane=" + strings.Repeat("a", 230) + "%2Fb%231"} {
+	for _, bad := range []string{"?lane=", "?lane=x", "?lane=%3Cscript%3E", "?lane=a%2Fb%230", "?lane=work-item%2Fnope", "?lane=a&lane=b", "?lane=" + url.QueryEscape("os-santiago/quarkus-super-heroes#2") + "&lane=" + url.QueryEscape("os-santiago/quarkus-super-heroes#14"),
+		"?lane=" + url.QueryEscape("os-santiago/quarkus-super-heroes#2x"), "?lane=" + url.QueryEscape("os-santiago/quarkus-super-heroes#2\n"),
+		"?lane=" + url.QueryEscape("x/os-santiago/quarkus-super-heroes#2"), "?lane=" + url.QueryEscape("work-item/00000000-0000-4000-8000-000000000001/x"), "?lane=" + strings.Repeat("a", 230) + "%2Fb%231"} {
 		if resp, _ := get(bad); resp.StatusCode != http.StatusBadRequest {
 			t.Error("accepted", bad, resp.StatusCode)
 		}
@@ -482,22 +486,66 @@ func TestFactoryLaneIsServed(t *testing.T) {
 }
 
 func TestValidProductionURL(t *testing.T) {
-	for _, ok := range []string{"https://heroes.example.test", "http://10.0.0.5:30080/api/heroes", "https://villains.example.test/q/health?x=1"} {
-		if !ValidProductionURL(ok) {
-			t.Error("refused", ok)
+	good := []string{"https://heroes.example.test", "http://10.0.0.5:30080/api/heroes", "https://villains.example.test/q/health?x=1", "https://h.example.test:65535/"}
+	bad := []string{"", "javascript:alert(1)", "data:text/html,x", "//heroes.example.test", "heroes.example.test", "https://user:pass@heroes.example.test",
+		"https://heroes.example.test/#frag", "https://heroes.example.test/#", "https://heroes.example.test/\"><script>", "ftp://heroes.example.test", "https:///path",
+		"https://h/" + strings.Repeat("a", 520), "HTTPS://heroes.example.test", "Http://heroes.example.test", "https://h.example.test:65536/", "https://h.example.test:0/",
+		"https://h.example.test:99999/", "https://hé.example.test/", "https://h\x00.example.test/", "https://h.example.test\\evil", "https://h.example.test/a\\b",
+		"https://h.example.test/\u00e9", "https://h.example.test/\x7f", "https://h.example.test /", "https://h.example.test/`x`", "https://h.example.test?x", "http://[::1]:8080/"}
+	good = append(good, "https://h.example.test/a%20b")
+	bad = append(bad, "https://h.example.test/%zz", "https://h.example.test/%2")
+	for _, ok := range good {
+		if u, err := url.Parse(ok); !ValidProductionURL(ok) || err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+			t.Error("refused or not a URL with a host", ok)
 		}
 	}
-	for _, bad := range []string{"", "javascript:alert(1)", "data:text/html,x", "//heroes.example.test", "heroes.example.test", "https://user:pass@heroes.example.test",
-		"https://heroes.example.test/#frag", "https://heroes.example.test/\"><script>", "ftp://heroes.example.test", "https:///path", "https://h/" + strings.Repeat("a", 520)} {
-		if ValidProductionURL(bad) {
-			t.Error("accepted", bad)
+	for _, no := range bad {
+		if ValidProductionURL(no) {
+			t.Error("accepted", no)
+		}
+	}
+	// The chart's schema uses the same grammar, so a value the chart admits
+	// never stops the console: the schema pattern is ProductionURLPattern
+	// (or empty), and every value it admits the console accepts.
+	raw, err := os.ReadFile("../../deploy/helm/ai-sdlc-k8s-runtime/values.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			Console struct {
+				Properties struct {
+					ProductionURL struct {
+						Pattern   string `json:"pattern"`
+						MaxLength int    `json:"maxLength"`
+					} `json:"productionUrl"`
+				} `json:"properties"`
+			} `json:"console"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	s := schema.Properties.Console.Properties.ProductionURL
+	if s.Pattern != "^$|"+ProductionURLPattern || s.MaxLength != 512 {
+		t.Fatalf("chart schema %q differs from the console's grammar", s.Pattern)
+	}
+	chart := regexp.MustCompile(s.Pattern)
+	for _, v := range append(append(append([]string{}, good...), bad...), "https://[:]/", "https://[1.2.3]/", "https://-/", "https://../", "https://h.example.test/%E2%82%AC", "http://[0:0:0:0:0:0:0:1]/x") {
+		if v != "" && chart.MatchString(v) && len(v) <= s.MaxLength && !ValidProductionURL(v) {
+			t.Error("the chart admits a value the console refuses", v)
+		}
+		if u, err := url.Parse(v); ValidProductionURL(v) && (err != nil || u.Host == "" || u.User != nil || u.Fragment != "") {
+			t.Error("accepted a value that is not a URL with a host", v)
 		}
 	}
 }
 
 // The flow's own delivery reaches merged even when the merge belongs to a
-// work item a newer one replaced; the head's milestones before it are
-// inferred.
+// work item a newer one replaced. The milestones before it are not inferred:
+// their events are in the window. Generating shows that the head started it
+// (current: queued), and verified to pr-published, reached only by the
+// replaced work item, stay pending.
 func TestProgressDeliveryOfAReplacedWorkItem(t *testing.T) {
 	b := newFB(t, 119).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").
 		stage(1, "review", C(), "").stage(1, "publication", C(), "").
@@ -511,8 +559,19 @@ func TestProgressDeliveryOfAReplacedWorkItem(t *testing.T) {
 	b.item = older
 	b.add(time.Minute, 1, "merge", "verdict", C(), "")
 	f := flowWith(t, b.events, false)
-	if f.Outcome != OutcomeDelivered || bar(f)[:7] != "rriiiir" || !milestoneOf(t, f, MilestoneMerged).At.Equal(b.at) || f.Progress.Reached != 7 {
+	if f.Outcome != OutcomeDelivered || bar(f)[:7] != "rrcpppr" || !milestoneOf(t, f, MilestoneMerged).At.Equal(b.at) || f.Progress.Reached != 3 || strings.Contains(bar(f), "i") {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// When the head has not queued its generation yet, generating was only
+	// the replaced work item's: pending.
+	var planned []flowevent.Event
+	for _, e := range b.events {
+		if !(e.WorkItem == "00000000-0000-4000-8000-000000000119" && e.Stage == "execution") {
+			planned = append(planned, e)
+		}
+	}
+	if g := flowWith(t, planned, false); bar(g)[:7] != "rrppppr" {
+		t.Fatalf("%s %+v", bar(g), g.Progress)
 	}
 }
 
@@ -549,6 +608,142 @@ func TestOuterEventsLeaveTheV2ClassificationUnchanged(t *testing.T) {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
 	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.Current != MilestoneBuilt {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// outerEventFrom is outerEvent with its component and work item given.
+func outerEventFrom(b *fb, dt time.Duration, component, item, stage, kind string) {
+	outerEvent(b, dt, stage, kind, "")
+	b.events[len(b.events)-1].Component, b.events[len(b.events)-1].WorkItem = component, item
+}
+
+// F1: outer events before the merge (an earlier cycle's build, or one
+// recorded before this merge) never reach a milestone of this delivery.
+func TestProgressOuterEventsCountOnlyAfterTheMerge(t *testing.T) {
+	b := newFB(t, 130).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").stage(1, "review", C(), "").stage(1, "publication", C(), "")
+	outerEvent(b, time.Second, StageBuild, flowevent.KindCompleted, "")
+	outerEvent(b, time.Second, StageRelease, flowevent.KindCompleted, "")
+	b.stage(1, "merge", C(), "")
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.Current != MilestoneBuilt || f.Progress.Reached != 7 {
+		t.Fatalf("a pre-merge build counted: %s %+v", bar(f), f.Progress)
+	}
+	// A previous cycle's delivery run does not carry over to a reopened
+	// issue's new delivery.
+	r := newFB(t, 131).admitted().stage(1, "execution", C(), "").delivered(1)
+	for _, stage := range []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify} {
+		outerEvent(r, time.Minute, stage, flowevent.KindCompleted, "")
+	}
+	r.add(time.Hour, 0, "intake", "observed", C(), "", "generation", "3").add(time.Second, 0, "admission", "decision", C(), "", "decision", "accepted")
+	r.item = "00000000-0000-4000-8000-000000000131"
+	r.add(time.Second, 1, "planning", "work-item", C(), "").stage(1, "execution", C(), "").delivered(1)
+	if f := flowWith(t, r.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.Reached != 7 {
+		t.Fatalf("the previous cycle's run counted: %s %+v", bar(f), f.Progress)
+	}
+}
+
+// F2: the newest delivery run decides the outer loop. A re-run that fails
+// at build after a full delivery stops at built; a rebuild after a deploy
+// failure is running at built, not stopped at deployed.
+func TestProgressOuterLoopFollowsTheNewestRun(t *testing.T) {
+	b := newFB(t, 132).admitted().stage(1, "execution", C(), "").delivered(1)
+	for _, stage := range []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify} {
+		outerEvent(b, time.Minute, stage, flowevent.KindCompleted, "")
+	}
+	if f := flowWith(t, b.events, true); f.Progress.Reached != 11 {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	outerEvent(b, time.Minute, StageBuild, flowevent.KindStarted, "")
+	outerEvent(b, time.Minute, StageBuild, flowevent.KindFailed, "image-push-failed")
+	f := flowWith(t, b.events, true)
+	if bar(f) != "rrrrrrrfppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, StoppedAt: MilestoneBuilt, Cause: "image-push-failed"}) {
+		t.Fatalf("a failed re-run still reads delivered to production: %s %+v", bar(f), f.Progress)
+	}
+
+	d := newFB(t, 133).admitted().stage(1, "execution", C(), "").delivered(1)
+	outerEvent(d, time.Minute, StageBuild, flowevent.KindCompleted, "")
+	outerEvent(d, time.Minute, StageRelease, flowevent.KindCompleted, "")
+	outerEvent(d, time.Minute, StageDeploy, flowevent.KindFailed, "rollout-failed")
+	if f := flowWith(t, d.events, true); bar(f) != "rrrrrrrrrfp" || f.Progress.StoppedAt != MilestoneDeployed {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	outerEvent(d, time.Minute, StageBuild, flowevent.KindStarted, "")
+	f = flowWith(t, d.events, true)
+	if bar(f) != "rrrrrrrcppp" || f.Progress != (FactoryProgress{Reached: 7, Total: 11, Current: MilestoneBuilt}) {
+		t.Fatalf("a running rebuild reads stopped: %s %+v", bar(f), f.Progress)
+	}
+	outerEvent(d, time.Minute, StageBuild, flowevent.KindCompleted, "")
+	outerEvent(d, time.Minute, StageRelease, flowevent.KindStarted, "")
+	f = flowWith(t, d.events, true)
+	if bar(f) != "rrrrrrrrcpp" || !milestoneOf(t, f, MilestoneBuilt).At.Equal(d.events[len(d.events)-2].Time) {
+		t.Fatalf("built is not the rebuild's: %s %+v", bar(f), f.Milestones[7])
+	}
+}
+
+// F3: a milestone whose own event is in the window but only started is not
+// inferred: it shows current.
+func TestProgressStartedMilestoneIsNotInferred(t *testing.T) {
+	b := newFB(t, 134).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").stage(1, "review", C(), "")
+	var events []flowevent.Event
+	for _, e := range b.events {
+		if !(e.Stage == "verification" && e.Step == "verdict") {
+			events = append(events, e)
+		}
+	}
+	f := flowWith(t, events, false)
+	if m := milestoneOf(t, f, MilestoneVerified); bar(f)[:7] != "rrrcrcp" || m.Inferred || m.At != nil {
+		t.Fatalf("%s %+v", bar(f), m)
+	}
+	// Without any verification event in the window, it is inferred.
+	var none []flowevent.Event
+	for _, e := range b.events {
+		if e.Stage != "verification" {
+			none = append(none, e)
+		}
+	}
+	if g := flowWith(t, none, false); bar(g)[:7] != "rrrircp" {
+		t.Fatalf("%s %+v", bar(g), g.Progress)
+	}
+}
+
+// F4: outer-stage events count only from delivery-controller and only for
+// the lineage head (or without a work item).
+func TestProgressOuterEventsOnlyFromDeliveryControllerAndTheHead(t *testing.T) {
+	b := newFB(t, 135).admitted().stage(1, "execution", C(), "").delivered(1)
+	outerEventFrom(b, time.Minute, "worker", b.item, StageBuild, flowevent.KindCompleted)
+	outerEventFrom(b, time.Minute, "release-manager", "", StageRelease, flowevent.KindFailed)
+	outerEventFrom(b, time.Minute, ComponentDeliveryController, "00000000-0000-4000-8000-000000000999", StageBuild, flowevent.KindFailed)
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrcppp" || f.Progress.Current != MilestoneBuilt {
+		t.Fatalf("a foreign outer event counted: %s %+v", bar(f), f.Progress)
+	}
+	outerEventFrom(b, time.Minute, ComponentDeliveryController, "", StageBuild, flowevent.KindCompleted)
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrrcpp" {
+		t.Fatalf("a delivery-controller event without a work item did not count: %s", bar(f))
+	}
+}
+
+// F5: the repair badge keeps only a contract name.
+func TestProgressRepairBadgeIsAName(t *testing.T) {
+	b := newFB(t, 136).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed").
+		add(time.Minute, 1, "verification", "repair", flowevent.KindProgressed, "", "status", "forwarded").
+		add(time.Second, 2, "execution", "attempt", flowevent.KindRetried, "", "previousAttempt", "1", "repair", "Verification:X")
+	if f := flowWith(t, b.events, false); f.Progress.Attempt != 2 || f.Progress.Repair != "" {
+		t.Fatalf("%+v", f.Progress)
+	}
+}
+
+// F3 in the outer loop: an earlier stage without any event in the window
+// is inferred; one whose events only started shows current.
+func TestProgressOuterInference(t *testing.T) {
+	b := newFB(t, 137).admitted().stage(1, "execution", C(), "").delivered(1)
+	outerEvent(b, time.Minute, StageRelease, flowevent.KindCompleted, "")
+	if f := flowWith(t, b.events, true); bar(f) != "rrrrrrrircp" || milestoneOf(t, f, MilestoneBuilt).At != nil {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	s := newFB(t, 138).admitted().stage(1, "execution", C(), "").delivered(1)
+	outerEvent(s, time.Minute, StageBuild, flowevent.KindStarted, "")
+	outerEvent(s, time.Minute, StageRelease, flowevent.KindCompleted, "")
+	if f := flowWith(t, s.events, true); bar(f) != "rrrrrrrcrcp" {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
 }

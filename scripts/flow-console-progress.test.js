@@ -116,7 +116,9 @@ test('links are built only from the validated repository, issue and production U
   assert.strictEqual(progress.issueURL('a/b', 0), null);
   assert.strictEqual(progress.pullsURL('a/b', 7), 'https://github.com/a/b/pulls?q=' + encodeURIComponent('is:pr head:ai-sdlc/issue-7-'));
   assert.strictEqual(progress.productionURL('https://heroes.example.test/api'), 'https://heroes.example.test/api');
-  for (const bad of ['javascript:alert(1)', 'data:text/html,x', 'https://u:p@h.example.test/', '', null, 'x'.repeat(600)]) {
+  assert.strictEqual(progress.productionURL('http://10.0.0.5:30080/'), 'http://10.0.0.5:30080/');
+  for (const bad of ['javascript:alert(1)', 'data:text/html,x', 'https://u:p@h.example.test/', '', null, 'x'.repeat(600), 'HTTPS://h.example.test/',
+    'https://h.example.test/#', 'https://h.example.test:65536/', 'https://hé.example.test/', 'https://h.example.test/a\\b', 'https://h.example.test/' + 'a'.repeat(520)]) {
     assert.strictEqual(progress.productionURL(bad), null, String(bad));
   }
 });

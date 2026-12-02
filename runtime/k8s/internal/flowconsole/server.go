@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -297,15 +296,24 @@ var lanePattern = regexp.MustCompile(`^(?:(?:[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][
 
 func validLane(lane string) bool { return lanePattern.MatchString(lane) }
 
+// ProductionURLPattern is the production link's grammar, shared verbatim
+// with the chart's values schema (console.productionUrl), so a value the
+// chart admits never makes the console refuse to start: a lowercase http or
+// https scheme, an ASCII host name or IPv4 address (no IPv6 literal), an optional
+// port 1-65535, and an optional path (with query) of URL characters and
+// percent escapes. It
+// admits no credentials, no fragment ('#', even empty), no backslash,
+// quote, angle bracket, space, control or non-ASCII character.
+const ProductionURLPattern = `^https?://[A-Za-z0-9.-]+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([-A-Za-z0-9._~!$&()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?$`
+
+var productionURL = regexp.MustCompile(ProductionURLPattern)
+
 // ValidProductionURL reports whether raw is an acceptable production link:
-// an absolute http or https URL with a host, no credentials and no
-// fragment, at most 512 bytes.
+// it matches ProductionURLPattern and is at most 512 bytes. The grammar
+// alone makes it an absolute URL with a host (TestValidProductionURL parses
+// every accepted value).
 func ValidProductionURL(raw string) bool {
-	if raw == "" || len(raw) > 512 || strings.ContainsAny(raw, " \t\r\n\"'<>`") {
-		return false
-	}
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.Fragment == "" && u.Opaque == ""
+	return len(raw) <= 512 && productionURL.MatchString(raw)
 }
 
 // events streams Server-Sent Events: first the replay (the newest Replay

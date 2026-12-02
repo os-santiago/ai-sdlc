@@ -776,6 +776,10 @@ const (
 	StageProductionVerify = "production-verify"
 )
 
+// ComponentDeliveryController owns the outer-loop stages: an outer-stage
+// event from any other component is ignored.
+const ComponentDeliveryController = "delivery-controller"
+
 // stageMilestone is the milestone index a stage's work reaches or stops at.
 var stageMilestone = map[string]int{
 	"intake": 0, "admission": 1, "planning": 1, "execution": 2, "verification": 3, "review": 4, "publication": 5,
@@ -909,7 +913,7 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 
 	var admitted, claim, firstClaim *flowevent.Event
 	sub := ""
-	outerLast := map[int]*flowevent.Event{} // outer milestone -> its newest event
+	var outerEvents []*flowevent.Event // the outer loop after the delivery, in order
 	for i := range cycle {
 		e := &cycle[i]
 		switch {
@@ -936,8 +940,9 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 				sub = "external-review"
 			}
 		}
-		if n, ok := stageMilestone[e.Stage]; ok && n >= InnerMilestones && (e.WorkItem == "" || e.WorkItem == head) {
-			outerLast[n] = e
+		if outerStage(e.Stage) && e.Component == ComponentDeliveryController && (e.WorkItem == "" || e.WorkItem == head) &&
+			f.Outcome == OutcomeDelivered && e.Time.After(f.Decided.Time) {
+			outerEvents = append(outerEvents, e)
 		}
 	}
 	if admitted != nil {
@@ -953,31 +958,37 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		reach(6, f.Decided.Time, f.Decided.Attempt)
 	}
 
-	// The outer loop: each milestone's newest event decides it; the highest
-	// milestone with events is where the loop is.
+	// The outer loop runs after the delivery (events after its merge) as a
+	// sequence of stages per delivery run. The newest outer event is where
+	// the newest run is: completed reaches its milestone, failed or
+	// stopped-safely stops there, blocked blocks it, anything else makes it
+	// current; the run passed the stages before it (each reached at its
+	// newest completion, else inferred) and has not
+	// reached the stages after it, so a new build resets 8 to 11.
 	stop, stopKindOf, stopCause := -1, "", ""
 	var stopAt time.Time
 	stopAttempt := 0
 	outerBlocked, outerTop := false, -1
+	outerDone := false
 	blockDiagnostic := ""
-	if outer && f.Outcome == OutcomeDelivered {
-		for n := InnerMilestones; n < len(Milestones); n++ {
-			e := outerLast[n]
-			if e == nil {
-				continue
-			}
-			outerTop = n
-			if e.Kind == flowevent.KindCompleted {
-				reach(n, e.Time, e.Attempt)
-			}
+	if outer && len(outerEvents) > 0 {
+		e := outerEvents[len(outerEvents)-1]
+		outerTop = stageMilestone[e.Stage]
+		switch {
+		case e.Kind == flowevent.KindCompleted:
+			reach(outerTop, e.Time, e.Attempt)
+			outerDone = true
+		case stopKind(e.Kind):
+			stop, stopKindOf, stopCause, stopAt, stopAttempt = outerTop, e.Kind, cause(*e), e.Time, e.Attempt
+		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
+			outerBlocked, blockDiagnostic = true, e.Diagnostic
 		}
-		if outerTop >= 0 {
-			e := outerLast[outerTop]
-			switch {
-			case stopKind(e.Kind):
-				stop, stopKindOf, stopCause, stopAt, stopAttempt = outerTop, e.Kind, cause(*e), e.Time, e.Attempt
-			case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
-				outerBlocked, blockDiagnostic = true, e.Diagnostic
+		for n := outerTop - 1; n >= InnerMilestones; n-- {
+			for i := len(outerEvents) - 1; i >= 0; i-- {
+				if o := outerEvents[i]; stageMilestone[o.Stage] == n && o.Kind == flowevent.KindCompleted {
+					reach(n, o.Time, o.Attempt)
+					break
+				}
 			}
 		}
 	}
@@ -1010,18 +1021,49 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		}
 		top = current - 1
 		blockDiagnostic = blockedDiagnostic(cycle)
-	case outerTop >= 0 && outerLast[outerTop].Kind != flowevent.KindCompleted:
+	case outerTop >= 0 && !outerDone:
 		current, blocked = outerTop, outerBlocked
 		top = current - 1
 	default:
 		current = top + 1
 	}
+	// A milestone before the bar's position that was not reached is
+	// inferred only when the window holds no event of its stages at all
+	// (they fell out of it): with an event of the lineage head it shows that
+	// it was started (current), with events only of a replaced work item it
+	// stays pending.
+	seenOf := func(i int) (own, other bool) {
+		if i >= InnerMilestones {
+			for _, o := range outerEvents {
+				own = own || stageMilestone[o.Stage] == i
+			}
+			return own, false
+		}
+		for _, e := range cycle {
+			if n, ok := stageMilestone[e.Stage]; !ok || n != i || label(e) {
+				continue
+			}
+			if e.WorkItem == "" || (i <= 2 && e.WorkItem == head) || (i > 2 && inHead(e)) {
+				own = true
+			} else {
+				other = true
+			}
+		}
+		return own, other
+	}
 	for i := 0; i < total; i++ {
 		switch {
 		case i <= top && ms[i].State != MilestoneReached:
-			// Reached without a retained event of its own: a later
-			// milestone was.
-			ms[i].State, ms[i].Inferred = MilestoneReached, true
+			switch own, other := seenOf(i); {
+			case own:
+				ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestoneCurrent}
+			case other:
+				ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestonePending}
+			default:
+				// Reached without a retained event of its own: a later
+				// milestone was.
+				ms[i].State, ms[i].Inferred = MilestoneReached, true
+			}
 		case i > top && i != stop && ms[i].State == MilestoneReached:
 			ms[i] = FactoryMilestone{Name: ms[i].Name, State: MilestonePending}
 		}

@@ -457,11 +457,16 @@ they arrive, with no other change. Until the outer loop is configured
 `console.outerLoop: true`) they are `not-configured` and the bar counts 7
 milestones; with it, 11. Outer-loop events follow a delivery: they never
 change a flow's outcome, category, station or path (*delivered* keeps
-meaning merged), and they count only after the merge. Within the outer loop,
-each milestone's newest event decides it and the highest milestone with
-events is where the loop is: completed reaches it, `failed` or
+meaning merged). They count only after the flow's merge (the deciding
+event's time), only from component `delivery-controller`, and only for the
+lineage head's work item or without a work item. The outer loop is a
+sequence of stages per delivery run, and the newest outer event says where
+the newest run is: completed reaches its milestone, `failed` or
 `stopped-safely` stops there, `blocked` blocks it, anything else makes it
-current.
+current. The stages before it are reached (at their newest completion) and
+the stages after it are pending, so a new build resets 8 to 11: a re-run
+that fails at build after a full delivery reads *stopped at Built*, and a
+rebuild after a failed deploy is current at Built.
 
 **Lineage head.** The bar follows the flow's newest work item and its newest
 attempt. After a repair (verification, review or external review) or another
@@ -473,9 +478,11 @@ cycle.
 
 **States.** Each milestone is one of:
 
-- `reached`, with the time of its event (and its attempt); a milestone whose
-  own event is outside the window but whose later milestone was reached is
-  reached without a time (`inferred`);
+- `reached`, with the time of its event (and its attempt). A milestone
+  before a reached one is `inferred` (reached, without a time) only when the
+  window holds no event of its stages at all. If it holds an event of the
+  lineage head that only started it, it shows `current`; if its events all
+  belong to a replaced work item, it stays `pending`;
 - `current`: the milestone the flow works towards (the one after the highest
   reached);
 - `blocked`: a current milestone held by a lapsed lease, a passed deadline or
@@ -507,11 +514,19 @@ the first attempt.
   station and state, as in the Factory view); links to the issue, to the pull
   requests of the issue (a forge search for the factory's branches
   `ai-sdlc/issue-<n>-…`: flow events carry no pull request number) once a
-  publication happened, and to production when the console has
-  `-production-url` (`AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL`, Helm
-  `console.productionUrl`; an absolute `http` or `https` URL without
-  credentials or fragment, at most 512 bytes; the console refuses to start
-  with any other value). Without it no production link is shown.
+  publication happened (GitHub's `head:` qualifier matches branch-name
+  prefixes; `head:ai-sdlc/issue-1-` does not match issue 14's branches), and
+  to production when the console has `-production-url`
+  (`AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL`, Helm `console.productionUrl`).
+  Without it no production link is shown. The URL grammar
+  (`flowconsole.ProductionURLPattern`) is shared verbatim by the console,
+  the chart's values schema and the page, so a value the chart admits never
+  stops the console: a lowercase `http` or `https` scheme, an ASCII host
+  name or IPv4 address (no IPv6 literal, no credentials), an optional port
+  1 to 65535, an optional path and query of URL characters and percent
+  escapes, at most 512 bytes. A fragment is refused, even an empty `#`, and
+  so are backslashes, quotes, angle brackets, spaces, control and non-ASCII
+  characters.
 - Live updates: after each live `flows` message the page refetches
   `/api/factory` (or `?lane=` in the per-flow view), batched to at most one
   request per 1.5 s.

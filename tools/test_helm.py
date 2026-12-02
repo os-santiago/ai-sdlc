@@ -527,7 +527,10 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(self.render_build(dict(base, console={'enabled': True, 'outerLoop': False, 'productionUrl': ''})).stdout, on.stdout)
         for bad in ({'enabled': True, 'outerLoop': 'yes'}, {'enabled': True, 'productionUrl': 'javascript:alert(1)'},
                     {'enabled': True, 'productionUrl': 'https://user:pass@heroes.example.test/'}, {'enabled': True, 'productionUrl': 'https://h.example.test/#x'},
-                    {'enabled': True, 'productionUrl': 'https://h.example.test/"><x'}, {'enabled': True, 'productionUrl': 'https://h/' + 'a' * 520}):
+                    {'enabled': True, 'productionUrl': 'https://h.example.test/"><x'}, {'enabled': True, 'productionUrl': 'https://h/' + 'a' * 520},
+                    {'enabled': True, 'productionUrl': 'HTTPS://h.example.test/'}, {'enabled': True, 'productionUrl': 'https://h.example.test:65536/'},
+                    {'enabled': True, 'productionUrl': 'https://h.example.test/#'}, {'enabled': True, 'productionUrl': 'https://h.example.test/a\\b'},
+                    {'enabled': True, 'productionUrl': 'https://hé.example.test/'}, {'enabled': True, 'productionUrl': 'https://h.example.test/%zz'}):
             with self.subTest(bad=bad):
                 self.assertNotEqual(self.render_build(dict(base, console=bad)).returncode, 0)
         # Without the policy any pod could reach the console: the chart refuses.

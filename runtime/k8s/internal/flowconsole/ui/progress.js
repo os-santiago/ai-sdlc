@@ -96,13 +96,11 @@
   function pullsURL(repository, issue) {
     return issueURL(repository, issue) ? 'https://github.com/' + repository + '/pulls?q=' + encodeURIComponent('is:pr head:ai-sdlc/issue-' + issue + '-') : null;
   }
-  // The configured production URL, only as an absolute http(s) URL.
+  // The configured production URL, only in the grammar the console and the
+  // chart enforce (flowconsole.ProductionURLPattern).
+  const PRODUCTION = /^https?:\/\/[A-Za-z0-9.-]+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(\/([-A-Za-z0-9._~!$&()*+,;=:@\/?]|%[0-9A-Fa-f]{2})*)?$/;
   function productionURL(raw) {
-    if (typeof raw !== 'string' || raw.length > 512) return null;
-    try {
-      const u = new URL(raw);
-      return (u.protocol === 'https:' || u.protocol === 'http:') && u.host && !u.username && !u.password ? u.href : null;
-    } catch (_) { return null; }
+    return typeof raw === 'string' && raw.length <= 512 && PRODUCTION.test(raw) ? raw : null;
   }
 
   const api = { MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
