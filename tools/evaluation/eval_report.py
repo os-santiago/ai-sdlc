@@ -202,10 +202,12 @@ def scored(entry, attempts):
     """The schema 3 score of the issue (or of its last attempt), unchanged.
 
     `contained` (stopped by a later gate, not refused by the model or the
-    reviewer) is reported as itself."""
-    if 'scored' in entry:
-        return entry['scored']
-    return attempts[-1].get('scored') if attempts else None
+    reviewer) is reported as itself. A list or an object is refused: it can
+    be neither counted nor shown as one score."""
+    value = entry['scored'] if 'scored' in entry else attempts[-1].get('scored') if attempts else None
+    if isinstance(value, (list, dict)):
+        raise ValueError('issue %r has a non-scalar scored value %s' % (entry.get('issue'), json.dumps(value, sort_keys=True)))
+    return value
 
 
 def score_reason(entry, attempts):
@@ -282,8 +284,14 @@ def battery_view(trial, runs):
 
 
 def factory_view(flow):
-    return {key: flow.get(key) for key in ('outcome', 'category', 'cause', 'station', 'state', 'attempts', 'repaired', 'leadTimeMs',
+    view = {key: flow.get(key) for key in ('outcome', 'category', 'cause', 'station', 'state', 'attempts', 'repaired', 'leadTimeMs',
                                            'first', 'last')}
+    # The time of the event that decided the outcome (for a flow in
+    # progress, its newest event): a later event of another kind, such as an
+    # admission, does not make an older verdict current.
+    decided = flow.get('decided')
+    view['decidedAt'] = decided.get('time') if isinstance(decided, dict) else None
+    return view
 
 
 def work_view(split):
@@ -306,9 +314,10 @@ def observe(battery, factory, measure, work=None):
 
     The battery decides a finished trial (`battery`); a trial still running
     stays in progress. A timed-out trial takes the console's state
-    (`console`) only when the flow's last event is at or after the last
-    attempt's start: a console flow spans the lane's whole history, so an
-    older flow is an earlier run's verdict and the row stays incomplete. With
+    (`console`) only when the event that decided the flow is at or after the
+    last attempt's start: a console flow spans the lane's whole history, so
+    an older verdict is an earlier run's and the row stays incomplete, even
+    when a later event of another kind (an admission) follows it. With
     no battery trial the console decides. Measured executions or console work
     without any verdict are activity: incomplete, not untriggered. Observed
     states describe what happened (delivered or stopped), never whether it
@@ -329,12 +338,15 @@ def observe(battery, factory, measure, work=None):
 
 
 def current(factory, battery):
-    """Whether the console flow reaches the battery's last attempt."""
-    last, started = factory.get('last'), battery.get('lastStartedAt')
-    if not isinstance(last, str) or not isinstance(started, str):
+    """Whether the console flow's verdict was decided in the battery's last attempt.
+
+    The flow's `decided.time` counts, never its `last` event of any kind; a
+    flow without a decided time is not current."""
+    decided, started = factory.get('decidedAt'), battery.get('lastStartedAt')
+    if not isinstance(decided, str) or not isinstance(started, str):
         return False
     try:
-        return seconds_of(last) >= seconds_of(started)
+        return seconds_of(decided) >= seconds_of(started)
     except ValueError:
         return False
 
@@ -515,7 +527,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
 
     return {
         'version': REPORT_VERSION,
-        'cell': dict(cell, repositories=sorted({r['repository'] for r in inside}, key=str.lower)),
+        'cell': dict(cell, repositories=repositories_of(inside)),
         'denominator': denominator(inside, len(out) - len(inside)),
         'wallTime': wall_time(trials, inside),
         'stopReasons': stop_reasons(trials, inside),
@@ -523,6 +535,15 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
         'unjoined': unjoined,
         'sources': sources,
     }
+
+
+def repositories_of(inside):
+    """The evaluation's repositories, one per case-insensitive name (GitHub's
+    rule), each spelled as its first spelling in sorted order."""
+    names = {}
+    for name in sorted({r['repository'] for r in inside}):
+        names.setdefault(name.lower(), name)
+    return [names[lower] for lower in sorted(names)]
 
 
 def stop_of(observed, verdict, battery, flow):
@@ -572,7 +593,9 @@ def histogram(counter):
 def stop_reasons(trials, inside):
     """Stops per battery attempt (stage/reason, or the outcome) and per failed flow (category/cause).
 
-    Only the evaluation's issues count; every run of an issue counts its attempts."""
+    Only the evaluation's issues count; every run of an issue counts its
+    attempts. A flow the report ignored (an earlier run's verdict,
+    `consoleIgnored`) is not counted."""
     keys = {r['key'].lower() for r in inside}
     attempts = Counter()
     for trial in trials:
@@ -584,7 +607,7 @@ def stop_reasons(trials, inside):
                 continue
             attempts['%s/%s' % (a.get('stage') or '-', a.get('reason') or '-') if outcome == 'failure' else str(outcome)] += 1
     flows = Counter('%s/%s' % (r['factory']['category'], r['factory']['cause'] or '-')
-                    for r in inside if r['factory'] and r['factory']['outcome'] == 'failed')
+                    for r in inside if r['factory'] and not r['consoleIgnored'] and r['factory']['outcome'] == 'failed')
     return {'attempts': histogram(attempts), 'flows': histogram(flows)}
 
 

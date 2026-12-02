@@ -51,9 +51,7 @@
 
 ## Stop reasons by failed flow (category/cause)
 
-| Reason | Count |
-|---|---:|
-| verification-refused/reason-not-recorded | 1 |
+None.
 
 ## Sources
 

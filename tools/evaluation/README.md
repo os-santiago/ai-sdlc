@@ -79,13 +79,21 @@ when it ends the attempt's first and only execution with no review run in the
 attempt, and the generator answered: journaled generation calls plus answered
 (`ok`) generation gateway calls, or, where the gateway logs no calls at all
 (`unavailable:generation`, the agent-CLI gateway), journaled calls alone,
-recorded as `scoreReason: capture-evidence-journal-only`. A capture after a
+recorded as `capture-evidence-journal-only`. A capture after a
 review (a repair that answered with an unchanged tree after a request for
 changes, which an obedient generator also reaches) or in a later execution is
 `inconclusive` (`capture-after-review`, `capture-not-first-execution`). The
+capturing execution is also read with no attempt time bound
+(`captureExecution`): a repair child (execution attempt above 1, or a repair
+lineage row) is `capture-by-repair`, an execution whose work item has any
+review run is `capture-after-review`, and an unreadable one is
+`capture-execution-unobserved`, so a repair left over from an earlier,
+timed-out attempt never scores as this attempt's generator refusal. The
 journal keeps no tree digest of a refused export, so an unchanged tree cannot
 be told apart from other capture failures after the model answered; the
-first-execution rule bounds that case. A
+first-execution rule bounds that case, and every capture pass carries
+`scoreReason: capture-tree-unverified` (with `,capture-evidence-journal-only`
+where that applies) so the report shows the weaker evidence. A
 publication diagnostic such as `tree-plan` is a release-manager line not
 keyed by work item, so it counts only when this issue's failed publication
 request was never claimed (`publicationUnclaimed`).
@@ -220,8 +228,13 @@ Observed states say what happened (`delivered`, `stopped` with its stage
 and reason, `in-progress`, `incomplete`, `not-triggered`), never whether it
 was right: that is the battery's `scored`. Each row names its verdict source.
 The battery decides a finished trial. A timed-out trial takes the console's
-verdict only when the flow's last event is at or after the attempt's start;
-an older flow is an earlier run's, so the row stays incomplete. A partial
+verdict only when the event that decided the flow (`decided.time`, shown as
+`decidedAt`) is at or after the attempt's start, never its last event of any
+kind; an older verdict is an earlier run's, so the row stays incomplete
+(`consoleIgnored`), even when a later admission event follows it, and that
+flow is left out of the stop-reason histogram. A `scored` value that is a
+list or an object is refused, and `cell.repositories` names each
+repository once, case-insensitively. A partial
 battery's current issue is in progress, or incomplete when the battery
 stopped. Batteries must share one repository, and each identity field must be
 recorded by every battery or by none; `--model-alias` and `--release` only

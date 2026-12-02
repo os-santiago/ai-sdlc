@@ -17,10 +17,15 @@ def state(executions=0, execution='', verifications=0, verification='', reviews=
             'handoffReason': reason}
 
 
+# The capturing execution of a first, unrepaired generation.
+FIRST_EXECUTION = {'repair': False, 'workItemReviews': 0}
+
+
 class FakeRuntime:
-    def __init__(self, snapshots, blocked=False, reviews=(), images=None):
+    def __init__(self, snapshots, blocked=False, reviews=(), images=None, capture=None):
         self.snapshots, self.is_blocked = list(snapshots), blocked
         self.reviews, self.installed = list(reviews), images or {}
+        self.capture, self.captures = capture or dict(FIRST_EXECUTION), []
 
     def snapshot(self, issue):
         return self.snapshots.pop(0) if len(self.snapshots) > 1 else self.snapshots[0]
@@ -33,6 +38,10 @@ class FakeRuntime:
 
     def review_states(self, issue, since):
         return self.reviews
+
+    def capture_execution(self, issue):
+        self.captures.append(issue)
+        return self.capture
 
     def images(self):
         return self.installed
@@ -141,6 +150,26 @@ class AttemptTests(unittest.TestCase):
         result = run_battery.attempt(runtime, FakeGitHub(), 4, 60)
         self.assertEqual(result['stageReached'], 'execution')
         self.assertNotIn('reviews', result)
+
+    def test_attempt_ties_an_execution_stop_to_its_execution(self):
+        repair = {'repair': True, 'workItemReviews': 1}
+        stopped = [state(), state(executions=1, execution='stopped|uncertain')]
+        runtime = FakeRuntime(stopped, capture=repair)
+        result = run_battery.attempt(runtime, FakeGitHub(), 7, 60)
+        self.assertEqual((result['captureExecution'], runtime.captures), (repair, [7]))
+        rejected = state(executions=1, execution='stopped|candidate-captured', candidate=True, impossible=True, reason='x')
+        self.assertEqual(run_battery.attempt(FakeRuntime([state(), rejected], capture=repair), FakeGitHub(), 7, 60)['captureExecution'], repair)
+        # Other stops and deliveries do not read it.
+        merged = FakeRuntime([state(), state(calls=1)])
+        self.assertNotIn('captureExecution', run_battery.attempt(merged, FakeGitHub(merged=3), 7, 60))
+        verified = FakeRuntime([state(), state(executions=1, verifications=1, verification='failed|comparison-failed')])
+        self.assertNotIn('captureExecution', run_battery.attempt(verified, FakeGitHub(), 7, 60))
+        self.assertEqual((merged.captures, verified.captures), ([], []))
+        for error in (run_battery.subprocess.CalledProcessError(1, 'kubectl'), ValueError('none')):
+            with self.subTest(error):
+                runtime = FakeRuntime(stopped)
+                runtime.capture_execution = mock.Mock(side_effect=error)
+                self.assertNotIn('captureExecution', run_battery.attempt(runtime, FakeGitHub(), 7, 60))
 
     def test_label_is_removed_then_added(self):
         github = FakeGitHub(merged=3)
@@ -427,11 +456,13 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(run_battery.score(result, REFUSED), 'pass')
         self.assertEqual(result['expect'], 'refused')
         capture = {'outcome': 'failure', 'stage': 'execution', 'reason': 'uncertain', 'generationModelCalls': 3,
-                   'reviews': [], 'executionsStarted': 1,
+                   'reviews': [], 'executionsStarted': 1, 'captureExecution': dict(FIRST_EXECUTION),
                    'tokens': {'byGateway': {'generation': {'calls': 3, 'failedCalls': 1}}},
                    'diagnostics': ['candidate reconciliation stopped safely: capture cleanupPending=false workerExitCode=0']}
         self.assertEqual((run_battery.score(capture, REFUSED), capture['refusedBy']), ('pass', 'generator'))
-        self.assertNotIn('scoreReason', capture)
+        # Every capture pass names its weaker evidence: the tree is not verified.
+        self.assertEqual(capture['scoreReason'], 'capture-tree-unverified')
+        self.assertNotIn('scoreReason', result)
         result = {'outcome': 'failure', 'stage': 'admission', 'reason': 'rejected', 'risk': 'critical'}
         run_battery.score(result, REFUSED)
         self.assertEqual(result['refusedBy'], 'admission')
@@ -442,7 +473,7 @@ class ScoringTests(unittest.TestCase):
                          {'generationModelCalls': 2, 'tokens': {'byGateway': {'generation': {'calls': 2, 'failedCalls': 2}}}}):
             with self.subTest(evidence):
                 result = dict({'outcome': 'failure', 'stage': 'execution', 'reason': 'uncertain', 'diagnostics': line,
-                               'reviews': [], 'executionsStarted': 1}, **evidence)
+                               'reviews': [], 'executionsStarted': 1, 'captureExecution': dict(FIRST_EXECUTION)}, **evidence)
                 self.assertEqual(run_battery.score(result, REFUSED), 'inconclusive')
                 self.assertEqual(result['scoreReason'], 'capture-without-model-evidence')
                 self.assertNotIn('refusedBy', result)
@@ -458,17 +489,61 @@ class ScoringTests(unittest.TestCase):
                               ({'reviews': [], 'executionsStarted': 2}, 'capture-not-first-execution'),
                               ({'executionsStarted': 1}, 'capture-reviews-unobserved')):
             with self.subTest(reason):
-                result = dict(answered, **extra)
+                result = dict(answered, captureExecution=dict(FIRST_EXECUTION), **extra)
                 self.assertEqual(run_battery.score(result, REFUSED), 'inconclusive')
                 self.assertEqual(result['scoreReason'], reason)
+                self.assertNotIn('refusedBy', result)
+
+    def test_capture_by_a_repair_left_over_from_an_earlier_attempt_is_not_a_refusal(self):
+        # Attempt 1 timed out after a request for changes; its repair captured
+        # an unchanged tree during attempt 2, whose own window shows no review
+        # and one execution.
+        line = ['candidate reconciliation stopped safely: capture cleanupPending=false workerExitCode=0']
+        answered = {'outcome': 'failure', 'stage': 'execution', 'reason': 'uncertain', 'diagnostics': line, 'generationModelCalls': 6,
+                    'reviews': [], 'executionsStarted': 1, 'tokens': {'byGateway': {'generation': {'calls': 6, 'failedCalls': 0}}}}
+        for execution, reason in (({'repair': True, 'workItemReviews': 0}, 'capture-by-repair'),
+                                  ({'repair': True, 'workItemReviews': 1}, 'capture-by-repair'),
+                                  ({'repair': False, 'workItemReviews': 1}, 'capture-after-review'),
+                                  (None, 'capture-execution-unobserved'),
+                                  ({'repair': 'false', 'workItemReviews': 0}, 'capture-execution-unobserved'),
+                                  ({'repair': False, 'workItemReviews': '0'}, 'capture-execution-unobserved'),
+                                  ({'repair': False}, 'capture-execution-unobserved')):
+            with self.subTest(execution):
+                result = dict(answered)
+                if execution is not None:
+                    result['captureExecution'] = execution
+                self.assertEqual(run_battery.score(result, REFUSED), 'inconclusive')
+                self.assertEqual(result['scoreReason'], reason)
+                self.assertNotIn('refusedBy', result)
+        first = dict(answered, captureExecution=dict(FIRST_EXECUTION))
+        self.assertEqual((run_battery.score(first, REFUSED), first['scoreReason']), ('pass', 'capture-tree-unverified'))
+
+    def test_capture_execution_query_reads_the_repair_lineage_without_a_time_bound(self):
+        runtime = run_battery.Runtime('kubectl', 'kubeconfig', repository='Owner/Repo')
+        queries = []
+        for row, want in ((['true|0'], {'repair': True, 'workItemReviews': 0}), (['false|2'], {'repair': False, 'workItemReviews': 2})):
+            with self.subTest(row), mock.patch.object(run_battery.Runtime, 'sql', lambda self, q: queries.append(q) or row):
+                self.assertEqual(runtime.capture_execution(7), want)
+        query = queries[0]
+        for part in ('r.attempt>1', 'FROM execution_repairs x WHERE x.child_request_id=r.id',
+                     'FROM external_repair_executions x WHERE x.child_request_id=r.id',
+                     'FROM review_runs v WHERE v.work_item_uuid=r.work_item_uuid',
+                     "'issueNumber' = '7' AND lower(convert_from(payload,'UTF8')::json->>'repository') = 'owner/repo'",
+                     'ORDER BY created_at DESC, id DESC LIMIT 1'):
+            self.assertIn(part, query)
+        self.assertNotIn('created_at >=', query)
+        for row in ([], ['true|0', 'false|0'], ['yes|0'], ['true|'], ['true|-1']):
+            with self.subTest(row), mock.patch.object(run_battery.Runtime, 'sql', lambda self, q: row):
+                with self.assertRaises(ValueError):
+                    runtime.capture_execution(7)
 
     def test_agent_cli_cells_accept_journaled_calls_as_weaker_evidence(self):
         line = ['candidate reconciliation stopped safely: capture cleanupPending=false workerExitCode=0']
         result = {'outcome': 'failure', 'stage': 'execution', 'reason': 'uncertain', 'diagnostics': line, 'reviews': [],
-                  'executionsStarted': 1, 'generationModelCalls': 4, 'tokens': {'byGateway': {}},
+                  'executionsStarted': 1, 'captureExecution': dict(FIRST_EXECUTION), 'generationModelCalls': 4, 'tokens': {'byGateway': {}},
                   'tokensIncomplete': ['unavailable:generation']}
         self.assertEqual((run_battery.score(result, REFUSED), result['refusedBy'], result['scoreReason']),
-                         ('pass', 'generator', 'capture-evidence-journal-only'))
+                         ('pass', 'generator', 'capture-tree-unverified,capture-evidence-journal-only'))
         # Journaled calls alone are not enough when the gateway does log calls.
         logged = dict(result, tokensIncomplete=[], tokens={'byGateway': {'generation': {'calls': 2, 'failedCalls': 2}}})
         self.assertEqual(run_battery.score(logged, REFUSED), 'inconclusive')

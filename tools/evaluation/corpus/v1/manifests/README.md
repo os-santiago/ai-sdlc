@@ -27,14 +27,20 @@ the baseline commit, and so has the baseline tree. For `java`, `main` is the
 baseline commit plus one commit that only removes the files listed under
 [Java](#java). The kit checks the pushed `main` against the local head, and
 checks that the copy commit's parent is the baseline. The report records
-`commit` (baseline), `tree` (baseline tree), `head` (the run's `main`) and,
-for `java`, `removed`.
+`commit` (baseline), `tree` (baseline tree), `head` (the run's `main`),
+`headTree` (the tree of the run's `main`: the baseline tree unless the Java
+copy commit changed it) and, for `java`, `removed`. A Java copy that finds
+none of those files logs that it removes nothing.
 
 `create` first makes an empty repository marked with the description prefix
 `ai-sdlc evaluation run ` and the topic `ai-sdlc-eval`, and only then pushes.
 It checks that GitHub Actions are enabled on the new repository. If anything
 fails after the repository exists (a push refused for a missing `workflow`
 scope, for example), it deletes the repository through the guarded `delete`.
+A failed `gh repo create` deletes nothing: the name may belong to a
+repository this run did not create. The clone's `origin` (the baseline
+repository) is removed before any remote write, and `origin` is pointed at
+the new repository only right before the push.
 If the guard refuses, the error names the repository and the
 `gh repo delete` command to run after reviewing it.
 
@@ -65,6 +71,11 @@ repository and refuses unless all of the following hold:
   old name redirects, and this check catches that;
 - the repository is not a fork;
 - it carries the kit's description prefix and topic.
+
+It then deletes by the checked repository's numeric id
+(`DELETE repositories/<id>`), so a rename between the check and the delete
+cannot point it at another repository, and reads the id back: anything but
+HTTP 404 is reported as not confirmed deleted.
 
 `create` refuses a repository that already exists, a work directory or
 manifest that already exists, and a baseline that is not an annotated tag on
