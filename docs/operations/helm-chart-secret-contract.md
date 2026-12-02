@@ -59,6 +59,7 @@ needed only when its workload renders: the six core Deployments always, the
 | `ai-sdlc-source-reader` | `credential.json` | `verifier.sourceCredential` is `true` (with `runtime.mode=verification`) | the verifier controller container only (`/var/run/ai-sdlc/source/credential.json`), for the source reads of verification and independent review; never the model gateway sidecar or any pod the verifier creates | administrator (or an external secret operator); the installer only references an existing one | supplied |
 | `ai-sdlc-provenance-registry` (`provenance.registryCredentialSecret`, which must equal `<release fullname>-provenance-registry`) | `credential.json` | `provenance.enabled` | provenance verifier | installer (`provenance_runtime_install.py`) | supplied |
 | `ai-sdlc-flow-console-database` (`console.databaseSecret`) | `uri`; installer also keeps `password` | `console.enabled` | the read-only flow console (`DATABASE_URL`: the `aisdlc_flow_console` role's `postgresql://` URL; see [flow console](flow-console.md)) | installer with `--flow-console` (`password` kept for its consistency checks), or the administrator | generated once and adopted; removed when a later install omits the option; its password is also the optional `flow-console` entry of `passwords.json` |
+| `ai-sdlc-delivery-database` (`delivery.databaseSecret`) | `uri`; installer also keeps `password` | `delivery.enabled` | the delivery controller (`DATABASE_URL`: the `aisdlc_delivery_controller` role's `postgresql://` URL; see [delivery controller](delivery-controller.md)) | installer with `--delivery` (`password` kept for its consistency checks), or the administrator | generated once and adopted; removed when a later install omits the option; its password is also the optional `delivery-controller` entry of `passwords.json` |
 <!-- secret-contract:end -->
 
 `modelProvider.apiKeySecret` is accepted by the values schema but no template
@@ -92,7 +93,10 @@ outside the release namespace.
   `flow-console` entry: the migrator then provisions the read-only
   `aisdlc_flow_console` role with that password (the same as in
   `ai-sdlc-flow-console-database`), and disables that role when the entry is
-  removed. It is not a component role and has no identity Secret.
+  removed. It may likewise hold an optional `delivery-controller` entry for
+  the `aisdlc_delivery_controller` role (the same password as in
+  `ai-sdlc-delivery-database`). Neither is a component role, and neither
+  has an identity Secret.
 - `identity.json`: `{"keyId", "role", "privateKey"}`; `public-key.json`:
   `{"role", "value"}`. The public key must also appear under `keyId` in the
   authority policy (`authority.policyJSON`), so both are produced together
