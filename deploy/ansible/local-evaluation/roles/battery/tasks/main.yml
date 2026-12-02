@@ -25,11 +25,13 @@
   register: ai_sdlc_eval_battery_stat
 
 # A finished report has its summary: never run the battery twice for it.
+# Anything else (partial, or unreadable after an interrupted write) is kept
+# aside and the battery runs again.
 - name: Read the earlier battery report
   ansible.builtin.set_fact:
     ai_sdlc_eval_battery_done: >-
       {{ ai_sdlc_eval_battery_stat.stat.exists
-         and 'summary' in (lookup('ansible.builtin.file', ai_sdlc_eval_battery) | from_json) }}
+         and lookup('ansible.builtin.file', ai_sdlc_eval_battery) | ai_sdlc_battery_finished }}
 
 # An interrupted battery left a partial report: keep it beside the new one.
 - name: Keep a partial battery report

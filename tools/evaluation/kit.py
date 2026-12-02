@@ -94,6 +94,13 @@ def _unique(pairs):
     return dict(pairs)
 
 
+def _number(text):
+    """JSON Schema counts 2.0 as an integer: keep integral numbers as int, so
+    the installer and Ansible see 2, and anything else stays a float."""
+    value = float(text)
+    return int(value) if value.is_integer() else value
+
+
 def _is_type(value, name):
     if name == 'object':
         return isinstance(value, dict)
@@ -210,7 +217,7 @@ def load_config(path):
     if len(data) > CONFIG_LIMIT:
         raise KitError('%s is larger than %d bytes' % (path, CONFIG_LIMIT))
     try:
-        config = json.loads(data, object_pairs_hook=_unique)
+        config = json.loads(data, object_pairs_hook=_unique, parse_float=_number)
     except json.JSONDecodeError as error:
         raise KitError('%s is not JSON: %s' % (path, error)) from None
     schema = json.loads(SCHEMA.read_text())
@@ -246,11 +253,20 @@ def install_flags(config, role, images_lock):
         if name in RESERVED_FLAGS:
             raise KitError('install flag %s comes from the configuration\'s dedicated fields; remove it' % name)
     flags.update(extra)
+    if flags.get('shared-storage') and config['cluster']['workers'] < 1:
+        raise KitError('shared storage (a kit default) needs cluster.workers of at least 1; set workers, or for go or '
+                       'python set install flag shared-storage to false')
+    if role == 'java' and not flags.get('shared-storage'):
+        raise KitError('the java cell needs shared storage for its caches; do not set shared-storage to false for java')
     flags.update({'images': str(images_lock), 'model-upstream': config['model']['upstream'],
                   'workers': config['cluster']['workers']})
     if config['model'].get('credentialFile'):
         flags['model-credential-file'] = config['model']['credentialFile']
     return flags
+
+
+def file_digest(path):
+    return 'sha256:' + hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def resolve(config, config_path, environ=None, head=None):
@@ -339,6 +355,7 @@ def resolve(config, config_path, environ=None, head=None):
             'ai_sdlc_cluster_action': 'recreate',
             'ai_sdlc_confirm_destroy': '',
             'ai_sdlc_expected_cluster_uid': '',
+            'ai_sdlc_expect_no_cluster': False,
             'ai_sdlc_eval_manifest': str(repositories_dir / (name + '.project.json')),
             'ai_sdlc_install_flags': flags,
             'ai_sdlc_allowlist_during_install': bool(allowlist['enabled']),
@@ -372,6 +389,13 @@ def resolve(config, config_path, environ=None, head=None):
     # Every resolved setting except the roles list, so a role can join a run
     # later but nothing else can change under it.
     identity = {key: config[key] for key in ('runId', 'owner', 'run', 'model', 'cluster')}
+    if images['mode'] == 'release-lock':
+        # The lock's content, not only its path: a lock replaced in place
+        # would otherwise install other images under the same run.
+        images = dict(images, lockDigest=file_digest(images['lock']))
+        console = Path(images['lock']).parent / 'console-images.json'
+        if console.is_file():
+            images['consoleDigest'] = file_digest(console)
     identity.update(release={k: v for k, v in release.items() if k not in ('imagesLock', 'imagesRun')}, images=images,
                     corpus=config['corpus']['version'], install=config.get('install', {}))
     return {'config': config, 'output': str(output), 'images': images, 'phases': phases, 'cells': cells,
@@ -511,8 +535,21 @@ def venv_ready(venv):
 
 def ensure_venv(venv, run=subprocess.run, python=sys.executable, version=sys.version_info):
     """Create or reuse the kit's Ansible virtual environment, installed with
-    pip --require-hashes from kit-requirements.txt; return ansible-playbook."""
+    pip --require-hashes from kit-requirements.txt; return ansible-playbook.
+
+    Kits sharing the cache serialize on <venv>.lock, so one never removes an
+    environment another is still installing; the second reuses it."""
     venv = Path(venv)
+    if venv_ready(venv):
+        return venv / 'bin' / 'ansible-playbook'
+    venv.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(str(venv) + '.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _build_venv(venv, run, python, version)
+
+
+def _build_venv(venv, run, python, version):
     executable = venv / 'bin' / 'ansible-playbook'
     if venv_ready(venv):
         return executable
@@ -522,7 +559,6 @@ def ensure_venv(venv, run=subprocess.run, python=sys.executable, version=sys.ver
         raise KitError('%s exists and is not a kit virtual environment; remove it or pass --venv' % venv)
     if venv.exists():
         shutil.rmtree(venv)  # an earlier bootstrap that did not finish, or older pins
-    venv.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     run([python, '-m', 'venv', str(venv)], check=True)
     (venv / VENV_MARKER).write_text('incomplete\n')
     run([str(venv / 'bin' / 'python'), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check',
@@ -654,8 +690,10 @@ class ClusterLock:
 
 
 def recorded_uids(state):
+    """Cluster UIDs this run's cluster phases installed, including one whose
+    install failed after the cluster existed: that cluster is this run's too."""
     return {r.get('clusterUID') for k, r in state.get('phases', {}).items()
-            if k.endswith('/cluster') and r.get('result') == 'done' and r.get('clusterUID')}
+            if k.endswith('/cluster') and r.get('clusterUID')}
 
 
 def recreate_decision(plan, state, confirm):
@@ -666,11 +704,13 @@ def recreate_decision(plan, state, confirm):
     with the cluster's name."""
     name, uid = plan['config']['cluster']['name'], cluster_uid(plan)
     if uid is None:
-        return name, ''
+        # Nothing installer-owned now; the playbook refuses one that appears
+        # before it runs (ai_sdlc_expect_no_cluster), unless confirmed.
+        return name, '', confirm != name
     if uid in recorded_uids(state):
-        return name, uid
+        return name, uid, False
     if confirm == name:
-        return name, ''
+        return name, '', False
     raise KitError('%s has an installer ownership record (cluster UID %s) that this run did not create; recreating it '
                    'deletes that cluster. Rerun with --confirm %s to allow it.' % (name, uid, name))
 
@@ -679,7 +719,8 @@ def phase_variables(plan, phase, state, confirm):
     variables = dict(phase['vars'])
     role = phase['role']
     if phase['name'] == 'cluster':
-        variables['ai_sdlc_confirm_destroy'], variables['ai_sdlc_expected_cluster_uid'] = recreate_decision(plan, state, confirm)
+        (variables['ai_sdlc_confirm_destroy'], variables['ai_sdlc_expected_cluster_uid'],
+         variables['ai_sdlc_expect_no_cluster']) = recreate_decision(plan, state, confirm)
     elif phase['name'] in ('caches', 'run', 'report'):
         recorded = state['phases'].get(role + '/cluster', {}).get('clusterUID')
         if not recorded or cluster_uid(plan) != recorded:
@@ -729,6 +770,16 @@ def execute(plan, ansible, out, environ=None, confirm=None):
     environ = os.environ if environ is None else environ
     output = Path(plan['output'])
     check_output_dir(output)
+    descriptor = os.open(output / '.eval-kit.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise KitError('another evaluation is using %s' % output) from None
+        return _execute(plan, ansible, out, environ, confirm, output)
+
+
+def _execute(plan, ansible, out, environ, confirm, output):
     state = load_state(plan)
     status = phase_status(plan, state)
     save_config(output, plan['config'])
@@ -757,6 +808,7 @@ def execute(plan, ansible, out, environ=None, confirm=None):
 def run_phase(plan, phase, index, state, timeline, ansible, out, environ, confirm):
     output, key = Path(plan['output']), phase['key']
     write_json(phase['varsFile'], phase_variables(plan, phase, state, confirm))
+    uid_before = cluster_uid(plan) if phase['name'] == 'cluster' else None
     started = time.monotonic()
     timeline.event(key, 'start', playbook=phase['playbook'])
     log_path = output / 'logs' / ('%02d-%s.log' % (index, key.replace('/', '-')))
@@ -769,6 +821,10 @@ def run_phase(plan, phase, index, state, timeline, ansible, out, environ, confir
         if not record['clusterUID']:
             record['result'], code = 'failed', 1
             record['error'] = 'no installer ownership record after the install'
+    elif phase['name'] == 'cluster' and cluster_uid(plan) and cluster_uid(plan) != uid_before:
+        # The install failed after creating its cluster: recorded, so the
+        # rerun may recreate it without --confirm (it is this run's).
+        record['clusterUID'] = cluster_uid(plan)
     state['phases'][key] = record
     if phase['name'] == 'cluster':
         # Later phases of this cell ran on another cluster: redo them.
@@ -794,6 +850,10 @@ def main(argv=None, out=None, environ=None):
     parser.add_argument('--confirm', metavar='CLUSTER',
                         help='Allow recreating an existing installer-owned cluster of this name that this run did not create')
     args = parser.parse_args(argv)
+    # The playbooks run with the playbook directory as working directory.
+    for name in ('ansible_playbook', 'venv'):
+        if getattr(args, name):
+            setattr(args, name, Path(os.path.abspath(getattr(args, name))))
     try:
         config, digest = load_config(args.config)
         plan = resolve(config, args.config, environ)

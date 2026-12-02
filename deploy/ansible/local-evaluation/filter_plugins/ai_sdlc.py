@@ -83,8 +83,18 @@ def seeded_args(issues, repository):
     return argv
 
 
+def battery_finished(text):
+    """Whether a battery report is complete (a JSON object with its summary).
+    An unreadable report, for example one cut by an interrupted write, is not."""
+    try:
+        report = json.loads(str(text))
+    except ValueError:
+        return False
+    return isinstance(report, dict) and isinstance(report.get('summary'), dict)
+
+
 class FilterModule:
     def filters(self):
         return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools,
                 'ai_sdlc_mounts_under': mounts_under, 'ai_sdlc_seeded_issues': seeded_issues,
-                'ai_sdlc_seeded_args': seeded_args}
+                'ai_sdlc_seeded_args': seeded_args, 'ai_sdlc_battery_finished': battery_finished}

@@ -116,7 +116,7 @@ does not pass `--check` as shipped. Copy it to a directory of your own, set
 | `model.upstream`, `model.credentialFile` | Passed to the installer |
 | `model.cell` | Model label of the cell in every report, for example `hosted-api` or `local-llama` |
 | `cluster.name` | kind cluster, recreated for every cell. Only `ai-sdlc-eval-*` names are accepted, so the kit never recreates a cluster that another workflow uses. Without asking, the kit recreates only a cluster this run recorded installing. An existing installer-owned cluster of that name that this run did not create needs `--confirm <name>` (see [Run it](#run-it)). The installer's ownership checks still apply |
-| `cluster.provider`, `cluster.workers` | `podman` (default) or `docker`; workers (default 2) |
+| `cluster.provider`, `cluster.workers` | `podman` (default) or `docker`; workers (default 2, at most 4 as the installer allows). The kit's default shared storage needs at least one worker; a `go` or `python` cell can drop it with the install flag `shared-storage: false`, a `java` cell cannot |
 | `cluster.hostAllowlist` | Opt-in, `{"enabled": true, "keep": [...], "pruneNetwork": "..."}`: allowlist the node addresses in a host model service (`ai-sdlc-local-maas`) while the installer runs. Leave it out unless your host runs that service |
 | `run.attempts`, `run.timeoutMinutes`, `run.settleMinutes` | Battery budget (defaults 2, 15, 5). A corpus definition's own timeout raises `timeoutMinutes` |
 | `install.flags`, `install.roleFlags.<role>` | Extra `./install.sh local` flags, for all roles or one. `false` drops a kit default. The kit sets `cluster`, `provider`, `repository`, `project-manifest`, `images`, `model-upstream`, `model-credential-file` and `workers` itself |
@@ -154,6 +154,14 @@ one this run installed for the cell: the `kube-system` namespace UID, as
 recorded by the installer. If an existing installer-owned cluster has the
 name and this run did not create it, the first cluster phase stops. Rerun
 with `--confirm <cluster name>` to allow deleting that cluster.
+
+One kit at a time uses an output directory: a second one on the same
+directory stops (`<output>/.eval-kit.lock`). Kits sharing the Ansible cache
+wait for each other while the virtual environment is created. If the
+cluster's install fails after the cluster exists, that cluster is recorded
+as this run's, so the rerun recreates it without `--confirm`. If no
+cluster existed when the kit looked, a cluster that appears before the
+playbook runs is refused.
 
 The output directory must belong to you and must not be group- or
 world-writable. The kit writes its records through new temporary files and

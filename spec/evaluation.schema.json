@@ -62,12 +62,12 @@
       "required": ["name"],
       "properties": {
         "name": {
-          "description": "kind cluster recreated for every cell. Only ai-sdlc-eval-* names are accepted, so the kit never recreates a cluster another workflow uses.",
+          "description": "kind cluster recreated for every cell. Only ai-sdlc-eval-* names are accepted (a naming restriction, not a protection). The kit recreates an existing installer-owned cluster without asking only when this run recorded its UID; any other needs --confirm <name>.",
           "type": "string",
           "pattern": "^ai-sdlc-eval-[a-z0-9]([a-z0-9-]{0,21}[a-z0-9])?$"
         },
         "provider": {"enum": ["podman", "docker"]},
-        "workers": {"type": "integer", "minimum": 0, "maximum": 8},
+        "workers": {"description": "kind workers, at most the installer policy maximum (runtime/k8s/deploy/local/node-resources.json); the kit default shared storage needs at least one.", "type": "integer", "minimum": 0, "maximum": 4},
         "hostAllowlist": {
           "description": "Opt-in: allowlist the kind node addresses in a host model service (ai-sdlc-local-maas) while the installer runs.",
           "type": "object",

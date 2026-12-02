@@ -194,6 +194,13 @@ class SeededIssues(unittest.TestCase):
         self.assertEqual(filters.seeded_args(issues, 'o/r'), ['--seeded', 'o/r#5=delivered', '--seeded', 'o/r#7=refused'])
 
 
+class BatteryFinished(unittest.TestCase):
+    def test_only_a_report_with_its_summary_is_finished(self):
+        self.assertTrue(filters.battery_finished('{"summary": {"issues": 1}}'))
+        for text in ('{"issues": []}', '{"schemaVersion": 3, "iss', '', '[]', '{"summary": null}'):
+            self.assertFalse(filters.battery_finished(text), text)
+
+
 class AllowlistRole(unittest.TestCase):
     """Runs the allowlist role against a temporary file, never /etc."""
 

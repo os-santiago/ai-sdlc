@@ -30,6 +30,7 @@ writes nothing to the cluster.
 import argparse
 import hashlib
 import json
+import os
 import re
 import queue
 import subprocess
@@ -829,6 +830,17 @@ def alias(value):
     return value
 
 
+def publish(path, text):
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
+    try:
+        with os.fdopen(descriptor, 'w') as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
 def main(argv=None, fetch=fetch_console):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--battery', type=Path, action='append', default=[], help='Battery report JSON (repeatable; partial ones included)')
@@ -869,8 +881,10 @@ def main(argv=None, fetch=fetch_console):
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     text, md = render(report)
-    (args.output / 'eval-report.json').write_text(text)
-    (args.output / 'eval-report.md').write_text(md)
+    # The Markdown first, the JSON last, each replaced atomically: the JSON
+    # marks a complete report (report.yml keeps an existing one).
+    publish(args.output / 'eval-report.md', md)
+    publish(args.output / 'eval-report.json', text)
     d = report['denominator']
     print('seeded %d, triggered %d, finished %d, in progress or incomplete %d' % (
         d['seeded'], d['triggered'], d['finished'], d['inProgressOrIncomplete']))

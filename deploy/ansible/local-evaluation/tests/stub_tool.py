@@ -122,7 +122,11 @@ def gh(s):
     elif ARGS[:2] == ['issue', 'view']:
         print('\n'.join(s.get('issueLabels', {}).get(ARGS[2], ['ai-sdlc:shadow'])))
     elif ARGS[:2] == ['repo', 'view']:
+        if s.get('repoViewError'):
+            print(s['repoViewError'], file=sys.stderr)
+            sys.exit(1)
         if ARGS[2] not in s.get('repos', []):
+            print("GraphQL: Could not resolve to a Repository with the name '%s'." % ARGS[2], file=sys.stderr)
             sys.exit(1)
         print(json.dumps({'name': ARGS[2].split('/', 1)[1]}))
     elif ARGS[:2] == ['issue', 'edit']:

@@ -21,6 +21,17 @@
   failed_when: false
   check_mode: false
 
+# Only a "not found" answer means the repository does not exist; any other
+# gh failure (authentication, network, rate limit) proves nothing either way.
+- name: Refuse an unverifiable repository lookup
+  ansible.builtin.fail:
+    msg: >-
+      Could not check {{ ai_sdlc_eval_repository }} with gh (exit {{ ai_sdlc_eval_repo_view.rc }}):
+      {{ ai_sdlc_eval_repo_view.stderr | default('') | trim | truncate(300) }}. Fix the gh session or network and rerun.
+  when:
+    - ai_sdlc_eval_repo_view.rc != 0
+    - "'Could not resolve to a Repository' not in ai_sdlc_eval_repo_view.stderr | default('')"
+
 # Reuse only what this run created: a repository without the run's record
 # may be someone else's, or a half-created one the operator must review.
 - name: Refuse a repository this run has no record of

@@ -35,7 +35,7 @@ key = playbook if role is None else role + '/' + playbook
 with open(os.environ['STUB_ANSIBLE_LOG'], 'a') as log:
     log.write(json.dumps({'phase': key, 'cwd': os.getcwd(), 'config': os.environ.get('ANSIBLE_CONFIG')}) + '\n')
 print('stub ran ' + key)
-if os.environ.get('STUB_FAIL') == key:
+if os.environ.get('STUB_FAIL') == key and not os.environ.get('STUB_FAIL_AFTER'):
     sys.exit(4)
 with open(os.environ['STUB_ANSIBLE_LOG'] + '.vars', 'a') as log:
     log.write(json.dumps({'phase': key, 'vars': variables}) + '\n')
@@ -47,6 +47,8 @@ if playbook == 'cluster' and not os.environ.get('STUB_NO_MARKER'):
     state = Path(os.environ['XDG_STATE_HOME']) / 'ai-sdlc' / variables['ai_sdlc_cluster']
     state.mkdir(parents=True, exist_ok=True)
     (state / 'ownership.json').write_text(json.dumps({'clusterUID': os.environ['STUB_UID']}))
+if os.environ.get('STUB_FAIL') == key:
+    sys.exit(4)
 if playbook == 'report':
     report = Path(variables['ai_sdlc_eval_cell_dir']) / 'report'
     report.mkdir(parents=True, exist_ok=True)
@@ -143,7 +145,7 @@ class Schema(Base):
             # Only ai-sdlc-eval-* clusters are recreated; never another workflow's cluster.
             (sample(cluster={'name': 'ai-sdlc-quarkus'}), r'\$\.cluster\.name: does not match'),
             (sample(cluster={'name': 'ai-sdlc-eval-' + 'x' * 24}), r'\$\.cluster\.name'),
-            (sample(cluster={'name': 'ai-sdlc-eval-t', 'workers': 9}), 'at most 8'),
+            (sample(cluster={'name': 'ai-sdlc-eval-t', 'workers': 5}), 'at most 4'),
             (sample(cluster={'name': 'ai-sdlc-eval-t', 'hostAllowlist': {'enabled': 'yes'}}), 'expected boolean'),
             (sample(run={'attempts': 0}), 'at least 1'),
             (sample(run={'timeoutMinutes': 1.5}), 'expected integer'),
@@ -177,6 +179,19 @@ class Schema(Base):
         with mock.patch.object(kit.json, 'loads', side_effect=[sample(), schema]):
             with self.assertRaisesRegex(kit.KitError, 'unsupported keywords'):
                 kit.load_config(self.write(sample()))
+
+    def test_workers_follow_the_installer_policy(self):
+        policy = json.loads((kit.ROOT / 'runtime/k8s/deploy/local/node-resources.json').read_text())
+        self.assertEqual(self.SCHEMA['properties']['cluster']['properties']['workers']['maximum'], policy['workers']['maximum'])
+
+    def test_integral_numbers_are_integers(self):
+        path = self.write(sample())
+        path.write_text(path.read_text().replace('"attempts": 2', '"attempts": 2.0'))
+        config, _ = kit.load_config(path)
+        self.assertIs(type(config['run']['attempts']), int)
+        path.write_text(path.read_text().replace('"attempts": 2.0', '"attempts": 1.5'))
+        with self.assertRaisesRegex(kit.KitError, 'expected integer'):
+            kit.load_config(path)
 
     def test_unsupported_schema_keywords_are_refused(self):
         with self.assertRaisesRegex(kit.KitError, 'unsupported keywords: oneOf'):
@@ -247,6 +262,17 @@ class Resolve(Base):
         for name in kit.RESERVED_FLAGS:
             with self.subTest(flag=name), self.assertRaisesRegex(kit.KitError, 'dedicated fields'):
                 self.plan(sample(install={'roleFlags': {'go': {name: 'x'}}}))
+
+    def test_shared_storage_needs_a_worker(self):
+        config = sample()
+        config['cluster']['workers'] = 0
+        with self.assertRaisesRegex(kit.KitError, 'needs cluster.workers of at least 1'):
+            self.plan(config)
+        config['corpus'] = {'version': 'v1', 'roles': ['go']}
+        config['install'] = {'flags': {'shared-storage': False}}
+        self.assertNotIn('--shared-storage', self.plan(config)['cells'][0]['installer'])
+        with self.assertRaisesRegex(kit.KitError, 'java cell needs shared storage'):
+            self.plan(sample(install={'roleFlags': {'java': {'shared-storage': False}}}))
 
     def test_missing_files_are_refused_without_reading_them(self):
         (self.tmp / 'credential').unlink()
@@ -514,6 +540,14 @@ class RunSafety(Run):
         self.assertEqual(self.main(*self.args), 1)
         self.assertIn('holds another evaluation run', self.err)
 
+    def test_a_state_of_another_run_without_phases_is_refused(self):
+        out = self.tmp / 'out'
+        out.mkdir(mode=0o700)
+        kit.write_json(out / 'state.json', {'version': kit.STATE_VERSION, 'identity': 'sha256:other', 'phases': {}})
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('holds another evaluation run', self.err)
+        self.assertEqual(self.ran(), [])
+
     def test_the_output_directory_must_be_private(self):
         out = self.tmp / 'out'
         out.mkdir(mode=0o700)
@@ -536,6 +570,49 @@ class RunSafety(Run):
         log.symlink_to(victim)
         self.assertEqual(self.main(*self.args), 1)
         self.assertEqual(victim.read_text(), 'keep')
+
+    def test_a_cluster_appearing_after_the_check_is_refused_by_the_playbook(self):
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.ran()
+        # No record at the first cluster phase: the playbook must find none either.
+        self.assertTrue(self.phase_vars('go/cluster')[0]['ai_sdlc_expect_no_cluster'])
+        self.assertFalse(self.phase_vars('java/cluster')[0]['ai_sdlc_expect_no_cluster'])
+
+    def test_a_failed_install_that_created_its_cluster_is_this_runs(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/cluster', STUB_FAIL_AFTER='1')), 1)
+        self.ran()
+        record = self.state()['phases']['go/cluster']
+        self.assertEqual((record['result'], record['clusterUID']), ('failed', 'uid-1'))
+        # Recreated on the rerun without --confirm, bound to that UID.
+        self.assertEqual(self.main(*self.args), 0, self.err)
+        self.assertEqual(self.ran()[0], 'go/cluster')
+        cluster = self.phase_vars('go/cluster')[-1]
+        self.assertEqual((cluster['ai_sdlc_expected_cluster_uid'], cluster['ai_sdlc_expect_no_cluster']), ('uid-1', False))
+
+    def test_a_replaced_release_lock_is_another_run(self):
+        self.assertEqual(self.main(*self.args, environ=dict(self.environ, STUB_FAIL='go/corpus')), 1)
+        self.ran()
+        (self.tmp / 'images/images.lock.json').write_text(json.dumps({'image': {'tag': REVISION}, 'components': {}}))
+        self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('holds another evaluation run', self.err)
+
+    def test_another_kit_on_the_same_output_is_refused(self):
+        import fcntl
+        out = self.tmp / 'out'
+        out.mkdir(mode=0o700)
+        with open(out / '.eval-kit.lock', 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.main(*self.args), 1)
+        self.assertIn('another evaluation is using', self.err)
+        self.assertEqual(self.ran(), [])
+
+    def test_a_relative_ansible_playbook_path_works_from_the_playbook_directory(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.tmp)
+        args = list(self.args)
+        args[args.index('--ansible-playbook') + 1] = 'ansible-playbook'
+        self.assertEqual(self.main(*args), 0, self.err)
 
     def test_the_timeline_records_the_ansible_version(self):
         self.assertEqual(self.main(*self.args), 0, self.err)
@@ -568,6 +645,13 @@ class Venv(Base):
         calls.clear()
         kit.ensure_venv(venv, run=run, python='python3')
         self.assertEqual(len(calls), 2)
+
+    def test_a_kit_waiting_on_the_bootstrap_lock_reuses_the_finished_environment(self):
+        venv = self.tmp / 'cache/ansible'
+        # Not ready when first looked at; ready once the lock is held (another kit finished it).
+        with mock.patch.object(kit, 'venv_ready', side_effect=[False, True]):
+            self.assertEqual(kit.ensure_venv(venv, run=lambda *a, **k: self.fail('ran')), venv / 'bin/ansible-playbook')
+        self.assertTrue(Path(str(venv) + '.lock').exists())
 
     def test_bootstrap_refuses_foreign_directories_and_old_python(self):
         foreign = self.tmp / 'mine'

@@ -537,6 +537,31 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_failed('corpus.yml', 'does not record ' + self.EVAL_REPOSITORY, **self.eval_vars())
         self.assertEqual(self.eval_calls('seed'), [])
 
+    def test_corpus_refuses_to_guess_when_gh_cannot_answer(self):
+        self.eval_source()
+        self.scenario['repoViewError'] = 'HTTP 401: Bad credentials'
+        self.assert_failed('corpus.yml', 'Could not check ' + self.EVAL_REPOSITORY + ' with gh', **self.eval_vars())
+        self.assertIn('Bad credentials', self.output)
+        self.assertNotIn('no longer exists', self.output)
+        self.assertEqual(self.eval_calls('eval_repos'), [])
+
+    def test_run_keeps_an_unreadable_battery_and_runs_again(self):
+        self.eval_source()
+        self.seed_record()
+        (self.cell / 'battery.json').write_text('{"schemaVersion": 3, "iss')
+        self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(len(self.eval_calls('run_battery')), 1)
+        self.assertEqual(len(glob.glob(str(self.cell / 'battery-partial-*.json'))), 1)
+
+    def test_recreate_refuses_a_cluster_that_appeared_after_the_kit_looked(self):
+        self.assert_failed('cluster.yml', 'appeared after this evaluation run found none', **self.recreate(ai_sdlc_expect_no_cluster=True))
+        self.assert_nothing_deleted()
+        # Only an ownership record appeared (no cluster yet): refused too.
+        self.scenario['clusters'] = []
+        self.assert_failed('cluster.yml', 'appeared after this evaluation run found none', **self.recreate(ai_sdlc_expect_no_cluster=True))
+        self.assertTrue(self.shared.is_dir())
+        self.assertFalse(self.install_log.exists())
+
     def test_corpus_check_mode_creates_nothing(self):
         self.eval_source()
         self.assertEqual(self.run_playbook('corpus.yml', check=True, **self.eval_vars()), 0, self.output[-3000:])

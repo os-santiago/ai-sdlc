@@ -141,6 +141,18 @@ class Golden(unittest.TestCase):
                         path.write_bytes(data)
                     self.assertEqual(data, path.read_bytes(), '%s/%s differs from the expected file' % (name, filename))
 
+    def test_the_json_is_published_last(self):
+        # report.yml treats eval-report.json as the mark of a complete report.
+        order = []
+        real = eval_report.publish
+        with tempfile.TemporaryDirectory() as tmp, mock.patch('sys.stdout', new_callable=io.StringIO), \
+                mock.patch.object(eval_report, 'publish', side_effect=lambda path, text: (order.append(path.name), real(path, text))):
+            path = Path(tmp) / 'b.json'
+            path.write_text(json.dumps(battery(entry(attempt(1)))))
+            self.assertEqual(eval_report.main(['--battery', str(path), '--output', str(Path(tmp) / 'out')]), 0)
+            self.assertEqual(order, ['eval-report.md', 'eval-report.json'])
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / 'out').iterdir()), ['eval-report.json', 'eval-report.md'])
+
     def test_a_resumed_run_is_marked_and_counts_the_earlier_runs(self):
         # The interrupted battery failed issue 1 once; the rerun delivered it at its first attempt.
         partial = battery(progress=[attempt(1, 'failure', started='2026-12-01T00:00:00Z')], summary=False)
