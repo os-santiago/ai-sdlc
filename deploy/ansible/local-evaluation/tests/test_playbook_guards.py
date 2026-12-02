@@ -877,6 +877,15 @@ class PlaybookGuards(unittest.TestCase):
     def kubectl_stdin(self, verb):
         return [c['stdin'] for c in self.calls if c['tool'] == 'kubectl' and verb in c['argv'] and c['stdin'] is not None]
 
+    def applied_objects(self):
+        import yaml
+        objects = {}
+        for document in self.kubectl_stdin('apply'):
+            for item in yaml.safe_load_all(document):
+                if item:
+                    objects[(item['kind'], item['metadata'].get('namespace', ''), item['metadata']['name'])] = item
+        return objects
+
     def credential(self):
         return json.loads((self.state / 'production/registry-push.json').read_text())
 
@@ -933,6 +942,39 @@ class PlaybookGuards(unittest.TestCase):
         self.assertNotIn('get-data', manifests)
         self.assertNotIn('initContainers', manifests)
         self.assertEqual(len(self.scenario['builds']), 1, 'the base is built once')
+        # The rendered policies, exactly: who may reach the registry and each database.
+        objects = self.applied_objects()
+        policies = {(k[1], k[2]): v['spec'] for k, v in objects.items() if k[0] == 'NetworkPolicy'}
+        deny = {'podSelector': {}, 'policyTypes': ['Ingress', 'Egress']}
+        self.assertEqual(policies[('ai-sdlc-delivery', 'default-deny')], deny)
+        self.assertEqual(policies[('ai-sdlc-production', 'default-deny')], deny)
+        self.assertEqual(policies[('ai-sdlc-delivery', 'registry')], {
+            'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'delivery-registry'}},
+            'policyTypes': ['Ingress', 'Egress'],
+            'ingress': [{'from': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-ci'}},
+                                   'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'registry'}}},
+                                  {'ipBlock': {'cidr': '127.0.0.1/32'}}],
+                         'ports': [{'protocol': 'TCP', 'port': 5000}]}]})
+        dns = {'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}},
+                       'podSelector': {'matchLabels': {'k8s-app': 'kube-dns'}}}],
+               'ports': [{'protocol': 'UDP', 'port': 53}, {'protocol': 'TCP', 'port': 53}]}
+        for module, port, db in (('rest-villains', 8084, 'villains-db'), ('rest-heroes', 8083, 'heroes-db')):
+            self.assertEqual(policies[('ai-sdlc-production', module)], {
+                'podSelector': {'matchLabels': {'app.kubernetes.io/name': module}},
+                'policyTypes': ['Ingress', 'Egress'],
+                'ingress': [{'ports': [{'protocol': 'TCP', 'port': port}]}],
+                'egress': [{'to': [{'podSelector': {'matchLabels': {'app.kubernetes.io/name': db}}}],
+                            'ports': [{'protocol': 'TCP', 'port': 5432}]}, dns]})
+            self.assertEqual(policies[('ai-sdlc-production', db)], {
+                'podSelector': {'matchLabels': {'app.kubernetes.io/name': db}},
+                'policyTypes': ['Ingress', 'Egress'],
+                'ingress': [{'from': [{'podSelector': {'matchLabels': {'app.kubernetes.io/name': module}}}],
+                             'ports': [{'protocol': 'TCP', 'port': 5432}]}]})
+            labels = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['metadata']['labels']
+            self.assertEqual(labels['app.kubernetes.io/name'], db, 'the policy selects the database pods')
+        self.assertEqual(len(policies), 7, sorted(policies))
+        for name in ('ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd'):
+            self.assertEqual(self.scenario['secretLabels'][name], credential['revision'], name)
         self.assertEqual(json.loads((self.state / 'production/base-image.json').read_text())['digest'], self.BASE_DIGEST)
 
         # A rerun changes nothing: the credential, the base the registry still
@@ -963,6 +1005,28 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(sum('"ai-sdlc-registry-push"' in d for d in applied), 1)
         self.assertIn('ai-sdlc.io/credential-revision: "%s"' % second['revision'], '\n'.join(applied))
         self.assertEqual(self.kubectl_stdin('create'), [], 'database Secrets are kept')
+
+    def test_production_rewrites_whichever_credential_secret_lags(self):
+        # A run stopped between the two Secret writes, or Secrets from before
+        # the revision label: each Secret is rewritten until both carry the
+        # credential's revision, so pushes never stay refused.
+        values = self.production()
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        revision = self.credential()['revision']
+        deployed = {m: 'registry.ai-sdlc-delivery.svc.cluster.local:5000/%s@sha256:%s' % (m, 'f' * 64)
+                    for m in ('rest-villains', 'rest-heroes')}
+        for lagging in (['ai-sdlc-ci/ai-sdlc-registry-push'], ['ai-sdlc-delivery/registry-htpasswd'],
+                        ['ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd']):
+            self.scenario.update({'registryIP': '10.96.200.50', 'deployments': deployed})
+            for name in lagging:
+                self.scenario['secretLabels'][name] = '0123456789abcdef' if len(lagging) == 1 else ''
+            self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+            rewritten = sorted(json.loads(d)['metadata']['namespace'] + '/' + json.loads(d)['metadata']['name']
+                               for d in self.kubectl_stdin('apply') if '"kind": "Secret"' in d)
+            self.assertEqual(rewritten, sorted(lagging))
+            self.assertEqual(self.credential()['revision'], revision)
+            for name in lagging:
+                self.assertEqual(self.scenario['secretLabels'][name], revision)
 
     def test_production_refuses_check_mode(self):
         self.assertNotEqual(self.run_production(self.production(), check=True), 0)

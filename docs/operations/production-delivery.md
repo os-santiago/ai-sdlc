@@ -42,7 +42,10 @@ The push credential is generated once into
 to the kubeconfig) and never printed: every task that carries it uses
 `no_log`, and it reaches tools only on standard input. Removing the file
 rotates it on the next run (both Secrets are rewritten and the registry
-restarts). Each database password is generated into its own Secret once.
+restarts). Both credential Secrets carry the credential's revision as the
+label `ai-sdlc.io/credential-revision`, read from the API's table view (never
+the data); a Secret whose label differs is rewritten, so a run interrupted
+between the two writes cannot leave the registry and CI out of step. Each database password is generated into its own Secret once.
 
 ### Manifests
 

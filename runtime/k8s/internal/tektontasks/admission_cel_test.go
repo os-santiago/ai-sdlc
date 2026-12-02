@@ -229,6 +229,11 @@ func TestCIAdmissionPoliciesAdmitTheToolRunAndRefuseMutations(t *testing.T) {
 			}
 		},
 		"inline-spec": func(s map[string]any) { s["pipelineSpec"] = map[string]any{} },
+		// A second build-test override, whichever one Tekton would honour.
+		"duplicate-build-test": func(s map[string]any) {
+			s["taskRunSpecs"] = append(s["taskRunSpecs"].([]any), map[string]any{"pipelineTaskName": "build-test",
+				"podTemplate": map[string]any{"automountServiceAccountToken": false}})
+		},
 	} {
 		if got := create(mutate(change)); got != "deny" {
 			t.Fatal("mutated run admitted:", name, got)
@@ -365,10 +370,20 @@ func TestCIAdmissionPoliciesLimitTheImagePipelineToAdministratorsAndTheSandbox(t
 	}
 	specs := func(s map[string]any) []any { return s["taskRunSpecs"].([]any) }
 	for name, change := range map[string]func(map[string]any){
-		"no-sandbox": func(s map[string]any) { delete(specs(s)[0].(map[string]any)["podTemplate"].(map[string]any), "runtimeClassName") },
-		"runc":       func(s map[string]any) { specs(s)[0].(map[string]any)["podTemplate"].(map[string]any)["runtimeClassName"] = "runc" },
-		"no-quota":   func(s map[string]any) { delete(specs(s)[0].(map[string]any)["podTemplate"].(map[string]any), "priorityClassName") },
-		"no-specs":   func(s map[string]any) { delete(s, "taskRunSpecs") },
+		"no-sandbox": func(s map[string]any) {
+			delete(specs(s)[0].(map[string]any)["podTemplate"].(map[string]any), "runtimeClassName")
+		},
+		"runc": func(s map[string]any) {
+			specs(s)[0].(map[string]any)["podTemplate"].(map[string]any)["runtimeClassName"] = "runc"
+		},
+		"no-quota": func(s map[string]any) {
+			delete(specs(s)[0].(map[string]any)["podTemplate"].(map[string]any), "priorityClassName")
+		},
+		"no-specs": func(s map[string]any) { delete(s, "taskRunSpecs") },
+		"duplicate-build-test": func(s map[string]any) {
+			s["taskRunSpecs"] = append(specs(s), map[string]any{"pipelineTaskName": "build-test",
+				"podTemplate": map[string]any{"automountServiceAccountToken": false}})
+		},
 		// The candidate slot belongs to build-test, not to the push task.
 		"quota-on-image": func(s map[string]any) {
 			s["taskRunSpecs"] = append(specs(s), map[string]any{"pipelineTaskName": "image",
