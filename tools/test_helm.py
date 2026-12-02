@@ -1084,15 +1084,31 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertEqual(writes, [{'apiGroups': ['apps'], 'resources': ['deployments'], 'resourceNames': ['rest-villains', 'rest-heroes'], 'verbs': ['patch']}])
         self.assertEqual({res for r in production for res in r['resources']}, {'deployments', 'replicasets', 'pods'})
         self.assertEqual(roles[('ai-sdlc-ci', 'ai-sdlc-delivery-controller')]['rules'],
-                         [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get', 'watch']}])
+                         [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get']}])
         self.assertFalse([d for d in docs if d['kind'] in ('ClusterRole', 'ClusterRoleBinding') and 'delivery' in d['metadata']['name']])
         policy = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns')
         self.assertEqual(policy['spec']['matchConditions'][0]['expression'],
                          'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
         expressions = ' '.join(v['expression'] for v in policy['spec']['validations'])
         for needle in ("object.spec.pipelineRef.name == 'ai-sdlc-maven-image'", '"example/service"', '["rest-villains","rest-heroes"]',
-                       '"' + self.DELIVERY_SECTION['baseImage'] + '"'):
+                       '"' + self.DELIVERY_SECTION['baseImage'] + '"', "matches('^[0-9a-f]{40}$')", "p.name == 'registry-address'", ":5000$"):
             self.assertIn(needle, expressions)
+        self.assertEqual(policy['spec']['failurePolicy'], 'Fail')
+        # Production Deployment updates: only an image change to a manifest
+        # module of the pinned registry (the expressions are CEL-tested in
+        # internal/tektontasks/delivery_deployment_cel_test.go).
+        deployments = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
+        self.assertEqual(deployments['spec']['failurePolicy'], 'Fail')
+        self.assertEqual(deployments['spec']['matchConstraints']['resourceRules'],
+                         [{'apiGroups': ['apps'], 'apiVersions': ['*'], 'operations': ['UPDATE'], 'resources': ['deployments']}])
+        self.assertEqual(deployments['spec']['matchConditions'][0]['expression'],
+                         'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
+        rendered = ' '.join(v['expression'] for v in deployments['spec']['validations'])
+        self.assertNotIn('__REGISTRY__', rendered)
+        self.assertIn(r"matches(r'^registry\.ai-sdlc-delivery\.svc\.cluster\.local:5000/(rest-villains|rest-heroes)@sha256:[0-9a-f]{64}$')", rendered)
+        binding = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicyBinding' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
+        self.assertEqual(binding['spec']['matchResources']['namespaceSelector']['matchLabels'], {'kubernetes.io/metadata.name': 'ai-sdlc-production'})
+        self.assertEqual(binding['spec']['validationActions'], ['Deny'])
         binding = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicyBinding' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns')
         self.assertEqual(binding['spec']['validationActions'], ['Deny'])
         self.assertEqual(binding['spec']['matchResources']['namespaceSelector']['matchLabels'], {'kubernetes.io/metadata.name': 'ai-sdlc-ci'})

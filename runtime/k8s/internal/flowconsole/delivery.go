@@ -112,7 +112,7 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		var carrier *store.FlowDelivery
 		for i := range runs {
 			b := &runs[i]
-			if b.Repository == a.Repository && b.Module == a.Module && b.MergedAt.After(a.MergedAt) && b.Issue > 0 &&
+			if b.Repository == a.Repository && b.Module == a.Module && b.MergedAt.After(a.MergedAt) && b.Issue > 0 && carries(*b, byRun[b.ID]) &&
 				(carrier == nil || b.MergedAt.After(carrier.MergedAt)) {
 				carrier = b
 			}
@@ -266,7 +266,11 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 	}
 	finished := *r.FinishedAt
 	total := ms(finished.Sub(r.CreatedAt))
-	if rollbackReasons[r.Reason] {
+	// A run that started a rollback always ends it on the rollback step and
+	// the deploy verdict, whatever ended the run (a lapsed claim during the
+	// rollback too), so the bar never stays blocked by a rollback.
+	_, rolledBack := effects[store.EffectRollback]
+	if rollbackReasons[r.Reason] || rolledBack {
 		rollout := ""
 		if strings.HasPrefix(r.Cause, "rollout-") {
 			rollout = strings.TrimPrefix(r.Cause, "rollout-")
@@ -293,4 +297,17 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 		verdict(stage, kind, r.Reason, finished, total, "image", image)
 	}
 	return out
+}
+
+// refusedBeforeClaim are the reasons a run is recorded stopped without ever
+// entering the queue; such a run carries no change.
+var refusedBeforeClaim = map[string]bool{"environment-mismatch": true, "registry-mismatch": true, "no-changed-paths": true, "module-plan-too-long": true}
+
+// carries reports a run that entered the queue (and so carries the changes
+// of the older merges it superseded).
+func carries(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect) bool {
+	if r.State != store.DeliveryStopped {
+		return true
+	}
+	return !refusedBeforeClaim[r.Reason] && !(r.Reason == "module-unknown" && len(effects) == 0)
 }

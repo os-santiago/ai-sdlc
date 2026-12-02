@@ -319,7 +319,7 @@ func TestBuildOutcomes(t *testing.T) {
 	h = newHarness(t)
 	h.pipelines.createErr = errAmbiguous
 	h.pipelines.status = func(name string) map[string]any { return map[string]any{"metadata": map[string]any{"name": name}} }
-	if _, run := h.deliverVillains(t); run.State != store.DeliveryStopped || run.Reason != "uncertain" || h.journal.effects[run.ID][store.EffectPipelineRun] != nil {
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" || h.journal.effects[run.ID][store.EffectPipelineRun] != nil {
 		t.Fatal("an unowned object under the name", run, h.order())
 	}
 }
@@ -357,7 +357,9 @@ func TestPatchPreconditionFailureStopsWithoutRollback(t *testing.T) {
 		"refused":           func(h *harness) { h.cluster.patchErr = func(int) error { return ErrPrecondition } },
 		"container missing": func(h *harness) { h.cluster.deployment.Containers = h.cluster.deployment.Containers[:1] },
 		"already released":  func(h *harness) { h.cluster.deployment.Containers[1].Image = newImage },
-		"unreadable":        func(h *harness) { h.cluster.getErr = errors.New("forbidden") },
+		"absent": func(h *harness) {
+			h.cluster.getErr = apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "rest-villains")
+		},
 		"changed since observed": func(h *harness) {
 			h.cluster.patchErr = func(int) error { h.cluster.deployment.Generation++; return nil }
 		},
@@ -716,5 +718,160 @@ func TestRolloutRereadsTheDeploymentAfterListingPods(t *testing.T) {
 	}
 	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Cause != "rollout-failed" {
 		t.Fatal(run, h.order())
+	}
+}
+
+// A Deployment that cannot be read is a stop without a verdict: nothing was
+// sent, the patch is recorded not-sent.
+func TestUnreadableDeploymentStopsWithoutAnEffect(t *testing.T) {
+	h := newHarness(t)
+	h.cluster.getErr = errors.New("connection refused")
+	_, run := h.deliverVillains(t)
+	if run.State != store.DeliveryStopped || run.Reason != "deployment-unavailable" || len(h.cluster.patches) != 0 ||
+		!strings.HasSuffix(h.order(), "patch,patch=not-sent") {
+		t.Fatal(run, h.order())
+	}
+	// The same with a failing pod list for a tag reference.
+	h = newHarness(t)
+	h.cluster.deployment.Containers[1].Image = testRegistry + "/rest-villains:stable"
+	h.cluster.listErr = errors.New("connection refused")
+	if _, run := h.deliverVillains(t); run.Reason != "deployment-unavailable" {
+		t.Fatal(run, h.order())
+	}
+}
+
+// The claimed row is never trusted: its revision, repository, issue, record
+// digest and module must match the re-verified merged record and its plan.
+func TestClaimedRunIsVerifiedAgainstItsMergedRecord(t *testing.T) {
+	for name, forge := range map[string]func(*store.MergedBuildSource, *[]string){
+		"revision":   func(s *store.MergedBuildSource, _ *[]string) { s.SourceSHA = strings.Repeat("e", 40) },
+		"repository": func(s *store.MergedBuildSource, _ *[]string) { s.Repository = "evil/fork" },
+		"issue":      func(s *store.MergedBuildSource, _ *[]string) { s.IssueNumber = 52 },
+		"record":     func(s *store.MergedBuildSource, _ *[]string) { s.MergeRecordSHA256 = strings.Repeat("c", 64) },
+		"merge time": func(s *store.MergedBuildSource, _ *[]string) { s.MergedAt = s.MergedAt.Add(time.Second) },
+		"module":     func(_ *store.MergedBuildSource, p *[]string) { *p = []string{"rest-heroes/x"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			id := "merge-" + strings.Repeat("a", 64)
+			h.journal.addMerge(id, []string{"rest-villains/x"}, nil)
+			if err := h.c.enqueue(context.Background(), h.installed); err != nil {
+				t.Fatal(err)
+			}
+			// The record as read at claim time differs from the queued row.
+			source, paths := h.journal.sources[id], h.journal.paths[id]
+			forge(&source, &paths)
+			h.journal.sources[id], h.journal.paths[id] = source, paths
+			if _, err := h.c.PollOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if run := h.journal.run("rest-villains"); run.State != store.DeliveryStopped || run.Reason != "source-unverified" || len(h.pipelines.created) != 0 {
+				t.Fatal(run, h.order())
+			}
+		})
+	}
+	for name, err := range map[string]error{"unverified": store.ErrDeliveryUnverified, "paths": store.ErrDeliveryChangedPaths, "read": store.ErrDelivery} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			id := "merge-" + strings.Repeat("a", 64)
+			h.journal.addMerge(id, []string{"rest-villains/x"}, nil)
+			if e := h.c.enqueue(context.Background(), h.installed); e != nil {
+				t.Fatal(e)
+			}
+			h.journal.pathErr[id] = err
+			state, _ := h.c.PollOnce(context.Background())
+			run := h.journal.run("rest-villains")
+			if len(h.pipelines.created) != 0 || (err == store.ErrDelivery) != (state == "delivery-claim-lost" && run.State == store.DeliveryClaimed) ||
+				(err != store.ErrDelivery && run.Reason != "source-unverified") {
+				t.Fatal(state, run)
+			}
+		})
+	}
+}
+
+// Registry reads are retried within a bound; claim renewals survive a short
+// failure but not a lost claim.
+func TestBoundedRetriesOfRegistryReadsAndRenewals(t *testing.T) {
+	h := newHarness(t)
+	h.registry.failures = registryAttempts - 1
+	if _, run := h.deliverVillains(t); run.State != store.DeliverySucceeded || len(h.registry.calls) != registryAttempts {
+		t.Fatal(run, len(h.registry.calls))
+	}
+	h = newHarness(t)
+	h.registry.failures = registryAttempts
+	if _, run := h.deliverVillains(t); run.Reason != "registry-unavailable" || len(h.registry.calls) != registryAttempts {
+		t.Fatal(run, len(h.registry.calls))
+	}
+	h = newHarness(t)
+	failures := renewAttempts - 1
+	h.journal.renewErr = func() error {
+		if failures > 0 {
+			failures--
+			return store.ErrDelivery
+		}
+		return nil
+	}
+	if _, run := h.deliverVillains(t); run.State != store.DeliverySucceeded {
+		t.Fatal("a short renewal failure", run, h.order())
+	}
+	h = newHarness(t)
+	h.journal.renewErr = func() error { return store.ErrDelivery }
+	if state, _ := h.deliverVillains(t); state != "delivery-claim-lost" {
+		t.Fatal("persistent renewal failure", state)
+	}
+}
+
+// Guards whose mutants survived the audit's mutation run.
+func TestObservedDigestAndRolloutGuards(t *testing.T) {
+	// A tag whose ready pods run two digests has no identifiable previous
+	// image: refused before any patch.
+	h := newHarness(t)
+	h.cluster.deployment.Containers[1].Image = testRegistry + "/rest-villains:stable"
+	h.cluster.extraPod = &Pod{Name: "rest-villains-2", Ready: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "x@sha256:" + strings.Repeat("6", 64)}}}
+	if _, run := h.deliverVillains(t); run.Reason != "patch-precondition" || len(h.cluster.patches) != 0 {
+		t.Fatal("mixed digests", run, h.order())
+	}
+	// An answer at the observed generation is not the patch's own object.
+	h = newHarness(t)
+	h.cluster.answer = func(d Deployment) Deployment { d.Generation--; return d }
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" {
+		t.Fatal("stale answer", run, h.order())
+	}
+	// Fewer ready pods on the release than replicas: never rolled out.
+	h = newHarness(t)
+	h.cluster.deployment.Replicas, h.cluster.deployment.ReadyReplicas, h.cluster.deployment.AvailableReplicas = 2, 2, 2
+	h.cluster.rollout = func(image string) (bool, bool) { return true, false }
+	if _, run := h.deliverVillains(t); run.Cause != "rollout-timeout" {
+		t.Fatal("one pod for two replicas", run, h.order())
+	}
+	// Another writer's generation (same image) fails the rollout check.
+	h = newHarness(t)
+	h.cluster.onList = func() {
+		if h.cluster.deployment.Containers[1].Image == newImage {
+			h.cluster.deployment.Generation++
+			h.cluster.deployment.ObservedGeneration = h.cluster.deployment.Generation
+		}
+	}
+	if _, run := h.deliverVillains(t); run.Cause != "rollout-failed" {
+		t.Fatal("foreign generation", run, h.order())
+	}
+}
+
+// A refused JSON Patch test (422 Invalid) or a conflict (409) is a
+// precondition failure; any other API error is not.
+func TestPatchErrorClassification(t *testing.T) {
+	gr := schema.GroupResource{Group: "apps", Resource: "deployments"}
+	for err, want := range map[error]bool{
+		apierrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "Deployment"}, "x", nil): true,
+		apierrors.NewConflict(gr, "x", errors.New("conflict")):                              true,
+		apierrors.NewTimeoutError("x", 1):                                                   false,
+		errors.New("reset"):                                                                 false,
+	} {
+		if got := errors.Is(patchError(err), ErrPrecondition); got != want {
+			t.Error(err, got)
+		}
+	}
+	if patchError(nil) != nil {
+		t.Fatal("nil")
 	}
 }

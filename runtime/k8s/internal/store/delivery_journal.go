@@ -73,7 +73,7 @@ const (
 )
 
 // DeliveryReasons is the closed reason vocabulary of a finished run.
-var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown", "expired",
+var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown", "source-unverified", "deployment-unavailable", "expired",
 	"uncertain", "build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch", "patch-precondition",
 	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed"}
 

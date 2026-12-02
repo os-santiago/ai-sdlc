@@ -51,6 +51,7 @@ type memoryJournal struct {
 	lose     func(op string) bool
 	enqueued [][]store.DeliveryPlan
 	excluded [][]string
+	renewErr func() error
 }
 
 func newJournal() *memoryJournal {
@@ -125,6 +126,11 @@ func (m *memoryJournal) find(run *store.DeliveryRun, op string) (*store.Delivery
 func (m *memoryJournal) RenewDelivery(ctx context.Context, run *store.DeliveryRun, lease time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.renewErr != nil {
+		if err := m.renewErr(); err != nil {
+			return err
+		}
+	}
 	_, err := m.find(run, "renew")
 	return err
 }
@@ -241,13 +247,18 @@ func finishedRun(name, succeeded, commit, image string, exitCode int) map[string
 }
 
 type fakeRegistry struct {
-	facts ImageFacts
-	err   error
-	calls []string
+	facts    ImageFacts
+	err      error
+	failures int
+	calls    []string
 }
 
 func (r *fakeRegistry) Inspect(ctx context.Context, image, tag string) (ImageFacts, error) {
 	r.calls = append(r.calls, image+"|"+tag)
+	if r.failures > 0 {
+		r.failures--
+		return ImageFacts{}, ErrRegistry
+	}
 	return r.facts, r.err
 }
 
@@ -267,7 +278,11 @@ type fakeCluster struct {
 	rollout func(image string) (ready bool, failed bool)
 	getErr  error
 	// onList runs on every pod list (a concurrent writer, for example).
-	onList func()
+	onList   func()
+	listErr  error
+	extraPod *Pod
+	// answer rewrites the object a successful patch answers with.
+	answer func(Deployment) Deployment
 }
 
 func newCluster() *fakeCluster {
@@ -327,6 +342,9 @@ func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name strin
 		return Deployment{}, injected
 	}
 	d, _ := c.GetDeployment(ctx, namespace, name)
+	if c.answer != nil {
+		d = c.answer(d)
+	}
 	return d, nil
 }
 
@@ -345,8 +363,18 @@ func (c *fakeCluster) ListPods(ctx context.Context, namespace string, selector m
 	if c.onList != nil {
 		c.onList()
 	}
+	if c.listErr != nil {
+		return nil, c.listErr
+	}
+	if c.extraPod != nil {
+		return append(c.basePods(), *c.extraPod), nil
+	}
+	return c.basePods(), nil
+}
+
+func (c *fakeCluster) basePods() []Pod {
 	return []Pod{{Name: "rest-villains-1", Ready: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "docker.io/x@sha256:" + c.running, Ready: true}}},
-		{Name: "rest-villains-0", Ready: false, Terminating: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "sha256:" + strings.Repeat("9", 64)}}}}, nil
+		{Name: "rest-villains-0", Ready: false, Terminating: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "sha256:" + strings.Repeat("9", 64)}}}}
 }
 
 // observe advances the fake rollout: called from the clock on every sleep.

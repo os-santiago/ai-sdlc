@@ -14,7 +14,10 @@ var deliveryPrivileges = []string{
 	`GRANT UPDATE(state,stage,reason,cause,claim_token,claim_until,updated_at,finished_at) ON delivery_runs TO aisdlc_delivery_controller`,
 	`GRANT INSERT(run_id,kind,token,resource_name,previous_image,image) ON delivery_effects TO aisdlc_delivery_controller`,
 	`GRANT UPDATE(resource_name,resource_uid,image,record,record_sha256,outcome,diagnostic,completed_at) ON delivery_effects TO aisdlc_delivery_controller`,
-	`GRANT SELECT ON merged_records,merge_requests TO aisdlc_delivery_controller`,
+	`GRANT SELECT ON merged_records TO aisdlc_delivery_controller`,
+	// Exactly the columns readMergedRecord, UndeliveredMerges and the
+	// lineage read use.
+	`GRANT SELECT(id,publication_id,state,payload_digest,payload,receipt,gate,policy,proof,expires_at,created_at) ON merge_requests TO aisdlc_delivery_controller`,
 	`GRANT SELECT(id,candidate_id,repository,payload) ON publication_requests TO aisdlc_delivery_controller`,
 	`GRANT SELECT(request_id,delta_sha256,delta) ON execution_candidates TO aisdlc_delivery_controller`,
 	`GRANT SELECT(publication_id,republication_id) ON external_review_rounds TO aisdlc_delivery_controller`,

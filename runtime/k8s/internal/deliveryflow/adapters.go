@@ -185,10 +185,7 @@ func deploymentOf(d *appsv1.Deployment) Deployment {
 
 func (k KubeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) (Deployment, error) {
 	object, err := k.Client.Resource(deploymentsResource).Namespace(namespace).Patch(ctx, name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "ai-sdlc-delivery-controller"})
-	if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
-		return Deployment{}, ErrPrecondition
-	}
-	if err != nil {
+	if err := patchError(err); err != nil {
 		return Deployment{}, err
 	}
 	var d appsv1.Deployment
@@ -231,4 +228,13 @@ func (k KubeCluster) ListPods(ctx context.Context, namespace string, selector ma
 		}
 	}
 	return pods, nil
+}
+
+// patchError classifies a Deployment patch error: a refused test operation
+// (422 Invalid) or a conflict (409) is ErrPrecondition, nothing changed.
+func patchError(err error) error {
+	if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
+		return ErrPrecondition
+	}
+	return err
 }

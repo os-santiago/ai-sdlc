@@ -99,6 +99,15 @@ poll does three things:
 3. **Claim and deliver** at most one run, oldest first. A module never has two
    claimed runs: a partial unique index enforces it, even under ties of
    merge time. The scope is checked again at claim time.
+4. **Re-verify the source.** The claimed row is not trusted. Before anything
+   is built, the controller reads and verifies its merged record again. The
+   record must name exactly the row's merge commit, repository, issue, merge
+   time and record digest, and the module must be in the plan selected by
+   its verified changed paths. Otherwise the run stops as
+   `source-unverified`. A failed read sends nothing; the claim lapses and
+   recovery stops the run. The INSERT policy also ties each row's merge
+   commit, repository and issue to its merged record, so the database
+   credential alone cannot queue an unmerged revision.
 
 A merged record that cannot be read or verified is left out of the next
 polls for an hour, so it never holds back later merges. A failed read of the
@@ -198,7 +207,14 @@ refused.
   terminal state: `succeeded`, `failed`, `stopped` or `quarantined`;
 - every terminal state other than `succeeded` carries a closed reason, and a
   rollback also carries its cause;
-- terminal rows are immutable (row policy).
+- terminal rows are immutable (row policy);
+- a trigger (`delivery_run_transition`) enforces the lifecycle for every
+  writer:
+  - identity columns never change;
+  - queued becomes claimed or stopped;
+  - a claim keeps its token and never returns to the queue;
+  - a lapsed claim only ends (it is never renewed or re-claimed);
+  - succeeded requires a succeeded smoke check.
 
 `delivery_effects`:
 
@@ -299,9 +315,10 @@ The rules a consumer can rely on:
 - **No retries.** Nothing is `started` or `waiting` after a stop: the
   controller never retries a run.
 - **Supersede.** `stopped-safely` with `superseded` ends the older run. That
-  run's lane then also shows the newer run of the module, which carries the
-  older change: its run start and its events, without a work item. There is
-  no `carries` attribute: the newer revision decides.
+  run's lane then also shows the newest later run of the module that entered
+  the queue (never one refused before any claim), which carries the older
+  change: its run start and the events of every module in its plan, without
+  a work item. There is no `carries` attribute: the newer revision decides.
 - **Ordering.** Within a lane and module, event times strictly increase (an
   event that would share an instant is moved 1 ms later). The order never
   depends on event ids, which are stable digests of the journal facts.
@@ -323,8 +340,8 @@ The chart's `templates/delivery.yaml` renders only with `delivery.enabled`.
 - `patch` on `deployments` limited to the manifest modules' Deployment names
   (`resourceNames`).
 
-**`ai-sdlc-ci`.** A Role grants only `create/get/watch` on `pipelineruns`:
-no update, cancel, TaskRuns or Pods. Two admission policies limit what it
+**`ai-sdlc-ci`.** A Role grants only `create/get` on `pipelineruns`: no
+list, watch, update, cancel, TaskRuns or Pods. Two admission policies limit what it
 creates:
 
 - the catalog policy `ai-sdlc-ci-pipelineruns` admits `ai-sdlc-maven-image`
@@ -334,7 +351,30 @@ creates:
   - the pipeline `ai-sdlc-maven-image`;
   - the policy repository;
   - a manifest module;
-  - the manifest base image.
+  - the manifest base image;
+  - a full 40-hex revision;
+  - the pinned registry's address (the chart value, or an IPv4 address on
+    the pinned registry's port).
+
+**Production Deployment updates.** RBAC `patch` alone would allow any
+pod-template change of the named Deployments. The chart's
+`ai-sdlc-delivery-controller-deployments` policy (failure policy `Fail`,
+bound to the production namespace, matched to this service account)
+therefore admits an UPDATE only when:
+
+- the Deployment metadata, spec, pod template metadata and pod spec are
+  unchanged, apart from containers' images;
+- every container keeps its name and fields (at most four containers);
+- a changed image is a manifest module of the pinned registry, pinned by
+  digest.
+
+The expressions live in `files/delivery-deployment-validations.yaml`. They
+are generated and CEL-tested in
+`internal/tektontasks/delivery_deployment_cel_test.go`, and were checked on a
+disposable kind cluster: an image change and the rollback are admitted, and
+a tag, another module, a command, replicas, hostNetwork or a label are
+denied. Pod spec fields added by a later Kubernetes release are not
+compared until the list is extended.
 
 **NetworkPolicy.** No ingress. Egress to:
 
@@ -357,6 +397,13 @@ push credential stays mounted only in the `oci-image-append` push step.
   cluster is a separate validation step.
 - **The release record is unsigned.**
 - One delivery at a time (one replica).
+- Managed Deployments must not use a HorizontalPodAutoscaler or any other
+  writer of their spec: a scaling change bumps the generation, and the
+  rollout check reports `rollout-failed` (then rolls back or quarantines).
+- A rollback restores the previous image by digest under its original
+  repository. The Deployment policy admits only manifest modules of the
+  pinned registry, so a bootstrap image from elsewhere cannot be restored:
+  the rollback is refused and the run is quarantined.
 - The runtime namespace must be `ai-sdlc-runtime`: the CI admission rule and
   the registry ingress admit the controller there, and the chart refuses
   another.

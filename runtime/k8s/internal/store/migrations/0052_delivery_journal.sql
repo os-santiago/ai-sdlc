@@ -31,7 +31,7 @@ CREATE TABLE delivery_runs (
     state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'claimed', 'succeeded', 'failed', 'stopped', 'quarantined')),
     stage text NOT NULL DEFAULT 'build' CHECK (stage IN ('build', 'release', 'deploy', 'production-verify')),
     reason text NOT NULL DEFAULT '' CHECK (reason IN ('', 'superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths',
-        'module-plan-too-long', 'module-unknown', 'expired', 'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
+        'module-plan-too-long', 'module-unknown', 'source-unverified', 'deployment-unavailable', 'expired', 'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
         'revision-mismatch', 'patch-precondition', 'patch-failed', 'rolled-back', 'rollback-uncertain', 'recovery-failed')),
     -- What a rollback answered: the rollout or smoke failure it undid.
     cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'rollout-timeout', 'rollout-failed', 'smoke-failed')),
@@ -80,16 +80,58 @@ ALTER TABLE delivery_runs FORCE ROW LEVEL SECURITY;
 ALTER TABLE delivery_effects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE delivery_effects FORCE ROW LEVEL SECURITY;
 CREATE POLICY delivery_run_reader ON delivery_runs FOR SELECT USING (current_user = 'aisdlc_delivery_controller');
--- A run names a verified merged record and copies its merge time; it starts
--- queued, or already stopped (superseded, or refused before any effect).
+-- A run names a merged record and copies its merge time, its repository and
+-- issue (the signed merge command) and its merge commit (the recorded merge
+-- effect); it starts queued, or already stopped (superseded, or refused
+-- before any effect). The controller also re-verifies the whole record, and
+-- that the module is in its verified plan, before it builds anything.
 CREATE POLICY delivery_run_writer ON delivery_runs FOR INSERT
     WITH CHECK (current_user = 'aisdlc_delivery_controller' AND claim_token IS NULL
         AND (state = 'queued' OR (state = 'stopped' AND reason IN ('superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths', 'module-plan-too-long', 'module-unknown')))
-        AND EXISTS (SELECT 1 FROM merged_records f WHERE f.merge_id = delivery_runs.merge_id AND f.merged_at = delivery_runs.merged_at));
+        AND EXISTS (SELECT 1 FROM merged_records f WHERE f.merge_id = delivery_runs.merge_id AND f.merged_at = delivery_runs.merged_at
+            AND convert_from(f.payload, 'UTF8')::jsonb ->> 'repository' = delivery_runs.repository
+            AND convert_from(f.payload, 'UTF8')::jsonb ->> 'issueNumber' = delivery_runs.issue_number::text
+            AND convert_from(f.effect, 'UTF8')::jsonb -> 'Receipt' ->> 'commitSHA' = delivery_runs.source_sha));
 -- Only open runs change; a finished run is history.
 CREATE POLICY delivery_run_progress ON delivery_runs FOR UPDATE
     USING (current_user = 'aisdlc_delivery_controller' AND state IN ('queued', 'claimed'))
     WITH CHECK (current_user = 'aisdlc_delivery_controller');
+-- The run lifecycle, enforced for every writer: queued becomes claimed (a
+-- fresh token) or stopped; a claim keeps its token while it is live and ends
+-- in a terminal state; a lapsed claim is never renewed or re-claimed, only
+-- ended as stopped or quarantined; claimed never returns to queued; and
+-- succeeded needs a succeeded smoke check. Identity columns never change.
+CREATE FUNCTION delivery_run_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.id <> OLD.id OR NEW.merge_id <> OLD.merge_id OR NEW.module <> OLD.module OR NEW.repository <> OLD.repository
+        OR NEW.issue_number <> OLD.issue_number OR NEW.source_sha <> OLD.source_sha OR NEW.merge_record_sha256 <> OLD.merge_record_sha256
+        OR NEW.merged_at <> OLD.merged_at OR NEW.created_at <> OLD.created_at THEN
+        RAISE EXCEPTION 'delivery run identity is immutable';
+    END IF;
+    IF OLD.state NOT IN ('queued', 'claimed') THEN
+        RAISE EXCEPTION 'a finished delivery run is immutable';
+    END IF;
+    IF OLD.state = 'queued' AND NEW.state NOT IN ('queued', 'claimed', 'stopped') THEN
+        RAISE EXCEPTION 'a queued delivery run is claimed or stopped';
+    END IF;
+    IF OLD.state = 'claimed' THEN
+        IF NEW.state = 'queued' THEN
+            RAISE EXCEPTION 'a claimed delivery run never returns to the queue';
+        END IF;
+        IF NEW.claim_token IS DISTINCT FROM OLD.claim_token THEN
+            RAISE EXCEPTION 'a delivery claim keeps its token';
+        END IF;
+        IF OLD.claim_until <= clock_timestamp() AND NEW.state NOT IN ('stopped', 'quarantined') THEN
+            RAISE EXCEPTION 'a lapsed delivery claim only ends';
+        END IF;
+    END IF;
+    IF NEW.state = 'succeeded' AND NOT EXISTS (SELECT 1 FROM delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'smoke' AND e.outcome = 'succeeded') THEN
+        RAISE EXCEPTION 'a delivery run succeeds only after its smoke checks';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER delivery_run_transition BEFORE UPDATE ON delivery_runs FOR EACH ROW EXECUTE FUNCTION delivery_run_transition();
+REVOKE ALL ON FUNCTION delivery_run_transition() FROM PUBLIC;
 CREATE POLICY delivery_effect_reader ON delivery_effects FOR SELECT USING (current_user = 'aisdlc_delivery_controller');
 -- An effect is recorded, and completed, only under its run's live claim.
 CREATE POLICY delivery_effect_intent ON delivery_effects FOR INSERT

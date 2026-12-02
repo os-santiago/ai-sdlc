@@ -95,7 +95,8 @@ func (d deliveryFixture) fakeMerge(t *testing.T, mergeID string, mergedAt time.T
 		t.Fatal(err)
 	}
 	source := d.source
-	source.MergeID, source.MergedAt, source.SourceSHA = mergeID, mergedAt.UTC(), strings.Repeat("e", 40)
+	// The copied record keeps its merge effect, so its merge commit too.
+	source.MergeID, source.MergedAt = mergeID, mergedAt.UTC()
 	return source
 }
 
@@ -566,5 +567,109 @@ func TestDeliveryOneClaimPerModuleUnderTies(t *testing.T) {
 	var claimed int
 	if err := d.f.Admin.Pool.QueryRow(`SELECT count(*) FROM delivery_runs WHERE module='rest-villains' AND state='claimed'`).Scan(&claimed); err != nil || claimed != 1 {
 		t.Fatal(claimed, err)
+	}
+}
+
+// A row the delivery role inserts must copy its merged record: the merge
+// commit, repository and issue of the signed record, not a forged revision
+// (for example an unmerged fork SHA).
+func TestDeliveryRunsCannotBeForged(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	insert := func(repository string, issue int, sha string) error {
+		_, err := d.delivery.Pool.ExecContext(ctx, `INSERT INTO delivery_runs(id,merge_id,module,repository,issue_number,source_sha,merge_record_sha256,merged_at)
+ VALUES('delivery-'||repeat('7',64),$1,'rest-villains',$2,$3,$4,repeat('b',64),$5)`, d.mergeID, repository, issue, sha, d.source.MergedAt)
+		return err
+	}
+	for name, err := range map[string]error{
+		"fork revision": insert(d.source.Repository, d.source.IssueNumber, strings.Repeat("e", 40)),
+		"repository":    insert("evil/fork", d.source.IssueNumber, d.source.SourceSHA),
+		"issue":         insert(d.source.Repository, d.source.IssueNumber+1, d.source.SourceSHA),
+	} {
+		if err == nil {
+			t.Fatal("a forged run was admitted", name)
+		}
+	}
+	if err := insert(d.source.Repository, d.source.IssueNumber, d.source.SourceSHA); err != nil {
+		t.Fatal("the record's own revision was refused", err)
+	}
+}
+
+// The run lifecycle holds in the database whatever the writer does.
+func TestDeliveryRunLifecycleIsEnforcedByTheDatabase(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}, {Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	queued := store.DeliveryRunID(d.mergeID, "rest-heroes")
+	run, _, err := d.delivery.ClaimDelivery(ctx, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Module == "rest-heroes" {
+		queued = store.DeliveryRunID(d.mergeID, "rest-villains")
+	}
+	exec := func(query string, args ...any) error {
+		_, err := d.delivery.Pool.ExecContext(ctx, query, args...)
+		return err
+	}
+	for name, err := range map[string]error{
+		"claimed to queued":                  exec(`UPDATE delivery_runs SET state='queued',claim_token=NULL,claim_until=NULL WHERE id=$1`, run.ID),
+		"token change":                       exec(`UPDATE delivery_runs SET claim_token=gen_random_uuid() WHERE id=$1`, run.ID),
+		"queued to succeeded":                exec(`UPDATE delivery_runs SET state='succeeded',stage='production-verify',claim_token=gen_random_uuid(),claim_until=clock_timestamp(),finished_at=clock_timestamp() WHERE id=$1`, queued),
+		"claimed to succeeded without smoke": exec(`UPDATE delivery_runs SET state='succeeded',stage='production-verify',finished_at=clock_timestamp() WHERE id=$1`, run.ID),
+		"identity":                           exec(`UPDATE delivery_runs SET source_sha=repeat('e',40) WHERE id=$1`, run.ID),
+	} {
+		if err == nil {
+			t.Fatal("a forbidden transition was admitted", name)
+		}
+	}
+	// The trigger holds for every writer, the bootstrap owner too (the role
+	// has no UPDATE grant on identity columns anyway).
+	if _, err := d.f.Admin.Pool.ExecContext(ctx, `UPDATE delivery_runs SET source_sha=repeat('e',40) WHERE id=$1`, run.ID); err == nil {
+		t.Fatal("an identity change was admitted for the owner")
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if err := exec(`UPDATE delivery_runs SET claim_until=clock_timestamp()+interval '1 minute' WHERE id=$1`, run.ID); err == nil {
+		t.Fatal("a lapsed claim was renewed")
+	}
+	if err := exec(`UPDATE delivery_runs SET stage='deploy' WHERE id=$1`, run.ID); err == nil {
+		t.Fatal("a lapsed claim progressed")
+	}
+	if n, err := d.delivery.RecoverDeliveries(ctx); err != nil || n != 1 {
+		t.Fatal("recovery of the lapsed claim", n, err)
+	}
+}
+
+// Claims follow merge order, and a newer run that was claimed and then
+// stopped (for example module-unknown) still supersedes an older merge.
+func TestDeliveryClaimOrderAndClaimedStopsSupersede(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	newer := d.fakeMerge(t, "merge-"+strings.Repeat("1", 64), d.source.MergedAt.Add(time.Minute))
+	if err := d.delivery.EnqueueDelivery(ctx, newer, []store.DeliveryPlan{{Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	first, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil || !ok || first.MergeID != d.mergeID {
+		t.Fatal("the older merge is claimed first", first.MergeID, ok, err)
+	}
+	second, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil || !ok || second.MergeID != newer.MergeID {
+		t.Fatal(second.MergeID, ok, err)
+	}
+	if err := d.delivery.FinishDelivery(ctx, &second, store.DeliveryStopped, "module-unknown", ""); err != nil {
+		t.Fatal(err)
+	}
+	older := d.fakeMerge(t, "merge-"+strings.Repeat("0", 64), d.source.MergedAt.Add(30*time.Second))
+	if err := d.delivery.EnqueueDelivery(ctx, older, []store.DeliveryPlan{{Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := d.delivery.ReadDeliveryRun(ctx, store.DeliveryRunID(older.MergeID, "rest-heroes")); err != nil || s.State != store.DeliveryStopped || s.Reason != "superseded" {
+		t.Fatal("an older merge after a claimed newer run", s, err)
 	}
 }

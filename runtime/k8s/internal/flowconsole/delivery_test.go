@@ -404,3 +404,42 @@ func TestSupersededLanesShowTheNewestCarrier(t *testing.T) {
 		}
 	}
 }
+
+// A claim that lapses during a smoke-triggered rollback (recovery
+// quarantines it as uncertain) still ends the rollback on the bar: stopped
+// at deployed, never blocked by a rollback forever.
+func TestLapsedRollbackEndsOnTheBar(t *testing.T) {
+	f := outerFlowOf(t, 65, func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+		run, effects := deliveryRun(base, 0, "rest-villains", villainsSHA, villainsImg, store.DeliveryQuarantined, store.StageProductionVerify, "uncertain", "",
+			store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, "smoke:smoke-failed", store.EffectRollback)
+		// The rollback intent never completed.
+		effects[len(effects)-1].CompletedAt, effects[len(effects)-1].Outcome = nil, ""
+		lane(&run)
+		return []store.FlowDelivery{run}, effects
+	})
+	if f.Progress.StoppedAt != MilestoneDeployed || f.Progress.Cause != "uncertain" || f.Progress.Module != "rest-villains" || bar(f) != "rrrrrrrrrfp" &&
+		bar(f) != "rrrrrrrrrsp" {
+		t.Fatal(bar(f), f.Progress)
+	}
+}
+
+// A newer merge refused before any claim never carries an older run's
+// change: the superseded lane shows the run that entered the queue.
+func TestCarrierIsARunThatEnteredTheQueue(t *testing.T) {
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	revA, revB, revC := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	a, _ := deliveryRun(base, 81, "rest-villains", revA, "", store.DeliveryStopped, store.StageBuild, "superseded", "")
+	b, effects := deliveryRun(base.Add(time.Minute), 82, "rest-villains", revB, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "",
+		store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke)
+	c, _ := deliveryRun(base.Add(2*time.Minute), 83, "rest-villains", revC, "", store.DeliveryStopped, store.StageBuild, "no-changed-paths", "")
+	events := Derive(store.FlowJournal{ObservedAt: base.Add(time.Hour), Deliveries: []store.FlowDelivery{a, b, c}, DeliveryEffects: effects}, DeriveOptions{})
+	revisions := map[string]bool{}
+	for _, e := range events {
+		if e.Issue == 81 {
+			revisions[e.Attributes["revision"]] = true
+		}
+	}
+	if !revisions[revB[:12]] || revisions[revC[:12]] {
+		t.Fatal(revisions)
+	}
+}

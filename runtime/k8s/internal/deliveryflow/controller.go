@@ -17,6 +17,13 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
+// registryAttempts bounds the reads of a released image's facts.
+const registryAttempts = 3
+
+// renewAttempts bounds the renewals of a claim before it counts as lost, so
+// a short database blip around a patch does not quarantine the run.
+const renewAttempts = 3
+
 // ErrDeliveryFlow is the controller's single sanitized error.
 var ErrDeliveryFlow = errors.New("delivery reconciliation stopped safely")
 
@@ -240,10 +247,18 @@ func Plan(d project.Delivery, changed []string, guard string, noPaths bool) []st
 var errClaimLost = errors.New("delivery claim lost")
 
 func (c *Controller) renew(ctx context.Context, run *store.DeliveryRun) error {
-	if err := c.Journal.RenewDelivery(ctx, run, c.settings().Lease); err != nil {
-		return errClaimLost
+	for attempt := 0; attempt < renewAttempts; attempt++ {
+		err := c.Journal.RenewDelivery(ctx, run, c.settings().Lease)
+		if err == nil {
+			return nil
+		}
+		// A claim another writer ended, or whose lease lapsed, is lost for
+		// good; only a failed write is tried again.
+		if errors.Is(err, store.ErrDeliveryClaimLost) || c.sleep(ctx, time.Second) != nil {
+			return errClaimLost
+		}
 	}
-	return nil
+	return errClaimLost
 }
 
 // finish ends the run and returns its state name.
@@ -282,6 +297,18 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 	if !ok {
 		return c.finish(ctx, run, store.DeliveryStopped, "module-unknown", "")
 	}
+	// The row is not trusted: the merged record is verified again (signed
+	// authority, digests) and must name exactly this revision, repository,
+	// issue and record digest, and the module must be in the plan its
+	// verified changed paths select.
+	switch reason, err := c.verifySource(ctx, inst, run); {
+	case err != nil:
+		// A failed read: nothing was sent; the claim lapses and recovery
+		// stops the run (expired).
+		return "claim-lost", ErrDeliveryFlow
+	case reason != "":
+		return c.finish(ctx, run, store.DeliveryStopped, reason, "")
+	}
 	image, state, err := c.build(ctx, inst, module, run)
 	if image == "" {
 		return state, err
@@ -290,6 +317,28 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 		return state, err
 	}
 	return c.deploy(ctx, inst, module, run, image)
+}
+
+// verifySource re-verifies the claimed run against its merged record. It
+// returns a stop reason, or an error for a failed read.
+func (c *Controller) verifySource(ctx context.Context, inst Installed, run *store.DeliveryRun) (string, error) {
+	source, paths, err := c.Journal.ReadDeliverySource(ctx, run.MergeID)
+	switch {
+	case errors.Is(err, store.ErrDeliveryUnverified), errors.Is(err, store.ErrDeliveryChangedPaths):
+		return "source-unverified", nil
+	case err != nil:
+		return "", err
+	}
+	if source.MergeID != run.MergeID || source.SourceSHA != run.SourceSHA || source.Repository != run.Repository || source.IssueNumber != run.IssueNumber ||
+		source.MergeRecordSHA256 != run.MergeRecordSHA256 || !source.MergedAt.Equal(run.MergedAt) {
+		return "source-unverified", nil
+	}
+	for _, plan := range Plan(inst.Delivery, paths, "", false) {
+		if plan.Module == run.Module && plan.Reason == "" {
+			return "", nil
+		}
+	}
+	return "source-unverified", nil
 }
 
 // build runs the image pipeline and returns the image pinned by digest, or
@@ -334,8 +383,9 @@ func (c *Controller) build(ctx context.Context, inst Installed, module project.D
 		case apierrors.IsNotFound(getErr):
 			// Confirmed absent: the create did not happen.
 		default:
-			// Unknown: the intent stays open; stop without a verdict.
-			state, err := c.finish(ctx, run, store.DeliveryStopped, "uncertain", "")
+			// Unknown: a PipelineRun may exist; the intent stays open and
+			// the run is quarantined for a person.
+			state, err := c.finish(ctx, run, store.DeliveryQuarantined, "uncertain", "")
 			return "", state, err
 		}
 	}
@@ -433,9 +483,21 @@ func (c *Controller) release(ctx context.Context, inst Installed, module project
 		}
 		return c.finish(ctx, run, store.DeliveryFailed, diagnostic, "")
 	}
-	call, cancel := bounded(ctx)
-	facts, err := c.Registry.Inspect(call, image, run.SourceSHA)
-	cancel()
+	// A registry read is retried within a bound before it counts as
+	// unavailable.
+	var facts ImageFacts
+	var err error
+	for attempt := 0; attempt < registryAttempts; attempt++ {
+		if attempt > 0 && (c.sleep(ctx, c.settings().Poll) != nil || c.renew(ctx, run) != nil) {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		call, cancel := bounded(ctx)
+		facts, err = c.Registry.Inspect(call, image, run.SourceSHA)
+		cancel()
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return stop("registry-unavailable")
 	}
@@ -480,6 +542,9 @@ func (c *Controller) observe(ctx context.Context, namespace string, module proje
 	call, cancel := bounded(ctx)
 	d, err := c.Cluster.GetDeployment(call, namespace, module.Deployment)
 	cancel()
+	if apierrors.IsNotFound(err) {
+		return observed{}, ErrPrecondition
+	}
 	if err != nil {
 		return observed{}, err
 	}
@@ -494,7 +559,7 @@ func (c *Controller) observe(ctx context.Context, namespace string, module proje
 		pods, err := c.Cluster.ListPods(call, namespace, d.Selector)
 		cancel()
 		if err != nil {
-			return observed{}, ErrPrecondition
+			return observed{}, err
 		}
 		for _, pod := range pods {
 			for _, status := range pod.Containers {
@@ -680,8 +745,15 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 		}
 		return c.finish(ctx, run, store.DeliveryFailed, "patch-precondition", "")
 	}
-	if err != nil {
+	if errors.Is(err, ErrPrecondition) {
 		return refuse()
+	}
+	if err != nil {
+		// The Deployment could not be read: nothing was sent.
+		if c.complete(ctx, run, store.EffectPatch, store.DeliveryOutcome{Outcome: store.OutcomeNotSent}) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryStopped, "deployment-unavailable", "")
 	}
 	// Renew right before and after the patch, so the claim covers the
 	// whole window in which the effect may be sent (a claim that lapses
