@@ -533,3 +533,26 @@ func TestGenerationToolchainBoundsTheRelocatedLength(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The evaluation kit's per-run manifest templates (tools/evaluation/eval_repos.py)
+// must parse once their two placeholders are filled, as the kit fills them.
+func TestEvaluationManifestTemplatesParse(t *testing.T) {
+	for _, role := range []string{"go", "python", "java"} {
+		raw, err := os.ReadFile("../../../../tools/evaluation/corpus/v1/manifests/" + role + ".project.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		filled := strings.Replace(string(raw), `"${REPOSITORY}"`, `"os-santiago/ai-sdlc-eval-`+role+`-r1"`, 1)
+		filled = strings.Replace(filled, `"${RULESET_ID}"`, "1", 1)
+		if strings.Contains(filled, "${") {
+			t.Fatal(role, "template holds another placeholder")
+		}
+		m, err := ParseManifest([]byte(filled))
+		if err != nil {
+			t.Fatal(role, err)
+		}
+		if m.Repository != "os-santiago/ai-sdlc-eval-"+role+"-r1" || (role == "java") != (m.Tekton != nil) {
+			t.Fatalf("%s: unexpected template %+v", role, m)
+		}
+	}
+}
