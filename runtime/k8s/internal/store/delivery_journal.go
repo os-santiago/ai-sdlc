@@ -36,6 +36,9 @@ var (
 	// ErrDeliveryEffectRecorded refuses a second intent of the same effect
 	// kind for a run: every effect, and so the rollback, happens at most once.
 	ErrDeliveryEffectRecorded = errors.New("delivery effect already recorded")
+	// ErrDeliveryUnverified reports a merged record that was read and does
+	// not verify (archived authority, digests); a failed read is ErrDelivery.
+	ErrDeliveryUnverified = errors.New("merged record does not verify")
 	// ErrDeliveryChangedPaths reports a merge whose changed paths cannot be
 	// read and verified from its publication lineage. The controller stops
 	// such a delivery; it never treats an unknown change as "every module".
@@ -118,7 +121,8 @@ func DeliveryRunID(mergeID, module string) string {
 }
 
 // deliveryTx runs fn in a transaction as the delivery controller role.
-func (db *DB) deliveryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+// fn receives the bounded context and must use it for every statement.
+func (db *DB) deliveryTx(ctx context.Context, fn func(ctx context.Context, tx *sql.Tx) error) error {
 	if db == nil || db.Pool == nil {
 		return ErrDelivery
 	}
@@ -128,7 +132,7 @@ func (db *DB) deliveryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		if AssertDeliveryController(ctx, tx) != nil {
 			return ErrDelivery
 		}
-		return fn(tx)
+		return fn(ctx, tx)
 	})
 }
 
@@ -138,7 +142,7 @@ func sanitize(err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, ErrDeliveryClaimLost), errors.Is(err, ErrDeliveryEffectRecorded), errors.Is(err, ErrDeliveryChangedPaths):
+	case errors.Is(err, ErrDeliveryClaimLost), errors.Is(err, ErrDeliveryEffectRecorded), errors.Is(err, ErrDeliveryChangedPaths), errors.Is(err, ErrDeliveryUnverified):
 		return err
 	default:
 		return ErrDelivery
@@ -163,7 +167,7 @@ func (db *DB) UndeliveredMerges(ctx context.Context, repository string, since ti
 		exclude = []string{}
 	}
 	var ids []string
-	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT f.merge_id FROM merged_records f JOIN merge_requests m ON m.id=f.merge_id
  JOIN publication_requests p ON p.id=m.publication_id
  WHERE p.repository=$1 AND f.merged_at>=$2 AND NOT EXISTS(SELECT 1 FROM delivery_runs d WHERE d.merge_id=f.merge_id)
@@ -198,19 +202,25 @@ func (db *DB) UndeliveredMerges(ctx context.Context, repository string, since ti
 func (db *DB) ReadDeliverySource(ctx context.Context, mergeID string) (MergedBuildSource, []string, error) {
 	var source MergedBuildSource
 	var paths []string
-	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		r, err := readMergedRecord(ctx, tx, mergeID, DeliveryControllerComponent)
-		if err != nil {
+		if errors.Is(err, ErrObservationUnavailable) {
 			return ErrDelivery
 		}
+		if err != nil {
+			return ErrDeliveryUnverified
+		}
 		if source, err = mergedBuildSource(r); err != nil {
-			return ErrDelivery
+			return ErrDeliveryUnverified
 		}
 		paths, err = deliveryChangedPaths(ctx, tx, mergeID, source)
 		return err
 	})
 	if errors.Is(err, ErrDeliveryChangedPaths) {
 		return source, nil, ErrDeliveryChangedPaths
+	}
+	if errors.Is(err, ErrDeliveryUnverified) {
+		return MergedBuildSource{}, nil, ErrDeliveryUnverified
 	}
 	if err != nil {
 		return MergedBuildSource{}, nil, ErrDelivery
@@ -302,7 +312,7 @@ func (db *DB) EnqueueDelivery(ctx context.Context, source MergedBuildSource, pla
 		}
 		modules[plan.Module] = true
 	}
-	return sanitize(db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	return sanitize(db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(73421052)`); err != nil {
 			return err
 		}
@@ -314,7 +324,10 @@ func (db *DB) EnqueueDelivery(ctx context.Context, source MergedBuildSource, pla
 			state, reason := DeliveryQueued, plan.Reason
 			if reason == "" {
 				var newer bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_runs WHERE repository=$1 AND module=$2 AND merged_at>$3)`,
+				// Only a newer run that entered the queue replaces this one;
+				// a newer merge refused before any claim never does.
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_runs WHERE repository=$1 AND module=$2 AND merged_at>$3
+ AND (state<>'stopped' OR claim_token IS NOT NULL OR reason='superseded'))`,
 					source.Repository, plan.Module, source.MergedAt).Scan(&newer); err != nil {
 					return err
 				}
@@ -366,7 +379,7 @@ func (db *DB) ClaimDelivery(ctx context.Context, lease time.Duration) (DeliveryR
 	}
 	var run DeliveryRun
 	found := false
-	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Another claimer may win the module's single claim (the partial
 		// unique index of 0052): that is contention, not an error.
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT claim`); err != nil {
@@ -422,7 +435,7 @@ func (db *DB) RenewDelivery(ctx context.Context, run *DeliveryRun, lease time.Du
 	if !validLease(lease) {
 		return ErrDelivery
 	}
-	return sanitize(db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	return sanitize(db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := live(ctx, tx, run); err != nil {
 			return err
 		}
@@ -436,7 +449,7 @@ func (db *DB) AdvanceDelivery(ctx context.Context, run *DeliveryRun, stage strin
 	if !slices.Contains(deliveryStages, stage) {
 		return ErrDelivery
 	}
-	return sanitize(db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	return sanitize(db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := live(ctx, tx, run); err != nil {
 			return err
 		}
@@ -463,7 +476,7 @@ func (db *DB) BeginDeliveryEffect(ctx context.Context, run *DeliveryRun, kind st
 		(intent.Image != "" && !deliveryImage.MatchString(intent.Image)) || len(intent.PreviousImage) > 512 {
 		return ErrDelivery
 	}
-	return sanitize(db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	return sanitize(db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := live(ctx, tx, run); err != nil {
 			return err
 		}
@@ -508,7 +521,7 @@ func (db *DB) CompleteDeliveryEffect(ctx context.Context, run *DeliveryRun, kind
 	if len(o.Record) > 0 {
 		record, digest = o.Record, authority.Digest(o.Record)
 	}
-	return sanitize(db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	return sanitize(db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := live(ctx, tx, run); err != nil {
 			return err
 		}
@@ -534,7 +547,7 @@ func (db *DB) FinishDelivery(ctx context.Context, run *DeliveryRun, state, reaso
 		(reason != "" && !slices.Contains(DeliveryReasons, reason)) || rollback != (cause != "") || (cause != "" && !slices.Contains(DeliveryCauses, cause)) {
 		return ErrDelivery
 	}
-	return sanitize(db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	return sanitize(db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := live(ctx, tx, run); err != nil {
 			return err
 		}
@@ -556,7 +569,7 @@ func (db *DB) FinishDelivery(ctx context.Context, run *DeliveryRun, state, reaso
 // uncertain; any other is stopped as expired. It returns how many it ended.
 func (db *DB) RecoverDeliveries(ctx context.Context) (int, error) {
 	n := 0
-	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Lock the lapsed runs first. An effect intent written under the
 		// claim holds the same row lock, so it has committed before this
 		// returns, and the effect read below (a later statement, a new
@@ -616,7 +629,7 @@ func (db *DB) ReadDeliveryEffects(ctx context.Context, runID string) ([]Delivery
 		return nil, ErrDelivery
 	}
 	var out []DeliveryEffect
-	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT kind,COALESCE(resource_name,''),COALESCE(resource_uid::text,''),COALESCE(image,''),COALESCE(previous_image,''),
  outcome,diagnostic,record,created_at,completed_at FROM delivery_effects WHERE run_id=$1 ORDER BY created_at,kind`, runID)
 		if err != nil {
@@ -651,7 +664,7 @@ func (db *DB) ReadDeliveryRun(ctx context.Context, runID string) (DeliveryRunSta
 		return DeliveryRunState{}, ErrDelivery
 	}
 	var s DeliveryRunState
-	err := db.deliveryTx(ctx, func(tx *sql.Tx) error {
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `SELECT state,stage,reason,cause FROM delivery_runs WHERE id=$1`, runID).Scan(&s.State, &s.Stage, &s.Reason, &s.Cause)
 	})
 	if err != nil {

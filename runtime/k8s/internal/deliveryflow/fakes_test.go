@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -205,6 +206,7 @@ func (m *memoryJournal) run(module string) *store.DeliveryRun {
 type fakePipelines struct {
 	created   []map[string]any
 	createErr error
+	getErr    error
 	// status is the finished run's object (nil keeps it running).
 	status func(name string) map[string]any
 }
@@ -218,6 +220,9 @@ func (p *fakePipelines) Create(ctx context.Context, object map[string]any) (stri
 }
 
 func (p *fakePipelines) Get(ctx context.Context, name string) (map[string]any, error) {
+	if p.getErr != nil {
+		return nil, p.getErr
+	}
 	if p.status == nil {
 		return map[string]any{"metadata": map[string]any{"name": name, "uid": runUID}}, nil
 	}
@@ -261,6 +266,8 @@ type fakeCluster struct {
 	// run it yet; failed makes the Deployment report a progress deadline.
 	rollout func(image string) (ready bool, failed bool)
 	getErr  error
+	// onList runs on every pod list (a concurrent writer, for example).
+	onList func()
 }
 
 func newCluster() *fakeCluster {
@@ -278,7 +285,7 @@ func (c *fakeCluster) GetDeployment(ctx context.Context, namespace, name string)
 	return d, nil
 }
 
-func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) error {
+func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) (Deployment, error) {
 	n := len(c.patches)
 	c.patches = append(c.patches, patch)
 	// A scripted fault (and its side effects, such as a concurrent writer)
@@ -288,7 +295,7 @@ func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name strin
 		injected = c.patchErr(n)
 	}
 	if errors.Is(injected, ErrPrecondition) {
-		return injected
+		return Deployment{}, injected
 	}
 	var tests []map[string]any
 	_ = json.Unmarshal(patch, &tests)
@@ -304,19 +311,23 @@ func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name strin
 		case path == "/metadata/generation":
 			actual = float64(c.deployment.Generation)
 		case strings.HasSuffix(path, "/name"):
-			actual = c.deployment.Containers[int(path[len("/spec/template/spec/containers/")]-'0')].Name
+			actual = c.deployment.Containers[containerIndex(path)].Name
 		case strings.HasSuffix(path, "/image"):
-			actual = c.deployment.Containers[int(path[len("/spec/template/spec/containers/")]-'0')].Image
+			actual = c.deployment.Containers[containerIndex(path)].Image
 		}
 		if actual != op["value"] {
-			return ErrPrecondition
+			return Deployment{}, ErrPrecondition
 		}
 	}
 	if c.apply != nil && !c.apply(n) {
-		return injected
+		return Deployment{}, injected
 	}
 	c.applyPatch(patch)
-	return injected
+	if injected != nil {
+		return Deployment{}, injected
+	}
+	d, _ := c.GetDeployment(ctx, namespace, name)
+	return d, nil
 }
 
 func (c *fakeCluster) applyPatch(patch []byte) {
@@ -324,15 +335,16 @@ func (c *fakeCluster) applyPatch(patch []byte) {
 	_ = json.Unmarshal(patch, &ops)
 	for _, op := range ops {
 		if op["op"] == "replace" {
-			path := op["path"].(string)
-			index := int(path[len("/spec/template/spec/containers/")] - '0')
-			c.deployment.Containers[index].Image = op["value"].(string)
+			c.deployment.Containers[containerIndex(op["path"].(string))].Image = op["value"].(string)
 			c.deployment.Generation++
 		}
 	}
 }
 
 func (c *fakeCluster) ListPods(ctx context.Context, namespace string, selector map[string]string) ([]Pod, error) {
+	if c.onList != nil {
+		c.onList()
+	}
 	return []Pod{{Name: "rest-villains-1", Ready: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "docker.io/x@sha256:" + c.running, Ready: true}}},
 		{Name: "rest-villains-0", Ready: false, Terminating: true, Containers: []PodContainer{{Name: "rest-villains", ImageID: "sha256:" + strings.Repeat("9", 64)}}}}, nil
 }
@@ -371,3 +383,10 @@ func (p *fakeProber) Get(ctx context.Context, url string) (int, error) {
 }
 
 var errAmbiguous = errors.New("connection reset")
+
+// containerIndex parses /spec/template/spec/containers/<index>/<field>.
+func containerIndex(path string) int {
+	rest := strings.TrimPrefix(path, "/spec/template/spec/containers/")
+	n, _ := strconv.Atoi(rest[:strings.Index(rest, "/")])
+	return n
+}

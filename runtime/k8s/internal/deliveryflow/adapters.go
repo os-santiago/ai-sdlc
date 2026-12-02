@@ -183,12 +183,19 @@ func deploymentOf(d *appsv1.Deployment) Deployment {
 	return out
 }
 
-func (k KubeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) error {
-	_, err := k.Client.Resource(deploymentsResource).Namespace(namespace).Patch(ctx, name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "ai-sdlc-delivery-controller"})
+func (k KubeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) (Deployment, error) {
+	object, err := k.Client.Resource(deploymentsResource).Namespace(namespace).Patch(ctx, name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "ai-sdlc-delivery-controller"})
 	if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
-		return ErrPrecondition
+		return Deployment{}, ErrPrecondition
 	}
-	return err
+	if err != nil {
+		return Deployment{}, err
+	}
+	var d appsv1.Deployment
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &d); err != nil {
+		return Deployment{}, err
+	}
+	return deploymentOf(&d), nil
 }
 
 func (k KubeCluster) ListPods(ctx context.Context, namespace string, selector map[string]string) ([]Pod, error) {

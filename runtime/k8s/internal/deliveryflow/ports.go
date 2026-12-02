@@ -95,10 +95,11 @@ type Pod struct {
 // the production namespace.
 type Cluster interface {
 	GetDeployment(ctx context.Context, namespace, name string) (Deployment, error)
-	// PatchDeployment applies a JSON Patch; ErrPrecondition reports a patch
-	// the API server refused (a failed test operation or a conflict), so
+	// PatchDeployment applies a JSON Patch and returns the patched object
+	// from the API server's answer; ErrPrecondition reports a patch the
+	// API server refused (a failed test operation or a conflict), so
 	// nothing changed.
-	PatchDeployment(ctx context.Context, namespace, name string, patch []byte) error
+	PatchDeployment(ctx context.Context, namespace, name string, patch []byte) (Deployment, error)
 	ListPods(ctx context.Context, namespace string, selector map[string]string) ([]Pod, error)
 }
 

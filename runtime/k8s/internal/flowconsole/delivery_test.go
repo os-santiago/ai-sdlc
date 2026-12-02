@@ -198,6 +198,8 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 		// The superseded run, then the newer run that carries its change.
 		"50/":              {"fedc build/plan/started modules=rest-villains", "0a1b build/plan/started modules=rest-heroes:rest-villains no-work-item"},
 		"50/rest-villains": append([]string{"fedc build/verdict/stopped-safely/superseded"}, villains(" no-work-item")...),
+		// The carrying run's whole plan: every module is shown on the lane.
+		"50/rest-heroes": withSuffix(heroes, " no-work-item"),
 	}
 	if len(sequences) != len(want) {
 		t.Fatal("lanes", sequences)
@@ -208,7 +210,13 @@ func TestDeliveryEventsPinTheOuterLoopContract(t *testing.T) {
 		}
 	}
 	// What the progress bar reads from each run's newest event.
-	if e := outerProgress(events, "rest-heroes"); e.Stage != "production-verify" || e.Step != "verdict" || e.Kind != flowevent.KindCompleted || e.Attributes["image"] != "bbf318a637a9" {
+	var onLane51 []flowevent.Event
+	for _, e := range events {
+		if e.Issue == 51 {
+			onLane51 = append(onLane51, e)
+		}
+	}
+	if e := outerProgress(onLane51, "rest-heroes"); e.Stage != "production-verify" || e.Step != "verdict" || e.Kind != flowevent.KindCompleted || e.Attributes["image"] != "bbf318a637a9" {
 		t.Fatal("heroes does not reach production-verified", e)
 	}
 	var lane51 []flowevent.Event
@@ -363,5 +371,36 @@ func TestDeliveryEventsDriveTheProgressBar(t *testing.T) {
 	}
 	if f := superseded(true); f.Progress.Superseded || f.Progress.Reached != 11 || f.Progress.Revision != villainsSHA[:12] {
 		t.Fatal("superseded run decided by the carrying run", bar(f), f.Progress)
+	}
+}
+
+func withSuffix(entries []string, suffix string) []string {
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e + suffix
+	}
+	return out
+}
+
+// Through a chain of supersedes (A by B, B by C), every superseded lane
+// shows the newest carrying run, C.
+func TestSupersededLanesShowTheNewestCarrier(t *testing.T) {
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	revA, revB, revC := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	a, _ := deliveryRun(base, 71, "rest-villains", revA, "", store.DeliveryStopped, store.StageBuild, "superseded", "")
+	b, _ := deliveryRun(base.Add(time.Minute), 72, "rest-villains", revB, "", store.DeliveryStopped, store.StageBuild, "superseded", "")
+	c, effects := deliveryRun(base.Add(2*time.Minute), 73, "rest-villains", revC, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "",
+		store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke)
+	events := Derive(store.FlowJournal{ObservedAt: base.Add(time.Hour), Deliveries: []store.FlowDelivery{a, b, c}, DeliveryEffects: effects}, DeriveOptions{})
+	for _, issue := range []int{71, 72} {
+		revisions := map[string]bool{}
+		for _, e := range events {
+			if e.Issue == issue {
+				revisions[e.Attributes["revision"]] = true
+			}
+		}
+		if !revisions[revC[:12]] || len(revisions) != 2 {
+			t.Fatal("lane", issue, revisions)
+		}
 	}
 }

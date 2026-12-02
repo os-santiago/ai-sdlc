@@ -23,7 +23,7 @@ The controller is off by default; off, nothing renders.
 
 ```bash
 ./install.sh local --profile verification --independent-review --publication --merge \
-  --tekton-ci --project-manifest project.json --delivery \
+  --github-auth gh-cli --tekton-ci --project-manifest project.json --delivery \
   --images <lock>/images.lock.json   # delivery-images.json beside it
 ```
 

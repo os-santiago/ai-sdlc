@@ -2,8 +2,11 @@ package deliveryflow
 
 import (
 	"context"
+	"strings"
+
 	"encoding/json"
 	"errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"slices"
 	"sort"
 	"strconv"
@@ -177,9 +180,14 @@ func (c *Controller) enqueue(ctx context.Context, inst Installed) error {
 	}
 	for _, id := range ids {
 		source, paths, err := c.Journal.ReadDeliverySource(ctx, id)
-		if err != nil && !errors.Is(err, store.ErrDeliveryChangedPaths) {
-			// An unverifiable record is never delivered; it is retried on
-			// the next poll and stays visible as undelivered.
+		if err != nil && !errors.Is(err, store.ErrDeliveryChangedPaths) && !errors.Is(err, store.ErrDeliveryUnverified) {
+			// A failed read (the database) is retried on the next poll.
+			c.log("delivery-merge-unreadable")
+			continue
+		}
+		if errors.Is(err, store.ErrDeliveryUnverified) {
+			// A record that does not verify is never delivered; it is left
+			// out for unverifiedRetry so it never holds back later merges.
 			c.log("delivery-unverified-merge")
 			if c.unverified == nil {
 				c.unverified = map[string]time.Time{}
@@ -314,6 +322,23 @@ func (c *Controller) build(ctx context.Context, inst Installed, module project.D
 	call, cancel := bounded(ctx)
 	name, uid, err := c.Pipelines.Create(call, object)
 	cancel()
+	if err != nil && !confirmedRefusal(err) {
+		// The response was lost: the run may exist under its deterministic
+		// name. Reconcile it instead of failing (or creating it twice).
+		call, cancel := bounded(ctx)
+		existing, getErr := c.Pipelines.Get(call, request.Name)
+		cancel()
+		switch {
+		case getErr == nil && ownedRun(existing, request):
+			name, uid, err = request.Name, runUIDOf(existing), nil
+		case apierrors.IsNotFound(getErr):
+			// Confirmed absent: the create did not happen.
+		default:
+			// Unknown: the intent stays open; stop without a verdict.
+			state, err := c.finish(ctx, run, store.DeliveryStopped, "uncertain", "")
+			return "", state, err
+		}
+	}
 	if err != nil || name != request.Name {
 		if c.complete(ctx, run, store.EffectPipelineRun, failed("build-failed")) != nil {
 			return "", "claim-lost", ErrDeliveryFlow
@@ -492,31 +517,30 @@ func (c *Controller) observe(ctx context.Context, namespace string, module proje
 
 // patch replaces the container image from o.image to target, conditioned on
 // the observed Deployment (UID, generation, container name, current image).
-// It returns the Deployment generation after the patch, ErrPrecondition
-// when the API server refused the condition (nothing changed), or
-// errPatchUncertain when the outcome is unknown: only a read-back showing
-// the target on the same object counts as applied, never a read-back of the
-// old image (the server may still apply it).
+// It returns the generation of the patched object from the API server's own
+// answer, ErrPrecondition when the API server refused the condition
+// (nothing changed), or errPatchUncertain for any other outcome: a lost
+// answer is never resolved by a later read, which could show another
+// writer's generation or a patch the server applies later.
 func (c *Controller) patch(ctx context.Context, namespace string, module project.DeliveryModule, o observed, target string) (int64, error) {
 	raw, err := deployment.CompileImagePatch(deployment.ImagePatch{UID: o.uid, Generation: o.generation, Index: o.index, Container: module.Container, Current: o.image, Image: target})
 	if err != nil {
 		return 0, ErrPrecondition
 	}
 	call, cancel := bounded(ctx)
-	err = c.Cluster.PatchDeployment(call, namespace, module.Deployment, raw)
+	d, err := c.Cluster.PatchDeployment(call, namespace, module.Deployment, raw)
 	cancel()
-	if errors.Is(err, ErrPrecondition) {
+	switch {
+	case errors.Is(err, ErrPrecondition):
 		return 0, err
-	}
-	call, cancel = bounded(ctx)
-	d, readErr := c.Cluster.GetDeployment(call, namespace, module.Deployment)
-	cancel()
-	if readErr == nil && d.UID == o.uid && o.index < len(d.Containers) && d.Containers[o.index].Name == module.Container &&
-		d.Containers[o.index].Image == target && d.Generation > o.generation {
+	case err != nil:
+		return 0, errPatchUncertain
+	case d.UID == o.uid && o.index < len(d.Containers) && d.Containers[o.index].Name == module.Container &&
+		d.Containers[o.index].Image == target && d.Generation > o.generation:
 		return d.Generation, nil
+	default:
+		return 0, errPatchUncertain
 	}
-	// Acknowledged but not observed as applied, or not acknowledged.
-	return 0, errPatchUncertain
 }
 
 var errPatchUncertain = errors.New("patch outcome unknown")
@@ -526,7 +550,14 @@ var errPatchUncertain = errors.New("patch outcome unknown")
 // runs digest. It returns "" on success or rollout-timeout or
 // rollout-failed (a progress deadline, or another object under the name);
 // errClaimLost aborts.
-func (c *Controller) rollout(ctx context.Context, run *store.DeliveryRun, namespace string, module project.DeliveryModule, uid string, generation int64, digest string, seconds int) (string, error) {
+func (c *Controller) rollout(ctx context.Context, run *store.DeliveryRun, namespace string, module project.DeliveryModule, target observed, seconds int) (string, error) {
+	uid, generation, digest := target.uid, target.generation, target.digest
+	// still reports that d is the patched object at the patched generation,
+	// still running the patched image in the module's container.
+	still := func(d Deployment) bool {
+		return d.UID == uid && d.Generation == generation && target.index < len(d.Containers) &&
+			d.Containers[target.index].Name == module.Container && d.Containers[target.index].Image == target.image
+	}
 	s := c.settings()
 	deadline := c.now().Add(time.Duration(seconds) * time.Second)
 	for {
@@ -534,7 +565,9 @@ func (c *Controller) rollout(ctx context.Context, run *store.DeliveryRun, namesp
 		d, err := c.Cluster.GetDeployment(call, namespace, module.Deployment)
 		cancel()
 		if err == nil {
-			if d.UID != uid || d.Generation < generation {
+			if !still(d) {
+				// Another object, or another writer's change: never
+				// combine observations of different specifications.
 				return "rollout-failed", nil
 			}
 			if d.ProgressDeadlineExceeded && d.ObservedGeneration >= d.Generation {
@@ -545,7 +578,17 @@ func (c *Controller) rollout(ctx context.Context, run *store.DeliveryRun, namesp
 				pods, err := c.Cluster.ListPods(call, namespace, d.Selector)
 				cancel()
 				if err == nil && podsRun(pods, module.Container, digest, d.Replicas) {
-					return "", nil
+					// Read again: the pods must belong to the same
+					// specification, still fully rolled out.
+					call, cancel := bounded(ctx)
+					again, err := c.Cluster.GetDeployment(call, namespace, module.Deployment)
+					cancel()
+					if err == nil && still(again) && rolledOut(again) {
+						return "", nil
+					}
+					if err == nil && !still(again) {
+						return "rollout-failed", nil
+					}
 				}
 			}
 		}
@@ -640,7 +683,16 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	if err != nil {
 		return refuse()
 	}
+	// Renew right before and after the patch, so the claim covers the
+	// whole window in which the effect may be sent (a claim that lapses
+	// anyway leaves the intent open, and recovery quarantines the run).
+	if c.renew(ctx, run) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
 	generation, err := c.patch(ctx, namespace, module, o, image)
+	if c.renew(ctx, run) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
 	switch {
 	case errors.Is(err, ErrPrecondition):
 		return refuse()
@@ -656,7 +708,7 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectRollout, store.DeliveryIntent{Image: image}); err != nil {
 		return "claim-lost", ErrDeliveryFlow
 	}
-	diagnostic, err := c.rollout(ctx, run, namespace, module, o.uid, generation, digest, inst.Delivery.RolloutSeconds)
+	diagnostic, err := c.rollout(ctx, run, namespace, module, released, inst.Delivery.RolloutSeconds)
 	if err != nil {
 		return "claim-lost", ErrDeliveryFlow
 	}
@@ -707,7 +759,16 @@ func (c *Controller) rollback(ctx context.Context, inst Installed, module projec
 		}
 		return c.finish(ctx, run, store.DeliveryQuarantined, reason, cause)
 	}
-	generation, err := c.patch(ctx, namespace, module, released, before.image)
+	// Restore the previous image by its digest, never by a tag that may
+	// have moved since it was observed.
+	previous := pinned(before.image, before.digest)
+	if c.renew(ctx, run) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	generation, err := c.patch(ctx, namespace, module, released, previous)
+	if c.renew(ctx, run) != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
 	switch {
 	case errors.Is(err, ErrPrecondition):
 		return quarantine("patch-precondition", "rollback-uncertain")
@@ -720,7 +781,7 @@ func (c *Controller) rollback(ctx context.Context, inst Installed, module projec
 	if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectRecovery, store.DeliveryIntent{}); err != nil {
 		return "claim-lost", ErrDeliveryFlow
 	}
-	diagnostic, err := c.rollout(ctx, run, namespace, module, before.uid, generation, before.digest, inst.Delivery.RolloutSeconds)
+	diagnostic, err := c.rollout(ctx, run, namespace, module, observed{uid: before.uid, index: before.index, image: previous, digest: before.digest, generation: generation}, inst.Delivery.RolloutSeconds)
 	if err != nil {
 		return "claim-lost", ErrDeliveryFlow
 	}
@@ -752,4 +813,48 @@ func ModulePlanFits(modules []project.DeliveryModule) bool {
 		n += len(module.Name) + 1
 	}
 	return n <= 64
+}
+
+// confirmedRefusal reports an API answer that refused the create (so it did
+// not happen), as opposed to a lost or timed-out response.
+func confirmedRefusal(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	return !apierrors.IsTimeout(err) && !apierrors.IsServerTimeout(err) && !apierrors.IsTooManyRequests(err) &&
+		!apierrors.IsInternalError(err) && !apierrors.IsServiceUnavailable(err) && !apierrors.IsUnexpectedServerError(err)
+}
+
+// ownedRun reports that a PipelineRun is the one this request creates: the
+// image pipeline, labelled with the delivery run.
+func ownedRun(object map[string]any, r ImageRequest) bool {
+	metadata, _ := object["metadata"].(map[string]any)
+	labels, _ := metadata["labels"].(map[string]any)
+	spec, _ := object["spec"].(map[string]any)
+	ref, _ := spec["pipelineRef"].(map[string]any)
+	return metadata["name"] == r.Name && labels["ai-sdlc.io/delivery-run"] == strings.TrimPrefix(r.RunID, "delivery-")[:40] &&
+		labels["ai-sdlc.io/revision"] == r.Revision && ref["name"] == ImagePipeline
+}
+
+func runUIDOf(object map[string]any) string {
+	metadata, _ := object["metadata"].(map[string]any)
+	uid, _ := metadata["uid"].(string)
+	return uid
+}
+
+// pinned returns image pinned by digest: unchanged when it already ends in
+// that digest, else its repository (any tag or digest removed) at digest.
+func pinned(image, digest string) string {
+	if digestOf(image) == digest {
+		return image
+	}
+	repository := image
+	if i := strings.Index(repository, "@"); i >= 0 {
+		repository = repository[:i]
+	}
+	if slash, colon := strings.LastIndex(repository, "/"), strings.LastIndex(repository, ":"); colon > slash {
+		repository = repository[:colon]
+	}
+	return repository + "@sha256:" + digest
 }

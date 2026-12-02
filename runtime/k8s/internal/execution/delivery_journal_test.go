@@ -110,13 +110,16 @@ func TestDeliverySourceIsTheVerifiedMergeAndItsCandidatePaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer release.Close()
 	var raw []byte
 	for release.Next() {
 		if err := release.Scan(&raw); err != nil {
 			t.Fatal(err)
 		}
 	}
-	release.Close()
+	if err := release.Err(); err != nil {
+		t.Fatal(err)
+	}
 	delta, err := candidate.Decode(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +224,11 @@ func TestDeliveryJournalClaimsAndEffectsAreExactlyOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute); err == nil && ok {
+			run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
 				claims <- run
 			}
 		}()
@@ -268,8 +275,15 @@ func TestDeliveryJournalClaimsAndEffectsAreExactlyOnce(t *testing.T) {
 		t.Fatal("an effect completed twice")
 	}
 	// The release record belongs to the release effect only.
+	if err := d.delivery.BeginDeliveryEffect(ctx, &run, store.EffectRollout, store.DeliveryIntent{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectRollout, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, Record: []byte(`{}`)}); err == nil {
 		t.Fatal("a record on another effect")
+	}
+	// The same intent completes without a record.
+	if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectRollout, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}); err != nil {
+		t.Fatal(err)
 	}
 	if err := d.delivery.FinishDelivery(ctx, &run, store.DeliverySucceeded, "", ""); err == nil {
 		t.Fatal("succeeded before production verification")
@@ -357,6 +371,14 @@ func TestDeliveryNewerMergeSupersedesQueuedRuns(t *testing.T) {
 	}
 	if s, _ := d.delivery.ReadDeliveryRun(ctx, store.DeliveryRunID(refused.MergeID, "rest-heroes")); s.State != store.DeliveryStopped || s.Reason != "no-changed-paths" {
 		t.Fatal(s)
+	}
+	// A newer merge refused before any claim never supersedes an older one.
+	between := d.fakeMerge(t, "merge-"+strings.Repeat("2", 64), d.source.MergedAt.Add(90*time.Second))
+	if err := d.delivery.EnqueueDelivery(ctx, between, []store.DeliveryPlan{{Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := d.delivery.ReadDeliveryRun(ctx, store.DeliveryRunID(between.MergeID, "rest-heroes")); s.State != store.DeliveryQueued {
+		t.Fatal("superseded by a pre-claim refusal", s)
 	}
 	if err := d.delivery.EnqueueDelivery(ctx, d.fakeMerge(t, "merge-"+strings.Repeat("4", 64), d.source.MergedAt.Add(3*time.Minute)),
 		[]store.DeliveryPlan{{Module: "rest-villains", Reason: "rolled-back"}}); err == nil {

@@ -101,8 +101,10 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		}
 		d.emitPlan(laneOf(group[0]), plan, group[0].Revision, merge)
 	}
-	// A superseded run's lane shows the newer run of its module that carries
-	// its change.
+	// A superseded run's lane shows the newest later run of its module
+	// (which carries its change, even through a chain of supersedes): that
+	// run's whole plan, every module, without a work item, once per lane.
+	projected := map[string]bool{}
 	for _, a := range runs {
 		if a.Issue < 1 || a.Reason != "superseded" {
 			continue
@@ -111,25 +113,25 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 		for i := range runs {
 			b := &runs[i]
 			if b.Repository == a.Repository && b.Module == a.Module && b.MergedAt.After(a.MergedAt) && b.Issue > 0 &&
-				(carrier == nil || b.MergedAt.Before(carrier.MergedAt)) {
+				(carrier == nil || b.MergedAt.After(carrier.MergedAt)) {
 				carrier = b
 			}
 		}
-		if carrier == nil {
+		if carrier == nil || projected[a.Repository+"#"+strconv.Itoa(a.Issue)+"/"+carrier.MergeID] {
 			continue
 		}
-		plan := deliveryPlanEvent(byMerge[carrier.MergeID])
-		// On the superseded run's lane, without a work item (the carrier
-		// belongs to another flow).
+		projected[a.Repository+"#"+strconv.Itoa(a.Issue)+"/"+carrier.MergeID] = true
+		group := byMerge[carrier.MergeID]
+		plan := deliveryPlanEvent(group)
 		lane := laneOf(a)
 		lane.workItem = ""
-		d.emitPlan(lane, plan, carrier.Revision, a.ID, carrier.MergeID)
-		d.emitRun(lane, plan, *carrier, byRun[carrier.ID], a.ID, carrier.ID)
+		d.emitPlan(lane, plan, carrier.Revision, a.Repository, strconv.Itoa(a.Issue), carrier.MergeID)
+		for _, b := range group {
+			d.emitRun(lane, plan, b, byRun[b.ID], a.Repository, strconv.Itoa(a.Issue), b.ID)
+		}
 	}
 }
 
-// laneOf is the run's lane: the merged issue and work item. Attempt is the
-// module's delivery attempt within the revision, always 1 (no run is retried).
 func laneOf(r store.FlowDelivery) link {
 	return link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: 1}
 }

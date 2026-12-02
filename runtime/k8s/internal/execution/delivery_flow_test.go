@@ -56,19 +56,19 @@ func (c *flowCluster) GetDeployment(context.Context, string, string) (deliveryfl
 	return d, nil
 }
 
-func (c *flowCluster) PatchDeployment(_ context.Context, _, _ string, patch []byte) error {
+func (c *flowCluster) PatchDeployment(ctx context.Context, ns, name string, patch []byte) (deliveryflow.Deployment, error) {
 	n := c.patches
 	c.patches++
 	if c.refuse != nil && c.refuse(n) {
-		return deliveryflow.ErrPrecondition
+		return deliveryflow.Deployment{}, deliveryflow.ErrPrecondition
 	}
 	var ops []map[string]any
 	_ = json.Unmarshal(patch, &ops)
-	if ops[len(ops)-2]["value"] != c.image {
-		return deliveryflow.ErrPrecondition
+	if ops[len(ops)-2]["value"] != c.image || ops[1]["value"] != float64(c.generation) {
+		return deliveryflow.Deployment{}, deliveryflow.ErrPrecondition
 	}
 	c.image, c.generation = ops[len(ops)-1]["value"].(string), c.generation+1
-	return nil
+	return c.GetDeployment(ctx, ns, name)
 }
 
 func (c *flowCluster) ListPods(context.Context, string, map[string]string) ([]deliveryflow.Pod, error) {

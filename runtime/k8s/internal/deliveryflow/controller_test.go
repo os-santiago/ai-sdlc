@@ -2,8 +2,11 @@ package deliveryflow
 
 import (
 	"context"
+
 	"encoding/json"
 	"errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"slices"
 	"strings"
 	"testing"
@@ -291,9 +294,33 @@ func TestBuildOutcomes(t *testing.T) {
 		})
 	}
 	h := newHarness(t)
-	h.pipelines.createErr = errors.New("admission denied")
+	h.pipelines.createErr = apierrors.NewForbidden(schema.GroupResource{Group: "tekton.dev", Resource: "pipelineruns"}, "x", errors.New("admission denied"))
 	if _, run := h.deliverVillains(t); run.Reason != "build-failed" || h.order() != "pipeline-run,pipeline-run=failed:build-failed" {
 		t.Fatal(run, h.order())
+	}
+	// A lost create answer is reconciled by the run's deterministic name.
+	h = newHarness(t)
+	h.pipelines.createErr, h.pipelines.created = errAmbiguous, nil
+	h.pipelines.status = func(name string) map[string]any {
+		run := finishedRun(name, "True", testSHA, newImage, 0)
+		run["metadata"].(map[string]any)["labels"] = map[string]any{"ai-sdlc.io/delivery-run": strings.TrimPrefix(h.journal.runs[0].ID, "delivery-")[:40], "ai-sdlc.io/revision": testSHA}
+		run["spec"] = map[string]any{"pipelineRef": map[string]any{"name": ImagePipeline}}
+		return run
+	}
+	if _, run := h.deliverVillains(t); run.State != store.DeliverySucceeded {
+		t.Fatal("a created run whose answer was lost", run, h.order())
+	}
+	h = newHarness(t)
+	h.pipelines.createErr = errAmbiguous
+	h.pipelines.getErr = apierrors.NewNotFound(schema.GroupResource{Group: "tekton.dev", Resource: "pipelineruns"}, "x")
+	if _, run := h.deliverVillains(t); run.Reason != "build-failed" {
+		t.Fatal("a create that did not happen", run, h.order())
+	}
+	h = newHarness(t)
+	h.pipelines.createErr = errAmbiguous
+	h.pipelines.status = func(name string) map[string]any { return map[string]any{"metadata": map[string]any{"name": name}} }
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryStopped || run.Reason != "uncertain" || h.journal.effects[run.ID][store.EffectPipelineRun] != nil {
+		t.Fatal("an unowned object under the name", run, h.order())
 	}
 }
 
@@ -353,30 +380,22 @@ func TestPatchPreconditionFailureStopsWithoutRollback(t *testing.T) {
 
 // A lost patch response is resolved by reading the Deployment back.
 func TestAmbiguousPatchIsReadBack(t *testing.T) {
-	h := newHarness(t)
-	h.cluster.patchErr = func(n int) error {
-		if n == 0 {
-			return errAmbiguous
+	// A lost answer is never resolved by a later read: applied or not, the
+	// intent stays open and the run is quarantined for a person.
+	for name, apply := range map[string]bool{"applied": true, "not applied": false} {
+		h := newHarness(t)
+		h.cluster.patchErr = func(int) error { return errAmbiguous }
+		h.cluster.apply = func(int) bool { return apply }
+		if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" || h.journal.effects[run.ID][store.EffectPatch] != nil ||
+			len(h.cluster.patches) != 1 {
+			t.Fatal(name, run, h.order())
 		}
-		return nil
 	}
-	h.cluster.apply = func(int) bool { return true }
-	if _, run := h.deliverVillains(t); run.State != store.DeliverySucceeded {
-		t.Fatal("an applied patch whose response was lost", run, h.order())
-	}
-	h = newHarness(t)
-	h.cluster.patchErr = func(int) error { return errAmbiguous }
-	h.cluster.apply = func(int) bool { return false }
-	// A read-back of the old image proves nothing (the server may still
-	// apply the patch): the intent stays open and the run is quarantined.
-	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" || h.journal.effects[run.ID][store.EffectPatch] != nil {
-		t.Fatal("a patch that did not apply", run, h.order())
-	}
-	h = newHarness(t)
-	h.cluster.patchErr = func(int) error { h.cluster.getErr = errors.New("unreachable"); return errAmbiguous }
-	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" ||
-		h.journal.effects[run.ID][store.EffectPatch] != nil {
-		t.Fatal("an unknown patch outcome must quarantine with the intent open", run, h.order())
+	// An answer whose object is not what the patch produced is uncertain too.
+	h := newHarness(t)
+	h.cluster.patchErr = func(int) error { h.cluster.deployment.UID = "11111111-2222-4333-8444-555555555555"; return nil }
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryFailed || run.Reason != "patch-precondition" {
+		t.Fatal("a replaced object", run, h.order())
 	}
 }
 
@@ -522,7 +541,7 @@ func TestLostClaimSendsNothingMore(t *testing.T) {
 func TestUnverifiableMergeDoesNotBlockLaterMerges(t *testing.T) {
 	h := newHarness(t)
 	bad := "merge-" + strings.Repeat("9", 64)
-	h.journal.addMerge(bad, nil, store.ErrDelivery)
+	h.journal.addMerge(bad, nil, store.ErrDeliveryUnverified)
 	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-idle" {
 		t.Fatal(state, err)
 	}
@@ -539,6 +558,18 @@ func TestUnverifiableMergeDoesNotBlockLaterMerges(t *testing.T) {
 	}
 	if last := h.journal.excluded[len(h.journal.excluded)-1]; len(last) != 0 {
 		t.Fatal("not retried after an hour", last)
+	}
+	// A failed read (the database) is retried on the next poll, never left
+	// out for an hour.
+	h = newHarness(t)
+	h.journal.addMerge("merge-"+strings.Repeat("8", 64), nil, store.ErrDelivery)
+	for i := 0; i < 2; i++ {
+		if _, err := h.c.PollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if last := h.journal.excluded[len(h.journal.excluded)-1]; len(last) != 0 {
+		t.Fatal("a transient read failure was left out", last)
 	}
 }
 
@@ -641,5 +672,49 @@ func TestPodsRun(t *testing.T) {
 	}
 	if podsRun([]Pod{pod(true, false, a)}, "app", "", 1) {
 		t.Fatal("verified without a digest")
+	}
+}
+
+// The rollback restores the previous image by its digest, never by a tag
+// that may have moved.
+func TestRollbackRestoresThePreviousDigestNotItsTag(t *testing.T) {
+	h := newHarness(t)
+	tag := testRegistry + "/rest-villains:stable"
+	h.cluster.deployment.Containers[1].Image = tag
+	h.prober.status = func(url, image string) int {
+		if image == newDigest {
+			return 503
+		}
+		return 200
+	}
+	_, run := h.deliverVillains(t)
+	pinnedOld := testRegistry + "/rest-villains@sha256:" + digestOf(oldImage)
+	if run.Reason != "rolled-back" || h.cluster.deployment.Containers[1].Image != pinnedOld || !strings.Contains(string(h.cluster.patches[1]), pinnedOld) {
+		t.Fatal(run, h.cluster.deployment.Containers[1].Image)
+	}
+	for image, want := range map[string]string{
+		tag:      pinnedOld,
+		oldImage: oldImage,
+		"localhost:5000/a/b@sha256:" + strings.Repeat("2", 64): "localhost:5000/a/b@sha256:" + digestOf(oldImage),
+		"docker.io/library/app":                                "docker.io/library/app@sha256:" + digestOf(oldImage),
+	} {
+		if got := pinned(image, digestOf(oldImage)); got != want {
+			t.Error(image, got)
+		}
+	}
+}
+
+// Pods counted for a rollout belong to the observed specification: a writer
+// that changes the Deployment while the pods are listed fails the rollout.
+func TestRolloutRereadsTheDeploymentAfterListingPods(t *testing.T) {
+	h := newHarness(t)
+	h.cluster.onList = func() {
+		if h.cluster.deployment.Containers[1].Image == newImage && h.cluster.running == newDigest {
+			h.cluster.deployment.Containers[1].Image = "someone/else@sha256:" + strings.Repeat("7", 64)
+			h.cluster.deployment.Generation++
+		}
+	}
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Cause != "rollout-failed" {
+		t.Fatal(run, h.order())
 	}
 }
