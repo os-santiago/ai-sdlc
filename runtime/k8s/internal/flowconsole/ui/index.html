@@ -108,6 +108,25 @@
   </details>
 </section>
 
+<!-- Per-flow view (app.js, progress.js): #/flow/<owner>/<repo>/<n>, from /api/factory?lane=. -->
+<section class="flowview" id="flowview" hidden aria-labelledby="fv-title">
+  <div class="fv-head">
+    <a class="fv-back" href="#" data-i18n="flow.back" data-i18n-title="flow.back.title"></a>
+    <h2 id="fv-title" tabindex="-1"></h2>
+    <span class="fv-repo muted" id="fv-repo"></span>
+    <span class="chip" id="fv-outcome" hidden></span>
+    <span class="fv-badge" id="fv-badge" hidden></span>
+  </div>
+  <p class="fv-summary" id="fv-summary" role="status" aria-live="polite"></p>
+  <p class="fv-activity" id="fv-activity"></p>
+  <p class="fv-links" id="fv-links"></p>
+  <p class="fx-error" id="fv-error" hidden data-i18n="flow.error"></p>
+  <div class="fv-stepper" id="fv-stepper"></div>
+  <p class="muted fv-note" id="fv-outer" hidden data-i18n="flow.outer.off"></p>
+  <p class="muted fv-note" data-i18n="flow.def"></p>
+  <p class="muted fv-note" id="fv-read"></p>
+</section>
+
 <section class="tiles" data-i18n-aria-label="tiles">
   <div class="tile"><div class="tile-label" data-i18n="tile.inflight"></div><div class="tile-value" id="t-inflight">–</div><div class="tile-note" id="t-inflight-note"></div></div>
   <div class="tile"><div class="tile-label" data-i18n="tile.delivered"></div><div class="tile-row"><div class="tile-value" id="t-delivered">–</div><svg class="spark" id="s-delivered" role="img"></svg></div><div class="tile-note" id="t-delivered-note"></div></div>
@@ -229,6 +248,7 @@
 <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
 <script src="i18n.js"></script>
 <script src="work.js"></script>
+<script src="progress.js"></script>
 <script src="app.js"></script>
 <script src="factory.js"></script>
 </body>

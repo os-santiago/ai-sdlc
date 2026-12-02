@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +74,13 @@ type Server struct {
 	// StaleWait is the console's stale-wait threshold; /api/factory flags
 	// open waits past it. Zero uses DefaultStaleWait.
 	StaleWait time.Duration
+	// OuterLoop makes /api/factory's progress bars count the delivery
+	// milestones after merged (DeriveOptions.OuterLoop).
+	OuterLoop bool
+	// ProductionURL is the production address /api/factory reports for the
+	// flow view's link; empty shows none. The caller validates it
+	// (ValidProductionURL).
+	ProductionURL string
 
 	streams   chan struct{}
 	snapshots chan struct{}
@@ -252,15 +261,51 @@ func (s *Server) factory(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many snapshot requests", http.StatusServiceUnavailable)
 		return
 	}
+	lane, one := r.URL.Query()["lane"]
+	if one && (len(lane) != 1 || !validLane(lane[0])) {
+		http.Error(w, "invalid lane", http.StatusBadRequest)
+		return
+	}
 	status := s.Hub.Status()
 	now := status.ObservedAt
 	if now.IsZero() {
 		now = time.Now()
 	}
-	doc := FactoryWith(s.Hub.Events(), status, now, s.StaleWait)
+	options := DeriveOptions{StaleWait: s.StaleWait, OuterLoop: s.OuterLoop}
+	var doc any
+	if one {
+		flow, found := FactoryLane(s.Hub.Events(), lane[0], status, now, options)
+		if !found {
+			http.Error(w, "no such flow", http.StatusNotFound)
+			return
+		}
+		flow.ProductionURL = s.ProductionURL
+		doc = flow
+	} else {
+		all := FactoryFor(s.Hub.Events(), status, now, options)
+		all.ProductionURL = s.ProductionURL
+		doc = all
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
 	json.NewEncoder(w).Encode(doc)
+}
+
+// lanePattern is a flow lane (flowevent.Event.Lane): repository#issue,
+// #issue, or work-item/<uuid>; the pattern bounds its length.
+var lanePattern = regexp.MustCompile(`^(?:(?:[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99})?#[1-9][0-9]{0,9}|work-item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
+
+func validLane(lane string) bool { return lanePattern.MatchString(lane) }
+
+// ValidProductionURL reports whether raw is an acceptable production link:
+// an absolute http or https URL with a host, no credentials and no
+// fragment, at most 512 bytes.
+func ValidProductionURL(raw string) bool {
+	if raw == "" || len(raw) > 512 || strings.ContainsAny(raw, " \t\r\n\"'<>`") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.Fragment == "" && u.Opaque == ""
 }
 
 // events streams Server-Sent Events: first the replay (the newest Replay

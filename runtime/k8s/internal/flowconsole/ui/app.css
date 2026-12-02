@@ -36,7 +36,7 @@
   --generative: #e8d36a;
   --automated: #8f8e86;
   --gen-tick: rgba(14,14,13,.75);
-  --lane-h: 46px;
+  --lane-h: 50px;
   --label-w: 232px;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 14px;
@@ -430,3 +430,56 @@ body[data-view="factory"] > .timeline, body[data-view="factory"] > .legend { dis
 .fx-defs ul { margin: 8px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; }
 @media (max-width: 1400px) { .fx-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 1100px) { .fx-grid { grid-template-columns: minmax(0, 1fr); } .fx-outcomes { flex-basis: 50%; } }
+/* Progress bars (progress.js): one segment per configured milestone. The
+   state is a colour plus a texture (blocked is hatched, failed and stopped
+   carry a dark notch), and every bar also has its reading as text or as its
+   accessible label, so no state is told by colour alone. */
+.pg-bar { display: flex; gap: 2px; height: 5px; min-width: 0; }
+.pg-seg { flex: 1; min-width: 3px; border-radius: 2px; background: var(--surface-3); }
+.pg-seg.reached { background: var(--completed); }
+.pg-seg.current { background: var(--running); }
+.pg-seg.blocked { background: repeating-linear-gradient(135deg, var(--blocked) 0 3px, var(--surface-3) 3px 5px); }
+.pg-seg.failed { background: linear-gradient(90deg, var(--failed) 70%, var(--surface-0) 70% 80%, var(--failed) 80%); }
+.pg-seg.stopped { background: linear-gradient(90deg, var(--stopped) 70%, var(--surface-0) 70% 80%, var(--stopped) 80%); }
+.label .pg-bar { margin-top: 1px; max-width: 200px; height: 4px; }
+.fx-flow-progress { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.fx-flow-progress .pg-bar { flex: 0 0 150px; }
+.pg-text { font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-badge { font-size: 11px; padding: 0 6px; border-radius: 999px; border: 1px dashed var(--quarantined); color: var(--text-secondary); white-space: nowrap; }
+.panel-progress { display: flex; flex-direction: column; gap: 3px; }
+.panel-progress .pg-bar { max-width: 220px; }
+.flow-open, .fv-links a, .fv-back { color: var(--accent); }
+/* Per-flow view (#/flow/<owner>/<repo>/<n>): only the header and the view. */
+body[data-route="flow"] > :not(.top):not(.flowview) { display: none !important; }
+.flowview { margin: 0 24px 24px; background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; }
+.fv-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.fv-head h2 { margin: 0; font-size: 20px; }
+.fv-head h2:focus { outline: none; }
+.fv-back { text-decoration: none; font-size: 13px; margin-right: 6px; }
+.fv-badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px dashed var(--quarantined); color: var(--text-secondary); }
+.fv-summary { font-size: 18px; font-weight: 600; margin: 14px 0 4px; }
+.fv-activity { color: var(--text-secondary); margin: 0 0 8px; }
+.fv-links { display: flex; gap: 18px; flex-wrap: wrap; margin: 0 0 18px; font-size: 13px; }
+.fv-note { font-size: 12.5px; margin: 10px 0 0; }
+.pg-stepper { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); row-gap: 14px; }
+.pg-step { position: relative; padding: 28px 10px 4px 0; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; min-width: 0; }
+.pg-step::before { content: ''; position: absolute; top: 10px; left: 0; right: 0; height: 4px; background: var(--surface-3); }
+.pg-step.reached::before { background: var(--completed); }
+.pg-dot { position: absolute; top: 3px; left: 0; width: 18px; height: 18px; border-radius: 50%; background: var(--surface-3); border: 3px solid var(--surface-1); box-sizing: border-box; }
+.pg-step.reached .pg-dot { background: var(--completed); }
+.pg-step.current .pg-dot { background: var(--running); box-shadow: 0 0 0 3px rgba(57,135,229,.35); }
+.pg-step.blocked .pg-dot { background: repeating-linear-gradient(135deg, var(--blocked) 0 3px, var(--surface-3) 3px 5px); }
+.pg-step.failed .pg-dot { background: var(--failed); border-radius: 3px; }
+.pg-step.stopped .pg-dot { background: var(--stopped); border-radius: 3px; }
+.pg-step.not-configured .pg-dot { background: transparent; border: 2px dashed var(--line); }
+.pg-step.not-configured::before { background: repeating-linear-gradient(90deg, var(--surface-3) 0 4px, transparent 4px 8px); }
+.pg-name { font-weight: 600; font-size: 13.5px; }
+.pg-step.pending .pg-name, .pg-step.not-configured .pg-name { color: var(--text-muted); font-weight: 500; }
+.pg-state { color: var(--text-muted); }
+.pg-step.failed .pg-state, .pg-step.stopped .pg-state { color: var(--bad-text); }
+.pg-step.blocked .pg-state { color: var(--warn-text); }
+.pg-step.current .pg-state { color: var(--info-text); }
+.pg-time { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.pg-gap { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.pg-diag { color: var(--diag-text); overflow-wrap: anywhere; }
+.pg-attempt { color: var(--text-muted); }

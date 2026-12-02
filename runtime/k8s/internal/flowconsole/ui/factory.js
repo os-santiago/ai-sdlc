@@ -268,9 +268,24 @@
       else if (f.outcome === 'failed') what += ' · ' + causeLabel(f.cause, t);
       el('span', 'fx-flow-what', what, sum);
       el('span', 'fx-flow-meta', (f.repaired ? t('fx.repaired') + ' · ' : '') + ((f.attempts || 1) === 1 ? t('fx.attempts.one') : t('fx.attempts', { n: f.attempts })) + (f.leadTimeMs !== undefined && f.leadTimeMs !== null ? ' · ' + t('fx.leadof', { d: dur(f.leadTimeMs) }) : ''), sum);
+      // The flow's progress bar from issue to production (progress.js).
+      const P = root.FLOW_PROGRESS;
+      if (P && f.milestones) {
+        const bar = el('span', 'fx-flow-progress', null, sum);
+        P.bar(bar, f, t, stamp);
+        el('span', 'pg-text', P.summary(f, t), bar);
+        const badge = P.badge(f, t);
+        if (badge) el('span', 'pg-badge', badge, bar);
+      }
       const dl = el('dl', 'fx-flow-detail', null, item);
       const row = (k, v) => { el('dt', null, k, dl); el('dd', null, v, dl); };
       row(t('fx.d.path'), f.path.map((s) => stationLabel(s, t)).join(' → '));
+      const route = root.FLOW_PROGRESS && root.FLOW_PROGRESS.laneRoute(f.lane);
+      if (route) {
+        el('dt', null, t('fx.d.progress'), dl);
+        const a = el('a', 'flow-open', t('flow.open'), el('dd', null, null, dl));
+        a.href = route;
+      }
       if (f.outcome === 'failed') row(t('fx.d.origin'), stationLabel(f.station, t) + ' · ' + causeLabel(f.cause, t));
       if (f.trigger) row(t('fx.d.trigger'), stationLabel(f.trigger.station, t) + ' · ' + causeLabel(f.trigger.cause, t));
       if (f.repairOrigins && f.repairOrigins.length) row(t('fx.d.repairs'), f.repairOrigins.join(', '));
@@ -324,6 +339,15 @@
   }
 
   document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view, true)));
+  // The timeline refetches /api/factory after live messages (app.js): the
+  // same read refreshes this view.
+  window.addEventListener('flow-factory', (ev) => {
+    const d = ev.detail;
+    if (!d || d.version !== 'ai-sdlc.flow-factory/v1') return;
+    doc = d;
+    $('fx-error').hidden = true;
+    render();
+  });
   // Re-render in the page's language when the language toggle changes it.
   new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
   let wanted = new URLSearchParams(location.search).get('view');

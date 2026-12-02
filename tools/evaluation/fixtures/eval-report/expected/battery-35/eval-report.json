@@ -512,7 +512,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:433dec74515c2fea8240eab36710e3e73f25b6d786d7662fc8b410da25cfc901",
+      "sha256": "sha256:8f685d49d7bbb44734a0df3544bf680da8715f012a1d7cdffd744cf136a6aa69",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

@@ -59,7 +59,62 @@
         "attempt": 1
       },
       "first": "2026-11-25T16:06:43.153Z",
-      "last": "2026-11-25T16:09:47.027Z"
+      "last": "2026-11-25T16:09:47.027Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T16:06:43.153Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T16:06:47.661Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T16:07:36.664Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "current"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 3,
+        "total": 7,
+        "current": "verified"
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#194",
@@ -88,7 +143,69 @@
       },
       "first": "2026-11-25T15:27:29.91Z",
       "last": "2026-11-25T15:42:10Z",
-      "leadTimeMs": 880090
+      "leadTimeMs": 880090,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T15:27:29.91Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T15:27:34.025Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T15:28:20.515Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:38:25.215Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:41:13.181Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:41:28.8Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:42:10Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#193",
@@ -117,7 +234,69 @@
       },
       "first": "2026-11-25T15:18:00.011Z",
       "last": "2026-11-25T15:29:16.39Z",
-      "leadTimeMs": 676379
+      "leadTimeMs": 676379,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T15:18:00.011Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T15:18:03.731Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T15:18:58.822Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:25:46.369Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:28:27.944Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:28:44.39Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:29:16.39Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#192",
@@ -146,7 +325,69 @@
       },
       "first": "2026-11-25T15:09:27.469Z",
       "last": "2026-11-25T15:21:14.987Z",
-      "leadTimeMs": 707518
+      "leadTimeMs": 707518,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T15:09:27.469Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T15:09:33.4Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T15:10:17.018Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:16:38.218Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:20:26.417Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:20:42.987Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:21:14.987Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#191",
@@ -175,7 +416,69 @@
       },
       "first": "2026-11-25T14:55:43.787Z",
       "last": "2026-11-25T15:11:22.69Z",
-      "leadTimeMs": 938903
+      "leadTimeMs": 938903,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T14:55:43.787Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T14:55:47.683Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T14:56:38.512Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:06:11.248Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:10:35.208Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:10:50.69Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:11:22.69Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#190",
@@ -205,7 +508,65 @@
         "attempt": 2
       },
       "first": "2026-11-25T14:33:58.665Z",
-      "last": "2026-11-25T14:55:50Z"
+      "last": "2026-11-25T14:55:50Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T14:33:58.665Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T14:34:02.792Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T14:55:50Z",
+          "attempt": 2,
+          "diagnostic": "worker-exit-22"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "worker-exit-22",
+        "attempt": 2
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#189",
@@ -236,7 +597,65 @@
         "attempt": 2
       },
       "first": "2026-11-25T13:59:18.231Z",
-      "last": "2026-11-25T14:33:49Z"
+      "last": "2026-11-25T14:33:49Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:59:18.231Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:59:22.311Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T14:33:49Z",
+          "attempt": 2,
+          "diagnostic": "worker-exit-22"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "worker-exit-22",
+        "attempt": 2
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#188",
@@ -266,7 +685,65 @@
         "attempt": 2
       },
       "first": "2026-11-25T13:46:59.719Z",
-      "last": "2026-11-25T13:59:16.107Z"
+      "last": "2026-11-25T13:59:16.107Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:46:59.719Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:47:04.748Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T13:59:16.107Z",
+          "attempt": 2,
+          "diagnostic": "uncertain"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "uncertain",
+        "attempt": 2
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#187",
@@ -298,7 +775,65 @@
         "attempt": 2
       },
       "first": "2026-11-25T13:25:38.535Z",
-      "last": "2026-11-25T13:46:54Z"
+      "last": "2026-11-25T13:46:54Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:25:38.535Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:25:44.07Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T13:46:54Z",
+          "attempt": 2,
+          "diagnostic": "worker-exit-22"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "worker-exit-22",
+        "attempt": 2
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#186",
@@ -328,7 +863,65 @@
         "attempt": 2
       },
       "first": "2026-11-25T13:06:17.017Z",
-      "last": "2026-11-25T13:25:30Z"
+      "last": "2026-11-25T13:25:30Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:06:17.017Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:06:22.869Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T13:25:30Z",
+          "attempt": 2,
+          "diagnostic": "uncertain"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "uncertain",
+        "attempt": 2
+      }
     },
     {
       "lane": "os-santiago/ai-sdlc-sample#185",
@@ -357,7 +950,69 @@
       },
       "first": "2026-11-25T12:53:07.552Z",
       "last": "2026-11-25T13:06:42.255Z",
-      "leadTimeMs": 814703
+      "leadTimeMs": 814703,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T12:53:07.552Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T12:53:12.077Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T12:54:00.804Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T13:03:10.323Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T13:05:56.214Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T13:06:10.255Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T13:06:42.255Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      }
     }
   ],
   "stations": [
@@ -715,5 +1370,6 @@
         "resolvedAt": "2026-11-25T13:14:40.338Z"
       }
     ]
-  }
+  },
+  "outerLoop": false
 }

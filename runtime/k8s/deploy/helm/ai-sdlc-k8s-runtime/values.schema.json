@@ -523,6 +523,14 @@
           "minimum": 1,
           "maximum": 1440
         },
+        "outerLoop": {
+          "type": "boolean"
+        },
+        "productionUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^$|^https?://[^\\s@/?#\"'<>`]+(/[^\\s#\"'<>`]*)?$"
+        },
         "resources": {
           "type": "object"
         }

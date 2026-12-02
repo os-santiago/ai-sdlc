@@ -70,7 +70,69 @@
       },
       "first": "2026-12-01T08:12:37.59434Z",
       "last": "2026-12-01T08:46:30.762544Z",
-      "leadTimeMs": 1965548
+      "leadTimeMs": 1965548,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-12-01T08:12:37.59434Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-12-01T08:16:13.236118Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-12-01T08:25:21.737494Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-12-01T08:34:39.712314Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-12-01T08:38:59.113035Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-12-01T08:39:10.452665Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-12-01T08:45:23.143299Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      }
     },
     {
       "lane": "os-santiago/quarkus-super-heroes#2",
@@ -119,7 +181,68 @@
         "attempt": 2
       },
       "first": "2026-12-01T08:12:34.132786Z",
-      "last": "2026-12-01T08:42:17.154688Z"
+      "last": "2026-12-01T08:42:17.154688Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-12-01T08:12:34.132786Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-12-01T08:16:09.20044Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-12-01T08:34:39.588612Z",
+          "attempt": 2
+        },
+        {
+          "name": "verified",
+          "state": "failed",
+          "at": "2026-12-01T08:42:17.154688Z",
+          "attempt": 2,
+          "diagnostic": "terminal-rejection"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 3,
+        "total": 7,
+        "stoppedAt": "verified",
+        "cause": "terminal-rejection",
+        "attempt": 2,
+        "repair": "external-review"
+      }
     },
     {
       "lane": "os-santiago/quarkus-super-heroes#1",
@@ -146,7 +269,66 @@
         "attempt": 1
       },
       "first": "2026-12-01T08:12:35.850378Z",
-      "last": "2026-12-01T08:20:38.452483Z"
+      "last": "2026-12-01T08:20:38.452483Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-12-01T08:12:35.850378Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-12-01T08:12:44.606973Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-12-01T08:15:14.708761Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "failed",
+          "at": "2026-12-01T08:20:38.452483Z",
+          "attempt": 1,
+          "diagnostic": "reason-not-recorded"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 3,
+        "total": 7,
+        "stoppedAt": "verified",
+        "cause": "reason-not-recorded"
+      }
     }
   ],
   "stations": [
@@ -395,5 +577,6 @@
         "resolvedAt": "2026-12-01T08:16:09.20044Z"
       }
     ]
-  }
+  },
+  "outerLoop": false
 }
