@@ -309,5 +309,7 @@ func carries(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect) 
 	if r.State != store.DeliveryStopped {
 		return true
 	}
-	return !refusedBeforeClaim[r.Reason] && !(r.Reason == "module-unknown" && len(effects) == 0)
+	// A claimed run stopped before any effect (module-unknown,
+	// source-unverified at claim time) did enter the queue.
+	return !refusedBeforeClaim[r.Reason]
 }

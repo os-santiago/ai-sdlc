@@ -2,6 +2,7 @@ package deliveryflow
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 )
 
 // The registry adapter reads the revision tag's digest and the image's
@@ -103,5 +105,50 @@ func TestDeploymentConversion(t *testing.T) {
 		MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "x", Operator: metav1.LabelSelectorOpExists}}}}})
 	if expressions.Selector != nil || rolledOut(expressions) {
 		t.Fatal(expressions)
+	}
+}
+
+// A patch is sent exactly once: a 5xx with Retry-After is an uncertain
+// outcome, never resent (a resend's refused test would read as "not
+// applied"); a 422 is a precondition failure; the answer is decoded.
+func TestKubeClusterPatchesOnce(t *testing.T) {
+	var requests int
+	status := http.StatusServiceUnavailable
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Method != http.MethodPatch || r.URL.Path != "/apis/apps/v1/namespaces/ai-sdlc-production/deployments/rest-villains" ||
+			r.Header.Get("Content-Type") != "application/json-patch+json" || r.URL.Query().Get("fieldManager") != "ai-sdlc-delivery-controller" {
+			t.Error("unexpected request", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch status {
+		case http.StatusServiceUnavailable:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":503,"reason":"ServiceUnavailable"}`))
+		case http.StatusUnprocessableEntity:
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":422,"reason":"Invalid"}`))
+		default:
+			_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"uid":"` + deployUID + `","generation":4},"spec":{"template":{"spec":{"containers":[{"name":"rest-villains","image":"` + newImage + `"}]}}}}`))
+		}
+	}))
+	defer server.Close()
+	patcher, err := NewPatcher(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := KubeCluster{Patcher: patcher}
+	if _, err := k.PatchDeployment(context.Background(), "ai-sdlc-production", "rest-villains", []byte(`[]`)); err == nil || errors.Is(err, ErrPrecondition) || requests != 1 {
+		t.Fatal("503", err, requests)
+	}
+	status, requests = http.StatusUnprocessableEntity, 0
+	if _, err := k.PatchDeployment(context.Background(), "ai-sdlc-production", "rest-villains", []byte(`[]`)); !errors.Is(err, ErrPrecondition) || requests != 1 {
+		t.Fatal("422", err, requests)
+	}
+	status, requests = http.StatusOK, 0
+	d, err := k.PatchDeployment(context.Background(), "ai-sdlc-production", "rest-villains", []byte(`[]`))
+	if err != nil || d.UID != deployUID || d.Generation != 4 || d.Containers[0].Image != newImage || requests != 1 {
+		t.Fatal("200", d, err, requests)
 	}
 }

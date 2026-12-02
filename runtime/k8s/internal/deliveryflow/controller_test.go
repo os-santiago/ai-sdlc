@@ -875,3 +875,58 @@ func TestPatchErrorClassification(t *testing.T) {
 		t.Fatal("nil")
 	}
 }
+
+// Review round 3: rollback targets that the admission policy admits, tags
+// that look like digests, and refusals that are not confirmed.
+func TestRollbackTargetAndReferenceGuards(t *testing.T) {
+	// A Deployment that starts on an image outside the pinned registry's
+	// module repositories could never be rolled back: refused before any
+	// patch.
+	h := newHarness(t)
+	h.cluster.deployment.Containers[1].Image = "quay.io/other/rest-villains@sha256:" + digestOf(oldImage)
+	if _, run := h.deliverVillains(t); run.Reason != "patch-precondition" || len(h.cluster.patches) != 0 {
+		t.Fatal("foreign initial image", run, h.order())
+	}
+	// "repo/sha256:<hex>" is a tag: the running digest comes from the pods,
+	// and the rollback pins it.
+	if referenceDigest(testRegistry+"/sha256:"+newDigest) != "" || referenceDigest(newImage) != newDigest {
+		t.Fatal("reference digest")
+	}
+	h = newHarness(t)
+	h.cluster.deployment.Containers[1].Image = testRegistry + "/rest-villains:" + digestOf(oldImage)
+	h.prober.status = func(url, image string) int {
+		if image == newDigest {
+			return 503
+		}
+		return 200
+	}
+	if _, run := h.deliverVillains(t); run.Reason != "rolled-back" || h.cluster.deployment.Containers[1].Image != testRegistry+"/rest-villains@sha256:"+digestOf(oldImage) {
+		t.Fatal("tag that looks like a digest", run, h.cluster.deployment.Containers[1].Image)
+	}
+	// Only refusals before storage are confirmed; a bare 502 is reconciled.
+	gr := schema.GroupResource{Group: "tekton.dev", Resource: "pipelineruns"}
+	for err, want := range map[error]bool{
+		apierrors.NewForbidden(gr, "x", errors.New("denied")):                                      true,
+		apierrors.NewBadRequest("bad"):                                                             true,
+		apierrors.NewInvalid(schema.GroupKind{Group: "tekton.dev", Kind: "PipelineRun"}, "x", nil): true,
+		apierrors.NewAlreadyExists(gr, "x"):                                                        false,
+		apierrors.NewGenericServerResponse(502, "POST", gr, "x", "", 0, false):                     false,
+		apierrors.NewInternalError(errors.New("x")):                                                false,
+		errAmbiguous: false,
+	} {
+		if confirmedRefusal(err) != want {
+			t.Error(err, want)
+		}
+	}
+	// A failed source read at claim time is retried while the claim lives.
+	h = newHarness(t)
+	id := "merge-" + strings.Repeat("a", 64)
+	h.journal.addMerge(id, []string{"rest-villains/x"}, nil)
+	if err := h.c.enqueue(context.Background(), h.installed); err != nil {
+		t.Fatal(err)
+	}
+	h.journal.transientReads = sourceAttempts - 1
+	if _, err := h.c.PollOnce(context.Background()); err != nil || h.journal.run("rest-villains").State != store.DeliverySucceeded {
+		t.Fatal("a transient source read at claim time", err, h.journal.run("rest-villains"))
+	}
+}

@@ -52,6 +52,8 @@ type memoryJournal struct {
 	enqueued [][]store.DeliveryPlan
 	excluded [][]string
 	renewErr func() error
+	// transientReads fails that many source reads of enqueued merges.
+	transientReads int
 }
 
 func newJournal() *memoryJournal {
@@ -80,6 +82,10 @@ func (m *memoryJournal) UndeliveredMerges(ctx context.Context, repository string
 }
 
 func (m *memoryJournal) ReadDeliverySource(ctx context.Context, mergeID string) (store.MergedBuildSource, []string, error) {
+	if m.transientReads > 0 && slices.ContainsFunc(m.runs, func(r *store.DeliveryRun) bool { return r.MergeID == mergeID }) {
+		m.transientReads--
+		return store.MergedBuildSource{}, nil, store.ErrDelivery
+	}
 	return m.sources[mergeID], m.paths[mergeID], m.pathErr[mergeID]
 }
 

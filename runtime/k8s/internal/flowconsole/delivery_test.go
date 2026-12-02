@@ -442,4 +442,18 @@ func TestCarrierIsARunThatEnteredTheQueue(t *testing.T) {
 	if !revisions[revB[:12]] || revisions[revC[:12]] {
 		t.Fatal(revisions)
 	}
+	// A newer run claimed and stopped before any effect (module-unknown)
+	// did enter the queue: it is the carrier.
+	revD := strings.Repeat("d", 40)
+	dRun, _ := deliveryRun(base.Add(3*time.Minute), 84, "rest-villains", revD, "", store.DeliveryStopped, store.StageBuild, "module-unknown", "")
+	events = Derive(store.FlowJournal{ObservedAt: base.Add(time.Hour), Deliveries: []store.FlowDelivery{a, b, c, dRun}, DeliveryEffects: effects}, DeriveOptions{})
+	revisions = map[string]bool{}
+	for _, e := range events {
+		if e.Issue == 81 {
+			revisions[e.Attributes["revision"]] = true
+		}
+	}
+	if !revisions[revD[:12]] || revisions[revB[:12]] {
+		t.Fatal("the claimed, stopped run is not the carrier", revisions)
+	}
 }

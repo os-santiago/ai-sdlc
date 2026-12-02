@@ -104,8 +104,9 @@ poll does three things:
    record must name exactly the row's merge commit, repository, issue, merge
    time and record digest, and the module must be in the plan selected by
    its verified changed paths. Otherwise the run stops as
-   `source-unverified`. A failed read sends nothing; the claim lapses and
-   recovery stops the run. The INSERT policy also ties each row's merge
+   `source-unverified`. A failed read is retried, at most three times, while
+   the claim is live. If it keeps failing, nothing is sent: the claim lapses
+   and recovery stops the run. The INSERT policy also ties each row's merge
    commit, repository and issue to its merged record, so the database
    credential alone cannot queue an unmerged revision.
 
@@ -149,7 +150,8 @@ image and the image by digest. The PipelineRun UID is in the effect row. Task
 image digests are not recorded: the reviewed Tasks pin them.
 
 The `deploy` patch is a conditional JSON Patch on the module's Deployment in
-the production namespace:
+the production namespace. It is sent exactly once (client retries are off,
+so a lost answer is quarantined rather than resent):
 
 - it tests the Deployment UID, the observed generation, the container's name
   at its index, and its
@@ -401,9 +403,11 @@ push credential stays mounted only in the `oci-image-append` push step.
   writer of their spec: a scaling change bumps the generation, and the
   rollout check reports `rollout-failed` (then rolls back or quarantines).
 - A rollback restores the previous image by digest under its original
-  repository. The Deployment policy admits only manifest modules of the
-  pinned registry, so a bootstrap image from elsewhere cannot be restored:
-  the rollback is refused and the run is quarantined.
+  repository, and the Deployment policy admits only manifest modules of the
+  pinned registry. Managed Deployments must therefore start on such an image
+  (the production role's bootstrap does). A delivery whose current image
+  would not be an admissible rollback target does not start
+  (`patch-precondition`); nothing is patched.
 - The runtime namespace must be `ai-sdlc-runtime`: the CI admission rule and
   the registry ingress admit the controller there, and the chart refuses
   another.

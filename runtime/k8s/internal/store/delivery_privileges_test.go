@@ -83,6 +83,43 @@ func TestDeliveryControllerHoldsExactlyItsPrivileges(t *testing.T) {
 	if !slices.Equal(gotTables, wantTables) || !slices.Equal(gotColumns, wantColumns) {
 		t.Fatalf("table grants %v want %v\ncolumn grants %v want %v", gotTables, wantTables, gotColumns, wantColumns)
 	}
+	// Effective privileges too (PUBLIC or any other path included): the
+	// role reaches no table outside its grants, with no privilege more.
+	effective := func() []string {
+		rows, err := db.Pool.Query(`SELECT c.relname||'.'||p FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p
+ WHERE n.nspname='public' AND c.relkind='r' AND (has_table_privilege($1, c.oid, p) OR (p IN ('SELECT','INSERT','UPDATE','REFERENCES')
+   AND has_any_column_privilege($1, c.oid, p))) ORDER BY 1`, DeliveryControllerRole)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, v)
+		}
+		return out
+	}
+	wantEffective := map[string]bool{}
+	for _, g := range wantTables {
+		wantEffective[g] = true
+	}
+	for _, g := range wantColumns {
+		parts := strings.Split(g, ".")
+		wantEffective[parts[0]+"."+parts[2]] = true
+	}
+	var want []string
+	for g := range wantEffective {
+		want = append(want, g)
+	}
+	sort.Strings(want)
+	if got := effective(); !slices.Equal(got, want) {
+		t.Fatalf("effective privileges %v want %v", got, want)
+	}
 	var login bool
 	if err := db.Pool.QueryRow(`SELECT rolcanlogin FROM pg_roles WHERE rolname=$1`, DeliveryControllerRole).Scan(&login); err != nil || !login {
 		t.Fatal("role cannot log in", err)
@@ -93,6 +130,9 @@ func TestDeliveryControllerHoldsExactlyItsPrivileges(t *testing.T) {
 	}
 	if gotTables, gotColumns = actual(); len(gotTables) != 0 || len(gotColumns) != 0 {
 		t.Fatal("a removed credential kept grants", gotTables, gotColumns)
+	}
+	if got := effective(); len(got) != 0 {
+		t.Fatal("a removed credential kept effective privileges", got)
 	}
 	if err := db.Pool.QueryRow(`SELECT rolcanlogin FROM pg_roles WHERE rolname=$1`, DeliveryControllerRole).Scan(&login); err != nil || login {
 		t.Fatal("a removed credential can still log in", err)

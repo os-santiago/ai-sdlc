@@ -20,6 +20,9 @@ import (
 // registryAttempts bounds the reads of a released image's facts.
 const registryAttempts = 3
 
+// sourceAttempts bounds the reads of a claimed run's merged record.
+const sourceAttempts = 3
+
 // renewAttempts bounds the renewals of a claim before it counts as lost, so
 // a short database blip around a patch does not quarantine the run.
 const renewAttempts = 3
@@ -322,7 +325,20 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 // verifySource re-verifies the claimed run against its merged record. It
 // returns a stop reason, or an error for a failed read.
 func (c *Controller) verifySource(ctx context.Context, inst Installed, run *store.DeliveryRun) (string, error) {
-	source, paths, err := c.Journal.ReadDeliverySource(ctx, run.MergeID)
+	// A failed read is retried within a bound while the claim is live, so
+	// one database blip does not end the merge's only run.
+	var source store.MergedBuildSource
+	var paths []string
+	var err error
+	for attempt := 0; attempt < sourceAttempts; attempt++ {
+		if attempt > 0 && (c.sleep(ctx, c.settings().Poll) != nil || c.renew(ctx, run) != nil) {
+			return "", errClaimLost
+		}
+		source, paths, err = c.Journal.ReadDeliverySource(ctx, run.MergeID)
+		if err == nil || errors.Is(err, store.ErrDeliveryUnverified) || errors.Is(err, store.ErrDeliveryChangedPaths) {
+			break
+		}
+	}
 	switch {
 	case errors.Is(err, store.ErrDeliveryUnverified), errors.Is(err, store.ErrDeliveryChangedPaths):
 		return "source-unverified", nil
@@ -553,7 +569,7 @@ func (c *Controller) observe(ctx context.Context, namespace string, module proje
 		return observed{}, ErrPrecondition
 	}
 	o := observed{uid: d.UID, index: index, image: d.Containers[index].Image, generation: d.Generation}
-	o.digest = digestOf(o.image)
+	o.digest = referenceDigest(o.image)
 	if o.digest == "" {
 		call, cancel := bounded(ctx)
 		pods, err := c.Cluster.ListPods(call, namespace, d.Selector)
@@ -729,7 +745,7 @@ func (c *Controller) smoke(ctx context.Context, run *store.DeliveryRun, namespac
 // deploy patches, verifies the rollout and production, and rolls back once.
 func (c *Controller) deploy(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun, image string) (string, error) {
 	namespace := inst.Delivery.Namespace
-	digest := digestOf(image)
+	digest := referenceDigest(image)
 	if err := c.Journal.AdvanceDelivery(ctx, run, store.StageDeploy); err != nil {
 		return "claim-lost", ErrDeliveryFlow
 	}
@@ -744,6 +760,14 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 			return "claim-lost", ErrDeliveryFlow
 		}
 		return c.finish(ctx, run, store.DeliveryFailed, "patch-precondition", "")
+	}
+	// The rollback target must be admissible: the previous image pinned by
+	// digest must be a module image of the pinned registry (the Deployment
+	// admission policy admits nothing else). The installation therefore
+	// starts every managed Deployment on such an image (the production
+	// role's bootstrap does); otherwise the delivery does not start.
+	if err == nil && ImageDigest(pinned(o.image, o.digest), c.Settings.Registry+"/"+module.Name) == "" {
+		err = ErrPrecondition
 	}
 	if errors.Is(err, ErrPrecondition) {
 		return refuse()
@@ -890,12 +914,11 @@ func ModulePlanFits(modules []project.DeliveryModule) bool {
 // confirmedRefusal reports an API answer that refused the create (so it did
 // not happen), as opposed to a lost or timed-out response.
 func confirmedRefusal(err error) bool {
-	var status apierrors.APIStatus
-	if !errors.As(err, &status) {
-		return false
-	}
-	return !apierrors.IsTimeout(err) && !apierrors.IsServerTimeout(err) && !apierrors.IsTooManyRequests(err) &&
-		!apierrors.IsInternalError(err) && !apierrors.IsServiceUnavailable(err) && !apierrors.IsUnexpectedServerError(err)
+	// Only answers that refuse the request before it is stored; any other
+	// status (5xx with or without a cause, 409 AlreadyExists, 429) is
+	// reconciled by name.
+	return apierrors.IsBadRequest(err) || apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) || apierrors.IsInvalid(err) ||
+		apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err)
 }
 
 // ownedRun reports that a PipelineRun is the one this request creates: the
@@ -918,7 +941,7 @@ func runUIDOf(object map[string]any) string {
 // pinned returns image pinned by digest: unchanged when it already ends in
 // that digest, else its repository (any tag or digest removed) at digest.
 func pinned(image, digest string) string {
-	if digestOf(image) == digest {
+	if referenceDigest(image) == digest {
 		return image
 	}
 	repository := image
@@ -929,4 +952,15 @@ func pinned(image, digest string) string {
 		repository = repository[:colon]
 	}
 	return repository + "@sha256:" + digest
+}
+
+// referenceDigest returns the sha256 hex of an image reference pinned by
+// digest ("<repository>@sha256:<hex>"), or "". A tag that looks like a digest
+// ("repo/sha256:<hex>") is not a digest.
+func referenceDigest(reference string) string {
+	i := strings.LastIndex(reference, "@sha256:")
+	if i < 0 || !sha256Hex.MatchString(reference[i+len("@sha256:"):]) {
+		return ""
+	}
+	return reference[i+len("@sha256:"):]
 }

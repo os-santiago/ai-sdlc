@@ -31,13 +31,13 @@ var (
 	deploymentSpecFields = []string{"replicas", "selector", "strategy", "minReadySeconds", "revisionHistoryLimit", "progressDeadlineSeconds", "paused"}
 	metadataFields       = []string{"labels", "annotations", "finalizers", "ownerReferences"}
 	podSpecFields        = []string{"activeDeadlineSeconds", "affinity", "automountServiceAccountToken", "dnsConfig", "dnsPolicy", "enableServiceLinks",
-		"ephemeralContainers", "hostAliases", "hostIPC", "hostNetwork", "hostPID", "hostUsers", "hostname", "imagePullSecrets", "initContainers",
+		"ephemeralContainers", "hostAliases", "hostIPC", "hostNetwork", "hostPID", "hostUsers", "hostname", "hostnameOverride", "imagePullSecrets", "initContainers",
 		"nodeName", "nodeSelector", "os", "overhead", "preemptionPolicy", "priority", "priorityClassName", "readinessGates", "resourceClaims",
 		"resources", "restartPolicy", "runtimeClassName", "schedulerName", "schedulingGates", "securityContext", "serviceAccount",
 		"serviceAccountName", "setHostnameAsFQDN", "shareProcessNamespace", "subdomain", "terminationGracePeriodSeconds", "tolerations",
 		"topologySpreadConstraints", "volumes"}
 	containerFields = []string{"args", "command", "env", "envFrom", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
-		"readinessProbe", "resizePolicy", "resources", "restartPolicy", "securityContext", "startupProbe", "stdin", "stdinOnce",
+		"readinessProbe", "resizePolicy", "resources", "restartPolicy", "restartPolicyRules", "securityContext", "startupProbe", "stdin", "stdinOnce",
 		"terminationMessagePath", "terminationMessagePolicy", "tty", "volumeDevices", "volumeMounts", "workingDir"}
 )
 
@@ -170,7 +170,11 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 		"volume": func(o map[string]any) {
 			pod(o)["volumes"] = []any{map[string]any{"name": "host", "hostPath": map[string]any{"path": "/"}}}
 		},
-		"host network":    func(o map[string]any) { pod(o)["hostNetwork"] = true },
+		"host network": func(o map[string]any) { pod(o)["hostNetwork"] = true },
+		"hostname":     func(o map[string]any) { pod(o)["hostnameOverride"] = "delivery-override" },
+		"restart rules": func(o map[string]any) {
+			container(o)["restartPolicyRules"] = []any{map[string]any{"action": "Restart", "exitCodes": map[string]any{"operator": "In", "values": []any{43}}}}
+		},
 		"service account": func(o map[string]any) { pod(o)["serviceAccountName"] = "admin" },
 		"node selector":   func(o map[string]any) { delete(pod(o), "nodeSelector") },
 		"init container": func(o map[string]any) {

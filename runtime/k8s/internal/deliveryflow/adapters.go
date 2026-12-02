@@ -2,6 +2,7 @@ package deliveryflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 )
 
 var (
@@ -147,8 +149,23 @@ func (p HTTPProber) Get(ctx context.Context, url string) (int, error) {
 
 // KubeCluster implements Cluster with a dynamic client whose identity may
 // get, list and watch Deployments, ReplicaSets and Pods in the production
-// namespace and patch only the manifest's Deployments.
-type KubeCluster struct{ Client dynamic.Interface }
+// namespace and patch only the manifest's Deployments. Patches go through
+// Patcher, a REST client for apps/v1 (NewPatcher), sent once: client-go
+// would otherwise resend a patch after a 5xx with Retry-After, and the
+// resend's refused test operation would look like the first patch never
+// applied.
+type KubeCluster struct {
+	Client  dynamic.Interface
+	Patcher rest.Interface
+}
+
+// NewPatcher returns the apps/v1 REST client KubeCluster patches with.
+func NewPatcher(config *rest.Config) (rest.Interface, error) {
+	c := dynamic.ConfigFor(config)
+	c.GroupVersion = &schema.GroupVersion{Group: "apps", Version: "v1"}
+	c.APIPath = "/apis"
+	return rest.RESTClientFor(c)
+}
 
 func (k KubeCluster) GetDeployment(ctx context.Context, namespace, name string) (Deployment, error) {
 	object, err := k.Client.Resource(deploymentsResource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -184,12 +201,16 @@ func deploymentOf(d *appsv1.Deployment) Deployment {
 }
 
 func (k KubeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) (Deployment, error) {
-	object, err := k.Client.Resource(deploymentsResource).Namespace(namespace).Patch(ctx, name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "ai-sdlc-delivery-controller"})
+	if k.Patcher == nil {
+		return Deployment{}, errors.New("deployment patcher required")
+	}
+	raw, err := k.Patcher.Patch(types.JSONPatchType).Namespace(namespace).Resource("deployments").Name(name).
+		Param("fieldManager", "ai-sdlc-delivery-controller").MaxRetries(0).Body(patch).Do(ctx).Raw()
 	if err := patchError(err); err != nil {
 		return Deployment{}, err
 	}
 	var d appsv1.Deployment
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &d); err != nil {
+	if err := json.Unmarshal(raw, &d); err != nil {
 		return Deployment{}, err
 	}
 	return deploymentOf(&d), nil

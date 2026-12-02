@@ -141,9 +141,13 @@ func run() error {
 	if err != nil {
 		return errors.New("kubernetes client unavailable")
 	}
+	patcher, err := deliveryflow.NewPatcher(config)
+	if err != nil {
+		return errors.New("kubernetes client unavailable")
+	}
 	controller := &deliveryflow.Controller{
 		Journal: db, Load: load, Pipelines: tektontasks.DynamicCluster{Client: client},
-		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client},
+		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
 		Prober: deliveryflow.HTTPProber{}, Lookup: net.DefaultResolver.LookupHost, Settings: s,
 		Log: func(line string) { log.Print(line) },
 	}
