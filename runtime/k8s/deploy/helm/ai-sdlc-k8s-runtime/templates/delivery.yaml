@@ -19,6 +19,12 @@ and no forge credential. */}}
 {{- if not .Values.networkPolicy.enabled }}
 {{- fail "delivery.enabled requires networkPolicy.enabled" }}
 {{- end }}
+{{- /* The catalog admission rule (tekton-ci/ci/admission-policy.yaml) and the
+delivery registry's ingress (production Ansible role) admit the controller's
+identity in ai-sdlc-runtime only. */}}
+{{- if ne (include "ai-sdlc-k8s-runtime.namespace" .) "ai-sdlc-runtime" }}
+{{- fail "delivery requires the runtime namespace ai-sdlc-runtime (the CI admission rule and the registry ingress admit the controller there)" }}
+{{- end }}
 {{- $apiServerCIDRs := .Values.delivery.apiServerCIDRs | default .Values.candidate.apiServerCIDRs }}
 {{- if lt (len $apiServerCIDRs) 1 }}
 {{- fail "delivery requires candidate.apiServerCIDRs (or delivery.apiServerCIDRs) for the controller's Kubernetes API egress" }}
@@ -239,7 +245,9 @@ spec:
               - serviceAccountToken: {path: token, expirationSeconds: 3600}
               - configMap:
                   name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
+                  # The token is 0440; the public CA must be readable by the
+                  # nonroot user (no fsGroup is set).
+                  items: [{key: ca.crt, path: ca.crt, mode: 0444}]
 ---
 # No ingress (probes come from the kubelet). Egress: DNS, the database, the
 # Kubernetes API, the pinned delivery registry (read only: no push

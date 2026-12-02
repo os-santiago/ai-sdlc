@@ -1073,6 +1073,9 @@ class ProjectManifestChartTests(unittest.TestCase):
         # No Secret volume: no identity, no push or forge credential.
         self.assertFalse([v for v in pod['volumes'] if 'secret' in v])
         self.assertEqual({v['name'] for v in pod['volumes']}, {'authority', 'project', 'kubernetes'})
+        projected = next(v for v in pod['volumes'] if v['name'] == 'kubernetes')['projected']
+        self.assertEqual(projected['defaultMode'], 0o440)
+        self.assertEqual(projected['sources'][1]['configMap']['items'], [{'key': 'ca.crt', 'path': 'ca.crt', 'mode': 0o444}])
         roles = {(d['metadata']['namespace'], d['metadata']['name']): d for d in docs if d['kind'] in ('Role', 'ClusterRole')
                  and 'delivery' in d['metadata']['name']}
         self.assertEqual(set(roles), {('ai-sdlc-production', 'ai-sdlc-delivery-controller'), ('ai-sdlc-ci', 'ai-sdlc-delivery-controller')})
@@ -1112,7 +1115,9 @@ class ProjectManifestChartTests(unittest.TestCase):
                 ('other pinned registry', values({'enabled': True, 'registry': 'registry.example.net:5000'}), 'must equal the pinned delivery.registry'),
                 ('no api server', dict(values({'enabled': True}), candidate={'apiServerCIDRs': []}), 'candidate.apiServerCIDRs (or delivery.apiServerCIDRs)'),
                 ('no network policy', dict(values({'enabled': True}), networkPolicy={'enabled': False}), 'requires networkPolicy.enabled'),
-                ('no modules', values({'enabled': True}, section=dict(self.DELIVERY_SECTION, modules=[])), 'at least one manifest delivery module')):
+                ('no modules', values({'enabled': True}, section=dict(self.DELIVERY_SECTION, modules=[])), 'at least one manifest delivery module'),
+                ('other runtime namespace', dict(values({'enabled': True}), namespace={'create': False, 'name': 'effective-runtime'}),
+                 'requires the runtime namespace ai-sdlc-runtime')):
             with self.subTest(name):
                 refused = self.render_values(bad)
                 self.assertNotEqual(refused.returncode, 0)

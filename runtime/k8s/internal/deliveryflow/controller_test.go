@@ -103,7 +103,7 @@ func TestDeliveryBuildsReleasesDeploysAndVerifies(t *testing.T) {
 	if err := json.Unmarshal(h.cluster.patches[0], &ops); err != nil {
 		t.Fatal(err)
 	}
-	want := `[{"op":"test","path":"/metadata/uid","value":"` + deployUID + `"},{"op":"test","path":"/spec/template/spec/containers/1/name","value":"rest-villains"},` +
+	want := `[{"op":"test","path":"/metadata/uid","value":"` + deployUID + `"},{"op":"test","path":"/metadata/generation","value":3},{"op":"test","path":"/spec/template/spec/containers/1/name","value":"rest-villains"},` +
 		`{"op":"test","path":"/spec/template/spec/containers/1/image","value":"` + oldImage + `"},{"op":"replace","path":"/spec/template/spec/containers/1/image","value":"` + newImage + `"}]`
 	if string(h.cluster.patches[0]) != want {
 		t.Fatal("patch", string(h.cluster.patches[0]))
@@ -324,13 +324,20 @@ func TestReleaseRefusesAMismatchedImage(t *testing.T) {
 }
 
 // A Deployment that changed since it was observed is never overwritten, and
-// nothing is rolled back.
+// nothing is rolled back; neither is one whose previous digest is unknown.
 func TestPatchPreconditionFailureStopsWithoutRollback(t *testing.T) {
 	for name, change := range map[string]func(*harness){
 		"refused":           func(h *harness) { h.cluster.patchErr = func(int) error { return ErrPrecondition } },
 		"container missing": func(h *harness) { h.cluster.deployment.Containers = h.cluster.deployment.Containers[:1] },
 		"already released":  func(h *harness) { h.cluster.deployment.Containers[1].Image = newImage },
 		"unreadable":        func(h *harness) { h.cluster.getErr = errors.New("forbidden") },
+		"changed since observed": func(h *harness) {
+			h.cluster.patchErr = func(int) error { h.cluster.deployment.Generation++; return nil }
+		},
+		"tag without a pod digest": func(h *harness) {
+			h.cluster.deployment.Containers[1].Image = "registry.example/rest-villains:stable"
+			h.cluster.running = ""
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -360,7 +367,9 @@ func TestAmbiguousPatchIsReadBack(t *testing.T) {
 	h = newHarness(t)
 	h.cluster.patchErr = func(int) error { return errAmbiguous }
 	h.cluster.apply = func(int) bool { return false }
-	if _, run := h.deliverVillains(t); run.State != store.DeliveryFailed || run.Reason != "patch-failed" {
+	// A read-back of the old image proves nothing (the server may still
+	// apply the patch): the intent stays open and the run is quarantined.
+	if _, run := h.deliverVillains(t); run.State != store.DeliveryQuarantined || run.Reason != "uncertain" || h.journal.effects[run.ID][store.EffectPatch] != nil {
 		t.Fatal("a patch that did not apply", run, h.order())
 	}
 	h = newHarness(t)
@@ -386,7 +395,7 @@ func TestRolloutTimeoutRollsBackOnce(t *testing.T) {
 	if len(h.cluster.patches) != 2 || h.cluster.deployment.Containers[1].Image != oldImage {
 		t.Fatal("not rolled back to the observed image")
 	}
-	want := `[{"op":"test","path":"/metadata/uid","value":"` + deployUID + `"},{"op":"test","path":"/spec/template/spec/containers/1/name","value":"rest-villains"},` +
+	want := `[{"op":"test","path":"/metadata/uid","value":"` + deployUID + `"},{"op":"test","path":"/metadata/generation","value":4},{"op":"test","path":"/spec/template/spec/containers/1/name","value":"rest-villains"},` +
 		`{"op":"test","path":"/spec/template/spec/containers/1/image","value":"` + newImage + `"},{"op":"replace","path":"/spec/template/spec/containers/1/image","value":"` + oldImage + `"}]`
 	if string(h.cluster.patches[1]) != want {
 		t.Fatal("rollback patch", string(h.cluster.patches[1]))
@@ -586,13 +595,14 @@ func TestImageRequestValidation(t *testing.T) {
 }
 
 // Pods: a ready pod running another digest, or an unknown image ID, fails
-// the rollout check; terminating and unready pods are ignored.
+// the rollout check; terminating and unready pods are ignored; without a
+// known digest nothing is verified.
 func TestPodsRun(t *testing.T) {
 	pod := func(ready bool, terminating bool, id string) Pod {
 		return Pod{Ready: ready, Terminating: terminating, Containers: []PodContainer{{Name: "app", ImageID: id}}}
 	}
 	a, b := "sha256:"+strings.Repeat("a", 64), "x@sha256:"+strings.Repeat("b", 64)
-	if !podsRun([]Pod{pod(true, false, a), pod(false, false, b), pod(true, true, b)}, "app", strings.Repeat("a", 64), "", 1) {
+	if !podsRun([]Pod{pod(true, false, a), pod(false, false, b), pod(true, true, b)}, "app", strings.Repeat("a", 64), 1) {
 		t.Fatal("ready pod on the digest")
 	}
 	for name, pods := range map[string][]Pod{
@@ -600,11 +610,11 @@ func TestPodsRun(t *testing.T) {
 		"no image id":  {pod(true, false, "")},
 		"too few":      {pod(false, false, a)},
 	} {
-		if podsRun(pods, "app", strings.Repeat("a", 64), "", 1) {
+		if podsRun(pods, "app", strings.Repeat("a", 64), 1) {
 			t.Error("accepted", name)
 		}
 	}
-	if podsRun([]Pod{pod(true, false, b)}, "app", "", strings.Repeat("b", 64), 1) || !podsRun([]Pod{pod(true, false, a)}, "app", "", strings.Repeat("b", 64), 1) {
-		t.Fatal("rollback without a known previous digest")
+	if podsRun([]Pod{pod(true, false, a)}, "app", "", 1) {
+		t.Fatal("verified without a digest")
 	}
 }

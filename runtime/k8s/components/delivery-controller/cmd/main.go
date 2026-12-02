@@ -134,6 +134,9 @@ func run() error {
 	if err != nil {
 		return errors.New("kubernetes service account unavailable")
 	}
+	// Every API request is bounded, so an accepted but unanswered request
+	// never holds the sequential poll loop.
+	config.Timeout = 30 * time.Second
 	client, err := dynamic.NewForConfig(config)
 	if err != nil {
 		return errors.New("kubernetes client unavailable")

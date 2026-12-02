@@ -279,19 +279,42 @@ func (c *fakeCluster) GetDeployment(ctx context.Context, namespace, name string)
 func (c *fakeCluster) PatchDeployment(ctx context.Context, namespace, name string, patch []byte) error {
 	n := len(c.patches)
 	c.patches = append(c.patches, patch)
+	// A scripted fault (and its side effects, such as a concurrent writer)
+	// happens before the API server evaluates the test operations.
+	var injected error
 	if c.patchErr != nil {
-		if err := c.patchErr(n); err != nil && !(c.apply != nil && c.apply(n)) {
-			return err
-		} else if err != nil {
-			c.applyPatch(patch)
-			return err
+		injected = c.patchErr(n)
+	}
+	if errors.Is(injected, ErrPrecondition) {
+		return injected
+	}
+	var tests []map[string]any
+	_ = json.Unmarshal(patch, &tests)
+	for _, op := range tests {
+		if op["op"] != "test" {
+			continue
+		}
+		path := op["path"].(string)
+		var actual any
+		switch {
+		case path == "/metadata/uid":
+			actual = c.deployment.UID
+		case path == "/metadata/generation":
+			actual = float64(c.deployment.Generation)
+		case strings.HasSuffix(path, "/name"):
+			actual = c.deployment.Containers[int(path[len("/spec/template/spec/containers/")]-'0')].Name
+		case strings.HasSuffix(path, "/image"):
+			actual = c.deployment.Containers[int(path[len("/spec/template/spec/containers/")]-'0')].Image
+		}
+		if actual != op["value"] {
+			return ErrPrecondition
 		}
 	}
 	if c.apply != nil && !c.apply(n) {
-		return nil
+		return injected
 	}
 	c.applyPatch(patch)
-	return nil
+	return injected
 }
 
 func (c *fakeCluster) applyPatch(patch []byte) {

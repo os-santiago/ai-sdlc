@@ -1236,8 +1236,9 @@ def _main(argv, stack):
                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None)
     tekton_ci = None
-    if generation_tools is not None:
-        # The chart grants the execution controller its Role in ai-sdlc-ci.
+    if generation_tools is not None or delivery:
+        # The chart grants the execution controller (generator tools) or the
+        # delivery controller its Role in ai-sdlc-ci.
         # Tekton CI, with the namespace, quotas and the admission policies
         # that limit what that Role can create, update or delete, is installed
         # first, so the grant never exists without them; a Tekton failure then

@@ -163,6 +163,9 @@ class DeliveryOptionTests(unittest.TestCase):
                 def material(provider, image, repository, environment):
                     return {'policy': {'repository': repository, 'environment': environment}}
                 import candidate_install
+                tekton = patch.object(install.tekton_ci_install, 'install', side_effect=lambda *a, **k: captured['events'].append('tekton-ci') or {})
+                tekton.start()
+                self.addCleanup(tekton.stop)
                 with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                      patch.object(install.project_install, 'compile_installation', side_effect=compile_installation), \
                      patch.object(install, 'identity_material', side_effect=material), \
@@ -197,8 +200,10 @@ class DeliveryOptionTests(unittest.TestCase):
                 local('--delivery', '--delivery-images', str(pin))
         migrator = lock['image']['repository'] + '@' + lock['migrator']['digest']
         # The pinned migrator validates the manifest strictly before the cluster exists.
+        # Tekton CI (the ai-sdlc-ci namespace, quotas and admission policies)
+        # is installed before the chart grants the controller its Role there.
         self.assertEqual(on['events'], [('compile', migrator, {'repository': REPOSITORY, 'environment': 'ai-sdlc-production'},
-                                         'ai-sdlc-production'), 'kind-create'])
+                                         'ai-sdlc-production'), 'kind-create', 'tekton-ci'])
         self.assertEqual(refused['events'][-1][0], 'compile')
         self.assertNotIn('kind-create', refused['events'])
         self.assertNotIn('values', refused)

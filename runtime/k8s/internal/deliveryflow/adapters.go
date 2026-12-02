@@ -195,26 +195,33 @@ func (k KubeCluster) ListPods(ctx context.Context, namespace string, selector ma
 	if len(selector) == 0 {
 		return nil, errors.New("deployment selector required")
 	}
-	list, err := k.Client.Resource(podsResource).Namespace(namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(selector).String(), Limit: 200})
-	if err != nil {
-		return nil, err
-	}
+	options := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(selector).String(), Limit: 200}
 	var pods []Pod
-	for _, item := range list.Items {
-		var p corev1.Pod
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &p); err != nil {
+	for {
+		list, err := k.Client.Resource(podsResource).Namespace(namespace).List(ctx, options)
+		if err != nil {
 			return nil, err
 		}
-		pod := Pod{Name: p.Name, Terminating: p.DeletionTimestamp != nil}
-		for _, c := range p.Status.Conditions {
-			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
-				pod.Ready = true
+		for _, item := range list.Items {
+			var p corev1.Pod
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &p); err != nil {
+				return nil, err
 			}
+			pod := Pod{Name: p.Name, Terminating: p.DeletionTimestamp != nil}
+			for _, c := range p.Status.Conditions {
+				if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+					pod.Ready = true
+				}
+			}
+			for _, c := range p.Status.ContainerStatuses {
+				pod.Containers = append(pod.Containers, PodContainer{Name: c.Name, ImageID: c.ImageID, Ready: c.Ready})
+			}
+			pods = append(pods, pod)
 		}
-		for _, c := range p.Status.ContainerStatuses {
-			pod.Containers = append(pod.Containers, PodContainer{Name: c.Name, ImageID: c.ImageID, Ready: c.Ready})
+		// Every page: a later page may hold a pod on another digest.
+		if options.Continue = list.GetContinue(); options.Continue == "" {
+			break
 		}
-		pods = append(pods, pod)
 	}
 	return pods, nil
 }
