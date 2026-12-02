@@ -1,0 +1,245 @@
+"""Installer option for the delivery station: --delivery and the project
+manifest's delivery section (docs/operations/project-manifest-installation.md#delivery)."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import install
+import install_config
+import project_install
+
+EXAMPLE = install.ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json'
+REPOSITORY = 'os-santiago/quarkus-super-heroes'
+SCOPE = ['--profile', 'verification', '--repository', REPOSITORY, '--independent-review', '--publication', '--merge']
+
+
+def helm():
+    return os.environ.get('AI_SDLC_TEST_HELM') or shutil.which('helm')
+
+
+class DeliveryScopeTests(unittest.TestCase):
+    def test_scope_requires_a_section_whose_namespace_is_the_environment(self):
+        manifest = json.loads(EXAMPLE.read_text())
+        self.assertEqual(project_install.delivery_scope(manifest, 'ai-sdlc-production'), {'namespace': 'ai-sdlc-production'})
+        for bad, environment in ((dict(manifest, delivery=None), 'ai-sdlc-production'),
+                                 ({k: v for k, v in manifest.items() if k != 'delivery'}, 'ai-sdlc-production'),
+                                 (dict(manifest, delivery=[]), 'ai-sdlc-production'),
+                                 (None, 'ai-sdlc-production'),
+                                 (manifest, 'ai-sdlc-staging'),
+                                 (dict(manifest, delivery=dict(manifest['delivery'], namespace=None)), 'ai-sdlc-production'),
+                                 (dict(manifest, delivery={}), 'ai-sdlc-production')):
+            with self.subTest(bad=bad if bad is None else bad.get('delivery'), environment=environment), self.assertRaises(ValueError):
+                project_install.delivery_scope(bad, environment)
+
+
+class DeliveryOptionTests(unittest.TestCase):
+    def manifests(self, directory):
+        manifest = json.loads(EXAMPLE.read_text())
+        plain = Path(directory) / 'plain.json'
+        plain.write_text(json.dumps({k: v for k, v in manifest.items() if k != 'delivery'}))
+        staging = Path(directory) / 'staging.json'
+        staging.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], namespace='ai-sdlc-staging'))))
+        return plain, staging
+
+    def test_option_is_refused_before_tools_without_its_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plain, staging = self.manifests(directory)
+            full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), '--delivery']
+            without = lambda option: [arg for arg in full if arg != option]
+            invalid = [
+                # Publication already needs the manifest of a non-reference repository.
+                (['plan', *SCOPE, '--tekton-ci', '--delivery'], 'Publication requires a reviewed repository'),
+                (['plan', '--profile', 'verification', '--repository', REPOSITORY, '--tekton-ci', '--delivery'],
+                 'requires --project-manifest with a delivery section'),
+                (['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(plain), '--delivery'], 'with a delivery section'),
+                (['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(staging), '--delivery'],
+                 r'delivery.namespace must equal the authority environment \(ai-sdlc-production\)'),
+                (full + ['--environment', 'ai-sdlc-staging'], r'must equal the authority environment \(ai-sdlc-staging\)'),
+                (without('--merge'), 'requires --merge'),
+                (without('--tekton-ci'), 'requires --tekton-ci'),
+                (['status', '--repository', REPOSITORY, '--delivery'], 'plan or local'),
+                (['credentials', '--repository', REPOSITORY, '--github-auth', 'gh-cli', '--delivery'], 'plan or local'),
+                (['sandbox', '--repository', REPOSITORY, '--delivery'], 'plan or local'),
+                (['local', '--configure-prepared', '--platform', 'konflux', '--build-bundle', 'b.json', '--build-images', 'i.json',
+                  '--provenance-trust', 't.json', '--repository', 'os-santiago/saferus', '--profile', 'verification', '--merge',
+                  '--publication', '--independent-review', '--github-auth', 'gh-cli', '--delivery'], 'without --configure-prepared'),
+            ]
+            with patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
+                for argv, message in invalid:
+                    with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, message):
+                        install.main(argv)
+                tools.assert_not_called()
+                run.assert_not_called()
+
+    def plan(self, *options):
+        rendered, output = [], io.StringIO()
+        def run(command, **kwargs):
+            argv = [str(v) for v in command]
+            self.assertEqual(argv[1], 'template')
+            values = [json.loads(Path(argv[i + 1]).read_text()) for i, arg in enumerate(argv)
+                      if arg == '-f' and argv[i + 1].endswith('.json') and 'images' not in argv[i + 1] and '/profiles/' not in argv[i + 1]]
+            result = subprocess.run([helm()] + argv[1:], capture_output=True, text=True) if helm() else None
+            if result is not None:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            rendered.append((values[-1], result.stdout if result else None))
+            return result
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), *options]), 0)
+        [(values, stdout)] = rendered
+        return values, stdout, json.loads(output.getvalue())
+
+    def test_plan_reports_the_station_and_renders_the_switch_only_with_the_option(self):
+        values, stdout, plan = self.plan('--delivery')
+        self.assertEqual(plan['deliveryStation'], {'enabled': True, 'namespace': 'ai-sdlc-production'})
+        # The autonomous issue-to-production flag keeps its meaning.
+        self.assertIs(plan['deliveryEnabled'], False)
+        self.assertEqual(values['delivery'], {'enabled': True})
+        self.assertEqual(json.loads(values['authority']['policyJSON'])['environment'], 'ai-sdlc-production')
+        plain_values, plain_stdout, plain = self.plan()
+        self.assertNotIn('deliveryStation', plain)
+        self.assertNotIn('delivery', plain_values)
+        self.assertEqual(json.loads(plain_values['authority']['policyJSON'])['environment'], 'ai-sdlc-production')
+        # Without the option the plan output is otherwise identical.
+        self.assertEqual({k: v for k, v in plan.items() if k != 'deliveryStation'}, plain)
+        if helm() is not None:
+            # The controller's templates come later: the switch alone renders
+            # the same documents.
+            self.assertEqual(stdout, plain_stdout)
+
+    def test_local_install_passes_the_namespace_and_sets_the_values_switch(self):
+        class ChartApplied(Exception):
+            pass
+        def local(*options):
+            captured = {}
+            with tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / 'ai-sdlc' / 'delivery-fixture'
+                def run(command, **kwargs):
+                    argv = [str(v) for v in command]
+                    if argv[:3] == ['kind', 'get', 'clusters']:
+                        return subprocess.CompletedProcess(argv, 0, '')
+                    if argv[:3] == ['kind', 'export', 'kubeconfig']:
+                        (state / 'kubeconfig').write_text('fixture only\n')
+                    if 'kube-system' in argv and 'jsonpath={.metadata.uid}' in argv:
+                        return subprocess.CompletedProcess(argv, 0, 'fixture-uid')
+                    if argv[0] == 'helm' and 'upgrade' in argv:
+                        # The installer's own values come with the last -f.
+                        last = len(argv) - 1 - argv[::-1].index('-f')
+                        captured['values'] = json.loads(Path(argv[last + 1]).read_text())
+                        raise ChartApplied()
+                    return subprocess.CompletedProcess(argv, 0, '')
+                def identities(*args, **kwargs):
+                    captured['delivery_namespace'] = kwargs.get('delivery_namespace')
+                    return {'authority': {'policyJSON': json.dumps({'repository': REPOSITORY})}}
+                import candidate_install
+                with patch.dict(os.environ, XDG_STATE_HOME=directory), \
+                     patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
+                     patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
+                     patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
+                     patch.object(install.kind_nodes, 'validate_options', return_value=None), \
+                     patch.object(install, 'shadow_intake_config', return_value={}), \
+                     patch.object(install, 'configure_identities', side_effect=identities), \
+                     patch('github_merge_install.reconcile', return_value={'RulesetID': 1}), \
+                     patch.object(install, 'configure_publication_client', return_value='1'), \
+                     patch.object(candidate_install, 'model_credentials', return_value='1'), \
+                     patch.object(candidate_install, 'review_credentials'), \
+                     patch.object(candidate_install, 'apply_source_credential'), \
+                     patch.object(candidate_install, 'api_cidrs', return_value=['10.96.0.1/32']), \
+                     patch('offline_runtime.install'), \
+                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ChartApplied):
+                    install.main(['local', '--cluster', 'delivery-fixture', '--provider', 'podman', '--github-auth', 'gh-cli',
+                                  *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), *options])
+            return captured
+        on = local('--delivery')
+        self.assertEqual(on['delivery_namespace'], 'ai-sdlc-production')
+        self.assertEqual(on['values']['delivery'], {'enabled': True})
+        off = local()
+        self.assertIsNone(off['delivery_namespace'])
+        self.assertNotIn('delivery', off['values'])
+
+
+class DeliveryConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = json.loads((install.ROOT / 'examples/homedir.local-install.json').read_text())
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'install.json'
+        shutil.copy(EXAMPLE, Path(self.tmp.name) / 'project.json')
+        self.full = dict(self.fixture, repository=REPOSITORY, profile='verification', independentReview=True,
+                         publication=True, merge=True, projectManifest='project.json',
+                         images=str((install.ROOT / 'examples' / self.fixture['images']).resolve()))
+
+    def load(self, **fields):
+        self.path.write_text(json.dumps(dict(self.full, **fields)))
+        return install_config.load(self.path)
+
+    def test_recorded_option_is_a_boolean_with_a_manifest_and_merge(self):
+        values, digest = self.load(delivery=True)
+        self.assertIs(values['delivery'], True)
+        self.assertNotEqual(self.load()[1], digest)
+        self.assertNotIn('delivery', self.load()[0])
+        self.assertIs(self.load(delivery=False)[0]['delivery'], False)
+        without_manifest = {k: v for k, v in self.full.items() if k != 'projectManifest'}
+        for bad in (dict(self.full, delivery='yes'), dict(self.full, delivery=1), dict(self.full, delivery=True, merge=False),
+                    dict({k: v for k, v in self.full.items() if k != 'merge'}, delivery=True),
+                    dict(without_manifest, delivery=True)):
+            self.path.write_text(json.dumps(bad))
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                install_config.load(self.path)
+
+    def test_schema_agrees_with_the_parser(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
+        validator = jsonschema.Draft202012Validator(schema)
+        accepted = [dict(self.full, delivery=True), dict(self.full, delivery=False), self.full]
+        refused = [dict(self.full, delivery='yes'), dict(self.full, delivery=True, merge=False),
+                   dict({k: v for k, v in self.full.items() if k != 'merge'}, delivery=True),
+                   dict({k: v for k, v in self.full.items() if k != 'projectManifest'}, delivery=True, repository='os-santiago/homedir'),
+                   dict(self.full, repository='os-santiago/homedir'),
+                   dict(self.full, profile='candidate', independentReview=False, publication=False, merge=False),
+                   dict({k: v for k, v in self.full.items() if k != 'projectManifest'}),
+                   dict(self.full, projectManifest='')]
+        for config in accepted:
+            with self.subTest(accepted=config):
+                self.assertEqual(list(validator.iter_errors(config)), [])
+                self.path.write_text(json.dumps(config))
+                install_config.load(self.path)
+        for config in refused:
+            with self.subTest(refused=config):
+                self.assertNotEqual(list(validator.iter_errors(config)), [])
+                self.path.write_text(json.dumps(config))
+                with self.assertRaises(ValueError):
+                    install_config.load(self.path)
+
+    def test_recorded_option_plans_and_conflicts_with_the_command_line(self):
+        self.path.write_text(json.dumps(dict(self.full, delivery=True)))
+        output = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run'), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(install.main(['plan', '--config', str(self.path), '--tekton-ci']), 0)
+        self.assertEqual(json.loads(output.getvalue())['deliveryStation'], {'enabled': True, 'namespace': 'ai-sdlc-production'})
+        self.path.write_text(json.dumps(dict(self.full, delivery=False)))
+        with patch.object(install, 'tools') as tools:
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                install.main(['plan', '--config', str(self.path), '--tekton-ci', '--delivery'])
+            tools.assert_not_called()
+        # Status addresses the same scope without the plan/local-only option.
+        self.path.write_text(json.dumps(dict(self.full, delivery=True)))
+        with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+             patch.object(install, 'run', side_effect=ValueError('stop at cluster access')):
+            with self.assertRaisesRegex(ValueError, 'stop at cluster access'):
+                install.main(['status', '--config', str(self.path)])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -94,6 +94,23 @@ def bind(policy, compiled):
     return values
 
 
+def delivery_scope(manifest, environment):
+    """The delivery section an installation enables with --delivery.
+
+    The pinned migrator validates the section strictly when it compiles the
+    manifest; here the installer refuses, before any effect, a manifest
+    without one and a namespace other than the authority environment: the
+    runtime delivers only to the environment its policy is bound to.
+    """
+    delivery = manifest.get('delivery') if isinstance(manifest, dict) else None
+    if not isinstance(delivery, dict):
+        raise ValueError('--delivery requires --project-manifest with a delivery section')
+    if delivery.get('namespace') != environment:
+        raise ValueError('The project manifest delivery.namespace must equal the authority environment ('
+                         + environment + ')')
+    return {'namespace': delivery['namespace']}
+
+
 def merge_value(manifest):
     """The merge floor in the shape of the reviewed reference policies."""
     merge = manifest['merge']

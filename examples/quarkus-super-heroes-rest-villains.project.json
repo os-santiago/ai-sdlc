@@ -57,5 +57,31 @@
     "strictChecks": true,
     "resolveThreads": true,
     "humanApprovals": 0
+  },
+  "tekton": {
+    "modules": {
+      "rest-villains": {
+        "services": ["postgres"],
+        "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]
+      }
+    },
+    "tools": [{"name": "build_test", "pipeline": "maven-build-test"}]
+  },
+  "delivery": {
+    "namespace": "ai-sdlc-production",
+    "registry": "registry.ai-sdlc-delivery.svc.cluster.local:5000",
+    "baseImage": "registry.ai-sdlc-delivery.svc.cluster.local:5000/superheroes-jvm-base@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "rolloutSeconds": 300,
+    "smokeSeconds": 120,
+    "modules": [
+      {
+        "name": "rest-villains",
+        "paths": ["rest-villains/src/main/java/**", "rest-villains/src/test/java/**"],
+        "deployment": "rest-villains",
+        "container": "rest-villains",
+        "port": 8084,
+        "smoke": ["/q/health/ready", "/api/villains/random"]
+      }
+    ]
   }
 }

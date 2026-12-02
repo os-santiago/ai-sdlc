@@ -27,6 +27,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 | `publication.commitIdentity` | Optional `name` and `email` of the author, committer and `Signed-off-by` of every published commit. Defaults to `ai-sdlc[bot] <noreply@ai-sdlc.invalid>`; omitted when absent, so existing digests do not change. Images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back (see [rollback](publication-writer.md#rollback)). See [commit identity](publication-writer.md#commit-identity) |
 | `merge` | The required checks (context and GitHub App ID), strict checks, resolved threads, zero human approvals. `baseBranch` must be `main` |
 | `generation.toolchain` | Optional. The toolchain root inside `verification.image` and the directories under it for the generator's `PATH`. See below |
+| `delivery` | Optional. How merged changes reach the production namespace: the registry, the pinned base image, the rollout and smoke windows, and the modules with their Deployments and smoke paths. See [delivery](#delivery) |
 
 The pod limits in the manifest set the verifier namespace quota for three
 concurrent runs. The installer derives that quota.
@@ -372,6 +373,56 @@ loading its manifest, and a reinstall names the error. Remove or shorten the
 value in `verification.env` (or use a relative command) and reinstall with the
 corrected manifest, as for any other [toolchain change](#rotation).
 
+### Delivery
+
+The optional `delivery` section declares how the delivery station builds,
+releases, deploys and verifies in production each merged change. It is
+omitted when absent, so the canonical form and digest of a manifest without
+it do not change; adding, changing or removing it changes the digest, which
+the policy binds (a reinstall, as for any [rotation](#rotation)). The section
+grants nothing by itself: the station runs only when the installation enables
+it with `--delivery` (see [Install](#2-install)). Images older than this
+section refuse a manifest that sets it, so install the manifest with it only
+on images that include it, and remove it before rolling back.
+
+[`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)
+declares one module:
+
+```json
+"delivery": {
+  "namespace": "ai-sdlc-production",
+  "registry": "registry.ai-sdlc-delivery.svc.cluster.local:5000",
+  "baseImage": "registry.ai-sdlc-delivery.svc.cluster.local:5000/superheroes-jvm-base@sha256:<digest>",
+  "rolloutSeconds": 300,
+  "smokeSeconds": 120,
+  "modules": [{"name": "rest-villains",
+               "paths": ["rest-villains/src/main/java/**", "rest-villains/src/test/java/**"],
+               "deployment": "rest-villains", "container": "rest-villains", "port": 8084,
+               "smoke": ["/q/health/ready", "/api/villains/random"]}]
+}
+```
+
+The example's base digest is a placeholder (all zeros): replace it with the
+digest of the base image you pushed to the registry.
+
+| Field | Rule |
+|---|---|
+| `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment). It cannot be `default`, a `kube-*` namespace or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `local-path-storage`, `tekton-pipelines`, `tekton-pipelines-resolvers`) |
+| `registry` | `host:port`: a lowercase cluster DNS name or an IPv4 address, and a port from 1 to 65535. No scheme, credentials, path, query or IPv6 literal |
+| `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest |
+| `rolloutSeconds` | How long a rollout may take: 30–1800 |
+| `smokeSeconds` | How long the smoke checks may take: 10–600 |
+| `modules` | 1–8 modules, with distinct names and distinct Deployments |
+| `modules[].name` | A `tekton.modules` entry (the Maven module the reviewed catalog builds) that is also a DNS label: it names the module's image repository. A manifest with `delivery` therefore needs a `tekton` section |
+| `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**` |
+| `modules[].deployment`, `modules[].container` | DNS labels: the Deployment in `namespace` and the container whose image is replaced |
+| `modules[].port` | The container port the smoke checks reach: 1–65535 |
+| `modules[].smoke` | 1–4 distinct absolute request paths of at most 256 bytes, in canonical form (no `.` or `..` segments, `//` or trailing `/`), from `A-Z a-z 0-9 . _ ~ / -`: no host, query, fragment or percent-encoding. Each must answer 200 after a rollout |
+
+A merge delivers every module with a `paths` glob matching one of its changed
+paths, or every module when none matches (for example a change to a shared
+file).
+
 ## 2. Install
 
 ```bash
@@ -395,6 +446,20 @@ reference) and merge section before any remote effect, then:
 **First run:** the merge rule's ID is known only after it is created. If the
 manifest's `merge.rulesetID` differs, the installer stops and prints the ID.
 Set `merge.rulesetID` to that value and run the same command again.
+
+**Delivery:** `--delivery` (or `"delivery": true` in the config file)
+enables the delivery station for the manifest's `delivery` section. It is off
+by default, and omitting it on a later install turns the station off. The
+installer refuses it, before any effect, without a manifest that declares
+`delivery`, when `delivery.namespace` differs from `--environment` (for an
+existing installation, the environment its authority policy is bound to),
+without `--merge` (delivery acts on merged changes) and without `--tekton-ci`
+(the reviewed catalog builds the images). It sets the chart's
+`delivery.enabled`, which refuses to render without merge and a bound manifest
+whose `delivery.namespace` equals the policy environment. The station's
+workloads come with the delivery controller; the plan and the installation
+record report `deliveryStation` with the namespace. `deliveryEnabled` keeps
+its meaning (autonomous issue-to-production delivery) and stays `false`.
 
 An installation keeps the manifest it was installed with. Supplying a different
 manifest is refused, and so is omitting it; rotation is a reviewed

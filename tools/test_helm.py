@@ -948,4 +948,57 @@ class ProjectManifestChartTests(unittest.TestCase):
             self.assertIn('supports only reviewed', tests.render('-f', file.name).stderr)
 
 
+    def test_delivery_switch_is_off_by_default_renders_nothing_and_checks_its_scope(self):
+        tests = ChartTests()
+        manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
+                               'delivery': {'namespace': 'ai-sdlc-production'}}, separators=(',', ':'))
+        def values(delivery=None, environment='ai-sdlc-production', manifest_json=manifest, merge=True):
+            policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest_json.encode()).hexdigest()}
+            if environment is not None:
+                policy['environment'] = environment
+            result = {'runtime': {'mode': 'verification'}, 'verifier': {'digest': 'sha256:' + 'a' * 64},
+                      'review': {'enabled': True, 'configJSON': '{}'}, 'publication': {'enabled': True},
+                      'merge': {'enabled': merge, 'configJSON': '{}'},
+                      'project': {'manifestJSON': manifest_json}, 'authority': {'policyJSON': json.dumps(policy)}}
+            if delivery is not None:
+                result['delivery'] = delivery
+            return result
+        def render(v):
+            with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+                json.dump(v, file)
+                file.flush()
+                return tests.render('-f', file.name)
+        before = render(values())
+        self.assertEqual(before.returncode, 0, before.stderr)
+        # Off (absent or false), and on until the controller's templates
+        # exist: the render is byte-identical.
+        for delivery in ({'enabled': False}, {'enabled': True}):
+            with self.subTest(delivery=delivery):
+                rendered = render(values(delivery))
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                self.assertEqual(rendered.stdout, before.stdout)
+        self.assertEqual(tests.render().returncode, 0)
+        # The default values carry the switch, off.
+        self.assertIs(yaml.safe_load((CHART / 'values.yaml').read_text())['delivery']['enabled'], False)
+        without_section = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service'}, separators=(',', ':'))
+        other_namespace = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
+                                      'delivery': {'namespace': 'ai-sdlc-staging'}}, separators=(',', ':'))
+        for name, bad, message in (
+                ('no section', values({'enabled': True}, manifest_json=without_section), 'delivery requires merge'),
+                ('no merge', dict(values({'enabled': True}, merge=False), publication={'enabled': True}), 'delivery requires merge'),
+                ('other namespace', values({'enabled': True}, manifest_json=other_namespace), 'must equal the authority policy environment'),
+                ('other environment', values({'enabled': True}, environment='ai-sdlc-staging'), 'must equal the authority policy environment'),
+                ('no environment', values({'enabled': True}, environment=None), 'must equal the authority policy environment')):
+            with self.subTest(name):
+                refused = render(bad)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(message, refused.stderr)
+        # Without the switch the scope is not checked: a manifest may declare
+        # delivery while the station stays off.
+        self.assertEqual(render(values(manifest_json=other_namespace)).returncode, 0)
+        for bad in ({'enabled': 'yes'}, {'enabled': 1}, {'enabled': True, 'namespace': 'x'}):
+            with self.subTest(schema=bad):
+                self.assertNotEqual(render(values(bad)).returncode, 0)
+
+
 if __name__ == '__main__': unittest.main()

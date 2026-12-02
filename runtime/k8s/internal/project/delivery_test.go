@@ -1,0 +1,403 @@
+package project
+
+import (
+	"encoding/json"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const deliveryRegistry = "registry.ai-sdlc-delivery.svc.cluster.local:5000"
+
+func withDelivery() Manifest {
+	m := withTekton()
+	m.Publication.Allow = []string{"rest-villains/src/main/java/**", "rest-villains/src/test/java/**",
+		"rest-heroes/src/main/java/**", "**/*.go"}
+	m.Tekton.Modules["rest-heroes"] = TektonModule{Services: []string{"postgres"}}
+	m.Delivery = &Delivery{
+		Namespace: "ai-sdlc-production", Registry: deliveryRegistry,
+		BaseImage:      deliveryRegistry + "/superheroes-jvm-base@sha256:" + strings.Repeat("b", 64),
+		RolloutSeconds: 300, SmokeSeconds: 120,
+		Modules: []DeliveryModule{
+			{Name: "rest-villains", Paths: []string{"rest-villains/src/main/java/**", "rest-villains/src/test/java/**"},
+				Deployment: "rest-villains", Container: "rest-villains", Port: 8084,
+				Smoke: []string{"/q/health/ready", "/api/villains/random"}},
+			{Name: "rest-heroes", Paths: []string{"rest-heroes/src/main/java/**"},
+				Deployment: "rest-heroes", Container: "rest-heroes", Port: 8083,
+				Smoke: []string{"/q/health/ready", "/api/heroes/random"}},
+		},
+	}
+	return m
+}
+
+func parsesDelivery(t *testing.T, m Manifest) error {
+	t.Helper()
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ParseManifest(raw)
+	return err
+}
+
+func TestDeliverySectionRoundTripsAndChangesOnlyItsDigest(t *testing.T) {
+	m := withDelivery()
+	raw, _ := json.Marshal(m)
+	parsed, err := ParseManifest(raw)
+	if err != nil || parsed.Digest() != m.Digest() || parsed.Delivery == nil || len(parsed.Delivery.Modules) != 2 {
+		t.Fatal("round trip", err)
+	}
+	without := m
+	without.Delivery = nil
+	if m.Digest() == without.Digest() {
+		t.Fatal("the section is not bound into the digest")
+	}
+	// Canonical form accepted by the parser (installed bytes are canonical).
+	if again, err := ParseManifest(parsed.Canonical()); err != nil || again.Digest() != m.Digest() {
+		t.Fatal("canonical form refused", err)
+	}
+}
+
+// An absent section leaves every existing manifest's canonical bytes and
+// digest unchanged: the same pinned digests as before the section existed.
+func TestAbsentDeliveryKeepsCanonicalFormAndDigest(t *testing.T) {
+	for _, m := range []Manifest{generic(), withTekton()} {
+		if strings.Contains(string(m.Canonical()), "delivery") {
+			t.Fatal("absent delivery section is encoded")
+		}
+		withNil := m
+		withNil.Delivery = nil
+		if string(withNil.Canonical()) != string(m.Canonical()) {
+			t.Fatal("canonical form changed")
+		}
+	}
+	if generic().Digest() != "130030f755518f0193dfcc67a1b5dd9cad34658086af0829d0ba3db64599b7f1" {
+		t.Fatal("generic digest changed:", generic().Digest())
+	}
+	raw, err := os.ReadFile("../../../../examples/ai-sdlc-sample.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, err := ParseManifest(raw)
+	if err != nil || sample.Digest() != "7a7ea92f7c14d88e67bef18ed32e73a8e17552d70c3f0cafd1f1005a75e249a4" {
+		t.Fatal("sample digest changed", err)
+	}
+	// An explicit null is the absent section, and is not re-encoded.
+	withNull := strings.Replace(string(generic().Canonical()), `{"version"`, `{"delivery":null,"version"`, 1)
+	parsed, err := ParseManifest([]byte(withNull))
+	if err != nil || parsed.Delivery != nil || parsed.Digest() != generic().Digest() {
+		t.Fatal("null delivery", err)
+	}
+}
+
+func TestInvalidDeliverySectionsAreRefused(t *testing.T) {
+	long := strings.Repeat("a", 64)
+	for name, change := range map[string]func(*Manifest){
+		// namespace
+		"namespace empty":        func(m *Manifest) { m.Delivery.Namespace = "" },
+		"namespace upper":        func(m *Manifest) { m.Delivery.Namespace = "AI-SDLC-production" },
+		"namespace dot":          func(m *Manifest) { m.Delivery.Namespace = "ai.sdlc" },
+		"namespace leading dash": func(m *Manifest) { m.Delivery.Namespace = "-prod" },
+		"namespace trailing":     func(m *Manifest) { m.Delivery.Namespace = "prod-" },
+		"namespace too long":     func(m *Manifest) { m.Delivery.Namespace = long },
+		"namespace kube":         func(m *Manifest) { m.Delivery.Namespace = "kube-system" },
+		"namespace kube other":   func(m *Manifest) { m.Delivery.Namespace = "kube-anything" },
+		"namespace default":      func(m *Manifest) { m.Delivery.Namespace = "default" },
+		"namespace runtime":      func(m *Manifest) { m.Delivery.Namespace = "ai-sdlc-runtime" },
+		"namespace ci":           func(m *Manifest) { m.Delivery.Namespace = "ai-sdlc-ci" },
+		"namespace registry":     func(m *Manifest) { m.Delivery.Namespace = "ai-sdlc-delivery" },
+		// base image
+		"base tag":        func(m *Manifest) { m.Delivery.BaseImage = deliveryRegistry + "/superheroes-jvm-base:1.24" },
+		"base short":      func(m *Manifest) { m.Delivery.BaseImage = deliveryRegistry + "/base@sha256:abc" },
+		"base other host": func(m *Manifest) { m.Delivery.BaseImage = "quay.io/base@sha256:" + strings.Repeat("b", 64) },
+		"base prefix host": func(m *Manifest) {
+			m.Delivery.BaseImage = deliveryRegistry + "0/base@sha256:" + strings.Repeat("b", 64)
+		},
+		"base no repo": func(m *Manifest) { m.Delivery.BaseImage = deliveryRegistry + "@sha256:" + strings.Repeat("b", 64) },
+		// windows
+		"rollout low":  func(m *Manifest) { m.Delivery.RolloutSeconds = MinDeliveryRolloutSeconds - 1 },
+		"rollout high": func(m *Manifest) { m.Delivery.RolloutSeconds = MaxDeliveryRolloutSeconds + 1 },
+		"smoke low":    func(m *Manifest) { m.Delivery.SmokeSeconds = MinDeliverySmokeSeconds - 1 },
+		"smoke high":   func(m *Manifest) { m.Delivery.SmokeSeconds = MaxDeliverySmokeSeconds + 1 },
+		// modules
+		"no modules": func(m *Manifest) { m.Delivery.Modules = nil },
+		"too many modules": func(m *Manifest) {
+			for i := len(m.Delivery.Modules); i <= MaxDeliveryModules; i++ {
+				name := "module-" + string(rune('a'+i))
+				m.Tekton.Modules[name] = TektonModule{Services: []string{"none"}}
+				m.Delivery.Modules = append(m.Delivery.Modules, DeliveryModule{Name: name, Paths: []string{"**/*.go"},
+					Deployment: name, Container: "app", Port: 8080, Smoke: []string{"/"}})
+			}
+		},
+		"no tekton":         func(m *Manifest) { m.Tekton = nil },
+		"undeclared module": func(m *Manifest) { m.Delivery.Modules[1].Name = "rest-fights" },
+		"module not label": func(m *Manifest) {
+			m.Tekton.Modules["a/b"] = TektonModule{Services: []string{"none"}}
+			m.Delivery.Modules[1].Name = "a/b"
+		},
+		"duplicate module":  func(m *Manifest) { m.Delivery.Modules[1].Name = "rest-villains" },
+		"duplicate deploy":  func(m *Manifest) { m.Delivery.Modules[1].Deployment = "rest-villains" },
+		"deployment empty":  func(m *Manifest) { m.Delivery.Modules[0].Deployment = "" },
+		"deployment upper":  func(m *Manifest) { m.Delivery.Modules[0].Deployment = "Rest-villains" },
+		"deployment dotted": func(m *Manifest) { m.Delivery.Modules[0].Deployment = "rest.villains" },
+		"deployment long":   func(m *Manifest) { m.Delivery.Modules[0].Deployment = long },
+		"container empty":   func(m *Manifest) { m.Delivery.Modules[0].Container = "" },
+		"container slash":   func(m *Manifest) { m.Delivery.Modules[0].Container = "a/b" },
+		"container long":    func(m *Manifest) { m.Delivery.Modules[0].Container = long },
+		"port zero":         func(m *Manifest) { m.Delivery.Modules[0].Port = 0 },
+		"port negative":     func(m *Manifest) { m.Delivery.Modules[0].Port = -1 },
+		"port big":          func(m *Manifest) { m.Delivery.Modules[0].Port = 65536 },
+		"no paths":          func(m *Manifest) { m.Delivery.Modules[0].Paths = nil },
+		"too many paths": func(m *Manifest) {
+			m.Delivery.Modules[0].Paths = nil
+			for i := 0; i <= MaxDeliveryPaths; i++ {
+				m.Delivery.Modules[0].Paths = append(m.Delivery.Modules[0].Paths, "rest-villains/src/main/java/p"+string(rune('a'+i))+"/**")
+			}
+		},
+		// Within the "**/*.go" allow pattern, but not valid globs.
+		"path double double": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"cmd/**/**/x.go"} },
+		"path git within":    func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"cmd/.git/x.go"} },
+		"path many doubles":  func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"**/a/**/b/**/c/**/d/**/x.go"} },
+		"duplicate path": func(m *Manifest) {
+			m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/java/**", "rest-villains/src/main/java/**"}
+		},
+		"path traversal":    func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/../x/**"} },
+		"path absolute":     func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"/rest-villains/**"} },
+		"path class":        func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/[a-z]/**"} },
+		"path broader":      func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/**"} },
+		"path outside":      func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-fights/src/main/java/**"} },
+		"path resources":    func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/resources/**"} },
+		"path inner double": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/**/java/**"} },
+		"path wildcard seg": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/*/java/**"} },
+		"path git":          func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/.git/**"} },
+		"no smoke":          func(m *Manifest) { m.Delivery.Modules[0].Smoke = nil },
+		"too many smoke":    func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/a", "/b", "/c", "/d", "/e"} },
+		"duplicate smoke":   func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/a", "/a"} },
+		"smoke relative":    func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"q/health/ready"} },
+		"smoke empty":       func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{""} },
+		"smoke url":         func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"http://evil.example/q/health"} },
+		"smoke authority":   func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"//evil.example/q/health"} },
+		"smoke query":       func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/villains?x=1"} },
+		"smoke fragment":    func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/villains#x"} },
+		"smoke percent":     func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/%2e%2e/x"} },
+		"smoke dot dot":     func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/../admin"} },
+		"smoke dot":         func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/./x"} },
+		"smoke trailing":    func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/"} },
+		"smoke space":       func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api/a b"} },
+		"smoke backslash":   func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{`/api\x`} },
+		"smoke too long": func(m *Manifest) {
+			m.Delivery.Modules[0].Smoke = []string{"/" + strings.Repeat("a", MaxDeliverySmokeBytes)}
+		},
+		"smoke control":  func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/api\n"} },
+		"smoke userinfo": func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/@evil.example"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := withDelivery()
+			change(&m)
+			if err := parsesDelivery(t, m); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+// Each invalid registry comes with a base image under it, so only the
+// registry rule can refuse it.
+func TestInvalidDeliveryRegistriesAreRefused(t *testing.T) {
+	long := strings.Repeat("a", 64)
+	for _, registry := range []string{
+		"", "registry.example", "http://registry.example:5000", "user:pass@registry.example:5000",
+		"registry.example:5000/ns", "registry.example:5000?x=1", "registry.example:0", "registry.example:65536",
+		"registry.example:05000", "Registry.example:5000", "[::1]:5000", "10.96.0.300:5000", "10.96.5:5000",
+		"10.096.0.5:5000", "registry..example:5000", "-registry.example:5000", long + ".example:5000",
+		"registry.example :5000", "example.123:5000", strings.Repeat("a.", 127) + "a:5000", "registry.example:99999",
+	} {
+		t.Run(registry, func(t *testing.T) {
+			m := withDelivery()
+			m.Delivery.Registry = registry
+			m.Delivery.BaseImage = registry + "/base@sha256:" + strings.Repeat("b", 64)
+			if err := parsesDelivery(t, m); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+func TestDeliveryBoundsAreInclusive(t *testing.T) {
+	for name, change := range map[string]func(*Manifest){
+		"rollout min": func(m *Manifest) { m.Delivery.RolloutSeconds = MinDeliveryRolloutSeconds },
+		"rollout max": func(m *Manifest) { m.Delivery.RolloutSeconds = MaxDeliveryRolloutSeconds },
+		"smoke min":   func(m *Manifest) { m.Delivery.SmokeSeconds = MinDeliverySmokeSeconds },
+		"smoke max":   func(m *Manifest) { m.Delivery.SmokeSeconds = MaxDeliverySmokeSeconds },
+		"port min":    func(m *Manifest) { m.Delivery.Modules[0].Port = 1 },
+		"port max":    func(m *Manifest) { m.Delivery.Modules[0].Port = 65535 },
+		"smoke count": func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/a", "/b", "/c", "/d"} },
+		"smoke root":  func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/"} },
+		"smoke long": func(m *Manifest) {
+			m.Delivery.Modules[0].Smoke = []string{"/" + strings.Repeat("a", MaxDeliverySmokeBytes-1)}
+		},
+		"max modules": func(m *Manifest) {
+			m.Delivery.Modules = m.Delivery.Modules[:1]
+			for i := 1; i < MaxDeliveryModules; i++ {
+				name := "module-" + string(rune('a'+i))
+				m.Tekton.Modules[name] = TektonModule{Services: []string{"none"}}
+				m.Delivery.Modules = append(m.Delivery.Modules, DeliveryModule{Name: name, Paths: []string{"**/*.go"},
+					Deployment: name, Container: "app", Port: 8080, Smoke: []string{"/"}})
+			}
+		},
+		"max paths": func(m *Manifest) {
+			m.Delivery.Modules[0].Paths = nil
+			for i := 0; i < MaxDeliveryPaths; i++ {
+				m.Delivery.Modules[0].Paths = append(m.Delivery.Modules[0].Paths, "rest-villains/src/main/java/p"+string(rune('a'+i))+"/**")
+			}
+		},
+		"ip registry": func(m *Manifest) {
+			m.Delivery.Registry = "10.96.0.50:5000"
+			m.Delivery.BaseImage = "10.96.0.50:5000/base@sha256:" + strings.Repeat("c", 64)
+		},
+		"short host": func(m *Manifest) {
+			m.Delivery.Registry = "registry:5000"
+			m.Delivery.BaseImage = "registry:5000/library/base@sha256:" + strings.Repeat("c", 64)
+		},
+		"same allow glob":  func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"**/*.go"} },
+		"narrower literal": func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/java/A.java"} },
+		"narrower star":    func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"rest-villains/src/main/java/*/x.java"} },
+		"go within glob":   func(m *Manifest) { m.Delivery.Modules[0].Paths = []string{"cmd/**/*.go"} },
+		"shared container": func(m *Manifest) { m.Delivery.Modules[1].Container = "rest-villains" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := withDelivery()
+			change(&m)
+			if err := parsesDelivery(t, m); err != nil {
+				t.Fatal("refused:", err)
+			}
+		})
+	}
+}
+
+func TestValidRegistry(t *testing.T) {
+	for registry, ok := range map[string]bool{
+		deliveryRegistry: true, "registry:5000": true, "10.96.0.5:5000": true, "registry.example:1": true,
+		"registry.example:65535": true,
+		"registry.example:65536": false, "10.96.0.5": false, "1.2.3.4.5:80": false, "1.2.3:80": false,
+		"example.123:5000": false, "registry.example:5000:1": false, "": false, ":5000": false,
+		"registry.example:": false, strings.Repeat("a.", 127) + "a:5000": false, "a_b:5000": false,
+	} {
+		if ValidRegistry(registry) != ok {
+			t.Error(registry, "want", ok)
+		}
+	}
+}
+
+func TestGlobWithinIsConservativeContainment(t *testing.T) {
+	for _, c := range []struct {
+		inner, outer string
+		want         bool
+	}{
+		{"a/**", "a/**", true},
+		{"a/b/**", "a/**", true},
+		{"a/b/c.java", "a/**", true},
+		{"a/*/c", "a/**", true},
+		{"a/**/c", "a/**", true},
+		{"a/b", "a/*", true},
+		{"a/b.java", "a/*.java", true},
+		{"a/*.java", "a/*", true},
+		{"a/b?.java", "a/*", true},
+		{"a/**", "**", true},
+		{"x/y/z.go", "**/*.go", true},
+		{"x/**/z.go", "**/*.go", true},
+		{"a", "a/**", true},
+		{"a/**", "a/b/**", false},
+		{"a/*", "a/b", false},
+		{"a/**", "a/*", false},
+		{"a/b/**", "a/*", false},
+		{"**/c", "*/**", false}, // holds, but refused conservatively
+		{"a/Foo*.java", "a/*.java", false},
+		{"b/**", "a/**", false},
+		{"a/b/c", "a/b", false},
+		{"a/b", "a/b/c", false},
+		{"x/**/z.java", "**/*.go", false},
+	} {
+		if got := globWithin(c.inner, c.outer); got != c.want {
+			t.Errorf("globWithin(%q, %q) = %v, want %v", c.inner, c.outer, got, c.want)
+		}
+	}
+}
+
+func TestDeliveryAccessorsCopyAndSelect(t *testing.T) {
+	m := withDelivery()
+	if _, ok := generic().DeliverySection(); ok {
+		t.Fatal("a manifest without delivery reports one")
+	}
+	d, ok := m.DeliverySection()
+	if !ok || d.Namespace != "ai-sdlc-production" || len(d.Modules) != 2 || d.Registry != deliveryRegistry {
+		t.Fatalf("unexpected delivery %+v", d)
+	}
+	d.Modules[0].Paths[0], d.Modules[0].Smoke[0], d.Modules[1].Name = "x", "/x", "x"
+	if m.Delivery.Modules[0].Paths[0] == "x" || m.Delivery.Modules[0].Smoke[0] == "/x" || m.Delivery.Modules[1].Name == "x" {
+		t.Fatal("the accessor shares the manifest's slices")
+	}
+	d, _ = m.DeliverySection()
+	if d.RequireEnvironment("ai-sdlc-production") != nil || d.RequireEnvironment("ai-sdlc-staging") == nil ||
+		d.RequireEnvironment("") == nil || (Delivery{}).RequireEnvironment("") == nil {
+		t.Fatal("environment binding")
+	}
+	if module, ok := d.Module("rest-heroes"); !ok || module.Port != 8083 {
+		t.Fatal("module lookup")
+	}
+	if _, ok := d.Module("rest-fights"); ok {
+		t.Fatal("unknown module found")
+	}
+	names := func(modules []DeliveryModule) []string {
+		var out []string
+		for _, module := range modules {
+			out = append(out, module.Name)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		changed []string
+		want    []string
+	}{
+		{[]string{"rest-heroes/src/main/java/A.java"}, []string{"rest-heroes"}},
+		{[]string{"rest-villains/src/test/java/T.java"}, []string{"rest-villains"}},
+		{[]string{"rest-heroes/src/main/java/A.java", "rest-villains/src/main/java/B.java"}, []string{"rest-villains", "rest-heroes"}},
+		// No match (a shared file) or no change information: every module.
+		{[]string{"pom.xml"}, []string{"rest-villains", "rest-heroes"}},
+		{nil, []string{"rest-villains", "rest-heroes"}},
+		// An unclean path matches nothing.
+		{[]string{"rest-heroes/src/main/java/../../../rest-villains/x"}, []string{"rest-villains", "rest-heroes"}},
+		{[]string{"/rest-heroes/src/main/java/A.java"}, []string{"rest-villains", "rest-heroes"}},
+	} {
+		if got := names(d.SelectModules(c.changed)); !slices.Equal(got, c.want) {
+			t.Errorf("SelectModules(%v) = %v, want %v", c.changed, got, c.want)
+		}
+	}
+	all := d.SelectModules(nil)
+	all[0].Name = "x"
+	if d.Modules[0].Name == "x" {
+		t.Fatal("the fallback shares the section's modules")
+	}
+}
+
+// The quarkus example is the reference for the delivery section.
+func TestQuarkusExampleDeclaresDelivery(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-rest-villains.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := m.DeliverySection()
+	if !ok || d.RequireEnvironment("ai-sdlc-production") != nil || len(d.Modules) != 1 {
+		t.Fatalf("unexpected delivery example: %+v", d)
+	}
+	module, ok := d.Module("rest-villains")
+	if !ok || module.Port != 8084 || !slices.Contains(module.Smoke, "/q/health/ready") ||
+		len(d.SelectModules([]string{"rest-villains/src/main/java/A.java"})) != 1 {
+		t.Fatalf("unexpected delivery module: %+v", module)
+	}
+}

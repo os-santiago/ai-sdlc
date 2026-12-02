@@ -4,6 +4,16 @@
 {{- if and .Values.admissionFeedback.enabled (not .Values.publication.enabled) }}
 {{- fail "admissionFeedback requires explicit verified publication" }}
 {{- end }}
+{{- if .Values.delivery.enabled }}
+{{- $deliveryManifest := .Values.project.manifestJSON | default "{}" | fromJson }}
+{{- $deliveryPolicy := .Values.authority.policyJSON | default "{}" | fromJson }}
+{{- if or (not .Values.merge.enabled) (not (kindIs "map" $deliveryManifest.delivery)) }}
+{{- fail "delivery requires merge and a project manifest with a delivery section" }}
+{{- end }}
+{{- if ne (toString $deliveryManifest.delivery.namespace) (toString $deliveryPolicy.environment) }}
+{{- fail "delivery.namespace in the project manifest must equal the authority policy environment" }}
+{{- end }}
+{{- end }}
 {{- if .Values.publication.enabled }}
 {{- if or (ne .Values.runtime.mode "verification") (not .Values.review.enabled) }}
 {{- fail "publication requires verification and independent review" }}

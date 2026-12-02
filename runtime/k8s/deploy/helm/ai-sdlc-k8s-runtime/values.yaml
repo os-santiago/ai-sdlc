@@ -280,6 +280,15 @@ publication:
 admissionFeedback:
   enabled: false
 
+# Delivery station (docs/operations/project-manifest-installation.md#delivery):
+# build, release, deploy and verify in production each merged change of the
+# project manifest's delivery section. Off by default; requires merge and a
+# project manifest whose delivery.namespace equals the authority policy
+# environment (installer: --delivery). Its workloads come with the delivery
+# controller; until then the switch only checks that scope.
+delivery:
+  enabled: false
+
 # Verification failure summaries (docs/operations/verification-failure-summary.md):
 # record the failing test names and compiler error locations of a
 # "candidate-failed" refusal, bound to the verification, for a later repair.

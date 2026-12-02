@@ -91,6 +91,23 @@ class IdentityInstallationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.configure(material, secrets, resource)
 
+    def test_delivery_namespace_must_equal_the_policy_environment(self):
+        material, secrets, resource = fixture()
+        result = self.configure(material, secrets, resource, delivery_namespace='production-test')
+        self.assertEqual(json.loads(result['authority']['policyJSON'])['environment'], 'production-test')
+        lock = {'image': {'repository': 'quay.io/os-santiago/ai-sdlc'}, 'migrator': {'digest': 'sha256:' + 'a' * 64}}
+        # A different namespace stops before any process or Secret effect.
+        with patch.object(installer, 'identity_material', return_value=material), \
+             patch.object(installer, 'owned_secret', side_effect=lambda k, name, uid: secrets.get(name)), \
+             patch.object(installer, 'read_resource', return_value=resource), \
+             patch.object(installer, 'run') as run, \
+             patch.object(installer, 'create_owned_secret') as create:
+            with self.assertRaisesRegex(ValueError, 'delivery.namespace must equal the authority policy environment'):
+                installer.configure_identities(['kubectl'], 'podman', lock, 'owned-uid', 'example/project', 'production-test',
+                                               delivery_namespace='ai-sdlc-staging')
+            run.assert_not_called()
+            create.assert_not_called()
+
     def test_reapplication_preserves_identities_passwords_and_policy(self):
         material, secrets, resource = fixture()
         result = self.configure(material, secrets, resource)
