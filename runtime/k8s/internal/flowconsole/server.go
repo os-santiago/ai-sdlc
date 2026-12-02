@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,13 @@ type Server struct {
 	// StaleWait is the console's stale-wait threshold; /api/factory flags
 	// open waits past it. Zero uses DefaultStaleWait.
 	StaleWait time.Duration
+	// OuterLoop makes /api/factory's progress bars count the delivery
+	// milestones after merged (DeriveOptions.OuterLoop).
+	OuterLoop bool
+	// ProductionURL is the production address /api/factory reports for the
+	// flow view's link; empty shows none. The caller validates it
+	// (ValidProductionURL).
+	ProductionURL string
 
 	streams   chan struct{}
 	snapshots chan struct{}
@@ -252,15 +260,60 @@ func (s *Server) factory(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many snapshot requests", http.StatusServiceUnavailable)
 		return
 	}
+	lane, one := r.URL.Query()["lane"]
+	if one && (len(lane) != 1 || !validLane(lane[0])) {
+		http.Error(w, "invalid lane", http.StatusBadRequest)
+		return
+	}
 	status := s.Hub.Status()
 	now := status.ObservedAt
 	if now.IsZero() {
 		now = time.Now()
 	}
-	doc := FactoryWith(s.Hub.Events(), status, now, s.StaleWait)
+	options := DeriveOptions{StaleWait: s.StaleWait, OuterLoop: s.OuterLoop}
+	var doc any
+	if one {
+		flow, found := FactoryLane(s.Hub.Events(), lane[0], status, now, options)
+		if !found {
+			http.Error(w, "no such flow", http.StatusNotFound)
+			return
+		}
+		flow.ProductionURL = s.ProductionURL
+		doc = flow
+	} else {
+		all := FactoryFor(s.Hub.Events(), status, now, options)
+		all.ProductionURL = s.ProductionURL
+		doc = all
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
 	json.NewEncoder(w).Encode(doc)
+}
+
+// lanePattern is a flow lane (flowevent.Event.Lane): repository#issue,
+// #issue, or work-item/<uuid>; the pattern bounds its length.
+var lanePattern = regexp.MustCompile(`^(?:(?:[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99})?#[1-9][0-9]{0,9}|work-item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
+
+func validLane(lane string) bool { return lanePattern.MatchString(lane) }
+
+// ProductionURLPattern is the production link's grammar, shared verbatim
+// with the chart's values schema (console.productionUrl), so a value the
+// chart admits never makes the console refuse to start: a lowercase http or
+// https scheme, an ASCII host name or IPv4 address (no IPv6 literal), an optional
+// port 1-65535, and an optional path (with query) of URL characters and
+// percent escapes. It
+// admits no credentials, no fragment ('#', even empty), no backslash,
+// quote, angle bracket, space, control or non-ASCII character.
+const ProductionURLPattern = `^https?://[A-Za-z0-9.-]+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([-A-Za-z0-9._~!$&()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?$`
+
+var productionURL = regexp.MustCompile(ProductionURLPattern)
+
+// ValidProductionURL reports whether raw is an acceptable production link:
+// it matches ProductionURLPattern and is at most 512 bytes. The grammar
+// alone makes it an absolute URL with a host (TestValidProductionURL parses
+// every accepted value).
+func ValidProductionURL(raw string) bool {
+	return len(raw) <= 512 && productionURL.MatchString(raw)
 }
 
 // events streams Server-Sent Events: first the replay (the newest Replay

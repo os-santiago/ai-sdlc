@@ -58,7 +58,7 @@ None.
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-timeouts-battery.json | `sha256:2d2577838e84f25afd5289bef51edea3de34e7b46e8484759386d7b3656d948d` |
-| factory | quarkus-live-factory.json | `sha256:35b7c225fb6c17dc7b3fe380d753d7961b744cfa0286acb6e98e848b32bce67e` |
+| factory | quarkus-live-factory.json | `sha256:96e60c5c50ad81e74d09dc038819c2177d802eb7c46bf31c0f959c8708efd1d4` |
 | work | quarkus-live-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

@@ -514,6 +514,25 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(shifted.returncode, 0, shifted.stderr)
         shifted_pod = next(d for d in yaml.safe_load_all(shifted.stdout) if d and d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console')['spec']['template']['spec']
         self.assertEqual(shifted_pod['securityContext'], {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})
+        # The progress bar's outer loop and production link (issue #933): absent
+        # by default, set only from their values, and only an http(s) URL.
+        env = {e['name']: e.get('value') for e in container['env']}
+        self.assertNotIn('AI_SDLC_FLOW_CONSOLE_OUTER_LOOP', env)
+        self.assertNotIn('AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL', env)
+        delivery = self.render_build(dict(base, console={'enabled': True, 'outerLoop': True, 'productionUrl': 'https://heroes.example.test/api'}))
+        self.assertEqual(delivery.returncode, 0, delivery.stderr)
+        delivery_env = {e['name']: e.get('value') for e in next(d for d in yaml.safe_load_all(delivery.stdout) if d and d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console')['spec']['template']['spec']['containers'][0]['env']}
+        self.assertEqual(delivery_env['AI_SDLC_FLOW_CONSOLE_OUTER_LOOP'], 'true')
+        self.assertEqual(delivery_env['AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL'], 'https://heroes.example.test/api')
+        self.assertEqual(self.render_build(dict(base, console={'enabled': True, 'outerLoop': False, 'productionUrl': ''})).stdout, on.stdout)
+        for bad in ({'enabled': True, 'outerLoop': 'yes'}, {'enabled': True, 'productionUrl': 'javascript:alert(1)'},
+                    {'enabled': True, 'productionUrl': 'https://user:pass@heroes.example.test/'}, {'enabled': True, 'productionUrl': 'https://h.example.test/#x'},
+                    {'enabled': True, 'productionUrl': 'https://h.example.test/"><x'}, {'enabled': True, 'productionUrl': 'https://h/' + 'a' * 520},
+                    {'enabled': True, 'productionUrl': 'HTTPS://h.example.test/'}, {'enabled': True, 'productionUrl': 'https://h.example.test:65536/'},
+                    {'enabled': True, 'productionUrl': 'https://h.example.test/#'}, {'enabled': True, 'productionUrl': 'https://h.example.test/a\\b'},
+                    {'enabled': True, 'productionUrl': 'https://hé.example.test/'}, {'enabled': True, 'productionUrl': 'https://h.example.test/%zz'}):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(self.render_build(dict(base, console=bad)).returncode, 0)
         # Without the policy any pod could reach the console: the chart refuses.
         plain = self.render_build(dict(base, networkPolicy={'enabled': False, 'databaseEgressCIDRs': []}, console={'enabled': True}))
         self.assertNotEqual(plain.returncode, 0)
