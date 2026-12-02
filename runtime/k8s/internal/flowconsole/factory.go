@@ -821,7 +821,10 @@ const (
 	AttributeModule             = "module"
 	AttributeRevision           = "revision"
 	AttributeModules            = "modules"
-	AttributeCarries            = "carries"
+	AttributeModuleCount        = "moduleCount"
+	// DiagnosticPlanUnknown marks the outer loop of a run whose run-start
+	// event (its module plan) is missing or invalid.
+	DiagnosticPlanUnknown = "module-plan-unknown"
 )
 
 // FactoryModule is one module's state in the flow's newest delivery run:
@@ -902,8 +905,14 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 			// Neither a stop nor progress: the carrying run decides.
 			r.superseded = true
 		case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
+			// A stop or block holds until a named retry restarts its stage
+			// or an earlier one: a completed verdict alone (a later stage's,
+			// or a late one of an earlier stage) never clears it.
+			if r.state != "" {
+				break
+			}
 			clear(n)
-			r.reached[n], r.state = e, ""
+			r.reached[n] = e
 		case e.Step == OuterStepVerdict && stopKind(e.Kind):
 			state := MilestoneStopped
 			if e.Kind == flowevent.KindFailed {
@@ -950,19 +959,24 @@ func planEvent(e *flowevent.Event) bool {
 	return e.Stage == StageBuild && e.Step == OuterStepPlan && e.Kind == flowevent.KindStarted
 }
 
-// plannedModules reads a run-start event's modules attribute: module names
-// joined by ':' (the attribute value pattern admits no comma), each a valid
-// name. An invalid list names no module.
+// plannedModules reads a run-start event's module plan: attribute modules,
+// the module names sorted, unique and joined by ':' (the attribute value
+// pattern admits no comma), and attribute moduleCount, their number. An
+// empty, invalid or unsorted list, or a count that does not match, is no
+// plan (nil).
 func plannedModules(e *flowevent.Event) []string {
 	raw := e.Attributes[AttributeModules]
 	if raw == "" {
 		return nil
 	}
 	list := strings.Split(raw, ":")
-	for _, m := range list {
-		if !flowevent.IsName(m) {
+	for i, m := range list {
+		if !flowevent.IsName(m) || (i > 0 && list[i-1] >= m) {
 			return nil
 		}
+	}
+	if e.Attributes[AttributeModuleCount] != strconv.Itoa(len(list)) {
+		return nil
 	}
 	return list
 }
@@ -1027,6 +1041,9 @@ type FactoryProgress struct {
 	// carrying run has not shown on this flow yet: the outer milestones
 	// are pending.
 	Superseded bool `json:"superseded,omitempty"`
+	// PlanUnknown says the newest delivery run has no valid module plan
+	// (run-start event): no outer milestone is reached.
+	PlanUnknown bool `json:"planUnknown,omitempty"`
 }
 
 func verdictCompleted(e flowevent.Event, stage string) bool {
@@ -1177,7 +1194,7 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 	blockAttempt := 0
 	var modules []FactoryModule
 	var run []*flowevent.Event
-	supersededRun := false
+	supersededRun, planUnknown := false, false
 	if outer && len(outerEvents) > 0 {
 		// Valid events only: a revision always, and a module except on the
 		// run-start event. Revisions are ordered by their first event
@@ -1204,13 +1221,14 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		byModule := map[string][]*flowevent.Event{}
 		var names []string
 		var planned []string
+		planSeen := false
 		for _, e := range valid {
 			if e.Attributes[AttributeRevision] != revision {
 				continue
 			}
 			run = append(run, e)
 			if planEvent(e) {
-				planned = plannedModules(e)
+				planned, planSeen = plannedModules(e), true
 				continue
 			}
 			m := e.Attributes[AttributeModule]
@@ -1227,16 +1245,25 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 				names = append(names, m)
 			}
 		}
+		// Without a valid module plan the console cannot tell when every
+		// module is done: no outer milestone is reached (never a fallback
+		// to the modules seen so far).
+		planUnknown = newest != nil && (!planSeen || planned == nil)
 		sort.Strings(names)
 		runs := make([]*moduleRun, 0, len(names))
+		failed := false
 		for _, m := range names {
 			r := runModule(m, byModule[m])
 			runs = append(runs, r)
 			supersededRun = supersededRun || r.superseded
+			failed = failed || r.state == MilestoneFailed || r.state == MilestoneStopped
 		}
+		// A real failure in the run wins over a sibling's superseded.
+		supersededRun = supersededRun && !failed
 		// A milestone is reached once every module reached it, at the
-		// latest module's verdict; a superseded run reaches none.
-		for n := InnerMilestones; n < len(Milestones) && !supersededRun; n++ {
+		// latest module's verdict; a superseded run, or one without a
+		// module plan, reaches none.
+		for n := InnerMilestones; n < len(Milestones) && !supersededRun && !planUnknown; n++ {
 			var at *flowevent.Event
 			for _, r := range runs {
 				e := r.reached[n]
@@ -1273,7 +1300,7 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			}
 			pos := r.position()
 			switch {
-			case supersededRun:
+			case supersededRun || (r.superseded && r.state == ""):
 				m.State, m.Diagnostic, m.At, pos = MilestonePending, DiagnosticSuperseded, nil, InnerMilestones
 			case r.state != "":
 				at := r.at
@@ -1295,6 +1322,8 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 				stopKindOf = flowevent.KindFailed
 			}
 			stop, stopCause, stopAt, stopAttempt, stopModule = worst.pos, worst.diag, worst.at, worst.attempt, worst.name
+		case planUnknown:
+			outerTop, outerBlocked, blockDiagnostic = InnerMilestones, true, DiagnosticPlanUnknown
 		case block != nil:
 			outerTop, outerBlocked, blockDiagnostic, blockModule = block.pos, true, block.diag, block.name
 			blockAt, blockAttempt = block.at, block.attempt
@@ -1395,7 +1424,7 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 		current = started
 	}
 	p := FactoryProgress{Total: total}
-	p.Revision, p.Superseded = revision, supersededRun
+	p.Revision, p.Superseded, p.PlanUnknown = revision, supersededRun, planUnknown && !supersededRun
 	if stop >= 0 {
 		m := &ms[stop]
 		m.State, m.At, m.Attempt, m.Diagnostic, m.Inferred = MilestoneStopped, &stopAt, stopAttempt, stopCause, false

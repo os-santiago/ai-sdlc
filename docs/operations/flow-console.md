@@ -484,20 +484,19 @@ console implements it in `internal/flowconsole/factory.go` (the constants
 
 | Event | Meaning |
 |---|---|
-| step `plan`, kind `started`, stage `build` | **Run start**, emitted once per revision before any module event. It carries `revision` and `attributes.modules`: the selected module names, sorted and joined by `:`. A comma cannot be used because attribute values match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`, which also limits the list to 64 characters. It needs no `module`. The console expects exactly these modules: a module that has not emitted yet keeps every outer milestone from being reached. An invalid list names no module, and then the console counts only the modules that have emitted. |
-| step `verdict`, kind `completed` | The module reached the stage's milestone. Only a verdict reaches a milestone. |
+| step `plan`, kind `started`, stage `build` | **Run start (module plan), required**, emitted once per revision before any module event. It needs no `module`, and it carries:<br>- `revision`;<br>- `attributes.modules`: the selected module names, sorted, unique and joined by `:` (for example `rest-heroes:rest-villains`). A comma cannot be used: attribute values match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`. A list longer than 64 characters is therefore an error, and the controller must not emit it;<br>- `attributes.moduleCount`: the number of names in the list.<br>The console expects exactly these modules: a module that has not emitted yet keeps every outer milestone from being reached. **There is no fallback.** If the plan is missing, empty or invalid (a bad name, a trailing `:`, an unsorted or repeated name), its count is missing or does not match, or it is dropped by the component filter, the plan is unknown: no outer milestone is reached, Built shows blocked with diagnostic `module-plan-unknown`, and the bar reads *module plan unknown* (`progress.planUnknown`). A real stop of a module still shows. |
+| step `verdict`, kind `completed` | The module reached the stage's milestone. Only a verdict reaches a milestone. While the module is stopped or blocked, a completed verdict changes nothing (a later stage's, or a late one of an earlier stage). Only a named retry since the stop, at its stage or an earlier one, lets verdicts count again. |
 | step `verdict`, kind `failed` or `stopped-safely` | The module stopped at the stage. The cause is the diagnostic, else the `reason` or `status` attribute. Only a verdict stops a milestone. |
 | progress steps: `pipeline`, `push` (build), `patch`, `rollout` (deploy), `smoke` (production-verify) | Progress only. A progress step never reaches, stops or clears a milestone, even when it failed or waits. |
 | **Retry**: kind `retried` at a stage, or step `pipeline` kind `started` at `build` with an `attempt` above all the module's earlier events | Restarts that stage and the stages after it. It clears a stop or block only when it is at or before the stopped stage. No other `started` or `waiting` event clears a stop or a block: a smoke wait, a build cleanup or a rollout during a rollback changes nothing. |
 | step `rollback` (stage `deploy`) | A rollback of the module's deploy. While it runs (`started`, `progressed`, `waiting`), deployed is `blocked` with diagnostic `rollback`. Once ended, it stops at deployed, with cause `rolled-back` for kind `completed` or `stopped-safely` or diagnostic `rolled-back`, or with the event's own diagnostic (`rollback-uncertain`, `recovery-failed`, ...) for kind `failed` or `quarantined` or diagnostic `rollback-uncertain`. Deployed and production-verified are then not reached, even after full production. |
-| kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. |
+| kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. A real failure or stop of another module in the same run wins: the bar shows that stop, not *superseded*. |
 | kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. |
 
 **Superseded runs.** When revision B replaces revision A's run, the
-controller emits B's run on every flow lane whose change B includes:
-- on A's lane, without a work item and with `attributes.carries` set to A's
-  revision (informational: the console follows the lane);
-- or only on A's lane.
+controller emits B's run on A's lane too, without a work item, since B
+includes A's change. There is no `carries` attribute: any newer valid
+revision on the lane decides.
 
 On a lane whose newest run is superseded and no newer revision has shown
 yet, the outer milestones are all pending. The bar reads *superseded,

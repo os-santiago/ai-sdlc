@@ -154,3 +154,10 @@ test('a superseded run reads as waiting for the carrying run, never stopped', ()
   assert.strictEqual(progress.moduleLine({ module: 'rest-heroes', state: 'pending', milestone: 'built', diagnostic: 'superseded' }, t),
     'rest-heroes: pending · Built · superseded, waiting for the carrying run');
 });
+
+test('a run without a module plan reads module plan unknown', () => {
+  const f = flow('rrrrrrrbppp', { reached: 7, total: 11, current: 'built', planUnknown: true }, { built: { diagnostic: 'module-plan-unknown' } });
+  assert.strictEqual(progress.summary(f, translator('en')), '7 of 11 · module plan unknown');
+  assert.strictEqual(progress.summary(f, translator('es')), '7 de 11 · plan de módulos desconocido');
+  assert.strictEqual(progress.describe(f.milestones[7], translator('en'), (x) => x), 'Built · blocked: module plan unknown');
+});

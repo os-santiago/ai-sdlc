@@ -59,19 +59,32 @@ func flowWith(t *testing.T, events []flowevent.Event, outer bool) FactoryFlow {
 // deploy or production-verify, owned by delivery-controller). The v2
 // contract does not validate it yet, so it is built without Validate.
 func outerEvent(b *fb, dt time.Duration, stage, kind, diagnostic string) {
+	deliveryEvent(b, dt, "rest-heroes", "0123456789ab", stage, OuterStepVerdict, kind, diagnostic)
+}
+
+// rawDelivery appends one v3 outer event as given.
+func rawDelivery(b *fb, dt time.Duration, module, revision, stage, step, kind, diagnostic string) {
 	b.at = b.at.Add(dt)
 	b.events = append(b.events, flowevent.Event{Version: "ai-sdlc.flow-event/v3", ID: flowevent.NewID("outer-test", strconv.Itoa(b.issue), strconv.Itoa(len(b.events))),
 		Time: b.at, Component: "delivery-controller", Repository: "example-org/service", Issue: b.issue, WorkItem: b.item, Attempt: 1,
-		Stage: stage, Step: "verdict", Kind: kind, Work: flowevent.WorkAutomated, Diagnostic: diagnostic,
-		Attributes: map[string]string{AttributeModule: "rest-heroes", AttributeRevision: "0123456789ab"}})
+		Stage: stage, Step: step, Kind: kind, Work: flowevent.WorkAutomated, Diagnostic: diagnostic,
+		Attributes: map[string]string{AttributeModule: module, AttributeRevision: revision}})
 }
 
 // deliveryEvent is a v3 outer event of one module and revision with its
-// step.
+// step. A revision's first event is preceded by its run-start event naming
+// that module (tests of other plans emit planRun first).
 func deliveryEvent(b *fb, dt time.Duration, module, revision, stage, step, kind, diagnostic string) {
-	outerEvent(b, dt, stage, kind, diagnostic)
-	e := &b.events[len(b.events)-1]
-	e.Step, e.Attributes = step, map[string]string{AttributeModule: module, AttributeRevision: revision}
+	planned := step == OuterStepPlan
+	for _, e := range b.events {
+		planned = planned || (e.Step == OuterStepPlan && e.Attributes[AttributeRevision] == revision)
+	}
+	if !planned && revisionPattern.MatchString(revision) && flowevent.IsName(module) {
+		rawDelivery(b, dt, "", revision, StageBuild, OuterStepPlan, flowevent.KindStarted, "")
+		b.events[len(b.events)-1].Attributes = map[string]string{AttributeRevision: revision, AttributeModules: module, AttributeModuleCount: "1"}
+		dt = 0
+	}
+	rawDelivery(b, dt, module, revision, stage, step, kind, diagnostic)
 }
 
 // deliver runs one module of a revision through the outer stages up to and
@@ -1083,9 +1096,9 @@ func TestProgressBlocksAndSameInstantStops(t *testing.T) {
 
 // planRun emits a revision's run-start event naming its modules.
 func planRun(b *fb, revision, modules string) {
-	deliveryEvent(b, time.Second, "", revision, StageBuild, OuterStepPlan, flowevent.KindStarted, "")
-	e := &b.events[len(b.events)-1]
-	e.Attributes = map[string]string{AttributeRevision: revision, AttributeModules: modules}
+	rawDelivery(b, time.Second, "", revision, StageBuild, OuterStepPlan, flowevent.KindStarted, "")
+	count := strconv.Itoa(len(strings.Split(modules, ":")))
+	b.events[len(b.events)-1].Attributes = map[string]string{AttributeRevision: revision, AttributeModules: modules, AttributeModuleCount: count}
 }
 
 // G1: the run-start event names the expected modules; one that has not
@@ -1105,11 +1118,11 @@ func TestProgressExpectedModules(t *testing.T) {
 	if f := flowWith(t, b.events, true); f.Progress.Reached != 11 {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
-	// An invalid list names no module: the emitted ones count.
+	// An invalid list is no plan: never a fallback to the emitted modules.
 	c := newFB(t, 171).admitted().stage(1, "execution", C(), "").delivered(1)
 	planRun(c, revA, "rest-heroes:Rest_Villains")
 	deliver(c, "rest-heroes", revA, 10)
-	if f := flowWith(t, c.events, true); f.Progress.Reached != 11 || len(f.Modules) != 1 {
+	if f := flowWith(t, c.events, true); f.Progress.Reached != 7 || !f.Progress.PlanUnknown {
 		t.Fatalf("%s %+v %+v", bar(f), f.Progress, f.Modules)
 	}
 	// The run-start event alone: the run is at built.
@@ -1186,7 +1199,6 @@ func TestProgressCarryingRunDecides(t *testing.T) {
 	// The carrying revision's run on this lane (no work item, carries A).
 	planRun(b, revB, "rest-heroes")
 	b.events[len(b.events)-1].WorkItem = ""
-	b.events[len(b.events)-1].Attributes[AttributeCarries] = revA
 	deliver(b, "rest-heroes", revB, 8)
 	if f := flowWith(t, b.events, true); f.Progress.Superseded || bar(f) != "rrrrrrrrrcp" || f.Progress.Revision != revB {
 		t.Fatalf("%s %+v", bar(f), f.Progress)
@@ -1230,8 +1242,8 @@ func TestProgressContractEdges(t *testing.T) {
 		b.events[len(b.events)-1].Attributes = map[string]string{AttributeRevision: revA, AttributeModules: "rest-heroes:rest-villains"}
 	}
 	deliver(b, "rest-heroes", revA, 10)
-	if f := flowWith(t, b.events, true); f.Progress.Reached != 11 || len(f.Modules) != 1 {
-		t.Fatalf("a non-plan event named modules: %s %+v", bar(f), f.Modules)
+	if f := flowWith(t, b.events, true); f.Progress.Reached != 7 || !f.Progress.PlanUnknown {
+		t.Fatalf("a non-plan event named modules: %s %+v", bar(f), f.Progress)
 	}
 	c := newFB(t, 180).admitted().stage(1, "execution", C(), "").delivered(1)
 	deliver(c, "rest-heroes", revA, 8)
@@ -1240,5 +1252,109 @@ func TestProgressContractEdges(t *testing.T) {
 	c.events[len(c.events)-1].Attempt = 2
 	if f := flowWith(t, c.events, true); f.Progress.StoppedAt != MilestoneDeployed {
 		t.Fatalf("a pipeline start outside build cleared the stop: %s %+v", bar(f), f.Progress)
+	}
+}
+
+// H1: while a stop holds, a completed verdict (a later stage's, or a late
+// one of an earlier stage) never clears it; a named retry does.
+func TestProgressCompletedVerdictDoesNotClearAStop(t *testing.T) {
+	b := newFB(t, 181).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliver(b, "rest-heroes", revA, 8)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindFailed, "rollout-failed")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageProductionVerify, OuterStepVerdict, flowevent.KindCompleted, "")
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneDeployed || bar(f) != "rrrrrrrrrfp" {
+		t.Fatalf("a later verdict cleared the stop: %s %+v", bar(f), f.Progress)
+	}
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneDeployed {
+		t.Fatalf("a late build verdict cleared the stop: %s %+v", bar(f), f.Progress)
+	}
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, "patch", flowevent.KindRetried, "")
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageDeploy, OuterStepVerdict, flowevent.KindCompleted, "")
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != "" || bar(f) != "rrrrrrrrrrc" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// A block holds the same way.
+	k := newFB(t, 182).admitted().stage(1, "execution", C(), "").delivered(1)
+	deliveryEvent(k, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindQuarantined, "uncertain")
+	deliveryEvent(k, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+	if f := flowWith(t, k.events, true); milestoneOf(t, f, MilestoneBuilt).State != MilestoneBlocked {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// H2 and H3: a run without a valid module plan reaches no outer milestone
+// and reads "module plan unknown"; a real failure still shows.
+func TestProgressModulePlanUnknown(t *testing.T) {
+	cases := map[string]func(b *fb){
+		"missing": func(b *fb) {},
+		"empty":   func(b *fb) { planRun(b, revA, ""); b.events[len(b.events)-1].Attributes[AttributeModuleCount] = "0" },
+		"trailing colon": func(b *fb) {
+			planRun(b, revA, "rest-heroes:")
+		},
+		"unsorted":  func(b *fb) { planRun(b, revA, "rest-villains:rest-heroes") },
+		"duplicate": func(b *fb) { planRun(b, revA, "rest-heroes:rest-heroes") },
+		"no count": func(b *fb) {
+			planRun(b, revA, "rest-heroes")
+			delete(b.events[len(b.events)-1].Attributes, AttributeModuleCount)
+		},
+		"count off": func(b *fb) {
+			planRun(b, revA, "rest-heroes")
+			b.events[len(b.events)-1].Attributes[AttributeModuleCount] = "2"
+		},
+		"foreign": func(b *fb) { planRun(b, revA, "rest-heroes"); b.events[len(b.events)-1].Component = "worker" },
+		"wrong kind": func(b *fb) {
+			planRun(b, revA, "rest-heroes")
+			b.events[len(b.events)-1].Kind = flowevent.KindProgressed
+		},
+	}
+	for name, plan := range cases {
+		b := newFB(t, 183).admitted().stage(1, "execution", C(), "").delivered(1)
+		plan(b)
+		for _, stage := range []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify} {
+			rawDelivery(b, time.Second, "rest-heroes", revA, stage, OuterStepVerdict, flowevent.KindCompleted, "")
+		}
+		f := flowWith(t, b.events, true)
+		m := milestoneOf(t, f, MilestoneBuilt)
+		if bar(f) != "rrrrrrrbppp" || !f.Progress.PlanUnknown || m.Diagnostic != DiagnosticPlanUnknown || f.Progress.Reached != 7 {
+			t.Errorf("%s: early success without a plan: %s %+v %+v", name, bar(f), f.Progress, m)
+		}
+	}
+	// A real failure in a run without a plan still stops the bar.
+	b := newFB(t, 184).admitted().stage(1, "execution", C(), "").delivered(1)
+	rawDelivery(b, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindCompleted, "")
+	rawDelivery(b, time.Second, "rest-heroes", revA, StageRelease, OuterStepVerdict, flowevent.KindFailed, "digest-mismatch")
+	if f := flowWith(t, b.events, true); f.Progress.StoppedAt != MilestoneReleased || bar(f) != "rrrrrrrpfpp" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	// No outer event at all is not an unknown plan.
+	c := newFB(t, 185).admitted().stage(1, "execution", C(), "").delivered(1)
+	if f := flowWith(t, c.events, true); f.Progress.PlanUnknown || bar(f) != "rrrrrrrcppp" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+}
+
+// A real failure of one module wins over a sibling's superseded.
+func TestProgressFailureWinsOverSupersededSibling(t *testing.T) {
+	b := newFB(t, 186).admitted().stage(1, "execution", C(), "").delivered(1)
+	planRun(b, revA, "rest-heroes:rest-villains")
+	deliver(b, "rest-heroes", revA, 7)
+	deliveryEvent(b, time.Second, "rest-heroes", revA, StageRelease, OuterStepVerdict, flowevent.KindStoppedSafely, DiagnosticSuperseded)
+	deliveryEvent(b, time.Second, "rest-villains", revA, StageBuild, OuterStepVerdict, flowevent.KindFailed, "build-failed")
+	f := flowWith(t, b.events, true)
+	if f.Progress.Superseded || f.Progress.StoppedAt != MilestoneBuilt || f.Progress.Module != "rest-villains" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
+	}
+	if h := moduleOf(t, f, "rest-heroes"); h.Diagnostic != DiagnosticSuperseded || h.State != MilestonePending {
+		t.Fatalf("%+v", f.Modules)
+	}
+}
+
+// A superseded run without a module plan reads superseded, not unknown.
+func TestProgressSupersededWithoutPlan(t *testing.T) {
+	b := newFB(t, 187).admitted().stage(1, "execution", C(), "").delivered(1)
+	rawDelivery(b, time.Second, "rest-heroes", revA, StageBuild, OuterStepVerdict, flowevent.KindStoppedSafely, DiagnosticSuperseded)
+	if f := flowWith(t, b.events, true); !f.Progress.Superseded || f.Progress.PlanUnknown || bar(f) != "rrrrrrrpppp" {
+		t.Fatalf("%s %+v", bar(f), f.Progress)
 	}
 }
