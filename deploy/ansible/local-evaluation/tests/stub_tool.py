@@ -5,7 +5,8 @@ The test copies this file under each tool name with an absolute interpreter
 line. STUB_SCENARIO names a JSON file describing the fake host; every call
 is appended to STUB_CALLS as one JSON line ({"tool", "argv", "stdin"}).
 rm and python3 pass through to the real tools after logging, except for
-python3 tools/dependency_cache_install.py, which the scenario answers.
+python3 tools/dependency_cache_install.py, which the scenario answers. gh repo
+view finds the repositories listed in the scenario's repos.
 """
 import json
 import os
@@ -120,6 +121,10 @@ def gh(s):
         print(SESSION_MARKER, file=sys.stderr)
     elif ARGS[:2] == ['issue', 'view']:
         print('\n'.join(s.get('issueLabels', {}).get(ARGS[2], ['ai-sdlc:shadow'])))
+    elif ARGS[:2] == ['repo', 'view']:
+        if ARGS[2] not in s.get('repos', []):
+            sys.exit(1)
+        print(json.dumps({'name': ARGS[2].split('/', 1)[1]}))
     elif ARGS[:2] == ['issue', 'edit']:
         if '--remove-label' in ARGS and ARGS[2] in s.get('failRemove', []):
             sys.exit(1)

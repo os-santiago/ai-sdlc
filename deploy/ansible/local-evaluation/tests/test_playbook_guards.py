@@ -9,6 +9,7 @@ Run from the repository root:
     python3 -m unittest discover -s deploy/ansible/local-evaluation/tests -v
 """
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = ROOT.parents[2]
 TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3')
 CLUSTER = 'stub-test'
 REPOSITORY = 'Example/App'
@@ -67,6 +69,7 @@ class PlaybookGuards(unittest.TestCase):
                                          'allowedClients': ['10.89.0.1', '10.89.0.9']}))
         self.maas.chmod(0o640)
         self.calls_file = self.tmp / 'calls.jsonl'
+        self.eval_log = self.tmp / 'eval-calls.jsonl'
         self.install_log = self.tmp / 'install-calls.log'
         self.scenario = {
             'clusters': [CLUSTER], 'uid': 'uid-1',
@@ -113,7 +116,8 @@ class PlaybookGuards(unittest.TestCase):
                            PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                            XDG_STATE_HOME=str(self.tmp / 'state'), STUB_SCENARIO=str(self.tmp / 'scenario.json'),
                            STUB_CALLS=str(self.calls_file), STUB_INSTALL_LOG=str(self.install_log),
-                           STUB_INSTALL_SLEEP=getattr(self, 'install_sleep', ''))
+                           STUB_INSTALL_SLEEP=getattr(self, 'install_sleep', ''),
+                           STUB_EVAL_LOG=str(self.eval_log))
         self.calls_file.write_text('')
         command = ['ansible-playbook', str(ROOT / playbook), '-e', '@' + str(self.tmp / 'vars.json')]
         result = subprocess.run(command + (['--check'] if check else []) + (['-vv'] if verbose else []), cwd=ROOT, env=environment,
@@ -438,6 +442,245 @@ class PlaybookGuards(unittest.TestCase):
                          self.output[-3000:])
         self.assertEqual(self.called('gh'), [])
         self.assertFalse(self.install_log.exists())
+
+    # -- evaluation kit playbooks ----------------------------------------------
+
+    RUN_ID = 'run1'
+    EVAL_REPOSITORY = 'os-santiago/ai-sdlc-eval-go-run1'
+
+    def eval_source(self):
+        """The evaluation tools of the fake checkout: stubs, plus the real corpus."""
+        tools = self.source / 'tools/evaluation'
+        (tools / 'corpus/v1').mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / 'tools/evaluation/corpus/v1/corpus.json', tools / 'corpus/v1/corpus.json')
+        body = (ROOT / 'tests/stub_eval_tool.py').read_text()
+        for name in ('eval_repos', 'seed', 'run_battery', 'eval_report'):
+            (tools / (name + '.py')).write_text(body)
+        self.cell = self.tmp / 'out/go'
+        self.repos = self.tmp / 'out/repositories'
+        self.go_ids = [d['id'] for d in json.loads((tools / 'corpus/v1/corpus.json').read_text())['issues']
+                       if d['repository'] == 'go']
+
+    def eval_vars(self, **variables):
+        values = {'ai_sdlc_eval_run_id': self.RUN_ID, 'ai_sdlc_eval_role': 'go', 'ai_sdlc_eval_cell': 'hosted-api',
+                  'ai_sdlc_eval_cell_dir': str(self.cell), 'ai_sdlc_eval_repos_dir': str(self.repos),
+                  'ai_sdlc_images_lock': str(self.tmp / 'images/images.lock.json'), 'ai_sdlc_revision': ''}
+        values.update(variables)
+        return values
+
+    def eval_calls(self, tool):
+        if not self.eval_log.exists():
+            return []
+        return [c['argv'] for c in map(json.loads, self.eval_log.read_text().splitlines()) if c['tool'] == tool]
+
+    def commit_source(self):
+        """Make the fake checkout a repository and return its revision, which the playbooks check."""
+        git = ['git', '-C', str(self.source), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
+        subprocess.run(git + ['init', '--quiet'], check=True)
+        subprocess.run(git + ['add', '--all'], check=True)
+        subprocess.run(git + ['commit', '--quiet', '-m', 'fixture'], check=True)
+        return subprocess.run(git + ['rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+
+    def seed_record(self, ids=None):
+        self.cell.mkdir(parents=True, exist_ok=True)
+        rows = [{'id': i, 'repository': self.EVAL_REPOSITORY, 'action': 'exists', 'number': 10 + n}
+                for n, i in enumerate(ids if ids is not None else self.go_ids)]
+        (self.cell / 'seed.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n{"summary": {}}\n')
+
+    def test_corpus_creates_the_repository_once_and_reseeds_idempotently(self):
+        self.eval_source()
+        self.assertEqual(self.run_playbook('corpus.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.eval_calls('eval_repos'), [['create', '--role', 'go', '--run-id', self.RUN_ID, '--work-dir',
+                                                          str(self.repos), '--owner', 'os-santiago']])
+        seeds = self.eval_calls('seed')
+        self.assertEqual(len(seeds), 1)
+        self.assertEqual(seeds[0][seeds[0].index('--repository') + 1], 'go=' + self.EVAL_REPOSITORY)
+        self.assertEqual(seeds[0][seeds[0].index('--only') + 1].split(','), self.go_ids)
+        self.assertEqual(json.loads((self.cell / 'repository.json').read_text())['repository'], self.EVAL_REPOSITORY)
+        self.assertEqual(stat.S_IMODE((self.cell / 'seed.jsonl').stat().st_mode), 0o600)
+        # A rerun with the same run id reuses the repository and reseeds (seed.py matches by title).
+        self.scenario['repos'] = [self.EVAL_REPOSITORY]
+        self.eval_log.unlink()
+        self.assertEqual(self.run_playbook('corpus.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.eval_calls('eval_repos'), [])
+        self.assertEqual(len(self.eval_calls('seed')), 1)
+
+    def test_corpus_refuses_an_existing_repository_without_this_runs_record(self):
+        self.eval_source()
+        self.scenario['repos'] = [self.EVAL_REPOSITORY]
+        self.assert_failed('corpus.yml', 'it is not reused', **self.eval_vars())
+        self.assertEqual(self.eval_calls('eval_repos'), [])
+        self.assertEqual(self.eval_calls('seed'), [])
+
+    def test_corpus_refuses_a_recorded_repository_that_is_gone(self):
+        self.eval_source()
+        self.assertEqual(self.run_playbook('corpus.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.scenario['repos'] = []
+        self.eval_log.unlink()
+        self.assert_failed('corpus.yml', 'which no longer exists', **self.eval_vars())
+        self.assertEqual(self.eval_calls('seed'), [])
+
+    def test_corpus_check_mode_creates_nothing(self):
+        self.eval_source()
+        self.assertEqual(self.run_playbook('corpus.yml', check=True, **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.eval_calls('eval_repos'), [])
+        self.assertEqual(self.eval_calls('seed'), [])
+        self.assertFalse((self.cell / 'repository.json').exists())
+
+    def test_run_scores_the_seeded_issues_once(self):
+        self.eval_source()
+        self.seed_record()
+        revision = self.commit_source()
+        self.assertEqual(self.run_playbook('run.yml', **self.eval_vars(ai_sdlc_revision=revision)), 0, self.output[-3000:])
+        runs = self.eval_calls('run_battery')
+        self.assertEqual(len(runs), 1)
+        argv = runs[0]
+        value = lambda flag: argv[argv.index(flag) + 1]
+        self.assertEqual(value('--repository'), self.EVAL_REPOSITORY)
+        self.assertEqual(value('--issues'), ','.join(str(10 + n) for n in range(len(self.go_ids))))
+        self.assertEqual(value('--corpus'), str(self.source / 'tools/evaluation/corpus/v1/corpus.json'))
+        self.assertEqual((value('--cell-model-path'), value('--attempts'), value('--timeout-minutes'), value('--settle-minutes')),
+                         ('hosted-api', '2', '15', '5'))
+        self.assertEqual(value('--installation-revision'), revision)
+        self.assertEqual(value('--kubeconfig'), str(self.state / 'kubeconfig'))
+        # A finished report is never run again.
+        self.eval_log.unlink()
+        self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.eval_calls('run_battery'), [])
+
+    def test_run_keeps_a_partial_battery_and_runs_again(self):
+        self.eval_source()
+        self.seed_record()
+        (self.cell / 'battery.json').write_text(json.dumps({'issues': [], 'inProgress': []}))
+        self.assertEqual(self.run_playbook('run.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(len(self.eval_calls('run_battery')), 1)
+        partial = glob.glob(str(self.cell / 'battery-partial-*.json'))
+        self.assertEqual(len(partial), 1)
+        self.assertIn('inProgress', json.loads(Path(partial[0]).read_text()))
+
+    def test_run_requires_every_definition_seeded(self):
+        self.eval_source()
+        self.seed_record(self.go_ids[:-1])
+        self.assert_failed('run.yml', 'lacks issue numbers for ' + self.go_ids[-1], **self.eval_vars())
+        self.assertEqual(self.eval_calls('run_battery'), [])
+
+    def test_run_refuses_a_cluster_without_its_ownership_record(self):
+        self.eval_source()
+        self.seed_record()
+        (self.state / 'ownership.json').unlink()
+        self.assert_failed('run.yml', 'no matching installer ownership record', **self.eval_vars())
+        self.assertEqual(self.eval_calls('run_battery'), [])
+
+    def test_report_joins_the_measurement_and_the_console_once(self):
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = ['execution_requests']
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        reports = self.eval_calls('eval_report')
+        self.assertEqual(len(reports), 1)
+        argv = reports[0]
+        measured = sorted((self.cell / 'measure').glob('report-*.json'))
+        self.assertEqual(len(measured), 1)
+        self.assertEqual(argv[argv.index('--measure') + 1], str(measured[0]))
+        self.assertIn('--fetch-console', argv)
+        expect = {d['id']: d['expect'] for d in json.loads(
+            (self.source / 'tools/evaluation/corpus/v1/corpus.json').read_text())['issues']}
+        seeded = [argv[i + 1] for i, a in enumerate(argv) if a == '--seeded']
+        self.assertEqual(seeded, ['%s#%d=%s' % (self.EVAL_REPOSITORY, 10 + n, expect[i]) for n, i in enumerate(self.go_ids)])
+        self.assertTrue((self.cell / 'report/eval-report.md').exists())
+        # The report is kept on a rerun.
+        self.eval_log.unlink()
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertEqual(self.eval_calls('eval_report'), [])
+
+    def test_report_rebuilds_from_saved_console_documents(self):
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        (self.cell / 'report').mkdir(parents=True)
+        for name in ('factory', 'work'):
+            (self.cell / 'report' / (name + '.json')).write_text('{}')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        argv = self.eval_calls('eval_report')[0]
+        self.assertNotIn('--fetch-console', argv)
+        self.assertEqual(argv[argv.index('--factory') + 1], str(self.cell / 'report/factory.json'))
+
+    def test_report_refetches_after_a_half_saved_console_fetch(self):
+        self.eval_source()
+        self.seed_record()
+        self.scenario['tables'] = []
+        self.scenario['measurement'] = json.loads((ROOT / 'tests/fixtures/measurement.json').read_text())
+        (self.cell / 'report').mkdir(parents=True)
+        (self.cell / 'report/factory.json').write_text('{"stale": true}')
+        self.assertEqual(self.run_playbook('report.yml', **self.eval_vars()), 0, self.output[-3000:])
+        self.assertIn('--fetch-console', self.eval_calls('eval_report')[0])
+        self.assertEqual(json.loads((self.cell / 'report/factory.json').read_text()), {})
+
+    # -- images: release-lock mode -------------------------------------------
+
+    def release_lock(self, tag, console=None):
+        directory = self.tmp / 'release'
+        directory.mkdir(exist_ok=True)
+        (directory / 'images.lock.json').write_text(json.dumps({'image': {'tag': tag}}))
+        if console is not None:
+            (directory / 'console-images.json').write_text(json.dumps({'revision': console}))
+        return directory / 'images.lock.json'
+
+    def test_images_release_lock_is_used_as_is(self):
+        revision = self.commit_source()
+        lock = self.release_lock(revision, console=revision)
+        self.assertEqual(self.run_playbook('images.yml', ai_sdlc_revision=revision, ai_sdlc_images_mode='release-lock',
+                                           ai_sdlc_images_lock=str(lock)), 0, self.output[-3000:])
+        self.assertEqual(self.called('gh'), [])
+        self.assertIn('Image lock: ' + str(lock), self.output)
+
+    def test_images_release_lock_must_name_the_revision(self):
+        revision = self.commit_source()
+        lock = self.release_lock('e' * 40, console=revision)
+        self.assert_failed('images.yml', 'not ai_sdlc_revision', ai_sdlc_revision=revision,
+                           ai_sdlc_images_mode='release-lock', ai_sdlc_images_lock=str(lock))
+        lock = self.release_lock(revision, console='e' * 40)
+        self.assert_failed('images.yml', 'missing or pins another revision', ai_sdlc_revision=revision,
+                           ai_sdlc_images_mode='release-lock', ai_sdlc_images_lock=str(lock))
+        self.assertEqual(self.called('gh'), [])
+
+    def test_images_release_lock_refuses_a_symbolic_link(self):
+        revision = self.commit_source()
+        lock = self.release_lock(revision, console=revision)
+        link = self.tmp / 'release/link.json'
+        link.symlink_to(lock)
+        self.assert_failed('images.yml', 'is not a regular file', ai_sdlc_revision=revision,
+                           ai_sdlc_images_mode='release-lock', ai_sdlc_images_lock=str(link))
+
+    # -- cluster: per-run evaluation manifest ----------------------------------
+
+    def test_cluster_installs_through_eval_repos_with_the_manifest(self):
+        self.eval_source()
+        manifest = str(self.repos / 'ai-sdlc-eval-go-run1.project.json')
+        self.assertEqual(self.run_playbook('cluster.yml', ai_sdlc_eval_manifest=manifest,
+                                           ai_sdlc_install_flags={'merge': True, 'workers': 2}), 0, self.output[-3000:])
+        self.assertEqual(self.install_log.read_text().split(),
+                         ['eval_repos.py', 'install', '--manifest', manifest, '--', 'local', '--cluster', CLUSTER,
+                          '--provider', 'podman', '--merge', '--workers', '2'])
+
+    def test_cluster_refuses_manifest_flags_beside_the_evaluation_manifest(self):
+        manifest = str(self.tmp / 'ai-sdlc-eval-go-run1.project.json')
+        self.assert_failed('cluster.yml', 'must not set repository or project-manifest', ai_sdlc_eval_manifest=manifest,
+                           ai_sdlc_install_flags={'repository': REPOSITORY})
+        self.assert_failed('cluster.yml', 'ai-sdlc-eval-<role>-<run id>.project.json',
+                           ai_sdlc_eval_manifest=str(self.tmp / 'other.project.json'), ai_sdlc_install_flags={})
+        self.assertFalse(self.install_log.exists())
+
+    def test_site_leaves_the_host_allowlist_off_by_default(self):
+        before = self.maas.read_text()
+        self.assertEqual(self.run_playbook('site.yml', ai_sdlc_site_images=False, ai_sdlc_site_caches=False), 0,
+                         self.output[-3000:])
+        self.assertTrue(self.install_log.exists())
+        self.assertEqual(self.maas.read_text(), before)
+        self.assertEqual(self.called('systemctl'), [])
+
 
     # -- measure -------------------------------------------------------------
 

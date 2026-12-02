@@ -9,6 +9,12 @@ on:
       - 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
       - 'runtime/k8s/components/admission-controller/internal/admission/*.go'
       - 'examples/*.project.json'
+      # The kit validates against the schema and renders flags with the playbooks' filter.
+      - 'spec/evaluation.schema.json'
+      - 'examples/evaluation.json'
+      - 'deploy/ansible/local-evaluation/kit-requirements.txt'
+      - 'deploy/ansible/local-evaluation/requirements.txt'
+      - 'deploy/ansible/local-evaluation/filter_plugins/**'
   push:
     branches: [main]
     paths:
@@ -19,6 +25,12 @@ on:
       - 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
       - 'runtime/k8s/components/admission-controller/internal/admission/*.go'
       - 'examples/*.project.json'
+      # The kit validates against the schema and renders flags with the playbooks' filter.
+      - 'spec/evaluation.schema.json'
+      - 'examples/evaluation.json'
+      - 'deploy/ansible/local-evaluation/kit-requirements.txt'
+      - 'deploy/ansible/local-evaluation/requirements.txt'
+      - 'deploy/ansible/local-evaluation/filter_plugins/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Test the corpus, the seeding tool, the battery runner, the summarizer and the evaluation report
+      - name: Test the corpus, the seeding tool, the battery runner, the summarizer, the evaluation report and the kit
         run: python3 -m unittest discover -s tools/evaluation -p 'test_*.py' -v
       # A smoke test of the parser on every committed report, not a gate claim:
       # the reports predate the cell metadata, so they are pooled into one cell

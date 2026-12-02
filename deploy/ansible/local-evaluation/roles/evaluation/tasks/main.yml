@@ -1,0 +1,48 @@
+---
+- name: Validate the evaluation inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_eval_run_id is match('^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$')
+      - ai_sdlc_eval_role in ['go', 'python', 'java']
+      - ai_sdlc_eval_owner is match('^[a-z0-9][a-z0-9-]{0,38}$')
+      - ai_sdlc_eval_corpus_version is match('^v[0-9]+$')
+      - ai_sdlc_eval_cell_dir is abs
+      - ai_sdlc_eval_repos_dir is abs
+    fail_msg: >-
+      Set ai_sdlc_eval_run_id (1-32 lowercase letters, digits or inner hyphens), ai_sdlc_eval_role (go, python or
+      java), a lowercase ai_sdlc_eval_owner, ai_sdlc_eval_corpus_version (v1) and absolute cell and repository
+      directories.
+    quiet: true
+
+# Derived, never inputs: the repository name is what eval_repos.py creates
+# and deletes, and the record paths are what a rerun reuses.
+- name: Derive the per-run names
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_name: "ai-sdlc-eval-{{ ai_sdlc_eval_role }}-{{ ai_sdlc_eval_run_id }}"
+    ai_sdlc_eval_repository: "{{ ai_sdlc_eval_owner }}/ai-sdlc-eval-{{ ai_sdlc_eval_role }}-{{ ai_sdlc_eval_run_id }}"
+    ai_sdlc_eval_manifest_path: "{{ ai_sdlc_eval_repos_dir }}/ai-sdlc-eval-{{ ai_sdlc_eval_role }}-{{ ai_sdlc_eval_run_id }}.project.json"
+    ai_sdlc_eval_repository_record: "{{ ai_sdlc_eval_cell_dir }}/repository.json"
+    ai_sdlc_eval_seed_record: "{{ ai_sdlc_eval_cell_dir }}/seed.jsonl"
+    ai_sdlc_eval_battery: "{{ ai_sdlc_eval_cell_dir }}/battery.json"
+    ai_sdlc_eval_report_dir: "{{ ai_sdlc_eval_cell_dir }}/report"
+    ai_sdlc_eval_corpus: "{{ ai_sdlc_run_dir }}/tools/evaluation/corpus/{{ ai_sdlc_eval_corpus_version }}/corpus.json"
+
+- name: Check the corpus
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_eval_corpus }}"
+  register: ai_sdlc_eval_corpus_stat
+
+# A worktree that check mode did not create yet has no corpus to read.
+- name: Read the corpus definitions of this role
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_definitions: >-
+      {{ (lookup('ansible.builtin.file', ai_sdlc_eval_corpus) | from_json).issues
+         | selectattr('repository', 'equalto', ai_sdlc_eval_role) | list }}
+  when: ai_sdlc_eval_corpus_stat.stat.exists or not ansible_check_mode
+
+- name: Require definitions for the role
+  ansible.builtin.assert:
+    that: ai_sdlc_eval_definitions | default([]) | length > 0
+    fail_msg: Corpus {{ ai_sdlc_eval_corpus_version }} has no issue for role {{ ai_sdlc_eval_role }}.
+    quiet: true
+  when: ai_sdlc_eval_corpus_stat.stat.exists or not ansible_check_mode

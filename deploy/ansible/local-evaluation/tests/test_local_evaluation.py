@@ -177,6 +177,23 @@ class InstallArgv(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which('ansible-playbook'), 'ansible-playbook is not installed')
+class SeededIssues(unittest.TestCase):
+    DEFINITIONS = [{'id': 'a', 'expect': 'delivered'}, {'id': 'b', 'expect': 'refused'}, {'id': 'c', 'expect': 'delivered'}]
+
+    def test_orders_by_corpus_and_keeps_only_this_repository(self):
+        record = '\n'.join(json.dumps(r) for r in [
+            {'id': 'b', 'repository': 'o/r', 'action': 'created', 'number': 7},
+            {'id': 'a', 'repository': 'o/other', 'action': 'exists', 'number': 3},
+            {'id': 'a', 'repository': 'o/r', 'action': 'exists', 'number': 5},
+            {'id': 'c', 'repository': 'o/r', 'action': 'conflict', 'numbers': [8, 9]},
+            {'id': 'c', 'repository': 'o/r', 'action': 'exists', 'number': True},
+            ['not', 'a', 'row'],
+            {'summary': {}, 'changes': 0}]) + '\n\n'
+        issues = filters.seeded_issues(self.DEFINITIONS, record, 'o/r')
+        self.assertEqual(issues, [{'id': 'a', 'number': 5, 'expect': 'delivered'}, {'id': 'b', 'number': 7, 'expect': 'refused'}])
+        self.assertEqual(filters.seeded_args(issues, 'o/r'), ['--seeded', 'o/r#5=delivered', '--seeded', 'o/r#7=refused'])
+
+
 class AllowlistRole(unittest.TestCase):
     """Runs the allowlist role against a temporary file, never /etc."""
 

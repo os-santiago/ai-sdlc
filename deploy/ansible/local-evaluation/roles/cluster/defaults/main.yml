@@ -12,6 +12,11 @@ ai_sdlc_delete_shared_dir: true
 # come from ai_sdlc_cluster and ai_sdlc_provider. Values are paths, never
 # credentials. See examples/quarkus.yml for a recorded flag set.
 ai_sdlc_install_flags: {}
+# Filled per-run evaluation manifest (tools/evaluation/eval_repos.py create).
+# When set, the installer runs through eval_repos.py install, which takes
+# --repository and --project-manifest from the manifest and completes the
+# two-pass merge-ruleset step; ai_sdlc_install_flags must not set either.
+ai_sdlc_eval_manifest: ""
 ai_sdlc_install_timeout_minutes: 60
 ai_sdlc_install_log: "{{ ai_sdlc_work_dir }}/install-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}.log"
 # Allowlist the node addresses in the host model service as soon as the nodes

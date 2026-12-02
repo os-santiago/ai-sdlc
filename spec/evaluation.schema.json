@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/os-santiago/ai-sdlc/spec/evaluation.schema.json",
+  "title": "AI-SDLC evaluation run v1",
+  "description": "One configuration file for ./install.sh eval: release, owner, corpus, model, cluster, run budget and output directory. Paths are names of files, never their content; relative paths resolve against the directory of the configuration file. No field holds a credential.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "runId", "release", "owner", "corpus", "model", "cluster", "run", "output"],
+  "properties": {
+    "apiVersion": {"const": "ai-sdlc.io/evaluation/v1"},
+    "kind": {"const": "Evaluation"},
+    "runId": {
+      "description": "Names the per-run repositories (OWNER/ai-sdlc-eval-<role>-<runId>). A rerun with the same runId and output reuses what exists.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$"
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision"],
+      "properties": {
+        "revision": {"description": "Full commit of the ai-sdlc source whose images and tools run.", "type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "tag": {"description": "Optional release tag; must resolve to revision.", "type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"},
+        "imagesLock": {"description": "Image lock prepared earlier (release-lock mode), with console-images.json beside it. Its image tag must equal revision.", "$ref": "#/$defs/path"},
+        "imagesRun": {"description": "containers workflow run of revision (run mode). Without imagesLock or imagesRun the push run of revision on main is looked up.", "type": "integer", "minimum": 1}
+      },
+      "not": {"required": ["imagesLock", "imagesRun"]}
+    },
+    "owner": {
+      "description": "GitHub organization or user that owns the per-run repositories.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,38}$"
+    },
+    "corpus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "roles"],
+      "properties": {
+        "version": {"enum": ["v1"]},
+        "roles": {
+          "description": "Repository roles to evaluate, one cell each, in this order.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["go", "python", "java"]}
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["upstream", "cell"],
+      "properties": {
+        "upstream": {"description": "Model upstream document (./install.sh --model-upstream).", "$ref": "#/$defs/path"},
+        "credentialFile": {"description": "Optional credential file (./install.sh --model-credential-file). Read by the installer only.", "$ref": "#/$defs/path"},
+        "cell": {"description": "Model label of the evaluation cell, for example hosted-api or local-llama.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"}
+      }
+    },
+    "cluster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "description": "kind cluster recreated for every cell. Only ai-sdlc-eval-* names are accepted, so the kit never recreates a cluster another workflow uses.",
+          "type": "string",
+          "pattern": "^ai-sdlc-eval-[a-z0-9]([a-z0-9-]{0,21}[a-z0-9])?$"
+        },
+        "provider": {"enum": ["podman", "docker"]},
+        "workers": {"type": "integer", "minimum": 0, "maximum": 8},
+        "hostAllowlist": {
+          "description": "Opt-in: allowlist the kind node addresses in a host model service (ai-sdlc-local-maas) while the installer runs.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "keep": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$"}},
+            "pruneNetwork": {"type": "string", "pattern": "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$"}
+          }
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+        "timeoutMinutes": {"description": "Per-issue attempt timeout; a corpus definition's timeoutMinutes raises it.", "type": "integer", "minimum": 5, "maximum": 240},
+        "settleMinutes": {"type": "integer", "minimum": 0, "maximum": 60}
+      }
+    },
+    "install": {
+      "description": "Extra ./install.sh local flags (name without --: string, integer or boolean; false drops a kit default). The kit sets cluster, provider, repository, project-manifest, images, model-upstream, model-credential-file and workers itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "flags": {"$ref": "#/$defs/flags"},
+        "roleFlags": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "go": {"$ref": "#/$defs/flags"},
+            "python": {"$ref": "#/$defs/flags"},
+            "java": {"$ref": "#/$defs/flags"}
+          }
+        }
+      }
+    },
+    "output": {"description": "Report directory of this run.", "$ref": "#/$defs/path"}
+  },
+  "$defs": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+    "flags": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"},
+      "additionalProperties": {"type": ["string", "integer", "boolean"]}
+    }
+  }
+}

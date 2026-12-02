@@ -1,0 +1,49 @@
+---
+# A lock prepared earlier (for example published with a release) is used as
+# it is: nothing is looked up, downloaded or written. It must be a regular
+# file whose image tag is the revision, so the cell records what it ran.
+- name: Check the release lock
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_images_lock }}"
+    follow: false
+  register: ai_sdlc_images_release_stat
+
+- name: Require the release lock as a regular file
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_images_lock is abs
+      - ai_sdlc_images_release_stat.stat.isreg | default(false)
+    fail_msg: "Release lock {{ ai_sdlc_images_lock }} is not a regular file (absolute path, no symbolic link)."
+    quiet: true
+
+- name: Read the release lock
+  ansible.builtin.set_fact:
+    ai_sdlc_images_release: "{{ lookup('ansible.builtin.file', ai_sdlc_images_lock) | from_json }}"
+
+- name: Require the lock of the revision
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_revision is match('^[0-9a-f]{40}$')
+      - ai_sdlc_images_release.image.tag | default('') == ai_sdlc_revision
+    fail_msg: >-
+      {{ ai_sdlc_images_lock }} pins images of {{ ai_sdlc_images_release.image.tag | default('no revision') }},
+      not ai_sdlc_revision {{ ai_sdlc_revision }}.
+    quiet: true
+
+- name: Check the console image pin beside it
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_images_lock | dirname }}/console-images.json"
+    follow: false
+  register: ai_sdlc_images_release_console
+  when: ai_sdlc_images_include_console | bool
+
+- name: Require the console pin of the revision
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_images_release_console.stat.isreg | default(false)
+      - >-
+        (lookup('ansible.builtin.file', ai_sdlc_images_lock | dirname + '/console-images.json') | from_json).revision
+        | default('') == ai_sdlc_revision
+    fail_msg: "{{ ai_sdlc_images_lock | dirname }}/console-images.json is missing or pins another revision."
+    quiet: true
+  when: ai_sdlc_images_include_console | bool

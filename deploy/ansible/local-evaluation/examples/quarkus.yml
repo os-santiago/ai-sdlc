@@ -34,7 +34,10 @@ ai_sdlc_install_flags:
   generation-tool-calls: 4
   generation-tool-seconds: 240
 
-# Allow the node addresses while the installer runs; keep the bridge gateway.
+# Allow the node addresses in this host's model service while the installer
+# runs (opt-in: site.yml leaves the allowlist off by default); keep the
+# bridge gateway.
+ai_sdlc_site_allowlist: true
 ai_sdlc_allowlist_keep: [10.89.0.1]
 ai_sdlc_allowlist_prune_network: 10.89.0.0/24
 

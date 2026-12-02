@@ -1,0 +1,114 @@
+---
+- name: Create the cell and repository directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ ai_sdlc_eval_cell_dir }}"
+    - "{{ ai_sdlc_eval_repos_dir }}"
+
+- name: Check for this run's repository record
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_eval_repository_record }}"
+  register: ai_sdlc_eval_record_stat
+
+- name: Look up the per-run repository
+  ansible.builtin.command:
+    argv: [gh, repo, view, "{{ ai_sdlc_eval_repository }}", --json, name]
+  register: ai_sdlc_eval_repo_view
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# Reuse only what this run created: a repository without the run's record
+# may be someone else's, or a half-created one the operator must review.
+- name: Refuse a repository this run has no record of
+  ansible.builtin.assert:
+    that: ai_sdlc_eval_record_stat.stat.exists or ai_sdlc_eval_repo_view.rc != 0
+    fail_msg: >-
+      {{ ai_sdlc_eval_repository }} exists, but {{ ai_sdlc_eval_repository_record }} does not record creating it;
+      it is not reused. Review it and delete it (tools/evaluation/eval_repos.py delete --repository
+      {{ ai_sdlc_eval_repository }} --yes), or choose another run id.
+    quiet: true
+
+- name: Refuse a recorded repository that is gone
+  ansible.builtin.assert:
+    that: not ai_sdlc_eval_record_stat.stat.exists or ai_sdlc_eval_repo_view.rc == 0
+    fail_msg: >-
+      {{ ai_sdlc_eval_repository_record }} records {{ ai_sdlc_eval_repository }}, which no longer exists;
+      start a new run (new run id and output directory).
+    quiet: true
+
+- name: Create the per-run repository
+  when: not ai_sdlc_eval_record_stat.stat.exists
+  block:
+    - name: Create it from the corpus baseline tag
+      ansible.builtin.command:
+        argv: [python3, tools/evaluation/eval_repos.py, create, --role, "{{ ai_sdlc_eval_role }}",
+               --run-id, "{{ ai_sdlc_eval_run_id }}", --work-dir, "{{ ai_sdlc_eval_repos_dir }}",
+               --owner, "{{ ai_sdlc_eval_owner }}"]
+        chdir: "{{ ai_sdlc_run_dir }}"
+      register: ai_sdlc_eval_created
+      changed_when: true
+
+    - name: Record the repository
+      ansible.builtin.copy:
+        content: "{{ ai_sdlc_eval_created.stdout }}\n"
+        dest: "{{ ai_sdlc_eval_repository_record }}"
+        mode: "0600"
+      when: not ansible_check_mode
+
+- name: Read the repository record
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_record: "{{ lookup('ansible.builtin.file', ai_sdlc_eval_repository_record) | from_json }}"
+  when: not ansible_check_mode or ai_sdlc_eval_record_stat.stat.exists
+
+- name: Check the recorded manifest
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_eval_manifest_path }}"
+  register: ai_sdlc_eval_manifest_stat
+
+- name: Require the record of this repository and its manifest
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_eval_record.repository == ai_sdlc_eval_repository
+      - ai_sdlc_eval_record.role == ai_sdlc_eval_role
+      - ai_sdlc_eval_record.manifest == ai_sdlc_eval_manifest_path
+      - ai_sdlc_eval_manifest_stat.stat.isreg | default(false)
+    fail_msg: >-
+      {{ ai_sdlc_eval_repository_record }} does not record {{ ai_sdlc_eval_repository }} with the manifest
+      {{ ai_sdlc_eval_manifest_path }}; start a new run.
+    quiet: true
+  when: ai_sdlc_eval_record is defined
+
+# seed.py is idempotent: issues already seeded are matched by title and
+# label, never created twice; a conflict creates nothing (exit 2).
+- name: Seed the corpus issues of this role
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', 'tools/evaluation/seed.py', '--corpus', ai_sdlc_eval_corpus,
+          '--repository', ai_sdlc_eval_role + '=' + ai_sdlc_eval_repository,
+          '--only', ai_sdlc_eval_definitions | map(attribute='id') | join(',')] }}
+    chdir: "{{ ai_sdlc_run_dir }}"
+  register: ai_sdlc_eval_seeded
+  changed_when: "'\"action\": \"created\"' in ai_sdlc_eval_seeded.stdout"
+
+- name: Record the seeded issues
+  ansible.builtin.copy:
+    content: "{{ ai_sdlc_eval_seeded.stdout }}\n"
+    dest: "{{ ai_sdlc_eval_seed_record }}"
+    mode: "0600"
+  when: not ansible_check_mode
+
+- name: Check the seeded issues
+  ansible.builtin.include_role:
+    name: evaluation
+    tasks_from: seeded
+  when: not ansible_check_mode
+
+- name: Report the corpus
+  ansible.builtin.debug:
+    msg: >-
+      {{ ai_sdlc_eval_repository }}:
+      {{ ai_sdlc_eval_issues | default([]) | map(attribute='number') | map('string') | join(', ') or 'not seeded (check mode)' }}

@@ -13,6 +13,9 @@ Start here:
 - [Latest end-to-end evidence](evidence/2026-11-20-issue-only-e2e.md).
 - [Evaluation harness](operations/evaluation-harness.md): delivery rates per
   repository and model path, with 95% intervals and the Beta gate check.
+- [Evaluate](evaluate.md) (draft): `./install.sh eval` runs the corpus on
+  fresh per-run repositories and clusters and writes the joined report, from
+  one configuration file.
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
 - [Runtime metrics](operations/metrics.md): queue depth, safe stops, model
   calls and deliveries, and how to scrape them.

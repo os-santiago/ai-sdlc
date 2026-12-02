@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""./install.sh eval: one configuration file drives an evaluation run.
+
+The configuration (ai-sdlc.io/evaluation/v1, spec/evaluation.schema.json)
+names the release, the owner of the per-run repositories, the corpus roles,
+the model, the cluster, the run budget and the output directory. The kit
+validates it, then runs the local-evaluation playbooks
+(deploy/ansible/local-evaluation) phase by phase:
+
+  images                  image lock of the release (once)
+  per role, in order:
+    corpus                per-run repository (eval_repos.py) and seeded issues (seed.py)
+    cluster               recreate the cluster, install with the per-run manifest
+    caches                Tekton and dependency caches (java only)
+    run                   run_battery.py --corpus
+    report                measure.yml, the console documents, eval_report.py
+
+Every phase is timestamped in <output>/timeline.json, and its Ansible output
+is kept in <output>/logs/. A rerun with the same configuration and output
+skips the phases already done, so an interrupted run resumes; the playbooks
+themselves reuse the run's repository and seeded issues.
+
+--check prints the plan and changes nothing: no virtual environment, no
+file, no playbook. The front end is standard library only, but the run
+itself needs Ansible: the kit installs the hash-pinned
+deploy/ansible/local-evaluation/kit-requirements.txt into a virtual
+environment under the user cache (or uses --ansible-playbook).
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+import evalcorpus  # noqa: E402
+import eval_repos  # noqa: E402
+
+SCHEMA = ROOT / 'spec' / 'evaluation.schema.json'
+PLAYBOOKS = ROOT / 'deploy' / 'ansible' / 'local-evaluation'
+REQUIREMENTS = PLAYBOOKS / 'kit-requirements.txt'
+STATE_VERSION = 'ai-sdlc.evaluation-kit-state/v1'
+CONFIG_LIMIT = 1 << 20
+VENV_MARKER = '.ai-sdlc-kit-requirements'
+
+RUN_DEFAULTS = {'attempts': 2, 'timeoutMinutes': 15, 'settleMinutes': 5}
+CLUSTER_DEFAULTS = {'provider': 'podman', 'workers': 2}
+# ./install.sh local flags of every cell, before the configuration's own.
+BASE_FLAGS = {
+    'environment': 'ai-sdlc-production',
+    'profile': 'verification',
+    'independent-review': True,
+    'publication': True,
+    'merge': True,
+    'review-repair': True,
+    'github-auth': 'gh-cli',
+    'flow-console': True,
+    'shared-storage': True,
+}
+ROLE_FLAGS = {'java': {'tekton-ci': True, 'dependency-proxy': 'maven'}}
+# Set by the kit from dedicated fields; never from install.flags.
+RESERVED_FLAGS = ('cluster', 'provider', 'repository', 'project-manifest', 'images', 'model-upstream',
+                  'model-credential-file', 'workers')
+# Catalog modules whose Maven dependencies fill a Java cell's Tekton cache.
+JAVA_FILL_MODULES = ['rest-villains']
+JSON_KEYWORDS = {'$schema', '$id', 'title', 'description', '$defs', 'type', 'const', 'enum', 'pattern', 'minimum',
+                 'maximum', 'minLength', 'maxLength', 'required', 'properties', 'additionalProperties', 'items',
+                 'minItems', 'maxItems', 'uniqueItems', 'not', '$ref', 'propertyNames'}
+
+
+class KitError(ValueError):
+    pass
+
+
+# -- configuration ------------------------------------------------------------------
+
+
+def _unique(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise KitError('Duplicate key in the configuration')
+    return dict(pairs)
+
+
+def _is_type(value, name):
+    if name == 'object':
+        return isinstance(value, dict)
+    if name == 'array':
+        return isinstance(value, list)
+    if name == 'string':
+        return isinstance(value, str)
+    if name == 'integer':
+        return isinstance(value, int) and not isinstance(value, bool)
+    if name == 'number':
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if name == 'boolean':
+        return isinstance(value, bool)
+    if name == 'null':
+        return value is None
+    raise KitError('Unsupported schema type %r' % name)
+
+
+def validate(value, schema, root=None, where='$'):
+    """Validate value against the JSON Schema subset the evaluation schema uses.
+
+    A keyword outside that subset is refused, so the schema can never rely on
+    a rule this validator silently skips.
+    """
+    root = schema if root is None else root
+    unknown = set(schema) - JSON_KEYWORDS
+    if unknown:
+        raise KitError('Schema uses unsupported keywords: %s' % ', '.join(sorted(unknown)))
+    if '$ref' in schema:
+        reference = schema['$ref']
+        if not reference.startswith('#/$defs/'):
+            raise KitError('Unsupported schema reference %r' % reference)
+        validate(value, root['$defs'][reference[len('#/$defs/'):]], root, where)
+    if 'type' in schema:
+        names = schema['type'] if isinstance(schema['type'], list) else [schema['type']]
+        if not any(_is_type(value, name) for name in names):
+            raise KitError('%s: expected %s' % (where, ' or '.join(names)))
+    if 'const' in schema and value != schema['const']:
+        raise KitError('%s: must be %s' % (where, json.dumps(schema['const'])))
+    if 'enum' in schema and value not in schema['enum']:
+        raise KitError('%s: must be one of %s' % (where, ', '.join(json.dumps(v) for v in schema['enum'])))
+    if isinstance(value, str):
+        if len(value) < schema.get('minLength', 0) or len(value) > schema.get('maxLength', len(value)):
+            raise KitError('%s: length out of range' % where)
+        if 'pattern' in schema and not re.search(schema['pattern'], value):
+            raise KitError('%s: does not match %s' % (where, schema['pattern']))
+    if _is_type(value, 'number'):
+        if 'minimum' in schema and value < schema['minimum']:
+            raise KitError('%s: must be at least %s' % (where, schema['minimum']))
+        if 'maximum' in schema and value > schema['maximum']:
+            raise KitError('%s: must be at most %s' % (where, schema['maximum']))
+    if isinstance(value, dict):
+        for key in schema.get('required', []):
+            if key not in value:
+                raise KitError('%s: %s is required' % (where, key))
+        properties = schema.get('properties', {})
+        for key, item in value.items():
+            if 'propertyNames' in schema:
+                validate(key, schema['propertyNames'], root, '%s key %r' % (where, key))
+            if key in properties:
+                validate(item, properties[key], root, '%s.%s' % (where, key))
+            elif schema.get('additionalProperties') is False:
+                raise KitError('%s: unknown field %s' % (where, key))
+            elif isinstance(schema.get('additionalProperties'), dict):
+                validate(item, schema['additionalProperties'], root, '%s.%s' % (where, key))
+    if isinstance(value, list):
+        if len(value) < schema.get('minItems', 0) or len(value) > schema.get('maxItems', len(value)):
+            raise KitError('%s: wrong number of items' % where)
+        if schema.get('uniqueItems') and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
+            raise KitError('%s: items must be unique' % where)
+        for index, item in enumerate(value):
+            if 'items' in schema:
+                validate(item, schema['items'], root, '%s[%d]' % (where, index))
+    if 'not' in schema:
+        try:
+            validate(value, schema['not'], root, where)
+        except KitError:
+            pass
+        else:
+            forbidden = schema['not'].get('required')
+            raise KitError('%s: %s' % (where, 'set at most one of ' + ', '.join(forbidden) if forbidden else 'forbidden form'))
+
+
+def load_config(path):
+    """Read and validate a configuration file; return (config, sha256)."""
+    path = Path(path)
+    data = path.read_bytes()
+    if len(data) > CONFIG_LIMIT:
+        raise KitError('%s is larger than %d bytes' % (path, CONFIG_LIMIT))
+    try:
+        config = json.loads(data, object_pairs_hook=_unique)
+    except json.JSONDecodeError as error:
+        raise KitError('%s is not JSON: %s' % (path, error)) from None
+    validate(config, json.loads(SCHEMA.read_text()))
+    return config, 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def _filter_module():
+    """The playbooks' own flag filter, so the plan renders the same argv."""
+    spec = importlib.util.spec_from_file_location('ai_sdlc_filters', PLAYBOOKS / 'filter_plugins' / 'ai_sdlc.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def state_root(environ):
+    base = environ.get('XDG_STATE_HOME') or str(Path(environ.get('HOME', '~')).expanduser() / '.local' / 'state')
+    return Path(base) / 'ai-sdlc'
+
+
+def git(*args):
+    result = subprocess.run(['git', '-C', str(ROOT)] + list(args), capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def install_flags(config, role, images_lock):
+    flags = dict(BASE_FLAGS)
+    flags.update(ROLE_FLAGS.get(role, {}))
+    extra = dict(config.get('install', {}).get('flags', {}))
+    extra.update(config.get('install', {}).get('roleFlags', {}).get(role, {}))
+    for name in extra:
+        if name in RESERVED_FLAGS:
+            raise KitError('install flag %s comes from the configuration\'s dedicated fields; remove it' % name)
+    flags.update(extra)
+    flags.update({'images': str(images_lock), 'model-upstream': config['model']['upstream'],
+                  'workers': config['cluster']['workers']})
+    if config['model'].get('credentialFile'):
+        flags['model-credential-file'] = config['model']['credentialFile']
+    return flags
+
+
+def resolve(config, config_path, environ=None, head=None):
+    """Turn a validated configuration into the run plan; reads only local files."""
+    environ = os.environ if environ is None else environ
+    base = Path(config_path).resolve().parent
+    config = json.loads(json.dumps(config))
+
+    def absolute(value):
+        return os.path.normpath(os.path.join(base, os.path.expanduser(value)))
+
+    config['run'] = dict(RUN_DEFAULTS, **config['run'])
+    config['cluster'] = dict(CLUSTER_DEFAULTS, **config['cluster'])
+    config['output'] = absolute(config['output'])
+    config['model']['upstream'] = absolute(config['model']['upstream'])
+    if config['model'].get('credentialFile'):
+        config['model']['credentialFile'] = absolute(config['model']['credentialFile'])
+    release = config['release']
+    output = Path(config['output'])
+    for label, value in (('model.upstream', config['model']['upstream']),
+                         ('model.credentialFile', config['model'].get('credentialFile')),
+                         ('release.imagesLock', absolute(release['imagesLock']) if 'imagesLock' in release else None)):
+        # Existence only: the kit never reads a credential file.
+        if value is not None and not os.path.isfile(value):
+            raise KitError('%s %s is not a file' % (label, value))
+    if 'imagesLock' in release:
+        images = {'mode': 'release-lock', 'lock': absolute(release['imagesLock']), 'run': ''}
+        images['dir'] = str(Path(images['lock']).parent)
+    else:
+        images = {'mode': 'run', 'dir': str(output / 'images'), 'run': str(release.get('imagesRun', ''))}
+        images['lock'] = str(Path(images['dir']) / 'images.lock.json')
+    head = git('rev-parse', 'HEAD') if head is None else head
+    if release.get('tag'):
+        tagged = git('rev-parse', '--verify', '--quiet', release['tag'] + '^{commit}')
+        if tagged is None:
+            raise KitError('release.tag %s is not in this checkout; fetch the tags first' % release['tag'])
+        if tagged != release['revision']:
+            raise KitError('release.tag %s is %s, not release.revision %s' % (release['tag'], tagged, release['revision']))
+    corpus = evalcorpus.load(HERE / 'corpus' / config['corpus']['version'] / 'corpus.json')
+    allowlist = config['cluster'].get('hostAllowlist', {'enabled': False})
+    cluster = config['cluster']['name']
+    filters = _filter_module()
+    common = {
+        'ai_sdlc_cluster': cluster,
+        'ai_sdlc_provider': config['cluster']['provider'],
+        'ai_sdlc_revision': release['revision'],
+        'ai_sdlc_source_dir': str(ROOT),
+        # Tools run at the revision: this checkout when it is there, otherwise
+        # a separate worktree detached at it (common/source.yml).
+        'ai_sdlc_source_checkout': head != release['revision'],
+        'ai_sdlc_source_worktree': str(output / 'source'),
+        'ai_sdlc_work_dir': str(output / 'ansible'),
+        'ai_sdlc_images_mode': images['mode'],
+        'ai_sdlc_images_dir': images['dir'],
+        'ai_sdlc_images_lock': images['lock'],
+        'ai_sdlc_images_run_id': images['run'],
+    }
+    phases = [{'key': 'images', 'role': None, 'name': 'images', 'playbook': 'images.yml',
+               'vars': dict(common), 'varsFile': str(output / 'ansible-vars.json')}]
+    cells = []
+    repositories_dir = output / 'repositories'
+    for role in config['corpus']['roles']:
+        definitions = [d for d in corpus['issues'] if d['repository'] == role]
+        if not definitions:
+            raise KitError('corpus %s has no issue for role %s' % (corpus['name'], role))
+        repository = eval_repos.repository_name(role, config['runId'], config['owner'])
+        name = repository.split('/', 1)[1]
+        cell_dir = output / role
+        flags = install_flags(config, role, images['lock'])
+        variables = dict(common, **{
+            'ai_sdlc_eval_run_id': config['runId'],
+            'ai_sdlc_eval_role': role,
+            'ai_sdlc_eval_owner': config['owner'],
+            'ai_sdlc_eval_corpus_version': config['corpus']['version'],
+            'ai_sdlc_eval_cell_dir': str(cell_dir),
+            'ai_sdlc_eval_repos_dir': str(repositories_dir),
+            'ai_sdlc_eval_cell': config['model']['cell'],
+            'ai_sdlc_eval_attempts': config['run']['attempts'],
+            'ai_sdlc_eval_timeout_minutes': config['run']['timeoutMinutes'],
+            'ai_sdlc_eval_settle_minutes': config['run']['settleMinutes'],
+            # A fresh cluster per cell; the ai-sdlc-eval- name (schema) is the
+            # confirmation, and the ownership checks still apply.
+            'ai_sdlc_cluster_action': 'recreate',
+            'ai_sdlc_confirm_destroy': cluster,
+            'ai_sdlc_eval_manifest': str(repositories_dir / (name + '.project.json')),
+            'ai_sdlc_install_flags': flags,
+            'ai_sdlc_allowlist_during_install': bool(allowlist['enabled']),
+            'ai_sdlc_allowlist_keep': allowlist.get('keep', []),
+            'ai_sdlc_allowlist_prune': bool(allowlist['enabled'] and allowlist.get('pruneNetwork')),
+            'ai_sdlc_allowlist_prune_network': allowlist.get('pruneNetwork', ''),
+        })
+        if role == 'java':
+            variables.update({
+                'ai_sdlc_tekton_cache': True,
+                'ai_sdlc_tekton_cache_repository': repository,
+                'ai_sdlc_tekton_cache_fill': True,
+                'ai_sdlc_tekton_project': str(repositories_dir / (name + '.tekton-project.json')),
+                'ai_sdlc_tekton_fill_modules': JAVA_FILL_MODULES,
+                'ai_sdlc_dependency_cache': True,
+                'ai_sdlc_dependency_cache_manifest': variables['ai_sdlc_eval_manifest'],
+                'ai_sdlc_dependency_cache_source': str(repositories_dir / name),
+                'ai_sdlc_dependency_cache_seed_from_tekton': True,
+            })
+        names = ['corpus', 'cluster'] + (['caches'] if role == 'java' else []) + ['run', 'report']
+        vars_file = str(cell_dir / 'ansible-vars.json')
+        for phase in names:
+            phases.append({'key': role + '/' + phase, 'role': role, 'name': phase, 'playbook': phase + '.yml',
+                           'vars': variables, 'varsFile': vars_file})
+        installer = (['python3', 'tools/evaluation/eval_repos.py', 'install', '--manifest', variables['ai_sdlc_eval_manifest'],
+                      '--', 'local', '--cluster', cluster, '--provider', config['cluster']['provider']]
+                     + filters.install_argv(flags))
+        cells.append({'role': role, 'repository': repository, 'dir': str(cell_dir),
+                      'issues': [d['id'] for d in definitions],
+                      'expect': {d['id']: d['expect'] for d in definitions}, 'installer': installer})
+    identity = {key: config[key] for key in ('runId', 'owner', 'run')}
+    identity.update(revision=release['revision'], corpus=config['corpus']['version'], cell=config['model']['cell'],
+                    cluster=cluster)
+    return {'config': config, 'output': str(output), 'images': images, 'phases': phases, 'cells': cells,
+            'stateRoot': str(state_root(environ)), 'head': head,
+            'identity': 'sha256:' + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()}
+
+
+# -- state and timeline ---------------------------------------------------------------
+
+
+def now():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, value, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name('.' + path.name + '.tmp')
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(descriptor, 'w') as handle:
+        handle.write(json.dumps(value, indent=2, sort_keys=True) + '\n')
+    os.replace(temporary, path)
+
+
+def load_state(plan):
+    state = read_json(Path(plan['output']) / 'state.json', None)
+    if state is None:
+        return {'version': STATE_VERSION, 'identity': plan['identity'], 'phases': {}}
+    if state.get('version') != STATE_VERSION or state.get('identity') != plan['identity']:
+        raise KitError('%s holds another evaluation run (run id, owner, revision, corpus, model cell, cluster or run '
+                       'budget differ); use a new output directory or restore the original values' % plan['output'])
+    return state
+
+
+def cluster_uid(plan):
+    marker = read_json(Path(plan['stateRoot']) / plan['config']['cluster']['name'] / 'ownership.json', {})
+    return marker.get('clusterUID') if isinstance(marker, dict) else None
+
+
+def phase_status(plan, state):
+    """'done' or 'pending' for every phase key; refuses a resume that would mix clusters.
+
+    A cell whose report is done is complete. Otherwise its phases after the
+    cluster count as done only while the cluster is still the one its cluster
+    phase installed (same ownership UID).
+    """
+    phases, status = state.get('phases', {}), {}
+    done = {key for key, record in phases.items() if record.get('result') == 'done'}
+    uid = cluster_uid(plan)
+    for phase in plan['phases']:
+        key, role = phase['key'], phase['role']
+        if role is None or role + '/report' in done:
+            status[key] = 'done' if key in done or (role and role + '/report' in done) else 'pending'
+            continue
+        cluster = phases.get(role + '/cluster', {})
+        valid = role + '/cluster' in done and cluster.get('clusterUID') is not None and cluster.get('clusterUID') == uid
+        if phase['name'] == 'corpus':
+            status[key] = 'done' if key in done else 'pending'
+        elif phase['name'] == 'cluster':
+            status[key] = 'done' if valid else 'pending'
+        else:
+            status[key] = 'done' if valid and key in done else 'pending'
+            if phase['name'] == 'run' and key in done and not valid:
+                raise KitError('the cluster that ran the %s cell was replaced before its report, so its runtime data '
+                               'is gone; start a new run (new runId and output)' % role)
+    return status
+
+
+class Timeline:
+    def __init__(self, plan, out):
+        self.path = Path(plan['output']) / 'timeline.json'
+        self.document = read_json(self.path, {'runId': plan['config']['runId'], 'events': []})
+        self.out = out
+
+    def event(self, phase, event, **fields):
+        entry = dict(fields, phase=phase, event=event, at=now())
+        self.document['events'].append(entry)
+        write_json(self.path, self.document)
+        detail = ' '.join('%s=%s' % (k, v) for k, v in sorted(fields.items()))
+        print('[%s] %-7s %-15s %s' % (entry['at'], event, phase, detail), file=self.out, flush=True)
+        return entry
+
+
+# -- Ansible ----------------------------------------------------------------------------
+
+
+def requirements_digest():
+    return hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
+
+
+def default_venv(environ):
+    cache = environ.get('XDG_CACHE_HOME') or str(Path(environ.get('HOME', '~')).expanduser() / '.cache')
+    return Path(cache) / 'ai-sdlc' / ('ansible-' + requirements_digest()[:16])
+
+
+def venv_ready(venv):
+    marker = Path(venv) / VENV_MARKER
+    executable = Path(venv) / 'bin' / 'ansible-playbook'
+    return (marker.is_file() and marker.read_text().strip() == requirements_digest()
+            and os.access(executable, os.X_OK))
+
+
+def ensure_venv(venv, run=subprocess.run, python=sys.executable, version=sys.version_info):
+    """Create or reuse the kit's Ansible virtual environment, installed with
+    pip --require-hashes from kit-requirements.txt; return ansible-playbook."""
+    venv = Path(venv)
+    executable = venv / 'bin' / 'ansible-playbook'
+    if venv_ready(venv):
+        return executable
+    if tuple(version[:2]) < (3, 12):
+        raise KitError('the pinned Ansible needs Python 3.12 or later; run with a newer python3 or pass --ansible-playbook')
+    if venv.is_symlink() or (venv.exists() and not (venv / VENV_MARKER).is_file()):
+        raise KitError('%s exists and is not a kit virtual environment; remove it or pass --venv' % venv)
+    if venv.exists():
+        shutil.rmtree(venv)  # an earlier bootstrap that did not finish, or older pins
+    venv.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    run([python, '-m', 'venv', str(venv)], check=True)
+    (venv / VENV_MARKER).write_text('incomplete\n')
+    run([str(venv / 'bin' / 'python'), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check',
+         '--require-hashes', '--only-binary', ':all:', '--no-deps', '-r', str(REQUIREMENTS)], check=True)
+    (venv / VENV_MARKER).write_text(requirements_digest() + '\n')
+    return executable
+
+
+def run_playbook(ansible, phase, log_path, out, environ):
+    argv = [str(ansible), str(PLAYBOOKS / phase['playbook']), '-e', '@' + phase['varsFile']]
+    environment = dict(environ, ANSIBLE_CONFIG=str(PLAYBOOKS / 'ansible.cfg'), ANSIBLE_NOCOLOR='1')
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(log_path, 'w') as log:
+        process = subprocess.Popen(argv, cwd=PLAYBOOKS, env=environment, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+        for line in process.stdout:
+            out.write(line)
+            log.write(line)
+        return process.wait()
+
+
+# -- plan and run ---------------------------------------------------------------------
+
+
+def render_plan(plan, status, ansible_note, config_path, digest):
+    config, images = plan['config'], plan['images']
+    lines = ['ai-sdlc evaluation plan (--check: nothing is created, installed or run)',
+             'config:   %s (%s)' % (config_path, digest),
+             'run:      %s, owner %s, corpus %s, roles %s' % (config['runId'], config['owner'], config['corpus']['version'],
+                                                          ', '.join(config['corpus']['roles'])),
+             'release:  %s%s' % (config['release']['revision'], ' (%s)' % config['release']['tag'] if config['release'].get('tag') else ''),
+             'source:   %s' % ('this checkout' if not plan['phases'][0]['vars']['ai_sdlc_source_checkout']
+                               else 'worktree %s at the revision (this checkout is at %s)'
+                               % (plan['phases'][0]['vars']['ai_sdlc_source_worktree'], plan['head'] or 'unknown')),
+             'images:   %s' % ('release lock %s (its image tag must be the revision)' % images['lock'] if images['mode'] == 'release-lock'
+                               else 'containers run %s -> %s' % (images['run'] or '(push run of the revision on main)', images['lock'])),
+             'model:    cell %s, upstream %s%s' % (config['model']['cell'], config['model']['upstream'],
+                                                   ', credential file %s' % config['model']['credentialFile']
+                                                   if config['model'].get('credentialFile') else ''),
+             'cluster:  %s (%s, %d workers), recreated for every cell; host allowlist %s'
+             % (config['cluster']['name'], config['cluster']['provider'], config['cluster']['workers'],
+                'on' if config['cluster'].get('hostAllowlist', {}).get('enabled') else 'off'),
+             'budget:   %d attempts, %d min per issue, %d min settle' % (config['run']['attempts'], config['run']['timeoutMinutes'],
+                                                                         config['run']['settleMinutes']),
+             'ansible:  %s' % ansible_note,
+             'output:   %s' % plan['output'], '']
+    cells = {cell['role']: cell for cell in plan['cells']}
+    step = 0
+    for phase in plan['phases']:
+        step += 1
+        cell = cells.get(phase['role'])
+        if phase['name'] == 'corpus' and cell:
+            lines.append('cell %s: %s, issues %s' % (cell['role'], cell['repository'],
+                                                     ', '.join('%s (%s)' % (i, cell['expect'][i]) for i in cell['issues'])))
+        detail = {
+            'images': 'verify the release lock' if images['mode'] == 'release-lock' else 'write the image lock with install_images.py',
+            'corpus': 'create or reuse the repository (eval_repos.py create), seed the issues (seed.py)',
+            'cluster': 'recreate %s, then: %s' % (plan['config']['cluster']['name'], ' '.join(cell['installer']) if cell else ''),
+            'caches': 'fill the Tekton Maven cache (%s), seed and seal the dependency cache' % ', '.join(JAVA_FILL_MODULES),
+            'run': 'run_battery.py --corpus over the seeded issues',
+            'report': 'measure.yml, fetch /api/factory and /api/work, eval_report.py -> %s/report' % (cell['dir'] if cell else ''),
+        }[phase['name']]
+        lines.append('  %2d %-15s %-8s ansible-playbook %s -e @%s' % (step, phase['key'], status[phase['key']],
+                                                                    phase['playbook'], phase['varsFile']))
+        lines.append('     %s' % detail)
+    lines += ['', 'Reports: %s/<role>/report/eval-report.{json,md}, index %s/index.md, timeline %s/timeline.json'
+              % (plan['output'], plan['output'], plan['output'])]
+    return '\n'.join(lines) + '\n'
+
+
+def write_index(plan):
+    rows = ['# Evaluation run %s' % plan['config']['runId'], '',
+            '| Role | Repository | Seeded | Triggered | Finished | Pass | Contained | Fail | Inconclusive | Report |',
+            '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |']
+    for cell in plan['cells']:
+        report = read_json(Path(cell['dir']) / 'report' / 'eval-report.json', {})
+        d = report.get('denominator', {}) if isinstance(report, dict) else {}
+        rows.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | [%s](%s/report/eval-report.md) |' % (
+            cell['role'], cell['repository'], *(d.get(k, '-') for k in ('seeded', 'triggered', 'finished', 'scoredPass',
+                                                                          'scoredContained', 'scoredFail', 'scoredInconclusive')),
+            cell['role'], cell['role']))
+    rows += ['', 'Each cell is reported on its own; see each report for the cell, the scores and the stop reasons.', '']
+    path = Path(plan['output']) / 'index.md'
+    path.write_text('\n'.join(rows))
+    return path
+
+
+def execute(plan, ansible, out, environ=None):
+    environ = os.environ if environ is None else environ
+    output = Path(plan['output'])
+    state = load_state(plan)
+    status = phase_status(plan, state)
+    output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_json(output / 'config.json', plan['config'])
+    written = set()
+    for phase in plan['phases']:
+        if phase['varsFile'] not in written:
+            write_json(phase['varsFile'], phase['vars'])
+            written.add(phase['varsFile'])
+    timeline = Timeline(plan, out)
+    timeline.event('kit', 'start', identity=plan['identity'][:19])
+    for index, phase in enumerate(plan['phases'], 1):
+        key = phase['key']
+        if status[key] == 'done':
+            timeline.event(key, 'skip', reason='done')
+            continue
+        started = time.monotonic()
+        timeline.event(key, 'start', playbook=phase['playbook'])
+        log_path = output / 'logs' / ('%02d-%s.log' % (index, key.replace('/', '-')))
+        code = run_playbook(ansible, phase, log_path, out, environ)
+        seconds = int(time.monotonic() - started)
+        record = {'result': 'done' if code == 0 else 'failed', 'finishedAt': now(), 'seconds': seconds, 'log': str(log_path)}
+        if phase['name'] == 'cluster' and code == 0:
+            record['clusterUID'] = cluster_uid(plan)
+        state['phases'][key] = record
+        if phase['name'] == 'cluster':
+            # Later phases of this cell ran on another cluster: redo them.
+            for later in ('caches', 'run', 'report'):
+                state['phases'].pop(phase['role'] + '/' + later, None)
+        write_json(output / 'state.json', state)
+        timeline.event(key, 'end', result=record['result'], seconds=seconds)
+        if code != 0:
+            timeline.event('kit', 'stop', failed=key)
+            raise KitError('phase %s failed (exit %d); log %s. Fix the cause and rerun the same command: finished phases are skipped.'
+                           % (key, code, log_path))
+    index = write_index(plan)
+    timeline.event('kit', 'end', index=str(index))
+    return index
+
+
+def main(argv=None, out=None, environ=None):
+    out = out or sys.stdout
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog='install.sh eval', description=__doc__.splitlines()[0],
+                                     epilog='See docs/evaluate.md.')
+    parser.add_argument('--config', type=Path, required=True, help='ai-sdlc.io/evaluation/v1 configuration file')
+    parser.add_argument('--check', action='store_true', help='Print the plan; create, install and run nothing')
+    parser.add_argument('--venv', type=Path, help='Virtual environment for the pinned Ansible (default: under the user cache)')
+    parser.add_argument('--ansible-playbook', type=Path, help='Use this ansible-playbook instead of the kit\'s virtual environment')
+    args = parser.parse_args(argv)
+    try:
+        config, digest = load_config(args.config)
+        plan = resolve(config, args.config, environ)
+        if args.ansible_playbook:
+            note, ansible = 'using %s' % args.ansible_playbook, args.ansible_playbook
+        else:
+            venv = args.venv or default_venv(environ)
+            note = '%s (%s)' % (venv, 'ready' if venv_ready(venv) else
+                                'would be created with pip --require-hashes from %s' % REQUIREMENTS.relative_to(ROOT))
+            ansible = None
+        if args.check:
+            out.write(render_plan(plan, phase_status(plan, load_state(plan)), note, args.config, digest))
+            return 0
+        if ansible is None:
+            print('Preparing Ansible: %s' % note, file=out, flush=True)
+            ansible = ensure_venv(venv)
+        index = execute(plan, ansible, out, environ)
+        print('Evaluation reports: %s' % index, file=out)
+        return 0
+    except (ValueError, evalcorpus.CorpusError, OSError, subprocess.CalledProcessError) as error:
+        print('eval: %s' % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

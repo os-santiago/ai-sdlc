@@ -1,0 +1,14 @@
+---
+# Measure the cell's runtime database (measure role, read only), fetch the
+# flow console's /api/factory and /api/work documents and join them with the
+# battery report (tools/evaluation/eval_report.py). An existing report is kept.
+- name: Report the evaluation cell
+  hosts: localhost
+  gather_facts: false
+  vars:
+    ai_sdlc_measure_output_dir: "{{ ai_sdlc_eval_cell_dir }}/measure"
+  roles:
+    - common
+    - evaluation
+    - measure
+    - report

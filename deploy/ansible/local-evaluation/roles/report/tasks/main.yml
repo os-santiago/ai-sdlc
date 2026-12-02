@@ -1,0 +1,49 @@
+---
+- name: Read the seeded issues
+  ansible.builtin.include_role:
+    name: evaluation
+    tasks_from: seeded
+
+- name: Check for an earlier report
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_eval_report_dir }}/eval-report.json"
+  register: ai_sdlc_eval_report_stat
+
+- name: Check for saved console documents
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_eval_report_dir }}/{{ item }}.json"
+  loop: [factory, work]
+  register: ai_sdlc_eval_console_stat
+
+# eval_report.py refuses to fetch over a saved document. Both saved: build
+# from them; one alone is a fetch that stopped half way: fetch again.
+- name: Remove a half-saved console fetch
+  ansible.builtin.file:
+    path: "{{ item.stat.path }}"
+    state: absent
+  loop: "{{ ai_sdlc_eval_console_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - not ai_sdlc_eval_report_stat.stat.exists
+    - item.stat.exists
+    - ai_sdlc_eval_console_stat.results | selectattr('stat.exists') | list | length == 1
+
+- name: Build the joined report
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', 'tools/evaluation/eval_report.py', '--battery', ai_sdlc_eval_battery,
+          '--measure', ai_sdlc_measure_output_dir + '/report-' + ai_sdlc_measure_stamp + '.json']
+         + (['--factory', ai_sdlc_eval_report_dir + '/factory.json', '--work', ai_sdlc_eval_report_dir + '/work.json']
+            if ai_sdlc_eval_console_stat.results | selectattr('stat.exists') | list | length == 2
+            else ['--fetch-console', '--kubectl', ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig])
+         + (ai_sdlc_eval_issues | ai_sdlc_seeded_args(ai_sdlc_eval_repository))
+         + ['--output', ai_sdlc_eval_report_dir] }}
+    chdir: "{{ ai_sdlc_run_dir }}"
+  environment: "{{ ai_sdlc_environment }}"
+  changed_when: true
+  when: not ai_sdlc_eval_report_stat.stat.exists
+
+- name: Report the evaluation report
+  ansible.builtin.debug:
+    msg: "Evaluation report: {{ ai_sdlc_eval_report_dir }}/eval-report.{json,md}"
