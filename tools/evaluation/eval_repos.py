@@ -78,7 +78,14 @@ KIT_IDENTITY = ['-c', 'user.name=ai-sdlc evaluation kit', '-c', 'user.email=nore
 
 
 def run(argv, check=True, **kwargs):
-    """Run a command; tests replace this."""
+    """Run a command; tests replace this.
+
+    A command whose output is not captured writes its stdout to stderr, so
+    tool chatter (for example the URL `gh repo create` prints) never mixes
+    into the single JSON document this script writes on stdout.
+    """
+    if not kwargs.get('capture_output') and 'stdout' not in kwargs:
+        kwargs['stdout'] = 2  # the stderr file descriptor, even if sys.stderr is replaced
     return subprocess.run(argv, check=check, text=True, **kwargs)
 
 
@@ -269,7 +276,7 @@ def confirm_ruleset(repository, ruleset_id):
 
 def run_installer(argv):
     """Run the installer, passing its output through; return (code, stderr)."""
-    process = subprocess.Popen(argv, stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen(argv, stdout=2, stderr=subprocess.PIPE, text=True)
     lines = []
     for line in process.stderr:
         sys.stderr.write(line)
