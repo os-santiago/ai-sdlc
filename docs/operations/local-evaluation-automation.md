@@ -34,6 +34,7 @@ Cluster work that fits Tekton stays in the [Tekton CI](tekton-ci.md) catalog.
 | `corpus.yml` | Creates this run's repository for one corpus role with `eval_repos.py create` (or reuses the one this run recorded), then seeds the role's corpus issues with `seed.py` |
 | `run.yml` | Runs `run_battery.py --corpus` over the cell's seeded issues; a finished battery report is never run again |
 | `report.yml` | Runs the measure role, fetches the flow console's `/api/factory` and `/api/work`, and joins them with the battery report (`eval_report.py`); an existing report is kept |
+| `production.yml` | Production baseline of the delivery demo: the delivery registry, the runtime base image, the production node's registry mapping, and rest-villains and rest-heroes with their databases bootstrapped from `ai-sdlc-maven-image` builds ([production-delivery.md](production-delivery.md)); not part of `site.yml` |
 | `site.yml` | Runs images, cluster and caches; the host allowlist (while the installer runs) and re-arm only when opted in |
 
 ## Run it

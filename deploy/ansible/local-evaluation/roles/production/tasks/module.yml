@@ -1,0 +1,83 @@
+---
+- name: Check the database Secret of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.include_tasks: secret.yml
+  vars:
+    ai_sdlc_production_secret_namespace: "{{ ai_sdlc_production_namespace }}"
+    ai_sdlc_production_secret_name: "{{ ai_sdlc_production_module.name }}-database"
+
+# A generated password shared by the application and its database, created
+# once; the database starts empty on every rollout, so it never needs to
+# change in place.
+- name: Create the database Secret of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['create', '-f', '-'] }}"
+    stdin: >-
+      {{ {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
+          'metadata': {'name': ai_sdlc_production_module.name + '-database', 'namespace': ai_sdlc_production_namespace,
+                       'labels': {'app.kubernetes.io/part-of': 'ai-sdlc'}},
+          'stringData': {'password': lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=32)}}
+         | to_json }}
+  changed_when: true
+  no_log: true
+  when: not ai_sdlc_production_secret_exists
+
+- name: Read the running image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'deployment', ai_sdlc_production_module.name, '-n', ai_sdlc_production_namespace,
+                            '--ignore-not-found', '-o',
+                            'jsonpath={.spec.template.spec.containers[?(@.name=="' + ai_sdlc_production_module.name + '")].image}'] }}
+  register: ai_sdlc_production_current_image
+  changed_when: false
+
+# A Deployment already running a registry image keeps it: after the
+# bootstrap, images belong to the delivery controller.
+- name: Choose the image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_module_image: >-
+      {{ ai_sdlc_production_current_image.stdout
+         if ai_sdlc_production_current_image.stdout is match(ai_sdlc_production_module_pattern) and not ai_sdlc_production_rebuild | bool
+         else '' }}
+  vars:
+    ai_sdlc_production_module_pattern: >-
+      ^{{ (ai_sdlc_production_registry_host + ':5000/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
+
+- name: Build the bootstrap image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.include_tasks: build.yml
+  when: ai_sdlc_production_module_image == ''
+
+- name: Reconcile the application and database of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    ai_sdlc_production_manifest: "{{ lookup('ansible.builtin.template', 'module.yaml.j2') }}"
+    ai_sdlc_production_manifest_name: module {{ ai_sdlc_production_module.name }}
+
+- name: Wait for the application and database of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['rollout', 'status', 'deployment/' + item, '-n', ai_sdlc_production_namespace,
+                            '--timeout', ai_sdlc_production_rollout_seconds | string + 's'] }}
+  changed_when: false
+  loop:
+    - "{{ ai_sdlc_production_module.database_service }}"
+    - "{{ ai_sdlc_production_module.name }}"
+
+# From this host, through the NodePort: readiness, the Qute page and the API.
+- name: Check from this host {{ ai_sdlc_production_module.name }}
+  ansible.builtin.uri:
+    url: http://{{ ai_sdlc_production_node_ip }}:{{ ai_sdlc_production_module.node_port }}{{ item.path }}
+    status_code: 200
+    return_content: true
+    timeout: 10
+  register: ai_sdlc_production_smoke
+  retries: "{{ (ai_sdlc_production_smoke_seconds | int / 5) | int }}"
+  delay: 5
+  until: >-
+    ai_sdlc_production_smoke.status | default(0) == 200
+    and (item.contains == '' or item.contains in ai_sdlc_production_smoke.content | default(''))
+  loop:
+    - {path: /q/health/ready, contains: '"UP"'}
+    - {path: /, contains: '<html'}
+    - {path: "{{ ai_sdlc_production_module.smoke }}", contains: ''}
+  loop_control:
+    label: "{{ item.path }}"

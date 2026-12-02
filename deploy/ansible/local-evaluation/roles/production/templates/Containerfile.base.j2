@@ -1,0 +1,19 @@
+# The runtime base of rest-villains and rest-heroes: their
+# src/main/docker/Dockerfile.jvm (identical but for EXPOSE) without the four
+# COPY lines that add target/quarkus-app; the oci-image-append Tekton task
+# appends those as one layer owned by 185. EXPOSE is metadata only and
+# differs per module, so it is left out.
+FROM {{ ai_sdlc_production_base_from }}
+
+USER root
+RUN microdnf install -y crypto-policies-scripts && \
+    update-crypto-policies --set LEGACY && \
+    microdnf clean all
+
+ENV LANG='en_US.UTF-8' LANGUAGE='en_US:en'
+
+USER 185
+ENV JAVA_OPTS_APPEND="-Dquarkus.http.host=0.0.0.0 -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
+ENV JAVA_APP_JAR="/deployments/quarkus-run.jar"
+
+ENTRYPOINT [ "/opt/jboss/container/java/run/run-java.sh" ]

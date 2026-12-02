@@ -1,0 +1,203 @@
+# Package a Quarkus fast-jar that maven-build-test left in the workspace as
+# one image layer, append it to the reviewed runtime base image, and push the
+# result to the in-cluster delivery registry (docs/operations/tekton-ci.md).
+#
+# No container engine is involved: buildah and kaniko cannot run non-root
+# under restricted Pod Security, and Dockerfile.jvm installs packages, which
+# needs CDN egress. The base (Dockerfile.jvm without its COPY lines) is built
+# once on the host and pinned by digest; this task only adds
+# /deployments/{lib,*.jar,app,quarkus}, owned by 185 as Dockerfile.jvm's
+# COPY --chown=185 sets them, with a reproducible tar (sorted names, fixed
+# mtime, normalized modes), so the same build output yields the same layer.
+#
+# The workspace was written by candidate code (Maven plugins). This task runs
+# none of it: the layer step only reads regular files and directories and
+# refuses anything else (a symbolic link could point at a mounted file), and
+# the push credential is mounted into the push step alone, which reads only
+# the finished layer.
+#
+# It is the only task with the ai-sdlc.io/ci-egress: registry label, which
+# network-policy.yaml turns into TCP 5000 to the delivery registry pods and
+# nothing else (no DNS: the caller passes the registry Service's cluster IP).
+# The push credential is the ai-sdlc-registry-push Secret the production
+# Ansible role creates in ai-sdlc-ci; nothing else in the namespace mounts it.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: oci-image-append
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+    ai-sdlc.io/ci-egress: registry
+spec:
+  description: Append a Quarkus fast-jar layer to the pinned runtime base and push it to the delivery registry by digest.
+  params:
+    - name: repository
+      type: string
+      description: owner/name of the source repository, recorded as the image source label.
+    - name: revision
+      type: string
+      description: Full commit SHA the build checked out, recorded as the image revision label and tag.
+    - name: module
+      type: string
+      description: Module directory, a single lowercase path segment; also the image repository name.
+    - name: base-image
+      type: string
+      description: Runtime base, registry.ai-sdlc-delivery.svc.cluster.local:5000/<name>@sha256:<digest>.
+    - name: registry-address
+      type: string
+      description: Cluster IP and port of the delivery registry Service (IPv4:port).
+    - name: build-summary
+      type: string
+      description: The maven-build-test summary; the task refuses to package a build whose Maven exit code is not 0.
+  workspaces:
+    - name: source
+      readOnly: true
+      description: Contains the checkout under source/, with <module>/target/quarkus-app built.
+  results:
+    - name: image
+      description: The pushed image, registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>@sha256:<digest>.
+  volumes:
+    - name: home
+      emptyDir:
+        sizeLimit: 64Mi
+    - name: work
+      emptyDir:
+        sizeLimit: 2Gi
+    - name: registry-auth
+      secret:
+        secretName: ai-sdlc-registry-push
+        defaultMode: 0440
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+      - name: home
+        mountPath: /home/ci
+      - name: work
+        mountPath: /work
+    env:
+      - name: HOME
+        value: /home/ci
+      - name: REPOSITORY
+        value: $(params.repository)
+      - name: REVISION
+        value: $(params.revision)
+      - name: MODULE
+        value: $(params.module)
+      - name: BASE_IMAGE
+        value: $(params.base-image)
+      - name: REGISTRY_ADDRESS
+        value: $(params.registry-address)
+  steps:
+    # GNU tar (the pinned Maven image of the catalog, already on the CI
+    # nodes) sets owner, group, mode and mtime; BusyBox tar cannot.
+    - name: layer
+      image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      computeResources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 256Mi
+      env:
+        - name: BUILD_SUMMARY
+          value: $(params.build-summary)
+        - name: SOURCE
+          value: $(workspaces.source.path)/source
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        # Whole-value match: grep -x matches lines, so refuse a newline first.
+        matches() { case "$1" in *"
+        "*) return 1;; esac; printf '%s' "$1" | grep -Eqx "$2"; }
+        registry='registry\.ai-sdlc-delivery\.svc\.cluster\.local:5000'
+        matches "$REPOSITORY" '[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}' \
+          || { echo 'repository must be owner/name' >&2; exit 2; }
+        matches "$REVISION" '[0-9a-f]{40}' || { echo 'revision must be a full commit SHA' >&2; exit 2; }
+        matches "$MODULE" '[a-z0-9]+([._-][a-z0-9]+)*' || { echo 'module must be one lowercase path segment' >&2; exit 2; }
+        matches "$BASE_IMAGE" "$registry/[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}" \
+          || { echo 'base-image must be a delivery registry image pinned by digest' >&2; exit 2; }
+        matches "$REGISTRY_ADDRESS" '((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]):[1-9][0-9]{0,4}' \
+          || { echo 'registry-address must be IPv4:port' >&2; exit 2; }
+        # The build task always succeeds so that its summary is published; the
+        # Maven verdict travels in the summary.
+        case "$BUILD_SUMMARY" in
+          *'"mavenExitCode":0,'*) ;;
+          *) echo 'the build did not succeed (mavenExitCode is not 0); nothing is packaged' >&2; exit 1;;
+        esac
+        app="$SOURCE/$MODULE/target/quarkus-app"
+        [ -d "$app" ] && [ ! -L "$app" ] || { echo "no target/quarkus-app in $MODULE" >&2; exit 1; }
+        for part in lib app quarkus; do
+          [ -d "$app/$part" ] && [ ! -L "$app/$part" ] || { echo "target/quarkus-app/$part is missing" >&2; exit 1; }
+        done
+        [ -f "$app/quarkus-run.jar" ] && [ ! -L "$app/quarkus-run.jar" ] \
+          || { echo 'target/quarkus-app/quarkus-run.jar is missing' >&2; exit 1; }
+        # Only regular files and directories are packaged.
+        other="$(find "$app/lib" "$app/app" "$app/quarkus" "$app"/*.jar ! -type f ! -type d -print -quit)"
+        [ -z "$other" ] || { echo "refusing a non-regular file: ${other#"$SOURCE"/}" >&2; exit 1; }
+        jars=()
+        for jar in "$app"/*.jar; do
+          name="${jar##*/}"
+          matches "$name" '[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.jar' || { echo 'unexpected jar name in target/quarkus-app' >&2; exit 1; }
+          [ -f "$jar" ] && [ ! -L "$jar" ] || { echo "refusing a non-regular file: $name" >&2; exit 1; }
+          jars+=("$name")
+        done
+        tar --create --file /work/layer.tar --format=gnu --sort=name --mtime=@0 \
+          --owner=185 --group=185 --numeric-owner --mode='u+rwX,go+rX,go-w' \
+          --transform='s,^,deployments/,' -C "$app" lib "${jars[@]}" app quarkus
+        echo "Layer for $MODULE: $(wc -c < /work/layer.tar) bytes, $(tar -tf /work/layer.tar | wc -l) entries"
+    - name: push
+      image: gcr.io/go-containerregistry/crane@sha256:e78770b31258a3846f878036d9c1f63fbe4c871f9f56990bf77fd95c013e3c1b
+      computeResources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+      volumeMounts:
+        - name: registry-auth
+          mountPath: /registry-auth
+          readOnly: true
+      env:
+        - name: DOCKER_CONFIG
+          value: /registry-auth
+        - name: RESULT
+          value: $(results.image.path)
+      script: |
+        #!/busybox/sh
+        set -eu
+        # The layer step validated every input; the values are used only as
+        # quoted arguments here.
+        host=registry.ai-sdlc-delivery.svc.cluster.local:5000
+        base="$REGISTRY_ADDRESS/${BASE_IMAGE#"$host"/}"
+        target="$REGISTRY_ADDRESS/$MODULE:$REVISION"
+        # One manifest: the base, the appended layer and the labels. The
+        # registry speaks plain HTTP inside the cluster (--insecure).
+        pushed="$(crane --insecure mutate "$base" --append /work/layer.tar \
+          --label "org.opencontainers.image.revision=$REVISION" \
+          --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+          --tag "$target")"
+        digest="${pushed##*@}"
+        printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'crane reported no digest' >&2; exit 1; }
+        # Read back what the registry serves under the tag and the digest.
+        served="$(crane --insecure digest "$target")"
+        [ "$served" = "$digest" ] || { echo "the registry serves $served under the tag, not $digest" >&2; exit 1; }
+        crane --insecure config "$REGISTRY_ADDRESS/$MODULE@$digest" \
+          | grep -Fq "\"org.opencontainers.image.revision\":\"$REVISION\"" \
+          || { echo 'the pushed image lacks the revision label' >&2; exit 1; }
+        printf '%s' "$host/$MODULE@$digest" > "$RESULT"
+        echo "Pushed $host/$MODULE@$digest ($MODULE:$REVISION)"

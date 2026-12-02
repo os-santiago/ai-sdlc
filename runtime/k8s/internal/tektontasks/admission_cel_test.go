@@ -303,3 +303,95 @@ func TestCIAdmissionPoliciesKeepTheEgressLabel(t *testing.T) {
 		t.Fatal("egress label change admitted", got)
 	}
 }
+
+// imageRun is the PipelineRun tools/tekton_ci_run.py renders for
+// ai-sdlc-maven-image (tools/test_tekton_ci_pipeline.py pins that shape).
+func imageRun(t *testing.T) map[string]any {
+	t.Helper()
+	pod := map[string]any{"automountServiceAccountToken": false,
+		"securityContext": map[string]any{"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532}}
+	sandboxed := map[string]any{}
+	for k, v := range pod {
+		sandboxed[k] = v
+	}
+	sandboxed["runtimeClassName"] = "ai-sdlc-offline"
+	sandboxed["priorityClassName"] = "ai-sdlc-ci-candidate"
+	return plain(t, map[string]any{
+		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
+		"metadata": map[string]any{"generateName": "maven-image-", "namespace": "ai-sdlc-ci",
+			"labels": map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/pipeline": "ai-sdlc-maven-image"}},
+		"spec": map[string]any{
+			"pipelineRef": map[string]any{"name": "ai-sdlc-maven-image"},
+			"params": []any{
+				map[string]any{"name": "repository", "value": "os-santiago/quarkus-super-heroes"},
+				map[string]any{"name": "revision", "value": strings.Repeat("b", 40)},
+				map[string]any{"name": "module", "value": "rest-villains"},
+				map[string]any{"name": "base-image", "value": "registry.ai-sdlc-delivery.svc.cluster.local:5000/base@sha256:" + strings.Repeat("c", 64)},
+				map[string]any{"name": "registry-address", "value": "10.96.200.50:5000"},
+			},
+			"timeouts":        map[string]any{"pipeline": "1h0m0s"},
+			"taskRunTemplate": map[string]any{"serviceAccountName": "ai-sdlc-ci-runner", "podTemplate": pod},
+			"workspaces": []any{
+				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
+					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "4Gi"}}}}},
+				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
+					"claimName": "ai-sdlc-ci-maven-cache-0123456789abcdef", "readOnly": true}},
+			},
+			"taskRunSpecs": []any{map[string]any{"pipelineTaskName": "build-test", "podTemplate": sandboxed}},
+		},
+	})
+}
+
+func TestCIAdmissionPoliciesLimitTheImagePipelineToAdministratorsAndTheSandbox(t *testing.T) {
+	runs := loadPolicies(t)["ai-sdlc-ci-pipelineruns"]
+	run := imageRun(t)
+	create := func(object map[string]any, user string, groups ...string) string {
+		return verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: user, groups: groups, object: object})
+	}
+	if got := create(run, "kubernetes-admin", "kubeadm:cluster-admins"); got != "admit" {
+		t.Fatal("the rendered image run is refused for an administrator", got)
+	}
+	if got := create(run, "kubernetes-admin", "system:masters"); got != "admit" {
+		t.Fatal("the rendered image run is refused for system:masters", got)
+	}
+	// The execution controller may run build-test, but never the push.
+	if got := create(run, controllerSA); got != "deny" {
+		t.Fatal("the image pipeline is admitted for a non-administrator", got)
+	}
+	mutate := func(change func(spec map[string]any)) map[string]any {
+		copied := plain(t, run)
+		change(copied["spec"].(map[string]any))
+		return copied
+	}
+	specs := func(s map[string]any) []any { return s["taskRunSpecs"].([]any) }
+	for name, change := range map[string]func(map[string]any){
+		"no-sandbox": func(s map[string]any) { delete(specs(s)[0].(map[string]any)["podTemplate"].(map[string]any), "runtimeClassName") },
+		"runc":       func(s map[string]any) { specs(s)[0].(map[string]any)["podTemplate"].(map[string]any)["runtimeClassName"] = "runc" },
+		"no-quota":   func(s map[string]any) { delete(specs(s)[0].(map[string]any)["podTemplate"].(map[string]any), "priorityClassName") },
+		"no-specs":   func(s map[string]any) { delete(s, "taskRunSpecs") },
+		// The candidate slot belongs to build-test, not to the push task.
+		"quota-on-image": func(s map[string]any) {
+			s["taskRunSpecs"] = append(specs(s), map[string]any{"pipelineTaskName": "image",
+				"podTemplate": map[string]any{"priorityClassName": "ai-sdlc-ci-candidate"}})
+		},
+		"writable-cache": func(s map[string]any) {
+			s["workspaces"].([]any)[1].(map[string]any)["persistentVolumeClaim"].(map[string]any)["readOnly"] = false
+		},
+		"candidate": func(s map[string]any) {
+			s["workspaces"] = append(s["workspaces"].([]any), map[string]any{"name": "candidate",
+				"configMap": map[string]any{"name": "ai-sdlc-candidate-0123456789abcdef-abcdef"}})
+		},
+		"egress-label": func(s map[string]any) {
+			specs(s)[0].(map[string]any)["metadata"] = map[string]any{"labels": map[string]any{"ai-sdlc.io/ci-egress": "registry"}}
+		},
+	} {
+		if got := create(mutate(change), "kubernetes-admin", "system:masters"); got != "deny" {
+			t.Fatal("mutated image run admitted:", name, got)
+		}
+	}
+	labelled := plain(t, run)
+	labelled["metadata"].(map[string]any)["labels"].(map[string]any)["ai-sdlc.io/ci-egress"] = "registry"
+	if got := create(labelled, "kubernetes-admin", "system:masters"); got != "deny" {
+		t.Fatal("a run-level registry egress label is admitted", got)
+	}
+}
