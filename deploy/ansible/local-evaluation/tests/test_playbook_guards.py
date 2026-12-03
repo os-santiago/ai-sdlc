@@ -725,13 +725,35 @@ class PlaybookGuards(unittest.TestCase):
 
     # -- images: release-lock mode -------------------------------------------
 
-    def release_lock(self, tag, console=None):
+    def release_lock(self, tag, console=None, delivery=None):
         directory = self.tmp / 'release'
         directory.mkdir(exist_ok=True)
         (directory / 'images.lock.json').write_text(json.dumps({'image': {'tag': tag}}))
         if console is not None:
             (directory / 'console-images.json').write_text(json.dumps({'revision': console}))
+        if delivery is not None:
+            (directory / 'delivery-images.json').write_text(json.dumps({'revision': delivery}))
         return directory / 'images.lock.json'
+
+    def test_images_release_lock_needs_the_delivery_pin_only_with_delivery(self):
+        revision = self.commit_source()
+        lock = self.release_lock(revision, console=revision)
+        # Without the delivery flag no delivery pin is needed.
+        self.assertEqual(self.run_playbook('images.yml', ai_sdlc_revision=revision, ai_sdlc_images_mode='release-lock',
+                                           ai_sdlc_images_lock=str(lock)), 0, self.output[-3000:])
+        # With it, the pin must exist and name the revision.
+        self.assert_failed('images.yml', 'delivery-images.json is missing or pins another revision', ai_sdlc_revision=revision,
+                           ai_sdlc_images_mode='release-lock', ai_sdlc_images_lock=str(lock),
+                           ai_sdlc_install_flags={'delivery': True})
+        lock = self.release_lock(revision, console=revision, delivery='e' * 40)
+        self.assert_failed('images.yml', 'delivery-images.json is missing or pins another revision', ai_sdlc_revision=revision,
+                           ai_sdlc_images_mode='release-lock', ai_sdlc_images_lock=str(lock),
+                           ai_sdlc_install_flags={'delivery': True})
+        lock = self.release_lock(revision, console=revision, delivery=revision)
+        self.assertEqual(self.run_playbook('images.yml', ai_sdlc_revision=revision, ai_sdlc_images_mode='release-lock',
+                                           ai_sdlc_images_lock=str(lock), ai_sdlc_install_flags={'delivery': True}), 0,
+                         self.output[-3000:])
+        self.assertEqual(self.called('gh'), [])
 
     def test_images_release_lock_is_used_as_is(self):
         revision = self.commit_source()

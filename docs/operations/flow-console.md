@@ -454,7 +454,8 @@ Milestones 8 to 11 belong to the outer loop: flow-event v3 stages `build`,
 The journal collector derives them from the delivery journal (migration
 0052, [delivery controller](delivery-controller.md#flow-events)). Until the
 outer loop is configured (`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`,
-Helm `console.outerLoop: true`, which the installer sets with `--delivery`) they are `not-configured` and the bar counts 7
+Helm `console.outerLoop: true`, which the installer sets with `--delivery`
+and `--flow-console` together) they are `not-configured` and the bar counts 7
 milestones; with it, 11. The flag only changes how the bars count. Outer-loop events follow a delivery: they never
 change a flow's outcome, category, station or path (*delivered* keeps
 meaning merged).

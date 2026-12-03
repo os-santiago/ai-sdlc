@@ -239,6 +239,16 @@ class DeliveryOptionTests(unittest.TestCase):
         self.assertNotIn('values', refused)
         self.assertEqual(on['delivery_namespace'], 'ai-sdlc-production')
         self.assertEqual(on['values']['delivery'], {'enabled': True, 'digest': 'sha256:' + 'd' * 64})
+        # The local values carry the console options beside its digest.
+        console = {'version': 'ai-sdlc.console-images/v1', 'revision': lock['image']['tag'], 'digest': 'sha256:' + 'c' * 64}
+        with tempfile.TemporaryDirectory() as pins:
+            (Path(pins) / 'delivery-images.json').write_text(json.dumps({'version': 'ai-sdlc.delivery-images/v1', 'revision': lock['image']['tag'], 'digest': 'sha256:' + 'd' * 64}))
+            (Path(pins) / 'console-images.json').write_text(json.dumps(console))
+            shown = local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
+                          '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'),
+                          '--production-url', 'http://10.89.0.86:30084/')
+        self.assertEqual(shown['values']['console'], {'enabled': True, 'digest': 'sha256:' + 'c' * 64,
+                                                      'outerLoop': True, 'productionUrl': 'http://10.89.0.86:30084/'})
         # Without --delivery, a delivery pin is refused.
         with self.assertRaisesRegex(ValueError, '--delivery-images requires --delivery'):
             install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), '--delivery-images', 'x.json'])

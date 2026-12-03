@@ -229,7 +229,8 @@ def valid_production_url(value):
     so the installer never admits a URL the chart or the console refuses."""
     schema = json.loads((ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/values.schema.json').read_text())
     rule = schema['properties']['console']['properties']['productionUrl']
-    return value != '' and len(value.encode()) <= rule['maxLength'] and re.fullmatch(rule['pattern'], value) is not None
+    # The pattern admits ASCII only, so after it characters are bytes.
+    return value != '' and re.fullmatch(rule['pattern'], value) is not None and len(value) <= rule['maxLength']
 
 
 def console_options(args, delivery):

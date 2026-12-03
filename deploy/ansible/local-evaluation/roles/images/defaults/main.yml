@@ -15,3 +15,5 @@ ai_sdlc_images_include_console: true
 ai_sdlc_images_include_build: false
 ai_sdlc_images_include_release: false
 ai_sdlc_images_include_browser: false
+# The delivery controller pin (delivery-images.json), needed by --delivery.
+ai_sdlc_images_include_delivery: "{{ (ai_sdlc_install_flags | default({})).delivery | default(false) | bool }}"
