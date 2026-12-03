@@ -446,11 +446,18 @@ the step, for example `cleanup-after-runs-renew`.
 
 An `observe-container` or `observe-service` stop (also around the import, for
 example `candidate-import-before-observe-container`) adds the refused
-container's role and condition after the stage, as `<role>:<condition>`:
+container's role and condition after the stage, as `<role>:<condition>`.
+So does an `observe-phase` stop for a failed pod. With `restartPolicy: Never`,
+a tests or install-runner container that fails also fails the pod in the same
+status update. The stop then names that container's own termination (the
+tests container first), for example:
 
 ```text
-verification reconciliation stopped safely: tests-observe-container tests:oom-killed
+verification reconciliation stopped safely: tests-observe-phase tests:oom-killed
 ```
+
+An `observe-phase` stop has no detail when neither container terminated
+nonzero on its own container ID, and for any phase other than `Failed`.
 
 | Role | Container |
 |---|---|
@@ -462,12 +469,14 @@ verification reconciliation stopped safely: tests-observe-container tests:oom-ki
 
 | Condition | Meaning |
 |---|---|
-| `restarted` | The container restarted or has a previous termination |
+| `restarted-oom-killed` | The container restarted; its previous termination, recorded with an earlier instance's container ID, was an OOM kill |
+| `restarted-signal` | The container restarted; that previous termination was a signal (exit code 129 to 192) |
+| `restarted` | The container restarted or has a previous termination for any other reason, or one without an earlier instance's container ID |
 | `image-mismatch` | Its image ID does not match the pinned image |
 | `oom-killed` | It terminated with the runtime reason `OOMKilled` |
-| `signal` | It terminated with an exit code above 128 (a signal, for example 137 or 143) |
+| `signal` | It terminated with an exit code from 129 to 192 (128 plus a signal number, for example 137 or 143) |
 | `exit-nonzero` | It terminated with another nonzero exit code |
-| `unexpected-state` | Any other refused state: a duplicate or unknown status, a waiting error such as a failed start or image pull, a container running when it may not, or a terminated state that does not belong to the container (for `observe-service`, a clean exit before the tests ended) |
+| `unexpected-state` | Any other refused state: a duplicate or unknown status, a container the runtime could not start (a waiting error such as an image pull, or a termination with reason `StartError` or `ContainerCannotRun`), a container running when it may not, or a terminated state that does not belong to the container, because its container ID differs (for `observe-service`, a clean exit before the tests ended) |
 
 Both values are fixed constants: the pod's container names, reasons and
 messages never reach the log. The detail appears only in the log line. The
@@ -475,7 +484,7 @@ messages never reach the log. The detail appears only in the log line. The
 shows the stop as `uncertain`, because the verification stop record
 (`verification_stops`) carries only the decision, not the stage. A failed
 cleanup after such a stop keeps the detail, for example
-`cleanup-after-tests-observe-container tests:oom-killed`.
+`cleanup-after-tests-observe-phase tests:oom-killed`.
 
 A manifest with `verification.dependencies` adds two stops before any pod is
 created: `dependencies-key` (the base tree's dependency key could not be

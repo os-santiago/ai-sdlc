@@ -147,7 +147,13 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 	}
 	o := testsObservation{phase: pod.Status.Phase, testsState: "waiting"}
 	if o.phase != core.PodPending && o.phase != core.PodRunning && o.phase != core.PodSucceeded {
-		return testsObservation{}, testsFailure("observe-phase", ErrTransport)
+		// With restartPolicy Never a failed tests or install-runner
+		// container fails the pod in the same status update, so name it.
+		detail := ""
+		if o.phase == core.PodFailed {
+			detail = failedPhaseDetail(pod)
+		}
+		return testsObservation{}, testsError{step: "observe-phase", cause: ErrTransport, detail: detail}
 	}
 	images := map[string]string{}
 	for _, c := range append(append([]core.Container{}, r.pod.Spec.InitContainers...), r.pod.Spec.Containers...) {
@@ -173,7 +179,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 			return testsObservation{}, containerFailure(role, conditionUnexpectedState)
 		}
 		if s.RestartCount != 0 || s.LastTerminationState.Terminated != nil || s.LastTerminationState.Running != nil || s.LastTerminationState.Waiting != nil {
-			return testsObservation{}, containerFailure(role, conditionRestarted)
+			return testsObservation{}, containerFailure(role, restartCondition(s))
 		}
 		seen[s.Name] = true
 		if s.ImageID != "" && (!imageIDPattern.MatchString(s.ImageID) || !imageMatchesPin(s.Image, s.ImageID, pin)) {
@@ -483,6 +489,8 @@ const (
 	containerUnknown       = "unknown" // a status whose name the template lacks
 
 	conditionRestarted       = "restarted"
+	conditionRestartedOOM    = "restarted-oom-killed"
+	conditionRestartedSignal = "restarted-signal"
 	conditionImageMismatch   = "image-mismatch"
 	conditionUnexpectedState = "unexpected-state"
 	conditionExitNonzero     = "exit-nonzero"
@@ -504,21 +512,68 @@ func containerRole(name string) string {
 
 // terminatedCondition classifies a refused container's terminated state:
 // OOM-killed (the runtime's OOMKilled reason, compared and never copied),
-// killed by a signal (exit code above 128), or another nonzero exit. Any
-// other refused state (waiting with an error, running when it may not, or a
-// terminated state that does not match the container) is unexpected-state.
+// killed by a signal (exit code 129 to 192: 128 plus a signal number), or
+// another nonzero exit. A container the runtime could not start (reason
+// StartError or ContainerCannotRun) and any other refused state (waiting
+// with an error, running when it may not, or a terminated state that does
+// not match the container) is unexpected-state.
 func terminatedCondition(terminated *core.ContainerStateTerminated) string {
 	switch {
 	case terminated == nil:
 		return conditionUnexpectedState
 	case terminated.Reason == "OOMKilled":
 		return conditionOOMKilled
-	case terminated.ExitCode > 128:
+	case terminated.Reason == "StartError" || terminated.Reason == "ContainerCannotRun":
+		return conditionUnexpectedState
+	case terminated.ExitCode > 128 && terminated.ExitCode <= 192:
 		return conditionSignal
 	case terminated.ExitCode != 0:
 		return conditionExitNonzero
 	}
 	return conditionUnexpectedState
+}
+
+// restartCondition says why a container restarted, from its own previous
+// termination: one recorded with a well-formed container ID of an earlier
+// instance (never the current one). An OOM kill or a signal is named;
+// anything else, or a previous termination without that identity, is
+// plain restarted.
+func restartCondition(s core.ContainerStatus) string {
+	last := s.LastTerminationState.Terminated
+	if last == nil || !containerIDPattern.MatchString(last.ContainerID) || last.ContainerID == s.ContainerID {
+		return conditionRestarted
+	}
+	switch terminatedCondition(last) {
+	case conditionOOMKilled:
+		return conditionRestartedOOM
+	case conditionSignal:
+		return conditionRestartedSignal
+	}
+	return conditionRestarted
+}
+
+// failedPhaseDetail names the tests or install-runner container whose own
+// termination (statusCondition) failed the pod, tests first, or "" when
+// neither did or a name is reported twice.
+func failedPhaseDetail(pod core.Pod) string {
+	statuses := map[string]core.ContainerStatus{}
+	twice := map[string]bool{}
+	for _, s := range append(append([]core.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
+		if _, ok := statuses[s.Name]; ok {
+			twice[s.Name] = true
+		}
+		statuses[s.Name] = s
+	}
+	for _, role := range []string{containerTests, containerInstallRunner} {
+		s, ok := statuses[role]
+		if !ok || twice[role] || s.State.Terminated == nil {
+			continue
+		}
+		if condition := statusCondition(s); condition != conditionUnexpectedState {
+			return role + ":" + condition
+		}
+	}
+	return ""
 }
 
 // statusCondition classifies a refused container status. A terminated
@@ -566,12 +621,12 @@ func TestsStep(err error) string {
 func KnownTestsStep(step string) bool { return testsSteps.MatchString(step) }
 
 var (
-	testsDetails     = regexp.MustCompile(`^(install-runner|transfer|tests|service|unknown):(restarted|image-mismatch|unexpected-state|exit-nonzero|oom-killed|signal)$`)
-	detailedTestStep = regexp.MustCompile(`(^|-)observe-(container|service)$`)
+	testsDetails     = regexp.MustCompile(`^(install-runner|transfer|tests|service|unknown):(restarted|restarted-oom-killed|restarted-signal|image-mismatch|unexpected-state|exit-nonzero|oom-killed|signal)$`)
+	detailedTestStep = regexp.MustCompile(`(^|-)observe-(container|service|phase)$`)
 )
 
 // TestsDetail returns the container role and condition of a failed
-// observe-container or observe-service step, for example tests:oom-killed,
+// observe-container, observe-service or observe-phase step, for example tests:oom-killed,
 // or "" for any other error. It refines TestsStep and never replaces it.
 func TestsDetail(err error) string {
 	var failed testsError

@@ -155,7 +155,7 @@ func testsDetailOf(err error) string {
 
 // StopDetail is the bounded detail the stop log appends to the stage: a
 // secret refusal's rule and path class (RefusalDetail), or, for a stage
-// ending in observe-container or observe-service (also after a failed
+// ending in observe-container, observe-service or observe-phase (also after a failed
 // cleanup), the container role and condition, for example "tests:oom-killed"
 // in "tests-observe-container tests:oom-killed". Otherwise "". Every value is
 // a known constant; no pod-provided text is ever included.
@@ -164,7 +164,7 @@ func StopDetail(err error) string {
 		return detail
 	}
 	stage := DiagnosticStage(err)
-	if !strings.HasSuffix(stage, "-observe-container") && !strings.HasSuffix(stage, "-observe-service") {
+	if !strings.HasSuffix(stage, "-observe-container") && !strings.HasSuffix(stage, "-observe-service") && !strings.HasSuffix(stage, "-observe-phase") {
 		return ""
 	}
 	detail := testsDetailOf(err)

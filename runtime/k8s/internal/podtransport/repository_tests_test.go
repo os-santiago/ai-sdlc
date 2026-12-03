@@ -670,9 +670,32 @@ func TestTestsRunNamesTheRefusedContainerAndCondition(t *testing.T) {
 		}, false, "install-runner:unexpected-state"},
 		{"tests failed start", "tests-created-error", nil, false, "tests:unexpected-state"},
 		{"tests restarted", "running", func(pod *core.Pod) { status(pod, "tests").RestartCount = 1 }, false, "tests:restarted"},
-		{"transfer restarted", "running", func(pod *core.Pod) {
+		// A restart names its own previous termination's OOM kill or signal,
+		// only when that termination carries an earlier instance's ID.
+		{"transfer restarted after an OOM kill", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.RestartCount = 1
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled", ContainerID: "containerd://" + strings.Repeat("e", 64)}}
+		}, false, "transfer:restarted-oom-killed"},
+		{"transfer restarted after a signal", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.RestartCount = 1
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 143, Reason: "Error", ContainerID: "containerd://" + strings.Repeat("e", 64)}}
+		}, false, "transfer:restarted-signal"},
+		{"transfer restarted after a failure", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.RestartCount = 1
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "containerd://" + strings.Repeat("e", 64)}}
+		}, false, "transfer:restarted"},
+		{"transfer previous OOM kill without an identity", "running", func(pod *core.Pod) {
 			status(pod, "transfer").LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}}
 		}, false, "transfer:restarted"},
+		{"transfer previous OOM kill of the current instance", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled", ContainerID: s.ContainerID}}
+		}, false, "transfer:restarted"},
+		{"tests start error", "running", terminate("tests", 128, "StartError"), false, "tests:unexpected-state"},
+		{"tests exit code above the signal range", "running", terminate("tests", 255, "Error"), false, "tests:exit-nonzero"},
 		{"transfer waiting with an error", "running", func(pod *core.Pod) {
 			s := status(pod, "transfer")
 			s.ContainerID, s.ImageID = "", ""
@@ -728,6 +751,57 @@ func TestTestsRunNamesTheRefusedContainerAndCondition(t *testing.T) {
 	})
 }
 
+// With restartPolicy Never a failed tests or install-runner container fails
+// the pod in the same status update: the observe-phase stop names it.
+func TestTestsRunNamesTheContainerThatFailedThePod(t *testing.T) {
+	p, source := testsFixturePod()
+	honest := honestReply(p, source)
+	tests := func(pod *core.Pod) *core.ContainerStatus { return &pod.Status.ContainerStatuses[0] }
+	install := func(pod *core.Pod) *core.ContainerStatus { return &pod.Status.InitContainerStatuses[0] }
+	for _, tc := range []struct {
+		name   string
+		edit   func(*core.Pod)
+		detail string
+	}{
+		{"tests OOM-killed", func(pod *core.Pod) {
+			tests(pod).State.Terminated.ExitCode, tests(pod).State.Terminated.Reason = 137, "OOMKilled"
+		}, "tests:oom-killed"},
+		{"tests failed", nil, "tests:exit-nonzero"},
+		{"tests killed by a signal", func(pod *core.Pod) { tests(pod).State.Terminated.ExitCode = 143 }, "tests:signal"},
+		{"tests other container's OOM kill", func(pod *core.Pod) {
+			tests(pod).State.Terminated.ExitCode, tests(pod).State.Terminated.Reason = 137, "OOMKilled"
+			tests(pod).State.Terminated.ContainerID = "containerd://" + strings.Repeat("d", 64)
+		}, ""},
+		{"install-runner failed", func(pod *core.Pod) {
+			tests(pod).State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "PodInitializing"}}
+			tests(pod).ContainerID, tests(pod).ImageID = "", ""
+			install(pod).State.Terminated.ExitCode = 2
+		}, "install-runner:exit-nonzero"},
+		{"tests reported twice", func(pod *core.Pod) {
+			pod.Status.InitContainerStatuses[1] = *tests(pod)
+		}, ""},
+		{"no failed container", func(pod *core.Pod) { tests(pod).State.Terminated.ExitCode = 0 }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := testsServer(t, &testsCluster{state: "failed", reply: honest, edit: tc.edit})
+			_, err := run.Status(context.Background(), testsPodUID)
+			if !errors.Is(err, ErrTransport) || TestsStep(err) != "observe-phase" || TestsDetail(err) != tc.detail {
+				t.Fatal("phase detail", TestsStep(err), TestsDetail(err), "want", tc.detail, err)
+			}
+		})
+	}
+	// A pod in an unknown phase is not classified.
+	run := testsServer(t, &testsCluster{state: "failed", reply: honest, edit: func(pod *core.Pod) { pod.Status.Phase = core.PodUnknown }})
+	if _, err := run.Status(context.Background(), testsPodUID); TestsStep(err) != "observe-phase" || TestsDetail(err) != "" {
+		t.Fatal("unknown phase classified", TestsDetail(err))
+	}
+	// The detail follows the observation into the import step.
+	run = testsServer(t, &testsCluster{state: "failed", reply: honest})
+	if err := run.Import(context.Background(), testsPodUID); TestsStep(err) != "import-before-observe-phase" || TestsDetail(err) != "tests:exit-nonzero" {
+		t.Fatal("import phase detail", TestsStep(err), TestsDetail(err))
+	}
+}
+
 func TestTestsDetailsAreBounded(t *testing.T) {
 	for _, tc := range []struct {
 		terminated *core.ContainerStateTerminated
@@ -739,6 +813,11 @@ func TestTestsDetailsAreBounded(t *testing.T) {
 		{&core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}, "oom-killed"},
 		{&core.ContainerStateTerminated{ExitCode: 129}, "signal"},
 		{&core.ContainerStateTerminated{ExitCode: 128}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: 192}, "signal"},
+		{&core.ContainerStateTerminated{ExitCode: 193}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: 255}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: 128, Reason: "StartError"}, "unexpected-state"},
+		{&core.ContainerStateTerminated{ExitCode: 128, Reason: "ContainerCannotRun"}, "unexpected-state"},
 		{&core.ContainerStateTerminated{ExitCode: 1, Reason: "oomkilled"}, "exit-nonzero"},
 		{&core.ContainerStateTerminated{ExitCode: -1}, "exit-nonzero"},
 	} {
@@ -775,7 +854,9 @@ func TestTestsDetailsAreBounded(t *testing.T) {
 		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:oom-killed"}, "tests:oom-killed"},
 		{testsError{step: "ready-after-observe-service", cause: ErrTransport, detail: "service:signal"}, "service:signal"},
 		{importFailure("import-after", containerFailure("transfer", "restarted")), "transfer:restarted"},
-		{testsError{step: "observe-phase", cause: ErrTransport, detail: "tests:oom-killed"}, ""},
+		{testsError{step: "observe-phase", cause: ErrTransport, detail: "tests:oom-killed"}, "tests:oom-killed"},
+		{testsError{step: "observe-progress", cause: ErrTransport, detail: "tests:oom-killed"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "transfer:restarted-signal"}, "transfer:restarted-signal"},
 		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:OOMKilled"}, ""},
 		{testsError{step: "observe-container", cause: ErrTransport, detail: "postgres:restarted"}, ""},
 		{testsError{step: "observe-container", cause: ErrTransport}, ""},

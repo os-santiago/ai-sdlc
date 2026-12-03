@@ -201,6 +201,7 @@ func TestStopDetailNamesTheRefusedContainer(t *testing.T) {
 		"candidate-import-before-observe-container": "transfer:restarted",
 		"candidate-ready-after-observe-service":     "service:signal",
 		"tests-observe-service":                     "service:exit-nonzero",
+		"candidate-observe-phase":                   "tests:oom-killed",
 	} {
 		err := fmt.Errorf("wrapped: %w", testsStop{cause: ControllerError{stage}, detail: detail})
 		if DiagnosticStage(err) != stage || StopDetail(err) != detail {
@@ -216,7 +217,7 @@ func TestStopDetailNamesTheRefusedContainer(t *testing.T) {
 	// observe-service stage.
 	for _, err := range []error{
 		ControllerError{"tests-observe-container"},
-		testsStop{cause: ControllerError{"tests-observe-phase"}, detail: "tests:oom-killed"},
+		testsStop{cause: ControllerError{"tests-observe-progress"}, detail: "tests:oom-killed"},
 		testsStop{cause: ControllerError{"tests-observe-container"}, detail: "tests:OOMKilled"},
 		testsStop{cause: ControllerError{"tests-observe-container"}, detail: "postgres:restarted"},
 		testsStop{cause: ControllerError{"candidate-observe-other"}, detail: "tests:signal"},
