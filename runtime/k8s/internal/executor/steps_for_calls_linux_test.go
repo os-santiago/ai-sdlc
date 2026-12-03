@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -14,7 +15,7 @@ import (
 // below it: at most one model call per step plus the final answer, so the
 // generation ends on its step budget (exported and captured) before the call
 // ledger refuses a call.
-func TestFirstAttemptStepsStayBelowTheCallAllocation(t *testing.T) {
+func TestStepsForCallsStayBelowTheCallAllocation(t *testing.T) {
 	for _, c := range []struct {
 		name               string
 		steps, calls, want int
@@ -26,7 +27,7 @@ func TestFirstAttemptStepsStayBelowTheCallAllocation(t *testing.T) {
 		{"profile below the allocation", 8, 24, 8},
 		{"one call keeps one step", 8, 1, 1},
 	} {
-		got := FirstAttemptSteps(c.steps, c.calls)
+		got := StepsForCalls(c.steps, c.calls)
 		if got != c.want || (c.calls > 1 && got+1 > c.calls) {
 			t.Fatal(c.name, got)
 		}
@@ -79,5 +80,31 @@ func TestAssignmentModelCallsIsFirstAttemptOnly(t *testing.T) {
 	raw = []byte(strings.Replace(string(raw), `"expiresAt"`, `"modelCalls":0,"expiresAt"`, 1))
 	if _, e := ParseAssignment(raw, workspacebundle.Digest(raw), now); e == nil {
 		t.Fatal("explicit zero accepted")
+	}
+}
+
+// A review or verification repair child runs SCC with steps that fit its
+// signed remaining calls, so a child that spends them ends on its step
+// budget and is captured instead of having a reservation refused.
+func TestRepairChildStepsFitItsRemainingCalls(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	for _, kind := range []struct {
+		name   string
+		repair func() *repair.Assignment
+	}{{"review", repairAssignment}, {"verification", verificationRepairAssignment}} {
+		for _, c := range []struct{ steps, calls, want int }{{32, 8, 7}, {24, 6, 5}, {24, 30, 24}, {8, 1, 1}} {
+			p := profileFixture()
+			p.MaxSteps, p.MaxSeconds, p.MaxRepairs, p.VerificationRepair = c.steps, 900, 1, true
+			r := kind.repair()
+			r.RemainingCalls = c.calls
+			a := Assignment{Attempt: 2, Repair: r, ExpiresAt: now.Add(time.Hour).UnixMilli()}
+			got, ok := generationProfile(a, p, now)
+			if !ok || got.MaxSteps != c.want {
+				t.Fatal(kind.name, c, got.MaxSteps, ok)
+			}
+			if args := strings.Join(sccArguments(got, "/state/run/prompt.md", "/state"), " "); !strings.HasSuffix(args, "--max-steps "+strconv.Itoa(c.want)) {
+				t.Fatal("SCC arguments", kind.name, args)
+			}
+		}
 	}
 }

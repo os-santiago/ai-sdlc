@@ -259,7 +259,7 @@ func TestFailedExportNamesItsStep(t *testing.T) {
 
 // A first attempt whose profile allows a repair runs on the budget minus the
 // repair reserve (#955), and its signed assignment carries that allocation:
-// the launcher's step budget (executor.FirstAttemptSteps) ends the
+// the launcher's step budget (executor.StepsForCalls) ends the
 // generation before the call ledger can refuse a call. A first attempt that
 // spends its whole allocation that way still ends on the step budget, and
 // its candidate is captured with the marker, leaving the reserve for the
@@ -280,7 +280,7 @@ func TestFirstAttemptAtItsClampedStepBudgetIsCaptured(t *testing.T) {
 		t.Fatal(err)
 	}
 	reserve := store.RepairReserve(fixtureModelPolicy.Limits, fixtureModelPolicy.ResponseLimit)
-	steps := executor.FirstAttemptSteps(profile.MaxSteps, a.ModelCalls)
+	steps := executor.StepsForCalls(profile.MaxSteps, a.ModelCalls)
 	if a.ModelCalls != allocation || budget != fixtureModelPolicy.Limits.Calls || allocation != budget-reserve.Calls || reserve.Calls < 1 ||
 		steps >= profile.MaxSteps || steps+1 > allocation {
 		t.Fatal("clamp", a.ModelCalls, allocation, budget, steps, profile.MaxSteps)

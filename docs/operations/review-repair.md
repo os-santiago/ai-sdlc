@@ -49,13 +49,16 @@ external review repair round has its own allowance and never uses the reserve.
 
 The first attempt's signed assignment carries its call allocation
 (`modelCalls`), and the launcher clamps SCC's step budget to one less
-(`executor.FirstAttemptSteps`). SCC counts every tool as a step and makes at
-most one model call per step plus the final answer, so a first attempt that
-uses its whole allocation ends on its step budget, and that candidate is
-exported, captured (`generationEnded=step-budget`) and goes through the same
-verification and review, instead of having a model call refused, which ends
-the attempt without a candidate. `ActivateModel` derives the same allocation
+(`executor.StepsForCalls`). A review or verification repair child gets the
+same clamp from its signed `remainingCalls`: 7 steps for an 8-call
+allowance. SCC counts every tool as a step and makes at most one model call
+per step plus the final answer, so a generation that uses its whole
+allocation ends on its step budget, and that candidate is exported, captured
+(`generationEnded=step-budget`) and goes through the same verification and
+review, instead of having a model call refused, which ends the generation
+without a candidate. `ActivateModel` derives the first attempt's allocation
 from the same reviewed model policy and refuses an assignment that disagrees.
+An external review repair round keeps the profile's step budget.
 
 The trade-off is that the first attempt has fewer calls and steps. Before the
 reserve, a repair got only the first allocation's leftover: on quarkus issue 21

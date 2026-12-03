@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -899,5 +900,95 @@ func TestConnectedRepairLegacyAllocationKeepsItsAllowance(t *testing.T) {
 	deriveRepairChild(t, f)
 	if child, _, _ := childAllowance(t, f); child != old || child.Calls != 1 {
 		t.Fatal("legacy allowance", child, old)
+	}
+}
+
+// A repair child runs SCC with steps that fit its signed remaining calls
+// (executor.StepsForCalls, #955). A child that spends every call that way
+// ends on its step budget, never on a refused reservation, and its
+// candidate is exported and captured with the step-budget marker.
+func TestConnectedRepairChildAtItsClampedStepBudgetIsCaptured(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	exhaustFirstAttempt(t, f)
+	deriveRepairChild(t, f)
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal("child inbox", e)
+	}
+	p, l := f.Prepare(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil {
+		t.Fatal("repair assignment", e)
+	}
+	profile, e := executor.ParseProfile(f.Profile, a.ProfileSHA256)
+	if e != nil {
+		t.Fatal(e)
+	}
+	calls := a.Repair.RemainingCalls
+	steps := executor.StepsForCalls(profile.MaxSteps, calls)
+	if calls < 2 || steps+1 > calls || steps >= profile.MaxSteps {
+		t.Fatal("repair clamp", calls, steps, profile.MaxSteps)
+	}
+	pod := store.NewID()
+	for _, kind := range []string{"config", "pod", "source"} {
+		if e := l.RunEffect(ctx, kind, func(_ context.Context, in execution.EffectInput) (store.LifecycleResult, error) {
+			r := store.LifecycleResult{UID: pod}
+			if kind == "config" {
+				r.UID = store.NewID()
+			}
+			if kind == "source" {
+				r.Digest = authority.Digest(in.Source)
+				r.Bytes = len(in.Source)
+			}
+			return r, nil
+		}); e != nil {
+			t.Fatal(kind, e)
+		}
+	}
+	scope, e := l.ActivateModel(ctx, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
+	if e != nil {
+		t.Fatal("child model activation", e)
+	}
+	if e = l.RunEffect(ctx, "start", func(context.Context, execution.EffectInput) (store.LifecycleResult, error) {
+		return store.LifecycleResult{UID: pod}, nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	// Every step and the final answer: the child's whole allowance, each
+	// reservation granted.
+	for sequence := 1; sequence <= steps+1; sequence++ {
+		request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"repair step ` + strconv.Itoa(sequence) + `"}]}`)
+		reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, sequence, request)
+		if e != nil || reserved.Reason != "reserved" {
+			t.Fatal("child reservation", sequence, reserved.Reason, e)
+		}
+		ref := reserved.Call.ModelCallRef
+		if decision, e := f.Worker.ClaimModelCall(ctx, ref); e != nil || !decision.Invoke {
+			t.Fatal("child dispatch", e)
+		}
+		response := []byte(`{"choices":[{"message":{"role":"assistant","content":"step"}}]}`)
+		if _, e = f.Worker.FinishModelCall(ctx, ref, 200, response); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = f.Worker.AcknowledgeModelResponse(ctx, ref, authority.Digest(response), 200, len(response)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	bundle, e := workspacebundle.Decode(p.Source())
+	if e != nil {
+		t.Fatal(e)
+	}
+	bundle.Files = append(bundle.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("repaired\n")})
+	exported, e := workspacebundle.Encode(bundle)
+	if e != nil {
+		t.Fatal(e)
+	}
+	record, e := execution.FinishStepBudgetForTest(t, l, pod, exported)
+	if e != nil || record.GenerationEnded != candidate.GenerationEndedStepBudget || record.ModelCalls != steps+1 {
+		t.Fatal("clamped repair child not captured", e, record.GenerationEnded, record.ModelCalls)
 	}
 }
