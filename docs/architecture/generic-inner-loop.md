@@ -75,10 +75,10 @@ verifier logs for operators; see
 | `no-test-change` | No test file was changed |
 | `uncertain` | Candidate runs disagree |
 | `candidate-failed` | The candidate fails |
-| `no-cross-report` | With a report, the cross or candidate run produced none |
+| `no-cross-report` | With a report, the candidate run produced none, or the cross run produced none and the compile-failure rule does not apply |
 | `regression` | With a report, a test that passed on the baseline no longer passes |
 | `baseline-failing` | Without a report, the baseline fails |
-| `no-failing-test` | No test fails explicitly on the base code and passes on the candidate |
+| `no-failing-test` | No test passes on the candidate and either fails explicitly on the base code or, by the compile-failure rule, could not compile there |
 | `candidate-analysis` | With the optional `verification.analysis`, an analysis command that passes on the baseline fails on the candidate |
 
 Before any run, the verifier also refuses a candidate whose added lines hold
@@ -91,6 +91,52 @@ reviewer judges whether the tests exercise the requested behaviour. The
 summary (exit codes, counts, at most 64 sorted changed test files) has a
 digest; binding it into the verification proof and giving it to the reviewer
 is the last part of slice 6.
+
+**Compile-failure rule (#972).** A test of new code (for example a new
+`HeroService.count()`) does not compile against the base code, so the cross
+run writes no report for it: it is missing, not failing. With a report, such a
+test still counts as failing to pass when all of these hold:
+
+| Condition | Why |
+|---|---|
+| The test passes on the candidate and is in neither the baseline nor the cross report | Only new tests count; an existing test missing only because its module did not compile is collateral, not evidence |
+| The cross run exited non-zero, not 124 (timeout) or 125 (command could not run) | An infrastructure failure is not a compile failure |
+| The cross runner's compile error list is complete and names at least one file | An error the runner cannot attribute (outside the workspace, white space or a credential-shaped part in the path, an unrecognized compiler form, more than 16 files, a dependency missing from the offline cache) could lie anywhere |
+| Every file in that list is a test file the candidate adds or modifies | An error in a non-test file means the base code is broken on its own; one in an untouched test file means something other than the new tests failed |
+
+The cross pod's runner gets a new last argument, `locate`, in every
+installation: a failed cross run's result line then carries `compileErrors`,
+the sorted, unique repository files the compiler named (Maven's
+javac/kotlinc/scalac form, Go's and TypeScript's; at most 16, secret-shaped
+paths refused). Those tests are counted in `failToPass` and in
+`compileFailToPass`, and the summary lists the files in `compileErrorFiles`;
+both fields are omitted otherwise, so other summaries and their digests are
+unchanged. The reviewer is told that these tests count only because the base
+code could not compile them. The rule changes the decision rules, so
+`RulesVersion` is now `decide/v2`: commands signed under `decide/v1` no
+longer verify.
+
+*Trade-off.* This is weaker evidence than an explicit failure. It shows the
+tests depend on the candidate's change, not that they check the requested
+behaviour; the independent reviewer judges that, as for a weak decision.
+
+*Gaming.* The rule grants a candidate nothing an explicit failure could not.
+Harness files cannot change, and the cross tree differs from the candidate
+tree only in the candidate's non-test files, so a compile error confined to
+the candidate's test files is caused by that change. A test can already
+observe any such change and fail explicitly on the base code (reflection on a
+new symbol, or reading a changed file), which the explicit rule accepts. A
+deliberately broken extra test file fails the candidate run, unless a
+non-test change excludes it from the candidate's build, which is itself a
+change a test could observe. A test that runs in the cross run can print a
+forged compiler line, but that only adds files, so it can make the rule
+refuse, never apply where a real error lies elsewhere. The conditions
+therefore guard against misattribution (a broken base, an untouched test file,
+an incomplete error list, collateral tests), not against an adversary.
+
+*Upgrade order.* Upgrade the `model-mailbox` image (the runner) together with,
+or before, the verifier: an old runner refuses the unknown `locate` argument,
+so every verification fails closed until both are new.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

@@ -16,6 +16,7 @@ import (
 	"sort"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
@@ -25,8 +26,9 @@ const Recipe = "repository-tests/v1"
 // RulesVersion names the decision rules below; a change to them must change
 // it, so commands signed under the old rules no longer verify. The analysis
 // rule did not change it: it applies only to manifests with analysis, whose
-// new manifest digest the signed authority revision already binds.
-const RulesVersion = "decide/v1"
+// new manifest digest the signed authority revision already binds. v2 adds
+// the compile-failure rule (see CompileErrors).
+const RulesVersion = "decide/v2"
 
 // Bounds of one runner result line.
 const (
@@ -67,6 +69,48 @@ type Run struct {
 	// Failure is set only on a failed run of a runner given
 	// SummarizeArgument: see FailureSummary. Never evidence.
 	Failure *FailureSummary `json:"failure,omitempty"`
+	// CompileErrors is set only on a failed run of a runner given
+	// LocateArgument (the cross run) whose output named a compiler error.
+	// Unlike Failure it is evidence: see CompileErrors.
+	CompileErrors *CompileErrors `json:"compileErrors,omitempty"`
+}
+
+// MaxCompileErrorFiles bounds the files a CompileErrors lists. With MaxTests
+// tests and every file at failuresummary.MaxName bytes, a cross result still
+// fits MaxResultBytes.
+const MaxCompileErrorFiles = 16
+
+// CompileErrors is the set of repository files the compiler reported an
+// error in during a failed cross run: sorted, unique, clean relative paths.
+// Truncated means the set may be incomplete: an error named a file outside
+// the workspace, a path outside the allowed charset or credential-shaped, more
+// than MaxCompileErrorFiles files, or a dependency missing from the offline
+// cache. Decide uses it only when it is complete.
+//
+// Trust boundary: the paths are read from the output of a run that executes
+// the candidate's test files, so a test that runs can print a forged
+// compiler error line. A forged line can only add files, which never makes
+// the compile-failure rule apply to a run whose real errors it would refuse;
+// Decide's documentation explains why the remaining cases add no acceptance
+// power. Paths are repository data, never logged.
+type CompileErrors struct {
+	Files     []string `json:"files"`
+	Truncated bool     `json:"truncated"`
+}
+
+// validCompileErrors checks the shape: a non-nil, bounded, sorted, unique
+// list of clean paths without a credential-shaped one, empty only when
+// truncated.
+func validCompileErrors(c CompileErrors) bool {
+	if c.Files == nil || len(c.Files) > MaxCompileErrorFiles || (len(c.Files) == 0 && !c.Truncated) {
+		return false
+	}
+	for i, file := range c.Files {
+		if !validLocation(SourceLocation{Path: file, Line: 1}) || failuresummary.CredentialShaped(file) || (i > 0 && c.Files[i-1] >= file) {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseRun accepts exactly one bounded runner result; the exit code must be
@@ -84,6 +128,9 @@ func ParseRun(raw []byte) (Run, error) {
 		return Run{}, ErrResult
 	}
 	if r.Failure != nil && (r.ExitCode == 0 || !ValidFailureSummary(*r.Failure)) {
+		return Run{}, ErrResult
+	}
+	if r.CompileErrors != nil && (r.ExitCode == 0 || !validCompileErrors(*r.CompileErrors)) {
 		return Run{}, ErrResult
 	}
 	for _, code := range r.Analysis {
@@ -146,6 +193,14 @@ type Summary struct {
 	AnalysisCommands        int `json:"analysisCommands,omitempty"`
 	AnalysisBaselineFailing int `json:"analysisBaselineFailing,omitempty"`
 	AnalysisNewFailures     int `json:"analysisNewFailures,omitempty"`
+	// With the compile-failure rule only (omitted otherwise, so other
+	// summaries are unchanged): how many of FailToPass count only because
+	// the base code could not compile the candidate's test files, and those
+	// files. This is weaker evidence than an explicit failure: it shows the
+	// tests depend on the change, not that they check the requested
+	// behaviour, so the reviewer must judge them.
+	CompileFailToPass int      `json:"compileFailToPass,omitempty"`
+	CompileErrorFiles []string `json:"compileErrorFiles,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -158,7 +213,8 @@ type Summary struct {
 //	"no-test-change": the candidate changes no test file;
 //	"uncertain": candidate runs disagree (flaky or nondeterministic);
 //	"candidate-failed": a candidate run exits non-zero;
-//	"no-cross-report": with a report, the cross run produced none;
+//	"no-cross-report": with a report, the candidate run produced none, or
+//	the cross run produced none and the compile-failure rule does not apply;
 //	"regression": a test passing on the baseline no longer passes;
 //	"baseline-failing": without a report, the baseline does not pass;
 //	"no-failing-test": no candidate test fails on the base code;
@@ -168,6 +224,38 @@ type Summary struct {
 // With analysis, evidence without exactly one exit code per command on the
 // baseline and the first candidate run (and none elsewhere) is incomplete;
 // without analysis, any analysis result is incomplete evidence.
+//
+// With a report, a test counts as failing to pass when it passes on the
+// candidate and fails explicitly on the base code, or, by the compile-failure
+// rule, when all of these hold:
+//
+//   - the cross run exited non-zero, not by a timeout (124) or a command
+//     that could not run (125);
+//   - its CompileErrors is complete and names at least one file, and every
+//     file it names is a test file the candidate adds or modifies;
+//   - the test is new: it is in neither the baseline nor the cross report.
+//
+// Those tests are counted in FailToPass and CompileFailToPass, and the
+// compiler's files are listed in the summary for the reviewer.
+//
+// Gaming: the rule grants nothing an explicit failure could not. Harness
+// files cannot change and the cross tree differs from the candidate tree only
+// in the candidate's non-test files, so a compile error confined to the
+// candidate's test files is caused by that non-test change. A test can
+// already observe any such change and fail explicitly on the base code (by
+// reflection on a new symbol, or by reading a changed file), which the
+// explicit rule accepts. A deliberately broken extra test file fails the
+// candidate run unless a non-test change excludes it from the candidate's
+// build, and that exclusion is itself a change a test could observe. A
+// forged compiler line, printed by a test that ran, only adds files, so it
+// can make the rule refuse but never apply where a real error lies
+// elsewhere. The conditions therefore guard against misattribution, not
+// against an adversary: the base code broken on its own (an error in a
+// non-test file), an untouched test file that no longer compiles, an
+// incomplete error list, and existing tests that are missing only because
+// their module did not compile (they are in the baseline report). What the
+// rule cannot show is that the tests check the requested behaviour; the
+// summary marks it for the reviewer.
 func Decide(v project.Verification, e Evidence) Decision {
 	report := v.Result.JUnitPath != ""
 	s := Summary{BaselineExitCode: e.Baseline.ExitCode, CrossExitCode: e.Cross.ExitCode, CandidateRuns: len(e.Candidate),
@@ -237,9 +325,11 @@ func Decide(v project.Verification, e Evidence) Decision {
 		return result(false, "candidate-failed")
 	}
 	if report {
-		if len(e.Cross.Tests) == 0 || len(first.Tests) == 0 {
+		compiled := compileFailure(e.Cross, tests)
+		if len(first.Tests) == 0 || (len(e.Cross.Tests) == 0 && compiled == nil) {
 			// Without a cross report (for example the base code failed to
-			// compile with the new tests) nothing proves fail-to-pass.
+			// compile with the new tests) only the compile-failure rule can
+			// prove fail-to-pass.
 			return result(false, "no-cross-report")
 		}
 		for id, status := range e.Baseline.Tests {
@@ -248,11 +338,22 @@ func Decide(v project.Verification, e Evidence) Decision {
 			}
 		}
 		for id, status := range first.Tests {
-			// Only an explicit failure on the base code counts: a test that
-			// is missing or skipped there proves nothing.
-			if status == Pass && e.Cross.Tests[id] == Fail {
+			// An explicit failure on the base code counts; a test that is
+			// skipped there proves nothing, and one that is missing counts
+			// only by the compile-failure rule, when it is new.
+			cross, inCross := e.Cross.Tests[id]
+			_, inBaseline := e.Baseline.Tests[id]
+			switch {
+			case status != Pass:
+			case cross == Fail:
 				s.FailToPass++
+			case !inCross && !inBaseline && compiled != nil:
+				s.FailToPass++
+				s.CompileFailToPass++
 			}
+		}
+		if s.CompileFailToPass > 0 {
+			s.CompileErrorFiles = compiled
 		}
 		if s.Regressions > 0 {
 			return result(false, "regression")
@@ -274,6 +375,23 @@ func Decide(v project.Verification, e Evidence) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// compileFailure returns the files of a cross run that failed only because
+// the base code could not compile the candidate's changed test files (tests,
+// which never holds a deleted file), or nil when the compile-failure rule
+// does not apply.
+func compileFailure(cross Run, tests map[string]bool) []string {
+	c := cross.CompileErrors
+	if cross.ExitCode == 0 || cross.ExitCode == 124 || cross.ExitCode == 125 || c == nil || c.Truncated || len(c.Files) == 0 {
+		return nil
+	}
+	for _, file := range c.Files {
+		if !tests[file] {
+			return nil
+		}
+	}
+	return append([]string{}, c.Files...)
 }
 
 // completeAnalysis reports whether the runs carry exactly the analysis

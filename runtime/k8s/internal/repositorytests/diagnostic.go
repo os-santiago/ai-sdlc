@@ -84,13 +84,14 @@ func (t *outputTail) Write(p []byte) (int, error) {
 func (t *outputTail) end() {
 	line := capturedLine{text: strings.TrimSuffix(string(t.line), "\r"), cut: t.cut}
 	t.line, t.cut = t.line[:0], false
-	// A line cut at the capture bound is not inspected: its tail is gone.
-	if t.failure != nil && !line.cut {
+	// A line cut at the capture bound is inspected only for its compiler
+	// file: its tail is gone.
+	if t.failure != nil {
 		text := line.text
 		if strings.IndexByte(text, 0x1b) >= 0 {
 			text = terminalEscape.ReplaceAllString(text, "")
 		}
-		t.failure.line(text)
+		t.failure.line(text, line.cut)
 	}
 	if errorLine(line.text) && len(t.errors) < maxErrorLines {
 		t.errors = append(t.errors, line)

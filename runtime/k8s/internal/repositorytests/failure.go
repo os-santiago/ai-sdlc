@@ -51,6 +51,15 @@ const SummarizeArgument = "summarize"
 // candidate, whose failure is what a repair would address.
 func Summarizes(run string) bool { return run == RunCandidate }
 
+// LocateArgument is the runner's optional last argument (after summarize)
+// for a run whose failure should carry CompileErrors.
+const LocateArgument = "locate"
+
+// Locates reports whether a run carries CompileErrors: only the cross run,
+// whose compile failure the compile-failure rule of Decide reads. It is
+// evidence, so every installation passes the argument.
+func Locates(run string) bool { return run == RunCross }
+
 var (
 	// Compiler error lines: Maven's javac/kotlinc/scalac form, Go's, and
 	// TypeScript's. The last group is the message on the same line (tsc's
@@ -58,6 +67,12 @@ var (
 	mavenCompile = regexp.MustCompile(`^\[ERROR\] (\S+\.(?:java|kt|scala|groovy)):\[([0-9]{1,8})(?:,([0-9]{1,6}))?\](.*)$`)
 	goCompile    = regexp.MustCompile(`^(\S+\.go):([0-9]{1,8}):([0-9]{1,6}): (.*)$`)
 	tsCompile    = regexp.MustCompile(`^(\S+\.tsx?)\(([0-9]{1,8}),([0-9]{1,6})\): error (TS[0-9]+.*)$`)
+	// unattributed are compiler error lines the patterns above cannot
+	// attribute to a file: the same forms with white space in the path,
+	// javac's own form (Gradle) and kotlinc's "e:" lines. With locate they
+	// make CompileErrors incomplete, so an error the collector cannot name
+	// never passes for one it has named.
+	unattributed = regexp.MustCompile(`^(?:\[ERROR\] .+\.(?:java|kt|scala|groovy):\[[0-9]|.+\.(?:java|kt|scala|groovy):[0-9]+: error|e: |.+\.go:[0-9]+:[0-9]+: |.+\.tsx?\([0-9]+,[0-9]+\): error )`)
 )
 
 // missingDependency is Maven's offline resolution failure for an artifact
@@ -121,16 +136,27 @@ type failureCollector struct {
 	seen      map[SourceLocation]bool // by position (failuresummary.Position)
 	missing   bool
 	truncated bool
+	// files and filesTruncated build CompileErrors, only when locate is set.
+	locate         bool
+	files          map[string]bool
+	filesTruncated bool
 }
 
 func newFailureCollector(workspace string, literals []string) *failureCollector {
-	return &failureCollector{workspace: workspace, literals: literals, names: map[string]bool{}, seen: map[SourceLocation]bool{}}
+	return &failureCollector{workspace: workspace, literals: literals, names: map[string]bool{}, seen: map[SourceLocation]bool{}, files: map[string]bool{}}
 }
 
-// line inspects one output line (terminal escapes already removed).
-func (f *failureCollector) line(text string) {
+// line inspects one output line (terminal escapes already removed). A line
+// cut at the capture bound (cut) still names its compiler file, whose
+// location comes first, but is kept out of the FailureSummary: its message
+// is gone.
+func (f *failureCollector) line(text string, cut bool) {
 	if strings.Contains(text, missingDependency) {
-		f.missing = true
+		if !cut {
+			f.missing = true
+		} else if f.locate {
+			f.filesTruncated = true
+		}
 	}
 	var m []string
 	for _, pattern := range []*regexp.Regexp{mavenCompile, goCompile, tsCompile} {
@@ -139,9 +165,19 @@ func (f *failureCollector) line(text string) {
 		}
 	}
 	if m == nil {
+		if f.locate && unattributed.MatchString(text) {
+			f.filesTruncated = true
+		}
 		return
 	}
-	l := SourceLocation{Path: f.relative(m[1])}
+	name, inside := f.relative(m[1])
+	if f.locate {
+		f.file(name, inside)
+	}
+	if cut {
+		return
+	}
+	l := SourceLocation{Path: name}
 	l.Line, _ = strconv.Atoi(m[2])
 	if m[3] != "" {
 		l.Column, _ = strconv.Atoi(m[3])
@@ -179,17 +215,45 @@ func (f *failureCollector) message(raw string) string {
 	return kept
 }
 
+// file records one compiler error's file for CompileErrors. A file outside
+// the workspace, invalid, credential-shaped or beyond the bound makes the set
+// incomplete instead.
+func (f *failureCollector) file(name string, inside bool) {
+	switch {
+	case f.files[name]:
+	case !inside || !validLocation(SourceLocation{Path: name, Line: 1}) || SensitiveFailureEntry(name, f.literals) || len(f.files) == MaxCompileErrorFiles:
+		f.filesTruncated = true
+	default:
+		f.files[name] = true
+	}
+}
+
+// compileErrors returns the CompileErrors of a failed run, or nil when its
+// output named no compiler error. A missing dependency makes it incomplete:
+// the compiler may not have reached every module.
+func (f *failureCollector) compileErrors() *CompileErrors {
+	if len(f.files) == 0 && !f.filesTruncated {
+		return nil
+	}
+	c := &CompileErrors{Files: make([]string, 0, len(f.files)), Truncated: f.filesTruncated || f.missing}
+	for name := range f.files {
+		c.Files = append(c.Files, name)
+	}
+	sort.Strings(c.Files)
+	return c
+}
+
 // relative names a compiler path: relative to the repository root when it is
-// inside the workspace, else only the file name.
-func (f *failureCollector) relative(name string) string {
+// inside the workspace, else only the file name (inside is then false).
+func (f *failureCollector) relative(name string) (string, bool) {
 	name = strings.TrimPrefix(name, "./")
 	if path.IsAbs(name) {
 		if rest, ok := strings.CutPrefix(path.Clean(name), path.Clean(f.workspace)+"/"); ok {
-			return rest
+			return rest, true
 		}
-		return path.Base(name)
+		return path.Base(name), false
 	}
-	return path.Clean(name)
+	return path.Clean(name), true
 }
 
 // failingCase records one failing report case.

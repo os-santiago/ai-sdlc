@@ -60,6 +60,9 @@ type Runner struct {
 	// Summarize gives a failed run a FailureSummary (Run.Failure). Set only
 	// for the candidate run of installations that enable it (Summarizes).
 	Summarize bool
+	// Locate gives a failed run CompileErrors (Run.CompileErrors). Set only
+	// for the cross run (Locates).
+	Locate bool
 }
 
 var errRunner = errors.New("repository test runner refused its input")
@@ -90,10 +93,11 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	v := r.Verification
 	var output *outputTail
 	var failure *failureCollector
-	if r.Summarize {
+	if r.Summarize || r.Locate {
 		failure = newFailureCollector(r.Workspace, SecretLiterals(v.Env))
+		failure.locate = r.Locate
 	}
-	if r.Diagnose || r.Summarize {
+	if r.Diagnose || failure != nil {
 		output = &outputTail{failure: failure}
 	}
 	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
@@ -107,7 +111,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	}
 	if found && v.Result.JUnitPath != "" {
 		var failing func(classname, name string)
-		if code != 0 && failure != nil {
+		if code != 0 && r.Summarize {
 			failing = failure.failingCase
 		}
 		tests, err := readReport(r.Workspace, v.Result.JUnitPath, failing)
@@ -117,10 +121,15 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 		result.Tests = tests
 	}
 	if code != 0 && failure != nil {
+		output.flush()
+	}
+	if code != 0 && r.Summarize {
 		// A command that could not be found has no report: the summary
 		// then holds only what its output showed.
-		output.flush()
 		result.Failure = failure.summary()
+	}
+	if code != 0 && r.Locate {
+		result.CompileErrors = failure.compileErrors()
 	}
 	return result, nil
 }

@@ -245,6 +245,9 @@ func CompilePod(p Pod) (Workload, error) {
 	if p.Summarize && Summarizes(p.Run) {
 		command = append(command, SummarizeArgument)
 	}
+	if Locates(p.Run) {
+		command = append(command, LocateArgument)
+	}
 	mounts := []any{workspace, identity,
 		map[string]any{"name": "scratch", "mountPath": ScratchDirectory},
 		map[string]any{"name": "runner", "mountPath": "/runner", "readOnly": true},
