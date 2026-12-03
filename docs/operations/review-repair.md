@@ -15,11 +15,12 @@ it derives a single child allowance and appends the signed worker request.
 Calls and bytes come from the remaining capacity of the original work item
 budget, which always includes the repair reserve described below. No refund is
 possible, and the original budget, allocation and request deadlines never
-change; they remain historical facts with the candidate and review. When the repair is offered CI tools (the profile has a tool budget
-and the repository's bound manifest declares an offered tool, so the child's
-assignment carries it), fewer than three remaining calls (an edit, one tool
-run and the final answer) is exhaustion, not a child. A repository without CI
-tools on a tool-enabled installation keeps the one-call floor.
+change; they remain historical facts with the candidate and review. When the
+repair is offered CI tools (the profile has a tool budget and the repository's
+bound manifest declares an offered tool, so the child's assignment carries
+it), fewer than three remaining calls (an edit, one tool run and the final
+answer) is exhaustion, not a child. A repository without CI tools on a
+tool-enabled installation keeps the one-call floor.
 
 ### Repair reserve
 
@@ -27,8 +28,11 @@ The first attempt never gets the whole work item budget
 ([#955](https://github.com/os-santiago/ai-sdlc/issues/955)). Its model
 allocation is the budget minus a repair reserve (`store.RepairReserve`): a
 quarter of the calls, at least six, never more than half of them, and the same
-share of the input and output bytes (the output share also covers one response
-limit per reserved call). A repair, review or verification, gets the budget's
+share of the input and output bytes. The output share is raised to one response
+limit per reserved call where the budget allows, but it is capped so the first
+attempt keeps at least one response limit of output: with a tight output budget
+the reserve can hold fewer responses than reserved calls, and a repair whose
+remaining output is below one response limit is still `exhausted`. A repair, review or verification, gets the budget's
 remaining capacity: the reserve plus whatever the first attempt left unused.
 Neither attempt can exceed the budget, and both together stay within it.
 
@@ -53,7 +57,7 @@ allocation that is not exactly the budget minus the reserve. A candidate whose
 first allocation was the whole budget (before this change) keeps its old
 allowance, which is the same leftover as before.
 
- while
+The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.
 The child then runs in its own window: a full generation lifetime from the
 derivation (`execution.RepairExpiry`, 27 minutes 20 seconds for a 900 s generation, at most
