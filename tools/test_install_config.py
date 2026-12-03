@@ -108,7 +108,7 @@ class InstallationConfigurationTests(unittest.TestCase):
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'install.json'
-            jsonschema.validate(dict(candidate, generationSeconds=900, generationSteps=32), schema)
+            jsonschema.validate(dict(candidate, generationSeconds=900, generationSteps=48), schema)
             selected = dict(candidate, generationSeconds=900, generationSteps=24)
             jsonschema.validate(selected, schema)
             path.write_text(json.dumps(selected))
@@ -145,7 +145,7 @@ class InstallationConfigurationTests(unittest.TestCase):
                     install.main(['status', '--config', str(path)])
             invalid = [dict(candidate, generationSeconds=599), dict(candidate, generationSeconds=901),
                        dict(candidate, generationSeconds=True), dict(candidate, generationSeconds='900'),
-                       dict(candidate, generationSteps=23), dict(candidate, generationSteps=33),
+                       dict(candidate, generationSteps=23), dict(candidate, generationSteps=49),
                        dict(candidate, generationSteps=24.0), dict(self.fixture, generationSeconds=900),
                        dict(self.fixture, generationSteps=32)]
             for config in invalid:

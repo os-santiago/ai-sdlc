@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -61,13 +62,30 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 52 {
+	if count < 34 || count > 53 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 52 || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 53 || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 53 {
+		// Reverse 0053: the 32-call model allocation, call and repair
+		// allowance checks.
+		var reverse strings.Builder
+		for _, table := range []string{"model_allocations", "repair_model_budgets", "external_repair_model_budgets"} {
+			fmt.Fprintf(&reverse, `ALTER TABLE public.%[1]s DROP CONSTRAINT %[1]s_max_calls_check; ALTER TABLE public.%[1]s ADD CONSTRAINT %[1]s_max_calls_check CHECK (max_calls BETWEEN 1 AND 32);
+ ALTER TABLE public.%[1]s DROP CONSTRAINT %[1]s_max_input_bytes_check; ALTER TABLE public.%[1]s ADD CONSTRAINT %[1]s_max_input_bytes_check CHECK (max_input_bytes BETWEEN 1 AND 4194304);
+ ALTER TABLE public.%[1]s DROP CONSTRAINT %[1]s_max_output_bytes_check; ALTER TABLE public.%[1]s ADD CONSTRAINT %[1]s_max_output_bytes_check CHECK (max_output_bytes BETWEEN 1 AND 8388608);
+`, table)
+		}
+		if _, err = db.Pool.ExecContext(ctx, reverse.String()+`ALTER TABLE public.model_calls DROP CONSTRAINT model_calls_sequence_check;
+ ALTER TABLE public.model_calls ADD CONSTRAINT model_calls_sequence_check CHECK (sequence BETWEEN 1 AND 32);
+ DELETE FROM public.schema_migrations WHERE filename='0053_model_call_cap_48.sql'`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:52]
 	}
 	if count < 52 {
 		// Reverse 0052: the delivery journal and its read policies.
@@ -660,11 +678,12 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (47), a source
-// missing only the flow console's policy relaxation (46), and a source
-// missing the additive tool journal (0042), and refuses a started tool call.
+// The configuration protocol admits the current catalog (53), a source
+// missing only the model call cap relaxation (52), a source missing only the
+// flow console's policy relaxation (46), and a source missing the additive
+// tool journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53} {
 		db, name, connection, catalog := upgradeProtocolFixture(t, count)
 		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
 		if err != nil {

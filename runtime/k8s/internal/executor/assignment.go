@@ -16,6 +16,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -309,7 +310,7 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if verificationRepair {
 		keys = append(keys, "verificationRepair")
 	}
-	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > 32 || p.MaxSeconds < 1 || p.MaxSeconds > 900 || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
+	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > modelmailbox.MaxRequests || p.MaxSeconds < 1 || p.MaxSeconds > 900 || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
 		return Profile{}, ErrInvalid
 	}
 	if p.MaxRepairs < 0 || p.MaxRepairs > 1 {
@@ -406,7 +407,7 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if a.ContextPack != nil && (a.ExternalReviewItems != nil || a.ContextPack.Valid() != nil) {
 		return Assignment{}, ErrInvalid
 	}
-	if fields["modelCalls"] != nil && (a.ModelCalls < 1 || a.ModelCalls > 32 || a.Attempt != 1 || a.Repair != nil || a.ExternalReview != nil || a.ExternalReviewItems != nil) {
+	if fields["modelCalls"] != nil && (a.ModelCalls < 1 || a.ModelCalls > modelmailbox.MaxRequests || a.Attempt != 1 || a.Repair != nil || a.ExternalReview != nil || a.ExternalReviewItems != nil) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Workspace != "" && a.Workspace != WorkspaceOfflineTests {

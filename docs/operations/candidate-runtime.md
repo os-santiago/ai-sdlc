@@ -188,11 +188,11 @@ and reads the prompt at about 250-500 tokens per second, so a single call can
 take minutes. The candidate and verification installations accept two options:
 
 ```bash
-./install.sh local ... --model-upstream upstream.json --generation-seconds 900 --generation-steps 32
+./install.sh local ... --model-upstream upstream.json --generation-seconds 900 --generation-steps 48
 ```
 
 `--generation-seconds` (600-900, default 600) sets the profile's `maxSeconds`,
-and `--generation-steps` (24-32, default 24) sets its `maxSteps`. A local
+and `--generation-steps` (24-48, default 24) sets its `maxSteps`. A local
 installation configuration can record the same choice as `generationSeconds`
 and `generationSteps`. The values are written into the reviewed execution
 configuration, so they are part of the profile digest that every signed
@@ -203,7 +203,11 @@ The provider-call ledger follows the model path, and so does the step range:
 
 - With a [model upstream](model-gateway-adapters.md), the allocation derives
   from the steps: one call per step, with the response limit reserved per call
-  (32 calls and 8 MiB at 32 steps). Any step budget from 24 to 32 is accepted.
+  (32 calls and 8 MiB at 32 steps, 48 calls and 12 MiB at 48 steps). The input
+  quota stays 4 MiB up to 32 steps and grows by the 128 KiB request bound per
+  call above it, to 6 MiB at 48 steps, so neither byte quota binds before the
+  call count does. Any step budget from 24 to 48 is accepted; 48 is the
+  runtime's per-allocation model call cap (see the cost note below).
 - With the bundled Codex adapter, the allocation stays at its reviewed 16 calls
   and byte quotas. Reaching 32 tool steps within 16 calls needs two or more
   tools per response on average, so the call ledger, not the step budget, would
@@ -211,6 +215,33 @@ The provider-call ledger follows the model path, and so does the step range:
   installer therefore refuses `--generation-steps` above 24 without
   `--model-upstream`. `--generation-seconds` is accepted on both paths. Raising
   the Codex provider quota is a separate reviewed decision.
+
+#### Model call cap and cost
+
+The runtime admits at most 48 model calls per generation allocation
+([#968](https://github.com/os-santiago/ai-sdlc/issues/968); it was 32). The
+executor profile, the signed assignment's `modelCalls`, a repair's
+`remainingCalls`, the model mailbox's request sequence and the database checks
+(migration `0053_model_call_cap_48.sql`) all carry the same bound, and the
+allocation byte bounds are 48 calls' worth: 6 MiB of requests and 12 MiB of
+reserved responses. The migration only widens those checks and keeps every
+existing row, so it is a relaxation migration that a configuration upgrade
+applies.
+
+With `--generation-steps 48` and a repair reserve, the first attempt gets 36
+calls (35 SCC steps) and a repair at least 12 (see
+[review repair](review-repair.md#repair-reserve)). At 32 steps a first attempt
+got 24 calls, which a medium Java change could spend before its first build
+failure was fixed. The cost trade-off: a hard issue can now use up to 1.5
+times the model calls (and provider tokens) of the 32-step installation, 48
+instead of 32 across both attempts. An easy issue that finishes early is
+unaffected: calls are spent only when the generator makes them, and the cap
+only allows more. The generation time budget (`--generation-seconds`, at most
+900 seconds) is unchanged and can end a slow model's generation before its
+calls run out. The selected step budget is part of the reviewed configuration:
+an installation that wants 48 calls is reinstalled with `--generation-steps
+48`, and installations that keep 24 to 32 steps keep their configuration bytes
+and digest.
 
 #### Answer-token bound
 
@@ -239,8 +270,9 @@ Everything else derives from the recorded `maxTokens`: the mailbox's
 `maxTokens` setting. The independent reviewer keeps 4096, since it answers
 with a short verdict. The call ledger reserves the 256 KiB response limit for
 every call, whatever the bound. That covers 8192 tokens at up to 32 bytes per
-token, and 32 calls stay within the 8 MiB output quota, so no byte quota
-changes.
+token, and each call's reservation is counted in the output quota, which
+grows with the calls (8 MiB for 32 calls, 12 MiB for 48), so the answer bound
+changes no byte quota.
 
 With a model upstream, the worker gateway's startup benchmark uses the bound as
 its answer envelope (`modelGateway.benchmark.completionTokens`). The benchmark
@@ -337,7 +369,7 @@ Tools are off by default. Enable them at installation:
 ```bash
 ./install.sh local --provider podman --profile verification \
   --repository os-santiago/quarkus-super-heroes --project-manifest quarkus.project.json \
-  --tekton-ci --model-upstream upstream.json --generation-seconds 900 --generation-steps 32 \
+  --tekton-ci --model-upstream upstream.json --generation-seconds 900 --generation-steps 48 \
   --generation-tool-calls 4 --generation-tool-seconds 300 ...
 ```
 

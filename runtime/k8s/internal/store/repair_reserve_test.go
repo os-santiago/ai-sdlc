@@ -1,6 +1,10 @@
 package store
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+)
 
 // The reserve is a quarter of the calls, at least six and never more than
 // half, with matching byte shares; the first attempt keeps the rest and the
@@ -14,6 +18,9 @@ func TestRepairReserveSplitsTheBudgetWithoutRaisingIt(t *testing.T) {
 		reserve  ModelLimits
 	}{
 		// The upstream installation in #955: 32 calls, 4 MiB in, 8 MiB out.
+		// The 48-call cap (#968): 48 calls, 6 MiB in, 12 MiB out leave the
+		// first attempt 36 calls, 4.5 MiB and 9 MiB.
+		{"upstream-48", ModelLimits{48, 6 * mib, 12 * mib}, 262144, ModelLimits{12, 1536 * 1024, 3 * mib}},
 		{"upstream-32", ModelLimits{32, 4 * mib, 8 * mib}, 262144, ModelLimits{8, mib, 2 * mib}},
 		{"upstream-24", ModelLimits{24, 4 * mib, 6 * mib}, 262144, ModelLimits{6, mib, 1536 * 1024}},
 		{"codex-16", ModelLimits{16, 2 * mib, 4 * mib}, 262144, ModelLimits{6, 768 * 1024, 1536 * 1024}},
@@ -45,9 +52,9 @@ func TestRepairReserveSplitsTheBudgetWithoutRaisingIt(t *testing.T) {
 
 // Every valid budget keeps the store's own first-attempt bounds.
 func TestFirstAttemptLimitsStayValid(t *testing.T) {
-	for calls := 1; calls <= 32; calls++ {
+	for calls := 1; calls <= modelmailbox.MaxRequests; calls++ {
 		for _, response := range []int{1, 32768, 262144} {
-			budget := ModelLimits{calls, 4194304, 8388608}
+			budget := ModelLimits{calls, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes}
 			first, reserve := FirstAttemptLimits(budget, response, true), RepairReserve(budget, response)
 			if !validModelLimits(first, budget.Calls, budget.InputBytes, budget.OutputBytes) || first.OutputBytes < int64(response) {
 				t.Fatal("invalid first attempt", calls, response, first)

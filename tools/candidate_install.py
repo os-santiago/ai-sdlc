@@ -7,10 +7,17 @@ import re
 import secrets
 
 # Generation budget bounds selectable at installation. The defaults are the
-# reviewed profile; the maxima stay within the runtime's own limits (32 steps,
-# 900 s) and the lifecycle's 1,160 s ceiling (maxSeconds + 260 s).
+# reviewed profile; the maxima stay within the runtime's own limits (48 steps,
+# the per-allocation model call cap modelmailbox.MaxRequests; 900 s) and the
+# lifecycle's 1,160 s ceiling (maxSeconds + 260 s).
 DEFAULT_GENERATION_SECONDS, MIN_GENERATION_SECONDS, MAX_GENERATION_SECONDS = 600, 600, 900
-DEFAULT_GENERATION_STEPS, MIN_GENERATION_STEPS, MAX_GENERATION_STEPS = 24, 24, 32
+DEFAULT_GENERATION_STEPS, MIN_GENERATION_STEPS, MAX_GENERATION_STEPS = 24, 24, 48
+# With a model upstream every step may make one model call, each with a
+# request of at most 128 KiB (modelmailbox.MaxRequestBytes). The input quota
+# keeps its reviewed 4 MiB up to 32 steps (so those configurations and their
+# digests are unchanged) and grows to one request bound per call above it:
+# 6 MiB at 48 steps, the runtime's allocation bound.
+MAX_REQUEST_BYTES, BASE_INPUT_BYTES = 131072, 4194304
 # Requested output tokens per model answer (the profile's maxTokens). The
 # maximum is the runtime's own cap: executor profile validation, the mailbox
 # RequestLimits and the bundled adapter contract all refuse more than 8192.
@@ -39,11 +46,16 @@ def generation_budget(seconds=None, steps=None, model_upstream=False):
     if type(seconds) is not int or not MIN_GENERATION_SECONDS <= seconds <= MAX_GENERATION_SECONDS:
         raise ValueError('Generation seconds must be an integer from 600 to 900')
     if type(steps) is not int or not MIN_GENERATION_STEPS <= steps <= MAX_GENERATION_STEPS:
-        raise ValueError('Generation steps must be an integer from 24 to 32')
+        raise ValueError('Generation steps must be an integer from 24 to 48')
     if steps > DEFAULT_GENERATION_STEPS and model_upstream is not True:
         raise ValueError('--generation-steps above 24 requires --model-upstream: the bundled Codex adapter keeps '
                          'its 16-call provider ledger, which a larger step budget would not raise')
     return seconds, steps
+
+
+def upstream_input_bytes(steps):
+    """Cumulative request bytes of an upstream generation of steps calls."""
+    return max(BASE_INPUT_BYTES, steps * MAX_REQUEST_BYTES)
 
 
 def answer_tokens(tokens=None, model_upstream=False):
@@ -220,7 +232,7 @@ def require_unchanged_tool_budget(kubectl, desired):
         steps, seconds, tokens = profile['maxSteps'], profile['maxSeconds'], profile['maxTokens']
         if (config['version'] != 'ai-sdlc.candidate-runtime/v1'
                 or profile['version'] != 'ai-sdlc.executor-profile/v1'
-                or type(steps) is not int or not 1 <= steps <= 32
+                or type(steps) is not int or not 1 <= steps <= MAX_GENERATION_STEPS
                 or type(seconds) is not int or not 1 <= seconds <= 900
                 or type(tokens) is not int or not 1 <= tokens <= MAX_ANSWER_TOKENS):
             raise ValueError()
@@ -616,10 +628,12 @@ def apply_model_upstream(values, path, credential=False):
         raise ValueError('Model call window exceeds the executor profile')
     config['profile']['callSeconds'] = upstream['callSeconds']
     # One model call per SCC step: the call budget matches the step budget
-    # (each call reserves the response limit of output). The bundled Codex
-    # installations keep their reviewed 16-call budget and transitions.
+    # (each call reserves the response limit of output, and its request is
+    # bounded by MAX_REQUEST_BYTES). The bundled Codex installations keep
+    # their reviewed 16-call budget and transitions.
     steps = config['profile']['maxSteps']
-    config['model']['Limits'] = {'Calls': steps, 'InputBytes': 4194304, 'OutputBytes': steps * config['model']['ResponseLimit']}
+    config['model']['Limits'] = {'Calls': steps, 'InputBytes': upstream_input_bytes(steps),
+                                 'OutputBytes': steps * config['model']['ResponseLimit']}
     values['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
     if 'review' in values:
         review = json.loads(values['review']['configJSON'])
