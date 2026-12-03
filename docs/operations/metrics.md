@@ -46,7 +46,7 @@ credentials or error text.
 | `ai_sdlc_stops_total` | counter | `component`, `loop`, `stage` | Each "stopped safely" log line |
 | `ai_sdlc_model_calls_total` | counter | `role`, `outcome` | Each model gateway call made by the broker |
 | `ai_sdlc_model_call_duration_seconds` | histogram | `role`, `outcome` | Duration of those calls |
-| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt |
+| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, and each `required-check-failed` stop (recorded without a claim) |
 | `ai_sdlc_publication_reconciliations_total` | counter | `effect`, `outcome` | Each read-only reconciliation of an uncertain publication effect |
 | `ai_sdlc_merge_reconciliations_total` | counter | `outcome` | Each read-only reconciliation of an uncertain merge effect |
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
@@ -157,8 +157,9 @@ counts and the gateway-side reason; those are not metrics.
 
 `ai_sdlc_deliveries_total{outcome}` counts the release manager's claimed
 attempts: `published` (a pull request was opened), `publication-stopped`,
-`merged`, `merge-stopped` and `required-check-failed` (a publication stopped
-because a required check failed for good, see the
+`merged` and `merge-stopped`. It also counts `required-check-failed`: a
+publication stopped because a required check failed for good, recorded as a
+failed merge request without a claim (see the
 [merge controller](merge-controller.md#a-required-check-failed)). Idle cycles and standing quarantine are polled states, not
 attempts, and are not counted.
 
