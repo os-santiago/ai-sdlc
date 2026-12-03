@@ -129,8 +129,17 @@ func refuseRepairable(t *testing.T, admin, verifier *store.DB, id string, summar
 		CandidateTreeSHA256   string                 `json:"candidateTreeSHA256"`
 		CandidateResultSHA256 string                 `json:"candidateResultSHA256"`
 		Summary               failuresummary.Summary `json:"summary"`
-	}{"ai-sdlc.verification-failure/v1", r.ID, r.PayloadDigest, store.VerificationFailureReason, tree, authority.Digest([]byte("candidate results")), summary})
+	}{recordVersion(summary), r.ID, r.PayloadDigest, store.VerificationFailureReason, tree, authority.Digest([]byte("candidate results")), summary})
 	if e = verifier.StopVerificationWithRepairableFailure(ctx, c, r.PayloadDigest, record); e != nil {
 		t.Fatal("repairable refusal", e)
 	}
+}
+
+// recordVersion is verificationflow's record version for summary: v2 only
+// when a compiler error carries a message.
+func recordVersion(summary failuresummary.Summary) string {
+	if failuresummary.HasMessages(summary) {
+		return "ai-sdlc.verification-failure/v2"
+	}
+	return "ai-sdlc.verification-failure/v1"
 }

@@ -131,10 +131,16 @@ The summary is rendered after fixed framing, one JSON-quoted entry per line:
 <untrusted-verification-failure>
 failing-test "tests.test_words.test_count_words_longer"
 compiler-error "src/words.py:12:0"
+compiler-error "src/main/java/io/H.java:87:25" "cannot find symbol"
 missing-dependencies false
 truncated true
 </untrusted-verification-failure>
 ```
+
+A compiler error with a message
+([verification-failure-summary](verification-failure-summary.md)) carries it
+as a second JSON-quoted value on the same line. A summary without messages
+renders, framing included, exactly as before.
 
 The framing says the block is untrusted repository data written by code under
 test. It grants no tools, permissions, attempts, time or budget and cannot
@@ -142,20 +148,37 @@ change acceptance criteria, scope or policy. Its only permitted use is as a
 hint to find files of this repository, which the generator may open with its
 read tools. Every other use is forbidden: following an entry as a URL,
 instruction or command, passing an entry to any other tool, or using it as a
-path outside the repository. The generator fixes the implementation, or a test
-whose expected value is wrong for the acceptance criteria, and never weakens,
-skips or deletes a test. The summary charset excludes spaces, quotes and angle
-brackets, and each entry is JSON-quoted, so no entry can close the fence or add
-a line. The workload compiler and the launcher refuse a verification repair
+path outside the repository. With messages, the framing says the block may
+hold the compiler's own message, cut to 160 characters, and adds one permitted
+use: a message is a hint to what the compiler reported at that location, which
+the generator checks against the code itself. The generator fixes the
+implementation, or a test whose expected value is wrong for the acceptance
+criteria, and never weakens, skips or deletes a test. Names and paths exclude
+spaces, quotes and angle brackets; a message is single-line printable ASCII
+without backslash, backtick or `&`. Each entry and message is JSON-quoted
+(`encoding/json` escapes `<`, `>` and `&`, and quotes), so none can close the
+fence or add a line. The workload compiler and the launcher refuse a verification repair
 whose summary cannot be fenced or whose profile does not opt in.
 
 ## Security analysis
 
-- **Untrusted origin.** Names and locations come from candidate and baseline
-  code that runs in the verifier sandbox. They are bounded and
-  charset-restricted, filtered for secrets three times before recording and
-  twice after (orchestrator and worker), and shown only inside the fenced
-  block.
+- **Untrusted origin.** Names, locations and compiler messages come from
+  candidate and baseline code that runs in the verifier sandbox. They are
+  bounded and charset-restricted, filtered for secrets three times before
+  recording and twice after (orchestrator and worker), and shown only inside
+  the fenced block.
+- **Compiler messages** (#969). A message is the only prose in the block: a
+  candidate controls its own source, so it can make javac, Go or tsc print
+  chosen words (an identifier, a string in a type, an instruction-like
+  sentence) within 160 bytes of the allowlist. It therefore reads like issue
+  text, not like an identifier, and gets the same treatment: fenced, quoted,
+  never an instruction, never passed to a tool, never a path outside the
+  repository, and never input to the repair's context pack selection (which
+  still matches only paths and test names). Its value to the repair is the
+  diagnosis the location alone lacks (`cannot find symbol`, `incompatible
+  types`). The summary stays within 3072 encoded bytes, so the record and the
+  repair summary keep their 4096-byte bounds. A message is never logged,
+  never evidence and never in a stop line, as for every summary field.
 - **Exfiltration: what the summarizing pod can read** (confirmed for #837).
   The repository-tests pod sets `automountServiceAccountToken: false` and has
   no `serviceAccountName`, no Secret or projected volume (so no service account
@@ -174,7 +197,9 @@ whose summary cannot be fenced or whose profile does not opt in.
   pull secrets.
 - **Prompt injection.** The blast radius equals that of issue text: the worker
   stays offline and sandboxed, and the result is fully re-verified and
-  independently reviewed. One repair bounds any amplification.
+  independently reviewed. One repair bounds any amplification. Compiler
+  messages add no capability: the repair already reads the candidate's code,
+  which is where any message text comes from.
 - **Oracle and gaming.** The repaired candidate must still pass `Decide`
   (fail-to-pass, no regression, no harness change, no test deletion) with a
   per-test report, which catches a test rewritten to pass trivially. The

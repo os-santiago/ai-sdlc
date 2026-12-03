@@ -6,6 +6,7 @@ import (
 	"regexp"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
@@ -14,8 +15,24 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
-// FailureRecordVersion names the recorded verification failure record.
-const FailureRecordVersion = "ai-sdlc.verification-failure/v1"
+// FailureRecordVersion names the recorded verification failure record
+// whose summary carries no compiler message, and FailureRecordMessagesVersion
+// the record whose summary carries at least one. A verifier writes v1
+// whenever it can, so a record without messages stays readable by an
+// orchestrator that predates messages; a v1 record with a message is
+// refused, so a reader never takes prose from a record that claims none.
+const (
+	FailureRecordVersion         = "ai-sdlc.verification-failure/v1"
+	FailureRecordMessagesVersion = "ai-sdlc.verification-failure/v2"
+)
+
+// failureRecordVersion is the version a record of summary s is written with.
+func failureRecordVersion(s repositorytests.FailureSummary) string {
+	if failuresummary.HasMessages(s) {
+		return FailureRecordMessagesVersion
+	}
+	return FailureRecordVersion
+}
 
 // FailureRecord is the bounded, structured detail of a "candidate-failed"
 // refusal that an installation enabling verification failure summaries
@@ -23,8 +40,9 @@ const FailureRecordVersion = "ai-sdlc.verification-failure/v1"
 // It binds the summary to the signed verification command (its ID and
 // payload digest), the candidate tree the runs used and the digest of the
 // candidate result lines the summary was read from. The summary holds test
-// names and compiler error locations only: untrusted repository data,
-// bounded and charset-restricted, never messages or output. It is never
+// names, compiler error locations and their bounded compiler messages only:
+// untrusted repository data, bounded and charset-restricted, never test
+// failure messages or output. It is never
 // logged and never evidence.
 type FailureRecord struct {
 	Version               string                         `json:"version"`
@@ -42,8 +60,9 @@ func encodeFailureRecord(r FailureRecord) ([]byte, error) {
 	if !r.valid() {
 		return nil, repositorytests.ErrResult
 	}
-	// HTML escaping off, as for result lines (the summary charset admits
-	// no '<', '>' or '&' anyway).
+	// HTML escaping off, as for result lines: a compiler message's '<' and
+	// '>' take one byte each, and failuresummary.MaxEncodedBytes already
+	// bounds the escaped form.
 	var out bytes.Buffer
 	encoder := json.NewEncoder(&out)
 	encoder.SetEscapeHTML(false)
@@ -70,7 +89,7 @@ func ParseFailureRecord(raw []byte, id, payloadDigest string) (FailureRecord, er
 }
 
 func (r FailureRecord) valid() bool {
-	return r.Version == FailureRecordVersion && verificationIDPattern.MatchString(r.VerificationID) && workspacebundle.ValidDigest(r.PayloadDigest) &&
+	return r.Version == failureRecordVersion(r.Summary) && verificationIDPattern.MatchString(r.VerificationID) && workspacebundle.ValidDigest(r.PayloadDigest) &&
 		r.Reason == store.VerificationFailureReason && workspacebundle.ValidDigest(r.CandidateTreeSHA256) && workspacebundle.ValidDigest(r.CandidateResultSHA256) &&
 		repositorytests.ValidFailureSummary(r.Summary)
 }
@@ -92,7 +111,7 @@ func failureToRecord(summarize bool, reason string, refused DecisionError, id, p
 	if !summarize || reason != "comparison-failed" || refused.Failure == nil {
 		return nil, false
 	}
-	record, err := encodeFailureRecord(FailureRecord{Version: FailureRecordVersion, VerificationID: id, PayloadDigest: payloadDigest,
+	record, err := encodeFailureRecord(FailureRecord{Version: failureRecordVersion(*refused.Failure), VerificationID: id, PayloadDigest: payloadDigest,
 		Reason: refused.Reason, CandidateTreeSHA256: candidateTree, CandidateResultSHA256: refused.CandidateResultSHA256, Summary: *refused.Failure})
 	return record, err == nil
 }

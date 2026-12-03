@@ -57,7 +57,8 @@ func (r Reference) Valid() bool {
 // Assignment adds the private evidence as untrusted data and a previously
 // derived call ceiling. It cannot authorize another repair or change criteria.
 // A review repair carries the exact feedback; a verification repair carries
-// the failure summary (test names and compiler error locations only), read
+// the failure summary (test names, compiler error locations and their
+// bounded compiler messages only), read
 // through the authenticated record and filtered again for secrets.
 type Assignment struct {
 	Reference           Reference               `json:"reference"`

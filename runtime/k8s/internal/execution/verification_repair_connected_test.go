@@ -209,6 +209,45 @@ func captureRepairChild(t *testing.T, f execution.RepairFixtureForTest, child st
 	}
 }
 
+// A v2 record's compiler messages reach the child only re-filtered by the
+// orchestrator (a message with a manifest secret is dropped, its location
+// kept) and only as the second quoted value of its line in the fenced block.
+func TestConnectedVerificationRepairCarriesFilteredCompilerMessages(t *testing.T) {
+	summary := failuresummary.Summary{FailingTests: []string{}, CompilerErrors: []failuresummary.Location{
+		{Path: "src/words.py", Line: 3, Message: "expected " + execution.VerificationRepairSecretForTest},
+		{Path: "src/words.py", Line: 7, Column: 2, Message: "NameError: name 'x' is not defined"},
+	}}
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{Summary: &summary})
+	ctx := context.Background()
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	var child string
+	var stored []byte
+	if e := f.Admin.Pool.QueryRow(`SELECT r.child_request_id,f.summary FROM execution_repairs r JOIN verification_repair_feedback f USING(child_request_id)`).Scan(&child, &stored); e != nil {
+		t.Fatal(e)
+	}
+	if want := `{"failingTests":[],"compilerErrors":[{"path":"src/words.py","line":3,"column":0},{"path":"src/words.py","line":7,"column":2,"message":"NameError: name 'x' is not defined"}],"missingDependencies":false,"truncated":true}`; string(stored) != want {
+		t.Fatal("stored repair summary", string(stored))
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal(e)
+	}
+	p, _ := f.Prepare(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil || a.Repair.VerificationFailure == nil {
+		t.Fatal("repair assignment", e)
+	}
+	prompt := executor.BuildPrompt(a, "reviewed-policy")
+	if !strings.Contains(prompt, "<untrusted-verification-failure>\ncompiler-error \"src/words.py:3:0\"\ncompiler-error \"src/words.py:7:2\" \"NameError: name 'x' is not defined\"\nmissing-dependencies false\ntruncated true\n</untrusted-verification-failure>") ||
+		strings.Contains(prompt, execution.VerificationRepairSecretForTest) {
+		t.Fatal("prompt block", prompt)
+	}
+}
+
 // A refusal of the repaired candidate itself is terminal: a second
 // verification repair is never derived.
 func TestConnectedVerificationRepairSecondRefusalIsTerminal(t *testing.T) {

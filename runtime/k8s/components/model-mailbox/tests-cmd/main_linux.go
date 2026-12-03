@@ -151,7 +151,7 @@ func writeTerminationCode(path string, err error) {
 // With the summarize argument (the candidate run of installations that enable
 // verification failure summaries) a failed run's result line also carries a
 // repositorytests.FailureSummary: failing test names and compiler error
-// locations only.
+// locations with their bounded, sanitized compiler messages only.
 //
 //	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose] [summarize]
 func runRepositoryTests(ctx context.Context, args []string, out io.Writer, parent, uidPath string) error {
