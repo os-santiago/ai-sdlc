@@ -265,6 +265,23 @@ func TestCollectorLocatesCompilerFiles(t *testing.T) {
 	if c := locate("/w", many...); len(c.Files) != MaxCompileErrorFiles || !c.Truncated {
 		t.Fatalf("not bounded: %+v", c)
 	}
+	// A file outside the workspace sharing a recorded file's name still
+	// makes the list incomplete, whatever the order.
+	if c := locate("/w", "A_test.go:1:1: x", "/tmp/A_test.go:1:1: x"); c == nil || !c.Truncated {
+		t.Fatalf("outside duplicate: %+v", c)
+	}
+	// Relative paths start at the working directory.
+	wd := newFailureCollector("/w", nil)
+	wd.locate, wd.workingDir = true, "module"
+	tail := &outputTail{failure: wd}
+	_, _ = tail.Write([]byte("./pkg/b_test.go:7:2: undefined: x\n../other/c_test.go:1:1: x\n"))
+	tail.flush()
+	if c := wd.compileErrors(); !reflect.DeepEqual(c, &CompileErrors{Files: []string{"module/pkg/b_test.go", "other/c_test.go"}}) {
+		t.Fatalf("working directory: %+v", c)
+	}
+	if c := locate("/w", "../escape/a.go:1:1: x"); c == nil || !c.Truncated || len(c.Files) != 0 {
+		t.Fatalf("escaping relative path: %+v", c)
+	}
 	if c := locate("/w", "plain output"); c != nil {
 		t.Fatalf("no compiler error: %+v", c)
 	}

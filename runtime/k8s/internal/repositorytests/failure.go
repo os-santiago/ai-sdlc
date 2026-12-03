@@ -130,12 +130,15 @@ func FilterFailureSummary(s FailureSummary, literals []string) FailureSummary {
 // lines, as they stream, and the report's failing cases.
 type failureCollector struct {
 	workspace string
-	literals  []string
-	names     map[string]bool
-	locations []SourceLocation
-	seen      map[SourceLocation]bool // by position (failuresummary.Position)
-	missing   bool
-	truncated bool
+	// workingDir is the command's directory relative to the workspace
+	// (Verification.WorkingDir), where relative compiler paths start.
+	workingDir string
+	literals   []string
+	names      map[string]bool
+	locations  []SourceLocation
+	seen       map[SourceLocation]bool // by position (failuresummary.Position)
+	missing    bool
+	truncated  bool
 	// files and filesTruncated build CompileErrors, only when locate is set.
 	locate         bool
 	files          map[string]bool
@@ -220,8 +223,12 @@ func (f *failureCollector) message(raw string) string {
 // incomplete instead.
 func (f *failureCollector) file(name string, inside bool) {
 	switch {
+	case !inside:
+		// Checked before deduplication: a file outside the workspace can
+		// share its bare name with a repository file already recorded.
+		f.filesTruncated = true
 	case f.files[name]:
-	case !inside || !validLocation(SourceLocation{Path: name, Line: 1}) || SensitiveFailureEntry(name, f.literals) || len(f.files) == MaxCompileErrorFiles:
+	case !validLocation(SourceLocation{Path: name, Line: 1}) || SensitiveFailureEntry(name, f.literals) || len(f.files) == MaxCompileErrorFiles:
 		f.filesTruncated = true
 	default:
 		f.files[name] = true
@@ -244,7 +251,9 @@ func (f *failureCollector) compileErrors() *CompileErrors {
 }
 
 // relative names a compiler path: relative to the repository root when it is
-// inside the workspace, else only the file name (inside is then false).
+// inside the workspace, else only the file name (inside is then false). A
+// relative path starts at the command's working directory; one that leaves
+// the workspace is returned cleaned (and so invalid) with inside false.
 func (f *failureCollector) relative(name string) (string, bool) {
 	name = strings.TrimPrefix(name, "./")
 	if path.IsAbs(name) {
@@ -253,7 +262,11 @@ func (f *failureCollector) relative(name string) (string, bool) {
 		}
 		return path.Base(name), false
 	}
-	return path.Clean(name), true
+	joined := path.Join(f.workingDir, name)
+	if joined == ".." || strings.HasPrefix(joined, "../") {
+		return path.Clean(name), false
+	}
+	return joined, true
 }
 
 // failingCase records one failing report case.

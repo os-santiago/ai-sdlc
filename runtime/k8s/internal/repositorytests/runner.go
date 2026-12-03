@@ -95,7 +95,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	var failure *failureCollector
 	if r.Summarize || r.Locate {
 		failure = newFailureCollector(r.Workspace, SecretLiterals(v.Env))
-		failure.locate = r.Locate
+		failure.locate, failure.workingDir = r.Locate, v.WorkingDir
 	}
 	if r.Diagnose || failure != nil {
 		output = &outputTail{failure: failure}
