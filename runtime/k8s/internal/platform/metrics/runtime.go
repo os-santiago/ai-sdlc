@@ -52,7 +52,7 @@ var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTra
 // DeliveryOutcomes are the results of one claimed publication or merge
 // attempt of the release manager. Quarantine is a standing state, not an
 // attempt, and is not counted.
-var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped"}
+var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed"}
 
 // ReconciliationEffects and ReconciliationOutcomes are the closed label sets of
 // one read-only reconciliation of an uncertain publication effect
@@ -129,7 +129,7 @@ func MergeWaiting(reasons map[string]int, unresolvedThreads int) {
 
 // MergeParkReasons is the closed label set of merge park reasons
 // (mergeflow.ParkReasons).
-var MergeParkReasons = []string{"closed", "merged-outside"}
+var MergeParkReasons = []string{"closed", "merged-outside", "refusal-denied"}
 
 // MergeParked records how many published pull requests are parked, per
 // reason; reasons outside the closed set are dropped.

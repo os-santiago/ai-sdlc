@@ -52,7 +52,19 @@ type Runtime struct {
 	// gate is not ready, so the caller can log and count them. It never
 	// carries forge text.
 	Waiting func(Wait)
+	// Stopped, when set, receives the bounded description of a publication
+	// this poll stopped for good (StateRequiredCheckFailed), so the caller
+	// can log its pull request. Like Waiting, it never carries forge text.
+	Stopped func(Wait)
 }
+
+// StateRequiredCheckFailed is the PollOnce state of a publication whose gate
+// observed a required check on the expected head that concluded as failed
+// (mergegate.Observation.RequiredCheckFailed). The release manager records
+// the stop in the merge journal (store.MergeJournal.RefuseMerge, reason
+// store.MergeRequiredCheckFailed) and never selects the publication again,
+// instead of waiting on the gate until the publication's authority expires.
+const StateRequiredCheckFailed = "merge-required-check-failed"
 
 // Wait describes a published pull request the gate holds. Reasons is the
 // sorted closed set of gate reasons (mergegate.Reasons); UnresolvedThreads is
@@ -348,6 +360,35 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			return "merge-observation-unavailable", ErrMerge
 		}
 		gateObserved = true
+		if !observed.Ready && observed.RequiredCheckFailed {
+			// Terminal, not a wait: the observation was stable across the
+			// gate's double read of the head's checks, a re-run in progress
+			// counts as pending, and an unavailable observation never gets
+			// here. A refusal that cannot be recorded is retried next poll.
+			// While an external review round may still push a new head
+			// (store.ErrMergeRoundOpen) the publication waits instead.
+			request, state, e := r.sign(ctx, publicationID, c, fact, want, observed)
+			if e != nil {
+				return state, e
+			}
+			switch e = j.RefuseMerge(ctx, request); {
+			case errors.Is(e, store.ErrMergeRoundOpen):
+				// Falls through to the wait below.
+			case e != nil:
+				// Backs off like a closed pull request, so a refusal the
+				// journal keeps denying stops (and logs) once per park,
+				// not every poll.
+				park = ParkRefusalDenied
+				return "merge-refusal-denied", ErrMerge
+			default:
+				if r.Stopped != nil {
+					stop := waitFor(observed)
+					stop.State, stop.PublicationID, stop.CandidateID, stop.ProjectSHA256, stop.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
+					r.Stopped(stop)
+				}
+				return StateRequiredCheckFailed, nil
+			}
+		}
 		if !observed.Ready {
 			wait := waitFor(observed)
 			wait.PublicationID, wait.CandidateID, wait.ProjectSHA256, wait.Expected = publicationID, c.CandidateID, p.ProjectSHA256, want
@@ -357,39 +398,14 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			}
 			return wait.State, nil
 		}
-		current, currentFact, e := publicationflow.CurrentPublishedProof(ctx, r.DB, r.Policy, r.Review, publicationID)
-		if e != nil || current != c || currentFact.Digest() != fact.Digest() {
-			return "", ErrMerge
-		}
-		p, _, _, e = r.Policy()
-		if e != nil || p.Revision() != c.AuthorityRevision {
-			return "", ErrMerge
-		}
-		key, e := r.Identity()
-		if e != nil || key.Role != "release-manager" {
-			return "", ErrMerge
-		}
-		gate, _ := json.Marshal(observed)
-		now := time.Now()
-		expires := observed.ObservedAt.Add(25 * time.Second)
-		if !expires.After(now.Add(5 * time.Second)) {
-			return "merge-observation-expired", ErrMerge
-		}
-		command := merging.Command{Version: merging.Version, PublicationID: publicationID, PublicationRecordSHA256: fact.Digest(), GateSHA256: authority.Digest(gate), Repository: c.Repository, IssueNumber: c.IssueNumber, PullRequest: want.PullRequest, HeadSHA: want.HeadSHA, BaseSHA: want.BaseSHA, TreeSHA: want.TreeSHA, Branch: want.Branch, AuthorityRevision: p.Revision(), IssuedAt: now.UnixMilli(), ExpiresAt: expires.UnixMilli()}
-		payload, _ := json.Marshal(command)
-		receipt, e := key.Seal(p, command.ID(), "merge-publication", payload)
+		request, state, e := r.sign(ctx, publicationID, c, fact, want, observed)
 		if e != nil {
-			return "", ErrMerge
+			return state, e
 		}
-		if _, e = merging.Verify(p, receipt, payload, now); e != nil {
-			return "", ErrMerge
-		}
-		signed, _ := json.Marshal(receipt)
-		request := store.MergeRequest{ID: command.ID(), PublicationID: publicationID, RecordDigest: fact.Digest(), GateDigest: command.GateSHA256, AuthorityRevision: p.Revision(), PayloadDigest: authority.Digest(payload), Payload: payload, Receipt: signed, Gate: gate, ExpiresAt: time.UnixMilli(command.ExpiresAt)}
 		if j.QueueMerge(ctx, request) != nil {
 			return "merge-queue-denied", ErrMerge
 		}
-		id = command.ID()
+		id = request.ID
 	}
 	if e = r.run(ctx, j, id, observedGate); e != nil {
 		var stop StopError
@@ -403,6 +419,44 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	return "merge-complete", nil
 }
+
+// sign re-checks the selected publication and the authority, then signs a
+// merge command bound to the observed gate: a ready gate for QueueMerge, or
+// a concluded failed required check for RefuseMerge (the journal verifies
+// which). On failure the state names the step for the stop log, or is "".
+func (r Runtime) sign(ctx context.Context, publicationID string, c publication.Command, fact store.PublishedRecord, want mergegate.Expected, observed mergegate.Observation) (store.MergeRequest, string, error) {
+	current, currentFact, e := publicationflow.CurrentPublishedProof(ctx, r.DB, r.Policy, r.Review, publicationID)
+	if e != nil || current != c || currentFact.Digest() != fact.Digest() {
+		return store.MergeRequest{}, "", ErrMerge
+	}
+	p, _, _, e := r.Policy()
+	if e != nil || p.Revision() != c.AuthorityRevision {
+		return store.MergeRequest{}, "", ErrMerge
+	}
+	key, e := r.Identity()
+	if e != nil || key.Role != "release-manager" {
+		return store.MergeRequest{}, "", ErrMerge
+	}
+	gate, _ := json.Marshal(observed)
+	now := time.Now()
+	expires := observed.ObservedAt.Add(25 * time.Second)
+	if !expires.After(now.Add(5 * time.Second)) {
+		return store.MergeRequest{}, "merge-observation-expired", ErrMerge
+	}
+	command := merging.Command{Version: merging.Version, PublicationID: publicationID, PublicationRecordSHA256: fact.Digest(), GateSHA256: authority.Digest(gate), Repository: c.Repository, IssueNumber: c.IssueNumber, PullRequest: want.PullRequest, HeadSHA: want.HeadSHA, BaseSHA: want.BaseSHA, TreeSHA: want.TreeSHA, Branch: want.Branch, AuthorityRevision: p.Revision(), IssuedAt: now.UnixMilli(), ExpiresAt: expires.UnixMilli()}
+	payload, _ := json.Marshal(command)
+	receipt, e := key.Seal(p, command.ID(), "merge-publication", payload)
+	if e != nil {
+		return store.MergeRequest{}, "", ErrMerge
+	}
+	if _, e = merging.Verify(p, receipt, payload, now); e != nil {
+		return store.MergeRequest{}, "", ErrMerge
+	}
+	signed, _ := json.Marshal(receipt)
+	request := store.MergeRequest{ID: command.ID(), PublicationID: publicationID, RecordDigest: fact.Digest(), GateDigest: command.GateSHA256, AuthorityRevision: p.Revision(), PayloadDigest: authority.Digest(payload), Payload: payload, Receipt: signed, Gate: gate, ExpiresAt: time.UnixMilli(command.ExpiresAt)}
+	return request, "", nil
+}
+
 func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string, observedGate func(mergegate.Observation)) (err error) {
 	request, e := j.ReadMerge(ctx, id)
 	if e != nil {

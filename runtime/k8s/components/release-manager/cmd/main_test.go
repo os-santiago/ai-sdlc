@@ -21,7 +21,7 @@ import (
 func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	for state, outcome := range map[string]string{
 		"pull-request-published": "published", "publication-stopped": "publication-stopped",
-		"merge-complete": "merged", "merge-stopped": "merge-stopped",
+		"merge-complete": "merged", "merge-stopped": "merge-stopped", mergeflow.StateRequiredCheckFailed: "required-check-failed",
 	} {
 		before, _ := metrics.Default.Sample("ai_sdlc_deliveries_total", outcome)
 		countDelivery(state)
@@ -41,7 +41,7 @@ func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	}
 	for _, outcome := range metrics.DeliveryOutcomes {
 		found := false
-		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped"} {
+		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped", mergeflow.StateRequiredCheckFailed} {
 			found = found || deliveryOutcome(state) == outcome
 		}
 		if !found {
@@ -81,6 +81,8 @@ func TestMergeStateLineNamesTheBlockers(t *testing.T) {
 		{"merge-waiting-for-checks", &mergeflow.Wait{State: "merge-waiting-for-checks", PullRequest: 7, Reasons: []string{"checks-not-passed"}}, "merge reconciliation: merge-waiting-for-checks pull_request=7 reasons=checks-not-passed"},
 		{"merge-reconciled", nil, "merge reconciliation: merge-reconciled"},
 		{"merge-complete", threads, "merge reconciliation: merge-complete"},
+		{mergeflow.StateRequiredCheckFailed, &mergeflow.Wait{State: mergeflow.StateRequiredCheckFailed, PullRequest: 22, Reasons: []string{"checks-not-passed", "native-merge-not-ready"}},
+			"merge reconciliation: merge-required-check-failed pull_request=22 reasons=checks-not-passed,native-merge-not-ready"},
 	} {
 		if got := mergeStateLine(c.state, c.wait); got != c.want {
 			t.Errorf("mergeStateLine(%q) = %q, want %q", c.state, got, c.want)

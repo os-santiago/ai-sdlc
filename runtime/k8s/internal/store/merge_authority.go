@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -21,16 +22,34 @@ func NewMergeJournal(db *DB, load func() (authority.Policy, error)) *MergeJourna
 	return &MergeJournal{db, load}
 }
 func (j *MergeJournal) currentAuthority(payload, receipt, gate []byte, now time.Time) (authority.Policy, error) {
+	return j.currentGateAuthority(payload, receipt, gate, now, false)
+}
+
+// currentGateAuthority verifies fresh signed authority bound to the observed
+// gate: a ready gate for a merge, or, with refusal, a gate that observed a
+// concluded failed required check (mergegate.Observation.RequiredCheckFailed)
+// for a stop (RefuseMerge).
+func (j *MergeJournal) currentGateAuthority(payload, receipt, gate []byte, now time.Time, refusal bool) (authority.Policy, error) {
 	if j == nil || j.DB == nil || j.load == nil {
 		return authority.Policy{}, ErrExecution
 	}
 	p, e := j.load()
-	if e != nil || verifyMergeAuthority(p, payload, receipt, gate, now) != nil {
+	if e != nil || verifyGateAuthority(p, payload, receipt, gate, now, refusal) != nil {
 		return authority.Policy{}, ErrExecution
 	}
 	return p, nil
 }
 func verifyMergeAuthority(p authority.Policy, payload, receipt, gate []byte, now time.Time) error {
+	return verifyGateAuthority(p, payload, receipt, gate, now, false)
+}
+
+// verifyGateAuthority checks a signed merge command against the gate it
+// binds. Without refusal the gate must be ready: no reason, no failed check.
+// With refusal it must be the opposite, a terminal observation: not ready,
+// a concluded failed required check, and "checks-not-passed" among its
+// reasons. A refusal command never authorizes a merge: the request it
+// records is failed in the transaction that inserts it.
+func verifyGateAuthority(p authority.Policy, payload, receipt, gate []byte, now time.Time, refusal bool) error {
 	if len(receipt) == 0 || len(receipt) > 4096 || len(gate) == 0 || len(gate) > 16384 {
 		return ErrExecution
 	}
@@ -43,7 +62,14 @@ func verifyMergeAuthority(p authority.Policy, payload, receipt, gate []byte, now
 		return ErrExecution
 	}
 	var observed mergegate.Observation
-	if authority.DecodeStrict(gate, &observed) != nil || !observed.Ready || observed.MergeAuthorized || observed.Reasons == nil || len(observed.Reasons) != 0 || observed.Expected != (mergegate.Expected{Repository: c.Repository, PullRequest: c.PullRequest, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA, TreeSHA: c.TreeSHA, Branch: c.Branch}) {
+	if authority.DecodeStrict(gate, &observed) != nil || observed.MergeAuthorized || observed.Reasons == nil || observed.Expected != (mergegate.Expected{Repository: c.Repository, PullRequest: c.PullRequest, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA, TreeSHA: c.TreeSHA, Branch: c.Branch}) {
+		return ErrExecution
+	}
+	if refusal {
+		if observed.Ready || !observed.RequiredCheckFailed || !slices.Contains(observed.Reasons, mergegate.ReasonChecksNotPassed) {
+			return ErrExecution
+		}
+	} else if !observed.Ready || observed.RequiredCheckFailed || len(observed.Reasons) != 0 {
 		return ErrExecution
 	}
 	for _, d := range []string{observed.PolicySHA256, observed.ChecksSHA256, observed.ReviewsSHA256} {

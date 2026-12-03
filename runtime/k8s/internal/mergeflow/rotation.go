@@ -12,10 +12,15 @@ import (
 const (
 	ParkClosed        = "closed"
 	ParkMergedOutside = "merged-outside"
+	// ParkRefusalDenied: the gate observed a required check failed for
+	// good, but the journal refused to record the stop (for example a
+	// binary running before migration 0054). The same backoff keeps the
+	// stop log and metric from repeating every poll.
+	ParkRefusalDenied = "refusal-denied"
 )
 
 // ParkReasons is the closed set of park reasons.
-var ParkReasons = []string{ParkClosed, ParkMergedOutside}
+var ParkReasons = []string{ParkClosed, ParkMergedOutside, ParkRefusalDenied}
 
 // Park durations. A publication observed closed (or merged outside the
 // controller) is parked for ParkFirst; each further consecutive observation

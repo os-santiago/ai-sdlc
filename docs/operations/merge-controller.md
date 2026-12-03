@@ -56,7 +56,8 @@ selected for 30 minutes, and each further consecutive closed observation
 doubles that, up to 16 hours, after which it is parked for a week (or until
 the release manager restarts). Any other observation ends the backoff, so a
 reopened pull request resumes. Nothing is written. Parked publications are
-counted in `ai_sdlc_merge_parked{reason}` (`closed`, `merged-outside`; see
+counted in `ai_sdlc_merge_parked{reason}` (`closed`, `merged-outside`, and
+`refusal-denied` from [a required check failed](#a-required-check-failed); see
 [metrics](metrics.md#merge-waits)). To deliver the issue again, delete the
 branch and re-label the issue (the
 [re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later));
@@ -76,7 +77,7 @@ merge reconciliation: merge-waiting-for-review-threads pull_request=11 reasons=r
 | Gate reason | Wait state | Meaning |
 |---|---|---|
 | `native-protection-insufficient` | `merge-waiting-for-protection` | The dedicated ruleset has a bypass actor, non-strict checks, no thread resolution or a missing required check |
-| `checks-not-passed` | `merge-waiting-for-checks` | A check run or commit status on the head is pending or failed |
+| `checks-not-passed` | `merge-waiting-for-checks` | A check run or commit status on the head is pending or failed. A required check that concluded as failed is not a wait: see [a required check failed](#a-required-check-failed) |
 | `review-changes-requested` | `merge-waiting-for-changes-requested` | A reviewer's latest review requests changes |
 | `review-threads-unresolved` | `merge-waiting-for-review-threads` | At least one review thread is unresolved (the ruleset requires resolution); `unresolved_threads` counts them |
 | `native-merge-not-ready` | `merge-waiting-for-mergeability` | The forge does not report the pull request mergeable and clean |
@@ -98,6 +99,77 @@ for example CodeRabbit, that opens a thread on a published pull request
 therefore holds it in `merge-waiting-for-review-threads` until someone resolves
 the thread on the forge. Thanks to the [selection rotation](#selecting-a-publication),
 it no longer delays other publications' merges.
+
+## A required check failed
+
+A required check that concluded as failed on the expected head will not pass
+by waiting, so the release manager stops the publication instead of observing
+it until its authority expires (issue #964). The gate
+(`mergegate.Observation.RequiredCheckFailed`) reports it, together with
+`checks-not-passed`, when all of the following hold:
+
+- the check runs with a required context, from the required app, on the
+  expected head (the published commit, or the last pushed
+  [external review](external-review-repair.md) round's result) are all
+  `completed` and none succeeded. A run that is queued or in progress (for
+  example a re-run) keeps the gate waiting. So does a passing run of the same
+  name: the forge's latest filter keeps one run per check suite, so two
+  workflows with the same job name, or one workflow fired by two events, both
+  appear, and a pass from either is not a failure for good;
+- the newest of those runs (by completion time, then ID) concluded
+  `failure`, `timed_out`, `action_required` or `startup_failure`. A run
+  without a readable completion time keeps the gate waiting;
+- the observation is stable: the gate reads the head's checks twice per
+  observation, and a change between the reads (for example a re-run starting)
+  makes the observation unavailable, never terminal.
+
+`cancelled` is not a failure for good: a concurrency group that cancels the
+run in progress, or a re-trigger on the same commit, can show only the
+cancelled run before its replacement exists, so the gate keeps waiting. Other
+conclusions keep their earlier meaning: `stale` (the forge gave up on a run
+that never completed), `neutral` and `skipped` are not a pass for a required
+check and not a failure either, so the gate keeps waiting on them. A failed
+check that is not required, a failed commit status (required commit-status
+contexts are not judged, they only wait), a run of the required name from
+another app and an unavailable observation also keep the publication waiting
+(or, for a forge read error, stop the poll safely); none of them stops the
+publication.
+
+The release manager then signs a merge command bound to that terminal gate
+observation and records it with `MergeJournal.RefuseMerge`. The journal
+verifies the signature and that the gate is exactly such an observation (not
+ready, `requiredCheckFailed`, `checks-not-passed` among its reasons; a merge
+needs the opposite), applies the same attempt rules as a queued request, and
+inserts the request already failed with reason `required-check-failed` in one
+transaction. It is never claimable, has no merge effect and sends nothing, so
+it quarantines nothing. Because the stop is terminal, it must bind the head the
+pull request keeps: while an [external review](external-review-repair.md)
+round of the publication is planned and before its deadline (it may still push
+a new head), `RefuseMerge` refuses with `store.ErrMergeRoundOpen` and the
+publication waits in `merge-waiting-for-checks`. Under the merge lock the
+journal also reads the expected head again; a round planned later is fenced at
+its push, whose write fence refuses a publication with this failed request. Like every reason other than `not-sent` it is terminal:
+the publication is not selected again. The release manager logs:
+
+```text
+merge reconciliation: merge-required-check-failed pull_request=22 reasons=checks-not-passed,native-merge-not-ready
+```
+
+counts the outcome in `ai_sdlc_deliveries_total{outcome="required-check-failed"}`,
+and the [flow console](flow-console.md) shows the flow *stopped at merged:
+required-check-failed*. An observation that expired before signing logs `merge reconciliation stopped
+safely: merge-observation-expired` and is retried on the next poll. A stop the
+journal refuses to record (for example a binary running before migration 0054,
+or a head that a pushed round has just replaced) logs `merge reconciliation
+stopped safely: merge-refusal-denied` and parks the publication with reason
+`refusal-denied`, with the same backoff as a closed pull request (30 minutes,
+doubling), so the stop is not logged and counted on every poll. To deliver the issue again after fixing the cause, follow the
+[re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later).
+Migration 0054 admits the reason. It only relaxes the reason check, so it is
+listed in `store.RelaxationMigrations` and a configuration upgrade applies it.
+
+ai-sdlc does not yet feed the failing check back to the generator for a
+repair round; an opt-in CI-failure repair round is tracked in issue #966.
 
 ## Stopping before the send
 

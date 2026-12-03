@@ -43,6 +43,14 @@ func (r ExternalReviewRound) valid() bool {
 // PlanExternalReviewRound records a planned round. The store refuses a second
 // open round of the publication, a repeated round number, and a deadline not
 // in the future (the database clock decides).
+//
+// It does not check for a required-check-failed merge stop
+// (MergeJournal.RefuseMerge), and need not: a round planned after such a stop
+// can never move the pull request's head, because every forge write of the
+// round, the push included, first passes the external review write fence,
+// which refuses a publication with any merge request other than a not-sent
+// one. RefuseMerge in turn refuses while a round is planned and before its
+// deadline, the only state a round pushes from.
 func (db *DB) PlanExternalReviewRound(ctx context.Context, r ExternalReviewRound) error {
 	if !r.valid() {
 		return ErrExternalReview

@@ -20,6 +20,18 @@ var mergeIDPattern = regexp.MustCompile(`^merge-[a-f0-9]{64}$`)
 // sealed not-sent. Only the journal assigns it (StopMerge, ExpireMerges).
 const MergeNotSent = "not-sent"
 
+// MergeRequiredCheckFailed is the failure reason of a merge request recorded
+// by RefuseMerge: a required check on the pull request's head concluded as
+// failed (mergegate.ReasonRequiredCheckFailed). It is terminal for the
+// publication, like every reason other than MergeNotSent.
+const MergeRequiredCheckFailed = "required-check-failed"
+
+// ErrMergeRoundOpen refuses RefuseMerge while an external review round of
+// the publication is planned and before its deadline: that round may still
+// push a new head to the pull request, so a failed check on the current head
+// is not terminal yet. The caller treats it as a wait.
+var ErrMergeRoundOpen = errors.New("merge refusal waits for an open external review round")
+
 // MergeAttempts bounds the merge requests one publication may receive. Every
 // request but the last must have failed "not-sent".
 const MergeAttempts = 3
@@ -81,6 +93,22 @@ type MergeClaim struct {
 // QueueMerge verifies fresh signed authority and binds the exact observed gate
 // and immutable publication fact. It never accepts an expired generation claim.
 func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
+	return j.insertMerge(ctx, r, false)
+}
+
+// RefuseMerge records a merge request that stopped before it was queued
+// because its gate observed a concluded failed required check on the
+// expected head. The signed command binds that terminal observation
+// (verifyGateAuthority with refusal) and the immutable publication fact,
+// under the same attempt rules as QueueMerge. The request is inserted and
+// failed with MergeRequiredCheckFailed in one transaction, so it is never
+// claimable, has no merge effect and sends nothing. Its publication is not
+// selected again.
+func (j *MergeJournal) RefuseMerge(ctx context.Context, r MergeRequest) error {
+	return j.insertMerge(ctx, r, true)
+}
+
+func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal bool) error {
 	if !mergeIDPattern.MatchString(r.ID) || !publicationIDPattern.MatchString(r.PublicationID) || len(r.Payload) < 1 || len(r.Payload) > 16384 || len(r.Receipt) < 1 || len(r.Receipt) > 4096 || authority.Digest(r.Payload) != r.PayloadDigest {
 		return ErrExecution
 	}
@@ -93,7 +121,7 @@ func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
 	if authority.DecodeStrict(r.Payload, &command) != nil || command.Version != merging.Version || command.ID() != r.ID || command.PublicationID != r.PublicationID || command.PublicationRecordSHA256 != r.RecordDigest || command.GateSHA256 != r.GateDigest || command.AuthorityRevision != r.AuthorityRevision || !time.UnixMilli(command.ExpiresAt).Equal(r.ExpiresAt) {
 		return ErrExecution
 	}
-	policy, e := j.currentAuthority(r.Payload, r.Receipt, r.Gate, time.Now())
+	policy, e := j.currentGateAuthority(r.Payload, r.Receipt, r.Gate, time.Now(), refusal)
 	if e != nil {
 		return ErrExecution
 	}
@@ -132,6 +160,26 @@ func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
 		if _, e := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(73421026)`); e != nil {
 			return ErrExecution
 		}
+		if refusal {
+			// A refusal is terminal, so it must bind the head the pull
+			// request will keep. A round can only become pushed from
+			// planned before its deadline: with none such, read again
+			// after the lock, no round can move the head before this
+			// transaction commits. A round planned later is fenced at its
+			// push, whose write fence refuses a publication with this
+			// failed request.
+			var open bool
+			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_review_rounds WHERE publication_id=$1 AND state='planned' AND deadline_at>clock_timestamp())`, r.PublicationID).Scan(&open) != nil {
+				return ErrExecution
+			}
+			if open {
+				return ErrMergeRoundOpen
+			}
+			current, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
+			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree {
+				return ErrExecution
+			}
+		}
 		result, e := tx.ExecContext(ctx, `INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,expires_at,gate,policy) SELECT $1,$2::text,$3,$4,$5,$6,$7,$8,$9,$10,$11 WHERE $9>clock_timestamp() AND $9<=clock_timestamp()+interval '120 seconds'
   AND `+mergeAttemptAllowed("$2::text"), r.ID, r.PublicationID, r.RecordDigest, r.GateDigest, r.AuthorityRevision, r.PayloadDigest, r.Payload, r.Receipt, r.ExpiresAt, r.Gate, archived)
 		if e != nil {
@@ -141,7 +189,18 @@ func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
 		if e != nil || n != 1 {
 			return ErrExecution
 		}
-		_, e = j.currentAuthority(r.Payload, r.Receipt, r.Gate, time.Now())
+		if refusal {
+			// Failed in the inserting transaction: no claim ever sees it
+			// queued.
+			result, e = tx.ExecContext(ctx, `UPDATE merge_requests SET state='failed',reason=$2 WHERE id=$1 AND state='queued' AND claim_token IS NULL`, r.ID, MergeRequiredCheckFailed)
+			if e != nil {
+				return ErrExecution
+			}
+			if n, e = result.RowsAffected(); e != nil || n != 1 {
+				return ErrExecution
+			}
+		}
+		_, e = j.currentGateAuthority(r.Payload, r.Receipt, r.Gate, time.Now(), refusal)
 		return e
 	})
 }
