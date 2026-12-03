@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -55,6 +57,26 @@ type Runner struct {
 }
 
 var errRunner = errors.New("repository test runner refused its input")
+
+// runnerRefusal is errRunner with an enumerated reason (a RunnerFailure*
+// code) the runner writes to its termination message. It still matches
+// errRunner with errors.Is.
+type runnerRefusal struct{ reason string }
+
+func (e runnerRefusal) Error() string        { return errRunner.Error() + ": " + e.reason }
+func (e runnerRefusal) Is(target error) bool { return target == errRunner }
+
+func refuse(reason string) error { return runnerRefusal{reason: reason} }
+
+// RefusalReason returns the enumerated reason (a RunnerFailure* code) of a
+// Runner refusal, or "" for any other error.
+func RefusalReason(err error) string {
+	var refusal runnerRefusal
+	if errors.As(err, &refusal) {
+		return refusal.reason
+	}
+	return ""
+}
 
 // Run executes the command once. A non-zero exit or a timeout is a result,
 // not an error; only an invalid setup or an unreadable report is an error.
@@ -104,7 +126,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 	a := r.Verification.Analysis
 	if a == nil || len(a.Commands) == 0 {
-		return nil, errRunner
+		return nil, refuse(RunnerFailureSetup)
 	}
 	codes := make([]int, 0, len(a.Commands))
 	for _, command := range a.Commands {
@@ -144,12 +166,12 @@ func (r Runner) searchPath() []string {
 func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found bool, err error) {
 	v := r.Verification
 	if len(argv) == 0 || !filepath.IsAbs(r.Workspace) || !filepath.IsAbs(r.Scratch) {
-		return 0, false, errRunner
+		return 0, false, refuse(RunnerFailureSetup)
 	}
 	dir := r.Workspace
 	if v.WorkingDir != "" {
 		if project.CleanPath(v.WorkingDir) != nil || noSymlinks(r.Workspace, v.WorkingDir) != nil {
-			return 0, false, errRunner
+			return 0, false, refuse(RunnerFailureWorkingDir)
 		}
 		dir = filepath.Join(r.Workspace, filepath.FromSlash(v.WorkingDir))
 	}
@@ -190,7 +212,7 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	err = cmd.Run()
 	if r.ReapAll && reapAll(5*time.Second) != nil {
 		// Something the repository started survived: its result is untrusted.
-		return 0, true, errRunner
+		return 0, true, refuse(RunnerFailureLeftoverProcess)
 	}
 	if err == nil {
 		return 0, true, nil
@@ -226,14 +248,15 @@ func noSymlinks(root, rel string) error {
 // readReport opens a JUnit report component by component beneath the
 // workspace with O_NOFOLLOW (no symlink anywhere, no race between check and
 // open) and O_NONBLOCK (a FIFO or device cannot block), and reads it only if
-// it is a regular file within the size bound. A missing report yields no tests.
+// it is a regular file within the size bound. A missing report yields no
+// tests. Each refusal carries its enumerated reason (report-*).
 func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
-		return nil, errRunner
+		return nil, refuse(RunnerFailureReportPath)
 	}
 	dir, err := unix.Open(workspace, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, errRunner
+		return nil, refuse(RunnerFailureReportUnreadable)
 	}
 	parts := strings.Split(rel, "/")
 	for _, part := range parts[:len(parts)-1] {
@@ -243,7 +266,7 @@ func readReport(workspace, rel string, failing func(classname, name string)) (ma
 			return map[string]string{}, nil
 		}
 		if err != nil {
-			return nil, errRunner
+			return nil, refuse(RunnerFailureReportPath)
 		}
 		dir = next
 	}
@@ -252,16 +275,140 @@ func readReport(workspace, rel string, failing func(classname, name string)) (ma
 	if err == unix.ENOENT {
 		return map[string]string{}, nil
 	}
+	if err == unix.ELOOP {
+		return nil, refuse(RunnerFailureReportPath)
+	}
 	if err != nil {
-		return nil, errRunner
+		return nil, refuse(RunnerFailureReportUnreadable)
 	}
 	f := os.NewFile(uintptr(fd), rel)
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxReportBytes {
-		return nil, errRunner
+	switch {
+	case err != nil:
+		return nil, refuse(RunnerFailureReportUnreadable)
+	case !info.Mode().IsRegular():
+		return nil, refuse(RunnerFailureReportNotRegular)
+	case info.Size() > MaxReportBytes:
+		return nil, refuse(RunnerFailureReportTooLarge)
 	}
-	return parseJUnit(io.LimitReader(f, MaxReportBytes), failing)
+	raw, err := readBounded(f)
+	if err != nil {
+		return nil, err
+	}
+	return parseJUnitBytes(raw, failing)
+}
+
+// readBounded reads at most MaxReportBytes; a longer input (a report that
+// grew after its size was checked) is report-too-large.
+func readBounded(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, MaxReportBytes+1))
+	if err != nil {
+		return nil, refuse(RunnerFailureReportUnreadable)
+	}
+	if len(raw) > MaxReportBytes {
+		return nil, refuse(RunnerFailureReportTooLarge)
+	}
+	return raw, nil
+}
+
+// illegalPlaceholder replaces a character XML 1.0 does not allow.
+const illegalPlaceholder = "\uFFFD"
+
+// neutralizeIllegal replaces, with illegalPlaceholder, every character XML
+// 1.0 does not allow that Go's strict decoder would refuse (issue 960): raw
+// C0 controls other than tab, LF and CR, U+FFFE, U+FFFF, invalid UTF-8
+// (lone surrogates included), and numeric character references to any of
+// them, decimal or hex (for example &#27; or &#x1b;, which Surefire writes
+// for the ANSI escape in captured test output). It reports whether anything
+// was replaced. Every other byte is kept, so a report without such
+// characters parses exactly as before.
+func neutralizeIllegal(raw []byte) ([]byte, bool) {
+	var out []byte
+	replaced := false
+	flush := func(i int) {
+		if out == nil {
+			out = make([]byte, 0, len(raw)+64)
+			out = append(out, raw[:i]...)
+		}
+	}
+	for i := 0; i < len(raw); {
+		if raw[i] == '&' && i+2 < len(raw) && raw[i+1] == '#' {
+			if end, value, ok := charReference(raw[i:]); ok {
+				if !xmlChar(value) {
+					flush(i)
+					out = append(out, illegalPlaceholder...)
+					replaced = true
+				} else if out != nil {
+					out = append(out, raw[i:i+end]...)
+				}
+				i += end
+				continue
+			}
+		}
+		r, size := utf8.DecodeRune(raw[i:])
+		if (r == utf8.RuneError && size == 1) || !xmlChar(r) {
+			flush(i)
+			out = append(out, illegalPlaceholder...)
+			replaced = true
+		} else if out != nil {
+			out = append(out, raw[i:i+size]...)
+		}
+		i += size
+	}
+	if out == nil {
+		return raw, false
+	}
+	return out, replaced
+}
+
+// charReference parses a numeric character reference at the start of b
+// (&#ddd; or &#xhh;, the forms Go's decoder reads) and returns its length
+// and value; a value above the largest character is -1. ok is false for anything else, which is left to the decoder.
+func charReference(b []byte) (end int, value rune, ok bool) {
+	i, base := 2, 10
+	if i < len(b) && b[i] == 'x' {
+		i, base = 3, 16
+	}
+	start := i
+	var v uint64
+	for ; i < len(b); i++ {
+		d, isDigit := digitValue(b[i], base)
+		if !isDigit {
+			break
+		}
+		// Saturate above the largest character: any longer value is
+		// out of range anyway.
+		if v = v*uint64(base) + uint64(d); v > unicode.MaxRune {
+			v = unicode.MaxRune + 1
+		}
+	}
+	if i == start || i >= len(b) || b[i] != ';' {
+		return 0, 0, false
+	}
+	if v > unicode.MaxRune {
+		return i + 1, -1, true
+	}
+	return i + 1, rune(v), true
+}
+
+func digitValue(c byte, base int) (int, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0'), true
+	case base == 16 && c >= 'a' && c <= 'f':
+		return int(c-'a') + 10, true
+	case base == 16 && c >= 'A' && c <= 'F':
+		return int(c-'A') + 10, true
+	}
+	return 0, false
+}
+
+// xmlChar reports whether r is an XML 1.0 Char (the range Go's decoder
+// accepts).
+func xmlChar(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		r >= 0x20 && r <= 0xD7FF || r >= 0xE000 && r <= 0xFFFD || r >= 0x10000 && r <= 0x10FFFF
 }
 
 type junitCase struct {
@@ -284,13 +431,39 @@ type junitSuite struct {
 // MaxTests cases (counted with duplicates), suites deeper than MaxSuiteDepth
 // or names longer than MaxNameBytes are refused.
 func ParseJUnit(r io.Reader) (map[string]string, error) {
-	return parseJUnit(r, nil)
+	raw, err := readBounded(r)
+	if err != nil {
+		return nil, err
+	}
+	return parseJUnitBytes(raw, nil)
 }
 
-// parseJUnit is ParseJUnit that also reports each failing case's class and
-// name to failing, when set, after the bounds above were checked for it.
-func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
-	decoder := xml.NewDecoder(r)
+// parseJUnitBytes is ParseJUnit on a bounded report that also reports each
+// failing case's class and name to failing, when set, after the bounds above
+// were checked for it.
+//
+// Characters XML 1.0 does not allow are first replaced (neutralizeIllegal),
+// so control characters in captured output or failure messages, which the
+// verdict never reads, no longer refuse the whole report. The verdict reads
+// only suite, class and case names and statuses. A replaced character in a
+// name could make two different names equal, so when anything was replaced,
+// a suite, class or case name that contains the placeholder refuses the
+// report (report-name-illegal), even if that placeholder was in the original
+// report: names are never compared after a replacement.
+func parseJUnitBytes(raw []byte, failing func(classname, name string)) (map[string]string, error) {
+	raw, replaced := neutralizeIllegal(raw)
+	illegalName := func(names ...string) bool {
+		if !replaced {
+			return false
+		}
+		for _, name := range names {
+			if strings.Contains(name, illegalPlaceholder) {
+				return true
+			}
+		}
+		return false
+	}
+	decoder := xml.NewDecoder(bytes.NewReader(raw))
 	decoder.Strict = true
 	decoder.Entity = map[string]string{}
 	var root struct {
@@ -298,22 +471,32 @@ func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]s
 		junitSuite
 	}
 	if err := decoder.Decode(&root); err != nil || (root.XMLName.Local != "testsuites" && root.XMLName.Local != "testsuite") {
-		return nil, errRunner
+		return nil, refuse(RunnerFailureReportParse)
 	}
 	out := map[string]string{}
 	rank := map[string]int{Pass: 0, Skip: 1, Fail: 2}
 	cases := 0
 	var walk func(junitSuite, [32]byte, int) error
 	walk = func(s junitSuite, parent [32]byte, depth int) error {
-		if depth > MaxSuiteDepth || len(s.Name) > MaxNameBytes {
-			return errRunner
+		switch {
+		case depth > MaxSuiteDepth:
+			return refuse(RunnerFailureReportTooDeep)
+		case len(s.Name) > MaxNameBytes:
+			return refuse(RunnerFailureReportNameTooLong)
+		case illegalName(s.Name):
+			return refuse(RunnerFailureReportNameIllegal)
 		}
 		// A fixed-size digest per level keeps memory constant in depth.
 		scope := sha256.Sum256(append(append(parent[:], framed(s.Name)...), 's'))
 		for _, c := range s.Cases {
 			cases++
-			if cases > MaxTests || len(c.Name) > MaxNameBytes || len(c.Classname) > MaxNameBytes {
-				return errRunner
+			switch {
+			case cases > MaxTests:
+				return refuse(RunnerFailureReportTooManyTests)
+			case len(c.Name) > MaxNameBytes || len(c.Classname) > MaxNameBytes:
+				return refuse(RunnerFailureReportNameTooLong)
+			case illegalName(c.Name, c.Classname):
+				return refuse(RunnerFailureReportNameIllegal)
 			}
 			status := Pass
 			if c.Failure != nil || c.Error != nil {

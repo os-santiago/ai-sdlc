@@ -30,6 +30,21 @@ const (
 	RunnerFailureAnalysisError    = "analysis-error"
 	RunnerFailureResultWrite      = "result-write"
 
+	// Finer reasons of a Runner refusal (RefusalReason), reported instead
+	// of run-error or analysis-error when the runner knows them.
+	RunnerFailureSetup              = "setup"
+	RunnerFailureWorkingDir         = "working-dir"
+	RunnerFailureLeftoverProcess    = "leftover-process"
+	RunnerFailureReportPath         = "report-path"
+	RunnerFailureReportUnreadable   = "report-unreadable"
+	RunnerFailureReportNotRegular   = "report-not-regular"
+	RunnerFailureReportTooLarge     = "report-too-large"
+	RunnerFailureReportParse        = "report-parse"
+	RunnerFailureReportTooManyTests = "report-too-many-tests"
+	RunnerFailureReportNameTooLong  = "report-name-too-long"
+	RunnerFailureReportNameIllegal  = "report-name-illegal"
+	RunnerFailureReportTooDeep      = "report-too-deep"
+
 	// The install-runner init container (repository-tests install).
 	RunnerFailureInstallSource      = "install-source"
 	RunnerFailureInstallDestination = "install-destination"
@@ -50,7 +65,10 @@ const (
 var runnerFailureCodes = map[string][]string{
 	TestsContainer: {RunnerFailureUsage, RunnerFailureSettings, RunnerFailurePodIdentity, RunnerFailureTreeNotReady, RunnerFailureTreeMismatch,
 		RunnerFailureServicesNotReady, RunnerFailureIsolation, RunnerFailureRunCopy, RunnerFailureRunError, RunnerFailureAnalysisCopy,
-		RunnerFailureAnalysisError, RunnerFailureResultWrite},
+		RunnerFailureAnalysisError, RunnerFailureResultWrite, RunnerFailureSetup, RunnerFailureWorkingDir, RunnerFailureLeftoverProcess,
+		RunnerFailureReportPath, RunnerFailureReportUnreadable, RunnerFailureReportNotRegular, RunnerFailureReportTooLarge,
+		RunnerFailureReportParse, RunnerFailureReportTooManyTests, RunnerFailureReportNameTooLong, RunnerFailureReportNameIllegal,
+		RunnerFailureReportTooDeep},
 	InstallRunnerContainer: {RunnerFailureUsage, RunnerFailureInstallSource, RunnerFailureInstallDestination, RunnerFailureInstallCopy},
 }
 

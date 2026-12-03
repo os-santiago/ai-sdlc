@@ -430,17 +430,43 @@ func TestRunnerFailuresCarryTheirCode(t *testing.T) {
 	services.ready(t)
 	want("services", run(services, services.args(), &bytes.Buffer{}, 5*time.Second), repositorytests.RunnerFailureServicesNotReady)
 
-	// An unreadable report is the runner's own error (runner.Run), coded
-	// run-error; its text stays on stderr.
-	report := settings()
-	report.Command = []string{"/bin/sh", "-c", "printf 'not xml' > report.xml"}
-	report.Result.JUnitPath = "report.xml"
-	reported := newTestsPod(t, report)
-	reported.ready(t)
-	err = run(reported, reported.args(), &bytes.Buffer{}, 10*time.Second)
-	want("run error", err, repositorytests.RunnerFailureRunError)
-	if err.Error() == repositorytests.RunnerFailureRunError {
-		t.Fatal("run error text replaced by its code")
+	// A report the runner refuses is coded with the refusal's own reason
+	// (issue 960) instead of run-error; its text stays on stderr.
+	for command, code := range map[string]string{
+		"printf 'not xml' > report.xml":          repositorytests.RunnerFailureReportParse,
+		"head -c 4194305 /dev/zero > report.xml": repositorytests.RunnerFailureReportTooLarge,
+		"mkdir report.xml":                       repositorytests.RunnerFailureReportNotRegular,
+		"ln -s go.mod report.xml":                repositorytests.RunnerFailureReportPath,
+		`printf '<testsuite><testcase name="a&#27;"/><testcase name="b"/></testsuite>' > report.xml`: repositorytests.RunnerFailureReportNameIllegal,
+	} {
+		report := settings()
+		report.Command = []string{"/bin/sh", "-c", command}
+		report.Result.JUnitPath = "report.xml"
+		reported := newTestsPod(t, report)
+		reported.ready(t)
+		err = run(reported, reported.args(), &bytes.Buffer{}, 10*time.Second)
+		want(command, err, code)
+		if err.Error() == code {
+			t.Fatal("refusal text replaced by its code")
+		}
+	}
+	// Any other Runner error stays run-error.
+	if got := failureCode(runnerFailureWrap(repositorytests.RunnerFailureRunError, errors.New("other"))); got != repositorytests.RunnerFailureRunError {
+		t.Fatal("uncoded runner error", got)
+	}
+	// A Surefire report with escaped ANSI codes in its output and failure
+	// message (issue 960) is a result, not a refusal.
+	surefire := settings()
+	surefire.Command = []string{"/bin/sh", "-c", `printf '<testsuite name="s"><testcase classname="C" name="ok"><system-out>&#27;[0mfine</system-out></testcase><testcase classname="C" name="bad"><failure message="&#27;[31mboom&#x1b;[0m">&#27;[0m</failure></testcase></testsuite>' > report.xml; exit 1`}
+	surefire.Result.JUnitPath = "report.xml"
+	escaped := newTestsPod(t, surefire)
+	escaped.ready(t)
+	var surefireOut bytes.Buffer
+	if err := run(escaped, escaped.args(), &surefireOut, 10*time.Second); err != nil {
+		t.Fatal("escaped control characters refused the report", err)
+	}
+	if result, err := repositorytests.ParseRun(bytes.TrimSuffix(surefireOut.Bytes(), []byte("\n"))); err != nil || result.ExitCode != 1 || len(result.Tests) != 2 {
+		t.Fatal("surefire result", result, err)
 	}
 
 	// A run copy that cannot be written (the copies' directory is a file).

@@ -548,16 +548,48 @@ verification reconciliation stopped safely: tests-observe-container tests:exit-n
 | `tests` | `services-not-ready` | A `verification.services` sidecar did not accept a loopback connection within its ready wait |
 | `tests` | `isolation` | The runner could not make itself non-dumpable |
 | `tests` | `run-copy` | A copy of the tree for a repeated run could not be written |
-| `tests` | `run-error` | A test run failed in the runner itself (an invalid setup or an unreadable report), not as a test result |
+| `tests` | `run-error` | A test run failed in the runner itself for a reason without a finer code below, not as a test result |
 | `tests` | `analysis-copy` | The tree copy for `verification.analysis` could not be written |
-| `tests` | `analysis-error` | An analysis command failed in the runner itself |
+| `tests` | `analysis-error` | An analysis command failed in the runner itself for a reason without a finer code below |
 | `tests` | `result-write` | The result lines could not be written |
+| `tests` | `setup` | The runner's own setup was invalid (no command, a relative workspace or scratch directory, or analysis without commands) |
+| `tests` | `working-dir` | `verification.workingDir` is not a clean path, is missing, or crosses a symbolic link |
+| `tests` | `leftover-process` | A process the repository started survived the reap after the command, so the result is untrusted |
+| `tests` | `report-path` | The `junitPath` is not a clean path, or a component of it, or the report itself, is a symbolic link |
+| `tests` | `report-unreadable` | The workspace or the report could not be opened or read |
+| `tests` | `report-not-regular` | The report is not a regular file (a directory, FIFO or device) |
+| `tests` | `report-too-large` | The report is larger than 4 MiB |
+| `tests` | `report-parse` | The report is not well-formed JUnit XML (strict parsing, no custom entities, a `testsuites` or `testsuite` root) |
+| `tests` | `report-too-many-tests` | The report has more than 512 test cases, duplicates counted |
+| `tests` | `report-name-too-long` | A suite, class or case name is longer than 1024 bytes |
+| `tests` | `report-name-illegal` | A suite, class or case name contains a character XML 1.0 does not allow (see below) |
+| `tests` | `report-too-deep` | Suites are nested more than 16 levels deep |
 | `install-runner` | `install-source` | The runner binary could not be opened |
 | `install-runner` | `install-destination` | The runner destination could not be created (it exists or the volume is unwritable) |
 | `install-runner` | `install-copy` | Copying the runner failed or exceeded its size bound |
 
 Without a valid code the condition stays `exit-nonzero`, for example when
 the container was killed before writing one, or an older runner image ran.
+
+**Illegal characters in a report.** Go's strict XML decoder refuses
+characters XML 1.0 does not allow. Surefire writes the ANSI escape of
+captured test output as `&#27;`, so a report with colored output in
+`<system-out>` or a failure message used to stop the run with
+`report-parse`. Before parsing, the runner replaces each such character with
+U+FFFD:
+
+- raw C0 control characters other than tab, LF and CR;
+- U+FFFE, U+FFFF and invalid UTF-8, including encoded lone surrogates;
+- numeric character references to any of them, decimal or hex (`&#27;`,
+  `&#x1b;`).
+
+Every other byte is kept, so a report without such characters parses exactly
+as before. The verdict reads only suite, class and case names and statuses.
+A replaced character in a name could make two different names equal (`a`
+followed by ESC, and `a` followed by U+FFFD). So when anything was replaced,
+a name that contains U+FFFD refuses the report with `report-name-illegal`.
+This also applies when that U+FFFD was already in the original report: names
+are never compared after a replacement. Names keep their 1024-byte bound.
 
 **Trust model.** Repository code runs with the same uid in the tests
 container and can write the termination message file too. The runner

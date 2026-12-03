@@ -87,11 +87,16 @@ func (e *runnerError) Unwrap() error { return e.cause }
 func runnerFailure(code, reason string) error { return &runnerError{code: code, reason: reason} }
 
 // runnerFailureWrap codes a failure from another package, keeping its text,
-// unchanged, for stderr only. An error that already carries a code keeps it.
+// unchanged, for stderr only. An error that already carries a code keeps it,
+// and a Runner refusal with a finer reason (repositorytests.RefusalReason,
+// such as report-parse) is coded with that reason instead of code.
 func runnerFailureWrap(code string, err error) error {
 	var coded *runnerError
 	if errors.As(err, &coded) {
 		return err
+	}
+	if reason := repositorytests.RefusalReason(err); repositorytests.RunnerFailureCode(repositorytests.TestsContainer, reason) != "" {
+		code = reason
 	}
 	return &runnerError{code: code, cause: err}
 }
