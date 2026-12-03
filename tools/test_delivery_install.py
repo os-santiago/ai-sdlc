@@ -130,6 +130,36 @@ class DeliveryOptionTests(unittest.TestCase):
             added = [d for d in docs if d not in plain_docs and d['metadata']['name'] != 'ai-sdlc-internal']
             self.assertTrue(added and all('delivery-controller' in d['metadata']['name'] for d in added))
 
+    def test_console_counts_the_outer_loop_only_with_the_station(self):
+        values, stdout, _ = self.plan('--flow-console')
+        self.assertEqual(values['console'], {'enabled': True})
+        url = 'http://10.89.0.86:30084/'
+        values, stdout, _ = self.plan('--flow-console', '--delivery', '--production-url', url)
+        self.assertEqual(values['console'], {'enabled': True, 'outerLoop': True, 'productionUrl': url})
+        if helm() is not None:
+            import yaml
+            [console] = [d for d in yaml.safe_load_all(stdout) if d and d['kind'] == 'Deployment'
+                         and d['metadata']['name'] == 'ai-sdlc-flow-console']
+            env = {e['name']: e.get('value') for e in console['spec']['template']['spec']['containers'][0]['env']}
+            self.assertEqual(env['AI_SDLC_FLOW_CONSOLE_OUTER_LOOP'], 'true')
+            self.assertEqual(env['AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL'], url)
+        values, _, _ = self.plan('--flow-console', '--production-url', url)
+        self.assertEqual(values['console'], {'enabled': True, 'productionUrl': url})
+
+    def test_production_url_is_refused_before_tools(self):
+        base = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE)]
+        for options, message in (
+                (['--production-url', 'http://10.89.0.86:30084/'], 'requires --flow-console'),
+                (['--flow-console', '--production-url', ''], 'absolute http or https'),
+                (['--flow-console', '--production-url', 'ftp://host/'], 'absolute http or https'),
+                (['--flow-console', '--production-url', 'http://user:pw@host/'], 'absolute http or https'),
+                (['--flow-console', '--production-url', 'http://host/\n'], 'absolute http or https'),
+                (['--flow-console', '--production-url', 'http://host/' + 'a' * 512], 'absolute http or https')):
+            with self.subTest(options=options), patch.object(install, 'tools') as tools:
+                with self.assertRaisesRegex(ValueError, message):
+                    install.main(base + options)
+                tools.assert_not_called()
+
     def test_local_install_passes_the_namespace_and_sets_the_values_switch(self):
         class ChartApplied(Exception):
             pass
