@@ -809,7 +809,7 @@ func requireReserveAllowance(t *testing.T, f execution.RepairFixtureForTest) {
 		&child.Calls, &child.InputBytes, &child.OutputBytes, &first.Calls, &first.InputBytes, &first.OutputBytes, &budget.Calls, &budget.InputBytes, &budget.OutputBytes); e != nil {
 		t.Fatal(e)
 	}
-	if child != reserve || budget != f.Runtime.Model.Limits || first != store.FirstAttemptLimits(budget, f.Runtime.Model.ResponseLimit) ||
+	if child != reserve || budget != f.Runtime.Model.Limits || first != store.FirstAttemptLimits(budget, f.Runtime.Model.ResponseLimit, true) ||
 		first.Calls+child.Calls != budget.Calls || first.InputBytes+child.InputBytes != budget.InputBytes || first.OutputBytes+child.OutputBytes != budget.OutputBytes {
 		t.Fatal("repair reserve", child, first, budget, reserve)
 	}
@@ -837,5 +837,67 @@ func TestConnectedRepairReserveSurvivesAnExhaustedFirstAttempt(t *testing.T) {
 	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
 	if e != nil || a.Repair == nil || a.Repair.RemainingCalls != store.RepairReserve(f.Runtime.Model.Limits, f.Runtime.Model.ResponseLimit).Calls {
 		t.Fatal("repair assignment", e)
+	}
+}
+
+func childAllowance(t *testing.T, f execution.RepairFixtureForTest) (child, budget, used store.ModelLimits) {
+	t.Helper()
+	if e := f.Admin.Pool.QueryRow(`SELECT c.max_calls,c.max_input_bytes,c.max_output_bytes,b.max_calls,b.max_input_bytes,b.max_output_bytes,b.reserved_calls,b.reserved_input_bytes,b.reserved_output_bytes
+ FROM repair_model_budgets c JOIN model_budgets b USING(work_item_uuid) WHERE b.work_item_uuid=$1`, f.Command.WorkItemID).Scan(
+		&child.Calls, &child.InputBytes, &child.OutputBytes, &budget.Calls, &budget.InputBytes, &budget.OutputBytes, &used.Calls, &used.InputBytes, &used.OutputBytes); e != nil {
+		t.Fatal(e)
+	}
+	return child, budget, used
+}
+
+func deriveRepairChild(t *testing.T, f execution.RepairFixtureForTest) {
+	t.Helper()
+	if sent, e := repairflow.Handoff(context.Background(), f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+}
+
+// A first attempt that left part of its allocation unused: the child gets
+// the reserve plus that leftover, which is the budget's remaining capacity,
+// so the two attempts together stay within the budget.
+func TestConnectedRepairGetsTheReservePlusTheFirstAttemptLeftover(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	var first store.ModelLimits
+	if e := f.Admin.Pool.QueryRow(`SELECT max_calls-reserved_calls,max_input_bytes-reserved_input_bytes,max_output_bytes-reserved_output_bytes FROM model_allocations WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID).Scan(&first.Calls, &first.InputBytes, &first.OutputBytes); e != nil || first.Calls < 1 {
+		t.Fatal("fixture leftover", first, e)
+	}
+	deriveRepairChild(t, f)
+	child, budget, used := childAllowance(t, f)
+	reserve := store.RepairReserve(budget, f.Runtime.Model.ResponseLimit)
+	want := store.ModelLimits{Calls: reserve.Calls + first.Calls, InputBytes: reserve.InputBytes + first.InputBytes, OutputBytes: reserve.OutputBytes + first.OutputBytes}
+	if child != want || used.Calls+child.Calls != budget.Calls || used.InputBytes+child.InputBytes != budget.InputBytes || used.OutputBytes+child.OutputBytes != budget.OutputBytes {
+		t.Fatal("reserve plus leftover", child, want, budget, used)
+	}
+}
+
+// A work item activated before the reserve (#955) has a first allocation equal
+// to its budget. It keeps the allowance it had: the allocation's leftover,
+// which is the budget's remaining capacity.
+func TestConnectedRepairLegacyAllocationKeepsItsAllowance(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	for _, q := range []string{
+		`UPDATE model_allocations a SET max_calls=b.max_calls,max_input_bytes=b.max_input_bytes,max_output_bytes=b.max_output_bytes FROM model_budgets b WHERE a.work_item_uuid=b.work_item_uuid AND a.attempt=1 AND b.work_item_uuid=$1`,
+		`UPDATE model_allocations SET reserved_calls=max_calls-1 WHERE work_item_uuid=$1 AND attempt=1`,
+		`UPDATE model_budgets SET reserved_calls=max_calls-1 WHERE work_item_uuid=$1`,
+	} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var old store.ModelLimits
+	if e := f.Admin.Pool.QueryRow(`SELECT max_calls-reserved_calls,max_input_bytes-reserved_input_bytes,max_output_bytes-reserved_output_bytes FROM model_allocations WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID).Scan(&old.Calls, &old.InputBytes, &old.OutputBytes); e != nil {
+		t.Fatal(e)
+	}
+	deriveRepairChild(t, f)
+	if child, _, _ := childAllowance(t, f); child != old || child.Calls != 1 {
+		t.Fatal("legacy allowance", child, old)
 	}
 }

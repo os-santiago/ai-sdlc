@@ -6,6 +6,11 @@ package store
 // and a repair got only the first attempt's leftover: quarkus issue 21 used 29
 // of 32 calls and its repair got 3, which it spent without finishing.
 //
+// The reserve applies only when the generation profile allows a repair; an
+// installation without review or verification repair keeps the whole budget
+// for the first attempt. External review repair rounds have their own
+// allowance and never use it.
+//
 // The reserve is derived from the reviewed budget alone, so every component
 // computes the same allocation from the same configuration and a replay
 // derives the same values. It never raises a bound: the first attempt gets
@@ -42,9 +47,15 @@ func RepairReserve(budget ModelLimits, responseLimit int) ModelLimits {
 	return ModelLimits{Calls: calls, InputBytes: input, OutputBytes: output}
 }
 
-// FirstAttemptLimits is the first attempt's allocation: the budget minus
-// RepairReserve. The store refuses any other first-attempt allocation.
-func FirstAttemptLimits(budget ModelLimits, responseLimit int) ModelLimits {
+// FirstAttemptLimits is the first attempt's allocation. When a repair can
+// follow (the generation profile allows one: maxRepairs 1, which review
+// repair and verification repair both require), it is the budget minus
+// RepairReserve; otherwise no repair can use a reserve and the first attempt
+// keeps the whole budget. ActivateLifecycleModel refuses any other split.
+func FirstAttemptLimits(budget ModelLimits, responseLimit int, repair bool) ModelLimits {
+	if !repair {
+		return budget
+	}
 	r := RepairReserve(budget, responseLimit)
 	return ModelLimits{Calls: budget.Calls - r.Calls, InputBytes: budget.InputBytes - r.InputBytes, OutputBytes: budget.OutputBytes - r.OutputBytes}
 }

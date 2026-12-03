@@ -8,8 +8,10 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -252,5 +254,56 @@ func TestFailedExportNamesItsStep(t *testing.T) {
 	_, err := finishGeneration(context.Background(), f.db, l, end, nil, &stage)
 	if err == nil || stage != "export-before" || DiagnosticStage(err) != "export-before" {
 		t.Fatalf("stage %q diagnostic %q err %v", stage, DiagnosticStage(err), err)
+	}
+}
+
+// A first attempt whose profile allows a repair runs on the budget minus the
+// repair reserve (#955), and its signed assignment carries that allocation:
+// the launcher's step budget (executor.FirstAttemptSteps) ends the
+// generation before the call ledger can refuse a call. A first attempt that
+// spends its whole allocation that way still ends on the step budget, and
+// its candidate is captured with the marker, leaving the reserve for the
+// repair.
+func TestFirstAttemptAtItsClampedStepBudgetIsCaptured(t *testing.T) {
+	f, l, scope, raw, pod := exitedWorkerFixture(t, func(f *fixture) { f.maxRepairs = 1 })
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	a, err := executor.ParseAssignment(l.prepared.assignment, workspacebundle.Digest(l.prepared.assignment), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := executor.ParseProfile(l.prepared.profile, a.ProfileSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allocation, budget int
+	if err = f.Admin.Pool.QueryRow(`SELECT a.max_calls,b.max_calls FROM model_allocations a JOIN model_budgets b USING(work_item_uuid) WHERE a.id=$1`, scope.AllocationID).Scan(&allocation, &budget); err != nil {
+		t.Fatal(err)
+	}
+	reserve := store.RepairReserve(fixtureModelPolicy.Limits, fixtureModelPolicy.ResponseLimit)
+	steps := executor.FirstAttemptSteps(profile.MaxSteps, a.ModelCalls)
+	if a.ModelCalls != allocation || budget != fixtureModelPolicy.Limits.Calls || allocation != budget-reserve.Calls || reserve.Calls < 1 ||
+		steps >= profile.MaxSteps || steps+1 > allocation {
+		t.Fatal("clamp", a.ModelCalls, allocation, budget, steps, profile.MaxSteps)
+	}
+	// Every step and the final answer: the whole allocation, never a refusal.
+	for sequence := 2; sequence <= steps+1; sequence++ {
+		if _, err = f.Admin.Pool.Exec(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state,output_bytes,response_sha256,response_status,response_handed_off_at)
+ VALUES($1,$2,repeat('a',64),2,32,$3,'completed',2,repeat('b',64),200,clock_timestamp())`, scope.AllocationID, sequence, scope.ExpiresAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, table := range []string{"model_budgets", "model_allocations"} {
+		if _, err = f.Admin.Pool.Exec(`UPDATE `+table+` SET reserved_calls=$1,reserved_input_bytes=2*$1,reserved_output_bytes=32*$1`, steps+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.StepBudgetExitCode, raw: raw}
+	stage := "execution"
+	record, err := finishGeneration(context.Background(), f.db, l, end, nonzeroWorkerExit{candidate.StepBudgetExitCode}, &stage)
+	if err != nil || stage != "capture" || record.GenerationEnded != candidate.GenerationEndedStepBudget || record.ModelCalls != steps+1 {
+		t.Fatal("clamped first attempt not captured", err, stage, record.GenerationEnded, record.ModelCalls)
+	}
+	if f.Count(t, `SELECT count(*) FROM model_budgets WHERE state='stopped' AND stop_reason='candidate-captured' AND max_calls-reserved_calls>=`+fmt.Sprint(reserve.Calls)) != 1 {
+		t.Fatal("repair reserve not left")
 	}
 }

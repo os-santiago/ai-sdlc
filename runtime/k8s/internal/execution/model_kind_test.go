@@ -181,12 +181,9 @@ func TestRealLifecycleModelFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal("synthetic HTTP model fixture")
 	}
-	// Twice the first attempt's calls and bytes: the first allocation keeps
-	// the earlier 4 calls, 512 KiB and 128 KiB (real model: at least 8 calls)
-	// after the repair reserve (#955).
-	limits := store.ModelLimits{Calls: 8, InputBytes: 1024 * 1024, OutputBytes: 256 * 1024}
+	limits := store.ModelLimits{Calls: 4, InputBytes: 512 * 1024, OutputBytes: 128 * 1024}
 	if input.Scenario == "real-model" {
-		limits = store.ModelLimits{Calls: 16, InputBytes: 2048 * 1024, OutputBytes: 1024 * 1024}
+		limits = store.ModelLimits{Calls: 8, InputBytes: 1024 * 1024, OutputBytes: 512 * 1024}
 	}
 	if input.Scenario == "no-change-store-failure" {
 		if _, e := f.Admin.Pool.Exec(`REVOKE INSERT(request_id,pod_uid,container_id,exit_code) ON execution_failures FROM aisdlc_worker`); e != nil {

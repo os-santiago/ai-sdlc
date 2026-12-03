@@ -111,9 +111,13 @@ func (l *Lifecycle) ActivateModel(ctx context.Context, load ModelPolicyLoader) (
 	raw, _ := json.Marshal(policy)
 	digest := workspacebundle.Digest(raw)
 	b := store.ModelBudget{WorkItem: a.WorkItemID, Repository: a.Repository, SourceSHA: a.SourceSHA, PolicyDigest: a.ProfileSHA256, Model: p.Model, Limits: policy.Limits, ExpiresAt: l.durable.Claim.Until}
-	// The first attempt never uses the repair reserve: a review or
-	// verification repair keeps at least that much of the budget (#955).
-	allocation := store.ModelAllocation{ID: store.NewID(), WorkItem: a.WorkItemID, PodUID: pod, Attempt: a.Attempt, Limits: store.FirstAttemptLimits(policy.Limits, policy.ResponseLimit), ResponseLimit: policy.ResponseLimit, ExpiresAt: l.durable.Claim.Until}
+	// When the profile allows a repair, the first attempt never uses the
+	// repair reserve: a review or verification repair keeps at least that
+	// much of the budget (#955). Its signed assignment carries the same call
+	// allocation, which clamps its SCC step budget below it.
+	repair := p.MaxRepairs == 1
+	first := store.FirstAttemptLimits(policy.Limits, policy.ResponseLimit, repair)
+	allocation := store.ModelAllocation{ID: store.NewID(), WorkItem: a.WorkItemID, PodUID: pod, Attempt: a.Attempt, Limits: first, ResponseLimit: policy.ResponseLimit, ExpiresAt: l.durable.Claim.Until}
 	if a.Repair != nil {
 		b, allocation, err = l.db.RepairModelReservation(ctx, l.durable.Claim.ID, digest)
 		if err != nil || b.WorkItem != a.WorkItemID || b.Repository != a.Repository || b.SourceSHA != a.SourceSHA || b.PolicyDigest != a.ProfileSHA256 || b.Model != p.Model ||
@@ -139,7 +143,14 @@ func (l *Lifecycle) ActivateModel(ctx context.Context, load ModelPolicyLoader) (
 		allocation.PodUID, allocation.ExpiresAt = pod, b.ExpiresAt
 		scope, err = l.db.ActivateExternalRepairLifecycleModel(ctx, l.durable, b, allocation, digest)
 	} else {
-		scope, err = l.db.ActivateLifecycleModel(ctx, l.durable, b, allocation, digest)
+		calls := 0
+		if repair {
+			calls = first.Calls
+		}
+		if a.ModelCalls != calls {
+			return store.ModelScope{}, ErrAuthority
+		}
+		scope, err = l.db.ActivateLifecycleModel(ctx, l.durable, b, allocation, digest, repair)
 	}
 	if err != nil {
 		return store.ModelScope{}, ErrAuthority

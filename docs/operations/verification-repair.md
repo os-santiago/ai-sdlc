@@ -8,7 +8,8 @@ repair receives the refusal's bounded failure summary
 data. Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
-use, under the original authority; it runs in its own window of at most
+use (its step budget is clamped below its allocation, so it still ends with a
+captured candidate), under the original authority; it runs in its own window of at most
 55 minutes, like a review repair child. The repaired candidate goes through full verification and
 a fresh independent review. Exactly one repair is possible per issue, of
 either kind: a verification repair and a [review repair](review-repair.md)

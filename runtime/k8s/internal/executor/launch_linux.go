@@ -312,9 +312,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 // the command expires, so a child whose expiry was cut still has time to
 // export. Tool steps and model calls are independent: the durable derived
 // ledger enforces RemainingCalls, and the original SCC tool ceiling is not
-// reduced. Any other generation keeps its profile.
+// reduced. A first attempt with ModelCalls (a work item budget that keeps a
+// repair reserve) has its step budget clamped by FirstAttemptSteps, so it
+// ends on its step budget, and is exported, before its call allocation runs
+// out. Any other generation keeps its profile.
 func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 	if a.Repair == nil && a.ExternalReview == nil {
+		p.MaxSteps = FirstAttemptSteps(p.MaxSteps, a.ModelCalls)
 		return p, true
 	}
 	if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {

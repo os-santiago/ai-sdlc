@@ -53,9 +53,7 @@ def verify(kubectl, worker, mailbox, binary, source_sha, scenario="success", ver
         runtime = {'version': 'ai-sdlc.candidate-runtime/v1', 'aDev': adev,
                    'profile': {'version': 'ai-sdlc.executor-profile/v1', 'model': 'codex-cli', 'maxSteps': 4, 'maxSeconds': 30 if scenario == 'crash-after-model-start' else 90, 'maxTokens': 2048, 'aDevSHA256': hashlib.sha256(adev.encode()).hexdigest()},
                    'placement': {'Namespace': namespace, 'WorkerImage': worker, 'MailboxImage': mailbox},
-                   # Twice the first attempt's 4 calls and bytes: the first allocation
-                   # is the budget minus the repair reserve (#955).
-                   'model': {'Limits': {'Calls': 8, 'InputBytes': 1048576, 'OutputBytes': 262144}, 'ResponseLimit': 32768}}
+                   'model': {'Limits': {'Calls': 4, 'InputBytes': 524288, 'OutputBytes': 131072}, 'ResponseLimit': 32768}}
         with tempfile.TemporaryDirectory(prefix='ai-sdlc-candidate-proof-') as directory:
             root = Path(directory)
             control, report = root/'control.json', root/'report.json'

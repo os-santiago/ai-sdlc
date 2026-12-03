@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -236,7 +237,7 @@ func TestLifecycleModelExpiryAfterWorkLockRollsBackEverything(t *testing.T) {
 	f.shortenLifecycle(t, l)
 	p, _ := load(context.Background())
 	b := store.ModelBudget{WorkItem: f.command.WorkItemID, Repository: f.command.Repository, SourceSHA: f.command.SourceSHA, PolicyDigest: f.command.ProfileSHA256, Model: "fixture", Limits: p.Limits, ExpiresAt: l.durable.Claim.Until}
-	a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: store.FirstAttemptLimits(b.Limits, p.ResponseLimit), ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
+	a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: b.Limits, ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
 	lock, err := f.Admin.Pool.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +248,7 @@ func TestLifecycleModelExpiryAfterWorkLockRollsBackEverything(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, e := f.db.ActivateLifecycleModel(context.Background(), l.durable, b, a, strings.Repeat("a", 64))
+		_, e := f.db.ActivateLifecycleModel(context.Background(), l.durable, b, a, strings.Repeat("a", 64), false)
 		done <- e
 	}()
 	f.waitForWorkerLock(t)
@@ -263,23 +264,33 @@ func TestLifecycleModelExpiryAfterWorkLockRollsBackEverything(t *testing.T) {
 	}
 }
 
-// The first attempt's allocation is exactly the budget minus the repair
-// reserve (#955): the store refuses the whole budget, or any other split,
-// even from a caller that bypasses ActivateModel.
-func TestLifecycleModelFirstAllocationKeepsTheRepairReserve(t *testing.T) {
+// The store persists only the split that applies (#955): with a repair the
+// first allocation is exactly the budget minus the repair reserve; without
+// one it is the whole budget. Any other split is refused, even from a caller
+// that bypasses ActivateModel. This fixture's profile allows no repair, so
+// ActivateModel keeps the whole budget.
+func TestLifecycleModelFirstAllocationSplitIsEnforced(t *testing.T) {
 	f, l, load, pod := modelLifecycleFixture(t)
 	p, _ := load(context.Background())
 	b := store.ModelBudget{WorkItem: f.command.WorkItemID, Repository: f.command.Repository, SourceSHA: f.command.SourceSHA, PolicyDigest: f.command.ProfileSHA256, Model: "fixture", Limits: p.Limits, ExpiresAt: l.durable.Claim.Until}
-	first := store.FirstAttemptLimits(b.Limits, p.ResponseLimit)
-	for name, limits := range map[string]store.ModelLimits{
-		"whole budget":        b.Limits,
-		"one call of reserve": {Calls: first.Calls + 1, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes},
-		"input of reserve":    {Calls: first.Calls, InputBytes: first.InputBytes + 1, OutputBytes: first.OutputBytes},
-		"output of reserve":   {Calls: first.Calls, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes + 1},
-		"smaller":             {Calls: first.Calls - 1, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes},
+	first := store.FirstAttemptLimits(b.Limits, p.ResponseLimit, true)
+	if first == b.Limits || store.FirstAttemptLimits(b.Limits, p.ResponseLimit, false) != b.Limits {
+		t.Fatal("fixture split", first)
+	}
+	for name, c := range map[string]struct {
+		limits store.ModelLimits
+		repair bool
+	}{
+		"whole budget with a repair":     {b.Limits, true},
+		"one call of reserve":            {store.ModelLimits{Calls: first.Calls + 1, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes}, true},
+		"input of reserve":               {store.ModelLimits{Calls: first.Calls, InputBytes: first.InputBytes + 1, OutputBytes: first.OutputBytes}, true},
+		"output of reserve":              {store.ModelLimits{Calls: first.Calls, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes + 1}, true},
+		"smaller with a repair":          {store.ModelLimits{Calls: first.Calls - 1, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes}, true},
+		"reserve split without a repair": {first, false},
+		"smaller without a repair":       {store.ModelLimits{Calls: b.Limits.Calls - 1, InputBytes: b.Limits.InputBytes, OutputBytes: b.Limits.OutputBytes}, false},
 	} {
-		a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: limits, ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
-		if _, err := f.db.ActivateLifecycleModel(context.Background(), l.durable, b, a, strings.Repeat("a", 64)); err == nil {
+		a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: c.limits, ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
+		if _, err := f.db.ActivateLifecycleModel(context.Background(), l.durable, b, a, strings.Repeat("a", 64), c.repair); err == nil {
 			t.Fatal("allocation accepted:", name)
 		}
 	}
@@ -296,8 +307,8 @@ func TestLifecycleModelFirstAllocationKeepsTheRepairReserve(t *testing.T) {
  WHERE a.id=$1 AND b.max_calls=$2 AND b.max_input_bytes=$3 AND b.max_output_bytes=$4`, scope.AllocationID, p.Limits.Calls, p.Limits.InputBytes, p.Limits.OutputBytes).Scan(&calls, &input, &output); err != nil {
 		t.Fatal(err)
 	}
-	if (store.ModelLimits{Calls: calls, InputBytes: input, OutputBytes: output}) != first || first.Calls >= p.Limits.Calls {
-		t.Fatal("first allocation", calls, input, output, first)
+	if (store.ModelLimits{Calls: calls, InputBytes: input, OutputBytes: output}) != p.Limits {
+		t.Fatal("first allocation without a repair", calls, input, output)
 	}
 }
 
@@ -387,5 +398,46 @@ func TestLifecycleModelFixtureCannotRewriteActivationBindings(t *testing.T) {
 		if _, err := f.db.Pool.Exec(query); err == nil {
 			t.Fatal("immutable activation mutation permitted")
 		}
+	}
+}
+
+// With a profile that allows a repair, ActivateModel allocates the budget
+// minus the repair reserve and requires the signed assignment's ModelCalls
+// (which clamps the step budget) to be that allocation; a model policy that
+// changed after preparation would make them disagree and is refused.
+func TestLifecycleModelRepairProfileKeepsTheReserve(t *testing.T) {
+	f, l, load, _ := modelLifecycleFixture(t, func(f *fixture) { f.maxRepairs = 1 })
+	a, err := executor.ParseAssignment(l.prepared.assignment, workspacebundle.Digest(l.prepared.assignment), time.Now())
+	p, _ := load(context.Background())
+	first := store.FirstAttemptLimits(p.Limits, p.ResponseLimit, true)
+	if err != nil || a.ModelCalls != first.Calls || first.Calls >= p.Limits.Calls {
+		t.Fatal("prepared allocation", a.ModelCalls, first, err)
+	}
+	changed := func(ctx context.Context) (ModelPolicy, error) {
+		q, e := load(ctx)
+		q.Limits.Calls, q.Limits.InputBytes, q.Limits.OutputBytes = 8, 2*q.Limits.InputBytes, 2*q.Limits.OutputBytes
+		return q, e
+	}
+	if _, err = l.ActivateModel(context.Background(), changed); err == nil {
+		t.Fatal("allocation that disagrees with the signed assignment accepted")
+	}
+	if f.Count(t, `SELECT count(*) FROM model_allocations`) != 0 {
+		t.Fatal("refused allocation persisted")
+	}
+}
+
+func TestLifecycleModelRepairProfileAllocatesBudgetMinusReserve(t *testing.T) {
+	f2, l2, load2, _ := modelLifecycleFixture(t, func(f *fixture) { f.maxRepairs = 1 })
+	p, _ := load2(context.Background())
+	first := store.FirstAttemptLimits(p.Limits, p.ResponseLimit, true)
+	scope, err := l2.ActivateModel(context.Background(), load2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	var input, output int64
+	if err = f2.Admin.Pool.QueryRow(`SELECT max_calls,max_input_bytes,max_output_bytes FROM model_allocations WHERE id=$1`, scope.AllocationID).Scan(&calls, &input, &output); err != nil ||
+		(store.ModelLimits{Calls: calls, InputBytes: input, OutputBytes: output}) != first {
+		t.Fatal("first allocation with a repair", calls, input, output, err)
 	}
 }

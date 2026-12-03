@@ -159,6 +159,20 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 // opt-in and a fenceable failure summary for a verification repair. The
 // workload compiler and the launcher both apply it, so a verification repair
 // never starts without its prompt block.
+// FirstAttemptSteps is the SCC step budget of a first attempt whose model
+// call allocation is calls (Assignment.ModelCalls; 0 when the budget keeps no
+// repair reserve and the profile's steps apply). SCC counts each tool as a
+// step and makes at most one model call per step plus the final answer, so
+// calls-1 steps end the generation on its step budget, which is exported and
+// captured, before the call ledger refuses a call, which is not. At least one
+// step is kept.
+func FirstAttemptSteps(steps, calls int) int {
+	if calls < 1 {
+		return steps
+	}
+	return max(1, min(steps, calls-1))
+}
+
 func RepairAllowed(a Assignment, p Profile) bool {
 	if a.Repair == nil || p.Version != ProfileVersion || p.MaxRepairs != 1 {
 		return false

@@ -103,7 +103,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		if e != nil {
 			return PreparationInputs{}, Placement{}, ErrAuthority
 		}
-		return PreparationInputs{Policy: p, Intake: cfg, Profile: raw, ADev: []byte(current.ADev)}, current.Placement, nil
+		return PreparationInputs{Policy: p, Intake: cfg, Profile: raw, ADev: []byte(current.ADev), Model: current.Model}, current.Placement, nil
 	}
 	// Credentials stay outside the executor Pod and are never placed in artifacts.
 	token, e := ReadBounded(r.TokenPath, 8192)

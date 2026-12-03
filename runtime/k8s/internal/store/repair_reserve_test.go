@@ -29,7 +29,10 @@ func TestRepairReserveSplitsTheBudgetWithoutRaisingIt(t *testing.T) {
 			if got != c.reserve {
 				t.Fatalf("reserve %+v, want %+v", got, c.reserve)
 			}
-			first := FirstAttemptLimits(c.budget, c.response)
+			first := FirstAttemptLimits(c.budget, c.response, true)
+			if FirstAttemptLimits(c.budget, c.response, false) != c.budget {
+				t.Fatal("budget without a repair was split")
+			}
 			if first.Calls+got.Calls != c.budget.Calls || first.InputBytes+got.InputBytes != c.budget.InputBytes || first.OutputBytes+got.OutputBytes != c.budget.OutputBytes {
 				t.Fatalf("first %+v and reserve %+v do not add up to %+v", first, got, c.budget)
 			}
@@ -45,7 +48,7 @@ func TestFirstAttemptLimitsStayValid(t *testing.T) {
 	for calls := 1; calls <= 32; calls++ {
 		for _, response := range []int{1, 32768, 262144} {
 			budget := ModelLimits{calls, 4194304, 8388608}
-			first, reserve := FirstAttemptLimits(budget, response), RepairReserve(budget, response)
+			first, reserve := FirstAttemptLimits(budget, response, true), RepairReserve(budget, response)
 			if !validModelLimits(first, budget.Calls, budget.InputBytes, budget.OutputBytes) || first.OutputBytes < int64(response) {
 				t.Fatal("invalid first attempt", calls, response, first)
 			}

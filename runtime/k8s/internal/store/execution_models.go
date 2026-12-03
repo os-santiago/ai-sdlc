@@ -28,11 +28,13 @@ func (db *DB) LifecyclePodForModel(ctx context.Context, l Lifecycle) (pod string
 // ActivateLifecycleModel is persistence, not authority. The execution boundary
 // derives these values from current reviewed inputs and the signed assignment.
 // A single transaction owns ready -> running and the immutable model allocation.
-// The first attempt's allocation is exactly the budget minus RepairReserve, so
-// the budget always keeps a repair's minimum allowance (#955).
-func (db *DB) ActivateLifecycleModel(ctx context.Context, l Lifecycle, b ModelBudget, a ModelAllocation, configDigest string) (ModelScope, error) {
+// The first attempt's allocation is exactly FirstAttemptLimits: the budget
+// minus RepairReserve when repair is true (the generation profile allows a
+// repair), so the budget always keeps a repair's minimum allowance (#955),
+// and the whole budget otherwise.
+func (db *DB) ActivateLifecycleModel(ctx context.Context, l Lifecycle, b ModelBudget, a ModelAllocation, configDigest string, repair bool) (ModelScope, error) {
 	if !modelUUID.MatchString(a.ID) || !modelUUID.MatchString(b.WorkItem) || !modelSHA.MatchString(b.SourceSHA) || !modelDigest.MatchString(b.PolicyDigest) || !modelDigest.MatchString(configDigest) ||
-		b.WorkItem != a.WorkItem || !b.ExpiresAt.Equal(a.ExpiresAt) || b.ExpiresAt.After(l.Claim.Until) || a.Limits != FirstAttemptLimits(b.Limits, a.ResponseLimit) ||
+		b.WorkItem != a.WorkItem || !b.ExpiresAt.Equal(a.ExpiresAt) || b.ExpiresAt.After(l.Claim.Until) || a.Limits != FirstAttemptLimits(b.Limits, a.ResponseLimit, repair) ||
 		!validModelLimits(b.Limits, 32, 4194304, 8388608) ||
 		!validModelLimits(a.Limits, 32, 4194304, 8388608) || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || int64(a.ResponseLimit) > a.Limits.OutputBytes || len(b.Model) < 1 || len(b.Model) > 128 {
 		return ModelScope{}, ErrExecution
