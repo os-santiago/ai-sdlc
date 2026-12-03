@@ -75,7 +75,7 @@ func TestToolPromptPlansRealisticCIRuns(t *testing.T) {
 	mustContain(t, prompt,
 		"- build_test (mcp__ai-sdlc__build_test), modules: rest-villains, rest-heroes\n",
 		"about 788 seconds in total", "up to\n300 seconds", "at most 2 CI tool run(s) in total",
-		"run a CI tool once for each\nmodule you changed", "only while a whole run still fits",
+		"run a CI tool once for each module you\nchanged", "only while a whole run still fits",
 		"Never start a run that cannot finish in time", "which changed modules were\nnot built",
 		"no build toolchain", "Check every expected value by hand")
 	mustNotContain(t, prompt, "Because you cannot run the tests", "same kind of run as verification", "The test command above")
@@ -88,6 +88,59 @@ func TestToolPromptPlansRealisticCIRuns(t *testing.T) {
 	prompt = BuildToolPrompt(a, "policy", liveToolProfile())
 	mustContain(t, prompt, "- build_villains (mcp__ai-sdlc__build_villains), modules: rest-villains\n- build_heroes (mcp__ai-sdlc__build_heroes), modules: rest-heroes\n",
 		"one budget shared by all\nCI tools")
+}
+
+// With at least two CI runs and no toolchain, the generator runs a CI tool
+// as soon as a first complete edit exists; with one run it keeps that run
+// for the complete change. Either way a fixed step notice names the clamped
+// step limit and the step from which it stops adding scope:
+// LowSteps = max(3, 25% of the limit). A toolchain generation keeps its
+// prompt (TestSurfacesWithoutShellOmissionOrPackAreByteIdenticalToMain).
+func TestToolPromptCompilesEarlyAndNarrowsNearTheStepLimit(t *testing.T) {
+	for steps, low := range map[int]int{1: 3, 3: 3, 4: 3, 8: 3, 12: 3, 15: 3, 16: 4, 20: 5, 32: 8} {
+		if LowSteps(steps) != low {
+			t.Fatalf("LowSteps(%d) = %d, want %d", steps, LowSteps(steps), low)
+		}
+	}
+	a := assignmentFixture(time.Now())
+	a.Workspace, a.Tools = WorkspaceOfflineTests, quarkusTools()
+	live := liveToolProfile()
+	live.MaxSteps = 32
+	prompt := BuildToolPrompt(a, "policy", live)
+	mustContain(t, prompt, "As soon as a first complete edit exists", "run a CI tool on its\nmodule to catch compiler errors early",
+		"Your tool calls are limited to 32 steps in total", "From step 25 on (8 steps or fewer\nleft), add no new scope",
+		"making the changed modules compile and their tests pass with the CI\ntool")
+	mustNotContain(t, prompt, "before the change is\ncomplete")
+	if early, notice, surface := strings.Index(prompt, "As soon as a first complete edit"), strings.Index(prompt, "limited to 32 steps"), strings.Index(prompt, "<untrusted-issue-data>"); early < 0 || notice < early || notice > surface {
+		t.Fatal("guidance and notice must precede the untrusted issue block")
+	}
+	// The notice follows the clamped limit (generationProfile, StepsForCalls).
+	live.MaxSteps = StepsForCalls(32, 9)
+	mustContain(t, BuildToolPrompt(a, "policy", live), "limited to 8 steps in total", "From step 6 on (3 steps or fewer\nleft)")
+	live.MaxSteps = 3
+	small := BuildToolPrompt(a, "policy", live)
+	mustContain(t, small, "limited to 3 steps in total", "Add no scope beyond the smallest\ncomplete change")
+	mustNotContain(t, small, "From step")
+	// One CI run: kept for the complete change, the notice still applies.
+	one := liveToolProfile()
+	one.MaxSeconds = 200
+	one.MaxSteps = 20
+	if ToolRuns(one) != 1 {
+		t.Fatal("fixture runs", ToolRuns(one))
+	}
+	single := BuildToolPrompt(a, "policy", one)
+	mustContain(t, single, "Once your change and its tests are complete, run a CI tool once for each\nmodule you changed", "before the change is\ncomplete",
+		"limited to 20 steps in total", "From step 16 on (5 steps or fewer\nleft)")
+	mustNotContain(t, single, "As soon as a first complete edit exists")
+	// Deterministic: the same inputs give the same prompt.
+	if BuildToolPrompt(a, "policy", one) != single {
+		t.Fatal("prompt not deterministic")
+	}
+	// A toolchain generation and a generation without tools get neither.
+	a.Toolchain = toolchainFixture()
+	mustNotContain(t, BuildToolPrompt(a, "policy", liveToolProfile()), "As soon as a first complete edit exists", "steps in total (each tool call")
+	a.Toolchain, a.Tools = nil, nil
+	mustNotContain(t, BuildToolPrompt(a, "policy", liveToolProfile()), "As soon as a first complete edit exists", "steps in total (each tool call")
 }
 
 // With a toolchain the local test command stays the check; a CI run is at

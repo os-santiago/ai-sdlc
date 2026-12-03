@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
 
@@ -164,5 +166,68 @@ func TestVerifierDropsSecretsFromTheSummary(t *testing.T) {
 	r.Summary.FailingTests = []string{"a.B.ghp_" + strings.Repeat("A1b2", 9)}
 	if _, err := encodeFailureRecord(r); err == nil {
 		t.Fatal("a token-shaped entry was recorded")
+	}
+}
+
+// A record whose summary carries no compiler message keeps v1, byte for
+// byte, so an orchestrator that predates messages still reads it; a record
+// with a message is v2. A v1 record with a message and a v2 record without
+// one are refused. The verifier also drops a message with a manifest secret
+// (keeping its location) before recording.
+func TestFailureRecordVersionFollowsCompilerMessages(t *testing.T) {
+	r := failureRecordFixture()
+	r.Summary.CompilerErrors = []repositorytests.SourceLocation{{Path: "src/V.java", Line: 12, Column: 5}}
+	stored := `{"version":"ai-sdlc.verification-failure/v1","verificationId":"` + r.VerificationID + `","payloadDigest":"` + r.PayloadDigest + `","reason":"candidate-failed","candidateTreeSHA256":"` + r.CandidateTreeSHA256 + `","candidateResultSHA256":"` + r.CandidateResultSHA256 + `","summary":{"failingTests":["a.B.c"],"compilerErrors":[{"path":"src/V.java","line":12,"column":5}],"missingDependencies":false,"truncated":false}}`
+	if raw, err := encodeFailureRecord(r); err != nil || string(raw) != stored {
+		t.Fatalf("v1 record changed: %s %v", raw, err)
+	}
+	if _, err := ParseFailureRecord([]byte(stored), r.VerificationID, r.PayloadDigest); err != nil {
+		t.Fatal("stored v1 record refused", err)
+	}
+	refused := DecisionError{Reason: "candidate-failed", CandidateResultSHA256: r.CandidateResultSHA256, Failure: &r.Summary}
+	raw, ok := failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	if !ok || string(raw) != stored {
+		t.Fatalf("recorded without messages: %s", raw)
+	}
+	withMessage := r.Summary
+	withMessage.CompilerErrors = []repositorytests.SourceLocation{{Path: "src/V.java", Line: 12, Column: 5, Message: "incompatible types: List<String> cannot be converted to int"}}
+	refused.Failure = &withMessage
+	raw, ok = failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	if !ok || !strings.Contains(string(raw), `"version":"`+FailureRecordMessagesVersion+`"`) || !strings.Contains(string(raw), `"message":"incompatible types: List<String> cannot be converted to int"`) {
+		t.Fatalf("recorded with a message: %s", raw)
+	}
+	if got, err := ParseFailureRecord(raw, r.VerificationID, r.PayloadDigest); err != nil || got.Summary.CompilerErrors[0].Message == "" {
+		t.Fatal("v2 record refused", err)
+	}
+	if _, err := ParseFailureRecord([]byte(strings.Replace(string(raw), FailureRecordMessagesVersion, FailureRecordVersion, 1)), r.VerificationID, r.PayloadDigest); err == nil {
+		t.Fatal("a v1 record with a message was accepted")
+	}
+	if _, err := ParseFailureRecord([]byte(strings.Replace(stored, FailureRecordVersion, FailureRecordMessagesVersion, 1)), r.VerificationID, r.PayloadDigest); err == nil {
+		t.Fatal("a v2 record without a message was accepted")
+	}
+	// The largest summary with messages, after Fit, still fits the record.
+	big := repositorytests.FailureSummary{FailingTests: []string{}, CompilerErrors: []repositorytests.SourceLocation{}, Truncated: true}
+	for i := 0; i < repositorytests.MaxFailingTests; i++ {
+		big.FailingTests = append(big.FailingTests, string(rune('a'+i))+strings.Repeat("$", repositorytests.MaxFailureName-1))
+	}
+	for i := 0; i < repositorytests.MaxCompilerErrors; i++ {
+		big.CompilerErrors = append(big.CompilerErrors, repositorytests.SourceLocation{Path: string(rune('a'+i)) + strings.Repeat("b", repositorytests.MaxFailureName-1), Line: 10_000_000, Column: 100_000, Message: strings.Repeat("x", 160)})
+	}
+	big = failuresummary.Fit(big)
+	r.Version, r.Summary = failureRecordVersion(big), big
+	if raw, err := encodeFailureRecord(r); err != nil || len(raw) > store.MaxVerificationFailureBytes {
+		t.Fatal("the largest record with messages does not fit", err)
+	}
+	// The verifier's filter drops a message with a manifest secret.
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"src/test/**"}, Env: map[string]string{"API_TOKEN": "Zq9xLm2Wv7"}}
+	secret := &repositorytests.FailureSummary{FailingTests: []string{}, CompilerErrors: []repositorytests.SourceLocation{{Path: "src/V.java", Line: 1, Message: "cannot find symbol Zq9xLm2Wv7"}}}
+	lines := map[string]repositorytests.Run{repositorytests.RunBaseline: {ExitCode: 0}, repositorytests.RunCross: {ExitCode: 1}, repositorytests.RunCandidate: {ExitCode: 1, Failure: secret}}
+	collect := func(run string) ([]repositorytests.Run, []byte, error) {
+		return []repositorytests.Run{lines[run]}, lines[run].Encode(), nil
+	}
+	_, _, err := compareRuns(v, []repositorytests.Change{{Path: "src/test/A.java"}}, collect, func() error { return nil }, func(string) {})
+	var decision DecisionError
+	if !errors.As(err, &decision) || decision.Failure == nil || len(decision.Failure.CompilerErrors) != 1 || decision.Failure.CompilerErrors[0].Message != "" || !decision.Failure.Truncated {
+		t.Fatalf("secret message kept: %+v", decision.Failure)
 	}
 }

@@ -210,8 +210,17 @@ execution controller (worker) ──pods/exec read-tool──┘
   min(calls, (SCC seconds - 180 s) / tool seconds), at least one. SCC checks
   its time only between steps. Without a toolchain the generator builds each
   changed module once when the change is complete, retries only while a whole
-  run fits, and never starts a run that cannot finish. With a toolchain the
-  local test command stays the check and a CI run is at most one final check.
+  run fits, and never starts a run that cannot finish. When at least two runs
+  fit, it also runs a CI tool as soon as a first complete edit exists, to
+  catch compiler errors early
+  ([#969](https://github.com/os-santiago/ai-sdlc/issues/969)). A fixed step
+  notice names the generation's step limit after any clamp (`StepsForCalls`)
+  and the step from which, with at most `LowSteps` = max(3, 25% of the limit)
+  steps left, it adds no new scope and spends the rest making the changed
+  modules compile and pass. SCC does not tell the model its remaining steps,
+  so the notice is part of the prompt rather than a turn notice; it depends
+  only on the limit. With a toolchain the local test command stays the check,
+  a CI run is at most one final check, and the prompt is unchanged.
 - **Candidate in.** A unified text diff against the base revision, carried
   in the request and then in an immutable ConfigMap with its SHA-256. The
   768 KiB limit applies to the decoded diff; JSON escaping in the tool request

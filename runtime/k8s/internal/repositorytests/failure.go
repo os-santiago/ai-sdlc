@@ -14,20 +14,23 @@ import (
 // FailureSummary is the structured, deterministic detail of a failed
 // candidate run, for a later repair generation (docs/operations/
 // verification-failure-summary.md): which tests failed, where the compiler
-// stopped, and whether a dependency was missing from the offline cache. It
-// holds names and locations only, never messages, assertion text or output.
-// The shape and its validation live in the leaf package failuresummary, so
+// stopped and with which bounded compiler message, and whether a dependency
+// was missing from the offline cache. It holds names, locations and
+// sanitized compiler messages only, never assertion text, test failure
+// messages or output. The shape and its validation live in the leaf package failuresummary, so
 // the repair derivation and the worker share them.
 //
 // Trust boundary: test names and paths are repository data (the candidate's
 // included). They are bounded, restricted to a strict identifier charset
 // (an entry with any other byte is dropped, never rewritten) and validated
-// again by ParseRun and by the verifier. The summary is never evidence:
-// Decide ignores it.
+// again by ParseRun and by the verifier. A compiler message is cut to
+// failuresummary.MaxMessage bytes of a printable ASCII allowlist, dropped
+// when it carries a secret, and remains untrusted prose. The summary is
+// never evidence: Decide ignores it.
 type FailureSummary = failuresummary.Summary
 
-// SourceLocation is a compiler error's file and position, without its
-// message (failuresummary.Location).
+// SourceLocation is a compiler error's file, position and bounded message
+// (failuresummary.Location).
 type SourceLocation = failuresummary.Location
 
 // Bounds of a FailureSummary.
@@ -50,10 +53,11 @@ func Summarizes(run string) bool { return run == RunCandidate }
 
 var (
 	// Compiler error lines: Maven's javac/kotlinc/scalac form, Go's, and
-	// TypeScript's.
-	mavenCompile = regexp.MustCompile(`^\[ERROR\] (\S+\.(?:java|kt|scala|groovy)):\[([0-9]{1,8})(?:,([0-9]{1,6}))?\]`)
-	goCompile    = regexp.MustCompile(`^(\S+\.go):([0-9]{1,8}):([0-9]{1,6}): `)
-	tsCompile    = regexp.MustCompile(`^(\S+\.tsx?)\(([0-9]{1,8}),([0-9]{1,6})\): error TS[0-9]+`)
+	// TypeScript's. The last group is the message on the same line (tsc's
+	// keeps its "TSnnnn:" code); continuation lines are never read.
+	mavenCompile = regexp.MustCompile(`^\[ERROR\] (\S+\.(?:java|kt|scala|groovy)):\[([0-9]{1,8})(?:,([0-9]{1,6}))?\](.*)$`)
+	goCompile    = regexp.MustCompile(`^(\S+\.go):([0-9]{1,8}):([0-9]{1,6}): (.*)$`)
+	tsCompile    = regexp.MustCompile(`^(\S+\.tsx?)\(([0-9]{1,8}),([0-9]{1,6})\): error (TS[0-9]+.*)$`)
 )
 
 // missingDependency is Maven's offline resolution failure for an artifact
@@ -80,9 +84,11 @@ func SensitiveFailureEntry(entry string, literals []string) bool {
 	return secretscan.Redact(entry) != entry
 }
 
-// FilterFailureSummary drops every entry SensitiveFailureEntry flags and
-// marks the summary truncated when it dropped one. The verifier applies it
-// again with the manifest's literals before recording.
+// FilterFailureSummary drops every entry SensitiveFailureEntry flags, and
+// every compiler message it flags (keeping the location), and marks the
+// summary truncated when it dropped one. The verifier applies it again with
+// the manifest's literals before recording, and the orchestrator and the
+// worker before a repair reads it.
 func FilterFailureSummary(s FailureSummary, literals []string) FailureSummary {
 	out := FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{}, MissingDependencies: s.MissingDependencies, Truncated: s.Truncated}
 	for _, name := range s.FailingTests {
@@ -97,6 +103,9 @@ func FilterFailureSummary(s FailureSummary, literals []string) FailureSummary {
 			out.Truncated = true
 			continue
 		}
+		if l.Message != "" && SensitiveFailureEntry(l.Message, literals) {
+			l.Message, out.Truncated = "", true
+		}
 		out.CompilerErrors = append(out.CompilerErrors, l)
 	}
 	return out
@@ -109,7 +118,7 @@ type failureCollector struct {
 	literals  []string
 	names     map[string]bool
 	locations []SourceLocation
-	seen      map[SourceLocation]bool
+	seen      map[SourceLocation]bool // by position (failuresummary.Position)
 	missing   bool
 	truncated bool
 }
@@ -143,8 +152,31 @@ func (f *failureCollector) line(text string) {
 		f.truncated = true
 	default:
 		f.seen[l] = true
+		l.Message = f.message(m[4])
 		f.locations = append(f.locations, l)
 	}
+}
+
+// message is the bounded message of a kept compiler error: the workspace
+// prefix removed from any path in it, white space collapsed, cut to
+// failuresummary.MaxMessage bytes, and dropped when it has a byte outside the
+// charset or carries a secret. Secrets are checked on the text as printed
+// and as kept, so a cut can neither hide a secret from the check (a long
+// encoded run cut below the scanner's threshold) nor keep part of one.
+func (f *failureCollector) message(raw string) string {
+	raw = strings.ReplaceAll(raw, path.Clean(f.workspace)+"/", "")
+	kept, cut := failuresummary.CleanMessage(raw)
+	if cut {
+		f.truncated = true
+	}
+	if kept == "" {
+		return ""
+	}
+	if SensitiveFailureEntry(raw, f.literals) || SensitiveFailureEntry(strings.Join(strings.Fields(raw), " "), f.literals) || SensitiveFailureEntry(kept, f.literals) {
+		f.truncated = true
+		return ""
+	}
+	return kept
 }
 
 // relative names a compiler path: relative to the repository root when it is
@@ -174,7 +206,8 @@ func (f *failureCollector) failingCase(classname, name string) {
 }
 
 // summary returns the bounded summary: the first MaxFailingTests names in
-// byte order and the first MaxCompilerErrors locations in output order.
+// byte order and the first MaxCompilerErrors locations in output order, with
+// messages dropped from the last until it fits failuresummary.MaxEncodedBytes.
 func (f *failureCollector) summary() *FailureSummary {
 	s := &FailureSummary{FailingTests: make([]string, 0, len(f.names)), CompilerErrors: append([]SourceLocation{}, f.locations...), MissingDependencies: f.missing, Truncated: f.truncated}
 	for name := range f.names {
@@ -184,5 +217,6 @@ func (f *failureCollector) summary() *FailureSummary {
 	if len(s.FailingTests) > MaxFailingTests {
 		s.FailingTests, s.Truncated = s.FailingTests[:MaxFailingTests], true
 	}
-	return s
+	fitted := failuresummary.Fit(*s)
+	return &fitted
 }

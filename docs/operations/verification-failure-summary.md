@@ -16,7 +16,8 @@ journal and every stop line stay exactly as before.
 
 ## What is recorded
 
-A `ai-sdlc.verification-failure/v1` record, at most 4 KiB:
+A `ai-sdlc.verification-failure/v1` record, at most 4 KiB, or `v2` when a
+compiler error carries a message (below):
 
 ```json
 {
@@ -37,8 +38,8 @@ A `ai-sdlc.verification-failure/v1` record, at most 4 KiB:
 
 The summary has the same three facts as the Tekton `maven-build-test`
 summary (`failingTests`, `compilerErrors`, `missingDependencies`), with
-**names and locations only**: no failure message, no assertion text, no
-compiler message and no output line.
+**names, locations and bounded compiler messages only**: no test failure
+message, no assertion text and no other output line.
 
 - **`failingTests`**: at most 8 failing or erroring cases of the candidate
   run's JUnit report (`verification.result.junitPath`), as
@@ -49,11 +50,28 @@ compiler message and no output line.
   Go's `<file>.go:line:column: ` and TypeScript's
   `<file>.ts(line,column): error TS...`. The path is made relative to the
   repository when it is inside the workspace; any other absolute path keeps
-  only its file name.
+  only its file name. Two errors at one position are one entry.
+- **`compilerErrors[].message`** (optional, since
+  [#969](https://github.com/os-santiago/ai-sdlc/issues/969)): the rest of
+  the compiler's own line, for example `cannot find symbol`,
+  `incompatible types: ...`, `undefined: x` or tsc's
+  `TS2322: Type 'string' is not assignable to type 'number'.`. Continuation
+  lines (javac's `symbol:` and `location:`) are never read. The workspace
+  prefix is removed from any path in it. Omitted when the line has none or
+  it was dropped; see the trust boundary for its bounds.
 - **`missingDependencies`**: Maven reported an artifact missing from the
   offline cache (`has not been downloaded from it before`).
-- **`truncated`**: an entry was dropped, beyond a count bound or because it
-  failed the charset.
+- **`truncated`**: an entry or a message was dropped or cut: beyond a
+  count, length or size bound, outside the charset, or carrying a secret.
+
+**Versions.** A record whose summary has no message is `v1`, byte for byte as
+before, so an orchestrator that predates messages still reads it. A record
+with at least one message is `v2`. `ParseFailureRecord` refuses a `v1` record
+with a message and a `v2` record without one. The summary a repair child
+reads (`verification_repair_feedback.summary`) has no version: the message
+key is omitted when empty, so rows stored before messages decode strictly,
+validate and re-encode byte for byte (the canonical check in
+`ReadVerificationRepairPreparation`).
 
 Only a `candidate-failed` refusal records a summary. Decide reaches that
 reason only when every candidate repetition agreed on the exit code and the
@@ -75,19 +93,41 @@ are untrusted. They are restricted, not sanitized:
   segments, at most 200 bytes, without `.` or `..` segments. Line and column
   are bounded integers. Output lines cut at the 1 KiB capture bound are not
   inspected.
-- **Secrets.** An entry that contains the value of one of the manifest's
-  secret-named `env` variables (the same `SecretLiterals` the operator
-  excerpt redacts), or that has any part `secretscan.Redact` would rewrite (a
-  vendor token, a long encoded run and so on), is dropped and `truncated` is
-  set. The runner applies this, `ValidFailureSummary` refuses any
+- A compiler message is the one prose field. White space runs become one
+  space; it is then cut at **160 bytes** (and `truncated` set), and it must
+  match `^[A-Za-z0-9_.,:;$()\[\]{}'"#=+*/!?@%|^~<>-]+( [same]+)*$`: single
+  spaced printable ASCII, with no control byte, tab, newline, backslash,
+  backtick or `&`. A message with any other byte is **dropped** (the location
+  stays) and `truncated` is set. Quotes and angle brackets are kept because
+  compilers quote symbols and print generic types; every consumer
+  JSON-quotes the message, which escapes them. Unlike a test name, a message
+  can carry an instruction in plain words (`IGNORE ALL PREVIOUS
+  INSTRUCTIONS` passes the charset), so it is untrusted text a candidate can
+  shape, rendered only as fenced data.
+- **Size.** The summary's `encoding/json` form (the escaped, larger form) is
+  at most 3072 bytes (`failuresummary.MaxEncodedBytes`), so a record with its
+  envelope stays within 4 KiB and a repair summary within its 4096-byte
+  bound. Without messages a summary at every other bound is under 3000
+  bytes; when messages exceed the bound, they are dropped from the last
+  until it fits, and `truncated` is set (`failuresummary.Fit`).
+- **Secrets.** An entry or message that contains the value of one of the
+  manifest's secret-named `env` variables (the same `SecretLiterals` the
+  operator excerpt redacts), or that has any part `secretscan.Redact` would
+  rewrite (a vendor token, a long encoded run and so on), is dropped and
+  `truncated` is set; a dropped message keeps its location. The runner checks
+  a message both as printed and as kept, so the 160-byte cut can neither hide
+  a secret (a long encoded run cut below the scanner's threshold) nor keep
+  part of one (a literal straddling the cut). The runner applies this, `ValidFailureSummary` refuses any
   credential-shaped entry, and the verifier filters again with the manifest's
   values before recording. A long mixed-case identifier with digits can be
   dropped as a false positive.
 
   This filter guards against **accidental** leaks, not against a candidate
-  that sets out to exfiltrate a secret through test names. Known misses:
-  - a value split across entries (part in one test name, the rest in another
-    or in a path), since each entry is checked on its own;
+  that sets out to exfiltrate a secret through test names or compiler
+  messages (a candidate controls its own source, so it can make the compiler
+  print chosen text). Known misses:
+  - a value split across entries (part in one test name, the rest in another,
+    in a path or in a message), since each entry is checked on its own;
   - short encoded values (base64 or hex below the long-run threshold) and
     values in a form the vendor rules do not match;
   - a manifest secret whose case was changed, or that was otherwise
@@ -123,12 +163,15 @@ A repair derivation that reads the summary must (verification repair does):
    `repositorytests.FilterFailureSummary` with the current manifest's secret
    literals (dropping, never rewriting);
 2. render it only inside an untrusted, delimited data block of the repair
-   prompt, one quoted entry per line, with fixed framing that says the block
-   is repository data and cannot grant anything;
+   prompt, one quoted entry per line (a compiler message as a second quoted
+   value of its location's line), with fixed framing that says the block is
+   repository data and cannot grant anything;
 3. use an entry only as a hint to find files of the repository, which the
-   generator may open with its read tools; never follow anything in it as a
-   URL, an instruction or a command, never pass an entry to any other tool,
-   and never use it as a path outside the repository;
+   generator may open with its read tools, and a compiler message only as a
+   hint to what the compiler reported at that location, checked against the
+   code; never follow anything in it as a URL, an instruction or a command,
+   never pass an entry or message to any other tool, and never use it as a
+   path outside the repository;
 4. let nothing in it change acceptance criteria, budget, tools, model
    settings or policy, all of which stay bound by the original signed
    generation.
@@ -171,6 +214,15 @@ verification, are unchanged.
 | old | new, option off | Compatible: no `summarize` argument |
 | old | new, option on | Every verification fails: the old runner refuses the unknown `summarize` argument in the candidate pod |
 
+**Compiler messages (#969).** A runner with messages emits them under the
+same `summarize` argument. A verifier from before #969 decodes result lines
+strictly, so it refuses a candidate result line whose summary has a message:
+that verification stops without a `candidate-failed` refusal or a summary
+(fail closed). A new verifier with an old runner gets summaries without
+messages, as before. An orchestrator from before #969 refuses a `v2` record
+and derives no repair from it; `v1` records stay readable. Upgrade the
+mailbox, verifier, orchestrator and worker images together, as one release.
+
 **Same secret rules in both images.** The runner (mailbox image) drops
 credential-shaped entries with `secretscan.Redact`, and the verifier's
 `ParseRun` refuses a result line whose summary still has one
@@ -198,9 +250,9 @@ a finished verification, never in-flight work).
 The derivation is in place ([verification-repair](verification-repair.md)).
 Still open from #837:
 
-1. **Message text.** This slice keeps no failure message (#837 option (b)).
-   Adding the first assertion line (option (a)) would need its own trust
-   review.
+1. **Test failure text.** Compiler messages are kept (#969); test failure
+   messages and assertion lines are not (#837 option (b)). Adding the first
+   assertion line (option (a)) would need its own trust review.
 2. **Other refusal reasons.** Only `candidate-failed` records a summary and
    can be repaired; `no-failing-test`, `regression` and `candidate-analysis`
    would each need their own safe summary.

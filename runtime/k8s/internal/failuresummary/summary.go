@@ -1,8 +1,9 @@
 // Package failuresummary defines the bounded, structured detail of a failed
 // candidate test run (docs/operations/verification-failure-summary.md): which
-// tests failed, where the compiler stopped, and whether a dependency was
-// missing from the offline cache. It holds names and locations only, never
-// messages, assertion text or output.
+// tests failed, where the compiler stopped and with which bounded compiler
+// message, and whether a dependency was missing from the offline cache. It
+// holds names, locations and sanitized compiler messages only, never
+// assertion text, test failure messages or output.
 //
 // It is a leaf package (it imports only the secret scanner) so that the
 // verifier's runner, the orchestrator's repair derivation and the worker's
@@ -13,10 +14,14 @@
 // included). They are bounded and restricted to a strict identifier charset;
 // an entry with any other byte is dropped by its producer, never rewritten,
 // and refused by Valid. The charset narrows what an entry can carry; it does
-// not make an entry safe to follow.
+// not make an entry safe to follow. A compiler message is the one prose
+// field: it is cut to MaxMessage bytes of a printable ASCII allowlist
+// (CleanMessage), dropped when it carries a secret, and can still read like
+// an instruction, so consumers render it only as fenced, untrusted data.
 package failuresummary
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -28,19 +33,24 @@ type Summary struct {
 	FailingTests        []string   `json:"failingTests"`
 	CompilerErrors      []Location `json:"compilerErrors"`
 	MissingDependencies bool       `json:"missingDependencies"`
-	// Truncated reports that an entry was dropped: beyond a count bound, or
-	// with a byte outside the allowed charset or length.
+	// Truncated reports that an entry or a compiler message was dropped or
+	// cut: beyond a count, length or size bound, with a byte outside the
+	// allowed charset, or carrying a secret.
 	Truncated bool `json:"truncated"`
 }
 
-// Location is a compiler error's file and position, without its message.
-// Path is relative to the repository root when the compiler named a file
-// inside the workspace, and the bare file name otherwise. Column is 0 when
-// the compiler gave none.
+// Location is a compiler error's file and position, with its bounded
+// message. Path is relative to the repository root when the compiler named a
+// file inside the workspace, and the bare file name otherwise. Column is 0
+// when the compiler gave none. Message is the compiler's own one-line text
+// after CleanMessage, empty when there was none or it was dropped; it is
+// omitted from JSON when empty, so summaries recorded before messages
+// existed encode, decode and compare byte for byte as before.
 type Location struct {
-	Path   string `json:"path"`
-	Line   int    `json:"line"`
-	Column int    `json:"column"`
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	Column  int    `json:"column"`
+	Message string `json:"message,omitempty"`
 }
 
 // Bounds of a Summary.
@@ -50,6 +60,14 @@ const (
 	MaxName           = 200
 	MaxSourceLine     = 10_000_000
 	MaxSourceColumn   = 100_000
+	// MaxMessage bounds one compiler message, in bytes.
+	MaxMessage = 160
+	// MaxEncodedBytes bounds a summary's encoding/json form (HTML escaping
+	// on, the larger form), so a summary always fits the 4096-byte failure
+	// record with its envelope and the 4096-byte repair summary. A summary
+	// without messages at every other bound encodes to less than 3000
+	// bytes, so Fit can always reach it by dropping messages.
+	MaxEncodedBytes = 3072
 )
 
 var (
@@ -59,7 +77,72 @@ var (
 	name = regexp.MustCompile(`^[A-Za-z0-9_.$:/\[\](){},#=+-]{1,200}$`)
 	// sourcePath is a clean relative path or file name.
 	sourcePath = regexp.MustCompile(`^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$`)
+	// message is a compiler message: words of printable ASCII separated by
+	// single spaces. No control byte, tab, backslash, backtick or '&', and
+	// no leading, trailing or repeated space. Quotes and angle brackets are
+	// kept because compilers quote symbols and print generic types
+	// ("List<String>"); every consumer JSON-quotes the message, which
+	// escapes them.
+	message = regexp.MustCompile(`^[A-Za-z0-9_.,:;$()\[\]{}'"#=+*/!?@%|^~<>-]+( [A-Za-z0-9_.,:;$()\[\]{}'"#=+*/!?@%|^~<>-]+)*$`)
 )
+
+// ValidMessage reports whether a non-empty compiler message has the allowed
+// charset and length.
+func ValidMessage(s string) bool { return len(s) <= MaxMessage && message.MatchString(s) }
+
+// CleanMessage turns one compiler message as printed into a summary message:
+// runs of white space become one space, a message longer than MaxMessage is
+// cut there, and a message with any byte outside the charset is dropped. cut
+// reports a cut or a drop (the summary is then marked truncated). It never
+// checks for secrets: the caller filters the message as printed and as kept.
+func CleanMessage(raw string) (kept string, cut bool) {
+	kept = strings.Join(strings.Fields(raw), " ")
+	if kept == "" {
+		return "", false
+	}
+	if len(kept) > MaxMessage {
+		kept, cut = strings.TrimRight(kept[:MaxMessage], " "), true
+	}
+	if !ValidMessage(kept) {
+		return "", true
+	}
+	return kept, cut
+}
+
+// HasMessages reports whether any compiler error of s carries a message.
+func HasMessages(s Summary) bool {
+	for _, l := range s.CompilerErrors {
+		if l.Message != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// encodedSize is the length of s in encoding/json form.
+func encodedSize(s Summary) int {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return MaxEncodedBytes + 1
+	}
+	return len(raw)
+}
+
+// Fit drops compiler messages, last first, until s encodes within
+// MaxEncodedBytes, and marks it truncated when it dropped one. It never
+// changes a name or a location, and never changes the caller's slices.
+func Fit(s Summary) Summary {
+	if encodedSize(s) <= MaxEncodedBytes {
+		return s
+	}
+	s.CompilerErrors = append([]Location(nil), s.CompilerErrors...)
+	for i := len(s.CompilerErrors) - 1; i >= 0 && encodedSize(s) > MaxEncodedBytes; i-- {
+		if s.CompilerErrors[i].Message != "" {
+			s.CompilerErrors[i].Message, s.Truncated = "", true
+		}
+	}
+	return s
+}
 
 // ValidName reports whether a test name has the allowed charset and length.
 func ValidName(s string) bool { return name.MatchString(s) }
@@ -83,8 +166,8 @@ func ValidLocation(l Location) bool {
 func CredentialShaped(entry string) bool { return secretscan.Redact(entry) != entry }
 
 // Valid checks a summary's shape: non-nil lists within their bounds, sorted
-// unique names, unique locations, the charset, and no credential-shaped
-// entry.
+// unique names, unique positions, the charsets, no credential-shaped entry
+// or message, and the encoded size bound.
 func Valid(s Summary) bool {
 	if s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > MaxFailingTests || len(s.CompilerErrors) > MaxCompilerErrors {
 		return false
@@ -96,10 +179,15 @@ func Valid(s Summary) bool {
 	}
 	seen := map[Location]bool{}
 	for _, l := range s.CompilerErrors {
-		if !ValidLocation(l) || seen[l] || CredentialShaped(l.Path) {
+		position := Position(l)
+		if !ValidLocation(l) || seen[position] || CredentialShaped(l.Path) || (l.Message != "" && (!ValidMessage(l.Message) || CredentialShaped(l.Message))) {
 			return false
 		}
-		seen[l] = true
+		seen[position] = true
 	}
-	return true
+	return encodedSize(s) <= MaxEncodedBytes
 }
+
+// Position is a location without its message: two errors at one position
+// are one entry.
+func Position(l Location) Location { return Location{Path: l.Path, Line: l.Line, Column: l.Column} }
