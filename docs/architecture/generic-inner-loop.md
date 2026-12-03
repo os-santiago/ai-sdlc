@@ -203,7 +203,9 @@ succeeded pod, from the same container instance, as exactly one line.
   dependency cache that every run mounts read-only (no network; see
   [the dependency cache](../operations/dependency-cache.md)).
 - The workspace volume holds the tree and any build output (1 GiB, on disk).
-- At most 512 test cases, a 4 MiB report and 16 levels of suite nesting.
+- At most 512 test cases, a 64 MiB report (decoded as a stream, see
+  [report reasons](../operations/executor-failure-diagnostics.md)) and 16
+  levels of suite nesting.
 - The verifier namespace's resource quota bounds what a run can request; the
   installer must size it for the manifest (slice 7).
 - The pod relies on Kubernetes native sidecars and the `ai-sdlc-offline`

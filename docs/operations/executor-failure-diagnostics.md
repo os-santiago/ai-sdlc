@@ -558,12 +558,12 @@ verification reconciliation stopped safely: tests-observe-container tests:exit-n
 | `tests` | `report-path` | The `junitPath` is not a clean path, or a component of it, or the report itself, is a symbolic link |
 | `tests` | `report-unreadable` | The workspace or the report could not be opened or read |
 | `tests` | `report-not-regular` | The report is not a regular file (a directory, FIFO or device) |
-| `tests` | `report-too-large` | The report is larger than 4 MiB |
+| `tests` | `report-too-large` | The report is larger than 64 MiB |
 | `tests` | `report-parse` | The report is not well-formed JUnit XML (strict parsing, no custom entities, a `testsuites` or `testsuite` root) |
 | `tests` | `report-too-many-tests` | The report has more than 512 test cases, duplicates counted |
 | `tests` | `report-name-too-long` | A suite, class or case name is longer than 1024 bytes |
 | `tests` | `report-name-illegal` | A suite, class or case name contains a character XML 1.0 does not allow (see below) |
-| `tests` | `report-too-deep` | Suites are nested more than 16 levels deep |
+| `tests` | `report-too-deep` | Suites are nested more than 16 levels deep, or elements more than 256 |
 | `install-runner` | `install-source` | The runner binary could not be opened |
 | `install-runner` | `install-destination` | The runner destination could not be created (it exists or the volume is unwritable) |
 | `install-runner` | `install-copy` | Copying the runner failed or exceeded its size bound |
@@ -575,8 +575,8 @@ the container was killed before writing one, or an older runner image ran.
 characters XML 1.0 does not allow. Surefire writes the ANSI escape of
 captured test output as `&#27;`, so a report with colored output in
 `<system-out>` or a failure message used to stop the run with
-`report-parse`. Before parsing, the runner replaces each such character with
-U+FFFD:
+`report-parse`. As it reads the report, the runner replaces each such
+character with U+FFFD:
 
 - raw C0 control characters other than tab, LF and CR;
 - U+FFFE, U+FFFF and invalid UTF-8, including encoded lone surrogates;
@@ -590,6 +590,41 @@ followed by ESC, and `a` followed by U+FFFD). So when anything was replaced,
 a name that contains U+FFFD refuses the report with `report-name-illegal`.
 This also applies when that U+FFFD was already in the original report: names
 are never compared after a replacement. Names keep their 1024-byte bound.
+
+**Large reports.** Surefire writes each failure's message, stack trace and
+captured logs into the report. So a run whose tests fail verbosely (for
+example, a whole HTML page under assertion and Quarkus logs in
+`<system-out>`) can produce a report of several MiB.
+
+The runner decodes the report as a stream. It keeps only suite, class and
+case names, statuses and one digest per open suite. It discards, as it reads
+them, the text of `<system-out>`, `<system-err>`, failure and error bodies,
+`<properties>` and every other element. The XML decoder still holds one
+token at a time (one text run, or one tag with its attributes). Memory
+therefore grows with the largest single token, not with the whole report. A
+numeric reference with very many digits is consumed digit by digit.
+
+The report may be up to 64 MiB (`MaxReportStreamBytes`). The runner checks
+the size on the opened file and again on the bytes it reads, and refuses a
+larger report with `report-too-large`. Elements may nest at most 256 levels
+deep (`MaxElementDepth`), including inside ignored elements. Deeper nesting
+stops the parse with `report-too-deep`, so the decoder's stack stays bounded.
+
+Replacing an illegal character during the read gives the same result as
+replacing it in the whole report, even when a reference such as `&#27;` is
+split between two reads. So every report that the former 4 MiB,
+whole-document parser accepted yields the same tests and statuses, unless its
+elements nest past that depth.
+
+When a report has several faults, the reason names one of them:
+
+1. `report-unreadable` or `report-too-large`;
+2. `report-parse`, unless elements nested past the depth bound first;
+3. `report-name-illegal`, for a name with U+FFFD seen before any other bound
+   was exceeded;
+4. the first other bound exceeded, in document order.
+
+Names after the first exceeded bound are not checked.
 
 **Trust model.** Repository code runs with the same uid in the tests
 container and can write the termination message file too. The runner
