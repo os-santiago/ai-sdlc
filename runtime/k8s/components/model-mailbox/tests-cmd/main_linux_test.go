@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -382,5 +384,159 @@ func TestRunFlagsOrderAndSummarize(t *testing.T) {
 		if ok != tc.ok || (ok && (analyze != tc.analyze || diagnose != tc.diagnose || summarize != tc.summarize)) {
 			t.Fatal(tc.flags, analyze, diagnose, summarize, ok)
 		}
+	}
+}
+
+// Each of the runner's own failures carries its enumerated code (issue 958),
+// and only the code ever reaches the termination message file.
+func TestRunnerFailuresCarryTheirCode(t *testing.T) {
+	run := func(p testsPod, args []string, out io.Writer, timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return runRepositoryTests(ctx, args, out, p.parent, p.uidPath)
+	}
+	want := func(name string, err error, code string) {
+		t.Helper()
+		if got := failureCode(err); got != code || repositorytests.RunnerFailureCode(repositorytests.TestsContainer, got) != code {
+			t.Fatalf("%s: code %q, want %q (%v)", name, got, code, err)
+		}
+	}
+	p := newTestsPod(t, settings())
+	want("usage", run(p, p.args()[:4], &bytes.Buffer{}, time.Second), repositorytests.RunnerFailureUsage)
+	unreviewed := settings()
+	unreviewed.Network = "default"
+	bad := newTestsPod(t, unreviewed)
+	want("settings", run(bad, bad.args(), &bytes.Buffer{}, time.Second), repositorytests.RunnerFailureSettings)
+	missing := newTestsPod(t, settings())
+	missing.uidPath = filepath.Join(t.TempDir(), "missing")
+	want("pod identity", run(missing, missing.args(), &bytes.Buffer{}, time.Second), repositorytests.RunnerFailurePodIdentity)
+	want("not ready", run(p, p.args(), &bytes.Buffer{}, 200*time.Millisecond), repositorytests.RunnerFailureTreeNotReady)
+	p.ready(t)
+	if err := os.WriteFile(filepath.Join(p.parent, "repository", "planted"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want("tree mismatch", run(p, p.args(), &bytes.Buffer{}, time.Second), repositorytests.RunnerFailureTreeMismatch)
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	withService := settings()
+	withService.Services = []project.Service{{Name: "db", Image: "registry.example/postgres@sha256:" + strings.Repeat("b", 64), User: 999,
+		Port: port, ReadySeconds: 1, CPU: "500m", Memory: "512Mi", EphemeralStorage: "512Mi"}}
+	services := newTestsPod(t, withService)
+	services.ready(t)
+	want("services", run(services, services.args(), &bytes.Buffer{}, 5*time.Second), repositorytests.RunnerFailureServicesNotReady)
+
+	// An unreadable report is the runner's own error (runner.Run), coded
+	// run-error; its text stays on stderr.
+	report := settings()
+	report.Command = []string{"/bin/sh", "-c", "printf 'not xml' > report.xml"}
+	report.Result.JUnitPath = "report.xml"
+	reported := newTestsPod(t, report)
+	reported.ready(t)
+	err = run(reported, reported.args(), &bytes.Buffer{}, 10*time.Second)
+	want("run error", err, repositorytests.RunnerFailureRunError)
+	if err.Error() == repositorytests.RunnerFailureRunError {
+		t.Fatal("run error text replaced by its code")
+	}
+
+	// A run copy that cannot be written (the copies' directory is a file).
+	repeated := settings()
+	repeated.Repeat = 2
+	copies := newTestsPod(t, repeated)
+	copies.ready(t)
+	if err := os.WriteFile(filepath.Join(copies.scratch, ".runs"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copyArgs := copies.args()
+	copyArgs[4] = "2"
+	want("run copy", run(copies, copyArgs, &bytes.Buffer{}, 10*time.Second), repositorytests.RunnerFailureRunCopy)
+
+	// An analysis copy that cannot be written: the test run replaced the
+	// scratch directory with a file.
+	analyzed := settings()
+	analyzed.Analysis = &project.Analysis{Commands: [][]string{{"/bin/sh", "-c", "exit 0"}}, TimeoutSeconds: 30}
+	analysis := newTestsPod(t, analyzed)
+	analyzed.Command = []string{"/bin/sh", "-c", `rm -rf "` + analysis.scratch + `" && touch "` + analysis.scratch + `"`}
+	raw, _ := json.Marshal(analyzed)
+	if err := os.WriteFile(analysis.settings, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	analysis.ready(t)
+	want("analysis copy", run(analysis, append(analysis.args(), repositorytests.AnalyzeArgument), &bytes.Buffer{}, 10*time.Second), repositorytests.RunnerFailureAnalysisCopy)
+
+	ok := newTestsPod(t, settings())
+	ok.ready(t)
+	want("result write", run(ok, ok.args(), failingWriter{}, 10*time.Second), repositorytests.RunnerFailureResultWrite)
+
+	// install: usage, an unreadable binary, an existing destination.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	install := func(name string, err error, code string) {
+		t.Helper()
+		if got := failureCode(err); got != code || repositorytests.RunnerFailureCode(repositorytests.InstallRunnerContainer, got) != code {
+			t.Fatalf("%s: code %q, want %q (%v)", name, got, code, err)
+		}
+	}
+	dest := filepath.Join(t.TempDir(), "component")
+	install("install usage", installRunner([]string{"relative"}, self), repositorytests.RunnerFailureUsage)
+	install("install source", installRunner([]string{dest}, filepath.Join(t.TempDir(), "missing")), repositorytests.RunnerFailureInstallSource)
+	if err := installRunner([]string{dest}, self); err != nil {
+		t.Fatal(err)
+	}
+	install("install destination", installRunner([]string{dest}, self), repositorytests.RunnerFailureInstallDestination)
+
+	// Uncoded errors (copy-toolchain refusals, the top-level usage) have none.
+	if failureCode(errors.New("other")) != "" || failureCode(nil) != "" {
+		t.Fatal("uncoded error has a code")
+	}
+	// A wrapped code keeps the first one.
+	if failureCode(runnerFailureWrap(repositorytests.RunnerFailureRunError, runnerFailure(repositorytests.RunnerFailureRunCopy, "x"))) != repositorytests.RunnerFailureRunCopy {
+		t.Fatal("inner code replaced")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+// The termination message file receives only the code, replacing whatever
+// repository code wrote there, never the error text; an uncoded failure
+// leaves it alone, and the runner never creates the file or follows a link.
+func TestTerminationMessageHoldsOnlyTheCode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "termination-log")
+	if err := os.WriteFile(path, []byte("forged by the repository: a much longer message\nverdict=pass"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	writeTerminationCode(path, runnerFailureWrap(repositorytests.RunnerFailureRunError, errors.New("secret-looking text /workspaces/x")))
+	if raw, _ := os.ReadFile(path); string(raw) != repositorytests.RunnerFailureRunError {
+		t.Fatalf("termination message %q", raw)
+	}
+	writeTerminationCode(path, errors.New("uncoded"))
+	if raw, _ := os.ReadFile(path); string(raw) != repositorytests.RunnerFailureRunError {
+		t.Fatalf("uncoded failure wrote %q", raw)
+	}
+	missing := filepath.Join(dir, "missing")
+	writeTerminationCode(missing, runnerFailure(repositorytests.RunnerFailureIsolation, "x"))
+	if _, err := os.Stat(missing); err == nil {
+		t.Fatal("termination message file created")
+	}
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("keep"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	writeTerminationCode(link, runnerFailure(repositorytests.RunnerFailureIsolation, "x"))
+	if raw, _ := os.ReadFile(target); string(raw) != "keep" {
+		t.Fatal("termination message followed a link", string(raw))
 	}
 }

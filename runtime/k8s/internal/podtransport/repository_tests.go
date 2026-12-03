@@ -201,7 +201,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		switch s.Name {
 		case "install-runner":
 			if !waiting && !completed && !(running && o.phase == core.PodPending) {
-				return testsObservation{}, containerFailure(role, statusCondition(s))
+				return testsObservation{}, containerFailure(role, runnerCondition(role, s))
 			}
 		case "transfer":
 			// The kubelet stops the sidecar once the tests end, possibly before
@@ -223,7 +223,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 				o.tests, o.testsState = s.ContainerID, "completed"
 				testsFinished = s.State.Terminated.FinishedAt
 			case !waiting:
-				return testsObservation{}, containerFailure(role, statusCondition(s))
+				return testsObservation{}, containerFailure(role, runnerCondition(role, s))
 			}
 		default:
 			// A manifest service (the only other compiled name): waiting,
@@ -569,7 +569,7 @@ func failedPhaseDetail(pod core.Pod) string {
 		if !ok || twice[role] || s.State.Terminated == nil {
 			continue
 		}
-		if condition := statusCondition(s); condition != conditionUnexpectedState {
+		if condition := runnerCondition(role, s); condition != conditionUnexpectedState {
 			return role + ":" + condition
 		}
 	}
@@ -587,10 +587,38 @@ func statusCondition(s core.ContainerStatus) string {
 	return terminatedCondition(s.State.Terminated)
 }
 
+// runnerCondition is statusCondition for the runner's containers (tests and
+// install-runner): an exit-nonzero termination also names the runner's own
+// failure code, as exit-nonzero:<code>, when the container's termination
+// message is exactly one of that container's enumerated codes
+// (repositorytests.RunnerFailureCode, issue 958). Any other message (free
+// text, a code of the other container, a newline, an oversized or empty
+// one) is dropped and the condition stays exit-nonzero. Repository code can
+// write the message file, so the code only refines the stop log's detail;
+// it never changes the stop, its stage or a verdict.
+func runnerCondition(role string, s core.ContainerStatus) string {
+	condition := statusCondition(s)
+	if condition != conditionExitNonzero || (role != containerTests && role != containerInstallRunner) {
+		return condition
+	}
+	if code := repositorytests.RunnerFailureCode(role, s.State.Terminated.Message); code != "" {
+		return condition + ":" + code
+	}
+	return condition
+}
+
 // containerFailure is an observe-container stop naming the container's role
 // and refused condition.
 func containerFailure(role, condition string) error {
 	return testsError{step: "observe-container", cause: ErrTransport, detail: role + ":" + condition}
+}
+
+// ContainerFailureForTest is the observe-container stop the observation
+// returns for the named container's refused status, for other packages'
+// end-to-end detail tests.
+func ContainerFailureForTest(name string, s core.ContainerStatus) error {
+	role := containerRole(name)
+	return containerFailure(role, runnerCondition(role, s))
 }
 
 // exchangeStep names a failed helper exchange: denied, timed out (its own
@@ -621,13 +649,28 @@ func TestsStep(err error) string {
 func KnownTestsStep(step string) bool { return testsSteps.MatchString(step) }
 
 var (
-	testsDetails     = regexp.MustCompile(`^(install-runner|transfer|tests|service|unknown):(restarted|restarted-oom-killed|restarted-signal|image-mismatch|unexpected-state|exit-nonzero|oom-killed|signal)$`)
+	// testsDetails is every role:condition, plus the runner's own failure
+	// code after exit-nonzero for the tests and install-runner containers,
+	// each only with its own codes.
+	testsDetails = regexp.MustCompile(`^(install-runner|transfer|tests|service|unknown):(restarted|restarted-oom-killed|restarted-signal|image-mismatch|unexpected-state|exit-nonzero|oom-killed|signal)$` +
+		`|^tests:exit-nonzero:(` + codeAlternation(repositorytests.RunnerFailureCodes(containerTests)) + `)$` +
+		`|^install-runner:exit-nonzero:(` + codeAlternation(repositorytests.RunnerFailureCodes(containerInstallRunner)) + `)$`)
 	detailedTestStep = regexp.MustCompile(`(^|-)observe-(container|service|phase)$`)
 )
 
+// codeAlternation is a regular expression alternation of fixed codes.
+func codeAlternation(codes []string) string {
+	quoted := make([]string, len(codes))
+	for i, code := range codes {
+		quoted[i] = regexp.QuoteMeta(code)
+	}
+	return strings.Join(quoted, "|")
+}
+
 // TestsDetail returns the container role and condition of a failed
-// observe-container, observe-service or observe-phase step, for example tests:oom-killed,
-// or "" for any other error. It refines TestsStep and never replaces it.
+// observe-container, observe-service or observe-phase step, for example
+// tests:oom-killed or tests:exit-nonzero:services-not-ready, or "" for any
+// other error. It refines TestsStep and never replaces it.
 func TestsDetail(err error) string {
 	var failed testsError
 	if errors.As(err, &failed) && testsSteps.MatchString(failed.step) && detailedTestStep.MatchString(failed.step) && testsDetails.MatchString(failed.detail) {

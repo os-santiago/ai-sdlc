@@ -506,9 +506,11 @@ nonzero on its own container ID, and for any phase other than `Failed`.
 | `unexpected-state` | Any other refused state: a duplicate or unknown status, a container the runtime could not start (a waiting error such as an image pull, or a termination with reason `StartError` or `ContainerCannotRun`), a container running when it may not, or a terminated state that does not belong to the container, because its container ID differs (for `observe-service`, a clean exit before the tests ended) |
 
 Both values are fixed constants: the pod's container names, reasons and
-messages never reach the log. The detail appears only in the log line. The
-`ai_sdlc_stops_total` metric keeps the stage alone. The flow console still
-shows the stop as `uncertain`, because the verification stop record
+messages never reach the log. The one exception is a termination message
+that is exactly an enumerated runner code (see
+[the runner's own failure](#the-runners-own-failure)). The detail appears
+only in the log line. The `ai_sdlc_stops_total` metric keeps the stage
+alone. The flow console still shows the stop as `uncertain`, because the verification stop record
 (`verification_stops`) carries only the decision, not the stage. A failed
 cleanup after such a stop keeps the detail, for example
 `cleanup-after-tests-observe-phase tests:oom-killed`.
@@ -518,6 +520,55 @@ created: `dependencies-key` (the base tree's dependency key could not be
 computed) and `dependencies-unavailable` (the verifier namespace has no
 sealed, bound cache claim `deps-<key>` for the base revision). Fill and seal
 the cache for that revision; see [the dependency cache](dependency-cache.md).
+
+### The runner's own failure
+
+The runner in the tests container records the test command's exit code as a
+result and exits 0. It exits 1 only when it fails itself, and the
+install-runner init container exits 1 when it cannot copy the runner. The
+runner prints the reason to stderr, which is lost with the pod. It therefore
+also writes one enumerated code, and nothing else, to the container's
+termination message file (`terminationMessagePath: /dev/termination-log`,
+`terminationMessagePolicy: File`, both stated in the pod template; never
+`FallbackToLogsOnError`). The verifier appends that code to an
+`exit-nonzero` condition of the tests or install-runner container, for
+example:
+
+```text
+verification reconciliation stopped safely: tests-observe-container tests:exit-nonzero:services-not-ready
+```
+
+| Container | Code | The runner failed because |
+|---|---|---|
+| both | `usage` | Its arguments are not the compiled ones |
+| `tests` | `settings` | The verification settings are missing, too large or outside the reviewed rules |
+| `tests` | `pod-identity` | The pod UID file is missing or too large |
+| `tests` | `tree-not-ready` | The transfer sidecar's ready marker for this pod and tree did not appear within the ready wait |
+| `tests` | `tree-mismatch` | The imported tree does not match the source and tree digest |
+| `tests` | `services-not-ready` | A `verification.services` sidecar did not accept a loopback connection within its ready wait |
+| `tests` | `isolation` | The runner could not make itself non-dumpable |
+| `tests` | `run-copy` | A copy of the tree for a repeated run could not be written |
+| `tests` | `run-error` | A test run failed in the runner itself (an invalid setup or an unreadable report), not as a test result |
+| `tests` | `analysis-copy` | The tree copy for `verification.analysis` could not be written |
+| `tests` | `analysis-error` | An analysis command failed in the runner itself |
+| `tests` | `result-write` | The result lines could not be written |
+| `install-runner` | `install-source` | The runner binary could not be opened |
+| `install-runner` | `install-destination` | The runner destination could not be created (it exists or the volume is unwritable) |
+| `install-runner` | `install-copy` | Copying the runner failed or exceeded its size bound |
+
+Without a valid code the condition stays `exit-nonzero`, for example when
+the container was killed before writing one, or an older runner image ran.
+
+**Trust model.** Repository code runs with the same uid in the tests
+container and can write the termination message file too. The runner
+replaces the file's content with its code when it fails, but repository code
+can still write the file when the runner fails without writing, or forge a
+code. The verifier accepts the message only when it is exactly one of that
+container's codes: no surrounding space or newline, no other container's
+code, nothing longer. Anything else is dropped, never echoed or truncated.
+The code only refines this log line: it never changes the stop, its stage,
+the `ai_sdlc_stops_total` metric, a refusal or a verdict. A forged code can
+at most mislead the diagnosis of a run that already stopped.
 
 ### Why a refused run failed
 

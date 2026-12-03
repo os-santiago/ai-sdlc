@@ -640,6 +640,12 @@ func TestTestsRunNamesTheRefusedContainerAndCondition(t *testing.T) {
 			s.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: exit, Reason: reason, Message: "free text " + reason, ContainerID: s.ContainerID}}
 		}
 	}
+	message := func(name string, exit int32, text string) func(*core.Pod) {
+		return func(pod *core.Pod) {
+			s := status(pod, name)
+			s.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: exit, Reason: "Error", Message: text, ContainerID: s.ContainerID}}
+		}
+	}
 	cases := []struct {
 		name, state string
 		edit        func(*core.Pod)
@@ -705,6 +711,14 @@ func TestTestsRunNamesTheRefusedContainerAndCondition(t *testing.T) {
 			status(pod, "install-runner").ImageID = "registry.example/mailbox@sha256:" + strings.Repeat("f", 64)
 		}, false, "install-runner:image-mismatch"},
 		{"install-runner failed", "running", terminate("install-runner", 1, "Error"), false, "install-runner:exit-nonzero"},
+		// The runner's own failure code (issue 958), only when the message is
+		// exactly one of the container's codes.
+		{"tests runner code", "running", message("tests", 1, repositorytests.RunnerFailureServicesNotReady), false, "tests:exit-nonzero:services-not-ready"},
+		{"tests runner code with a newline", "running", message("tests", 1, "services-not-ready\n"), false, "tests:exit-nonzero"},
+		{"tests install code", "running", message("tests", 1, repositorytests.RunnerFailureInstallCopy), false, "tests:exit-nonzero"},
+		{"tests runner code on a signal", "running", message("tests", 137, repositorytests.RunnerFailureRunError), false, "tests:signal"},
+		{"install-runner runner code", "running", message("install-runner", 1, repositorytests.RunnerFailureInstallDestination), false, "install-runner:exit-nonzero:install-destination"},
+		{"install-runner tests code", "running", message("install-runner", 1, repositorytests.RunnerFailureTreeNotReady), false, "install-runner:exit-nonzero"},
 		{"install-runner running after the pod started", "running", func(pod *core.Pod) {
 			status(pod, "install-runner").State = core.ContainerState{Running: &core.ContainerStateRunning{}}
 		}, false, "install-runner:unexpected-state"},
@@ -777,6 +791,16 @@ func TestTestsRunNamesTheContainerThatFailedThePod(t *testing.T) {
 			tests(pod).ContainerID, tests(pod).ImageID = "", ""
 			install(pod).State.Terminated.ExitCode = 2
 		}, "install-runner:exit-nonzero"},
+		{"tests runner code", func(pod *core.Pod) {
+			tests(pod).State.Terminated.Message = repositorytests.RunnerFailureTreeNotReady
+		}, "tests:exit-nonzero:tree-not-ready"},
+		{"tests forged code", func(pod *core.Pod) { tests(pod).State.Terminated.Message = "tree-not-ready; rm -rf" }, "tests:exit-nonzero"},
+		{"install-runner runner code", func(pod *core.Pod) {
+			tests(pod).State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "PodInitializing"}}
+			tests(pod).ContainerID, tests(pod).ImageID = "", ""
+			install(pod).State.Terminated.ExitCode = 1
+			install(pod).State.Terminated.Message = repositorytests.RunnerFailureInstallCopy
+		}, "install-runner:exit-nonzero:install-copy"},
 		{"tests reported twice", func(pod *core.Pod) {
 			pod.Status.InitContainerStatuses[1] = *tests(pod)
 		}, ""},
@@ -862,9 +886,62 @@ func TestTestsDetailsAreBounded(t *testing.T) {
 		{testsError{step: "observe-container", cause: ErrTransport}, ""},
 		{testsFailure("observe-container", ErrTransport), ""},
 		{errors.New("tests:oom-killed"), ""},
+		{testsError{step: "observe-phase", cause: ErrTransport, detail: "tests:exit-nonzero:services-not-ready"}, "tests:exit-nonzero:services-not-ready"},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "install-runner:exit-nonzero:install-copy"}, "install-runner:exit-nonzero:install-copy"},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:exit-nonzero:install-copy"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "install-runner:exit-nonzero:run-error"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "service:exit-nonzero:run-error"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:signal:run-error"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:exit-nonzero:"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:exit-nonzero:other"}, ""},
 	} {
 		if got := TestsDetail(tc.err); got != tc.want {
 			t.Fatal("detail", tc.err, got, "want", tc.want)
+		}
+	}
+}
+
+// The runner's termination message (issue 958) refines exit-nonzero only
+// when it is exactly one of the container's enumerated codes; repository
+// code can write that file, so anything else is dropped, never echoed.
+func TestRunnerConditionAcceptsOnlyEnumeratedCodes(t *testing.T) {
+	id := "containerd://" + strings.Repeat("c", 64)
+	terminated := func(exit int32, message string) core.ContainerStatus {
+		return core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: exit, Reason: "Error", Message: message, ContainerID: id}}}
+	}
+	for _, role := range []string{containerTests, containerInstallRunner} {
+		codes := repositorytests.RunnerFailureCodes(role)
+		if len(codes) == 0 {
+			t.Fatal("no codes", role)
+		}
+		for _, code := range codes {
+			want := conditionExitNonzero + ":" + code
+			if got := runnerCondition(role, terminated(1, code)); got != want || !KnownTestsDetail(role+":"+got) {
+				t.Fatal("valid code", role, code, got)
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		role   string
+		status core.ContainerStatus
+		want   string
+	}{
+		"empty":                         {containerTests, terminated(1, ""), conditionExitNonzero},
+		"off-enum":                      {containerTests, terminated(1, "kubeconfig leaked"), conditionExitNonzero},
+		"other role's code":             {containerTests, terminated(1, repositorytests.RunnerFailureInstallSource), conditionExitNonzero},
+		"trailing newline":              {containerTests, terminated(1, repositorytests.RunnerFailureRunError+"\n"), conditionExitNonzero},
+		"multi-line":                    {containerTests, terminated(1, repositorytests.RunnerFailureRunError+"\n"+repositorytests.RunnerFailureRunCopy), conditionExitNonzero},
+		"leading space":                 {containerTests, terminated(1, " "+repositorytests.RunnerFailureRunError), conditionExitNonzero},
+		"upper case":                    {containerTests, terminated(1, strings.ToUpper(repositorytests.RunnerFailureRunError)), conditionExitNonzero},
+		"oversized":                     {containerTests, terminated(1, repositorytests.RunnerFailureRunError+strings.Repeat("x", 4096)), conditionExitNonzero},
+		"prefix of a code":              {containerTests, terminated(1, "tree"), conditionExitNonzero},
+		"signal keeps signal":           {containerTests, terminated(143, repositorytests.RunnerFailureRunError), conditionSignal},
+		"other container's termination": {containerTests, core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1, Message: repositorytests.RunnerFailureRunError, ContainerID: "containerd://" + strings.Repeat("d", 64)}}}, conditionUnexpectedState},
+		"transfer never refined":        {containerTransfer, terminated(1, repositorytests.RunnerFailureRunError), conditionExitNonzero},
+		"service never refined":         {containerService, terminated(1, repositorytests.RunnerFailureRunError), conditionExitNonzero},
+	} {
+		if got := runnerCondition(tc.role, tc.status); got != tc.want {
+			t.Fatal(name, got, "want", tc.want)
 		}
 	}
 }

@@ -169,7 +169,7 @@ func TestRunsShareSettingsAndTheCandidateRepeats(t *testing.T) {
 // Digests of the pods rendered on main before analysis existed: a manifest
 // without analysis must render every run byte for byte as before, except
 // the diagnose argument the baseline and candidate runners now get (never
-// the cross run's).
+// the cross run's) and the stated termination message defaults.
 func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 	want := map[string]string{
 		RunBaseline:  "7edc86efb09dcb3d7e892a609f8fe0c17e8c1a85e101ede22b87177f2c1452dd",
@@ -201,6 +201,15 @@ func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 			quota["ephemeral-storage"] = "1408Mi"
 		}
 		container := spec["containers"].([]any)[0].(map[string]any)
+		// The explicit termination message settings (issue 958) are the API
+		// server defaults; removing them reproduces main.
+		for _, c := range []map[string]any{spec["initContainers"].([]any)[0].(map[string]any), container} {
+			if c["terminationMessagePath"] != TerminationMessagePath || c["terminationMessagePolicy"] != "File" {
+				t.Fatal(run, "termination message settings", c["name"])
+			}
+			delete(c, "terminationMessagePath")
+			delete(c, "terminationMessagePolicy")
+		}
 		command := container["command"].([]any)
 		if diagnoses := len(command) == 8 && command[7] == DiagnoseArgument; diagnoses != Diagnoses(run) || diagnoses == (run == RunCross) {
 			t.Fatal(run, "diagnose argument", command)
@@ -376,6 +385,36 @@ func TestSummarizeArgumentOnlyOnTheCandidate(t *testing.T) {
 		}
 		if len(after) != len(before)+1 || after[len(after)-1] != SummarizeArgument || after[len(after)-2] != DiagnoseArgument {
 			t.Fatal(run, "summarize argument", after)
+		}
+	}
+}
+
+// The runner's containers state the termination message file and the File
+// policy its failure code goes to (issue 958); no container falls back to
+// its logs, which would copy repository output into the pod status.
+func TestRunnerContainersUseTheTerminationMessageFile(t *testing.T) {
+	for _, run := range RunNames() {
+		p := testPod()
+		p.Run = run
+		p.Verification.Services = []project.Service{postgres()}
+		w, err := CompilePod(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := w.Pod["spec"].(map[string]any)
+		stated := map[string]bool{}
+		for _, c := range append(append([]any{}, spec["initContainers"].([]any)...), spec["containers"].([]any)...) {
+			container := c.(map[string]any)
+			name, _ := container["name"].(string)
+			if container["terminationMessagePolicy"] == "FallbackToLogsOnError" {
+				t.Fatal(run, "falls back to logs", name)
+			}
+			if container["terminationMessagePath"] == TerminationMessagePath && container["terminationMessagePolicy"] == "File" {
+				stated[name] = true
+			}
+		}
+		if !stated[TestsContainer] || !stated[InstallRunnerContainer] || len(stated) != 2 {
+			t.Fatal(run, "termination message settings", stated)
 		}
 	}
 }
