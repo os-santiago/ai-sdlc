@@ -52,13 +52,15 @@ const SummarizeArgument = "summarize"
 func Summarizes(run string) bool { return run == RunCandidate }
 
 // LocateArgument is the runner's optional last argument (after summarize)
-// for a run whose failure should carry CompileErrors.
+// for a run that should carry CompileErrors (when it fails) and Classes
+// (when it has a report).
 const LocateArgument = "locate"
 
-// Locates reports whether a run carries CompileErrors: only the cross run,
-// whose compile failure the compile-failure rule of Decide reads. It is
-// evidence, so every installation passes the argument.
-func Locates(run string) bool { return run == RunCross }
+// Locates reports whether a run carries CompileErrors and Classes: the cross
+// run, whose compile failure the compile-failure rule of Decide reads, and
+// the candidate run, whose test classes it maps to the compiler's files. It
+// is evidence, so every installation passes the argument.
+func Locates(run string) bool { return run == RunCross || run == RunCandidate }
 
 var (
 	// Compiler error lines: Maven's javac/kotlinc/scalac form, Go's, and
@@ -67,12 +69,24 @@ var (
 	mavenCompile = regexp.MustCompile(`^\[ERROR\] (\S+\.(?:java|kt|scala|groovy)):\[([0-9]{1,8})(?:,([0-9]{1,6}))?\](.*)$`)
 	goCompile    = regexp.MustCompile(`^(\S+\.go):([0-9]{1,8}):([0-9]{1,6}): (.*)$`)
 	tsCompile    = regexp.MustCompile(`^(\S+\.tsx?)\(([0-9]{1,8}),([0-9]{1,6})\): error (TS[0-9]+.*)$`)
-	// unattributed are compiler error lines the patterns above cannot
-	// attribute to a file: the same forms with white space in the path,
-	// javac's own form (Gradle) and kotlinc's "e:" lines. With locate they
-	// make CompileErrors incomplete, so an error the collector cannot name
-	// never passes for one it has named.
-	unattributed = regexp.MustCompile(`^(?:\[ERROR\] .+\.(?:java|kt|scala|groovy):\[[0-9]|.+\.(?:java|kt|scala|groovy):[0-9]+: error|e: |.+\.go:[0-9]+:[0-9]+: |.+\.tsx?\([0-9]+,[0-9]+\): error )`)
+	// With locate, a line the patterns above do not name a file from makes
+	// CompileErrors incomplete when it looks like a compiler diagnostic: an
+	// error marker ("[ERROR]", the word "error", kotlinc's "e: ") together
+	// with a source file reference followed by a position (".java:12",
+	// ".kt: (12, 5)", ".ts(1,2)", ".scala:[3"). That covers the known forms
+	// the patterns miss (white space in the path, javac's and kotlinc's own
+	// forms, Maven's kotlin and zinc forms, ts-jest's "file:l:c - error TS")
+	// and any similar one, so an error the collector cannot name never passes
+	// for one it has named. A test output line that looks the same also
+	// makes the list incomplete: the rule then refuses, the safe side.
+	errorMarker = regexp.MustCompile(`\[ERROR\]|(?i:\berror\b)|^e: `)
+	sourceRef   = regexp.MustCompile(`\.(?:java|kts?|scala|groovy|go|[cm]?[jt]sx?)(?::\s?\(|:\[|:|\()\s*[0-9]`)
+	// goNearMiss is Go's form, which has no error marker, with white space
+	// in the path.
+	goNearMiss = regexp.MustCompile(`^.+\.go:[0-9]+:[0-9]+: `)
+	// compilerCap is a compiler saying it stopped listing errors (Go's
+	// "too many errors", javac's "only showing the first N errors").
+	compilerCap = regexp.MustCompile(`too many errors|only showing the first`)
 )
 
 // missingDependency is Maven's offline resolution failure for an artifact
@@ -167,8 +181,13 @@ func (f *failureCollector) line(text string, cut bool) {
 			break
 		}
 	}
+	if f.locate && (compilerCap.MatchString(text) || strings.LastIndex(text, "[ERROR]") > 0) {
+		// A cap hides errors; an "[ERROR]" glued after other output can be
+		// a real error line the patterns, anchored at the line start, miss.
+		f.filesTruncated = true
+	}
 	if m == nil {
-		if f.locate && unattributed.MatchString(text) {
+		if f.locate && (errorMarker.MatchString(text) && sourceRef.MatchString(text) || goNearMiss.MatchString(text)) {
 			f.filesTruncated = true
 		}
 		return

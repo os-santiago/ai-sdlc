@@ -32,8 +32,9 @@ func compileErrors(files ...string) *CompileErrors {
 var (
 	existing, count = id("a"), id("c")
 	javaBaseline    = Run{ExitCode: 0, Tests: map[string]string{existing: Pass}}
-	javaCandidate   = Run{ExitCode: 0, Tests: map[string]string{existing: Pass, count: Pass}}
-	newCodeChanges  = []Change{{Path: heroService}, {Path: heroTest, Added: true}}
+	javaCandidate   = Run{ExitCode: 0, Tests: map[string]string{existing: Pass, count: Pass},
+		Classes: map[string]string{existing: ClassKey("org.acme.ExistingTest"), count: ClassKey("org.acme.HeroServiceTest")}}
+	newCodeChanges = []Change{{Path: heroService}, {Path: heroTest, Added: true}}
 )
 
 func decideJava(cross Run, candidate Run, changes []Change) Decision {
@@ -97,7 +98,8 @@ func TestCompileFailuresOutsideTheCandidatesTestFilesAreRefused(t *testing.T) {
 // and the other gates keep their order.
 func TestMixedExplicitAndCompileFailures(t *testing.T) {
 	explicit := id("d")
-	candidate := Run{ExitCode: 0, Tests: map[string]string{existing: Pass, count: Pass, explicit: Pass}}
+	candidate := Run{ExitCode: 0, Tests: map[string]string{existing: Pass, count: Pass, explicit: Pass},
+		Classes: map[string]string{existing: ClassKey("org.acme.ExistingTest"), count: ClassKey("org.acme.HeroServiceTest"), explicit: ClassKey("org.acme.VillainTest")}}
 	cross := Run{ExitCode: 1, Tests: map[string]string{explicit: Fail}, CompileErrors: compileErrors(heroTest)}
 	changes := []Change{{Path: heroService}, {Path: heroTest, Added: true}, {Path: otherTest}}
 	d := decideJava(cross, candidate, changes)
@@ -203,18 +205,35 @@ func TestParseRunValidatesCompileErrors(t *testing.T) {
 	}
 }
 
-// A cross result at MaxTests with the largest compile error list fits.
-func TestWorstCaseCrossResultFitsTheBound(t *testing.T) {
-	r := Run{ExitCode: 255, Tests: map[string]string{}, CompileErrors: &CompileErrors{Files: []string{}, Truncated: true}}
+// A result at MaxTests with every optional field at its bound (classes,
+// the largest compile error list, a full diagnostic, failure summary and
+// analysis codes) still fits.
+func TestWorstCaseLocatedResultFitsTheBound(t *testing.T) {
+	r := Run{ExitCode: 255, Tests: map[string]string{}, Classes: map[string]string{}, Analysis: make([]int, project.MaxAnalysisCommands),
+		CompileErrors: &CompileErrors{Files: []string{}, Truncated: true}}
 	for i := 0; i < MaxTests; i++ {
-		r.Tests[fmt.Sprintf("%064x", i)] = Pass
+		test := fmt.Sprintf("%064x", i)
+		r.Tests[test], r.Classes[test] = Pass, fmt.Sprintf("%016x", i)
 	}
 	for i := 0; i < MaxCompileErrorFiles; i++ {
 		r.CompileErrors.Files = append(r.CompileErrors.Files, fmt.Sprintf("%02d%s", i, strings.Repeat("y", MaxFailureName-2)))
 	}
+	var d strings.Builder
+	for d.Len()+maxDiagnosticLine+1 <= MaxDiagnosticBytes {
+		d.WriteString(strings.Repeat(`"\`, maxDiagnosticLine/2) + "\n")
+	}
+	d.WriteString(strings.Repeat(`"`, MaxDiagnosticBytes-d.Len()))
+	r.Diagnostic = d.String()
+	r.Failure = &FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{}, MissingDependencies: true, Truncated: true}
+	for i := 0; i < MaxFailingTests; i++ {
+		r.Failure.FailingTests = append(r.Failure.FailingTests, fmt.Sprintf("%d%s", i, strings.Repeat("x", MaxFailureName-1)))
+	}
+	for i := 0; i < MaxCompilerErrors; i++ {
+		r.Failure.CompilerErrors = append(r.Failure.CompilerErrors, SourceLocation{Path: fmt.Sprintf("%d%s", i, strings.Repeat("y", MaxFailureName-1)), Line: 1, Column: 1})
+	}
 	raw := r.Encode()
 	if len(raw) > MaxResultBytes {
-		t.Fatalf("worst-case cross line is %d bytes, bound %d", len(raw), MaxResultBytes)
+		t.Fatalf("worst-case line is %d bytes, bound %d", len(raw), MaxResultBytes)
 	}
 	if _, err := ParseRun(raw); err != nil {
 		t.Fatal(err)
@@ -312,5 +331,147 @@ func TestRunnerLocatesOnlyWhenAsked(t *testing.T) {
 	r.Verification.Command = []string{"/bin/sh", "-c", `echo "[ERROR] $PWD/src/test/java/A.java:[12,5] x"; exit 0`}
 	if got, err := r.Run(context.Background()); err != nil || got.CompileErrors != nil {
 		t.Fatalf("a passing run carries compile errors: %+v %v", got, err)
+	}
+}
+
+// The compile-failure rule counts a new test only when its class maps to one
+// of the compiler's files (audit M1): a new test in a module the build never
+// reached, next to a broken file, does not count.
+func TestCompileFailureCountsOnlyTestsOfTheFailingFiles(t *testing.T) {
+	helper := "src/test/java/org/acme/Helper.java"
+	villain := id("e")
+	candidate := Run{ExitCode: 0, Tests: map[string]string{existing: Pass, villain: Pass},
+		Classes: map[string]string{existing: ClassKey("org.acme.ExistingTest"), villain: ClassKey("org.acme.VillainTest")}}
+	changes := []Change{{Path: heroService}, {Path: helper, Added: true}, {Path: otherTest, Added: true}}
+	if d := decideJava(Run{ExitCode: 1, CompileErrors: compileErrors(helper)}, candidate, changes); d.Passed || d.Reason != "no-failing-test" || d.Summary.CompileFailToPass != 0 {
+		t.Fatalf("an unrelated new test counted: %+v", d)
+	}
+	// With both files failing, only the test of the failing class counts.
+	both := Run{ExitCode: 0, Tests: map[string]string{existing: Pass, villain: Pass, count: Pass},
+		Classes: map[string]string{existing: ClassKey("org.acme.ExistingTest"), villain: ClassKey("org.acme.VillainTest"), count: ClassKey("org.acme.HeroServiceTest")}}
+	changes = append(changes, Change{Path: heroTest, Added: true})
+	if d := decideJava(Run{ExitCode: 1, CompileErrors: compileErrors(heroTest, helper)}, both, changes); !d.Passed || d.Summary.CompileFailToPass != 1 {
+		t.Fatalf("only the failing class should count: %+v", d)
+	}
+	// A nested class maps to its outer class's file, in any module.
+	nested := Run{ExitCode: 0, Tests: map[string]string{count: Pass}, Classes: map[string]string{count: ClassKey("org.acme.HeroServiceTest$Count")}}
+	moduleTest := "rest-heroes/src/test/java/org/acme/HeroServiceTest.java"
+	modules := javaVerification()
+	modules.TestGlobs = []string{"**/src/test/java/**"}
+	if d := Decide(modules, Evidence{Baseline: Run{}, Cross: Run{ExitCode: 1, CompileErrors: compileErrors(moduleTest)}, Candidate: []Run{nested},
+		Changes: []Change{{Path: "rest-heroes/src/main/java/org/acme/HeroService.java"}, {Path: moduleTest, Added: true}}}); !d.Passed || d.Summary.CompileFailToPass != 1 {
+		t.Fatalf("nested class: %+v", d)
+	}
+	// Same file name, other package: no mapping.
+	otherPackage := Run{ExitCode: 0, Tests: map[string]string{count: Pass}, Classes: map[string]string{count: ClassKey("org.other.HeroServiceTest")}}
+	if d := decideJava(Run{ExitCode: 1, CompileErrors: compileErrors(heroTest)}, otherPackage, newCodeChanges); d.Passed {
+		t.Fatalf("other package counted: %+v", d)
+	}
+	// A candidate without classes (an older runner) maps nothing.
+	noClasses := Run{ExitCode: 0, Tests: map[string]string{existing: Pass, count: Pass}}
+	if d := decideJava(Run{ExitCode: 1, CompileErrors: compileErrors(heroTest)}, noClasses, newCodeChanges); d.Passed || d.Reason != "no-failing-test" {
+		t.Fatalf("no classes: %+v", d)
+	}
+	// Repetitions that disagree on classes are uncertain.
+	other := Run{ExitCode: 0, Tests: javaCandidate.Tests, Classes: map[string]string{existing: ClassKey("org.acme.ExistingTest"), count: ClassKey("org.acme.Other")}}
+	v := javaVerification()
+	v.Repeat = 2
+	if d := Decide(v, Evidence{Baseline: javaBaseline, Cross: Run{ExitCode: 1, CompileErrors: compileErrors(heroTest)}, Candidate: []Run{javaCandidate, other}, Changes: newCodeChanges}); d.Passed || d.Reason != "uncertain" {
+		t.Fatalf("disagreeing classes: %+v", d)
+	}
+}
+
+func TestClassKeysMapClassnamesToFiles(t *testing.T) {
+	keys := map[string]bool{}
+	fileClassKeys("m/src/test/java/a/b/CTest.java", keys)
+	for _, class := range []string{"a.b.CTest", "a.b.CTest$Inner", "b.CTest", "CTest"} {
+		if !keys[ClassKey(class)] {
+			t.Fatal("not mapped", class)
+		}
+	}
+	for _, class := range []string{"a.b.DTest", "x.b.CTest", "a.b", ""} {
+		if keys[ClassKey(class)] {
+			t.Fatal("mapped", class)
+		}
+	}
+	if ClassKey("") != "" || len(ClassKey("a.B")) != 16 {
+		t.Fatal("key shape")
+	}
+}
+
+func TestParseRunValidatesClasses(t *testing.T) {
+	ok := `{"exitCode":0,"tests":{"` + id("a") + `":"pass"},"classes":{"` + id("a") + `":"0123456789abcdef"}}`
+	if _, err := ParseRun([]byte(ok)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`{"exitCode":0,"tests":{"` + id("a") + `":"pass"},"classes":{"` + id("b") + `":"0123456789abcdef"}}`,
+		`{"exitCode":0,"tests":{"` + id("a") + `":"pass"},"classes":{"` + id("a") + `":"0123456789ABCDEF"}}`,
+		`{"exitCode":0,"tests":{"` + id("a") + `":"pass"},"classes":{"` + id("a") + `":"org.acme.T"}}`,
+		`{"exitCode":0,"classes":{"` + id("a") + `":"0123456789abcdef"}}`,
+	} {
+		if _, err := ParseRun([]byte(bad)); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
+
+// The runner records each case's class key only when asked to locate.
+func TestRunnerRecordsClassesOnlyWhenLocating(t *testing.T) {
+	report := `<testsuite name="s"><testcase classname="org.acme.HeroServiceTest" name="count"/><testcase classname="org.acme.HeroServiceTest$Inner" name="x"/><testcase name="bare"/></testsuite>`
+	r, _ := runner(t, []string{"/bin/sh", "-c", `mkdir -p target && printf '%s' '` + report + `' > target/report.xml`}, "target/report.xml")
+	plain, err := r.Run(context.Background())
+	if err != nil || plain.Classes != nil || len(plain.Tests) != 3 {
+		t.Fatalf("a run without Locate changed: %s %v", plain.Encode(), err)
+	}
+	r.Locate = true
+	got, err := r.Run(context.Background())
+	if err != nil || len(got.Classes) != 2 || !reflect.DeepEqual(got.Tests, plain.Tests) || strings.Contains(string(got.Encode()), "HeroService") {
+		t.Fatalf("located run: %s %v", got.Encode(), err)
+	}
+	for _, class := range got.Classes {
+		if class != ClassKey("org.acme.HeroServiceTest") {
+			t.Fatal("class key", class)
+		}
+	}
+	if parsed, err := ParseRun(got.Encode()); err != nil || !reflect.DeepEqual(parsed.Classes, got.Classes) {
+		t.Fatal("the runner's line must parse", err)
+	}
+}
+
+// Compiler forms the patterns cannot attribute make the list incomplete
+// (audit M2), as do compiler caps and an "[ERROR]" glued after output.
+func TestUnrecognizedCompilerFormsMakeTheListIncomplete(t *testing.T) {
+	for name, line := range map[string]string{
+		"go cap":              "pkg/a.go:9:1: too many errors",
+		"javac cap":           "only showing the first 100 errors, of 150 total; use -Xmaxerrs if you would like to see more",
+		"maven kotlin url":    "[ERROR] file:///w/src/test/kotlin/A.kt:12:5 Unresolved reference: count",
+		"maven kotlin paren":  "[ERROR] /w/src/test/kotlin/A.kt: (12, 5): Unresolved reference: count",
+		"zinc scala":          "[ERROR] /w/src/test/scala/A.scala:12:5: value count is not a member",
+		"ts-jest":             "src/a.test.ts:1:2 - error TS2339: Property 'count' does not exist",
+		"glued error":         "Downloading 12%[ERROR] /w/src/main/java/Main.java:[1,1] cannot find symbol",
+		"glued after a match": "[ERROR] /w/src/test/java/A.java:[1,1] x[ERROR] /w/src/main/java/Main.java:[2,2] y",
+		"gradle javac":        "/w/src/main/java/Main.java:12: error: cannot find symbol",
+		"kotlinc":             "e: /w/src/main/kotlin/Main.kt:12:5 Unresolved reference",
+	} {
+		c := locate("/w", "[ERROR] /w/src/test/java/A.java:[3,5] cannot find symbol", line)
+		if c == nil || !c.Truncated {
+			t.Fatalf("%s: %+v", name, c)
+		}
+	}
+	// Maven's continuation and summary lines keep the list complete.
+	c := locate("/w",
+		"[ERROR] COMPILATION ERROR : ",
+		"[ERROR] /w/src/test/java/A.java:[25,30] cannot find symbol",
+		"  symbol:   method count()",
+		"  location: variable heroService of type org.acme.HeroService",
+		"[INFO] 1 error",
+		"[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.13.0:testCompile (default-testCompile) on project rest-heroes: Compilation failure",
+		"[ERROR] /w/src/test/java/A.java:[25,30] cannot find symbol",
+		"[ERROR]   symbol:   method count()",
+		"[ERROR]   location: variable heroService of type org.acme.HeroService",
+		"[ERROR] -> [Help 1]")
+	if !reflect.DeepEqual(c, &CompileErrors{Files: []string{"src/test/java/A.java"}}) {
+		t.Fatalf("maven output: %+v", c)
 	}
 }

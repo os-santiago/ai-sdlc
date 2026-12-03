@@ -60,8 +60,9 @@ type Runner struct {
 	// Summarize gives a failed run a FailureSummary (Run.Failure). Set only
 	// for the candidate run of installations that enable it (Summarizes).
 	Summarize bool
-	// Locate gives a failed run CompileErrors (Run.CompileErrors). Set only
-	// for the cross run (Locates).
+	// Locate gives a failed run CompileErrors (Run.CompileErrors) and every
+	// run with a report Classes (Run.Classes). Set only for the cross and
+	// candidate runs (Locates).
 	Locate bool
 }
 
@@ -114,11 +115,18 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 		if code != 0 && r.Summarize {
 			failing = failure.failingCase
 		}
-		tests, err := readReport(r.Workspace, v.Result.JUnitPath, failing)
+		var classes map[string]string
+		if r.Locate {
+			classes = map[string]string{}
+		}
+		tests, err := readReportClasses(r.Workspace, v.Result.JUnitPath, failing, classes)
 		if err != nil {
 			return Run{}, err
 		}
 		result.Tests = tests
+		if len(classes) > 0 {
+			result.Classes = classes
+		}
 	}
 	if code != 0 && failure != nil {
 		output.flush()
@@ -267,6 +275,12 @@ func noSymlinks(root, rel string) error {
 // enforces again on the bytes it reads. A missing report yields no tests.
 // Each refusal carries its enumerated reason (report-*).
 func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
+	return readReportClasses(workspace, rel, failing, nil)
+}
+
+// readReportClasses is readReport that also records each case's ClassKey in
+// classes, when set (see Run.Classes).
+func readReportClasses(workspace, rel string, failing func(classname, name string), classes map[string]string) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
 		return nil, refuse(RunnerFailureReportPath)
 	}
@@ -308,7 +322,7 @@ func readReport(workspace, rel string, failing func(classname, name string)) (ma
 	case info.Size() > MaxReportStreamBytes:
 		return nil, refuse(RunnerFailureReportTooLarge)
 	}
-	return parseJUnit(f, failing)
+	return parseJUnitClasses(f, failing, classes)
 }
 
 // illegalPlaceholder replaces a character XML 1.0 does not allow.
@@ -652,12 +666,19 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // order. Parsing stops tracking names at the first bound, so a placeholder
 // name after it does not change the reason.
 func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
+	return parseJUnitClasses(r, failing, nil)
+}
+
+// parseJUnitClasses is parseJUnit that also records, when classes is set,
+// each case's ClassKey by its identity. It is filled only from cases that
+// passed every bound, and is meaningful only when the parse succeeds.
+func parseJUnitClasses(r io.Reader, failing func(classname, name string), classes map[string]string) (map[string]string, error) {
 	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
 	clean := &neutralizingReader{src: limited, chunk: neutralizeChunk}
 	decoder := xml.NewDecoder(clean)
 	decoder.Strict = true
 	decoder.Entity = map[string]string{}
-	stream := junitStream{failing: failing, out: map[string]string{}}
+	stream := junitStream{failing: failing, out: map[string]string{}, classes: classes}
 	syntaxErr := stream.decode(decoder)
 	// The rest is read, not parsed, as before: it still counts toward the
 	// byte bound and its replacements toward the name rule.
@@ -689,7 +710,8 @@ type junitFrame struct {
 type junitStream struct {
 	failing         func(classname, name string)
 	out             map[string]string
-	frames          []junitFrame // open suites, then at most one case
+	classes         map[string]string // ClassKey by identity, when set
+	frames          []junitFrame      // open suites, then at most one case
 	cases           int
 	placeholderName bool  // a name contains illegalPlaceholder
 	refusal         error // the first bound exceeded
@@ -820,6 +842,12 @@ func (s *junitStream) end() {
 	key := hex.EncodeToString(sum[:])
 	if previous, ok := s.out[key]; !ok || statusRank[status] > statusRank[previous] {
 		s.out[key] = status
+	}
+	// The class is part of the identity, so duplicates share one key.
+	if s.classes != nil {
+		if class := ClassKey(c.classname); class != "" {
+			s.classes[key] = class
+		}
 	}
 }
 

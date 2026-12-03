@@ -10,10 +10,13 @@
 package repositorytests
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
@@ -32,8 +35,9 @@ const RulesVersion = "decide/v2"
 
 // Bounds of one runner result line.
 const (
-	// 512 tests encode to about 38 KiB (64-hex id plus status per test).
-	MaxResultBytes = 48 * 1024
+	// 512 tests encode to about 38 KiB (64-hex id plus status per test),
+	// and their Classes to about 43 KiB more (64-hex id plus 16-hex key).
+	MaxResultBytes = 96 * 1024
 	MaxTests       = 512
 )
 
@@ -73,6 +77,46 @@ type Run struct {
 	// LocateArgument (the cross run) whose output named a compiler error.
 	// Unlike Failure it is evidence: see CompileErrors.
 	CompileErrors *CompileErrors `json:"compileErrors,omitempty"`
+	// Classes is set only on a run of a runner given LocateArgument whose
+	// report has a case with a class: each such case's ClassKey by its test
+	// identity. The compile-failure rule reads the candidate's.
+	Classes map[string]string `json:"classes,omitempty"`
+}
+
+// classKey is a 16-hex digest of a slash-separated class path. Names are
+// repository data, so only their digest leaves the runner.
+func classKey(slashPath string) string {
+	sum := sha256.Sum256([]byte("ai-sdlc.class/v1\x00" + slashPath))
+	return hex.EncodeToString(sum[:8])
+}
+
+var classKeyPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
+
+// ClassKey maps a JUnit classname to the key of the source file a class per
+// file language (Java, Kotlin, Scala, Groovy) keeps it in: the outer class
+// (before the first '$') with '.' read as '/', so "a.b.CTest$Inner" has the
+// key of "a/b/CTest". It is "" for an empty class.
+func ClassKey(classname string) string {
+	outer, _, _ := strings.Cut(classname, "$")
+	if outer == "" {
+		return ""
+	}
+	return classKey(strings.ReplaceAll(outer, ".", "/"))
+}
+
+// fileClassKeys returns the keys a test class in the source file path may
+// have: every trailing part of the path without its extension, so
+// "m/src/test/java/a/b/CTest.java" yields the keys of "CTest", "b/CTest",
+// "a/b/CTest", "java/a/b/CTest" and so on. The class's package then picks
+// the right one, whatever the module and source root.
+func fileClassKeys(file string, keys map[string]bool) {
+	if dot := strings.LastIndexByte(file, '.'); dot > strings.LastIndexByte(file, '/') {
+		file = file[:dot]
+	}
+	parts := strings.Split(file, "/")
+	for i := range parts {
+		keys[classKey(strings.Join(parts[i:], "/"))] = true
+	}
 }
 
 // MaxCompileErrorFiles bounds the files a CompileErrors lists. With MaxTests
@@ -132,6 +176,14 @@ func ParseRun(raw []byte) (Run, error) {
 	}
 	if r.CompileErrors != nil && (r.ExitCode == 0 || !validCompileErrors(*r.CompileErrors)) {
 		return Run{}, ErrResult
+	}
+	if len(r.Classes) > MaxTests {
+		return Run{}, ErrResult
+	}
+	for id, class := range r.Classes {
+		if _, ok := r.Tests[id]; !ok || !classKeyPattern.MatchString(class) {
+			return Run{}, ErrResult
+		}
 	}
 	for _, code := range r.Analysis {
 		if code < 0 || code > 255 {
@@ -233,7 +285,13 @@ type Summary struct {
 //     that could not run (125);
 //   - its CompileErrors is complete and names at least one file, and every
 //     file it names is a test file the candidate adds or modifies;
-//   - the test is new: it is in neither the baseline nor the cross report.
+//   - the test is new: it is in neither the baseline nor the cross report;
+//   - the test's class maps to one of those files: its ClassKey, recorded by
+//     the candidate run, is a key of one of the files (fileClassKeys). So a
+//     new test in a module the build never reached, next to the failing
+//     file, does not count. Languages without one class per file named
+//     after it (Go, TypeScript, a Kotlin file named otherwise) never map,
+//     and are refused as before.
 //
 // Those tests are counted in FailToPass and CompileFailToPass, and the
 // compiler's files are listed in the summary for the reviewer.
@@ -317,7 +375,7 @@ func Decide(v project.Verification, e Evidence) Decision {
 	}
 	first := e.Candidate[0]
 	for _, run := range e.Candidate[1:] {
-		if run.ExitCode != first.ExitCode || !sameTests(run.Tests, first.Tests) {
+		if run.ExitCode != first.ExitCode || !sameTests(run.Tests, first.Tests) || !sameTests(run.Classes, first.Classes) {
 			return result(false, "uncertain")
 		}
 	}
@@ -326,6 +384,10 @@ func Decide(v project.Verification, e Evidence) Decision {
 	}
 	if report {
 		compiled := compileFailure(e.Cross, tests)
+		compiledClasses := map[string]bool{}
+		for _, file := range compiled {
+			fileClassKeys(file, compiledClasses)
+		}
 		if len(first.Tests) == 0 || (len(e.Cross.Tests) == 0 && compiled == nil) {
 			// Without a cross report (for example the base code failed to
 			// compile with the new tests) only the compile-failure rule can
@@ -347,7 +409,7 @@ func Decide(v project.Verification, e Evidence) Decision {
 			case status != Pass:
 			case cross == Fail:
 				s.FailToPass++
-			case !inCross && !inBaseline && compiled != nil:
+			case !inCross && !inBaseline && compiled != nil && compiledClasses[first.Classes[id]]:
 				s.FailToPass++
 				s.CompileFailToPass++
 			}

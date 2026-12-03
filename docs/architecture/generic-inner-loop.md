@@ -101,14 +101,51 @@ test still counts as failing to pass when all of these hold:
 |---|---|
 | The test passes on the candidate and is in neither the baseline nor the cross report | Only new tests count; an existing test missing only because its module did not compile is collateral, not evidence |
 | The cross run exited non-zero, not 124 (timeout) or 125 (command could not run) | An infrastructure failure is not a compile failure |
-| The cross runner's compile error list is complete and names at least one file | An error the runner cannot attribute (outside the workspace, white space or a credential-shaped part in the path, an unrecognized compiler form, more than 16 files, a dependency missing from the offline cache) could lie anywhere |
+| The cross runner's compile error list is complete and names at least one file | An error the runner cannot attribute could lie anywhere (see below) |
 | Every file in that list is a test file the candidate adds or modifies | An error in a non-test file means the base code is broken on its own; one in an untouched test file means something other than the new tests failed |
+| The test's class maps to one of those files | A new test in a module the build never reached (Maven stops at the first failing module) is missing for another reason |
 
-The cross pod's runner gets a new last argument, `locate`, in every
-installation: a failed cross run's result line then carries `compileErrors`,
-the sorted, unique repository files the compiler named (Maven's
-javac/kotlinc/scalac form, Go's and TypeScript's; at most 16, secret-shaped
-paths refused). Those tests are counted in `failToPass` and in
+*Class mapping.* With `locate`, the candidate runner also records, per test
+identity, a 16-hex key of the test's class: the outer class (before `$`) with
+`.` read as `/`, so `org.acme.HeroServiceTest$Count` keys `org/acme/HeroServiceTest`.
+A compiler file maps when the key of any trailing part of its path without
+the extension matches, so
+`rest-heroes/src/test/java/org/acme/HeroServiceTest.java` maps that class
+from any module or source root. This fits languages with one class per file
+named after it (Java, Kotlin, Scala, Groovy). Go, TypeScript and a Kotlin
+class in a file named otherwise never map, and are refused as before. The
+keys are digests, so class names never leave the runner. The result line
+bound is now 96 KiB, which fits 512 tests with their keys.
+
+*When the list is incomplete.* The runner names files from three compiler
+forms: Maven's `[ERROR] path:[line,column]` (javac, kotlinc, scalac), Go's
+`path:line:column:` and tsc's `path(line,column): error`. The list is marked
+incomplete, and the rule does not apply, when:
+
+- a named file is outside the workspace, has white space or a character
+  outside the path charset, or looks like a credential;
+- more than 16 files are named;
+- a dependency is missing from the offline cache;
+- the compiler says it stopped listing errors (Go's `too many errors`,
+  javac's `only showing the first`);
+- `[ERROR]` appears after other text on a line, which can hide a real error
+  line;
+- any other line looks like a compiler diagnostic: an error marker
+  (`[ERROR]`, the word `error`, kotlinc's `e: `) together with a source file
+  reference followed by a position, or Go's form with white space in the
+  path. This covers Maven's kotlin forms (`[ERROR] file:///…:l:c`,
+  `[ERROR] /…: (l, c)`), zinc's `[ERROR] /….scala:l:c:`, ts-jest's
+  `file:l:c - error TS`, javac's and kotlinc's own forms, and similar ones.
+
+A diagnostic in a form none of these rules recognizes is not seen. A test
+output line that only looks like a diagnostic also marks the list
+incomplete, so the rule then refuses: the safe side.
+
+The cross and candidate pods' runner gets a new last argument, `locate`, in
+every installation: a failed run's result line then carries `compileErrors`,
+the sorted, unique repository files the compiler named (relative paths
+resolved from the manifest's `workingDir`; at most 16, secret-shaped paths
+refused), and a run with a report carries `classes`, the class keys above. Those tests are counted in `failToPass` and in
 `compileFailToPass`, and the summary lists the files in `compileErrorFiles`;
 both fields are omitted otherwise, so other summaries and their digests are
 unchanged. The reviewer is told that these tests count only because the base
@@ -134,9 +171,13 @@ refuse, never apply where a real error lies elsewhere. The conditions
 therefore guard against misattribution (a broken base, an untouched test file,
 an incomplete error list, collateral tests), not against an adversary.
 
-*Upgrade order.* Upgrade the `model-mailbox` image (the runner) together with,
-or before, the verifier: an old runner refuses the unknown `locate` argument,
-so every verification fails closed until both are new.
+*Upgrade.* This is a rules-version bump: follow the
+[in-flight work and drain procedure](candidate-quality-baseline.md#upgrade-and-default-behaviour)
+(drain the inner loop first: no queued verification and no open runtime pull
+request). Every component (verifier, `model-mailbox` runner, orchestrator,
+reviewer and publication controllers) must come from the same revision. An
+old runner refuses the unknown `locate` argument, so a verifier newer than
+its runner fails every verification closed.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the
