@@ -11,9 +11,12 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
+	core "k8s.io/api/core/v1"
 )
 
 func TestPublicationFailureNeverPrecedesCleanupOrStarvesNextCycle(t *testing.T) {
@@ -153,5 +156,40 @@ func TestRefusalLogsItsRunDiagnosticsForOperators(t *testing.T) {
 		!strings.HasSuffix(lines[1], `verification diagnostic (operator only, untrusted repository output): run=baseline repetition=1 exitCode=1 output="[ERROR] Non-resolvable import POM\n[INFO] BUILD FAILURE"`) ||
 		strings.Contains(lines[1], "stopped safely") {
 		t.Fatalf("log = %q", buf.String())
+	}
+}
+
+// A runner's own failure code (issue 958) reaches the stop line as
+// <role>:exit-nonzero:<code> only when the container's termination message
+// is exactly an enumerated code; any other message is dropped, and the
+// metric keeps the stage alone either way.
+func TestRunnerFailureCodeReachesTheStopLineOnlyWhenEnumerated(t *testing.T) {
+	id := "containerd://" + strings.Repeat("c", 64)
+	status := func(exit int32, message string) core.ContainerStatus {
+		return core.ContainerStatus{Name: "tests", ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: exit, Reason: "Error", Message: message, ContainerID: id}}}
+	}
+	for message, want := range map[string]string{
+		repositorytests.RunnerFailureServicesNotReady: "tests-observe-container tests:exit-nonzero:services-not-ready",
+		repositorytests.RunnerFailureTreeNotReady:     "tests-observe-container tests:exit-nonzero:tree-not-ready",
+		"services-not-ready\n":                        "tests-observe-container tests:exit-nonzero",
+		"services-not-ready\nverdict=pass":            "tests-observe-container tests:exit-nonzero",
+		repositorytests.RunnerFailureInstallCopy:      "tests-observe-container tests:exit-nonzero",
+		strings.Repeat("services-not-ready", 300):     "tests-observe-container tests:exit-nonzero",
+		"free text from the repository":               "tests-observe-container tests:exit-nonzero",
+		"":                                            "tests-observe-container tests:exit-nonzero",
+	} {
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		before, _ := metrics.Default.Sample("ai_sdlc_stops_total", "verifier", "verification", "tests-observe-container")
+		reconcileQueues(context.Background(), nil, func(context.Context) (string, error) {
+			return "", verificationflow.TestsStopForTest("tests-observe-container", podtransport.ContainerFailureForTest("tests", status(1, message)))
+		}, nil)
+		log.SetOutput(os.Stderr)
+		if !strings.HasSuffix(buf.String(), "verification reconciliation stopped safely: "+want+"\n") {
+			t.Fatalf("message %q: log = %q", message, buf.String())
+		}
+		if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "verifier", "verification", "tests-observe-container"); after != before+1 {
+			t.Fatal("stop not counted under its stage alone", message)
+		}
 	}
 }

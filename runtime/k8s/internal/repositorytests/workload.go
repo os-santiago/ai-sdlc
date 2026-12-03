@@ -214,8 +214,14 @@ func CompilePod(p Pod) (Workload, error) {
 	// The runner volume is disk-backed: a memory-backed copy would be charged
 	// to the init container's small memory limit.
 	copying := map[string]any{"requests": map[string]any{"cpu": "20m", "memory": "32Mi"}, "limits": map[string]any{"cpu": "200m", "memory": "64Mi", "ephemeral-storage": "128Mi"}}
-	install := map[string]any{"name": "install-runner", "image": p.MailboxImage, "imagePullPolicy": "IfNotPresent", "command": []string{"/repository-tests", "install", RunnerPath},
-		"securityContext": security, "resources": copying, "volumeMounts": []any{map[string]any{"name": "runner", "mountPath": "/runner"}}}
+	install := map[string]any{"name": InstallRunnerContainer, "image": p.MailboxImage, "imagePullPolicy": "IfNotPresent", "command": []string{"/repository-tests", "install", RunnerPath},
+		"securityContext": security, "resources": copying, "volumeMounts": []any{map[string]any{"name": "runner", "mountPath": "/runner"}},
+		// The runner writes only an enumerated failure code
+		// (RunnerFailureCode) to its termination message file. The path and
+		// policy are the API server defaults, stated so the contract is
+		// visible: File, never FallbackToLogsOnError, which would copy
+		// repository output. The tests container states the same.
+		"terminationMessagePath": TerminationMessagePath, "terminationMessagePolicy": "File"}
 	// transfer is a native sidecar: it starts before the tests container and
 	// is stopped when it exits, so the pod completes with the tests.
 	transfer := map[string]any{"name": "transfer", "image": p.MailboxImage, "imagePullPolicy": "IfNotPresent", "restartPolicy": "Always", "command": []string{"/workspace-transfer", "hold", "--pod-uid", "$(POD_UID)"},
@@ -261,10 +267,11 @@ func CompilePod(p Pod) (Workload, error) {
 		mounts = append(mounts, map[string]any{"name": DependencyVolume, "mountPath": p.Verification.Dependencies.CachePath, "readOnly": true})
 		volumes = append(volumes, map[string]any{"name": DependencyVolume, "persistentVolumeClaim": map[string]any{"claimName": p.DependencyCache, "readOnly": true}})
 	}
-	tests := map[string]any{"name": "tests", "image": p.Verification.Image, "imagePullPolicy": "IfNotPresent",
+	tests := map[string]any{"name": TestsContainer, "image": p.Verification.Image, "imagePullPolicy": "IfNotPresent",
 		"command":         command,
 		"securityContext": security, "resources": map[string]any{"requests": quota, "limits": quota},
-		"volumeMounts": mounts}
+		"volumeMounts":           mounts,
+		"terminationMessagePath": TerminationMessagePath, "terminationMessagePolicy": "File"}
 	// Services follow the transfer sidecar, so the controller's exec target
 	// is up first; only manifests with services add containers or volumes,
 	// so every other pod renders exactly as before.

@@ -51,12 +51,82 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		writeTerminationCode(terminationMessagePath, err)
 		var refusal *toolchainError
 		if errors.As(err, &refusal) {
 			os.Exit(refusal.code)
 		}
 		os.Exit(1)
 	}
+}
+
+// terminationMessagePath is the container's termination message file
+// (repositorytests.TerminationMessagePath); a variable only for tests.
+var terminationMessagePath = repositorytests.TerminationMessagePath
+
+// runnerError is one of the runner's own failures (install or run): an
+// enumerated code (repositorytests.RunnerFailure*) for the termination
+// message, and the reason (or the wrapped error's text) for stderr. The reason, which can carry a wrapped
+// error's text, is never written to the termination message.
+type runnerError struct {
+	code   string
+	reason string
+	cause  error
+}
+
+func (e *runnerError) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return e.reason
+}
+
+func (e *runnerError) Unwrap() error { return e.cause }
+
+// runnerFailure is a coded failure with a fixed reason.
+func runnerFailure(code, reason string) error { return &runnerError{code: code, reason: reason} }
+
+// runnerFailureWrap codes a failure from another package, keeping its text,
+// unchanged, for stderr only. An error that already carries a code keeps it,
+// and a Runner refusal with a finer reason (repositorytests.RefusalReason,
+// such as report-parse) is coded with that reason instead of code.
+func runnerFailureWrap(code string, err error) error {
+	var coded *runnerError
+	if errors.As(err, &coded) {
+		return err
+	}
+	if reason := repositorytests.RefusalReason(err); repositorytests.RunnerFailureCode(repositorytests.TestsContainer, reason) != "" {
+		code = reason
+	}
+	return &runnerError{code: code, cause: err}
+}
+
+// failureCode returns the enumerated code of a runner failure, or "" for an
+// uncoded error (the top-level usage error and copy-toolchain refusals).
+func failureCode(err error) string {
+	var coded *runnerError
+	if errors.As(err, &coded) {
+		return coded.code
+	}
+	return ""
+}
+
+// writeTerminationCode writes only the failure's enumerated code, with no
+// newline, to the termination message file, replacing anything repository
+// code may have written there. The file must exist (the kubelet mounts it);
+// the runner never creates one. An uncoded failure writes nothing. A write
+// failure is ignored: the code is a diagnostic, never needed for the exit.
+func writeTerminationCode(path string, err error) {
+	code := failureCode(err)
+	if code == "" {
+		return
+	}
+	f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0)
+	if openErr != nil {
+		return
+	}
+	_, _ = f.WriteString(code)
+	_ = f.Close()
 }
 
 // runRepositoryTests is the entrypoint copied into an offline verification
@@ -87,24 +157,24 @@ func main() {
 func runRepositoryTests(ctx context.Context, args []string, out io.Writer, parent, uidPath string) error {
 	analyze, diagnose, summarize, ok := runFlags(args)
 	if !ok || len(args[4]) != 1 || args[4][0] < '1' || args[4][0] > '3' {
-		return errors.New("usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose] [summarize]")
+		return runnerFailure(repositorytests.RunnerFailureUsage, "usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose] [summarize]")
 	}
 	runs := int(args[4][0] - '0')
 	f, err := os.Open(args[0])
 	if err != nil {
-		return errors.New("verification settings unavailable")
+		return runnerFailure(repositorytests.RunnerFailureSettings, "verification settings unavailable")
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, project.MaxManifestBytes+1))
 	if err != nil || len(raw) > project.MaxManifestBytes {
-		return errors.New("verification settings unavailable")
+		return runnerFailure(repositorytests.RunnerFailureSettings, "verification settings unavailable")
 	}
 	var v project.Verification
 	if authority.DecodeStrict(raw, &v) != nil {
-		return errors.New("invalid verification settings")
+		return runnerFailure(repositorytests.RunnerFailureSettings, "invalid verification settings")
 	}
 	if v.Validate() != nil || (runs != 1 && runs != v.Repeat) || (analyze && v.Analysis == nil) {
-		return errors.New("invalid verification settings")
+		return runnerFailure(repositorytests.RunnerFailureSettings, "invalid verification settings")
 	}
 	uid, err := readUID(uidPath)
 	if err != nil {
@@ -114,23 +184,23 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	wait, cancel := context.WithTimeout(ctx, readyWait)
 	defer cancel()
 	if repositorytests.WaitReady(wait, parent, expected) != nil {
-		return errors.New("imported tree not ready")
+		return runnerFailure(repositorytests.RunnerFailureTreeNotReady, "imported tree not ready")
 	}
 	if repositorytests.VerifyTree(parent, args[2], args[3]) != nil {
-		return errors.New("imported tree does not match")
+		return runnerFailure(repositorytests.RunnerFailureTreeMismatch, "imported tree does not match")
 	}
 	// The manifest's services (native sidecars in this pod, started before
 	// this container) must accept a loopback connection before any
 	// repository code runs. They serve every repetition of this pod; a new
 	// pod, with empty service volumes, starts each run.
 	if repositorytests.WaitServices(ctx, v.Services) != nil {
-		return errors.New("verification services not ready")
+		return runnerFailure(repositorytests.RunnerFailureServicesNotReady, "verification services not ready")
 	}
 	// A non-dumpable runner cannot be traced, and its /proc entries (and so
 	// its stdout) cannot be opened, by the same-uid repository code; the flag
 	// resets for the command on exec, which needs no protection.
 	if unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) != nil {
-		return errors.New("runner isolation unavailable")
+		return runnerFailure(repositorytests.RunnerFailureIsolation, "runner isolation unavailable")
 	}
 	// Every repetition gets its own copy of the verified tree, all made
 	// before any repository code runs. A run can still alter later copies;
@@ -139,12 +209,12 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	var tree workspacebundle.Bundle
 	if runs > 1 || analyze {
 		if tree, err = workspacebundle.Export(parent, args[2]); err != nil {
-			return errors.New("imported tree does not match")
+			return runnerFailure(repositorytests.RunnerFailureTreeMismatch, "imported tree does not match")
 		}
 		for i := 2; i <= runs; i++ {
 			copyParent := filepath.Join(args[1], ".runs", strconv.Itoa(i))
 			if os.MkdirAll(copyParent, 0o700) != nil || workspacebundle.Import(copyParent, tree) != nil {
-				return errors.New("run copy failed")
+				return runnerFailure(repositorytests.RunnerFailureRunCopy, "run copy failed")
 			}
 			workspaces = append(workspaces, filepath.Join(copyParent, "repository"))
 		}
@@ -159,7 +229,7 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize}
 		result, err := runner.Run(ctx)
 		if err != nil {
-			return err
+			return runnerFailureWrap(repositorytests.RunnerFailureRunError, err)
 		}
 		results = append(results, result)
 	}
@@ -171,11 +241,11 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 		// scratch HOME, such as tool caches) are documented with the design.
 		analysisParent, err := os.MkdirTemp(args[1], "analysis-")
 		if err != nil || workspacebundle.Import(analysisParent, tree) != nil {
-			return errors.New("analysis copy failed")
+			return runnerFailure(repositorytests.RunnerFailureAnalysisCopy, "analysis copy failed")
 		}
 		runner := repositorytests.Runner{Verification: v, Workspace: filepath.Join(analysisParent, "repository"), Scratch: args[1], ReapAll: os.Getpid() == 1}
 		if results[0].Analysis, err = runner.Analyze(ctx); err != nil {
-			return err
+			return runnerFailureWrap(repositorytests.RunnerFailureAnalysisError, err)
 		}
 	}
 	var lines []byte
@@ -183,8 +253,10 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 		lines = append(append(lines, result.Encode()...), '\n')
 	}
 	// One write after every run, so a failure leaves no partial result set.
-	_, err = out.Write(lines)
-	return err
+	if _, err = out.Write(lines); err != nil {
+		return runnerFailureWrap(repositorytests.RunnerFailureResultWrite, err)
+	}
+	return nil
 }
 
 // runFlags reads the optional arguments after the five positional ones:
@@ -209,12 +281,12 @@ func runFlags(args []string) (analyze, diagnose, summarize, ok bool) {
 func readUID(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", errors.New("pod identity unavailable")
+		return "", runnerFailure(repositorytests.RunnerFailurePodIdentity, "pod identity unavailable")
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, 129))
 	if err != nil || len(raw) > 128 {
-		return "", errors.New("pod identity unavailable")
+		return "", runnerFailure(repositorytests.RunnerFailurePodIdentity, "pod identity unavailable")
 	}
 	return strings.TrimSpace(string(raw)), nil
 }
@@ -227,23 +299,23 @@ func readUID(path string) (string, error) {
 //	repository-tests install <dest>
 func installRunner(args []string, self string) error {
 	if len(args) != 1 || !filepath.IsAbs(args[0]) || filepath.Clean(args[0]) != args[0] {
-		return errors.New("usage: repository-tests install <absolute-destination>")
+		return runnerFailure(repositorytests.RunnerFailureUsage, "usage: repository-tests install <absolute-destination>")
 	}
 	src, err := os.Open(self)
 	if err != nil {
-		return errors.New("runner binary unavailable")
+		return runnerFailure(repositorytests.RunnerFailureInstallSource, "runner binary unavailable")
 	}
 	defer src.Close()
 	dst, err := os.OpenFile(args[0], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o555)
 	if err != nil {
-		return errors.New("runner destination unavailable")
+		return runnerFailure(repositorytests.RunnerFailureInstallDestination, "runner destination unavailable")
 	}
 	_, copyErr := io.Copy(dst, io.LimitReader(src, maxRunnerBytes+1))
 	syncErr := dst.Sync()
 	closeErr := dst.Close()
 	if info, err := os.Stat(args[0]); copyErr != nil || syncErr != nil || closeErr != nil || err != nil || info.Size() > maxRunnerBytes {
 		os.Remove(args[0])
-		return errors.New("runner copy failed")
+		return runnerFailure(repositorytests.RunnerFailureInstallCopy, "runner copy failed")
 	}
 	return nil
 }

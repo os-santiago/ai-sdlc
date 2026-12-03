@@ -144,6 +144,12 @@ func withTestsDetail(stop ControllerError, observed error) error {
 	return stop
 }
 
+// TestsStopForTest is the stop the controller returns at stage for a failed
+// repository-tests observation, for other packages' end-to-end log tests.
+func TestsStopForTest(stage string, observed error) error {
+	return withTestsDetail(ControllerError{stage}, observed)
+}
+
 // testsDetailOf returns the container detail a stop carries, or "".
 func testsDetailOf(err error) string {
 	var stop testsStop
@@ -157,8 +163,10 @@ func testsDetailOf(err error) string {
 // secret refusal's rule and path class (RefusalDetail), or, for a stage
 // ending in observe-container, observe-service or observe-phase (also after a failed
 // cleanup), the container role and condition, for example "tests:oom-killed"
-// in "tests-observe-container tests:oom-killed". Otherwise "". Every value is
-// a known constant; no pod-provided text is ever included.
+// in "tests-observe-container tests:oom-killed", or with the runner's own
+// failure code, "tests:exit-nonzero:services-not-ready". Otherwise "". Every
+// value is a known constant; no pod-provided text is ever included (a runner
+// code is accepted only when it exactly matches the enumeration).
 func StopDetail(err error) string {
 	if detail := RefusalDetail(err); detail != "" {
 		return detail
