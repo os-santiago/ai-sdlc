@@ -137,6 +137,7 @@ func TestHostileResponseDoesNotReachClient(t *testing.T) {
 func TestHTTPInputLimits(t *testing.T) {
 	_, _, server := setupServer(t, time.Second)
 	result(t, send(server, bytes.Repeat([]byte("x"), MaxRequestBytes+1)), 413)
+	result(t, send(server, bytes.Repeat([]byte("x"), MaxClientRequestBytes+1)), 413)
 	result(t, send(server, []byte(`{"model":"m","messages":[{}],"stream":true}`)), 400)
 	response, err := http.Get(server.URL + "/v1/chat/completions")
 	if err != nil {

@@ -245,6 +245,33 @@ reference repository, or one with no manifest at all, prepares as before.
 The broker reports `manifest` like the other steps
 (`model-authorization-<check>-manifest`).
 
+## Model reservation stops
+
+A model request that can never be admitted stops with a deterministic,
+enumerated reason, apart from an uncertain storage outcome. Logs name only the
+stage; request text is never logged.
+
+| Stop stage | Meaning |
+|---|---|
+| `model-request-too-large` | The request is over the 128 KiB call bound; refused before anything is read or reserved |
+| `model-reservation-request-too-large` | The ledger refused the request's size (defense in depth behind the check above) |
+| `model-reservation-model-policy` | The ledger refused the call window, the request shape, the call reference or the durable ledger binding (for example a repair child's allowance that does not bind its lineage); the transaction rolled back |
+| `model-reservation-budget-exhausted` | The request does not fit the remaining call or byte budget of the ledger (the work item's, an allocation's, a repair allowance, or the independent review's 1 MiB input budget) |
+| `model-reservation-<decision>` | Another committed ledger decision that reserved nothing: `inactive`, `pending`, `response-handoff-pending`, `sequence-mismatch`, `pod-mismatch`, `model-mismatch` or `replay-mismatch` |
+| `model-reservation` | A database error: the reservation may or may not have committed, and the call is stopped as uncertain |
+
+The worker logs these as `candidate reconciliation stopped safely:
+model-reservation-budget-exhausted ...`, and the independent review as
+`independent review stopped safely: model-reservation-...`. The execution's
+flow event still reports the claim's stop reason (`uncertain`, as for other
+controller stops); the stage in the stop line is the bounded diagnostic.
+
+The [mailbox compacts](../security/offline-model-mailbox.md#request-compaction)
+a growing conversation before it reaches the broker, so a long generation or
+review repair keeps each request under the bound. A request it cannot compact
+is refused in the pod with `413 request_too_large` and never reaches the
+broker.
+
 ## Review request stops
 
 The independent review broker refuses a reviewer model request before any

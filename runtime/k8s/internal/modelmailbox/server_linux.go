@@ -145,11 +145,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 415, "json_required")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	// The agent resends its whole conversation each call, so a request may
+	// exceed MaxRequestBytes; it is compacted to fit before validation, and
+	// refused only when it cannot fit. Logs name sizes and counts only.
+	r.Body = http.MaxBytesReader(w, r.Body, MaxClientRequestBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		log.Print("model request refused reason=request-too-large")
 		failure(w, 413, "request_too_large")
 		return
+	}
+	received := len(body)
+	body, compacted, err := CompactRequest(body)
+	if err != nil {
+		log.Printf("model request refused reason=request-too-large bytes=%d", received)
+		failure(w, 413, "request_too_large")
+		return
+	}
+	if compacted > 0 {
+		log.Printf("model request compacted toolResults=%d bytes=%d compactedBytes=%d", compacted, received, len(body))
 	}
 	if s.limits != nil && s.limits.Validate(body) != nil {
 		log.Print("reviewed model request rejected")
