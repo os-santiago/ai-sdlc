@@ -27,7 +27,7 @@ type lifecycleModel struct {
 }
 
 func (p ModelPolicy) valid() bool {
-	return p.Limits.Calls > 0 && p.Limits.Calls <= 32 && p.Limits.InputBytes > 0 && p.Limits.InputBytes <= 4194304 && p.Limits.OutputBytes > 0 && p.Limits.OutputBytes <= 8388608 && p.ResponseLimit > 0 && p.ResponseLimit <= modelmailbox.MaxResponseBytes && int64(p.ResponseLimit) <= p.Limits.OutputBytes
+	return p.Limits.Calls > 0 && p.Limits.Calls <= modelmailbox.MaxRequests && p.Limits.InputBytes > 0 && p.Limits.InputBytes <= modelmailbox.MaxAllocationInputBytes && p.Limits.OutputBytes > 0 && p.Limits.OutputBytes <= modelmailbox.MaxAllocationOutputBytes && p.ResponseLimit > 0 && p.ResponseLimit <= modelmailbox.MaxResponseBytes && int64(p.ResponseLimit) <= p.Limits.OutputBytes
 }
 func sameModelScope(a, b store.ModelScope) bool {
 	if !a.ExpiresAt.Equal(b.ExpiresAt) {

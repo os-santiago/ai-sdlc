@@ -35,8 +35,8 @@ func (db *DB) LifecyclePodForModel(ctx context.Context, l Lifecycle) (pod string
 func (db *DB) ActivateLifecycleModel(ctx context.Context, l Lifecycle, b ModelBudget, a ModelAllocation, configDigest string, repair bool) (ModelScope, error) {
 	if !modelUUID.MatchString(a.ID) || !modelUUID.MatchString(b.WorkItem) || !modelSHA.MatchString(b.SourceSHA) || !modelDigest.MatchString(b.PolicyDigest) || !modelDigest.MatchString(configDigest) ||
 		b.WorkItem != a.WorkItem || !b.ExpiresAt.Equal(a.ExpiresAt) || b.ExpiresAt.After(l.Claim.Until) || a.Limits != FirstAttemptLimits(b.Limits, a.ResponseLimit, repair) ||
-		!validModelLimits(b.Limits, 32, 4194304, 8388608) ||
-		!validModelLimits(a.Limits, 32, 4194304, 8388608) || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || int64(a.ResponseLimit) > a.Limits.OutputBytes || len(b.Model) < 1 || len(b.Model) > 128 {
+		!validModelLimits(b.Limits, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) ||
+		!validModelLimits(a.Limits, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || int64(a.ResponseLimit) > a.Limits.OutputBytes || len(b.Model) < 1 || len(b.Model) > 128 {
 		return ModelScope{}, ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

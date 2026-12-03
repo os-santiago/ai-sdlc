@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0052_delivery_journal.sql" {
+	if last != "0053_model_call_cap_48.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -193,9 +193,13 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_repairs' AND column_name='parent_review_id' AND is_nullable='YES')
  AND to_regclass('public.verification_stops') IS NOT NULL
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='verification_stop_writer' AND pg_get_expr(polwithcheck, polrelid) LIKE '%pg_current_xact_id%')
- AND to_regclass('public.delivery_runs') IS NULL
- AND to_regclass('public.delivery_effects') IS NULL
- AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname='delivery_reader')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND to_regclass('public.delivery_runs') IS NOT NULL
+ AND to_regclass('public.delivery_effects') IS NOT NULL
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='delivery_reader')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='model_allocations_max_calls_check') LIKE '%<= 32)%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='model_calls_sequence_check') LIKE '%<= 32)%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='repair_model_budgets_max_output_bytes_check') LIKE '%<= 8388608)%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='external_repair_model_budgets_max_input_bytes_check') LIKE '%<= 4194304)%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

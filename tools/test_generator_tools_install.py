@@ -228,7 +228,7 @@ class GeneratorToolsInstallTests(unittest.TestCase):
         # leaves it intact.
         self.assertEqual(self.local_order(), ['chart'])
 
-    def plan_render(self, *options):
+    def plan_render(self, *options, steps='32'):
         """The installer's own plan render through the real chart."""
         import yaml
         with tempfile.TemporaryDirectory() as directory:
@@ -248,8 +248,23 @@ class GeneratorToolsInstallTests(unittest.TestCase):
                 self.assertEqual(install.main(['plan', '--profile', 'verification', '--repository', REPOSITORY,
                                                '--project-manifest', str(MANIFEST), '--tekton-ci', '--independent-review',
                                                '--publication', '--model-upstream', str(upstream), '--generation-seconds', '900',
-                                               '--generation-steps', '32', *options]), 0)
+                                               '--generation-steps', steps, *options]), 0)
         return [d for d in yaml.safe_load_all(rendered[0]) if d], json.loads(output.getvalue())
+
+    def test_full_install_render_accepts_the_48_call_cap(self):
+        # #968: --generation-steps 48 renders 48 calls with 48 calls' worth of
+        # request (128 KiB) and response (256 KiB) bytes; 49 is refused before
+        # any tool runs.
+        if helm() is None:
+            self.skipTest('helm required')
+        docs, _ = self.plan_render(steps='48')
+        execution = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-execution')
+        config = json.loads(execution['data']['config.json'])
+        self.assertEqual(config['profile']['maxSteps'], 48)
+        self.assertEqual(config['model'], {'Limits': {'Calls': 48, 'InputBytes': 6291456, 'OutputBytes': 12582912},
+                                           'ResponseLimit': 262144})
+        with self.assertRaisesRegex(ValueError, 'from 24 to 48'):
+            self.plan_render(steps='49')
 
     def test_full_install_render_offers_the_manifest_tools(self):
         if helm() is None:

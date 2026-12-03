@@ -56,7 +56,8 @@ the same way: one completions endpoint (plain HTTP to a private address, or
 HTTPS to a DNS name; see below), bounded `seconds`, and the per-call windows
 `callSeconds` (executor) and `reviewCallSeconds` (reviewer). With an upstream, the generation
 budget allows one model call per SCC step (24 calls and 6 MiB of reserved output
-by default, 32 calls and 8 MiB with `--generation-steps 32`; 4 MiB of input). The flag is
+by default, 32 calls and 8 MiB with `--generation-steps 32`, both with 4 MiB of
+input; up to 48 calls, 12 MiB and 6 MiB of input with `--generation-steps 48`). The flag is
 chosen once: reconciling the installation with a different (or no) upstream is
 refused, and a change goes through a reviewed runtime transition.
 `./install.sh local` does not require `--codex-auth-file` with `--model-upstream`.

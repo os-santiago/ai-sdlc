@@ -24,7 +24,9 @@ ai_sdlc_install_flags:
   tekton-ci: true
   dependency-proxy: maven
   generation-seconds: 900
-  generation-steps: 32
+  # 48 calls (#968): 36 for the first attempt and a 12-call repair reserve.
+  # Changing the step budget of an installed runtime needs a reinstallation.
+  generation-steps: 48
   generation-answer-tokens: 8192
   timeout: 25m
   workers: 2

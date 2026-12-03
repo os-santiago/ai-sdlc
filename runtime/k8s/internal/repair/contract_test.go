@@ -87,6 +87,11 @@ func TestAssignmentKinds(t *testing.T) {
 	if !review.Valid() {
 		t.Fatal("review assignment refused")
 	}
+	// A repair may hold the whole 48-call cap (an external review round's
+	// allowance, or a reserve plus a first attempt's unused calls).
+	if top := a; func() bool { top.RemainingCalls = 48; return !top.Valid() }() {
+		t.Fatal("the 48-call cap was refused")
+	}
 	for name, mutate := range map[string]func(*Assignment){
 		"no summary":            func(a *Assignment) { a.VerificationFailure = nil },
 		"feedback with summary": func(a *Assignment) { a.Feedback = feedback },
@@ -96,7 +101,7 @@ func TestAssignmentKinds(t *testing.T) {
 		},
 		"nil lists":        func(a *Assignment) { a.VerificationFailure = &failuresummary.Summary{} },
 		"no calls":         func(a *Assignment) { a.RemainingCalls = 0 },
-		"too many calls":   func(a *Assignment) { a.RemainingCalls = 33 },
+		"too many calls":   func(a *Assignment) { a.RemainingCalls = 49 },
 		"review reference": func(a *Assignment) { a.Reference = reviewReference() },
 	} {
 		c := a
