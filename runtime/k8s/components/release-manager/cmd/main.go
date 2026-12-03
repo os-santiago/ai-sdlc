@@ -341,8 +341,9 @@ func main() {
 				return nil
 			}
 			r.Rotation = rotation
-			var wait *mergeflow.Wait
+			var wait, stopped *mergeflow.Wait
 			r.Waiting = func(w mergeflow.Wait) { wait = &w }
+			r.Stopped = func(w mergeflow.Wait) { stopped = &w }
 			state, e := r.PollOnce(ctx)
 			countDelivery(state)
 			sampleMergeQuarantine(ctx, c.DB, policy)
@@ -358,6 +359,8 @@ func main() {
 					metrics.MergeAttemptsExhausted()
 				}
 				log.Print(mergeStopLine(state, e))
+			} else if state == mergeflow.StateRequiredCheckFailed {
+				log.Print(mergeStateLine(state, stopped))
 			} else if state != "" {
 				log.Print(mergeStateLine(state, wait))
 			}
@@ -465,7 +468,11 @@ func mergeStopLine(state string, e error) string {
 	return line
 }
 
-// mergeStateLine is the bounded log line of a merge poll that did not stop.
+// mergeStateLine is the bounded log line of a merge poll that did not stop
+// safely. A publication stopped for a failed required check
+// (mergeflow.StateRequiredCheckFailed) is logged the same way, for example
+// "merge reconciliation: merge-required-check-failed pull_request=22
+// reasons=checks-not-passed,native-merge-not-ready".
 // A wait also names the pull request, every gate blocker and, for review
 // threads, their count, for example "merge reconciliation:
 // merge-waiting-for-review-threads pull_request=11
@@ -613,7 +620,7 @@ func deliveryOutcome(state string) string {
 		return "publication-stopped"
 	case "merge-complete":
 		return "merged"
-	case "merge-stopped":
+	case "merge-stopped", mergeflow.StateRequiredCheckFailed:
 		return "merge-stopped"
 	}
 	return ""

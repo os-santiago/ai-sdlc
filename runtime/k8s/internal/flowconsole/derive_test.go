@@ -386,3 +386,32 @@ func TestLateReconciliationMovesNeitherTheVerdictNorTheWorkSplit(t *testing.T) {
 		t.Fatal("steps", split.AutomatedSteps, LaneWork(before).AutomatedSteps)
 	}
 }
+
+// Issue #964: a merge request the release manager stopped because a required
+// check failed is the merge stage's failed verdict, and the flow stops at
+// merged with that reason.
+func TestRequiredCheckFailedStopsAtMerged(t *testing.T) {
+	base := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b"
+	link := store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}
+	j := store.FlowJournal{
+		ObservedAt: base.Add(time.Hour),
+		WorkItems:  []store.FlowWorkItem{{UUID: item, Repository: "example/app", Issues: []int{21}, Status: "running", CreatedAt: base, UpdatedAt: base}},
+		Merges:     []store.FlowVerdict{{ID: "merge-1", FlowLink: link, State: "failed", Reason: "required-check-failed", CreatedAt: base.Add(5 * time.Minute), ExpiresAt: base.Add(5*time.Minute + 25*time.Second)}},
+	}
+	events := Derive(j, DeriveOptions{})
+	var verdict *flowevent.Event
+	for i, e := range events {
+		if e.Stage == "merge" && e.Step == "verdict" {
+			verdict = &events[i]
+		}
+	}
+	if verdict == nil || verdict.Kind != flowevent.KindFailed || verdict.Diagnostic != "required-check-failed" || verdict.Attributes["reason"] != "required-check-failed" {
+		t.Fatal("merge verdict", verdict)
+	}
+	f := flowWith(t, events, false)
+	// The bar reads "stopped at merged: required-check-failed".
+	if m := milestoneOf(t, f, MilestoneMerged); m.State != MilestoneFailed || m.Diagnostic != "required-check-failed" || f.Progress.StoppedAt != MilestoneMerged || f.Progress.Cause != "required-check-failed" {
+		t.Fatal("merged milestone", m, f.Progress, bar(f))
+	}
+}

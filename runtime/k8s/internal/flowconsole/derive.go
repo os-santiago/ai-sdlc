@@ -32,12 +32,15 @@ type DeriveOptions struct {
 const DefaultStaleWait = 10 * time.Minute
 
 // verdictReasons are refusals of the work itself; every other failure reason
-// (expired, revoked, uncertain) is a safe stop without a verdict.
+// (expired, revoked, uncertain, not-sent) is a safe stop without a verdict.
+// A merge stopped because a required check on the pull request's head
+// concluded as failed (required-check-failed, issue #964) is a refusal of the
+// work: its CI failed.
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
 const closureWindow = 10 * time.Minute
 
-var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true}
+var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true}
 
 type deriver struct {
 	now    time.Time

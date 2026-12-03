@@ -35,7 +35,12 @@ at most `store.MergeAttempts` (3) requests per publication, and only after the
 latest earlier command expired at least the scheduled wait ago
 (`store.MergeRetryWaits`: 30 seconds after one attempt, 2 minutes after two). `QueueMerge` takes the merge claim lock
 to serialize those checks. Existing failed requests keep their recorded reason;
-the migration reclassifies nothing. After the claim
+the migration reclassifies nothing. `RefuseMerge` records the one request that
+is failed without a claim: a signed command bound to a gate that observed a
+concluded failed required check, inserted and failed with reason
+`required-check-failed` in one transaction under the same attempt rules
+(migration 0053, [merge controller](merge-controller.md#a-required-check-failed)).
+It has no effect, sends nothing and ends the publication's attempts. After the claim
 has settled, [merge reconciliation](merge-reconciliation.md) may resolve the
 effect of a failed request through `ResolveMergeEffect`, from a read-only forge
 observation only; the request stays failed and no merged record is written.

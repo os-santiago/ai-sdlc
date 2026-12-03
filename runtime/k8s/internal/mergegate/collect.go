@@ -96,6 +96,14 @@ type Observation struct {
 	// the pull request has more than 100 review threads: the gate cannot see
 	// them all, waits on them and reports no count (UnresolvedThreads 0).
 	UnresolvedThreadsUnknown bool `json:"unresolvedThreadsUnknown,omitempty"`
+	// RequiredCheckFailed is set, with "checks-not-passed", when a required
+	// check run on the expected head concluded as failed (failure,
+	// cancelled, timed_out or action_required) and no run of that name is
+	// pending again. It is terminal for the merge request, not a wait: the
+	// merge controller stops the publication with ReasonRequiredCheckFailed
+	// instead of waiting until its authority expires. A ready gate never
+	// carries it.
+	RequiredCheckFailed bool `json:"requiredCheckFailed,omitempty"`
 }
 
 // The closed set of reasons an observation may carry. Each names one blocker.
@@ -106,6 +114,10 @@ const (
 	ReasonChangesRequested             = "review-changes-requested"
 	ReasonThreadsUnresolved            = "review-threads-unresolved"
 )
+
+// ReasonRequiredCheckFailed is the merge stop reason of an observation with
+// RequiredCheckFailed. It is not a wait reason, so it is not in Reasons.
+const ReasonRequiredCheckFailed = "required-check-failed"
 
 // Reasons lists every reason Collect can report.
 var Reasons = []string{ReasonNativeProtectionInsufficient, ReasonChecksNotPassed, ReasonChangesRequested, ReasonThreadsUnresolved, ReasonNativeMergeNotReady}
@@ -198,7 +210,7 @@ func (c *Client) Collect(ctx context.Context, e Expected, p Policy) (Observation
 	if err != nil {
 		return deny()
 	}
-	if !checks {
+	if !checks.Ready {
 		reasons[ReasonChecksNotPassed] = true
 	}
 	reviews, reviewDigest, err := c.reviews(ctx, e)
@@ -242,6 +254,6 @@ func (c *Client) Collect(ctx context.Context, e Expected, p Policy) (Observation
 		list = append(list, reason)
 	}
 	sort.Strings(list)
-	return Observation{Expected: e, PolicySHA256: policyDigest, ChecksSHA256: digest, ReviewsSHA256: reviewDigest, ObservedAt: time.Now().UTC(), Ready: len(list) == 0, Reasons: list, UnresolvedThreads: reviews.UnresolvedThreads, UnresolvedThreadsUnknown: reviews.ThreadsTruncated}, nil
+	return Observation{Expected: e, PolicySHA256: policyDigest, ChecksSHA256: digest, ReviewsSHA256: reviewDigest, ObservedAt: time.Now().UTC(), Ready: len(list) == 0, Reasons: list, UnresolvedThreads: reviews.UnresolvedThreads, UnresolvedThreadsUnknown: reviews.ThreadsTruncated, RequiredCheckFailed: checks.Failed && !checks.Ready}, nil
 }
 func digest(v any) string { raw, _ := json.Marshal(v); return authority.Digest(raw) }

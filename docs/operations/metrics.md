@@ -157,8 +157,11 @@ counts and the gateway-side reason; those are not metrics.
 
 `ai_sdlc_deliveries_total{outcome}` counts the release manager's claimed
 attempts: `published` (a pull request was opened), `publication-stopped`,
-`merged` and `merge-stopped`. Idle cycles and standing quarantine are polled
-states, not attempts, and are not counted.
+`merged` and `merge-stopped`. A publication stopped because a required check
+failed (`merge-required-check-failed`, see the
+[merge controller](merge-controller.md#a-required-check-failed)) also counts as
+`merge-stopped`. Idle cycles and standing quarantine are polled states, not
+attempts, and are not counted.
 
 ### Publication reconciliations
 

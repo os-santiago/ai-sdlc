@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -159,6 +160,31 @@ func fixtureAPIForRepository(t *testing.T, mode, repository string) (*Client, *a
 				runs[0]["app"] = map[string]any{"id": 1}
 			case "failed-check":
 				runs[0]["conclusion"] = "failure"
+			case "cancelled-check":
+				runs[0]["conclusion"] = "cancelled"
+			case "timed-out-check":
+				runs[0]["conclusion"] = "timed_out"
+			case "action-required-check":
+				runs[0]["conclusion"] = "action_required"
+			case "stale-check":
+				runs[0]["conclusion"] = "stale"
+			case "neutral-required":
+				runs[0]["conclusion"] = "neutral"
+			case "wrong-app-failure":
+				runs[0]["app"] = map[string]any{"id": 1}
+				runs[0]["conclusion"] = "failure"
+			case "failed-check-rerun-pending":
+				// A re-run of the failed check is queued again: the
+				// latest runs hold the failure and the new run.
+				runs[0]["conclusion"] = "failure"
+				rerun := map[string]any{}
+				for k, v := range runs[0] {
+					rerun[k] = v
+				}
+				rerun["id"] = 30
+				rerun["status"] = "queued"
+				rerun["conclusion"] = nil
+				runs = append(runs, rerun)
 			case "pending-check":
 				runs[0]["status"] = "in_progress"
 			case "skipped-required":
@@ -198,6 +224,14 @@ func fixtureAPIForRepository(t *testing.T, mode, repository string) (*Client, *a
 			}
 			if mode == "late-check" && checkReads.Load() > 0 {
 				runs[0]["conclusion"] = "failure"
+			}
+			if mode == "late-rerun" {
+				// A failure observed first, then re-run while the gate
+				// was still collecting.
+				runs[0]["conclusion"] = "failure"
+				if checkReads.Load() > 0 {
+					runs[0]["status"], runs[0]["conclusion"] = "in_progress", nil
+				}
 			}
 			checkReads.Add(1)
 			out = map[string]any{"total_count": len(runs), "check_runs": runs}
@@ -380,6 +414,42 @@ func TestAuthenticatedGateNamesEachReviewBlocker(t *testing.T) {
 	}
 	if len(known) != 5 || !known[ReasonThreadsUnresolved] || !known[ReasonChangesRequested] {
 		t.Fatal("reason set", Reasons)
+	}
+}
+
+// A required check that concluded as failed on the expected head is terminal
+// (RequiredCheckFailed); a pending, re-run, stale, neutral, optional or
+// foreign-app check is not, and keeps the gate waiting.
+func TestAuthenticatedGateTellsAConcludedFailureFromAPendingCheck(t *testing.T) {
+	for mode, failed := range map[string]bool{
+		"failed-check": true, "cancelled-check": true, "timed-out-check": true, "action-required-check": true, "duplicate-required-failure": true,
+		"pending-check": false, "failed-check-rerun-pending": false, "duplicate-required-pending": false, "stale-check": false,
+		"neutral-required": false, "skipped-required": false, "failed-optional": false, "failed-status": false, "wrong-app-failure": false,
+		"missing-check": false, "unresolved-thread": false,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			c, _ := fixtureAPI(t, mode)
+			r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy())
+			if e != nil || r.Ready || r.RequiredCheckFailed != failed {
+				t.Fatal("required check failure", r, e)
+			}
+			if failed && !slices.Contains(r.Reasons, ReasonChecksNotPassed) {
+				t.Fatal("a failed check is not a passed one", r.Reasons)
+			}
+			raw, _ := json.Marshal(r)
+			if strings.Contains(string(raw), "requiredCheckFailed") != failed {
+				t.Fatal("observation shape", string(raw))
+			}
+		})
+	}
+	if slices.Contains(Reasons, ReasonRequiredCheckFailed) {
+		t.Fatal("a terminal stop is not a wait reason")
+	}
+	// A failure that changes while the gate collects (here re-run) is not a
+	// stable observation: the gate is unavailable, never terminal.
+	c, _ := fixtureAPI(t, "late-rerun")
+	if r, e := c.Collect(context.Background(), fixtureExpected(), PilotPolicy()); e != ErrGate || r.RequiredCheckFailed {
+		t.Fatal("flapping check stopped", r, e)
 	}
 }
 func TestAuthenticatedGateRejectsAmbiguityChangesAndTransport(t *testing.T) {
