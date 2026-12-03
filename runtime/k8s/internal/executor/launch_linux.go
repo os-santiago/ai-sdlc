@@ -310,11 +310,15 @@ func Run(ctx context.Context, assignmentDigest string) int {
 // external review child must be authorized for its profile, and its
 // generation is cut by RepairGenerationSeconds: it ends CaptureSeconds before
 // the command expires, so a child whose expiry was cut still has time to
-// export. Tool steps and model calls are independent: the durable derived
-// ledger enforces RemainingCalls, and the original SCC tool ceiling is not
-// reduced. Any other generation keeps its profile.
+// export. The durable derived ledger enforces a repair child's
+// RemainingCalls, and its step budget is clamped by StepsForCalls to fit
+// them, as is a first attempt's with ModelCalls (a work item budget that
+// keeps a repair reserve): each generation ends on its step budget, and is
+// exported, before its call allocation runs out. An external review round
+// keeps the profile's steps. Any other generation keeps its profile.
 func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 	if a.Repair == nil && a.ExternalReview == nil {
+		p.MaxSteps = StepsForCalls(p.MaxSteps, a.ModelCalls)
 		return p, true
 	}
 	if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {
@@ -325,6 +329,9 @@ func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 		return Profile{}, false
 	}
 	p.MaxSeconds = seconds
+	if a.Repair != nil {
+		p.MaxSteps = StepsForCalls(p.MaxSteps, a.Repair.RemainingCalls)
+	}
 	return p, true
 }
 

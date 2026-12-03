@@ -102,6 +102,15 @@ type Assignment struct {
 	// generation context only and excludes ExternalReviewItems. Omitted keeps
 	// the original assignment bytes and prompt.
 	ContextPack *contextpack.Pack `json:"contextPack,omitempty"`
+	// ModelCalls is the first attempt's model call allocation when the
+	// work item budget keeps a repair reserve (the profile allows a repair,
+	// #955). The launcher clamps SCC's step budget to ModelCalls-1, so a
+	// generation ends on its step budget (exported and captured for
+	// verification and review) before the call ledger refuses a call: SCC
+	// counts every tool as a step and makes at most one model call per step
+	// plus the final answer. First attempts only; omitted keeps the original
+	// assignment bytes and step budget.
+	ModelCalls int `json:"modelCalls,omitempty"`
 }
 
 // Verification is installation-controlled assignment context, never issue or
@@ -376,6 +385,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["contextPack"] != nil {
 		keys = append(keys, "contextPack")
 	}
+	if fields["modelCalls"] != nil {
+		keys = append(keys, "modelCalls")
+	}
 	room := reviewItemsBytes(fields["externalReviewItems"]) + memberRoom(fields["contextPack"], "contextPack", MaxContextPackBytes)
 	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
@@ -392,6 +404,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 		return Assignment{}, ErrInvalid
 	}
 	if a.ContextPack != nil && (a.ExternalReviewItems != nil || a.ContextPack.Valid() != nil) {
+		return Assignment{}, ErrInvalid
+	}
+	if fields["modelCalls"] != nil && (a.ModelCalls < 1 || a.ModelCalls > 32 || a.Attempt != 1 || a.Repair != nil || a.ExternalReview != nil || a.ExternalReviewItems != nil) {
 		return Assignment{}, ErrInvalid
 	}
 	if a.Workspace != "" && a.Workspace != WorkspaceOfflineTests {

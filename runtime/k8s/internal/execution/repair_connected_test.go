@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -318,7 +319,8 @@ func TestConnectedToolRepairNeedsRoomForOneToolRun(t *testing.T) {
 	}{{"exhausted", true, 2, "exhausted"}, {"forwarded", true, 3, "forwarded"}, {"repository-without-tools", false, 1, "forwarded"}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := execution.NewToolRepairFixtureForTest(t, c.tools)
-			if _, e := f.Admin.Pool.Exec(`UPDATE model_allocations SET reserved_calls=max_calls-$2 WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID, c.remaining); e != nil {
+			// The allowance is the work item budget's remaining calls (#955).
+			if _, e := f.Admin.Pool.Exec(`UPDATE model_budgets SET reserved_calls=max_calls-$2 WHERE work_item_uuid=$1`, f.Command.WorkItemID, c.remaining); e != nil {
 				t.Fatal(e)
 			}
 			if _, e := repairflow.Handoff(context.Background(), f.Verifier, repairLoad(f, "verifier")); e != nil {
@@ -601,7 +603,7 @@ func TestConnectedRepairRejectsChangedEvidenceBeforeDerivation(t *testing.T) {
 		`UPDATE work_items SET status='blocked'`,
 		`UPDATE intake_heads SET generation=generation+1`,
 		`UPDATE review_feedback SET digest=repeat('a',64)`,
-		`UPDATE model_allocations SET reserved_calls=max_calls`,
+		`UPDATE model_budgets SET reserved_calls=max_calls`,
 		`UPDATE execution_requests SET stop_reason='uncertain'`,
 	} {
 		t.Run(mutation, func(t *testing.T) {
@@ -777,5 +779,216 @@ func TestConnectedRepairTerminalPreservesNewIssueHead(t *testing.T) {
 	var state string
 	if e := f.Admin.Pool.QueryRow(`SELECT status FROM work_items WHERE uuid=$1`, f.Command.WorkItemID).Scan(&state); e != nil || state != "running" {
 		t.Fatal("superseded work changed", state, e)
+	}
+}
+
+// exhaustFirstAttempt spends the whole first allocation, as the first
+// attempt of quarkus issue 21 did (#955): its calls and bytes are reserved in
+// the allocation and, as the ledger does, in the work item budget.
+func exhaustFirstAttempt(t *testing.T, f execution.RepairFixtureForTest) {
+	t.Helper()
+	for _, q := range []string{`UPDATE model_allocations SET reserved_calls=max_calls,reserved_input_bytes=max_input_bytes,reserved_output_bytes=max_output_bytes WHERE work_item_uuid=$1 AND attempt=1`,
+		`UPDATE model_budgets b SET reserved_calls=a.max_calls,reserved_input_bytes=a.max_input_bytes,reserved_output_bytes=a.max_output_bytes FROM model_allocations a WHERE a.work_item_uuid=b.work_item_uuid AND a.attempt=1 AND b.work_item_uuid=$1`} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
+
+// requireReserveAllowance checks the child allowance is exactly the repair
+// reserve: a first attempt that exhausted its allocation still leaves it, the
+// child never gets more, and both attempts together equal the budget.
+func requireReserveAllowance(t *testing.T, f execution.RepairFixtureForTest) {
+	t.Helper()
+	reserve := store.RepairReserve(f.Runtime.Model.Limits, f.Runtime.Model.ResponseLimit)
+	if reserve.Calls < 1 {
+		t.Fatal("fixture budget has no reserve", reserve)
+	}
+	var child, first, budget store.ModelLimits
+	if e := f.Admin.Pool.QueryRow(`SELECT c.max_calls,c.max_input_bytes,c.max_output_bytes,a.max_calls,a.max_input_bytes,a.max_output_bytes,b.max_calls,b.max_input_bytes,b.max_output_bytes
+ FROM repair_model_budgets c JOIN model_budgets b USING(work_item_uuid) JOIN model_allocations a ON a.work_item_uuid=b.work_item_uuid AND a.attempt=1 WHERE b.work_item_uuid=$1`, f.Command.WorkItemID).Scan(
+		&child.Calls, &child.InputBytes, &child.OutputBytes, &first.Calls, &first.InputBytes, &first.OutputBytes, &budget.Calls, &budget.InputBytes, &budget.OutputBytes); e != nil {
+		t.Fatal(e)
+	}
+	if child != reserve || budget != f.Runtime.Model.Limits || first != store.FirstAttemptLimits(budget, f.Runtime.Model.ResponseLimit, true) ||
+		first.Calls+child.Calls != budget.Calls || first.InputBytes+child.InputBytes != budget.InputBytes || first.OutputBytes+child.OutputBytes != budget.OutputBytes {
+		t.Fatal("repair reserve", child, first, budget, reserve)
+	}
+}
+
+func TestConnectedRepairReserveSurvivesAnExhaustedFirstAttempt(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	exhaustFirstAttempt(t, f)
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	requireReserveAllowance(t, f)
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal("child inbox", e)
+	}
+	p, _ := f.Prepare(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil || a.Repair.RemainingCalls != store.RepairReserve(f.Runtime.Model.Limits, f.Runtime.Model.ResponseLimit).Calls {
+		t.Fatal("repair assignment", e)
+	}
+}
+
+func childAllowance(t *testing.T, f execution.RepairFixtureForTest) (child, budget, used store.ModelLimits) {
+	t.Helper()
+	if e := f.Admin.Pool.QueryRow(`SELECT c.max_calls,c.max_input_bytes,c.max_output_bytes,b.max_calls,b.max_input_bytes,b.max_output_bytes,b.reserved_calls,b.reserved_input_bytes,b.reserved_output_bytes
+ FROM repair_model_budgets c JOIN model_budgets b USING(work_item_uuid) WHERE b.work_item_uuid=$1`, f.Command.WorkItemID).Scan(
+		&child.Calls, &child.InputBytes, &child.OutputBytes, &budget.Calls, &budget.InputBytes, &budget.OutputBytes, &used.Calls, &used.InputBytes, &used.OutputBytes); e != nil {
+		t.Fatal(e)
+	}
+	return child, budget, used
+}
+
+func deriveRepairChild(t *testing.T, f execution.RepairFixtureForTest) {
+	t.Helper()
+	if sent, e := repairflow.Handoff(context.Background(), f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+}
+
+// A first attempt that left part of its allocation unused: the child gets
+// the reserve plus that leftover, which is the budget's remaining capacity,
+// so the two attempts together stay within the budget.
+func TestConnectedRepairGetsTheReservePlusTheFirstAttemptLeftover(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	var first store.ModelLimits
+	if e := f.Admin.Pool.QueryRow(`SELECT max_calls-reserved_calls,max_input_bytes-reserved_input_bytes,max_output_bytes-reserved_output_bytes FROM model_allocations WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID).Scan(&first.Calls, &first.InputBytes, &first.OutputBytes); e != nil || first.Calls < 1 {
+		t.Fatal("fixture leftover", first, e)
+	}
+	deriveRepairChild(t, f)
+	child, budget, used := childAllowance(t, f)
+	reserve := store.RepairReserve(budget, f.Runtime.Model.ResponseLimit)
+	want := store.ModelLimits{Calls: reserve.Calls + first.Calls, InputBytes: reserve.InputBytes + first.InputBytes, OutputBytes: reserve.OutputBytes + first.OutputBytes}
+	if child != want || used.Calls+child.Calls != budget.Calls || used.InputBytes+child.InputBytes != budget.InputBytes || used.OutputBytes+child.OutputBytes != budget.OutputBytes {
+		t.Fatal("reserve plus leftover", child, want, budget, used)
+	}
+}
+
+// A work item activated before the reserve (#955) has a first allocation equal
+// to its budget. It keeps the allowance it had: the allocation's leftover,
+// which is the budget's remaining capacity.
+func TestConnectedRepairLegacyAllocationKeepsItsAllowance(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	for _, q := range []string{
+		`UPDATE model_allocations a SET max_calls=b.max_calls,max_input_bytes=b.max_input_bytes,max_output_bytes=b.max_output_bytes FROM model_budgets b WHERE a.work_item_uuid=b.work_item_uuid AND a.attempt=1 AND b.work_item_uuid=$1`,
+		`UPDATE model_allocations SET reserved_calls=max_calls-1 WHERE work_item_uuid=$1 AND attempt=1`,
+		`UPDATE model_budgets SET reserved_calls=max_calls-1 WHERE work_item_uuid=$1`,
+	} {
+		if _, e := f.Admin.Pool.Exec(q, f.Command.WorkItemID); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var old store.ModelLimits
+	if e := f.Admin.Pool.QueryRow(`SELECT max_calls-reserved_calls,max_input_bytes-reserved_input_bytes,max_output_bytes-reserved_output_bytes FROM model_allocations WHERE work_item_uuid=$1 AND attempt=1`, f.Command.WorkItemID).Scan(&old.Calls, &old.InputBytes, &old.OutputBytes); e != nil {
+		t.Fatal(e)
+	}
+	deriveRepairChild(t, f)
+	if child, _, _ := childAllowance(t, f); child != old || child.Calls != 1 {
+		t.Fatal("legacy allowance", child, old)
+	}
+}
+
+// A repair child runs SCC with steps that fit its signed remaining calls
+// (executor.StepsForCalls, #955). A child that spends every call that way
+// ends on its step budget, never on a refused reservation, and its
+// candidate is exported and captured with the step-budget marker.
+func TestConnectedRepairChildAtItsClampedStepBudgetIsCaptured(t *testing.T) {
+	f := execution.NewRepairFixtureForTest(t, true)
+	ctx := context.Background()
+	exhaustFirstAttempt(t, f)
+	deriveRepairChild(t, f)
+	var child string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id FROM execution_repairs WHERE work_item_uuid=$1`, f.Command.WorkItemID).Scan(&child); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal("child inbox", e)
+	}
+	p, l := f.Prepare(t, child)
+	a, e := executor.ParseAssignment(p.Assignment(), authority.Digest(p.Assignment()), time.Now())
+	if e != nil || a.Repair == nil {
+		t.Fatal("repair assignment", e)
+	}
+	profile, e := executor.ParseProfile(f.Profile, a.ProfileSHA256)
+	if e != nil {
+		t.Fatal(e)
+	}
+	calls := a.Repair.RemainingCalls
+	steps := executor.StepsForCalls(profile.MaxSteps, calls)
+	if calls < 2 || steps+1 > calls || steps >= profile.MaxSteps {
+		t.Fatal("repair clamp", calls, steps, profile.MaxSteps)
+	}
+	pod := store.NewID()
+	for _, kind := range []string{"config", "pod", "source"} {
+		if e := l.RunEffect(ctx, kind, func(_ context.Context, in execution.EffectInput) (store.LifecycleResult, error) {
+			r := store.LifecycleResult{UID: pod}
+			if kind == "config" {
+				r.UID = store.NewID()
+			}
+			if kind == "source" {
+				r.Digest = authority.Digest(in.Source)
+				r.Bytes = len(in.Source)
+			}
+			return r, nil
+		}); e != nil {
+			t.Fatal(kind, e)
+		}
+	}
+	scope, e := l.ActivateModel(ctx, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
+	if e != nil {
+		t.Fatal("child model activation", e)
+	}
+	if e = l.RunEffect(ctx, "start", func(context.Context, execution.EffectInput) (store.LifecycleResult, error) {
+		return store.LifecycleResult{UID: pod}, nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	// Every step and the final answer: the child's whole allowance, each
+	// reservation granted.
+	for sequence := 1; sequence <= steps+1; sequence++ {
+		request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"repair step ` + strconv.Itoa(sequence) + `"}]}`)
+		reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, sequence, request)
+		if e != nil || reserved.Reason != "reserved" {
+			t.Fatal("child reservation", sequence, reserved.Reason, e)
+		}
+		ref := reserved.Call.ModelCallRef
+		if decision, e := f.Worker.ClaimModelCall(ctx, ref); e != nil || !decision.Invoke {
+			t.Fatal("child dispatch", e)
+		}
+		response := []byte(`{"choices":[{"message":{"role":"assistant","content":"step"}}]}`)
+		if _, e = f.Worker.FinishModelCall(ctx, ref, 200, response); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = f.Worker.AcknowledgeModelResponse(ctx, ref, authority.Digest(response), 200, len(response)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	bundle, e := workspacebundle.Decode(p.Source())
+	if e != nil {
+		t.Fatal(e)
+	}
+	bundle.Files = append(bundle.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("repaired\n")})
+	exported, e := workspacebundle.Encode(bundle)
+	if e != nil {
+		t.Fatal(e)
+	}
+	record, e := execution.FinishStepBudgetForTest(t, l, pod, exported)
+	if e != nil || record.GenerationEnded != candidate.GenerationEndedStepBudget || record.ModelCalls != steps+1 {
+		t.Fatal("clamped repair child not captured", e, record.GenerationEnded, record.ModelCalls)
 	}
 }

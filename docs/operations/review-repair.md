@@ -12,14 +12,70 @@ The verifier preserves the exact authenticated feedback privately, then sends
 only signed references to the orchestrator. The orchestrator repeats the original
 generation, behavior, review, current issue and policy checks. In one transaction
 it derives a single child allowance and appends the signed worker request.
-Calls and bytes come from the minimum remaining capacity of the original budget
-and allocation. No refund is possible, and the original budget, allocation and
-request deadlines never change; they remain historical facts with the candidate
-and review. When the repair is offered CI tools (the profile has a tool budget
-and the repository's bound manifest declares an offered tool, so the child's
-assignment carries it), fewer than three remaining calls (an edit, one tool
-run and the final answer) is exhaustion, not a child. A repository without CI
-tools on a tool-enabled installation keeps the one-call floor.
+Calls and bytes come from the remaining capacity of the original work item
+budget, which always includes the repair reserve described below. No refund is
+possible, and the original budget, allocation and request deadlines never
+change; they remain historical facts with the candidate and review. When the
+repair is offered CI tools (the profile has a tool budget and the repository's
+bound manifest declares an offered tool, so the child's assignment carries
+it), fewer than three remaining calls (an edit, one tool run and the final
+answer) is exhaustion, not a child. A repository without CI tools on a
+tool-enabled installation keeps the one-call floor.
+
+### Repair reserve
+
+When the generation profile allows a repair (`maxRepairs: 1`, which review
+repair and verification repair both require), the first attempt never gets
+the whole work item budget
+([#955](https://github.com/os-santiago/ai-sdlc/issues/955)). Its model
+allocation is the budget minus a repair reserve (`store.RepairReserve`): a
+quarter of the calls, at least six, never more than half of them, and the same
+share of the input and output bytes. The output share is raised to one response
+limit per reserved call where the budget allows, but it is capped so the first
+attempt keeps at least one response limit of output: with a tight output budget
+the reserve can hold fewer responses than reserved calls, and a repair whose
+remaining output is below one response limit is still `exhausted`. A repair,
+review or verification, gets the budget's remaining capacity: the reserve plus
+whatever the first attempt left unused. Neither attempt can exceed the budget,
+and both together stay within it. An installation without review or
+verification repair keeps the whole budget for the first attempt, and an
+external review repair round has its own allowance and never uses the reserve.
+
+| Budget | First attempt (SCC steps) | Reserve (repair minimum) |
+|---|---|---|
+| 32 calls, 4 MiB in, 8 MiB out (`--generation-steps 32` with an upstream) | 24 calls, 3 MiB, 6 MiB (23 steps) | 8 calls, 1 MiB, 2 MiB |
+| 24 calls, 4 MiB in, 6 MiB out (upstream default) | 18 calls, 3 MiB, 4.5 MiB (17 steps) | 6 calls, 1 MiB, 1.5 MiB |
+| 16 calls, 2 MiB in, 4 MiB out (bundled Codex adapter, 24 steps) | 10 calls, 1.25 MiB, 2.5 MiB (9 steps) | 6 calls, 0.75 MiB, 1.5 MiB |
+
+The first attempt's signed assignment carries its call allocation
+(`modelCalls`), and the launcher clamps SCC's step budget to one less
+(`executor.StepsForCalls`). A review or verification repair child gets the
+same clamp from its signed `remainingCalls`: 7 steps for an 8-call
+allowance. SCC counts every tool as a step and makes at most one model call
+per step plus the final answer, so a generation that uses its whole
+allocation ends on its step budget, and that candidate is exported, captured
+(`generationEnded=step-budget`) and goes through the same verification and
+review, instead of having a model call refused, which ends the generation
+without a candidate. `ActivateModel` derives the first attempt's allocation
+from the same reviewed model policy and refuses an assignment that disagrees.
+An external review repair round keeps the profile's step budget.
+
+The trade-off is that the first attempt has fewer calls and steps. Before the
+reserve, a repair got only the first allocation's leftover: on quarkus issue 21
+the first attempt used 29 of 32 calls, its repair got 3, spent them and stopped
+`uncertain`, so the review cycle was wasted. Now that first attempt would end
+on its 23-step budget with its candidate captured, and a review or
+verification refusal would leave its repair at least 8 calls. A first attempt
+that fits keeps the same outcome. The bundled Codex adapter's first attempt
+drops from 24 steps to 9, because its 16 calls are shared with the reserve.
+The reserve is fixed in code, derived only from the reviewed budget, response
+limit and profile, so every component and every replay computes the same
+allocation; it adds no configuration, schema or upgrade step.
+`ActivateLifecycleModel`, the path that creates a first attempt's budget and
+allocation, refuses any other split (the lower-level `CreateModelAllocation`
+ledger primitive still accepts any allocation within the budget). A candidate
+whose first allocation was the whole budget (activated before this change)
+keeps its old allowance, which is the same leftover as before.
 
 The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.

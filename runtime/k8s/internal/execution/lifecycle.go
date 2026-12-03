@@ -96,6 +96,9 @@ func samePrepared(p Prepared, c Command, in PreparationInputs) bool {
 	if (a.ExternalReview == nil) != (c.ExternalReview == nil) || (c.ExternalReview != nil && (a.ExternalReview.Lineage.ID() != c.ExternalReview.RoundID || a.TreeSHA256 != c.ExternalReview.StartTreeSHA256)) {
 		return false
 	}
+	if calls, e := firstAttemptModelCalls(c, in); e != nil || a.ModelCalls != calls {
+		return false
+	}
 	return err == nil && a.WorkItemID == c.WorkItemID && a.Attempt == c.Attempt && a.Repository == c.Repository && a.SourceSHA == c.SourceSHA && a.ProfileSHA256 == c.ProfileSHA256 && a.AuthorityRevision == c.AuthorityRevision && a.ExpiresAt == c.ExpiresAt && bytes.Equal(in.Profile, p.profile) && bytes.Equal(in.ADev, p.adev)
 }
 func stopLifecycleClaim(db *store.DB, claim store.ExecutionClaim) {

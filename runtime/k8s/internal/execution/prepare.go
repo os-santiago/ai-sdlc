@@ -32,6 +32,10 @@ type PreparationInputs struct {
 	Policy        authority.Policy
 	Intake        intake.Config
 	Profile, ADev []byte
+	// Model is the installation's reviewed model policy. A first attempt
+	// whose profile allows a repair carries its call allocation
+	// (firstAttemptModelCalls); other preparations ignore it.
+	Model ModelPolicy
 }
 type PreparationLoader func(context.Context) (PreparationInputs, error)
 
@@ -221,6 +225,9 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	// profile enables them, so the assignment of a profile without tools is
 	// unchanged.
 	assignment.Tools = toolsForProfile(in.Profile, c.ProfileSHA256, assignment.Tools)
+	if assignment.ModelCalls, err = firstAttemptModelCalls(c, in); err != nil {
+		return Prepared{}, err
+	}
 	var parent store.VerificationCandidate
 	if c.Repair != nil {
 		a, p, e := repairPreparation(ctx, db, in.Policy, c)
@@ -424,6 +431,29 @@ func WorkspaceFor(repository, projectSHA256 string) string {
 
 // toolsForProfile keeps the manifest's tool spec only when the installation's
 // generator profile has a tool budget.
+// firstAttemptModelCalls is Assignment.ModelCalls for command c: the first
+// attempt's call allocation when its profile allows a repair, so the work
+// item budget keeps the repair reserve (store.FirstAttemptLimits), and 0 for
+// a repair child, an external review round or a profile without repairs.
+// ActivateModel derives the same value from the same reviewed inputs and
+// refuses a mismatch.
+func firstAttemptModelCalls(c Command, in PreparationInputs) (int, error) {
+	if c.Repair != nil || c.ExternalReview != nil {
+		return 0, nil
+	}
+	p, err := executor.ParseProfile(in.Profile, c.ProfileSHA256)
+	if err != nil {
+		return 0, ErrAuthority
+	}
+	if p.MaxRepairs != 1 {
+		return 0, nil
+	}
+	if !in.Model.valid() {
+		return 0, ErrAuthority
+	}
+	return store.FirstAttemptLimits(in.Model.Limits, in.Model.ResponseLimit, true).Calls, nil
+}
+
 func toolsForProfile(profile []byte, digest string, spec *generatortools.Spec) *generatortools.Spec {
 	if p, err := executor.ParseProfile(profile, digest); err != nil || p.Tools == nil {
 		return nil

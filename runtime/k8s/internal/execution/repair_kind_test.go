@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
@@ -219,8 +221,24 @@ func runRepairKind(t *testing.T, composition bool) {
 	if e != nil {
 		t.Fatal("actual child controller", execution.DiagnosticStage(e), "calls", calls.Load())
 	}
-	if record.RequestID != child || record.Changes != 2 || record.ModelCalls != 3 || calls.Load() != 3 || !feedbackSeen.Load() || !parentSeen.Load() {
-		t.Fatal("repair did not preserve parent and consume private feedback", record.Changes, record.ModelCalls, calls.Load(), feedbackSeen.Load(), parentSeen.Load())
+	// The child's SCC steps fit its signed remaining calls (#955): with two
+	// steps the scripted read and write use them all and the generation ends
+	// on its step budget, its candidate captured, before a third call; with
+	// more steps the model's final answer is the third call.
+	assignment, e := executor.ParseAssignment(prepared.Assignment(), authority.Digest(prepared.Assignment()), time.Now())
+	if e != nil || assignment.Repair == nil {
+		t.Fatal("child assignment", e)
+	}
+	profile, e := executor.ParseProfile(f.Profile, assignment.ProfileSHA256)
+	if e != nil {
+		t.Fatal(e)
+	}
+	wantCalls, wantEnded := int32(3), ""
+	if executor.StepsForCalls(profile.MaxSteps, assignment.Repair.RemainingCalls) == 2 {
+		wantCalls, wantEnded = 2, candidate.GenerationEndedStepBudget
+	}
+	if record.RequestID != child || record.Changes != 2 || record.ModelCalls != int(wantCalls) || calls.Load() != wantCalls || record.GenerationEnded != wantEnded || !feedbackSeen.Load() || !parentSeen.Load() {
+		t.Fatal("repair did not preserve parent and consume private feedback", record.Changes, record.ModelCalls, calls.Load(), record.GenerationEnded, feedbackSeen.Load(), parentSeen.Load())
 	}
 	var after, state, reason, cleanup string
 	if e = f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b`).Scan(&after); e != nil || after != original {
