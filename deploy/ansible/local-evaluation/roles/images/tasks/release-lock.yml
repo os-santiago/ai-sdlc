@@ -47,3 +47,21 @@
     fail_msg: "{{ ai_sdlc_images_lock | dirname }}/console-images.json is missing or pins another revision."
     quiet: true
   when: ai_sdlc_images_include_console | bool
+
+- name: Check the delivery image pin beside it
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_images_lock | dirname }}/delivery-images.json"
+    follow: false
+  register: ai_sdlc_images_release_delivery
+  when: ai_sdlc_images_include_delivery | bool
+
+- name: Require the delivery pin of the revision
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_images_release_delivery.stat.isreg | default(false)
+      - >-
+        (lookup('ansible.builtin.file', ai_sdlc_images_lock | dirname + '/delivery-images.json') | from_json).revision
+        | default('') == ai_sdlc_revision
+    fail_msg: "{{ ai_sdlc_images_lock | dirname }}/delivery-images.json is missing or pins another revision."
+    quiet: true
+  when: ai_sdlc_images_include_delivery | bool

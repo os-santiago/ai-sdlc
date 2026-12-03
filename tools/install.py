@@ -223,6 +223,29 @@ def delivery_uri(password):
     return 'postgresql://aisdlc_delivery_controller:' + password + '@ai-sdlc-postgres:5432/ai_sdlc?sslmode=disable'
 
 
+def valid_production_url(value):
+    """The chart's console.productionUrl grammar (values.schema.json, the
+    same pattern as flowconsole.ProductionURLPattern), read from the chart
+    so the installer never admits a URL the chart or the console refuses."""
+    schema = json.loads((ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/values.schema.json').read_text())
+    rule = schema['properties']['console']['properties']['productionUrl']
+    # The pattern admits ASCII only, so after it characters are bytes.
+    return value != '' and re.fullmatch(rule['pattern'], value) is not None and len(value) <= rule['maxLength']
+
+
+def console_options(args, delivery):
+    """Flow console values beyond enabling it: the progress bars count the
+    outer loop exactly when the delivery station runs, and the production
+    link is shown only when given. Without either the values, and so the
+    render, are unchanged."""
+    options = {}
+    if delivery:
+        options['outerLoop'] = True
+    if args.production_url is not None:
+        options['productionUrl'] = args.production_url
+    return options
+
+
 def delivery_images(path, lock):
     """Read the reviewed delivery controller image pin written by
     install_images.py --include-delivery, from the same signed main run as
@@ -618,6 +641,7 @@ def _main(argv, stack):
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--delivery-images', type=Path, help='Reviewed delivery-images.json from tools/install_images.py --include-delivery; default: beside the image lock')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
+    parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console')
     parser.add_argument('--dependency-proxy', help='Deploy the in-cluster dependency proxy for maven, npm or maven,npm (docs/operations/dependency-cache.md); omitting it on a later install removes it')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
@@ -733,6 +757,11 @@ def _main(argv, stack):
         raise ValueError('--console-images requires --flow-console')
     if args.flow_console and args.platform == 'konflux':
         raise ValueError('--flow-console is not supported on the Konflux platform yet')
+    if args.production_url is not None:
+        if not args.flow_console:
+            raise ValueError('--production-url requires --flow-console')
+        if not valid_production_url(args.production_url):
+            raise ValueError('--production-url must be an absolute http or https URL without credentials (at most 512 bytes)')
     if args.external_review_repair and not (args.publication and args.merge and args.independent_review):
         raise ValueError('External review repair requires publication, merge and independent review')
     if args.external_review_repair is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -915,6 +944,7 @@ def _main(argv, stack):
                 preview_values['dependencyProxy'] = dependency_proxy
             if args.flow_console:
                 preview_values['console'] = {'enabled': True}
+                preview_values['console'].update(console_options(args, delivery))
                 if console_digest is not None:
                     preview_values['console']['digest'] = console_digest
             json.dump(preview_values, preview); preview.flush()
@@ -1202,7 +1232,7 @@ def _main(argv, stack):
         public_values['delivery'] = {'enabled': True, 'digest': delivery_digest}
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
-        public_values['console'] = {'enabled': True, 'digest': console_digest}
+        public_values['console'] = {'enabled': True, 'digest': console_digest, **console_options(args, delivery)}
     if intake_values is not None:
         public_values['intake'] = intake_values
     if args.profile in ('candidate', 'verification'):

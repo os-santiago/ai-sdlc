@@ -46,6 +46,12 @@ Requirements:
 The installer and the chart each check the scope again, and so does the
 controller on every poll.
 
+With `--flow-console` as well, the installer sets `console.outerLoop`, so
+the progress bars count the four delivery milestones (11 instead of 7).
+`--production-url <url>` (requires `--flow-console`) sets
+`console.productionUrl`, the production link of the per-flow view; the
+installer checks it against the chart's grammar before any effect.
+
 The installer creates the database credential the same way as the flow
 console's:
 

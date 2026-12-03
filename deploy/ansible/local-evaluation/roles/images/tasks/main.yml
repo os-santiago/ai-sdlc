@@ -38,6 +38,21 @@
     quiet: true
   when: ai_sdlc_images_mode == 'run' and ai_sdlc_images_lock_stat.stat.exists
 
+- name: Check for the delivery image pin
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_images_dir }}/delivery-images.json"
+  register: ai_sdlc_images_delivery_stat
+  when: ai_sdlc_images_mode == 'run'
+
+- name: Refuse an image set without the delivery pin
+  ansible.builtin.assert:
+    that: ai_sdlc_images_delivery_stat.stat.exists or not ai_sdlc_images_include_delivery | bool
+    fail_msg: >-
+      {{ ai_sdlc_images_dir }} has an image lock but no delivery-images.json; set ai_sdlc_images_dir to a new
+      directory (or remove that one) and rerun.
+    quiet: true
+  when: ai_sdlc_images_mode == 'run' and ai_sdlc_images_lock_stat.stat.exists
+
 - name: Build the image lock
   when: ai_sdlc_images_mode == 'run' and not ai_sdlc_images_lock_stat.stat.exists
   block:
@@ -112,7 +127,8 @@
              + (['--include-console'] if ai_sdlc_images_include_console | bool else [])
              + (['--include-build'] if ai_sdlc_images_include_build | bool else [])
              + (['--include-release'] if ai_sdlc_images_include_release | bool else [])
-             + (['--include-browser'] if ai_sdlc_images_include_browser | bool else []) }}
+             + (['--include-browser'] if ai_sdlc_images_include_browser | bool else [])
+             + (['--include-delivery'] if ai_sdlc_images_include_delivery | bool else []) }}
         chdir: "{{ ai_sdlc_run_dir }}"
       changed_when: true
 
