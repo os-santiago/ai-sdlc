@@ -48,7 +48,19 @@ func bounded(path string, limit int64) ([]byte, error) {
 // load reads the reviewed scope on every poll: the authority policy and the
 // project manifest it binds, which must declare a delivery section.
 func load() (deliveryflow.Installed, error) {
-	raw, err := bounded(policyPath, 128*1024)
+	return loadScope(policyPath, bootstrap.ProjectManifestPath())
+}
+
+// loadScope also installs the bound manifest as this process's project
+// scope (project.SetInstalled), as bootstrap.Authority does for the other
+// components: verifying a merged record checks project.Supported for its
+// repository, which without it admits only the built-in references, so
+// every merge of a manifest-installed repository read as unverified. Any
+// refusal clears the scope, so no stale manifest survives a failed reload.
+func loadScope(policyFile, manifestFile string) (deliveryflow.Installed, error) {
+	var installed *project.Manifest
+	defer func() { project.SetInstalled(installed) }()
+	raw, err := bounded(policyFile, 128*1024)
 	if err != nil {
 		return deliveryflow.Installed{}, err
 	}
@@ -56,7 +68,7 @@ func load() (deliveryflow.Installed, error) {
 	if err != nil || policy.ProjectSHA256 == "" {
 		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
 	}
-	manifest, err := project.Load(bootstrap.ProjectManifestPath(), policy)
+	manifest, err := project.Load(manifestFile, policy)
 	if err != nil {
 		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
 	}
@@ -64,6 +76,7 @@ func load() (deliveryflow.Installed, error) {
 	if !ok {
 		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
 	}
+	installed = &manifest
 	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section}, nil
 }
 
