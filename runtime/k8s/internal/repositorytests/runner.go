@@ -27,12 +27,14 @@ import (
 )
 
 // Bounds of a JUnit report read from the workspace. The report is decoded as
-// a stream (issue 961): MaxReportStreamBytes bounds the bytes read, not the
-// memory held, which keeps only names, statuses and one digest per open
-// suite (see parseJUnit).
+// a stream (issue 961): MaxReportStreamBytes bounds the bytes read, and
+// MaxElementDepth the decoder's stack of open elements, which, unlike the
+// suites, ignored elements could otherwise grow with the report (see
+// parseJUnit).
 const (
 	MaxReportStreamBytes = 64 * 1024 * 1024
 	MaxSuiteDepth        = 16
+	MaxElementDepth      = 256
 	MaxNameBytes         = 1024
 )
 
@@ -353,20 +355,30 @@ func neutralizeIllegal(raw []byte) ([]byte, bool) {
 // neutralizeChunk is how many bytes neutralizingReader reads at a time.
 const neutralizeChunk = 32 * 1024
 
-// neutralizingReader streams neutralizeIllegal: its output is, byte for
-// byte, neutralizeIllegal of its whole input, whatever the chunk boundaries.
-// It applies the same bytewise replacement, never parses or rewrites markup,
-// and ends a chunk only where neutralizeIllegal cannot depend on the bytes
-// that follow (safeCut). The tail, a numeric reference or UTF-8 sequence
-// that may still be incomplete, waits for the next chunk.
+// maxOpenReference is the longest numeric reference neutralizingReader
+// holds back verbatim while waiting for its end. A longer one (leading
+// zeros, or digits past the largest character) is consumed digit by digit
+// in constant memory (longReference).
+const maxOpenReference = 64
+
+// neutralizingReader streams neutralizeIllegal. For every input whose
+// numeric references are at most maxOpenReference bytes long, its output is
+// byte for byte neutralizeIllegal of the whole input, whatever the chunk
+// boundaries: it applies the same bytewise replacement, never parses or
+// rewrites markup, and ends a chunk only where neutralizeIllegal cannot
+// depend on the bytes that follow (safeCut). The tail, a numeric reference
+// or UTF-8 sequence that may still be incomplete, waits for the next chunk.
+// A longer reference is rewritten to an equivalent short form (see
+// longReference), so memory stays bounded.
 type neutralizingReader struct {
 	src      io.Reader
-	chunk    int    // bytes read at a time (more while a reference is open)
-	pending  []byte // read, not yet neutralized
-	buf      []byte // backing store of out
-	out      []byte // neutralized, not yet returned
-	err      error  // io.EOF once src is exhausted, or src's read error
-	replaced bool   // whether anything was replaced so far
+	chunk    int            // bytes read at a time
+	pending  []byte         // read, not yet neutralized
+	long     *longReference // an open reference past maxOpenReference
+	buf      []byte         // backing store of out
+	out      []byte         // neutralized, not yet returned
+	err      error          // io.EOF once src is exhausted, or src's read error
+	replaced bool           // whether anything was replaced so far
 }
 
 func (n *neutralizingReader) Read(p []byte) (int, error) {
@@ -381,30 +393,119 @@ func (n *neutralizingReader) Read(p []byte) (int, error) {
 	return c, nil
 }
 
-// fill reads one chunk and neutralizes what is safe. While a reference
-// stays open each read is at least as long as what is pending, so even a
-// reference with millions of digits costs linear time.
+// fill reads one chunk and neutralizes what is safe. Any read error other
+// than io.EOF, even one returned with data, is kept and ends the stream.
 func (n *neutralizingReader) fill() {
 	have := len(n.pending)
-	size := max(n.chunk, have)
-	n.pending = slices.Grow(n.pending, size)[:have+size]
-	m, err := io.ReadFull(n.src, n.pending[have:])
+	n.pending = slices.Grow(n.pending, n.chunk)[:have+n.chunk]
+	m, err := readFull(n.src, n.pending[have:])
 	n.pending = n.pending[:have+m]
-	cut := len(n.pending)
-	switch err {
-	case nil:
-		cut = safeCut(n.pending)
-	case io.EOF, io.ErrUnexpectedEOF:
-		n.err = io.EOF
-	default:
+	eof := err == io.EOF
+	if err != nil && !eof {
 		n.err = err
 		return
 	}
-	chunk, replaced := neutralizeIllegal(n.pending[:cut])
-	n.replaced = n.replaced || replaced
-	n.buf = append(n.buf[:0], chunk...)
+	n.buf = n.buf[:0]
+	rest := n.pending
+	if n.long != nil {
+		rest = n.continueLong(rest, eof)
+	}
+	if n.long == nil {
+		cut := len(rest)
+		if !eof {
+			cut = safeCut(rest)
+		}
+		chunk, replaced := neutralizeIllegal(rest[:cut])
+		n.replaced = n.replaced || replaced
+		n.buf = append(n.buf, chunk...)
+		rest = rest[cut:]
+		if len(rest) > maxOpenReference {
+			n.long = newLongReference(rest)
+			rest = nil
+		}
+	}
+	n.pending = append(n.pending[:0], rest...)
 	n.out = n.buf
-	n.pending = append(n.pending[:0], n.pending[cut:]...)
+	if eof {
+		n.err = io.EOF
+	}
+}
+
+// readFull fills p unless src ends or fails first, and returns src's own
+// error (io.EOF only for a real end), unlike io.ReadFull.
+func readFull(src io.Reader, p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		m, err := src.Read(p[n:])
+		if n += m; err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// longReference is an open numeric reference longer than maxOpenReference:
+// "&#" or "&#x" followed only by digits so far. Only its base and its value,
+// saturated above the largest character, are kept. When it ends it is
+// written in a short form the decoder treats exactly like the original:
+// U+FFFD for a reference neutralizeIllegal replaces, "&#<decimal>;" for a
+// legal one (the same character where references are decoded), and
+// "&#0" or "&#x0" before the byte that ended an unterminated one (still
+// not a reference where references are decoded, and inert text inside
+// comments, CDATA, processing instructions and declarations, which digits
+// cannot end).
+type longReference struct {
+	base  int
+	value uint64
+}
+
+func newLongReference(b []byte) *longReference {
+	l := &longReference{base: 10}
+	digits := b[2:]
+	if digits[0] == 'x' {
+		l.base, digits = 16, digits[1:]
+	}
+	l.add(digits)
+	return l
+}
+
+// add consumes the leading digits of b and returns how many there were.
+func (l *longReference) add(b []byte) int {
+	for i, c := range b {
+		d, ok := digitValue(c, l.base)
+		if !ok {
+			return i
+		}
+		if l.value = l.value*uint64(l.base) + uint64(d); l.value > unicode.MaxRune {
+			l.value = unicode.MaxRune + 1
+		}
+	}
+	return len(b)
+}
+
+// continueLong consumes the open long reference's digits from b, writes its
+// short form once it ends, and returns the bytes after it.
+func (n *neutralizingReader) continueLong(b []byte, eof bool) []byte {
+	l := n.long
+	i := l.add(b)
+	if i == len(b) && !eof {
+		return nil
+	}
+	n.long = nil
+	switch {
+	case i < len(b) && b[i] == ';' && l.value <= unicode.MaxRune && xmlChar(rune(l.value)):
+		n.buf = append(append(append(n.buf, "&#"...), strconv.FormatUint(l.value, 10)...), ';')
+		return b[i+1:]
+	case i < len(b) && b[i] == ';':
+		n.buf = append(n.buf, illegalPlaceholder...)
+		n.replaced = true
+		return b[i+1:]
+	case l.base == 16:
+		n.buf = append(n.buf, "&#x0"...)
+	default:
+		n.buf = append(n.buf, "&#0"...)
+	}
+	return b[i:]
 }
 
 // safeCut returns the length of a prefix of b that
@@ -516,12 +617,15 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // It decodes the report as a stream of tokens (issue 961) and keeps only
 // suite, class and case names, statuses, and one digest per open suite. The
 // character data of system-out, system-err, failure and error bodies,
-// properties and any other element is discarded token by token, so a
-// verbose report costs memory for its largest single text run (bounded by
-// MaxReportStreamBytes), never for the whole report. It reads exactly what
-// the former whole-document parser read: the root element, then the rest of
-// the report only to enforce the byte bound and to learn whether anything
-// was replaced. Every report that parsed before yields the same map.
+// properties and any other element is discarded token by token. The
+// decoder still holds one token at a time: a verbose report costs memory for
+// its largest single token (one text run, or one tag with its attributes,
+// such as a failure message attribute), bounded by MaxReportStreamBytes,
+// never for the whole report. It reads exactly what the former
+// whole-document parser read: the root element, then the rest of the report
+// only to enforce the byte bound and to learn whether anything was
+// replaced. Every report that parsed before yields the same map, unless its
+// elements nest past MaxElementDepth.
 //
 // Characters XML 1.0 does not allow are replaced on the fly
 // (neutralizingReader), so control characters in captured output or failure
@@ -533,8 +637,11 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // report: names are never compared after a replacement.
 //
 // A report with several faults is refused with one of them: an unreadable
-// or over-size report first, then malformed XML, then a name with the
-// placeholder, then the first other bound it exceeds in document order.
+// or over-size report first, then malformed XML (unless elements nest past
+// MaxElementDepth before it), then a name with the placeholder seen before
+// any other bound was exceeded, then the first bound exceeded in document
+// order. Parsing stops tracking names at the first bound, so a placeholder
+// name after it does not change the reason.
 func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
 	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
 	clean := &neutralizingReader{src: limited, chunk: neutralizeChunk}
@@ -583,7 +690,8 @@ var statusRank = map[string]int{Pass: 0, Skip: 1, Fail: 2}
 
 // decode reads tokens up to the end of the root element and returns the
 // decoder's error, if any. After a refusal it keeps reading, without
-// tracking anything, so that malformed XML still refuses as report-parse.
+// tracking anything, so that malformed XML still refuses as report-parse,
+// except past MaxElementDepth, where it stops at once (report-too-deep).
 // The elements the verdict ignores, and everything inside them, are only
 // counted.
 func (s *junitStream) decode(d *xml.Decoder) error {
@@ -595,7 +703,12 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 		}
 		switch t := token.(type) {
 		case xml.StartElement:
-			open++
+			if open++; open > MaxElementDepth {
+				if s.refusal == nil {
+					s.refusal = refuse(RunnerFailureReportTooDeep)
+				}
+				return nil
+			}
 			if s.refusal == nil && (ignored > 0 || !s.start(t)) {
 				ignored++
 			}
