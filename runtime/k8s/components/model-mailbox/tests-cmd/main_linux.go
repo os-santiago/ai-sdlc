@@ -153,11 +153,15 @@ func writeTerminationCode(path string, err error) {
 // repositorytests.FailureSummary: failing test names and compiler error
 // locations with their bounded, sanitized compiler messages only.
 //
-//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose] [summarize]
+// With the locate argument (the cross run) a failed run's result line also
+// carries repositorytests.CompileErrors: the repository files the compiler
+// reported errors in, which the compile-failure rule of the decision reads.
+//
+//	repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs> [analyze] [diagnose] [summarize] [locate]
 func runRepositoryTests(ctx context.Context, args []string, out io.Writer, parent, uidPath string) error {
-	analyze, diagnose, summarize, ok := runFlags(args)
+	analyze, diagnose, summarize, locate, ok := runFlags(args)
 	if !ok || len(args[4]) != 1 || args[4][0] < '1' || args[4][0] > '3' {
-		return runnerFailure(repositorytests.RunnerFailureUsage, "usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose] [summarize]")
+		return runnerFailure(repositorytests.RunnerFailureUsage, "usage: repository-tests run <verification.json> <scratch> <source-sha> <tree-sha256> <runs 1-3> [analyze] [diagnose] [summarize] [locate]")
 	}
 	runs := int(args[4][0] - '0')
 	f, err := os.Open(args[0])
@@ -226,7 +230,7 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	// results.
 	results := make([]repositorytests.Run, 0, len(workspaces))
 	for _, workspace := range workspaces {
-		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize}
+		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize, Locate: locate}
 		result, err := runner.Run(ctx)
 		if err != nil {
 			return runnerFailureWrap(repositorytests.RunnerFailureRunError, err)
@@ -260,10 +264,11 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 }
 
 // runFlags reads the optional arguments after the five positional ones:
-// analyze, then diagnose, then summarize, each at most once, in that order.
-func runFlags(args []string) (analyze, diagnose, summarize, ok bool) {
+// analyze, then diagnose, then summarize, then locate, each at most once, in
+// that order.
+func runFlags(args []string) (analyze, diagnose, summarize, locate, ok bool) {
 	if len(args) < 5 {
-		return false, false, false, false
+		return false, false, false, false, false
 	}
 	flags := args[5:]
 	if len(flags) > 0 && flags[0] == repositorytests.AnalyzeArgument {
@@ -275,7 +280,10 @@ func runFlags(args []string) (analyze, diagnose, summarize, ok bool) {
 	if len(flags) > 0 && flags[0] == repositorytests.SummarizeArgument {
 		summarize, flags = true, flags[1:]
 	}
-	return analyze, diagnose, summarize, len(flags) == 0
+	if len(flags) > 0 && flags[0] == repositorytests.LocateArgument {
+		locate, flags = true, flags[1:]
+	}
+	return analyze, diagnose, summarize, locate, len(flags) == 0
 }
 
 func readUID(path string) (string, error) {

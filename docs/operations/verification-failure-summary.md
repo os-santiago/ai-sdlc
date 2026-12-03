@@ -202,7 +202,11 @@ only) sets `AI_SDLC_VERIFICATION_FAILURE_SUMMARY=true` on the runtime
 configuration. The verifier then passes the runner a new last argument,
 `summarize`, in the candidate run's pod only. The baseline and the cross run
 never get it, so their result lines, and the proof digests of a passing
-verification, are unchanged.
+verification, are unchanged. The cross and candidate runs get another argument,
+`locate`, in every installation: the cross run's compile error files and the
+candidate run's class keys are evidence for the
+[compile-failure rule](../architecture/generic-inner-loop.md#verification-with-the-repositorys-own-tests-repository-testsv1),
+not a failure summary. `locate` comes after `summarize`.
 
 **Upgrade order.** As with the operator excerpt
 ([executor-failure-diagnostics](executor-failure-diagnostics.md)), upgrade the

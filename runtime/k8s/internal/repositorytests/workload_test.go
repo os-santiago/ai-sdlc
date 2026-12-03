@@ -169,7 +169,8 @@ func TestRunsShareSettingsAndTheCandidateRepeats(t *testing.T) {
 // Digests of the pods rendered on main before analysis existed: a manifest
 // without analysis must render every run byte for byte as before, except
 // the diagnose argument the baseline and candidate runners now get (never
-// the cross run's) and the stated termination message defaults.
+// the cross run's), the locate argument the cross and candidate runners get
+// (issue 972) and the stated termination message defaults.
 func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 	want := map[string]string{
 		RunBaseline:  "7edc86efb09dcb3d7e892a609f8fe0c17e8c1a85e101ede22b87177f2c1452dd",
@@ -211,12 +212,16 @@ func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 			delete(c, "terminationMessagePolicy")
 		}
 		command := container["command"].([]any)
+		if locates := len(command) > 7 && command[len(command)-1] == LocateArgument; locates != Locates(run) || locates == (run == RunBaseline) {
+			t.Fatal(run, "locate argument", command)
+		}
+		if Locates(run) {
+			command = command[:len(command)-1]
+		}
 		if diagnoses := len(command) == 8 && command[7] == DiagnoseArgument; diagnoses != Diagnoses(run) || diagnoses == (run == RunCross) {
 			t.Fatal(run, "diagnose argument", command)
 		}
-		if Diagnoses(run) {
-			container["command"] = command[:7]
-		}
+		container["command"] = command[:7]
 		raw, _ := json.Marshal(w)
 		if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want[run] {
 			t.Fatalf("%s pod changed: %s", run, got)
@@ -243,6 +248,12 @@ func TestPodsWithAnalysisAnalyzeBaselineAndCandidateOnly(t *testing.T) {
 		extra := 0
 		if analyzes {
 			extra = 2 * 90
+		}
+		if Locates(run) {
+			if command[len(command)-1] != LocateArgument {
+				t.Fatal(run, "locate argument", command)
+			}
+			command = command[:len(command)-1]
 		}
 		if (len(command) == 9 && command[7] == AnalyzeArgument && command[8] == DiagnoseArgument) != analyzes || (!analyzes && len(command) != 7) {
 			t.Fatal(run, "runner command", command)
@@ -383,7 +394,7 @@ func TestSummarizeArgumentOnlyOnTheCandidate(t *testing.T) {
 			}
 			continue
 		}
-		if len(after) != len(before)+1 || after[len(after)-1] != SummarizeArgument || after[len(after)-2] != DiagnoseArgument {
+		if len(after) != len(before)+1 || after[len(after)-1] != LocateArgument || after[len(after)-2] != SummarizeArgument || after[len(after)-3] != DiagnoseArgument {
 			t.Fatal(run, "summarize argument", after)
 		}
 	}

@@ -298,6 +298,11 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 	files, _ := json.Marshal(s.ChangedTestFiles)
 	text := fmt.Sprintf("Verification with the repository's own tests: baseline exit %d, candidate tests on the base code exit %d, candidate exit %d over %d runs, %d failing-to-passing tests, %d regressions. Changed test files: %s.",
 		s.BaselineExitCode, s.CrossExitCode, s.CandidateExitCode, s.CandidateRuns, s.FailToPass, s.Regressions, files)
+	if s.CompileFailToPass > 0 {
+		compiled, _ := json.Marshal(s.CompileErrorFiles)
+		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
+			s.CompileFailToPass, compiled)
+	}
 	if s.Weak {
 		text += " This is a weak result (no per-test report): it shows only that the changed tests fail on the base code. Judge whether they test the requested behaviour, rather than failing for another reason."
 	}

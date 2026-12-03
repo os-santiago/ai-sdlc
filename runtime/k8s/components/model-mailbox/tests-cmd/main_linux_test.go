@@ -369,21 +369,26 @@ func TestDiagnoseArgumentAloneKeepsTheOutputExcerpt(t *testing.T) {
 func TestRunFlagsOrderAndSummarize(t *testing.T) {
 	base := []string{"settings", "scratch", "source", "tree", "1"}
 	for _, tc := range []struct {
-		flags                        []string
-		analyze, diagnose, summarize bool
-		ok                           bool
+		flags                                []string
+		analyze, diagnose, summarize, locate bool
+		ok                                   bool
 	}{
-		{nil, false, false, false, true},
-		{[]string{"diagnose", "summarize"}, false, true, true, true},
-		{[]string{"analyze", "diagnose", "summarize"}, true, true, true, true},
-		{[]string{"summarize"}, false, false, true, true},
-		{[]string{"summarize", "diagnose"}, false, false, false, false},
-		{[]string{"summarize", "summarize"}, false, false, false, false},
-		{[]string{"other"}, false, false, false, false},
+		{nil, false, false, false, false, true},
+		{[]string{"diagnose", "summarize"}, false, true, true, false, true},
+		{[]string{"analyze", "diagnose", "summarize"}, true, true, true, false, true},
+		{[]string{"summarize"}, false, false, true, false, true},
+		{[]string{"locate"}, false, false, false, true, true},
+		{[]string{"summarize", "locate"}, false, false, true, true, true},
+		{[]string{"analyze", "diagnose", "summarize", "locate"}, true, true, true, true, true},
+		{[]string{"locate", "summarize"}, false, false, false, false, false},
+		{[]string{"locate", "locate"}, false, false, false, false, false},
+		{[]string{"summarize", "diagnose"}, false, false, false, false, false},
+		{[]string{"summarize", "summarize"}, false, false, false, false, false},
+		{[]string{"other"}, false, false, false, false, false},
 	} {
-		analyze, diagnose, summarize, ok := runFlags(append(append([]string{}, base...), tc.flags...))
-		if ok != tc.ok || (ok && (analyze != tc.analyze || diagnose != tc.diagnose || summarize != tc.summarize)) {
-			t.Fatal(tc.flags, analyze, diagnose, summarize, ok)
+		analyze, diagnose, summarize, locate, ok := runFlags(append(append([]string{}, base...), tc.flags...))
+		if ok != tc.ok || (ok && (analyze != tc.analyze || diagnose != tc.diagnose || summarize != tc.summarize || locate != tc.locate)) {
+			t.Fatal(tc.flags, analyze, diagnose, summarize, locate, ok)
 		}
 	}
 }
