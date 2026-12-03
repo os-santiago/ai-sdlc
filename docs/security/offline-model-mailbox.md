@@ -16,6 +16,32 @@ Requests are limited to 128 KiB, responses to 256 KiB, one outstanding request,
 the call window (`--wait-seconds`, 60 s by default). HTTP headers, reads, writes
 (exchange deadline + 5 s) and idle connections also have finite bounds.
 
+### Request compaction
+
+SCC resends its whole conversation on every call, so a long generation (for
+example a review repair that reads many files after its prompt with the
+injected review findings) grows towards the 128 KiB bound. The mailbox reads
+a request body of at most 1 MiB. A request over 126 KiB (the bound less 2 KiB
+for the fixed notes the review broker may add) is compacted before validation
+and publication: the content of tool result messages (`role: "tool"`) is
+replaced, oldest first, by a fixed marker the model reads, until the request
+fits:
+
+```text
+[ai-sdlc: this earlier tool result (N bytes) was removed to keep the model request under 129024 bytes. Call the tool again, for a smaller part, if you still need it.]
+```
+
+The system and user prompts, the assistant turns and their tool calls, every
+`tool_call_id`, and the message count and order keep their bytes, so the
+conversation stays well formed. The same request always compacts to the same
+bytes, and the published request (and its digest) is exactly what the model is
+offered. A request that does not fit even with every tool result compacted (for
+example a prompt over the bound), or a body over 1 MiB, is refused with `413
+request_too_large` and nothing is published; the stop is deterministic, not an
+uncertain model call. The mailbox logs only counts and sizes:
+`model request compacted toolResults=N bytes=N compactedBytes=N` or
+`model request refused reason=request-too-large bytes=N`.
+
 ### Calls longer than 300 seconds
 
 SCC calls the mailbox with Node's global `fetch`. Its built-in undici

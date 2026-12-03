@@ -24,7 +24,10 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 		&child.budgetUsed.Calls, &child.budgetUsed.InputBytes, &child.budgetUsed.OutputBytes, &expiry, &responseLimit)
 	if errors.Is(err, sql.ErrNoRows) {
 		var bound bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1)`, l.allocationID).Scan(&bound); err != nil || bound {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1)`, l.allocationID).Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
 			return errModelPolicy
 		}
 		return lockExternalRepairModel(ctx, tx, l)
@@ -44,6 +47,11 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
  JOIN model_allocations a ON a.id=r.child_allocation_id
  JOIN execution_models m ON m.allocation_id=a.id
  WHERE r.child_allocation_id=$1`, l.allocationID, l.workItem, responseLimit, expiry).Scan(&parentState, &parentReason, &linked)
+	// No joined lineage row is a binding the policy refuses; any other
+	// error is the database's, never reported as a policy refusal.
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if err != nil || !linked || work != l.workItem || parentState != "stopped" || parentReason != "candidate-captured" ||
 		child.budget.Calls > l.budget.Calls-l.budgetUsed.Calls || child.budget.InputBytes > l.budget.InputBytes-l.budgetUsed.InputBytes || child.budget.OutputBytes > l.budget.OutputBytes-l.budgetUsed.OutputBytes {
 		return errModelPolicy
@@ -93,7 +101,10 @@ func lockExternalRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) er
 		&child.budgetUsed.Calls, &child.budgetUsed.InputBytes, &child.budgetUsed.OutputBytes, &expiry, &responseLimit)
 	if errors.Is(err, sql.ErrNoRows) {
 		var bound bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions WHERE child_allocation_id=$1)`, l.allocationID).Scan(&bound); err != nil || bound {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_repair_executions WHERE child_allocation_id=$1)`, l.allocationID).Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
 			return errModelPolicy
 		}
 		return nil
@@ -111,6 +122,11 @@ func lockExternalRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) er
  JOIN execution_models m ON m.allocation_id=a.id
  JOIN execution_requests r ON r.id=m.request_id
  WHERE x.child_allocation_id=$1`, l.allocationID, l.workItem, responseLimit, expiry).Scan(&linked)
+	// No joined lineage row is a binding the policy refuses; any other
+	// error is the database's, never reported as a policy refusal.
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if err != nil || !linked || work != l.workItem {
 		return errModelPolicy
 	}

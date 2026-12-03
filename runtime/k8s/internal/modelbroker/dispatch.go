@@ -167,7 +167,13 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	if d.DB == nil || d.Provider == nil || d.Mailbox == nil || d.Authority == nil {
 		return result, ErrRejected
 	}
-	if len(request.Payload) == 0 || len(request.Payload) > modelmailbox.MaxRequestBytes || len(profileRaw) == 0 || len(profileRaw) > executor.MaxProfileBytes {
+	// A request no call can admit is named apart from configuration: the
+	// same bytes are refused every time, before anything is read or reserved.
+	if len(request.Payload) > modelmailbox.MaxRequestBytes {
+		stage = "request-too-large"
+		return result, ErrRejected
+	}
+	if len(request.Payload) == 0 || len(profileRaw) == 0 || len(profileRaw) > executor.MaxProfileBytes {
 		return result, ErrRejected
 	}
 	// Own the exact bytes before validation/reservation; caller-owned slices must
@@ -208,11 +214,24 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	stage = "reservation"
 	decision, err := d.DB.ReserveModelCallWithin(ctx, allocation, scope.PodUID, int(request.Sequence), request.Payload, profile.CallWindow())
 	if err != nil {
+		// A deterministic refusal (store.ModelRefusal) reserved nothing and
+		// no retry of these bytes can pass, so it is rejected by its reason
+		// (reservation-request-too-large, reservation-model-policy). Any
+		// other error may have committed and stays uncertain.
+		if reason := store.ModelRefusalReason(err); reason != "" {
+			stage = "reservation-" + reason
+			return result, ErrRejected
+		}
 		d.abandon(ctx, ref)
 		return result, ErrUncertain
 	}
 	if decision.Reason != "reserved" && decision.Reason != "existing" {
 		result.Outcome = decision.Reason
+		// The ledger's own bounded decision names the stop, for example
+		// reservation-budget-exhausted; an unexpected one keeps reservation.
+		if reservationRefusalStage.MatchString("reservation-" + decision.Reason) {
+			stage = "reservation-" + decision.Reason
+		}
 		return result, ErrNotClaimed
 	}
 	ref = decision.Call.ModelCallRef
@@ -344,10 +363,10 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 // request content or a command. It can safely be emitted by the controller.
 func SafeFailureStage(stage string) string {
 	switch stage {
-	case "configuration", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
+	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
 		return stage
 	}
-	if publicationWorkerExit.MatchString(stage) || publicationHelperExit.MatchString(stage) || authorizationRefusalStage.MatchString(stage) {
+	if publicationWorkerExit.MatchString(stage) || publicationHelperExit.MatchString(stage) || authorizationRefusalStage.MatchString(stage) || reservationRefusalStage.MatchString(stage) {
 		return stage
 	}
 	return "unknown"
@@ -377,6 +396,12 @@ func refusedStage(stage string, err error) string {
 // The refusal steps of Dispatcher.authorize and the execution lifecycle's
 // Authorize; any other text stays unknown.
 var authorizationRefusalStage = regexp.MustCompile(`^authorization-(reservation|dispatch|publication)-(authority|deadline|claim-expired|scope-expired|busy|stopped|scope|panic|phase|model-proof|model-policy|prepared|binding|claim|claim-read|inputs|record|repair|external-review|snapshot|snapshot-stale|reload|manifest)$`)
+
+// reservationRefusalStage names a reservation that was refused rather than
+// uncertain: a deterministic store.ModelRefusal (request-too-large,
+// model-policy, budget-exhausted) or a committed ledger decision that
+// reserved nothing. A bare "reservation" stays the uncertain storage outcome.
+var reservationRefusalStage = regexp.MustCompile(`^reservation-(request-too-large|model-policy|budget-exhausted|pod-mismatch|model-mismatch|inactive|replay-mismatch|response-handoff-pending|sequence-mismatch|pending)$`)
 
 func safePublicationStage(stage string) string {
 	switch stage {

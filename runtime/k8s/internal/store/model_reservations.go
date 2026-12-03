@@ -217,24 +217,30 @@ func (db *DB) ReserveModelCall(ctx context.Context, allocation, podUID string, s
 // ReserveModelCallWithin reserves one call whose expiry is bounded by window
 // (the profile's per-call window, 60-600 s), the allocation and the budget.
 func (db *DB) ReserveModelCallWithin(ctx context.Context, allocation, podUID string, sequence int, payload []byte, window time.Duration) (ModelDecision, error) {
+	// These checks read only the arguments: a refusal here is deterministic
+	// (ModelRefusal), never a storage outcome.
+	refused := ModelRefusal{RefusalModelPolicy}
 	if window < time.Minute || window > 10*time.Minute {
-		return ModelDecision{}, errModelPolicy
+		return ModelDecision{}, refused
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var d ModelDecision
+	if len(payload) > modelmailbox.MaxRequestBytes {
+		return d, ModelRefusal{RefusalRequestTooLarge}
+	}
 	if modelmailbox.ValidateRequest(payload) != nil {
-		return d, errModelPolicy
+		return d, refused
 	}
 	r := ModelCallRef{allocation, podUID, modelmailbox.Digest(payload), sequence}
 	if !validModelRef(r) {
-		return d, errModelPolicy
+		return d, refused
 	}
 	var request struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(payload, &request); err != nil {
-		return d, errModelPolicy
+		return d, refused
 	}
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		l, err := lockModel(ctx, tx, allocation)
@@ -318,6 +324,12 @@ func (db *DB) ReserveModelCallWithin(ctx context.Context, allocation, podUID str
 		d = ModelDecision{Reason: "reserved", Call: ModelCall{ModelCallRef: r, State: "reserved", InputBytes: len(payload), ResponseLimit: l.responseLimit, ExpiresAt: expires}}
 		return nil
 	})
+	// errModelPolicy from the transaction is a ledger binding the policy
+	// refuses (lockModel never returns it for a database error), and the
+	// transaction rolled back: a deterministic refusal, nothing reserved.
+	if errors.Is(err, errModelPolicy) {
+		return ModelDecision{}, refused
+	}
 	if err != nil {
 		return ModelDecision{}, err
 	}

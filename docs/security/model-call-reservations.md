@@ -34,6 +34,15 @@ charges their actual size. Nested messages and tools remain untrusted provider
 input; this is not validation of tool authority or a complete provider schema.
 No executor-provided byte count, destination, claimed budget or digest is trusted.
 
+A request the ledger can never admit is refused with a typed
+`store.ModelRefusal` and an enumerated reason, never a storage error:
+`request-too-large` (over 128 KiB), `model-policy` (call window, request
+schema, call reference, model JSON, or a durable binding such as a repair
+allowance that does not bind its lineage, refused inside a transaction that
+rolled back) and, for the independent review journal, `budget-exhausted`.
+Nothing is reserved. Any other error may have committed and stays uncertain;
+a database error is never reported as a policy refusal.
+
 The reservation charges one call and the allocation's **maximum response size**
 up front. Completion, failure, timeout and cancellation do not refund it. Parent
 and allocation counters update in the same transaction. Different allocations
