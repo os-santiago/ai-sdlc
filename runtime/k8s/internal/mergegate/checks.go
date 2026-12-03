@@ -1,28 +1,58 @@
 package mergegate
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // concludedFailure is the set of check run conclusions that end a required
 // check as failed: the run completed and the forge will not turn it into a
-// pass without a new run. "stale" (the forge gave up on a run that never
-// completed), "neutral" and "skipped" are not failures: a required check with
-// one of them is not a pass for this gate either, so it keeps waiting as
-// before.
-var concludedFailure = map[string]bool{"failure": true, "cancelled": true, "timed_out": true, "action_required": true}
+// pass without a new run. "cancelled" is not one: a concurrency group's
+// cancel-in-progress, or a re-trigger on the same commit, can show only the
+// cancelled run before its replacement exists, so it keeps waiting. "stale"
+// (the forge gave up on a run that never completed), "neutral" and
+// "skipped" are not failures either: a required check with one of them is
+// not a pass for this gate, so it keeps waiting as before.
+var concludedFailure = map[string]bool{"failure": true, "timed_out": true, "action_required": true, "startup_failure": true}
 
 // checkState is one bounded observation of the head's checks. Ready: every
 // required check passed and nothing else is pending or failed. Failed: a
-// required check, from its required app, concluded as failed
-// (concludedFailure) and no run of that name on the head is still pending, so
-// a re-run that is queued or in progress again counts as pending.
+// required check failed for good (requiredFailed).
 type checkState struct {
 	Ready, Failed bool
+}
+
+// requiredFailed judges the runs of one required check name from its
+// required app. The forge's latest filter keeps one run per check suite, so
+// two workflows with the same job name, or one workflow fired by two
+// events, both appear. The check failed for good only when no run is pending
+// (a queued or in-progress re-run keeps the wait), none succeeded, and the
+// newest run (by completion time, then ID) concluded as a failure
+// (concludedFailure). A run without a readable completion time makes the
+// judgement unknown, so it keeps waiting.
+func requiredFailed(group []checkRun) bool {
+	var newest checkRun
+	var newestAt time.Time
+	for _, r := range group {
+		if r.Status != "completed" || r.Conclusion == "success" {
+			return false
+		}
+		at, e := time.Parse(time.RFC3339, r.CompletedAt)
+		if e != nil {
+			return false
+		}
+		if newest.ID == 0 || at.After(newestAt) || (at.Equal(newestAt) && r.ID > newest.ID) {
+			newest, newestAt = r, at
+		}
+	}
+	return newest.ID != 0 && concludedFailure[newest.Conclusion]
 }
 
 type checkRun struct {
 	ID                       int64
 	Name, Status, Conclusion string
 	HeadSHA                  string `json:"head_sha"`
+	CompletedAt              string `json:"completed_at"`
 	App                      struct{ ID int64 }
 }
 
@@ -55,21 +85,14 @@ func (c *Client) checks(ctx context.Context, head string, required []RequiredChe
 		if len(group) == 0 {
 			ready = false
 		}
-		pending, concluded := false, false
 		for _, r := range group {
 			if r.App.ID != expected.AppID || r.Status != "completed" || r.Conclusion != "success" {
 				ready = false
 			}
-			switch {
-			case r.App.ID != expected.AppID:
-				// A run from another app is not the required check.
-			case r.Status != "completed":
-				pending = true
-			case concludedFailure[r.Conclusion]:
-				concluded = true
-			}
 		}
-		if concluded && !pending {
+		// A group from another app is not the required check (every run
+		// of one name has the same app, checked above).
+		if len(group) > 0 && group[0].App.ID == expected.AppID && requiredFailed(group) {
 			failed = true
 		}
 	}

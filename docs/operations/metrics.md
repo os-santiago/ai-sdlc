@@ -52,7 +52,7 @@ credentials or error text.
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
-| `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, or `merged-outside` the controller |
+| `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 
@@ -157,10 +157,9 @@ counts and the gateway-side reason; those are not metrics.
 
 `ai_sdlc_deliveries_total{outcome}` counts the release manager's claimed
 attempts: `published` (a pull request was opened), `publication-stopped`,
-`merged` and `merge-stopped`. A publication stopped because a required check
-failed (`merge-required-check-failed`, see the
-[merge controller](merge-controller.md#a-required-check-failed)) also counts as
-`merge-stopped`. Idle cycles and standing quarantine are polled states, not
+`merged`, `merge-stopped` and `required-check-failed` (a publication stopped
+because a required check failed for good, see the
+[merge controller](merge-controller.md#a-required-check-failed)). Idle cycles and standing quarantine are polled states, not
 attempts, and are not counted.
 
 ### Publication reconciliations
@@ -236,7 +235,7 @@ A wait is current for 30 minutes, or for three estimated selection cycles
 capped at a day, so a waiting pull request still counts between its turns
 however long the backlog. A pull request's wait ends when the gate next
 observes it ready, closed or merged; `ai_sdlc_merge_parked{reason}` then
-counts it while it is parked (`closed` or `merged-outside`). A poll that handles a queued request, a reconciliation or a stop, or
+counts it while it is parked (`closed`, `merged-outside` or `refusal-denied`). A poll that handles a queued request, a reconciliation or a stop, or
 observes another pull request, changes nothing, so the gauges do not drop
 while a pull request still waits. Unknown reasons are dropped, not recorded.
 When the merge loop cannot run because its credential or runtime is
@@ -309,12 +308,12 @@ Expected series per component:
 | `ai_sdlc_stops_total` | 256 | Fewer than 20: one per stop class actually seen |
 | `ai_sdlc_model_calls_total` | 18 | Fewer than 8 |
 | `ai_sdlc_model_call_duration_seconds` | 18 label sets × 16 lines | Fewer than 8 label sets |
-| `ai_sdlc_deliveries_total` | 4 | 4 |
+| `ai_sdlc_deliveries_total` | 5 | 4 to 5 |
 | `ai_sdlc_publication_reconciliations_total` | 20 | Fewer than 4 |
 | `ai_sdlc_merge_reconciliations_total` | 6 | Fewer than 3 |
 | `ai_sdlc_merge_waiting` | 5 | 5 (release manager only) |
 | `ai_sdlc_merge_unresolved_review_threads` | 1 | 1 (release manager only) |
-| `ai_sdlc_merge_parked` | 2 | 2 (release manager only) |
+| `ai_sdlc_merge_parked` | 3 | 3 (release manager only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 

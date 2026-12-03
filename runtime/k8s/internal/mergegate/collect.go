@@ -97,9 +97,11 @@ type Observation struct {
 	// them all, waits on them and reports no count (UnresolvedThreads 0).
 	UnresolvedThreadsUnknown bool `json:"unresolvedThreadsUnknown,omitempty"`
 	// RequiredCheckFailed is set, with "checks-not-passed", when a required
-	// check run on the expected head concluded as failed (failure,
-	// cancelled, timed_out or action_required) and no run of that name is
-	// pending again. It is terminal for the merge request, not a wait: the
+	// check on the expected head failed for good: no run of that name is
+	// pending or succeeded, and the newest concluded failure, timed_out,
+	// action_required or startup_failure (see requiredFailed; cancelled
+	// keeps waiting). Required commit statuses are not judged: they only
+	// wait. It is terminal for the merge request, not a wait: the
 	// merge controller stops the publication with ReasonRequiredCheckFailed
 	// instead of waiting until its authority expires. A ready gate never
 	// carries it.

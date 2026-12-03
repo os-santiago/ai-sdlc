@@ -21,7 +21,7 @@ import (
 func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	for state, outcome := range map[string]string{
 		"pull-request-published": "published", "publication-stopped": "publication-stopped",
-		"merge-complete": "merged", "merge-stopped": "merge-stopped", mergeflow.StateRequiredCheckFailed: "merge-stopped",
+		"merge-complete": "merged", "merge-stopped": "merge-stopped", mergeflow.StateRequiredCheckFailed: "required-check-failed",
 	} {
 		before, _ := metrics.Default.Sample("ai_sdlc_deliveries_total", outcome)
 		countDelivery(state)
@@ -41,7 +41,7 @@ func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	}
 	for _, outcome := range metrics.DeliveryOutcomes {
 		found := false
-		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped"} {
+		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped", mergeflow.StateRequiredCheckFailed} {
 			found = found || deliveryOutcome(state) == outcome
 		}
 		if !found {

@@ -56,7 +56,8 @@ selected for 30 minutes, and each further consecutive closed observation
 doubles that, up to 16 hours, after which it is parked for a week (or until
 the release manager restarts). Any other observation ends the backoff, so a
 reopened pull request resumes. Nothing is written. Parked publications are
-counted in `ai_sdlc_merge_parked{reason}` (`closed`, `merged-outside`; see
+counted in `ai_sdlc_merge_parked{reason}` (`closed`, `merged-outside`, and
+`refusal-denied` from [a required check failed](#a-required-check-failed); see
 [metrics](metrics.md#merge-waits)). To deliver the issue again, delete the
 branch and re-label the issue (the
 [re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later));
@@ -107,25 +108,32 @@ it until its authority expires (issue #964). The gate
 (`mergegate.Observation.RequiredCheckFailed`) reports it, together with
 `checks-not-passed`, when all of the following hold:
 
-- a check run with a required context, from the required app, on the expected
-  head (the published commit, or the last pushed
-  [external review](external-review-repair.md) round's result) has status
-  `completed` and conclusion `failure`, `cancelled`, `timed_out` or
-  `action_required`;
-- no run of that name on the head is pending (any status other than
-  `completed`): a re-run that is queued or in progress again counts as
-  pending, so the gate keeps waiting;
+- the check runs with a required context, from the required app, on the
+  expected head (the published commit, or the last pushed
+  [external review](external-review-repair.md) round's result) are all
+  `completed` and none succeeded. A run that is queued or in progress (for
+  example a re-run) keeps the gate waiting. So does a passing run of the same
+  name: the forge's latest filter keeps one run per check suite, so two
+  workflows with the same job name, or one workflow fired by two events, both
+  appear, and a pass from either is not a failure for good;
+- the newest of those runs (by completion time, then ID) concluded
+  `failure`, `timed_out`, `action_required` or `startup_failure`. A run
+  without a readable completion time keeps the gate waiting;
 - the observation is stable: the gate reads the head's checks twice per
   observation, and a change between the reads (for example a re-run starting)
   makes the observation unavailable, never terminal.
 
-Other conclusions keep their earlier meaning: `stale` (the forge gave up on a
-run that never completed), `neutral` and `skipped` are not a pass for a
-required check and not a failure either, so the gate keeps waiting on them. A
-failed check that is not required, a failed commit status, a run of the
-required name from another app and an unavailable observation also keep the
-publication waiting (or, for a forge read error, stop the poll safely); none of
-them stops the publication.
+`cancelled` is not a failure for good: a concurrency group that cancels the
+run in progress, or a re-trigger on the same commit, can show only the
+cancelled run before its replacement exists, so the gate keeps waiting. Other
+conclusions keep their earlier meaning: `stale` (the forge gave up on a run
+that never completed), `neutral` and `skipped` are not a pass for a required
+check and not a failure either, so the gate keeps waiting on them. A failed
+check that is not required, a failed commit status (required commit-status
+contexts are not judged, they only wait), a run of the required name from
+another app and an unavailable observation also keep the publication waiting
+(or, for a forge read error, stop the poll safely); none of them stops the
+publication.
 
 The release manager then signs a merge command bound to that terminal gate
 observation and records it with `MergeJournal.RefuseMerge`. The journal
@@ -147,12 +155,15 @@ the publication is not selected again. The release manager logs:
 merge reconciliation: merge-required-check-failed pull_request=22 reasons=checks-not-passed,native-merge-not-ready
 ```
 
-counts the outcome in `ai_sdlc_deliveries_total{outcome="merge-stopped"}`,
+counts the outcome in `ai_sdlc_deliveries_total{outcome="required-check-failed"}`,
 and the [flow console](flow-console.md) shows the flow *stopped at merged:
-required-check-failed*. A stop that cannot be recorded (for example an
-observation that expired before signing) logs `merge reconciliation stopped
-safely: merge-refusal-denied` or `merge-observation-expired` and is retried on
-the next poll. To deliver the issue again after fixing the cause, follow the
+required-check-failed*. An observation that expired before signing logs `merge reconciliation stopped
+safely: merge-observation-expired` and is retried on the next poll. A stop the
+journal refuses to record (for example a binary running before migration 0053,
+or a head that a pushed round has just replaced) logs `merge reconciliation
+stopped safely: merge-refusal-denied` and parks the publication with reason
+`refusal-denied`, with the same backoff as a closed pull request (30 minutes,
+doubling), so the stop is not logged and counted on every poll. To deliver the issue again after fixing the cause, follow the
 [re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later).
 Migration 0053 admits the reason. It only relaxes the reason check, so it is
 listed in `store.RelaxationMigrations` and a configuration upgrade applies it.

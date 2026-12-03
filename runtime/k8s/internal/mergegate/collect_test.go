@@ -153,7 +153,7 @@ func fixtureAPIForRepository(t *testing.T, mode, repository string) (*Client, *a
 			}
 			runs := []map[string]any{}
 			for i, check := range policy.Required {
-				runs = append(runs, map[string]any{"id": i + 1, "name": check.Context, "head_sha": expected.HeadSHA, "app": map[string]any{"id": check.AppID}, "status": "completed", "conclusion": "success"})
+				runs = append(runs, map[string]any{"id": i + 1, "name": check.Context, "head_sha": expected.HeadSHA, "app": map[string]any{"id": check.AppID}, "status": "completed", "conclusion": "success", "completed_at": "2026-12-03T10:00:00Z"})
 			}
 			switch mode {
 			case "wrong-app":
@@ -166,6 +166,29 @@ func fixtureAPIForRepository(t *testing.T, mode, repository string) (*Client, *a
 				runs[0]["conclusion"] = "timed_out"
 			case "action-required-check":
 				runs[0]["conclusion"] = "action_required"
+			case "startup-failure-check":
+				runs[0]["conclusion"] = "startup_failure"
+			case "missing-completed-at":
+				runs[0]["conclusion"] = "failure"
+				delete(runs[0], "completed_at")
+			case "older-failed-newer-passed", "older-passed-newer-failed", "both-suites-failed", "older-failed-newer-cancelled":
+				// Two check suites report the same required name (two
+				// workflows with the same job, or two events): the latest
+				// filter returns one run per suite.
+				pair := map[string]string{
+					"older-failed-newer-passed":    "failure,success",
+					"older-passed-newer-failed":    "success,failure",
+					"both-suites-failed":           "failure,timed_out",
+					"older-failed-newer-cancelled": "failure,cancelled",
+				}[mode]
+				older, newer, _ := strings.Cut(pair, ",")
+				runs[0]["conclusion"] = older
+				second := map[string]any{}
+				for k, v := range runs[0] {
+					second[k] = v
+				}
+				second["id"], second["conclusion"], second["completed_at"] = 40, newer, "2026-12-03T10:05:00Z"
+				runs = append(runs, second)
 			case "stale-check":
 				runs[0]["conclusion"] = "stale"
 			case "neutral-required":
@@ -417,12 +440,18 @@ func TestAuthenticatedGateNamesEachReviewBlocker(t *testing.T) {
 	}
 }
 
-// A required check that concluded as failed on the expected head is terminal
-// (RequiredCheckFailed); a pending, re-run, stale, neutral, optional or
-// foreign-app check is not, and keeps the gate waiting.
+// A required check that failed for good on the expected head is terminal
+// (RequiredCheckFailed); a pending, re-run, cancelled, stale, neutral,
+// optional or foreign-app check, a passing run of the same name from
+// another suite, a commit status, or a run without a completion time is
+// not, and keeps the gate waiting.
 func TestAuthenticatedGateTellsAConcludedFailureFromAPendingCheck(t *testing.T) {
 	for mode, failed := range map[string]bool{
-		"failed-check": true, "cancelled-check": true, "timed-out-check": true, "action-required-check": true, "duplicate-required-failure": true,
+		"failed-check": true, "timed-out-check": true, "action-required-check": true, "startup-failure-check": true, "both-suites-failed": true,
+		// A success or a cancellation of the same name, or a newer
+		// cancelled run, is not a failure for good.
+		"cancelled-check": false, "duplicate-required-failure": false, "older-failed-newer-passed": false, "older-passed-newer-failed": false,
+		"older-failed-newer-cancelled": false, "missing-completed-at": false,
 		"pending-check": false, "failed-check-rerun-pending": false, "duplicate-required-pending": false, "stale-check": false,
 		"neutral-required": false, "skipped-required": false, "failed-optional": false, "failed-status": false, "wrong-app-failure": false,
 		"missing-check": false, "unresolved-thread": false,

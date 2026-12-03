@@ -620,8 +620,10 @@ func deliveryOutcome(state string) string {
 		return "publication-stopped"
 	case "merge-complete":
 		return "merged"
-	case "merge-stopped", mergeflow.StateRequiredCheckFailed:
+	case "merge-stopped":
 		return "merge-stopped"
+	case mergeflow.StateRequiredCheckFailed:
+		return "required-check-failed"
 	}
 	return ""
 }

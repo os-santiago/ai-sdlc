@@ -375,6 +375,10 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			case errors.Is(e, store.ErrMergeRoundOpen):
 				// Falls through to the wait below.
 			case e != nil:
+				// Backs off like a closed pull request, so a refusal the
+				// journal keeps denying stops (and logs) once per park,
+				// not every poll.
+				park = ParkRefusalDenied
 				return "merge-refusal-denied", ErrMerge
 			default:
 				if r.Stopped != nil {

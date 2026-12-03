@@ -154,3 +154,37 @@ func TestMergeRequiredCheckFailedWaitsForAnOpenExternalReviewRound(t *testing.T)
 		t.Fatal("stop after the round could no longer push", state, e)
 	}
 }
+
+// A refusal binds the head the pull request keeps: when a round pushed a new
+// head after the controller derived the expected one (here during the gate
+// observation), the journal re-derives the head from the round chain and
+// refuses the stale refusal, records nothing, and the publication backs off
+// (ParkRefusalDenied) instead of stopping every poll.
+func TestMergeRefusalForAStaleHeadIsRefusedAndBacksOff(t *testing.T) {
+	h := newRetryHarness(t)
+	ctx := context.Background()
+	h.r.Rotation = &mergeflow.Rotation{}
+	pushed := false
+	h.r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
+		h.observations++
+		if !pushed {
+			pushed = true
+			insertExternalRound(t, h.f, externalRoundRow{round: 1, parent: e.HeadSHA, state: "pushed", resultHead: strings.Repeat("d", 40), resultTree: strings.Repeat("e", 40),
+				handoff: handoffID('1'), republication: "publication-" + strings.Repeat("9", 64)})
+		}
+		return mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64),
+			RequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed}, ObservedAt: time.Now()}, nil
+	})
+	if state, e := h.r.PollOnce(ctx); e == nil || state != "merge-refusal-denied" {
+		t.Fatal("stale-head refusal", state, e)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests`) != 0 {
+		t.Fatal("a refusal for a head the pull request left was recorded")
+	}
+	if w := h.r.Rotation.Waits(); w.Parked[mergeflow.ParkRefusalDenied] != 1 {
+		t.Fatal("denied refusal not parked", w.Parked)
+	}
+	if state, e := h.r.PollOnce(ctx); e != nil || state != "" || h.observations != 1 {
+		t.Fatal("denied refusal retried every poll", state, e, h.observations)
+	}
+}
