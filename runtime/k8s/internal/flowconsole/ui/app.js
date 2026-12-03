@@ -1,5 +1,5 @@
 // AI-SDLC flow console: vanilla JS, no dependencies. It consumes
-// ai-sdlc.flow-event/v2 events from /events (Server-Sent Events) and draws one
+// ai-sdlc.flow-event/v3 events from /events (Server-Sent Events) and draws one
 // swimlane per issue with ordered stage bars. All event text is inserted with
 // textContent or SVG text nodes, never as HTML.
 //
@@ -24,14 +24,15 @@
 (function () {
   'use strict';
 
-  const STAGES = ['intake', 'admission', 'planning', 'execution', 'verification', 'review', 'publication', 'external-review', 'merge'];
-  const STAGE_INITIAL = { intake: 'I', admission: 'A', planning: 'P', execution: 'G', verification: 'V', review: 'R', publication: 'P', 'external-review': 'E', merge: 'M' };
+  // The outer loop (flow-event v3, delivery-controller) follows the merge.
+  const STAGES = ['intake', 'admission', 'planning', 'execution', 'verification', 'review', 'publication', 'external-review', 'merge', 'build', 'release', 'deploy', 'production-verify'];
+  const STAGE_INITIAL = { intake: 'I', admission: 'A', planning: 'P', execution: 'G', verification: 'V', review: 'R', publication: 'P', 'external-review': 'E', merge: 'M', build: 'B', release: 'L', deploy: 'D', 'production-verify': 'O' };
   // Categorical hues validated for the dark surface, in the palette's
   // CVD-safe adjacent order and assigned in flow order.
   // Light steps are the same hues stepped for the light surface.
   const STAGE_COLORS = {
-    dark: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#d95926', review: '#199e70', publication: '#c98500', 'external-review': '#2fa5b5', merge: '#d55181' },
-    light: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#eb6834', review: '#1baf7a', publication: '#eda100', 'external-review': '#33b5c6', merge: '#e87ba4' },
+    dark: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#d95926', review: '#199e70', publication: '#c98500', 'external-review': '#2fa5b5', merge: '#d55181', build: '#7a6fd0', release: '#5b8f3a', deploy: '#b0603a', 'production-verify': '#3a9a8f' },
+    light: { intake: '#8f8e86', admission: '#8f8e86', planning: '#8f8e86', execution: '#3987e5', verification: '#eb6834', review: '#1baf7a', publication: '#eda100', 'external-review': '#33b5c6', merge: '#e87ba4', build: '#9188e0', release: '#6fa84a', deploy: '#c9744a', 'production-verify': '#4ab3a7' },
   };
   const STAGE_COLOR = Object.assign({}, STAGE_COLORS.dark);
 

@@ -120,6 +120,49 @@ class ImageResolutionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             images.select_artifacts(wrong, RUN, SHA, include_console=True)
 
+    def test_delivery_image_is_its_own_class_selected_only_on_request(self):
+        # The optional delivery controller publishes delivery-image-*: never
+        # in a default lock, selected and signature-verified only on request.
+        responses = {'actions/runs/123': json.dumps(run()).encode()}
+        catalog = {'total_count': 0, 'artifacts': []}
+        for component in sorted(images.ARTIFACT_COMPONENTS):
+            data, metadata = archive(component)
+            catalog['artifacts'].append(metadata)
+            responses['actions/artifacts/' + str(metadata['id']) + '/zip'] = data
+        data, metadata = archive('worker', changes={'component': 'delivery-controller'}, filename='delivery-controller.json')
+        catalog['artifacts'].append(dict(metadata, id=201, name='delivery-image-delivery-controller'))
+        responses['actions/artifacts/201/zip'] = data
+        catalog['total_count'] = len(catalog['artifacts'])
+        responses['actions/runs/123/artifacts?per_page=100'] = json.dumps(catalog).encode()
+        class API:
+            def get(self, path):
+                return responses[path]
+        default_lock, default_evidence = images.resolve(API(), RUN, SHA, verify=False)
+        self.assertNotIn('delivery-controller', default_evidence['images'])
+        verifier = FakeVerifier()
+        lock, evidence = images.resolve(API(), RUN, SHA, include_delivery=True,
+                                        verify=lambda ids: images.verify_publication(verifier, ids, SHA))
+        self.assertEqual(lock, default_lock)
+        self.assertEqual(evidence['images']['delivery-controller']['digest'], DIGEST_B)
+        self.assertIn(('delivery-controller', DIGEST_B, SHA), verifier.calls)
+        with self.assertRaises(images.ImageSignatureRejected):
+            images.resolve(API(), RUN, SHA, include_delivery=True,
+                           verify=lambda ids: images.verify_publication(FakeVerifier({'delivery-controller': images.ImageSignatureRejected}), ids, SHA))
+        missing = dict(catalog, artifacts=catalog['artifacts'][:-1], total_count=catalog['total_count'] - 1)
+        with self.assertRaises(ValueError):
+            images.select_artifacts(missing, RUN, SHA, include_delivery=True)
+        wrong = json.loads(json.dumps(catalog))
+        wrong['artifacts'][-1]['name'] = 'delivery-image-worker'
+        with self.assertRaises(ValueError):
+            images.select_artifacts(wrong, RUN, SHA, include_delivery=True)
+        # Published under the console class, it is refused.
+        console = json.loads(json.dumps(catalog))
+        console['artifacts'][-1]['name'] = 'console-image-delivery-controller'
+        with self.assertRaises(ValueError):
+            images.select_artifacts(console, RUN, SHA, include_console=True)
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
+        self.assertEqual(workflow.count("matrix.component == 'delivery-controller' && 'delivery-image'"), 2)
+
     def test_rejects_unreviewed_or_failed_run_before_artifacts(self):
         cases = [{'event': 'pull_request'}, {'head_branch': 'build/unreviewed'}, {'head_sha': 'c' * 40},
                  {'conclusion': 'failure'}, {'status': 'in_progress'}, {'path': '.github/workflows/other.yml'},

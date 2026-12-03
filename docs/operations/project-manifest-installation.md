@@ -408,7 +408,7 @@ digest of the base image you pushed to the registry.
 | Field | Rule |
 |---|---|
 | `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment) and differ from the chart's runtime namespace. It cannot be a cluster, platform or runtime namespace: `default`, `openshift`, `konflux`, `cert-manager`, `local-path-storage`, `kind-registry`, `build-service`, `integration-service`, `release-service`, any `kube-*`, `openshift-*`, `tekton-*` or `konflux-*` namespace, or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `ai-sdlc-browser`, `ai-sdlc-vuln-intake`, `ai-sdlc-platform`) |
-| `registry` | `host:port` with a port from 1 to 65535 and a cluster-local host: a Service DNS name (`name.namespace.svc` or `name.namespace.svc.cluster.local`) or a private (RFC 1918) IPv4 address. Loopback, link-local (including cloud metadata), unspecified and public addresses, `localhost`, short names, a scheme, credentials, a path, a query and IPv6 literals are refused |
+| `registry` | `host:port` with a port from 1 to 65535 and a cluster-local host: a Service DNS name (`name.namespace.svc` or `name.namespace.svc.cluster.local`) or a private (RFC 1918) IPv4 address. Loopback, link-local (including cloud metadata), unspecified and public addresses, `localhost`, short names, a scheme, credentials, a path, a query and IPv6 literals are refused. With `--delivery` it must be the pinned delivery registry, `registry.ai-sdlc-delivery.svc.cluster.local:5000` |
 | `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest. Each repository path component starts and ends with a lowercase letter or digit, separated only by `.`, `_`, `__` or dashes (OCI distribution) |
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
@@ -462,9 +462,13 @@ installation the namespace is checked again against the environment its
 authority policy is bound to. The option sets the chart's `delivery.enabled`,
 which refuses to render without merge, without a bound manifest whose
 `delivery.namespace` equals the policy environment, or when that namespace is
-the runtime namespace. The station's
-workloads come with the delivery controller; the plan and the installation
-record report `deliveryStation` with the namespace. `deliveryEnabled` keeps
+the runtime namespace. The installer and the chart also refuse a
+`delivery.registry` other than the pinned delivery registry
+(`registry.ai-sdlc-delivery.svc.cluster.local:5000`). The option runs the
+[delivery controller](delivery-controller.md); its image pin
+`delivery-images.json` (`tools/install_images.py --include-delivery`) must sit
+beside the image lock or be passed with `--delivery-images`. The plan and the
+installation record report `deliveryStation` with the namespace. `deliveryEnabled` keeps
 its meaning (autonomous issue-to-production delivery) and stays `false`.
 
 An installation keeps the manifest it was installed with. Supplying a different

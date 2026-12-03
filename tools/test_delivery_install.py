@@ -38,6 +38,15 @@ class DeliveryScopeTests(unittest.TestCase):
             with self.subTest(bad=bad if bad is None else bad.get('delivery'), environment=environment), self.assertRaises(ValueError):
                 project_install.delivery_scope(bad, environment)
 
+    def test_scope_requires_the_pinned_registry(self):
+        # The controller builds for and reads only the pinned registry; the
+        # push credential exists only there.
+        manifest = json.loads(EXAMPLE.read_text())
+        for registry in ('registry.example.net:5000', '10.96.200.50:5000', 'registry.ai-sdlc-delivery.svc.cluster.local:5001', None):
+            bad = dict(manifest, delivery=dict(manifest['delivery'], registry=registry))
+            with self.subTest(registry=registry), self.assertRaisesRegex(ValueError, 'pinned delivery registry'):
+                project_install.delivery_scope(bad, 'ai-sdlc-production')
+
 
 class DeliveryOptionTests(unittest.TestCase):
     def manifests(self, directory):
@@ -101,7 +110,9 @@ class DeliveryOptionTests(unittest.TestCase):
         self.assertEqual(plan['deliveryStation'], {'enabled': True, 'namespace': 'ai-sdlc-production'})
         # The autonomous issue-to-production flag keeps its meaning.
         self.assertIs(plan['deliveryEnabled'], False)
-        self.assertEqual(values['delivery'], {'enabled': True})
+        # The plan has no cluster to read API server addresses from: a
+        # TEST-NET-1 placeholder renders the controller's egress rule.
+        self.assertEqual(values['delivery'], {'enabled': True, 'apiServerCIDRs': ['192.0.2.1/32']})
         self.assertEqual(json.loads(values['authority']['policyJSON'])['environment'], 'ai-sdlc-production')
         plain_values, plain_stdout, plain = self.plan()
         self.assertNotIn('deliveryStation', plain)
@@ -110,9 +121,14 @@ class DeliveryOptionTests(unittest.TestCase):
         # Without the option the plan output is otherwise identical.
         self.assertEqual({k: v for k, v in plan.items() if k != 'deliveryStation'}, plain)
         if helm() is not None:
-            # The controller's templates come later: the switch alone renders
-            # the same documents.
-            self.assertEqual(stdout, plain_stdout)
+            # The switch adds only the delivery controller's documents.
+            import yaml
+            plain_docs = [d for d in yaml.safe_load_all(plain_stdout) if d]
+            docs = [d for d in yaml.safe_load_all(stdout) if d]
+            # The internal component policy only excludes the controller.
+            self.assertEqual([d['metadata']['name'] for d in plain_docs if d not in docs], ['ai-sdlc-internal'])
+            added = [d for d in docs if d not in plain_docs and d['metadata']['name'] != 'ai-sdlc-internal']
+            self.assertTrue(added and all('delivery-controller' in d['metadata']['name'] for d in added))
 
     def test_local_install_passes_the_namespace_and_sets_the_values_switch(self):
         class ChartApplied(Exception):
@@ -147,6 +163,9 @@ class DeliveryOptionTests(unittest.TestCase):
                 def material(provider, image, repository, environment):
                     return {'policy': {'repository': repository, 'environment': environment}}
                 import candidate_install
+                tekton = patch.object(install.tekton_ci_install, 'install', side_effect=lambda *a, **k: captured['events'].append('tekton-ci') or {})
+                tekton.start()
+                self.addCleanup(tekton.stop)
                 with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                      patch.object(install.project_install, 'compile_installation', side_effect=compile_installation), \
                      patch.object(install, 'identity_material', side_effect=material), \
@@ -169,18 +188,30 @@ class DeliveryOptionTests(unittest.TestCase):
                     install.main(['local', '--cluster', 'delivery-fixture', '--provider', 'podman', '--github-auth', 'gh-cli',
                                   *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), *options])
             return captured
-        on = local('--delivery')
         lock = install.image_lock(install.LOCAL / 'images.lock.json')
+        with tempfile.TemporaryDirectory() as pins:
+            pin = Path(pins) / 'delivery-images.json'
+            pin.write_text(json.dumps({'version': 'ai-sdlc.delivery-images/v1', 'revision': lock['image']['tag'], 'digest': 'sha256:' + 'd' * 64}))
+            on = local('--delivery', '--delivery-images', str(pin))
+            refused = local('--delivery', '--delivery-images', str(pin), compile_error='invalid project manifest')
+            # A pin from another publication is refused before any effect.
+            pin.write_text(json.dumps({'version': 'ai-sdlc.delivery-images/v1', 'revision': 'f' * 40, 'digest': 'sha256:' + 'd' * 64}))
+            with self.assertRaisesRegex(ValueError, 'different publication'):
+                local('--delivery', '--delivery-images', str(pin))
         migrator = lock['image']['repository'] + '@' + lock['migrator']['digest']
         # The pinned migrator validates the manifest strictly before the cluster exists.
+        # Tekton CI (the ai-sdlc-ci namespace, quotas and admission policies)
+        # is installed before the chart grants the controller its Role there.
         self.assertEqual(on['events'], [('compile', migrator, {'repository': REPOSITORY, 'environment': 'ai-sdlc-production'},
-                                         'ai-sdlc-production'), 'kind-create'])
-        refused = local('--delivery', compile_error='invalid project manifest')
+                                         'ai-sdlc-production'), 'kind-create', 'tekton-ci'])
         self.assertEqual(refused['events'][-1][0], 'compile')
         self.assertNotIn('kind-create', refused['events'])
         self.assertNotIn('values', refused)
         self.assertEqual(on['delivery_namespace'], 'ai-sdlc-production')
-        self.assertEqual(on['values']['delivery'], {'enabled': True})
+        self.assertEqual(on['values']['delivery'], {'enabled': True, 'digest': 'sha256:' + 'd' * 64})
+        # Without --delivery, a delivery pin is refused.
+        with self.assertRaisesRegex(ValueError, '--delivery-images requires --delivery'):
+            install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), '--delivery-images', 'x.json'])
         off = local()
         self.assertEqual(off['events'], ['kind-create'])
         self.assertIsNone(off['delivery_namespace'])

@@ -115,6 +115,12 @@ func (db *DB) ProvisionRolesForAdmissionFeedback(ctx context.Context, passwords 
 // enables the feature, which requires verification and independent review
 // (and review repair's profile, checked by the installer and the chart).
 func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback, verificationRepair bool) error {
+	// The delivery controller's credential is optional, like the console's:
+	// present, its role is provisioned with the delivery journal grants. It
+	// acts on merged records only, so it requires the merge capability.
+	if _, delivery := passwords[DeliveryControllerComponent]; delivery && !merge {
+		return errors.New("delivery requires verified merge capability")
+	}
 	if verificationRepair && (mode != "verification" || !review) {
 		return errors.New("verification repair requires verification and independent review")
 	}
@@ -342,6 +348,11 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 		if err := reconcileFlowConsoleRole(ctx, tx, quotedSchema, columnRevocations, consolePassword, console); err != nil {
 			return err
 		}
+		// The optional delivery controller (docs/operations/delivery-controller.md).
+		deliveryPassword, delivery := passwords[DeliveryControllerComponent]
+		if err := reconcileDeliveryControllerRole(ctx, tx, quotedSchema, columnRevocations, deliveryPassword, delivery); err != nil {
+			return err
+		}
 		// PostgreSQL installations may grant PUBLIC schema creation by default.
 		if _, err := tx.ExecContext(ctx, `REVOKE CREATE ON SCHEMA `+quotedSchema+` FROM PUBLIC`); err != nil {
 			return errors.New("public schema privilege reconciliation failed")
@@ -354,11 +365,14 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 }
 
 // ValidateRoleCredentials must run before privileged installation effects.
-// The flow console credential is optional: present, its observer role is
-// provisioned; absent, a previously provisioned observer is disabled.
+// The flow console and delivery controller credentials are optional: present,
+// the role is provisioned; absent, a previously provisioned one is disabled.
 func ValidateRoleCredentials(passwords map[string]string) error {
 	required := len(componentTables)
 	if _, console := passwords[FlowConsoleComponent]; console {
+		required++
+	}
+	if _, delivery := passwords[DeliveryControllerComponent]; delivery {
 		required++
 	}
 	if len(passwords) != required {
@@ -366,7 +380,7 @@ func ValidateRoleCredentials(passwords map[string]string) error {
 	}
 	seenPasswords := map[string]bool{}
 	for component, password := range passwords {
-		if _, err := ComponentRole(component); err != nil && component != FlowConsoleComponent {
+		if _, err := ComponentRole(component); err != nil && component != FlowConsoleComponent && component != DeliveryControllerComponent {
 			return err
 		}
 		if !rolePasswordPattern.MatchString(password) {

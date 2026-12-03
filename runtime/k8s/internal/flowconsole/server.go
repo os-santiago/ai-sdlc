@@ -18,7 +18,7 @@ import (
 var uiFS embed.FS
 
 // SnapshotVersion identifies the JSON snapshot document. Version 2 carries
-// ai-sdlc.flow-event/v2 events; the document's own fields are unchanged.
+// ai-sdlc.flow-event/v3 events; the document's own fields are unchanged.
 const SnapshotVersion = "ai-sdlc.flow-snapshot/v2"
 
 // ContractDocument is the body of /api/contract: the event contract version,
@@ -42,7 +42,7 @@ type ContractDocument struct {
 
 // Contract returns the /api/contract document.
 func Contract() ContractDocument {
-	return ContractDocument{Version: flowevent.Version, Accepts: []string{flowevent.Version, flowevent.LegacyVersion}, Stages: flowevent.Stages,
+	return ContractDocument{Version: flowevent.Version, Accepts: []string{flowevent.Version, flowevent.PreviousVersion, flowevent.LegacyVersion}, Stages: flowevent.Stages,
 		Kinds: []string{flowevent.KindStarted, flowevent.KindProgressed, flowevent.KindCompleted, flowevent.KindFailed, flowevent.KindStoppedSafely,
 			flowevent.KindWaiting, flowevent.KindRetried, flowevent.KindQuarantined, flowevent.KindDegraded, flowevent.KindBlocked},
 		Work: []string{flowevent.WorkGenerative, flowevent.WorkAutomated}, Attributes: flowevent.AttributeKeys(), Generative: flowevent.GenerativeSteps(),

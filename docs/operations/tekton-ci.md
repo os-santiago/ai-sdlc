@@ -124,8 +124,10 @@ the image name), `base-image` (a delivery registry image pinned by digest)
 and `registry-address` (the registry Service cluster IP and port). No container
 engine runs: buildah and kaniko need privileges that restricted Pod Security
 refuses, and `Dockerfile.jvm` installs packages. The base comes from the
-production Ansible role. Only cluster administrators may create these runs
-(admission); the push credential (`ai-sdlc-registry-push`, a Docker config
+production Ansible role. Only cluster administrators and the
+[delivery controller](delivery-controller.md)'s service account may create
+these runs (admission; the chart further limits the controller to its
+repository, modules and base image); the push credential (`ai-sdlc-registry-push`, a Docker config
 Secret written by that role) is mounted read-only into the push step alone.
 Manual run:
 

@@ -222,6 +222,30 @@ var VerificationRepairMigrations = []string{"0049_verification_repair.sql"}
 // column, grant or row, so the same argument admits a source missing it.
 var VerificationStopMigrations = []string{"0050_verification_stops.sql", "0051_verification_stop_writer.sql"}
 
+// DeliveryJournalMigrations is NOT a relaxation either: 0052 adds the
+// delivery journal (delivery_runs, delivery_effects), its owner policies, the
+// delivery controller's read policies on the merge history and the observer's
+// inert SELECT policies, and (through role provisioning, only when the
+// installation enables delivery) the delivery controller's grants. The
+// configuration fence admits a source missing it by the same reviewed
+// argument as the verification stop record:
+//   - both tables are created empty and no migration fills them; only an
+//     installation that enables delivery writes them, so no historical
+//     record gains or loses meaning;
+//   - the read policies it adds on merged_records, merge_requests,
+//     publication_requests, execution_candidates and external_review_rounds
+//     name a role that holds no grant until role provisioning creates it;
+//   - a source without 0052 has no such tables: the fence locks and
+//     inventories only the source tables (they are excluded below for
+//     sources older than 52), and the upgrade's own migrator Job creates
+//     them;
+//   - on a source that has them, a claimed run (a build, rollout, smoke check
+//     or rollback in progress) is in-flight work that the fence refuses; a
+//     queued run has sent nothing and waits, and a finished run is history.
+var DeliveryJournalMigrations = []string{"0052_delivery_journal.sql"}
+
+var deliveryJournalTables = []string{"delivery_effects", "delivery_runs"}
+
 var verificationRepairTables = []string{"verification_refusals", "verification_repair_feedback", "verification_repair_handoffs", "verification_repair_stops"}
 
 var externalReviewTables = []string{"external_review_replies", "external_review_rounds"}
@@ -233,11 +257,11 @@ var externalRepairTables = []string{"external_repair_executions", "external_repa
 // reviewed tool journal and external review additions.
 func configurationSource(source []MigrationIdentity) bool {
 	catalog, err := MigrationCatalog()
-	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations) {
+	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations) {
 		return false
 	}
 	for _, migration := range catalog[len(source):] {
-		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) {
+		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) {
 			return false
 		}
 	}
@@ -258,12 +282,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 51 || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 52 || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 51; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 51)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 52; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 52)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.
@@ -295,6 +319,10 @@ func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedbac
 	// Sources older than 0050 have no verification stop record.
 	if len(source) < 50 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "verification_stops" })
+	}
+	// Sources older than 0052 have no delivery journal.
+	if len(source) < 52 {
+		tables = slices.DeleteFunc(tables, func(s string) bool { return slices.Contains(deliveryJournalTables, s) })
 	}
 	if len(source) < 36 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "review_feedback" })
@@ -453,6 +481,17 @@ func (f *UpgradeFence) inspectHistory(ctx context.Context) error {
  AND NOT EXISTS(SELECT 1 FROM public.execution_repairs r WHERE r.parent_verification_id=h.verification_id))`).Scan(&blocked) != nil {
 					return ErrUpgradeFence
 				}
+			}
+			if blocked {
+				return ErrUpgradeFenceHistory
+			}
+		}
+		// A claimed delivery run is in flight (its effects may still be
+		// sent or observed). Only a source that has the journal (52) fences
+		// it.
+		if slices.Contains(f.tables, "delivery_runs") {
+			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.delivery_runs WHERE state='claimed')`).Scan(&blocked) != nil {
+				return ErrUpgradeFence
 			}
 			if blocked {
 				return ErrUpgradeFenceHistory

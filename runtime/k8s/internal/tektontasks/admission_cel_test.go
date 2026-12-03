@@ -363,6 +363,17 @@ func TestCIAdmissionPoliciesLimitTheImagePipelineToAdministratorsAndTheSandbox(t
 	if got := create(run, controllerSA); got != "deny" {
 		t.Fatal("the image pipeline is admitted for a non-administrator", got)
 	}
+	// The delivery controller may (the chart's own policy limits it to this
+	// pipeline, its repository, modules and base image); a look-alike
+	// account in another namespace may not.
+	if got := create(run, "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"); got != "admit" {
+		t.Fatal("the image run is refused for the delivery controller", got)
+	}
+	for _, user := range []string{"system:serviceaccount:ai-sdlc-ci:ai-sdlc-delivery-controller", "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller-x", "ai-sdlc-delivery-controller"} {
+		if got := create(run, user); got != "deny" {
+			t.Fatal("the image run is admitted for a look-alike delivery identity", user, got)
+		}
+	}
 	mutate := func(change func(spec map[string]any)) map[string]any {
 		copied := plain(t, run)
 		change(copied["spec"].(map[string]any))

@@ -451,15 +451,11 @@ Each milestone is reached only by a retained flow event, in this order:
 
 Milestones 8 to 11 belong to the outer loop: flow-event v3 stages `build`,
 `release`, `deploy` and `production-verify`, owned by `delivery-controller`.
-The v2 contract does not carry them yet; the console maps them as soon as
-they arrive, with no other change. Until the outer loop is configured
-(`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`, Helm
-`console.outerLoop: true`) they are `not-configured` and the bar counts 7
-milestones; with it, 11. The flag only changes how the bars count: it
-does not make the console read v3 events. The journal collector still
-derives v2 events and fixtures accept v2 (or v1) only, so the outer
-milestones advance only once a source delivers v3 outer events to the
-factory (the delivery journal of #936). Outer-loop events follow a delivery: they never
+The journal collector derives them from the delivery journal (migration
+0052, [delivery controller](delivery-controller.md#flow-events)). Until the
+outer loop is configured (`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`,
+Helm `console.outerLoop: true`) they are `not-configured` and the bar counts 7
+milestones; with it, 11. The flag only changes how the bars count. Outer-loop events follow a delivery: they never
 change a flow's outcome, category, station or path (*delivered* keeps
 meaning merged).
 
@@ -610,6 +606,21 @@ the first attempt.
   never replaces a later one in the Timeline, the Factory view or the flow
   view.
 
+## Event contract: `ai-sdlc.flow-event/v3`
+
+Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
+`production-verify` are owned by component `delivery-controller`, and the
+attributes are `module`, `revision`, `image`, `rollout` and `rollback`. The
+console derives these events from the delivery journal (migration 0052). Their
+steps, kinds and diagnostics are pinned in
+[delivery-controller.md](delivery-controller.md#flow-events).
+
+A recorded v2 line still decodes as the same fact, with the same id, in v3
+form. It must use v2 stages and attributes only, and carry `work`. The
+contract document's `accepts` lists v3, v2 and v1. The description of v2
+below still holds for v3, except that `version` is `ai-sdlc.flow-event/v3`
+when served.
+
 ## Event contract: `ai-sdlc.flow-event/v2`
 
 The console consumes and serves events in one bounded format, defined by
@@ -627,13 +638,13 @@ unchanged.
 
 | Field | Meaning |
 |---|---|
-| `version` | Always `ai-sdlc.flow-event/v2` when served; a fixture may also hold `ai-sdlc.flow-event/v1` lines. |
+| `version` | Always `ai-sdlc.flow-event/v3` when served; a fixture may also hold `ai-sdlc.flow-event/v2` and `ai-sdlc.flow-event/v1` lines. |
 | `id` | 24 hex characters derived from the journal identity of the fact (table, key, kind). The same fact always has the same id, so consumers de-duplicate by id. |
 | `time` | When the fact happened (RFC 3339, UTC), not when it was observed. |
-| `component` | The component that owns `stage`: `intake`, `admission-controller`, `orchestrator`, `worker`, `verifier` (verification and review) or `release-manager` (publication, external review and merge). |
+| `component` | The component that owns `stage`: `intake`, `admission-controller`, `orchestrator`, `worker`, `verifier` (verification and review), `release-manager` (publication, external review and merge) or `delivery-controller` (build, release, deploy and production-verify). |
 | `repository`, `issue` | The issue the work belongs to; `issue` or `workItem` is always present. |
 | `workItem`, `attempt` | The work item UUID and attempt number, when the stage has one. |
-| `stage` | `intake`, `admission`, `planning`, `execution`, `verification`, `review`, `publication`, `external-review` or `merge`. |
+| `stage` | `intake`, `admission`, `planning`, `execution`, `verification`, `review`, `publication`, `external-review`, `merge`, or (v3, the outer loop) `build`, `release`, `deploy` or `production-verify`. |
 | `step` | A bounded name inside the stage: an effect kind (`config`, `pod`, `tests`, `pull-request`, ...), `model-call`, `tool-call`, `queued`, `claim`, `verdict`, `stop`, `cleanup`, `lease`, `repair` (a verification repair decision), and for external review `round`, `child`, `reply`, `resolve`. |
 | `kind` | `started`, `progressed`, `completed`, `failed` (a verdict against the work), `stopped-safely` (stopped without a verdict), `waiting`, `retried`, `quarantined`, `degraded` or `blocked`. |
 | `work` | `generative` or `automated`, a pure function of `stage` and `step`: `generative` exactly for `execution`/`model-call`, `review`/`model-call` and `execution`/`candidate` (the captured model output), `automated` for every other event. An external review round's child generation is an execution attempt, so its model calls are `execution`/`model-call`. A consumer can recompute it; an event whose `work` disagrees is rejected. |

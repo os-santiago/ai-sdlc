@@ -1,8 +1,11 @@
-// Package flowevent defines ai-sdlc.flow-event/v2, the read-only timeline
+// Package flowevent defines ai-sdlc.flow-event/v3, the read-only timeline
 // contract of the flow console (docs/operations/flow-console.md). Version 2
-// adds the work class of every event (generative or automated), the
-// external-review stage and its attributes; recorded v1 events still decode,
-// classified on read.
+// added the work class of every event (generative or automated), the
+// external-review stage and its attributes; version 3 adds the outer-loop
+// stages build, release, deploy and production-verify, owned by the
+// delivery-controller, and their attributes module, revision, image, rollout
+// and rollback. Recorded v1 and v2 events still decode, as the same facts in
+// v3 form (v1 classified on read).
 //
 // A flow event is a bounded, derived observation of the autonomous flow: when
 // a stage of one work item started, progressed, finished, stopped, waited or
@@ -30,9 +33,14 @@ import (
 
 // Version is the version of every event this package produces and accepts
 // from Validate.
-const Version = "ai-sdlc.flow-event/v2"
+const Version = "ai-sdlc.flow-event/v3"
 
-// LegacyVersion is the earlier contract. Decode still accepts its recorded
+// PreviousVersion is the v2 contract: the same event shape without the
+// outer-loop stages and attributes. Decode accepts its recorded lines (which
+// must be valid v2 events) and returns them as Version events, ids unchanged.
+const PreviousVersion = "ai-sdlc.flow-event/v2"
+
+// LegacyVersion is the earliest contract. Decode still accepts its recorded
 // lines and returns them as Version events with their work class derived by
 // Classify, so a v1 fixture keeps replaying.
 const LegacyVersion = "ai-sdlc.flow-event/v1"
@@ -94,8 +102,17 @@ const (
 )
 
 // Stages, in flow order. An external review round follows the publication
-// it repairs and precedes the merge.
-var Stages = []string{"intake", "admission", "planning", "execution", "verification", "review", "publication", "external-review", "merge"}
+// it repairs and precedes the merge. The outer loop (v3) follows the merge:
+// the delivery controller builds the merged revision into an image, releases
+// it, deploys it and verifies production.
+var Stages = []string{"intake", "admission", "planning", "execution", "verification", "review", "publication", "external-review", "merge",
+	"build", "release", "deploy", "production-verify"}
+
+// OuterStages are the v3 stages of the outer loop, in order.
+var OuterStages = []string{"build", "release", "deploy", "production-verify"}
+
+// previousStages are the stages of PreviousVersion.
+var previousStages = map[string]bool{"intake": true, "admission": true, "planning": true, "execution": true, "verification": true, "review": true, "publication": true, "external-review": true, "merge": true}
 
 // legacyStages are the stages of LegacyVersion.
 var legacyStages = map[string]bool{"intake": true, "admission": true, "planning": true, "execution": true, "verification": true, "review": true, "publication": true, "merge": true}
@@ -105,6 +122,7 @@ var stageComponent = map[string]string{
 	"intake": "intake", "admission": "admission-controller", "planning": "orchestrator",
 	"execution": "worker", "verification": "verifier", "review": "verifier",
 	"publication": "release-manager", "external-review": "release-manager", "merge": "release-manager",
+	"build": "delivery-controller", "release": "delivery-controller", "deploy": "delivery-controller", "production-verify": "delivery-controller",
 }
 
 var kinds = map[string]bool{KindStarted: true, KindProgressed: true, KindCompleted: true, KindFailed: true, KindStoppedSafely: true,
@@ -121,6 +139,24 @@ var attributeKeys = map[string]bool{
 	// v2: the parent kind of a repair child generation, and verification
 	// repair decisions.
 	"repair": true,
+	// v3: the outer loop. module is the delivered module, revision the
+	// merged commit and image the released digest, each as its first 12 hex
+	// characters; rollout and rollback are bounded outcome names; modules lists
+	// a run's module names sorted and joined by ":" and moduleCount counts
+	// them.
+	"module": true, "revision": true, "image": true, "rollout": true, "rollback": true,
+	// v3: the modules a delivery run selected and their count (its run-start
+	// event).
+	"modules": true, "moduleCount": true,
+}
+
+// previousAttributeKeys are the attribute keys of PreviousVersion.
+var previousAttributeKeys = map[string]bool{
+	"phase": true, "exitCode": true, "reason": true, "decision": true, "risk": true, "status": true,
+	"changes": true, "modelCalls": true, "sequence": true, "inputBytes": true, "outputBytes": true,
+	"responseStatus": true, "cleanup": true, "cleanupAttempts": true, "generation": true,
+	"previousAttempt": true, "waitedMs": true, "effects": true, "source": true, "effect": true,
+	"round": true, "childAttempt": true, "reply": true, "repair": true,
 }
 
 // legacyAttributeKeys are the attribute keys of LegacyVersion.
@@ -149,7 +185,7 @@ var (
 	valuePattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 )
 
-// Event is one ai-sdlc.flow-event/v2 record. Optional numbers are omitted
+// Event is one ai-sdlc.flow-event/v3 record. Optional numbers are omitted
 // when unknown; zero is never used to mean "instant".
 type Event struct {
 	Version    string            `json:"version"`
@@ -282,7 +318,9 @@ func Sort(events []Event) {
 // duplicate ids and invalid events are rejected with the line number only.
 // A LegacyVersion line must be a valid v1 event (v1 stages and attribute
 // keys, no work field); it is returned as a Version event classified by
-// Classify, with its id unchanged.
+// Classify, with its id unchanged. A PreviousVersion line must be a valid v2
+// event (v2 stages and attribute keys, its work field); it is returned as a
+// Version event, id unchanged.
 func Decode(r io.Reader) ([]Event, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, MaxLineBytes), MaxLineBytes)
@@ -301,8 +339,13 @@ func Decode(r io.Reader) ([]Event, error) {
 		if err := decoder.Decode(&e); err != nil || decoder.More() {
 			return nil, fmt.Errorf("flow event fixture line %d: malformed", line)
 		}
-		if e.Version == LegacyVersion {
+		switch e.Version {
+		case LegacyVersion:
 			if err := upgradeLegacy(&e); err != nil {
+				return nil, fmt.Errorf("flow event fixture line %d: %w", line, err)
+			}
+		case PreviousVersion:
+			if err := upgradePrevious(&e); err != nil {
 				return nil, fmt.Errorf("flow event fixture line %d: %w", line, err)
 			}
 		}
@@ -326,7 +369,22 @@ func Decode(r io.Reader) ([]Event, error) {
 	return events, nil
 }
 
-// upgradeLegacy turns a v1 event into its v2 form: the same fact and id, with
+// upgradePrevious turns a v2 event into its v3 form: the same fact and id.
+// v2 had neither the outer-loop stages nor their attributes.
+func upgradePrevious(e *Event) error {
+	if !previousStages[e.Stage] {
+		return errors.New("flow event: unknown stage")
+	}
+	for key := range e.Attributes {
+		if !previousAttributeKeys[key] {
+			return errors.New("flow event: unknown attribute")
+		}
+	}
+	e.Version = Version
+	return nil
+}
+
+// upgradeLegacy turns a v1 event into its v3 form: the same fact and id, with
 // the work class v1 left implicit.
 func upgradeLegacy(e *Event) error {
 	if e.Work != "" {

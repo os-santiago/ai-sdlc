@@ -46,6 +46,12 @@ ALL_ROLES = ROLES + ('build-controller',)
 CONSOLE_ROLE = 'flow-console'
 CONSOLE_SECRET = 'ai-sdlc-flow-console-database'
 CONSOLE_SERVICE = 'ai-sdlc-flow-console'
+# The optional delivery controller (docs/operations/delivery-controller.md):
+# like the console, not a workflow component and without an identity; its
+# database login exists while passwords.json names it.
+DELIVERY_ROLE = 'delivery-controller'
+DELIVERY_SECRET = 'ai-sdlc-delivery-database'
+DELIVERY_DEPLOYMENT = 'ai-sdlc-delivery-controller'
 
 
 def run(args, **kwargs):
@@ -211,6 +217,40 @@ def console_uri(password):
     return 'postgresql://aisdlc_flow_console:' + password + '@ai-sdlc-postgres:5432/ai_sdlc?sslmode=disable'
 
 
+def delivery_uri(password):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', password):
+        raise ValueError('Invalid delivery controller database credential')
+    return 'postgresql://aisdlc_delivery_controller:' + password + '@ai-sdlc-postgres:5432/ai_sdlc?sslmode=disable'
+
+
+def delivery_images(path, lock):
+    """Read the reviewed delivery controller image pin written by
+    install_images.py --include-delivery, from the same signed main run as
+    the installation's image lock."""
+    try:
+        document = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        raise ValueError('Delivery needs delivery-images.json beside the image lock (tools/install_images.py --include-delivery) or --delivery-images') from None
+    if (not isinstance(document, dict) or set(document) != {'version', 'revision', 'digest'}
+            or document['version'] != 'ai-sdlc.delivery-images/v1'
+            or not isinstance(document['digest'], str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', document['digest'])):
+        raise ValueError('Invalid delivery controller image pin')
+    if document['revision'] != lock.get('image', {}).get('tag'):
+        raise ValueError('Delivery controller image pin is from a different publication than the image lock')
+    return document['digest']
+
+
+def remove_delivery_credential(kubectl, cluster_uid, installer=None):
+    """After the migrator ran without the delivery-controller entry (role set
+    to NOLOGIN, privileges revoked), delete the controller's URL Secret."""
+    api = installer or SimpleNamespace(read_resource=read_resource, run=run)
+    resource = api.read_resource(kubectl, 'secret', DELIVERY_SECRET)
+    if resource is None or resource.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid:
+        return False
+    api.run(kubectl + ['delete', 'secret', DELIVERY_SECRET, '-n', NAMESPACE, '--wait=true'], stdout=subprocess.DEVNULL)
+    return True
+
+
 def console_images(path, lock):
     """Read the reviewed console image pin written by install_images.py
     --include-console. It must come from the same signed main run (revision)
@@ -326,6 +366,17 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
             password = secrets.token_urlsafe(48)
             pending.append((CONSOLE_SECRET, {'password': password, 'uri': console_uri(password)}))
         passwords[CONSOLE_ROLE] = password
+    # The delivery controller's password, with the same custody.
+    if delivery_namespace is not None:
+        current = api.owned_secret(kubectl, DELIVERY_SECRET, cluster_uid)
+        if current is not None:
+            if set(current) != {'uri', 'password'} or current['uri'] != delivery_uri(current['password']):
+                raise ValueError('Inconsistent delivery controller database Secret')
+            password = current['password']
+        else:
+            password = secrets.token_urlsafe(48)
+            pending.append((DELIVERY_SECRET, {'password': password, 'uri': delivery_uri(password)}))
+        passwords[DELIVERY_ROLE] = password
     if len(set(passwords.values())) != len(passwords):
         raise ValueError('Component database credentials must be distinct')
     current_policy = api.read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
@@ -371,8 +422,12 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
             console_before = previous.get(CONSOLE_ROLE)
             if console_before is not None and CONSOLE_ROLE in passwords and console_before != passwords[CONSOLE_ROLE]:
                 raise ValueError('Migrator credentials differ from the flow console database Secret')
-            before = {role: value for role, value in previous.items() if role != CONSOLE_ROLE}
-            after = {role: value for role, value in passwords.items() if role != CONSOLE_ROLE}
+            delivery_before = previous.get(DELIVERY_ROLE)
+            if delivery_before is not None and DELIVERY_ROLE in passwords and delivery_before != passwords[DELIVERY_ROLE]:
+                raise ValueError('Migrator credentials differ from the delivery controller database Secret')
+            optional = (CONSOLE_ROLE, DELIVERY_ROLE)
+            before = {role: value for role, value in previous.items() if role not in optional}
+            after = {role: value for role, value in passwords.items() if role not in optional}
             if before != after and (set(before) != set(roles) - {'build-controller'}
                     or any(before[role] != after[role] for role in before)):
                 raise ValueError('Migrator credentials differ from the component database Secrets')
@@ -561,6 +616,7 @@ def _main(argv, stack):
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
+    parser.add_argument('--delivery-images', type=Path, help='Reviewed delivery-images.json from tools/install_images.py --include-delivery; default: beside the image lock')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
     parser.add_argument('--dependency-proxy', help='Deploy the in-cluster dependency proxy for maven, npm or maven,npm (docs/operations/dependency-cache.md); omitting it on a later install removes it')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
@@ -690,6 +746,8 @@ def _main(argv, stack):
         # The prepared transition renders from its durable intent, which does
         # not record the option; refuse rather than silently omit it.
         raise ValueError('--delivery requires plan or local without --configure-prepared')
+    if args.delivery_images is not None and not args.delivery:
+        raise ValueError('--delivery-images requires --delivery')
     if args.delivery:
         delivery = project_install.delivery_scope(project_manifest, args.environment)
         if not args.merge:
@@ -811,6 +869,13 @@ def _main(argv, stack):
         raise ValueError('A model upstream requires the candidate or verification profile')
     # A local install needs the reviewed console pin before any effect; a plan
     # renders without it when it is not there yet.
+    delivery_digest = None
+    if delivery:
+        pin = args.delivery_images or Path(args.images).with_name('delivery-images.json')
+        # As for the console: only an absent default pin is tolerated, and
+        # only by plan.
+        if args.command == 'local' or args.delivery_images is not None or pin.exists():
+            delivery_digest = delivery_images(pin, image_lock(args.images))
     console_digest = None
     if args.flow_console:
         pin = args.console_images or Path(args.images).with_name('console-images.json')
@@ -840,7 +905,12 @@ def _main(argv, stack):
                         # delivery.namespace against it.
                         'environment': args.environment})}
             if delivery:
-                preview_values['delivery'] = {'enabled': True}
+                preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {})}
+                # Local reads the API server addresses from the cluster
+                # (candidate.apiServerCIDRs); the preview needs a placeholder
+                # (TEST-NET-1) for the controller's egress rule only.
+                if not preview_values.get('candidate', {}).get('apiServerCIDRs'):
+                    preview_values['delivery']['apiServerCIDRs'] = ['192.0.2.1/32']
             if dependency_proxy is not None:
                 preview_values['dependencyProxy'] = dependency_proxy
             if args.flow_console:
@@ -1128,7 +1198,8 @@ def _main(argv, stack):
         public_values['dependencyProxy'] = dependency_proxy
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
-        public_values['delivery'] = {'enabled': True}
+        # Values name the image only; the credential stays in its Secret.
+        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest}
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
         public_values['console'] = {'enabled': True, 'digest': console_digest}
@@ -1165,8 +1236,9 @@ def _main(argv, stack):
                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None)
     tekton_ci = None
-    if generation_tools is not None:
-        # The chart grants the execution controller its Role in ai-sdlc-ci.
+    if generation_tools is not None or delivery:
+        # The chart grants the execution controller (generator tools) or the
+        # delivery controller its Role in ai-sdlc-ci.
         # Tekton CI, with the namespace, quotas and the admission policies
         # that limit what that Role can create, update or delete, is installed
         # first, so the grant never exists without them; a Tekton failure then
@@ -1196,6 +1268,12 @@ def _main(argv, stack):
     else:
         # The migrator has run without the console entry: drop its URL Secret.
         remove_console_credential(kubectl, cluster_uid)
+    if delivery:
+        run(kubectl + ['rollout', 'status', 'deployment/' + DELIVERY_DEPLOYMENT, '-n', NAMESPACE,
+                       '--timeout', args.timeout])
+    else:
+        # The migrator has run without the delivery entry: drop its URL Secret.
+        remove_delivery_credential(kubectl, cluster_uid)
     lock = image_lock(args.images)
     network = network_probe.verify(kubectl, lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
     worker_network = None

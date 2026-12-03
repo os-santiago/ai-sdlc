@@ -42,6 +42,7 @@ TEMPLATED_NAMES = {
     '{{ $.Values.modelGateway.upstream.credentialSecret | quote }}': '{modelGateway.upstream.credentialSecret}',
     '{{ .Values.provenance.registryCredentialSecret }}': 'ai-sdlc-provenance-registry',
     '{{ .Values.console.databaseSecret }}': 'ai-sdlc-flow-console-database',
+    '{{ .Values.delivery.databaseSecret }}': 'ai-sdlc-delivery-database',
 }
 
 
@@ -172,7 +173,9 @@ class SecretContractTests(unittest.TestCase):
         console = dict(copy.deepcopy(maximal), console={'enabled': True})
         for name, values in [('maintenance', {}), ('shadow', {'runtime': {'mode': 'shadow'}}),
                              ('maximal', maximal), ('upstream', upstream), ('source-credential', source),
-                             ('backup', backup), ('console', console)]:
+                             ('backup', backup), ('console', console),
+                             # The delivery controller with a bound manifest delivery section.
+                             ('delivery', test_helm.ProjectManifestChartTests().delivery_values({'enabled': True}))]:
             result = chart.render_build(values)
             if result.returncode != 0:
                 raise AssertionError(name + ': ' + result.stderr)

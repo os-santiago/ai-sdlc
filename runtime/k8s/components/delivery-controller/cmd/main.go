@@ -1,0 +1,179 @@
+// Command delivery-controller builds, releases, deploys and verifies in
+// production each merged change of the installed project manifest's delivery
+// section (docs/operations/delivery-controller.md). It is deterministic: no
+// model, no issue content, no inbox. It reads verified merged records from
+// the journal, creates only ai-sdlc-maven-image PipelineRuns in ai-sdlc-ci,
+// reads only the pinned delivery registry, and patches only the manifest's
+// Deployments in the authority policy's environment.
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"time"
+
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/deliveryflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
+)
+
+const policyPath = "/etc/ai-sdlc/authority/policy.json"
+
+func bounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, deliveryflow.ErrDeliveryFlow
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(raw)) > limit {
+		return nil, deliveryflow.ErrDeliveryFlow
+	}
+	return raw, nil
+}
+
+// load reads the reviewed scope on every poll: the authority policy and the
+// project manifest it binds, which must declare a delivery section.
+func load() (deliveryflow.Installed, error) {
+	raw, err := bounded(policyPath, 128*1024)
+	if err != nil {
+		return deliveryflow.Installed{}, err
+	}
+	policy, err := authority.ParsePolicy(raw)
+	if err != nil || policy.ProjectSHA256 == "" {
+		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
+	}
+	manifest, err := project.Load(bootstrap.ProjectManifestPath(), policy)
+	if err != nil {
+		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
+	}
+	section, ok := manifest.DeliverySection()
+	if !ok {
+		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
+	}
+	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section}, nil
+}
+
+func duration(name string, fallback, low, high time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < low || d > high {
+		return 0, errors.New("invalid " + name)
+	}
+	return d, nil
+}
+
+func settings() (deliveryflow.Settings, error) {
+	s := deliveryflow.Settings{Registry: os.Getenv("AI_SDLC_DELIVERY_REGISTRY"), RegistryAddress: os.Getenv("AI_SDLC_DELIVERY_REGISTRY_ADDRESS"),
+		RuntimeClass: os.Getenv("AI_SDLC_DELIVERY_RUNTIME_CLASS")}
+	if !project.ValidRegistry(s.Registry) {
+		return s, errors.New("the pinned delivery registry (AI_SDLC_DELIVERY_REGISTRY) is required")
+	}
+	if s.RegistryAddress != "" {
+		if address, err := netip.ParseAddrPort(s.RegistryAddress); err != nil || !address.Addr().Is4() || address.Port() == 0 {
+			return s, errors.New("invalid AI_SDLC_DELIVERY_REGISTRY_ADDRESS")
+		}
+	}
+	if s.RuntimeClass == "" {
+		s.RuntimeClass = "ai-sdlc-offline"
+	}
+	var err error
+	if s.Window, err = duration("AI_SDLC_DELIVERY_WINDOW", 6*time.Hour, time.Minute, 7*24*time.Hour); err != nil {
+		return s, err
+	}
+	if s.Poll, err = duration("AI_SDLC_DELIVERY_POLL", 5*time.Second, time.Second, time.Minute); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+func run() error {
+	if bootstrap.ValidateMode() != nil || !bootstrap.MergeEnabled() {
+		return errors.New("delivery requires verified merge capability")
+	}
+	s, err := settings()
+	if err != nil {
+		return err
+	}
+	if os.Getenv("DATABASE_URL") == "" {
+		return errors.New("dedicated delivery database credential required")
+	}
+	db, err := store.Open(context.Background(), os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return errors.New("delivery database unavailable")
+	}
+	defer db.Close()
+	dependencies := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if store.AssertDeliveryController(ctx, db.Pool) != nil {
+			return deliveryflow.ErrDeliveryFlow
+		}
+		return db.CheckMigrations(ctx)
+	}
+	if err := dependencies(context.Background()); err != nil {
+		return err
+	}
+	config, err := rest.InClusterConfig()
+	if err != nil {
+		return errors.New("kubernetes service account unavailable")
+	}
+	// Every API request is bounded, so an accepted but unanswered request
+	// never holds the sequential poll loop.
+	config.Timeout = 30 * time.Second
+	client, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return errors.New("kubernetes client unavailable")
+	}
+	patcher, err := deliveryflow.NewPatcher(config)
+	if err != nil {
+		return errors.New("kubernetes client unavailable")
+	}
+	controller := &deliveryflow.Controller{
+		Journal: db, Load: load, Pipelines: tektontasks.DynamicCluster{Client: client},
+		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
+		Prober: deliveryflow.HTTPProber{}, Lookup: net.DefaultResolver.LookupHost, Settings: s,
+		Log: func(line string) { log.Print(line) },
+	}
+	stop := bootstrap.Periodic(s.Poll, func(ctx context.Context) {
+		state, err := controller.PollOnce(ctx)
+		if err != nil {
+			metrics.Stop("delivery-controller", "delivery", metrics.Unclassified)
+			log.Print("delivery reconciliation stopped safely")
+		} else if state != "delivery-idle" {
+			log.Print(state)
+		}
+	})
+	defer stop()
+	ready := func(ctx context.Context) error {
+		if err := dependencies(ctx); err != nil {
+			return err
+		}
+		_, err := load()
+		return err
+	}
+	return service.RunWithReadiness(service.Metadata{Name: "delivery-controller", Responsibility: "build, release, deploy and verify merged changes in the bound production environment",
+		Consumes: []string{"merged-records"}, Produces: []string{"ai-sdlc.delivery-release/v1"}}, ready)
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}

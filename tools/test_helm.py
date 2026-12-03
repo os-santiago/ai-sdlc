@@ -967,45 +967,68 @@ class ProjectManifestChartTests(unittest.TestCase):
             self.assertIn('supports only reviewed', tests.render('-f', file.name).stderr)
 
 
+    DELIVERY_REGISTRY = 'registry.ai-sdlc-delivery.svc.cluster.local:5000'
+    DELIVERY_SECTION = {'namespace': 'ai-sdlc-production', 'registry': DELIVERY_REGISTRY,
+                        'baseImage': DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'f' * 64,
+                        'rolloutSeconds': 300, 'smokeSeconds': 120,
+                        'modules': [{'name': 'rest-villains', 'paths': ['rest-villains/**'], 'deployment': 'rest-villains', 'container': 'rest-villains',
+                                     'port': 8084, 'smoke': ['/q/health/ready', '/api/villains/random']},
+                                    {'name': 'rest-heroes', 'paths': ['rest-heroes/**'], 'deployment': 'rest-heroes', 'container': 'rest-heroes',
+                                     'port': 8083, 'smoke': ['/q/health/ready', '/api/heroes/random']}]}
+
+    def delivery_values(self, delivery=None, environment='ai-sdlc-production', manifest_json=None, merge=True, section=None):
+        if manifest_json is None:
+            manifest_json = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
+                                        'delivery': section or self.DELIVERY_SECTION}, separators=(',', ':'))
+        policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest_json.encode()).hexdigest()}
+        if environment is not None:
+            policy['environment'] = environment
+        result = {'runtime': {'mode': 'verification'}, 'verifier': {'digest': 'sha256:' + 'a' * 64},
+                  'review': {'enabled': True, 'configJSON': '{}'}, 'publication': {'enabled': True},
+                  'merge': {'enabled': merge, 'configJSON': '{}'}, 'candidate': {'apiServerCIDRs': ['10.96.0.1/32']},
+                  'project': {'manifestJSON': manifest_json}, 'authority': {'policyJSON': json.dumps(policy)}}
+        if delivery is not None:
+            result['delivery'] = delivery
+        return result
+
+    def render_values(self, v):
+        with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+            json.dump(v, file)
+            file.flush()
+            return ChartTests().render("-f", file.name)
+
     def test_delivery_switch_is_off_by_default_renders_nothing_and_checks_its_scope(self):
         tests = ChartTests()
-        manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
-                               'delivery': {'namespace': 'ai-sdlc-production'}}, separators=(',', ':'))
-        def values(delivery=None, environment='ai-sdlc-production', manifest_json=manifest, merge=True):
-            policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest_json.encode()).hexdigest()}
-            if environment is not None:
-                policy['environment'] = environment
-            result = {'runtime': {'mode': 'verification'}, 'verifier': {'digest': 'sha256:' + 'a' * 64},
-                      'review': {'enabled': True, 'configJSON': '{}'}, 'publication': {'enabled': True},
-                      'merge': {'enabled': merge, 'configJSON': '{}'},
-                      'project': {'manifestJSON': manifest_json}, 'authority': {'policyJSON': json.dumps(policy)}}
-            if delivery is not None:
-                result['delivery'] = delivery
-            return result
-        def render(v):
-            with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
-                json.dump(v, file)
-                file.flush()
-                return tests.render('-f', file.name)
+        values, render = self.delivery_values, self.render_values
         before = render(values())
         self.assertEqual(before.returncode, 0, before.stderr)
-        # Off (absent or false), and on until the controller's templates
-        # exist: the render is byte-identical.
-        for delivery in ({'enabled': False}, {'enabled': True}):
-            with self.subTest(delivery=delivery):
-                rendered = render(values(delivery))
-                self.assertEqual(rendered.returncode, 0, rendered.stderr)
-                self.assertEqual(rendered.stdout, before.stdout)
+        # Off (absent or false): the render is byte-identical.
+        rendered = render(values({'enabled': False}))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertEqual(rendered.stdout, before.stdout)
+        # On: only the delivery controller's documents are added, and the
+        # internal component policy no longer selects its pod.
+        rendered = render(values({'enabled': True, 'digest': 'sha256:' + 'd' * 64}))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        off = [d for d in yaml.safe_load_all(before.stdout) if d]
+        on = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+        internal = lambda docs: next(d for d in docs if d['kind'] == 'NetworkPolicy' and d['metadata']['name'] == 'ai-sdlc-internal')
+        self.assertNotIn('matchExpressions', internal(off)['spec']['podSelector'])
+        self.assertEqual(internal(on)['spec']['podSelector']['matchExpressions'],
+                         [{'key': 'app.kubernetes.io/component', 'operator': 'NotIn', 'values': ['delivery-controller']}])
+        changed = [d for d in off if d not in on]
+        self.assertEqual([d['metadata']['name'] for d in changed], ['ai-sdlc-internal'])
+        added = [d for d in on if d not in off and d['metadata']['name'] != 'ai-sdlc-internal']
+        self.assertTrue(added and all('delivery-controller' in d['metadata']['name'] for d in added), [d['metadata']['name'] for d in added])
         self.assertEqual(tests.render().returncode, 0)
         # The default values carry the switch, off.
         self.assertIs(yaml.safe_load((CHART / 'values.yaml').read_text())['delivery']['enabled'], False)
         without_section = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service'}, separators=(',', ':'))
-        other_namespace = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
-                                      'delivery': {'namespace': 'ai-sdlc-staging'}}, separators=(',', ':'))
+        other_namespace = dict(self.DELIVERY_SECTION, namespace='ai-sdlc-staging')
         for name, bad, message in (
                 ('no section', values({'enabled': True}, manifest_json=without_section), 'delivery requires merge'),
                 ('no merge', dict(values({'enabled': True}, merge=False), publication={'enabled': True}), 'delivery requires merge'),
-                ('other namespace', values({'enabled': True}, manifest_json=other_namespace), 'must equal the authority policy environment'),
+                ('other namespace', values({'enabled': True}, section=other_namespace), 'must equal the authority policy environment'),
                 ('other environment', values({'enabled': True}, environment='ai-sdlc-staging'), 'must equal the authority policy environment'),
                 ('no environment', values({'enabled': True}, environment=None), 'and an environment in the authority policy'),
                 ('neither', values({'enabled': True}, environment=None, manifest_json=json.dumps(
@@ -1026,10 +1049,96 @@ class ProjectManifestChartTests(unittest.TestCase):
                 self.assertIn('must not be the runtime namespace', refused.stderr)
         # Without the switch the scope is not checked: a manifest may declare
         # delivery while the station stays off.
-        self.assertEqual(render(values(manifest_json=other_namespace)).returncode, 0)
-        for bad in ({'enabled': 'yes'}, {'enabled': 1}, {'enabled': True, 'namespace': 'x'}):
+        self.assertEqual(render(values(section=other_namespace)).returncode, 0)
+        for bad in ({'enabled': 'yes'}, {'enabled': 1}, {'enabled': True, 'namespace': 'x'}, {'enabled': True, 'registry': 'http://x'},
+                    {'enabled': True, 'registryAddress': 'registry:5000'}, {'enabled': True, 'digest': 'latest'}):
             with self.subTest(schema=bad):
                 self.assertNotEqual(render(values(bad)).returncode, 0)
+
+    def test_delivery_controller_has_only_its_delivery_authority(self):
+        rendered = self.render_values(self.delivery_values({'enabled': True, 'digest': 'sha256:' + 'd' * 64}))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+        deployment = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')
+        pod = deployment['spec']['template']['spec']
+        container = pod['containers'][0]
+        self.assertEqual((deployment['spec']['replicas'], deployment['spec']['strategy']['type']), (1, 'Recreate'))
+        self.assertEqual(pod['serviceAccountName'], 'ai-sdlc-delivery-controller')
+        self.assertFalse(pod['automountServiceAccountToken'])
+        self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
+        self.assertEqual(container['image'], 'quay.io/os-santiago/ai-sdlc@sha256:' + 'd' * 64)
+        env = {e['name']: e for e in container['env']}
+        self.assertEqual(env['AI_SDLC_DELIVERY_REGISTRY']['value'], self.DELIVERY_REGISTRY)
+        self.assertEqual(env['DATABASE_URL']['valueFrom']['secretKeyRef']['name'], 'ai-sdlc-delivery-database')
+        # No Secret volume: no identity, no push or forge credential.
+        self.assertFalse([v for v in pod['volumes'] if 'secret' in v])
+        self.assertEqual({v['name'] for v in pod['volumes']}, {'authority', 'project', 'kubernetes'})
+        projected = next(v for v in pod['volumes'] if v['name'] == 'kubernetes')['projected']
+        self.assertEqual(projected['defaultMode'], 0o440)
+        self.assertEqual(projected['sources'][1]['configMap']['items'], [{'key': 'ca.crt', 'path': 'ca.crt', 'mode': 0o444}])
+        roles = {(d['metadata']['namespace'], d['metadata']['name']): d for d in docs if d['kind'] in ('Role', 'ClusterRole')
+                 and 'delivery' in d['metadata']['name']}
+        self.assertEqual(set(roles), {('ai-sdlc-production', 'ai-sdlc-delivery-controller'), ('ai-sdlc-ci', 'ai-sdlc-delivery-controller')})
+        production = roles[('ai-sdlc-production', 'ai-sdlc-delivery-controller')]['rules']
+        writes = [r for r in production if set(r['verbs']) - {'get', 'list', 'watch'}]
+        self.assertEqual(writes, [{'apiGroups': ['apps'], 'resources': ['deployments'], 'resourceNames': ['rest-villains', 'rest-heroes'], 'verbs': ['patch']}])
+        self.assertEqual({res for r in production for res in r['resources']}, {'deployments', 'replicasets', 'pods'})
+        self.assertEqual(roles[('ai-sdlc-ci', 'ai-sdlc-delivery-controller')]['rules'],
+                         [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get']}])
+        self.assertFalse([d for d in docs if d['kind'] in ('ClusterRole', 'ClusterRoleBinding') and 'delivery' in d['metadata']['name']])
+        policy = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns')
+        self.assertEqual(policy['spec']['matchConditions'][0]['expression'],
+                         'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
+        expressions = ' '.join(v['expression'] for v in policy['spec']['validations'])
+        for needle in ("object.spec.pipelineRef.name == 'ai-sdlc-maven-image'", '"example/service"', '["rest-villains","rest-heroes"]',
+                       '"' + self.DELIVERY_SECTION['baseImage'] + '"', "matches('^[0-9a-f]{40}$')", "p.name == 'registry-address'", ":5000$"):
+            self.assertIn(needle, expressions)
+        self.assertEqual(policy['spec']['failurePolicy'], 'Fail')
+        # Production Deployment updates: only an image change to a manifest
+        # module of the pinned registry (the expressions are CEL-tested in
+        # internal/tektontasks/delivery_deployment_cel_test.go).
+        deployments = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
+        self.assertEqual(deployments['spec']['failurePolicy'], 'Fail')
+        self.assertEqual(deployments['spec']['matchConstraints']['resourceRules'],
+                         [{'apiGroups': ['apps'], 'apiVersions': ['*'], 'operations': ['UPDATE'], 'resources': ['deployments']}])
+        self.assertEqual(deployments['spec']['matchConditions'][0]['expression'],
+                         'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
+        rendered = ' '.join(v['expression'] for v in deployments['spec']['validations'])
+        self.assertNotIn('__', rendered)
+        self.assertIn("object.metadata.name in {'rest-villains': 'rest-villains', 'rest-heroes': 'rest-heroes'}", rendered)
+        self.assertIn("startsWith('registry.ai-sdlc-delivery.svc.cluster.local:5000/' + {'rest-villains': 'rest-villains', 'rest-heroes': 'rest-heroes'}[object.metadata.name] + '@sha256:')", rendered)
+        binding = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicyBinding' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
+        self.assertEqual(binding['spec']['matchResources']['namespaceSelector']['matchLabels'], {'kubernetes.io/metadata.name': 'ai-sdlc-production'})
+        self.assertEqual(binding['spec']['validationActions'], ['Deny'])
+        binding = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicyBinding' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns')
+        self.assertEqual(binding['spec']['validationActions'], ['Deny'])
+        self.assertEqual(binding['spec']['matchResources']['namespaceSelector']['matchLabels'], {'kubernetes.io/metadata.name': 'ai-sdlc-ci'})
+        network = next(d for d in docs if d['kind'] == 'NetworkPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')
+        self.assertEqual(network['spec']['ingress'], [])
+        egress = network['spec']['egress']
+        registry = next(e for e in egress if any(t.get('podSelector', {}).get('matchLabels') == {'app.kubernetes.io/component': 'delivery-registry'} for t in e['to']))
+        self.assertEqual(registry['ports'], [{'protocol': 'TCP', 'port': 5000}])
+        self.assertEqual(registry['to'][0]['namespaceSelector']['matchLabels'], {'kubernetes.io/metadata.name': 'ai-sdlc-delivery'})
+        production_egress = next(e for e in egress if e['to'][0].get('namespaceSelector', {}).get('matchLabels') == {'kubernetes.io/metadata.name': 'ai-sdlc-production'})
+        self.assertEqual(sorted(p['port'] for p in production_egress['ports']), [8083, 8084])
+        api = next(e for e in egress if e['to'][0].get('ipBlock', {}).get('cidr') == '10.96.0.1/32')
+        self.assertEqual(sorted(p['port'] for p in api['ports']), [443, 6443])
+
+    def test_delivery_controller_refuses_an_unpinned_registry_and_missing_prerequisites(self):
+        values = self.delivery_values
+        foreign = dict(self.DELIVERY_SECTION, registry='registry.example.net:5000', baseImage='registry.example.net:5000/base@sha256:' + 'f' * 64)
+        for name, bad, message in (
+                ('foreign manifest registry', values({'enabled': True}, section=foreign), 'must equal the pinned delivery.registry'),
+                ('other pinned registry', values({'enabled': True, 'registry': 'registry.example.net:5000'}), 'must equal the pinned delivery.registry'),
+                ('no api server', dict(values({'enabled': True}), candidate={'apiServerCIDRs': []}), 'candidate.apiServerCIDRs (or delivery.apiServerCIDRs)'),
+                ('no network policy', dict(values({'enabled': True}), networkPolicy={'enabled': False}), 'requires networkPolicy.enabled'),
+                ('no modules', values({'enabled': True}, section=dict(self.DELIVERY_SECTION, modules=[])), 'at least one manifest delivery module'),
+                ('other runtime namespace', dict(values({'enabled': True}), namespace={'create': False, 'name': 'effective-runtime'}),
+                 'requires the runtime namespace ai-sdlc-runtime')):
+            with self.subTest(name):
+                refused = self.render_values(bad)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(message, refused.stderr)
 
 
 if __name__ == '__main__': unittest.main()

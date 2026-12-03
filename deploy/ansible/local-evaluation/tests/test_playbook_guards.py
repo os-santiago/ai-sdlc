@@ -953,6 +953,9 @@ class PlaybookGuards(unittest.TestCase):
             'policyTypes': ['Ingress', 'Egress'],
             'ingress': [{'from': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-ci'}},
                                    'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'registry'}}},
+                                  # The delivery controller reads (anonymously) to verify a release.
+                                  {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-runtime'}},
+                                   'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'delivery-controller'}}},
                                   {'ipBlock': {'cidr': '127.0.0.1/32'}}],
                          'ports': [{'protocol': 'TCP', 'port': 5000}]}]})
         dns = {'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}},

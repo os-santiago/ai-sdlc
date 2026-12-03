@@ -30,7 +30,7 @@ base-branch head. Variables are in `roles/production/defaults/main.yml`.
 
 | Object | Where | Notes |
 | --- | --- | --- |
-| zot registry (pinned by digest, the reviewed image of `ai-sdlc-registry`) | `ai-sdlc-delivery` | fixed ClusterIP `10.96.200.50:5000`, 5Gi claim, plain HTTP, anonymous pull, push only for the htpasswd account `ai-sdlc-ci`; default-deny, ingress only from `oci-image-append` pods and the production node address |
+| zot registry (pinned by digest, the reviewed image of `ai-sdlc-registry`) | `ai-sdlc-delivery` | fixed ClusterIP `10.96.200.50:5000`, 5Gi claim, plain HTTP, anonymous pull, push only for the htpasswd account `ai-sdlc-ci`; default-deny, ingress only from `oci-image-append` pods, the delivery controller's pods (anonymous reads) and the production node address |
 | `registry-htpasswd` Secret | `ai-sdlc-delivery` | bcrypt of the generated password |
 | `ai-sdlc-registry-push` Secret | `ai-sdlc-ci` | Docker config for `10.96.200.50:5000`, mounted only into the push step of `oci-image-append` |
 | `/etc/containerd/certs.d/registry.ai-sdlc-delivery.svc.cluster.local:5000/hosts.toml` | production node | nodes cannot resolve cluster DNS; containerd 2.3 reads `certs.d` by default and pulls the name from `http://10.96.200.50:5000` |
@@ -79,7 +79,7 @@ URLs on the quarkus cluster: `http://10.89.0.86:30084/` (villains) and
 
 - Plain HTTP between the node and the registry, inside the host's kind
   network: demo grade.
-- The delivery controller's identity is not admitted yet: only cluster
-  administrators may run `ai-sdlc-maven-image`, and the registry admits only
-  the CI push task and the node. The change that adds the controller extends
-  both.
+- Besides cluster administrators, only the delivery controller's service
+  account may run `ai-sdlc-maven-image`, and the registry admits only the CI
+  push task, the controller's pods (which hold no push credential) and the
+  node ([delivery-controller.md](delivery-controller.md)).

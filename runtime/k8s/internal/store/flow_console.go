@@ -24,7 +24,7 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // flowConsoleColumns is the closed timeline surface: identifiers, states,
 // bounded reasons, counts and timestamps. Payloads, receipts, proofs, digests,
 // claim tokens, pod/resource identities, deltas, model observations and issue
-// content are deliberately absent. Migrations 0039, 0047, 0049 and 0050 add the matching
+// content are deliberately absent. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
@@ -72,13 +72,20 @@ var flowConsoleColumns = map[string][]string{
 	// Verification stops (0050): when the verifier stopped a verification
 	// and, for a decision refusal, the enumerated decide reason.
 	"verification_stops": {"verification_id", "decision", "stopped_at"},
+	// Delivery journal (0052): each run's module, merged revision, state,
+	// stage, closed reason and times, and each effect's kind, outcome,
+	// closed diagnostic, released image digest and times. The claim token,
+	// the PipelineRun and Deployment names and uids, the previous image and
+	// the release record are never granted.
+	"delivery_runs":    {"id", "merge_id", "module", "repository", "issue_number", "source_sha", "merged_at", "state", "stage", "reason", "cause", "created_at", "updated_at", "finished_at"},
+	"delivery_effects": {"run_id", "kind", "image", "outcome", "diagnostic", "created_at", "completed_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -107,59 +114,8 @@ func AssertFlowConsole(ctx context.Context, q Querier) error {
 // managed one (NOLOGIN, every privilege revoked), so turning the console off
 // in the credential document withdraws its database access.
 func reconcileFlowConsoleRole(ctx context.Context, tx *sql.Tx, quotedSchema string, columnRevocations []string, password string, enabled bool) error {
-	var exists, managed bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)`, FlowConsoleRole).Scan(&exists); err != nil {
-		return errors.New("role lookup failed")
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_component_roles WHERE component=$1 AND role_name=$2)`, FlowConsoleComponent, FlowConsoleRole).Scan(&managed); err != nil {
-		return errors.New("role ownership lookup failed")
-	}
-	if exists && !managed {
-		return errors.New("refusing to adopt an unmanaged database role")
-	}
-	if !exists && !enabled {
-		return nil
-	}
-	if !exists {
-		if _, err := tx.ExecContext(ctx, `CREATE ROLE `+FlowConsoleRole); err != nil {
-			return errors.New("role creation failed")
-		}
-	}
-	var member bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=$1)`, FlowConsoleRole).Scan(&member); err != nil {
-		return errors.New("role membership lookup failed")
-	}
-	if member {
-		return errors.New("component role has unexpected inherited or settable roles")
-	}
-	login := `NOLOGIN`
-	if enabled {
-		login = `LOGIN PASSWORD '` + password + `'`
-	}
-	if _, err := tx.ExecContext(ctx, `ALTER ROLE `+FlowConsoleRole+` `+login+` NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS NOREPLICATION`); err != nil {
-		return errors.New("role credential reconciliation failed")
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO managed_component_roles(component,role_name) VALUES($1,$2) ON CONFLICT DO NOTHING`, FlowConsoleComponent, FlowConsoleRole); err != nil {
-		return errors.New("role ownership registration failed")
-	}
-	statements := []string{
-		`REVOKE ALL ON SCHEMA ` + quotedSchema + ` FROM ` + FlowConsoleRole,
-		`REVOKE ALL ON ALL TABLES IN SCHEMA ` + quotedSchema + ` FROM ` + FlowConsoleRole,
-		`REVOKE ALL ON FUNCTION public.lock_repair_parent_budget(uuid) FROM ` + FlowConsoleRole,
-	}
-	for _, revoke := range columnRevocations {
-		statements = append(statements, revoke+FlowConsoleRole)
-	}
-	if enabled {
-		statements = append(statements, `GRANT USAGE ON SCHEMA `+quotedSchema+` TO `+FlowConsoleRole)
-		statements = append(statements, FlowConsoleGrants()...)
-	}
-	for _, statement := range statements {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return errors.New("flow console privilege reconciliation failed")
-		}
-	}
-	return nil
+	return reconcileOptionalRole(ctx, tx, optionalRole{component: FlowConsoleComponent, role: FlowConsoleRole, failure: "flow console privilege reconciliation failed"},
+		quotedSchema, columnRevocations, password, enabled, FlowConsoleGrants())
 }
 
 // FlowLink binds a stage row to its work item and attempt.
@@ -291,6 +247,29 @@ type FlowReviewReply struct {
 	ResolveStartedAt *time.Time
 }
 
+// FlowDelivery is one delivery run of one module of a merged change (0052),
+// on the merged candidate's lane: the issue, and the work item and attempt
+// when the merge chain is readable.
+type FlowDelivery struct {
+	ID, MergeID string
+	FlowLink
+	Issue                       int
+	Module, Revision            string
+	MergedAt                    time.Time
+	State, Stage, Reason, Cause string
+	CreatedAt, UpdatedAt        time.Time
+	FinishedAt                  *time.Time
+}
+
+// FlowDeliveryEffect is one effect of a delivery run: its kind, outcome,
+// closed diagnostic and, once released, the image reference pinned by
+// digest. Its token, resource names and record are never read.
+type FlowDeliveryEffect struct {
+	Run, Kind, Image, Outcome, Diagnostic string
+	CreatedAt                             time.Time
+	CompletedAt                           *time.Time
+}
+
 type FlowVerdict struct {
 	ID string
 	FlowLink
@@ -337,6 +316,10 @@ type FlowJournal struct {
 	// attempt's lane.
 	Repairs         []FlowRepair
 	RepairDecisions []FlowRepairDecision
+	// Deliveries and DeliveryEffects are the outer loop (0052), read only
+	// when the console holds their grants.
+	Deliveries      []FlowDelivery
+	DeliveryEffects []FlowDeliveryEffect
 	// Partial says an optional journal (flowConsoleOptionalTables) was not
 	// readable with the console's current grants and was skipped.
 	Partial bool
@@ -414,6 +397,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	}
 	if readable["verification_stops"] {
 		r.verificationStops(&j)
+	}
+	if readable["delivery_runs"] && readable["delivery_effects"] {
+		r.deliveries(&j)
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
@@ -729,6 +715,36 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 			stopped = stopped.UTC()
 			j.Verifications[i].StoppedAt, j.Verifications[i].Decision = &stopped, knownVerificationDecision(decision)
 		}
+		return nil
+	})
+}
+
+// deliveries reads the delivery journal: runs created since the window
+// start, on the merged candidate's lane when the merge chain is readable.
+func (r *flowReader) deliveries(j *FlowJournal) {
+	r.query(`SELECT d.id,d.merge_id,d.merged_at,COALESCE(x.work_item_uuid::text,''),COALESCE(x.attempt,0),d.repository,d.issue_number,d.module,d.source_sha,d.state,d.stage,d.reason,d.cause,
+ d.created_at,d.updated_at,d.finished_at
+ FROM delivery_runs d LEFT JOIN merge_requests m ON m.id=d.merge_id LEFT JOIN publication_requests p ON p.id=m.publication_id
+ LEFT JOIN execution_requests x ON x.id=p.candidate_id WHERE d.created_at>=$1 ORDER BY d.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowDelivery
+		var finished sql.NullTime
+		if err := rows.Scan(&v.ID, &v.MergeID, &v.MergedAt, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Module, &v.Revision, &v.State, &v.Stage, &v.Reason, &v.Cause,
+			&v.CreatedAt, &v.UpdatedAt, &finished); err != nil {
+			return err
+		}
+		v.CreatedAt, v.UpdatedAt, v.FinishedAt, v.MergedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC(), timePtr(finished), v.MergedAt.UTC()
+		j.Deliveries = append(j.Deliveries, v)
+		return nil
+	})
+	r.query(`SELECT e.run_id,e.kind,COALESCE(e.image,''),e.outcome,e.diagnostic,e.created_at,e.completed_at FROM delivery_effects e JOIN delivery_runs d ON d.id=e.run_id
+ WHERE d.created_at>=$1 ORDER BY e.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowDeliveryEffect
+		var completed sql.NullTime
+		if err := rows.Scan(&v.Run, &v.Kind, &v.Image, &v.Outcome, &v.Diagnostic, &v.CreatedAt, &completed); err != nil {
+			return err
+		}
+		v.CreatedAt, v.CompletedAt = v.CreatedAt.UTC(), timePtr(completed)
+		j.DeliveryEffects = append(j.DeliveryEffects, v)
 		return nil
 	})
 }

@@ -89,7 +89,10 @@ func byStep(events []flowevent.Event) map[string][]flowevent.Event {
 // Every derived event carries its work class, and only model calls of
 // generation and review and the captured candidate are generative.
 func TestEveryDerivedEventIsClassified(t *testing.T) {
-	events := Derive(workJournal(time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)), DeriveOptions{})
+	j := workJournal(time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC))
+	// One delivered module after the merge: the outer-loop stages.
+	j.Deliveries, j.DeliveryEffects = deliveredJournal(j.ObservedAt.Add(-time.Hour), 41, "rest-villains")
+	events := Derive(j, DeriveOptions{})
 	generative := map[string]int{}
 	stages := map[string]bool{}
 	for _, e := range events {
@@ -235,7 +238,8 @@ func TestContractDescribesWorkClassification(t *testing.T) {
 	if err := decoder.Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.Version != "ai-sdlc.flow-event/v2" || !slices.Equal(doc.Accepts, []string{"ai-sdlc.flow-event/v2", "ai-sdlc.flow-event/v1"}) ||
+	if doc.Version != "ai-sdlc.flow-event/v3" || !slices.Equal(doc.Accepts, []string{"ai-sdlc.flow-event/v3", "ai-sdlc.flow-event/v2", "ai-sdlc.flow-event/v1"}) ||
+		!slices.Contains(doc.Stages, "production-verify") || !slices.Contains(doc.Attributes, "module") || !slices.Contains(doc.Attributes, "rollback") ||
 		!slices.Equal(doc.Work, []string{"generative", "automated"}) || !slices.Contains(doc.Stages, "external-review") || len(doc.Kinds) != 10 ||
 		!slices.Contains(doc.Attributes, "round") || !slices.Contains(doc.Attributes, "reply") || !slices.Contains(doc.Attributes, "childAttempt") {
 		t.Fatal("contract", doc)
