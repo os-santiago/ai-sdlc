@@ -159,7 +159,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 	sidecarStopped := false
 	// Manifest services seen terminated, checked against the tests
 	// container's end once every status is read.
-	var servicesStopped []*core.ContainerStateTerminated
+	var servicesStopped []core.ContainerStatus
 	var testsFinished meta.Time
 	for _, s := range append(append([]core.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
 		pin, known := images[s.Name]
@@ -195,14 +195,14 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		switch s.Name {
 		case "install-runner":
 			if !waiting && !completed && !(running && o.phase == core.PodPending) {
-				return testsObservation{}, containerFailure(role, terminatedCondition(s.State.Terminated))
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 		case "transfer":
 			// The kubelet stops the sidecar once the tests end, possibly before
 			// the phase changes; its exit then no longer matters.
 			stopped := s.State.Terminated != nil && s.State.Running == nil && s.State.Waiting == nil && started
 			if !waiting && !running && !stopped {
-				return testsObservation{}, containerFailure(role, terminatedCondition(s.State.Terminated))
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 			if running {
 				o.transfer = s.ContainerID
@@ -217,7 +217,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 				o.tests, o.testsState = s.ContainerID, "completed"
 				testsFinished = s.State.Terminated.FinishedAt
 			case !waiting:
-				return testsObservation{}, containerFailure(role, terminatedCondition(s.State.Terminated))
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 		default:
 			// A manifest service (the only other compiled name): waiting,
@@ -226,11 +226,11 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 			// back never serves a later repetition unnoticed.
 			stopped := s.State.Terminated != nil && s.State.Running == nil && s.State.Waiting == nil && started
 			if !strings.HasPrefix(s.Name, repositorytests.ServiceContainerPrefix) || (!waiting && !running && !stopped) {
-				return testsObservation{}, containerFailure(role, terminatedCondition(s.State.Terminated))
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 			if stopped {
 				sidecarStopped = true
-				servicesStopped = append(servicesStopped, s.State.Terminated)
+				servicesStopped = append(servicesStopped, s)
 			}
 		}
 	}
@@ -238,8 +238,8 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		return testsObservation{}, testsFailure("observe-progress", ErrTransport)
 	}
 	for _, stop := range servicesStopped {
-		if !kubeletStop(stop, testsFinished) {
-			return testsObservation{}, testsError{step: "observe-service", cause: ErrTransport, detail: containerService + ":" + terminatedCondition(stop)}
+		if !kubeletStop(stop.State.Terminated, testsFinished) {
+			return testsObservation{}, testsError{step: "observe-service", cause: ErrTransport, detail: containerService + ":" + statusCondition(stop)}
 		}
 	}
 	return o, nil
@@ -519,6 +519,17 @@ func terminatedCondition(terminated *core.ContainerStateTerminated) string {
 		return conditionExitNonzero
 	}
 	return conditionUnexpectedState
+}
+
+// statusCondition classifies a refused container status. A terminated
+// state that does not belong to the observed container (its container ID
+// differs, or the status has none) is unexpected-state whatever its exit:
+// another container's OOM kill or signal is never reported as this one's.
+func statusCondition(s core.ContainerStatus) string {
+	if t := s.State.Terminated; t != nil && (s.ContainerID == "" || t.ContainerID != s.ContainerID) {
+		return conditionUnexpectedState
+	}
+	return terminatedCondition(s.State.Terminated)
 }
 
 // containerFailure is an observe-container stop naming the container's role

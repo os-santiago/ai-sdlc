@@ -655,6 +655,19 @@ func TestTestsRunNamesTheRefusedContainerAndCondition(t *testing.T) {
 			terminate("tests", 0, "Completed")(pod)
 			status(pod, "tests").State.Terminated.ContainerID = "containerd://" + strings.Repeat("d", 64)
 		}, false, "tests:unexpected-state"},
+		// Another container's signal or OOM kill is never this one's.
+		{"tests other container's signal", "running", func(pod *core.Pod) {
+			terminate("tests", 137, "Error")(pod)
+			status(pod, "tests").State.Terminated.ContainerID = "containerd://" + strings.Repeat("d", 64)
+		}, false, "tests:unexpected-state"},
+		{"tests other container's OOM kill", "running", func(pod *core.Pod) {
+			terminate("tests", 137, "OOMKilled")(pod)
+			status(pod, "tests").State.Terminated.ContainerID = ""
+		}, false, "tests:unexpected-state"},
+		{"install-runner other container's failure", "running", func(pod *core.Pod) {
+			terminate("install-runner", 1, "Error")(pod)
+			status(pod, "install-runner").State.Terminated.ContainerID = "containerd://" + strings.Repeat("e", 64)
+		}, false, "install-runner:unexpected-state"},
 		{"tests failed start", "tests-created-error", nil, false, "tests:unexpected-state"},
 		{"tests restarted", "running", func(pod *core.Pod) { status(pod, "tests").RestartCount = 1 }, false, "tests:restarted"},
 		{"transfer restarted", "running", func(pod *core.Pod) {
@@ -731,6 +744,21 @@ func TestTestsDetailsAreBounded(t *testing.T) {
 	} {
 		if got := terminatedCondition(tc.terminated); got != tc.want {
 			t.Fatal("condition", tc.terminated, got, "want", tc.want)
+		}
+	}
+	id := "containerd://" + strings.Repeat("c", 64)
+	for _, tc := range []struct {
+		status core.ContainerStatus
+		want   string
+	}{
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, ContainerID: id}}}, "signal"},
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, ContainerID: "containerd://" + strings.Repeat("d", 64)}}}, "unexpected-state"},
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1, Reason: "OOMKilled"}}}, "unexpected-state"},
+		{core.ContainerStatus{State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1}}}, "unexpected-state"},
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Running: &core.ContainerStateRunning{}}}, "unexpected-state"},
+	} {
+		if got := statusCondition(tc.status); got != tc.want {
+			t.Fatal("status condition", tc.status, got, "want", tc.want)
 		}
 	}
 	for name, role := range map[string]string{"install-runner": "install-runner", "transfer": "transfer", "tests": "tests", "service-postgres": "service", "other": "unknown", "": "unknown"} {
