@@ -39,7 +39,7 @@ the migration reclassifies nothing. `RefuseMerge` records the one request that
 is failed without a claim: a signed command bound to a gate that observed a
 concluded failed required check, inserted and failed with reason
 `required-check-failed` in one transaction under the same attempt rules
-(migration 0053, [merge controller](merge-controller.md#a-required-check-failed)).
+(migration 0054, [merge controller](merge-controller.md#a-required-check-failed)).
 It has no effect, sends nothing and ends the publication's attempts. After the claim
 has settled, [merge reconciliation](merge-reconciliation.md) may resolve the
 effect of a failed request through `ResolveMergeEffect`, from a read-only forge

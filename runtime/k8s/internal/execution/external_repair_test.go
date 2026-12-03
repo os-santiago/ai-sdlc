@@ -471,7 +471,7 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 		"attempt out of range": `UPDATE external_repair_executions SET attempt=6`,
 		"second live allowance": `INSERT INTO external_repair_model_budgets(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at)
  SELECT child_allocation_id,work_item_uuid,1,1,1,1,expires_at FROM external_repair_executions`,
-		"allowance over bound":  `UPDATE external_repair_model_budgets SET max_calls=33`,
+		"allowance over bound":  `UPDATE external_repair_model_budgets SET max_calls=49`,
 		"output below response": `UPDATE external_repair_model_budgets SET max_output_bytes=1`,
 	} {
 		if _, e := f.Admin.Pool.Exec(statement); e == nil {

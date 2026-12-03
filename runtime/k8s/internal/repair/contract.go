@@ -16,6 +16,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -67,7 +68,7 @@ type Assignment struct {
 }
 
 func (a Assignment) Valid() bool {
-	if !a.Reference.Valid() || a.RemainingCalls < 1 || a.RemainingCalls > 32 {
+	if !a.Reference.Valid() || a.RemainingCalls < 1 || a.RemainingCalls > modelmailbox.MaxRequests {
 		return false
 	}
 	if a.Reference.Verification() {

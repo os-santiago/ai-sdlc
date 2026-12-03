@@ -14,7 +14,7 @@ const (
 	ParkMergedOutside = "merged-outside"
 	// ParkRefusalDenied: the gate observed a required check failed for
 	// good, but the journal refused to record the stop (for example a
-	// binary running before migration 0053). The same backoff keeps the
+	// binary running before migration 0054). The same backoff keeps the
 	// stop log and metric from repeating every poll.
 	ParkRefusalDenied = "refusal-denied"
 )

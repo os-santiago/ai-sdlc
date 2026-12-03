@@ -87,7 +87,7 @@ func (db *DB) CreateModelBudget(ctx context.Context, b ModelBudget) error {
 func (db *DB) CreateModelAllocation(ctx context.Context, a ModelAllocation) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if !modelUUID.MatchString(a.ID) || !modelUUID.MatchString(a.WorkItem) || !modelUUID.MatchString(a.PodUID) || a.Attempt < 1 || a.Attempt > 16 || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || !validModelLimits(a.Limits, 32, 4194304, 8388608) || int64(a.ResponseLimit) > a.Limits.OutputBytes {
+	if !modelUUID.MatchString(a.ID) || !modelUUID.MatchString(a.WorkItem) || !modelUUID.MatchString(a.PodUID) || a.Attempt < 1 || a.Attempt > 16 || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || !validModelLimits(a.Limits, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) || int64(a.ResponseLimit) > a.Limits.OutputBytes {
 		return errModelPolicy
 	}
 	return db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -201,7 +201,7 @@ func pendingModelHandoff(ctx context.Context, tx *sql.Tx, l lockedModel) (bool, 
 	return pending, err
 }
 func validModelRef(r ModelCallRef) bool {
-	return modelUUID.MatchString(r.AllocationID) && modelUUID.MatchString(r.PodUID) && r.Sequence >= 1 && r.Sequence <= 32 && modelDigest.MatchString(r.RequestSHA256)
+	return modelUUID.MatchString(r.AllocationID) && modelUUID.MatchString(r.PodUID) && r.Sequence >= 1 && r.Sequence <= modelmailbox.MaxRequests && modelDigest.MatchString(r.RequestSHA256)
 }
 func room(l, u ModelLimits, input, output int64) bool {
 	return u.Calls < l.Calls && input <= l.InputBytes-u.InputBytes && output <= l.OutputBytes-u.OutputBytes

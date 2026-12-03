@@ -177,21 +177,21 @@ class CandidateInstallTests(unittest.TestCase):
         lock_path = install.LOCAL / 'images.lock.json'
         lock = install.image_lock(lock_path)
         values = candidate_install.desired_values(install.ROOT, lock_path, lock, verification=True, review=True,
-                                                  generation_seconds=900, generation_steps=32, model_upstream=True)
+                                                  generation_seconds=900, generation_steps=48, model_upstream=True)
         config = json.loads(values['candidate']['configJSON'])
-        self.assertEqual((config['profile']['maxSeconds'], config['profile']['maxSteps']), (900, 32))
+        self.assertEqual((config['profile']['maxSeconds'], config['profile']['maxSteps']), (900, 48))
         # The bundled Codex path keeps 24 steps and its 16-call provider quota:
         # more steps than its ledger can reach are refused, not recorded.
         codex = json.loads(candidate_install.desired_values(install.ROOT, lock_path, lock, generation_seconds=900)['candidate']['configJSON'])
         self.assertEqual((codex['profile']['maxSeconds'], codex['profile']['maxSteps']), (900, 24))
         self.assertEqual(codex['model'], {'Limits': {'Calls': 16, 'InputBytes': 2097152, 'OutputBytes': 4194304},
                                           'ResponseLimit': 262144})
-        for steps in (25, 32):
+        for steps in (25, 32, 48):
             with self.subTest(codex_steps=steps), self.assertRaisesRegex(ValueError, 'requires --model-upstream'):
                 candidate_install.desired_values(install.ROOT, lock_path, lock, generation_steps=steps)
         review = json.loads(values['review']['configJSON'])['profile']
         self.assertEqual((review['maxSeconds'], review['maxSteps']), (180, 8))
-        for seconds, steps in ((599, 24), (901, 24), (600, 23), (600, 33), (True, 24), (600, False),
+        for seconds, steps in ((599, 24), (901, 24), (600, 23), (600, 49), (True, 24), (600, False),
                                ('900', 24), (600, 24.0), (0, 24), (-600, 24)):
             with self.subTest(seconds=seconds, steps=steps), self.assertRaises(ValueError):
                 candidate_install.desired_values(install.ROOT, lock_path, lock, generation_seconds=seconds,
@@ -200,7 +200,7 @@ class CandidateInstallTests(unittest.TestCase):
     def test_generation_budget_option_is_validated_before_tools(self):
         base = ['plan', '--profile', 'candidate']
         invalid = [base + ['--generation-seconds', '599'], base + ['--generation-seconds', '901'],
-                   base + ['--generation-steps', '23'], base + ['--generation-steps', '33'],
+                   base + ['--generation-steps', '23'], base + ['--generation-steps', '49'],
                    base + ['--generation-steps', '25'], base + ['--generation-seconds', '900', '--generation-steps', '32'],
                    ['plan', '--profile', 'shadow', '--generation-seconds', '900'],
                    ['plan', '--generation-steps', '32'],

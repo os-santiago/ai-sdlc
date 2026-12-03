@@ -159,13 +159,13 @@ counts the outcome in `ai_sdlc_deliveries_total{outcome="required-check-failed"}
 and the [flow console](flow-console.md) shows the flow *stopped at merged:
 required-check-failed*. An observation that expired before signing logs `merge reconciliation stopped
 safely: merge-observation-expired` and is retried on the next poll. A stop the
-journal refuses to record (for example a binary running before migration 0053,
+journal refuses to record (for example a binary running before migration 0054,
 or a head that a pushed round has just replaced) logs `merge reconciliation
 stopped safely: merge-refusal-denied` and parks the publication with reason
 `refusal-denied`, with the same backoff as a closed pull request (30 minutes,
 doubling), so the stop is not logged and counted on every poll. To deliver the issue again after fixing the cause, follow the
 [re-delivery procedure](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later).
-Migration 0053 admits the reason. It only relaxes the reason check, so it is
+Migration 0054 admits the reason. It only relaxes the reason check, so it is
 listed in `store.RelaxationMigrations` and a configuration upgrade applies it.
 
 ai-sdlc does not yet feed the failing check back to the generator for a

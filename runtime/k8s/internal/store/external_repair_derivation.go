@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
 
 var externalRepairCommandID = regexp.MustCompile(`^external-repair-command-[a-f0-9]{64}$`)
@@ -192,7 +193,7 @@ func (r ExternalRepairReservation) valid() bool {
 	return externalRepairCandidateID.MatchString(r.ChildRequestID) && externalRoundID.MatchString(r.RoundID) && modelUUID.MatchString(r.WorkItemID) &&
 		externalRepairCandidateID.MatchString(r.StartCandidateID) && r.StartCandidateID != r.ChildRequestID && modelUUID.MatchString(r.ChildAllocationID) &&
 		r.Attempt >= 2 && r.Attempt <= 5 && modelDigest.MatchString(r.HandoffDigest) && len(r.Payload) >= 1 && len(r.Payload) <= 16384 &&
-		validModelLimits(r.Limits, 32, 4194304, 8388608) && r.ResponseLimit >= 1 && int64(r.ResponseLimit) <= r.Limits.OutputBytes && !r.ExpiresAt.IsZero()
+		validModelLimits(r.Limits, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) && r.ResponseLimit >= 1 && int64(r.ResponseLimit) <= r.Limits.OutputBytes && !r.ExpiresAt.IsZero()
 }
 
 // InsertExternalRepairReservation inserts the child lineage and allowance in
