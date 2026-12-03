@@ -2,10 +2,12 @@ package execution_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -122,5 +124,33 @@ func TestMergeRequiredCheckFailedAfterANotSentAttempt(t *testing.T) {
 	}
 	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='not-sent'`) != 1 || h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='required-check-failed'`) != 1 {
 		t.Fatal("attempt history")
+	}
+}
+
+// While an external review round may still push a new head, a failed check
+// on the current head is a wait, not a stop: the stop would otherwise bind a
+// head the pull request is about to leave. Once the round can no longer
+// push (here: its deadline passed), the stop is recorded.
+func TestMergeRequiredCheckFailedWaitsForAnOpenExternalReviewRound(t *testing.T) {
+	h := newRetryHarness(t)
+	ctx := context.Background()
+	lineage, _ := json.Marshal(map[string]any{"publicationID": h.f.PublicationID, "round": 1})
+	round := store.ExternalReviewRound{ID: "external-repair-" + strings.Repeat("a", 64), PublicationID: h.f.PublicationID, Round: 1, Lineage: lineage,
+		LineageSHA256: authority.Digest(lineage), Items: []byte(`[{"thread":"PRRT_a"}]`), FeedbackSHA256: strings.Repeat("c", 64), DeadlineAt: time.Now().Add(time.Hour)}
+	if e := h.f.DB.PlanExternalReviewRound(ctx, round); e != nil {
+		t.Fatal(e)
+	}
+	h.gateObserving(false, true, []string{mergegate.ReasonChecksNotPassed}, nil)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != "merge-waiting-for-checks" {
+		t.Fatal("stop recorded during an open round", state, e)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests`) != 0 {
+		t.Fatal("a request was recorded during an open round")
+	}
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE external_review_rounds SET deadline_at=clock_timestamp()-interval '1 second',created_at=clock_timestamp()-interval '1 hour'`); e != nil {
+		t.Fatal(e)
+	}
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckFailed {
+		t.Fatal("stop after the round could no longer push", state, e)
 	}
 }

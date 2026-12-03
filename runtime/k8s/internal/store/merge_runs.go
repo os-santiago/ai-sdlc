@@ -26,6 +26,12 @@ const MergeNotSent = "not-sent"
 // publication, like every reason other than MergeNotSent.
 const MergeRequiredCheckFailed = "required-check-failed"
 
+// ErrMergeRoundOpen refuses RefuseMerge while an external review round of
+// the publication is planned and before its deadline: that round may still
+// push a new head to the pull request, so a failed check on the current head
+// is not terminal yet. The caller treats it as a wait.
+var ErrMergeRoundOpen = errors.New("merge refusal waits for an open external review round")
+
 // MergeAttempts bounds the merge requests one publication may receive. Every
 // request but the last must have failed "not-sent".
 const MergeAttempts = 3
@@ -153,6 +159,26 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal 
 		// most one request per publication that is not "not-sent".
 		if _, e := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(73421026)`); e != nil {
 			return ErrExecution
+		}
+		if refusal {
+			// A refusal is terminal, so it must bind the head the pull
+			// request will keep. A round can only become pushed from
+			// planned before its deadline: with none such, read again
+			// after the lock, no round can move the head before this
+			// transaction commits. A round planned later is fenced at its
+			// push, whose write fence refuses a publication with this
+			// failed request.
+			var open bool
+			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_review_rounds WHERE publication_id=$1 AND state='planned' AND deadline_at>clock_timestamp())`, r.PublicationID).Scan(&open) != nil {
+				return ErrExecution
+			}
+			if open {
+				return ErrMergeRoundOpen
+			}
+			current, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
+			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree {
+				return ErrExecution
+			}
 		}
 		result, e := tx.ExecContext(ctx, `INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,expires_at,gate,policy) SELECT $1,$2::text,$3,$4,$5,$6,$7,$8,$9,$10,$11 WHERE $9>clock_timestamp() AND $9<=clock_timestamp()+interval '120 seconds'
   AND `+mergeAttemptAllowed("$2::text"), r.ID, r.PublicationID, r.RecordDigest, r.GateDigest, r.AuthorityRevision, r.PayloadDigest, r.Payload, r.Receipt, r.ExpiresAt, r.Gate, archived)

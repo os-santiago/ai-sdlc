@@ -365,19 +365,25 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			// gate's double read of the head's checks, a re-run in progress
 			// counts as pending, and an unavailable observation never gets
 			// here. A refusal that cannot be recorded is retried next poll.
+			// While an external review round may still push a new head
+			// (store.ErrMergeRoundOpen) the publication waits instead.
 			request, state, e := r.sign(ctx, publicationID, c, fact, want, observed)
 			if e != nil {
 				return state, e
 			}
-			if j.RefuseMerge(ctx, request) != nil {
+			switch e = j.RefuseMerge(ctx, request); {
+			case errors.Is(e, store.ErrMergeRoundOpen):
+				// Falls through to the wait below.
+			case e != nil:
 				return "merge-refusal-denied", ErrMerge
+			default:
+				if r.Stopped != nil {
+					stop := waitFor(observed)
+					stop.State, stop.PublicationID, stop.CandidateID, stop.ProjectSHA256, stop.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
+					r.Stopped(stop)
+				}
+				return StateRequiredCheckFailed, nil
 			}
-			if r.Stopped != nil {
-				stop := waitFor(observed)
-				stop.State, stop.PublicationID, stop.CandidateID, stop.ProjectSHA256, stop.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
-				r.Stopped(stop)
-			}
-			return StateRequiredCheckFailed, nil
 		}
 		if !observed.Ready {
 			wait := waitFor(observed)

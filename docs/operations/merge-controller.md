@@ -134,7 +134,13 @@ ready, `requiredCheckFailed`, `checks-not-passed` among its reasons; a merge
 needs the opposite), applies the same attempt rules as a queued request, and
 inserts the request already failed with reason `required-check-failed` in one
 transaction. It is never claimable, has no merge effect and sends nothing, so
-it quarantines nothing. Like every reason other than `not-sent` it is terminal:
+it quarantines nothing. Because the stop is terminal, it must bind the head the
+pull request keeps: while an [external review](external-review-repair.md)
+round of the publication is planned and before its deadline (it may still push
+a new head), `RefuseMerge` refuses with `store.ErrMergeRoundOpen` and the
+publication waits in `merge-waiting-for-checks`. Under the merge lock the
+journal also reads the expected head again; a round planned later is fenced at
+its push, whose write fence refuses a publication with this failed request. Like every reason other than `not-sent` it is terminal:
 the publication is not selected again. The release manager logs:
 
 ```text
