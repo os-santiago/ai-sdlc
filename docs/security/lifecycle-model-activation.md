@@ -12,7 +12,10 @@ these bindings or supply a provider endpoint.
 
 One PostgreSQL transaction checks the exact nonrenewable claim and source-ready
 phase, changes the work item from ready to running, inserts one immutable model
-budget and allocation, and links them to the lifecycle. A final database-time
+budget and allocation, and links them to the lifecycle. The budget is the
+reviewed limits; the allocation is exactly the budget minus the
+[repair reserve](../operations/review-repair.md#repair-reserve), and any other
+split is refused. A final database-time
 check covers row and unique-index waits. Any conflict rolls the entire
 transaction back. A lost COMMIT acknowledgement returns no allocation capability
 and stops only the original claim; committed diagnostic rows are retained.

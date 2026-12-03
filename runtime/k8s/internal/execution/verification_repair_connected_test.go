@@ -563,3 +563,17 @@ func TestConnectedVerificationRepairStopLeavesPublishedWork(t *testing.T) {
 		t.Fatal("published work closed", status)
 	}
 }
+
+// A verification repair derives its allowance the same way (#955).
+func TestConnectedVerificationRepairReserveSurvivesAnExhaustedFirstAttempt(t *testing.T) {
+	ctx := context.Background()
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	exhaustFirstAttempt(t, f)
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff", sent, e)
+	}
+	if _, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil {
+		t.Fatal("derive", e)
+	}
+	requireReserveAllowance(t, f)
+}

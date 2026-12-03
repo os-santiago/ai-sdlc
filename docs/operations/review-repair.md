@@ -12,16 +12,48 @@ The verifier preserves the exact authenticated feedback privately, then sends
 only signed references to the orchestrator. The orchestrator repeats the original
 generation, behavior, review, current issue and policy checks. In one transaction
 it derives a single child allowance and appends the signed worker request.
-Calls and bytes come from the minimum remaining capacity of the original budget
-and allocation. No refund is possible, and the original budget, allocation and
-request deadlines never change; they remain historical facts with the candidate
-and review. When the repair is offered CI tools (the profile has a tool budget
+Calls and bytes come from the remaining capacity of the original work item
+budget, which always includes the repair reserve described below. No refund is
+possible, and the original budget, allocation and request deadlines never
+change; they remain historical facts with the candidate and review. When the repair is offered CI tools (the profile has a tool budget
 and the repository's bound manifest declares an offered tool, so the child's
 assignment carries it), fewer than three remaining calls (an edit, one tool
 run and the final answer) is exhaustion, not a child. A repository without CI
 tools on a tool-enabled installation keeps the one-call floor.
 
-The derivation itself must happen before the original request expires, while
+### Repair reserve
+
+The first attempt never gets the whole work item budget
+([#955](https://github.com/os-santiago/ai-sdlc/issues/955)). Its model
+allocation is the budget minus a repair reserve (`store.RepairReserve`): a
+quarter of the calls, at least six, never more than half of them, and the same
+share of the input and output bytes (the output share also covers one response
+limit per reserved call). A repair, review or verification, gets the budget's
+remaining capacity: the reserve plus whatever the first attempt left unused.
+Neither attempt can exceed the budget, and both together stay within it.
+
+| Budget | First attempt | Reserve (repair minimum) |
+|---|---|---|
+| 32 calls, 4 MiB in, 8 MiB out (`--generation-steps 32` with an upstream) | 24 calls, 3 MiB, 6 MiB | 8 calls, 1 MiB, 2 MiB |
+| 24 calls, 4 MiB in, 6 MiB out (upstream default) | 18 calls, 3 MiB, 4.5 MiB | 6 calls, 1 MiB, 1.5 MiB |
+| 16 calls, 2 MiB in, 4 MiB out (bundled Codex adapter) | 10 calls, 1.25 MiB, 2.5 MiB | 6 calls, 0.75 MiB, 1.5 MiB |
+
+The trade-off is that the first attempt has fewer calls. Before the reserve, a
+repair got only the first allocation's leftover: on quarkus issue 21 the first
+attempt used 29 of 32 calls, its repair got 3, spent them and stopped
+`uncertain`, so the review cycle was wasted. Now a first attempt that would
+need more than 24 of 32 calls has its 25th call refused, like any exhausted
+allocation, and its generation ends there; a first attempt that fits keeps the
+same outcome, with a repair that can actually run. The SCC step budget
+(`--generation-steps`) is unchanged. The reserve is fixed in
+code, derived only from the reviewed budget and response limit, so every
+component and every replay computes the same allocation; it adds no
+configuration, schema or upgrade step. The store refuses a first-attempt
+allocation that is not exactly the budget minus the reserve. A candidate whose
+first allocation was the whole budget (before this change) keeps its old
+allowance, which is the same leftover as before.
+
+ while
 the original generation, its verification and the signed handoff are valid.
 The child then runs in its own window: a full generation lifetime from the
 derivation (`execution.RepairExpiry`, 27 minutes 20 seconds for a 900 s generation, at most

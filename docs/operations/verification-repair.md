@@ -5,8 +5,10 @@ When offline verification refuses a candidate because its own tests fail
 generation ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)). The
 repair receives the refusal's bounded failure summary
 ([verification-failure-summary](verification-failure-summary.md)) as untrusted
-data. Its calls and bytes come only from the original generation's remaining
-capacity, under the original authority; it runs in its own window of at most
+data. Its calls and bytes come only from the original work item budget's
+remaining capacity, which always includes the
+[repair reserve](review-repair.md#repair-reserve) the first attempt could not
+use, under the original authority; it runs in its own window of at most
 55 minutes, like a review repair child. The repaired candidate goes through full verification and
 a fresh independent review. Exactly one repair is possible per issue, of
 either kind: a verification repair and a [review repair](review-repair.md)
@@ -66,8 +68,9 @@ matching component and mailbox images are required.
    failure record for the verification it authenticated, parses it with
    `ParseFailureRecord`, requires the reference's digest and filters it again
    with the manifest's secret literals. Then, in one transaction, it locks the
-   parent budget, derives the child allowance from the minimum remaining calls
-   and bytes, and inserts three rows: the child lineage
+   parent budget, derives the child allowance from the budget's remaining
+   calls and bytes (the repair reserve plus the first attempt's leftover), and
+   inserts three rows: the child lineage
    (`execution_repairs.parent_verification_id`), the child allowance
    (`repair_model_budgets`) and the filtered summary for the child
    (`verification_repair_feedback`). It also appends the signed `execute-work`

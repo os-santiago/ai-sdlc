@@ -62,7 +62,13 @@ func (db *DB) ReadRepairAllowance(ctx context.Context, work, candidate, allocati
 	return readRepairAllowance(ctx, db.Pool, work, candidate, allocation)
 }
 
-// readRepairAllowance reads the sealed parent's unused capacity. Its deadline
+// readRepairAllowance reads the sealed parent's unused capacity: the work item
+// budget's remaining calls and bytes, which are the repair reserve the first
+// attempt's allocation could never use (FirstAttemptLimits) plus whatever that
+// allocation left unused. Only the first attempt reserves against the budget,
+// so the repair and the first attempt together stay within it. Bounding the
+// repair by the allocation's own leftover, as before #955, left it 3 of 32
+// calls after a 29-call first attempt. Its deadline
 // is the original request's expiry, not the parent's budget, allocation or
 // claim expiry: those bound the first attempt's pod (its claim), which ends
 // before verification and review can reject its candidate, so a repair bound
@@ -70,9 +76,7 @@ func (db *DB) ReadRepairAllowance(ctx context.Context, work, candidate, allocati
 func readRepairAllowance(ctx context.Context, q Querier, work, candidate, allocation string) (RepairAllowance, error) {
 	var a RepairAllowance
 	var live bool
-	if q.QueryRowContext(ctx, `SELECT LEAST(b.max_calls-b.reserved_calls,a.max_calls-a.reserved_calls),
- LEAST(b.max_input_bytes-b.reserved_input_bytes,a.max_input_bytes-a.reserved_input_bytes),
- LEAST(b.max_output_bytes-b.reserved_output_bytes,a.max_output_bytes-a.reserved_output_bytes),
+	if q.QueryRowContext(ctx, `SELECT b.max_calls-b.reserved_calls,b.max_input_bytes-b.reserved_input_bytes,b.max_output_bytes-b.reserved_output_bytes,
  b.max_calls,b.max_input_bytes,b.max_output_bytes,a.response_limit,m.config_digest,
  e.expires_at,e.expires_at>clock_timestamp()
  FROM model_budgets b JOIN model_allocations a ON a.work_item_uuid=b.work_item_uuid

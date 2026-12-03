@@ -236,7 +236,7 @@ func TestLifecycleModelExpiryAfterWorkLockRollsBackEverything(t *testing.T) {
 	f.shortenLifecycle(t, l)
 	p, _ := load(context.Background())
 	b := store.ModelBudget{WorkItem: f.command.WorkItemID, Repository: f.command.Repository, SourceSHA: f.command.SourceSHA, PolicyDigest: f.command.ProfileSHA256, Model: "fixture", Limits: p.Limits, ExpiresAt: l.durable.Claim.Until}
-	a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: b.Limits, ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
+	a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: store.FirstAttemptLimits(b.Limits, p.ResponseLimit), ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
 	lock, err := f.Admin.Pool.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -260,6 +260,44 @@ func TestLifecycleModelExpiryAfterWorkLockRollsBackEverything(t *testing.T) {
 	}
 	if f.Count(t, `SELECT count(*) FROM work_items WHERE status='ready'`) != 1 || f.Count(t, `SELECT count(*) FROM execution_models`) != 0 || f.Count(t, `SELECT count(*) FROM model_budgets`) != 0 || f.Count(t, `SELECT count(*) FROM model_allocations`) != 0 {
 		t.Fatal("partial late activation")
+	}
+}
+
+// The first attempt's allocation is exactly the budget minus the repair
+// reserve (#955): the store refuses the whole budget, or any other split,
+// even from a caller that bypasses ActivateModel.
+func TestLifecycleModelFirstAllocationKeepsTheRepairReserve(t *testing.T) {
+	f, l, load, pod := modelLifecycleFixture(t)
+	p, _ := load(context.Background())
+	b := store.ModelBudget{WorkItem: f.command.WorkItemID, Repository: f.command.Repository, SourceSHA: f.command.SourceSHA, PolicyDigest: f.command.ProfileSHA256, Model: "fixture", Limits: p.Limits, ExpiresAt: l.durable.Claim.Until}
+	first := store.FirstAttemptLimits(b.Limits, p.ResponseLimit)
+	for name, limits := range map[string]store.ModelLimits{
+		"whole budget":        b.Limits,
+		"one call of reserve": {Calls: first.Calls + 1, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes},
+		"input of reserve":    {Calls: first.Calls, InputBytes: first.InputBytes + 1, OutputBytes: first.OutputBytes},
+		"output of reserve":   {Calls: first.Calls, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes + 1},
+		"smaller":             {Calls: first.Calls - 1, InputBytes: first.InputBytes, OutputBytes: first.OutputBytes},
+	} {
+		a := store.ModelAllocation{ID: store.NewID(), WorkItem: b.WorkItem, PodUID: pod, Attempt: 1, Limits: limits, ResponseLimit: p.ResponseLimit, ExpiresAt: b.ExpiresAt}
+		if _, err := f.db.ActivateLifecycleModel(context.Background(), l.durable, b, a, strings.Repeat("a", 64)); err == nil {
+			t.Fatal("allocation accepted:", name)
+		}
+	}
+	if f.Count(t, `SELECT count(*) FROM model_allocations`) != 0 {
+		t.Fatal("refused allocation persisted")
+	}
+	scope, err := l.ActivateModel(context.Background(), load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	var input, output int64
+	if err = f.Admin.Pool.QueryRow(`SELECT a.max_calls,a.max_input_bytes,a.max_output_bytes FROM model_allocations a JOIN model_budgets b USING(work_item_uuid)
+ WHERE a.id=$1 AND b.max_calls=$2 AND b.max_input_bytes=$3 AND b.max_output_bytes=$4`, scope.AllocationID, p.Limits.Calls, p.Limits.InputBytes, p.Limits.OutputBytes).Scan(&calls, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	if (store.ModelLimits{Calls: calls, InputBytes: input, OutputBytes: output}) != first || first.Calls >= p.Limits.Calls {
+		t.Fatal("first allocation", calls, input, output, first)
 	}
 }
 
