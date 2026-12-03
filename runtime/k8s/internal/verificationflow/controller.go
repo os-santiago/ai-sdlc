@@ -196,7 +196,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		if !cleaned && !cleanupAttempted {
 			if e := cleanup(); e != nil {
 				// Keep the stage that stopped the run for the diagnostic.
-				err = cleanupAfter{cause: e, stage: stage}
+				err = cleanupAfter{cause: e, stage: stage, detail: testsDetailOf(err)}
 			}
 		}
 		if err != nil {
@@ -409,7 +409,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 				status, e := testRuns[kind].Status(ctx, pods[kind])
 				if e != nil {
 					stage = testsStage(stage, e)
-					return proof, ControllerError{stage}
+					return proof, withTestsDetail(ControllerError{stage}, e)
 				}
 				switch {
 				case status.Ready && !imported[kind]:
@@ -426,7 +426,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 					}
 					if e := testRuns[kind].Import(ctx, pods[kind]); e != nil {
 						stage = testsStage(stage, e)
-						return proof, ControllerError{stage}
+						return proof, withTestsDetail(ControllerError{stage}, e)
 					}
 					imported[kind] = true
 				case status.Succeeded && imported[kind]:

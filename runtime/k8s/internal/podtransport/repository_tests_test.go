@@ -59,6 +59,8 @@ type testsCluster struct {
 	services []project.Service
 	service  func(status core.ContainerStatus) core.ContainerStatus
 	run      string // the fixture pod's run; "" is the candidate
+	// edit, when set, rewrites the served pod's status last.
+	edit func(pod *core.Pod)
 }
 
 // testsFinishedAt is when the fixture's tests container ends; sidecars the
@@ -158,6 +160,9 @@ func (c *testsCluster) current(t *TestsRun) core.Pod {
 			status = c.service(status)
 		}
 		pod.Status.InitContainerStatuses = append(pod.Status.InitContainerStatuses, status)
+	}
+	if c.edit != nil {
+		c.edit(&pod)
 	}
 	return pod
 }
@@ -605,5 +610,261 @@ func TestPlanTestsRunTreeKeepsAnEmptyTree(t *testing.T) {
 	}
 	if _, err := workspacebundle.Encode(run.tree); err != nil {
 		t.Fatal("planned empty tree no longer encodes", err)
+	}
+}
+
+// Each refused container status names its role and condition (issue 950):
+// the stop stays observe-container, and the detail never carries the pod's
+// own names, reasons or messages.
+func TestTestsRunNamesTheRefusedContainerAndCondition(t *testing.T) {
+	p, source := testsFixturePod()
+	honest := honestReply(p, source)
+	// status returns the named status of the served pod.
+	status := func(pod *core.Pod, name string) *core.ContainerStatus {
+		for i := range pod.Status.InitContainerStatuses {
+			if pod.Status.InitContainerStatuses[i].Name == name {
+				return &pod.Status.InitContainerStatuses[i]
+			}
+		}
+		for i := range pod.Status.ContainerStatuses {
+			if pod.Status.ContainerStatuses[i].Name == name {
+				return &pod.Status.ContainerStatuses[i]
+			}
+		}
+		t.Fatal("no status", name)
+		return nil
+	}
+	terminate := func(name string, exit int32, reason string) func(*core.Pod) {
+		return func(pod *core.Pod) {
+			s := status(pod, name)
+			s.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: exit, Reason: reason, Message: "free text " + reason, ContainerID: s.ContainerID}}
+		}
+	}
+	cases := []struct {
+		name, state string
+		edit        func(*core.Pod)
+		services    bool
+		detail      string
+	}{
+		{"tests OOM-killed", "running", terminate("tests", 137, "OOMKilled"), false, "tests:oom-killed"},
+		{"tests OOM-killed, exit code 1", "running", terminate("tests", 1, "OOMKilled"), false, "tests:oom-killed"},
+		{"tests SIGTERM", "running", terminate("tests", 143, "Error"), false, "tests:signal"},
+		{"tests SIGKILL", "running", terminate("tests", 137, "Error"), false, "tests:signal"},
+		{"tests failed", "running", terminate("tests", 1, "Error"), false, "tests:exit-nonzero"},
+		{"tests other container's exit", "running", func(pod *core.Pod) {
+			terminate("tests", 0, "Completed")(pod)
+			status(pod, "tests").State.Terminated.ContainerID = "containerd://" + strings.Repeat("d", 64)
+		}, false, "tests:unexpected-state"},
+		// Another container's signal or OOM kill is never this one's.
+		{"tests other container's signal", "running", func(pod *core.Pod) {
+			terminate("tests", 137, "Error")(pod)
+			status(pod, "tests").State.Terminated.ContainerID = "containerd://" + strings.Repeat("d", 64)
+		}, false, "tests:unexpected-state"},
+		{"tests other container's OOM kill", "running", func(pod *core.Pod) {
+			terminate("tests", 137, "OOMKilled")(pod)
+			status(pod, "tests").State.Terminated.ContainerID = ""
+		}, false, "tests:unexpected-state"},
+		{"install-runner other container's failure", "running", func(pod *core.Pod) {
+			terminate("install-runner", 1, "Error")(pod)
+			status(pod, "install-runner").State.Terminated.ContainerID = "containerd://" + strings.Repeat("e", 64)
+		}, false, "install-runner:unexpected-state"},
+		{"tests failed start", "tests-created-error", nil, false, "tests:unexpected-state"},
+		{"tests restarted", "running", func(pod *core.Pod) { status(pod, "tests").RestartCount = 1 }, false, "tests:restarted"},
+		// A restart names its own previous termination's OOM kill or signal,
+		// only when that termination carries an earlier instance's ID.
+		{"transfer restarted after an OOM kill", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.RestartCount = 1
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled", ContainerID: "containerd://" + strings.Repeat("e", 64)}}
+		}, false, "transfer:restarted-oom-killed"},
+		{"transfer restarted after a signal", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.RestartCount = 1
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 143, Reason: "Error", ContainerID: "containerd://" + strings.Repeat("e", 64)}}
+		}, false, "transfer:restarted-signal"},
+		{"transfer restarted after a failure", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.RestartCount = 1
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "containerd://" + strings.Repeat("e", 64)}}
+		}, false, "transfer:restarted"},
+		{"transfer previous OOM kill without an identity", "running", func(pod *core.Pod) {
+			status(pod, "transfer").LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}}
+		}, false, "transfer:restarted"},
+		{"transfer previous OOM kill of the current instance", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.LastTerminationState = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled", ContainerID: s.ContainerID}}
+		}, false, "transfer:restarted"},
+		{"tests start error", "running", terminate("tests", 128, "StartError"), false, "tests:unexpected-state"},
+		{"tests exit code above the signal range", "running", terminate("tests", 255, "Error"), false, "tests:exit-nonzero"},
+		{"transfer waiting with an error", "running", func(pod *core.Pod) {
+			s := status(pod, "transfer")
+			s.ContainerID, s.ImageID = "", ""
+			s.State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "free text"}}
+		}, false, "transfer:unexpected-state"},
+		{"install-runner image mismatch", "running", func(pod *core.Pod) {
+			status(pod, "install-runner").ImageID = "registry.example/mailbox@sha256:" + strings.Repeat("f", 64)
+		}, false, "install-runner:image-mismatch"},
+		{"install-runner failed", "running", terminate("install-runner", 1, "Error"), false, "install-runner:exit-nonzero"},
+		{"install-runner running after the pod started", "running", func(pod *core.Pod) {
+			status(pod, "install-runner").State = core.ContainerState{Running: &core.ContainerStateRunning{}}
+		}, false, "install-runner:unexpected-state"},
+		{"install-runner no container ID pattern", "running", func(pod *core.Pod) {
+			status(pod, "install-runner").ContainerID = "other://x"
+		}, false, "install-runner:unexpected-state"},
+		{"unknown container", "running", func(pod *core.Pod) {
+			status(pod, "transfer").Name = "Injected: free text"
+		}, false, "unknown:unexpected-state"},
+		{"duplicate container", "running", func(pod *core.Pod) {
+			status(pod, "transfer").Name = "install-runner"
+		}, false, "install-runner:unexpected-state"},
+		{"service restarted", "running", func(pod *core.Pod) {
+			for i := range pod.Status.InitContainerStatuses {
+				if strings.HasPrefix(pod.Status.InitContainerStatuses[i].Name, repositorytests.ServiceContainerPrefix) {
+					pod.Status.InitContainerStatuses[i].RestartCount = 2
+				}
+			}
+		}, true, "service:restarted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &testsCluster{state: tc.state, reply: honest, edit: tc.edit}
+			if tc.services {
+				c.services = fixtureServices()
+			}
+			run := testsServer(t, c)
+			_, err := run.Status(context.Background(), testsPodUID)
+			if !errors.Is(err, ErrTransport) || TestsStep(err) != "observe-container" || TestsDetail(err) != tc.detail || !KnownTestsDetail(tc.detail) {
+				t.Fatal("detail", TestsStep(err), TestsDetail(err), "want", tc.detail, err)
+			}
+			if strings.Contains(err.Error(), "free text") || strings.Contains(err.Error(), "Injected") {
+				t.Fatal("pod text in the error", err)
+			}
+		})
+	}
+	// The detail follows the observation into the import step that saw it.
+	t.Run("import-before", func(t *testing.T) {
+		run := testsServer(t, &testsCluster{state: "running", reply: honest, edit: terminate("tests", 137, "OOMKilled")})
+		err := run.Import(context.Background(), testsPodUID)
+		if TestsStep(err) != "import-before-observe-container" || TestsDetail(err) != "tests:oom-killed" {
+			t.Fatal("import detail", TestsStep(err), TestsDetail(err), err)
+		}
+	})
+}
+
+// With restartPolicy Never a failed tests or install-runner container fails
+// the pod in the same status update: the observe-phase stop names it.
+func TestTestsRunNamesTheContainerThatFailedThePod(t *testing.T) {
+	p, source := testsFixturePod()
+	honest := honestReply(p, source)
+	tests := func(pod *core.Pod) *core.ContainerStatus { return &pod.Status.ContainerStatuses[0] }
+	install := func(pod *core.Pod) *core.ContainerStatus { return &pod.Status.InitContainerStatuses[0] }
+	for _, tc := range []struct {
+		name   string
+		edit   func(*core.Pod)
+		detail string
+	}{
+		{"tests OOM-killed", func(pod *core.Pod) {
+			tests(pod).State.Terminated.ExitCode, tests(pod).State.Terminated.Reason = 137, "OOMKilled"
+		}, "tests:oom-killed"},
+		{"tests failed", nil, "tests:exit-nonzero"},
+		{"tests killed by a signal", func(pod *core.Pod) { tests(pod).State.Terminated.ExitCode = 143 }, "tests:signal"},
+		{"tests other container's OOM kill", func(pod *core.Pod) {
+			tests(pod).State.Terminated.ExitCode, tests(pod).State.Terminated.Reason = 137, "OOMKilled"
+			tests(pod).State.Terminated.ContainerID = "containerd://" + strings.Repeat("d", 64)
+		}, ""},
+		{"install-runner failed", func(pod *core.Pod) {
+			tests(pod).State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "PodInitializing"}}
+			tests(pod).ContainerID, tests(pod).ImageID = "", ""
+			install(pod).State.Terminated.ExitCode = 2
+		}, "install-runner:exit-nonzero"},
+		{"tests reported twice", func(pod *core.Pod) {
+			pod.Status.InitContainerStatuses[1] = *tests(pod)
+		}, ""},
+		{"no failed container", func(pod *core.Pod) { tests(pod).State.Terminated.ExitCode = 0 }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := testsServer(t, &testsCluster{state: "failed", reply: honest, edit: tc.edit})
+			_, err := run.Status(context.Background(), testsPodUID)
+			if !errors.Is(err, ErrTransport) || TestsStep(err) != "observe-phase" || TestsDetail(err) != tc.detail {
+				t.Fatal("phase detail", TestsStep(err), TestsDetail(err), "want", tc.detail, err)
+			}
+		})
+	}
+	// A pod in an unknown phase is not classified.
+	run := testsServer(t, &testsCluster{state: "failed", reply: honest, edit: func(pod *core.Pod) { pod.Status.Phase = core.PodUnknown }})
+	if _, err := run.Status(context.Background(), testsPodUID); TestsStep(err) != "observe-phase" || TestsDetail(err) != "" {
+		t.Fatal("unknown phase classified", TestsDetail(err))
+	}
+	// The detail follows the observation into the import step.
+	run = testsServer(t, &testsCluster{state: "failed", reply: honest})
+	if err := run.Import(context.Background(), testsPodUID); TestsStep(err) != "import-before-observe-phase" || TestsDetail(err) != "tests:exit-nonzero" {
+		t.Fatal("import phase detail", TestsStep(err), TestsDetail(err))
+	}
+}
+
+func TestTestsDetailsAreBounded(t *testing.T) {
+	for _, tc := range []struct {
+		terminated *core.ContainerStateTerminated
+		want       string
+	}{
+		{nil, "unexpected-state"},
+		{&core.ContainerStateTerminated{ExitCode: 0}, "unexpected-state"},
+		{&core.ContainerStateTerminated{ExitCode: 0, Reason: "OOMKilled"}, "oom-killed"},
+		{&core.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}, "oom-killed"},
+		{&core.ContainerStateTerminated{ExitCode: 129}, "signal"},
+		{&core.ContainerStateTerminated{ExitCode: 128}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: 192}, "signal"},
+		{&core.ContainerStateTerminated{ExitCode: 193}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: 255}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: 128, Reason: "StartError"}, "unexpected-state"},
+		{&core.ContainerStateTerminated{ExitCode: 128, Reason: "ContainerCannotRun"}, "unexpected-state"},
+		{&core.ContainerStateTerminated{ExitCode: 1, Reason: "oomkilled"}, "exit-nonzero"},
+		{&core.ContainerStateTerminated{ExitCode: -1}, "exit-nonzero"},
+	} {
+		if got := terminatedCondition(tc.terminated); got != tc.want {
+			t.Fatal("condition", tc.terminated, got, "want", tc.want)
+		}
+	}
+	id := "containerd://" + strings.Repeat("c", 64)
+	for _, tc := range []struct {
+		status core.ContainerStatus
+		want   string
+	}{
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, ContainerID: id}}}, "signal"},
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 137, ContainerID: "containerd://" + strings.Repeat("d", 64)}}}, "unexpected-state"},
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1, Reason: "OOMKilled"}}}, "unexpected-state"},
+		{core.ContainerStatus{State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1}}}, "unexpected-state"},
+		{core.ContainerStatus{ContainerID: id, State: core.ContainerState{Running: &core.ContainerStateRunning{}}}, "unexpected-state"},
+	} {
+		if got := statusCondition(tc.status); got != tc.want {
+			t.Fatal("status condition", tc.status, got, "want", tc.want)
+		}
+	}
+	for name, role := range map[string]string{"install-runner": "install-runner", "transfer": "transfer", "tests": "tests", "service-postgres": "service", "other": "unknown", "": "unknown"} {
+		if got := containerRole(name); got != role {
+			t.Fatal("role", name, got)
+		}
+	}
+	// Only observe-container and observe-service steps (also around the
+	// import) carry a detail, and only a known one.
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:oom-killed"}, "tests:oom-killed"},
+		{testsError{step: "ready-after-observe-service", cause: ErrTransport, detail: "service:signal"}, "service:signal"},
+		{importFailure("import-after", containerFailure("transfer", "restarted")), "transfer:restarted"},
+		{testsError{step: "observe-phase", cause: ErrTransport, detail: "tests:oom-killed"}, "tests:oom-killed"},
+		{testsError{step: "observe-progress", cause: ErrTransport, detail: "tests:oom-killed"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "transfer:restarted-signal"}, "transfer:restarted-signal"},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "tests:OOMKilled"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport, detail: "postgres:restarted"}, ""},
+		{testsError{step: "observe-container", cause: ErrTransport}, ""},
+		{testsFailure("observe-container", ErrTransport), ""},
+		{errors.New("tests:oom-killed"), ""},
+	} {
+		if got := TestsDetail(tc.err); got != tc.want {
+			t.Fatal("detail", tc.err, got, "want", tc.want)
+		}
 	}
 }

@@ -35,10 +35,11 @@ func reconcileQueues(ctx context.Context, review, verify queuePoll, handoff func
 	if err != nil {
 		stage := verificationflow.DiagnosticStage(err)
 		metrics.Stop("verifier", "verification", stage)
-		// A secret refusal also names its rule and path class (bounded
+		// A secret refusal also names its rule and path class, and a refused
+		// repository-tests container its role and condition (bounded
 		// constants); the metric keeps the stage alone.
 		line := stage
-		if detail := verificationflow.RefusalDetail(err); detail != "" {
+		if detail := verificationflow.StopDetail(err); detail != "" {
 			line += " " + detail
 		}
 		log.Print("verification reconciliation stopped safely: " + line)

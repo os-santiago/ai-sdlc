@@ -144,20 +144,21 @@ func TestServicesThatDieBeforeTheTestsEndFailTheRun(t *testing.T) {
 	cases := map[string]struct {
 		rewrite func(core.ContainerStatus) core.ContainerStatus
 		accept  bool
+		detail  string // the refused stop's TestsDetail
 	}{
-		"kubelet stop, clean exit": {stop(0, "Completed", time.Second), true},
-		"kubelet stop, SIGTERM":    {stop(143, "Error", time.Second), true},
-		"kubelet stop, SIGKILL":    {stop(137, "Error", 0), true},
-		"died before the tests":    {stop(137, "Error", -time.Second), false},
-		"clean exit before":        {stop(0, "Completed", -2*time.Second), false},
-		"OOM-killed after":         {stop(137, "OOMKilled", time.Second), false},
-		"crashed after":            {stop(1, "Error", time.Second), false},
+		"kubelet stop, clean exit": {stop(0, "Completed", time.Second), true, ""},
+		"kubelet stop, SIGTERM":    {stop(143, "Error", time.Second), true, ""},
+		"kubelet stop, SIGKILL":    {stop(137, "Error", 0), true, ""},
+		"died before the tests":    {stop(137, "Error", -time.Second), false, "service:signal"},
+		"clean exit before":        {stop(0, "Completed", -2*time.Second), false, "service:unexpected-state"},
+		"OOM-killed after":         {stop(137, "OOMKilled", time.Second), false, "service:oom-killed"},
+		"crashed after":            {stop(1, "Error", time.Second), false, "service:exit-nonzero"},
 		"no finish time": {func(s core.ContainerStatus) core.ContainerStatus {
 			if s.State.Terminated != nil {
 				s.State.Terminated.FinishedAt = meta.Time{}
 			}
 			return s
-		}, false},
+		}, false, "service:unexpected-state"},
 	}
 	for _, runName := range []string{repositorytests.RunCross, repositorytests.RunCandidate} {
 		for name, tc := range cases {
@@ -180,6 +181,9 @@ func TestServicesThatDieBeforeTheTestsEndFailTheRun(t *testing.T) {
 				}
 				if !tc.accept && TestsStep(err) != "observe-service" {
 					t.Fatal("the stop must name the service", TestsStep(err))
+				}
+				if TestsDetail(err) != tc.detail {
+					t.Fatal("service stop detail", TestsDetail(err), "want", tc.detail)
 				}
 			})
 		}

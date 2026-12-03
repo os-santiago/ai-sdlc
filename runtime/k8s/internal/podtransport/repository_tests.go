@@ -147,7 +147,13 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 	}
 	o := testsObservation{phase: pod.Status.Phase, testsState: "waiting"}
 	if o.phase != core.PodPending && o.phase != core.PodRunning && o.phase != core.PodSucceeded {
-		return testsObservation{}, testsFailure("observe-phase", ErrTransport)
+		// With restartPolicy Never a failed tests or install-runner
+		// container fails the pod in the same status update, so name it.
+		detail := ""
+		if o.phase == core.PodFailed {
+			detail = failedPhaseDetail(pod)
+		}
+		return testsObservation{}, testsError{step: "observe-phase", cause: ErrTransport, detail: detail}
 	}
 	images := map[string]string{}
 	for _, c := range append(append([]core.Container{}, r.pod.Spec.InitContainers...), r.pod.Spec.Containers...) {
@@ -159,17 +165,25 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 	sidecarStopped := false
 	// Manifest services seen terminated, checked against the tests
 	// container's end once every status is read.
-	var servicesStopped []*core.ContainerStateTerminated
+	var servicesStopped []core.ContainerStatus
 	var testsFinished meta.Time
 	for _, s := range append(append([]core.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
 		pin, known := images[s.Name]
-		if !known || seen[s.Name] || s.RestartCount != 0 || s.LastTerminationState.Terminated != nil || s.LastTerminationState.Running != nil ||
-			s.LastTerminationState.Waiting != nil || len(s.Image) > 1024 || len(s.ImageID) > 1024 {
-			return testsObservation{}, testsFailure("observe-container", ErrTransport)
+		// The role is named only from the compiled names; a name the pod
+		// reports but the template lacks is "unknown", never echoed.
+		role := containerUnknown
+		if known {
+			role = containerRole(s.Name)
+		}
+		if !known || seen[s.Name] || len(s.Image) > 1024 || len(s.ImageID) > 1024 {
+			return testsObservation{}, containerFailure(role, conditionUnexpectedState)
+		}
+		if s.RestartCount != 0 || s.LastTerminationState.Terminated != nil || s.LastTerminationState.Running != nil || s.LastTerminationState.Waiting != nil {
+			return testsObservation{}, containerFailure(role, restartCondition(s))
 		}
 		seen[s.Name] = true
 		if s.ImageID != "" && (!imageIDPattern.MatchString(s.ImageID) || !imageMatchesPin(s.Image, s.ImageID, pin)) {
-			return testsObservation{}, testsFailure("observe-container", ErrTransport)
+			return testsObservation{}, containerFailure(role, conditionImageMismatch)
 		}
 		// A container the runtime created but has not started is reported
 		// waiting with its ID and no reason (see createdStatus); it counts
@@ -177,7 +191,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		created := createdStatus(s)
 		started := s.ContainerID != "" && !created
 		if started && (!containerIDPattern.MatchString(s.ContainerID) || s.ImageID == "") {
-			return testsObservation{}, testsFailure("observe-container", ErrTransport)
+			return testsObservation{}, containerFailure(role, conditionUnexpectedState)
 		}
 		waiting := created || s.State.Waiting != nil && s.State.Running == nil && s.State.Terminated == nil && s.ContainerID == "" &&
 			(s.State.Waiting.Reason == "ContainerCreating" || s.State.Waiting.Reason == "PodInitializing")
@@ -187,14 +201,14 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		switch s.Name {
 		case "install-runner":
 			if !waiting && !completed && !(running && o.phase == core.PodPending) {
-				return testsObservation{}, testsFailure("observe-container", ErrTransport)
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 		case "transfer":
 			// The kubelet stops the sidecar once the tests end, possibly before
 			// the phase changes; its exit then no longer matters.
 			stopped := s.State.Terminated != nil && s.State.Running == nil && s.State.Waiting == nil && started
 			if !waiting && !running && !stopped {
-				return testsObservation{}, testsFailure("observe-container", ErrTransport)
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 			if running {
 				o.transfer = s.ContainerID
@@ -209,7 +223,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 				o.tests, o.testsState = s.ContainerID, "completed"
 				testsFinished = s.State.Terminated.FinishedAt
 			case !waiting:
-				return testsObservation{}, testsFailure("observe-container", ErrTransport)
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 		default:
 			// A manifest service (the only other compiled name): waiting,
@@ -218,11 +232,11 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 			// back never serves a later repetition unnoticed.
 			stopped := s.State.Terminated != nil && s.State.Running == nil && s.State.Waiting == nil && started
 			if !strings.HasPrefix(s.Name, repositorytests.ServiceContainerPrefix) || (!waiting && !running && !stopped) {
-				return testsObservation{}, testsFailure("observe-container", ErrTransport)
+				return testsObservation{}, containerFailure(role, statusCondition(s))
 			}
 			if stopped {
 				sidecarStopped = true
-				servicesStopped = append(servicesStopped, s.State.Terminated)
+				servicesStopped = append(servicesStopped, s)
 			}
 		}
 	}
@@ -230,8 +244,8 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		return testsObservation{}, testsFailure("observe-progress", ErrTransport)
 	}
 	for _, stop := range servicesStopped {
-		if !kubeletStop(stop, testsFinished) {
-			return testsObservation{}, testsFailure("observe-service", ErrTransport)
+		if !kubeletStop(stop.State.Terminated, testsFinished) {
+			return testsObservation{}, testsError{step: "observe-service", cause: ErrTransport, detail: containerService + ":" + statusCondition(stop)}
 		}
 	}
 	return o, nil
@@ -441,8 +455,9 @@ func itoa(n int64) string {
 // ErrPermission), so every caller stops exactly as before; the step only
 // refines the verification stop diagnostic.
 type testsError struct {
-	step  string
-	cause error
+	step   string
+	cause  error
+	detail string // role:condition of an observe-container or observe-service stop, or ""
 }
 
 func (e testsError) Error() string { return "repository tests stopped at " + e.step }
@@ -454,10 +469,128 @@ func testsFailure(step string, err error) error { return testsError{step: step, 
 // belongs to, for example import-before-observe-request. Import has always
 // stopped with ErrTransport, whatever the observation's cause.
 func importFailure(step string, err error) error {
+	detail := ""
 	if observed := TestsStep(err); observed != "" {
 		step += "-" + observed
+		detail = TestsDetail(err)
 	}
-	return testsError{step: step, cause: ErrTransport}
+	return testsError{step: step, cause: ErrTransport, detail: detail}
+}
+
+// The container roles and conditions an observe-container or observe-service
+// stop names (TestsDetail). They are fixed constants derived from the
+// compiled container names and numeric or constant-compared status fields:
+// the pod's own names, reasons and messages never reach a diagnostic.
+const (
+	containerInstallRunner = "install-runner"
+	containerTransfer      = "transfer"
+	containerTests         = "tests"
+	containerService       = "service" // any manifest service sidecar
+	containerUnknown       = "unknown" // a status whose name the template lacks
+
+	conditionRestarted       = "restarted"
+	conditionRestartedOOM    = "restarted-oom-killed"
+	conditionRestartedSignal = "restarted-signal"
+	conditionImageMismatch   = "image-mismatch"
+	conditionUnexpectedState = "unexpected-state"
+	conditionExitNonzero     = "exit-nonzero"
+	conditionOOMKilled       = "oom-killed"
+	conditionSignal          = "signal"
+)
+
+// containerRole names a compiled container's role.
+func containerRole(name string) string {
+	switch name {
+	case containerInstallRunner, containerTransfer, containerTests:
+		return name
+	}
+	if strings.HasPrefix(name, repositorytests.ServiceContainerPrefix) {
+		return containerService
+	}
+	return containerUnknown
+}
+
+// terminatedCondition classifies a refused container's terminated state:
+// OOM-killed (the runtime's OOMKilled reason, compared and never copied),
+// killed by a signal (exit code 129 to 192: 128 plus a signal number), or
+// another nonzero exit. A container the runtime could not start (reason
+// StartError or ContainerCannotRun) and any other refused state (waiting
+// with an error, running when it may not, or a terminated state that does
+// not match the container) is unexpected-state.
+func terminatedCondition(terminated *core.ContainerStateTerminated) string {
+	switch {
+	case terminated == nil:
+		return conditionUnexpectedState
+	case terminated.Reason == "OOMKilled":
+		return conditionOOMKilled
+	case terminated.Reason == "StartError" || terminated.Reason == "ContainerCannotRun":
+		return conditionUnexpectedState
+	case terminated.ExitCode > 128 && terminated.ExitCode <= 192:
+		return conditionSignal
+	case terminated.ExitCode != 0:
+		return conditionExitNonzero
+	}
+	return conditionUnexpectedState
+}
+
+// restartCondition says why a container restarted, from its own previous
+// termination: one recorded with a well-formed container ID of an earlier
+// instance (never the current one). An OOM kill or a signal is named;
+// anything else, or a previous termination without that identity, is
+// plain restarted.
+func restartCondition(s core.ContainerStatus) string {
+	last := s.LastTerminationState.Terminated
+	if last == nil || !containerIDPattern.MatchString(last.ContainerID) || last.ContainerID == s.ContainerID {
+		return conditionRestarted
+	}
+	switch terminatedCondition(last) {
+	case conditionOOMKilled:
+		return conditionRestartedOOM
+	case conditionSignal:
+		return conditionRestartedSignal
+	}
+	return conditionRestarted
+}
+
+// failedPhaseDetail names the tests or install-runner container whose own
+// termination (statusCondition) failed the pod, tests first, or "" when
+// neither did or a name is reported twice.
+func failedPhaseDetail(pod core.Pod) string {
+	statuses := map[string]core.ContainerStatus{}
+	twice := map[string]bool{}
+	for _, s := range append(append([]core.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
+		if _, ok := statuses[s.Name]; ok {
+			twice[s.Name] = true
+		}
+		statuses[s.Name] = s
+	}
+	for _, role := range []string{containerTests, containerInstallRunner} {
+		s, ok := statuses[role]
+		if !ok || twice[role] || s.State.Terminated == nil {
+			continue
+		}
+		if condition := statusCondition(s); condition != conditionUnexpectedState {
+			return role + ":" + condition
+		}
+	}
+	return ""
+}
+
+// statusCondition classifies a refused container status. A terminated
+// state that does not belong to the observed container (its container ID
+// differs, or the status has none) is unexpected-state whatever its exit:
+// another container's OOM kill or signal is never reported as this one's.
+func statusCondition(s core.ContainerStatus) string {
+	if t := s.State.Terminated; t != nil && (s.ContainerID == "" || t.ContainerID != s.ContainerID) {
+		return conditionUnexpectedState
+	}
+	return terminatedCondition(s.State.Terminated)
+}
+
+// containerFailure is an observe-container stop naming the container's role
+// and refused condition.
+func containerFailure(role, condition string) error {
+	return testsError{step: "observe-container", cause: ErrTransport, detail: role + ":" + condition}
 }
 
 // exchangeStep names a failed helper exchange: denied, timed out (its own
@@ -486,3 +619,22 @@ func TestsStep(err error) string {
 
 // KnownTestsStep reports whether step is one TestsStep can return.
 func KnownTestsStep(step string) bool { return testsSteps.MatchString(step) }
+
+var (
+	testsDetails     = regexp.MustCompile(`^(install-runner|transfer|tests|service|unknown):(restarted|restarted-oom-killed|restarted-signal|image-mismatch|unexpected-state|exit-nonzero|oom-killed|signal)$`)
+	detailedTestStep = regexp.MustCompile(`(^|-)observe-(container|service|phase)$`)
+)
+
+// TestsDetail returns the container role and condition of a failed
+// observe-container, observe-service or observe-phase step, for example tests:oom-killed,
+// or "" for any other error. It refines TestsStep and never replaces it.
+func TestsDetail(err error) string {
+	var failed testsError
+	if errors.As(err, &failed) && testsSteps.MatchString(failed.step) && detailedTestStep.MatchString(failed.step) && testsDetails.MatchString(failed.detail) {
+		return failed.detail
+	}
+	return ""
+}
+
+// KnownTestsDetail reports whether detail is one TestsDetail can return.
+func KnownTestsDetail(detail string) bool { return testsDetails.MatchString(detail) }
