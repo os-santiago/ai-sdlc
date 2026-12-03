@@ -558,7 +558,7 @@ verification reconciliation stopped safely: tests-observe-container tests:exit-n
 | `tests` | `report-path` | The `junitPath` is not a clean path, or a component of it, or the report itself, is a symbolic link |
 | `tests` | `report-unreadable` | The workspace or the report could not be opened or read |
 | `tests` | `report-not-regular` | The report is not a regular file (a directory, FIFO or device) |
-| `tests` | `report-too-large` | The report is larger than 4 MiB |
+| `tests` | `report-too-large` | The report is larger than 64 MiB |
 | `tests` | `report-parse` | The report is not well-formed JUnit XML (strict parsing, no custom entities, a `testsuites` or `testsuite` root) |
 | `tests` | `report-too-many-tests` | The report has more than 512 test cases, duplicates counted |
 | `tests` | `report-name-too-long` | A suite, class or case name is longer than 1024 bytes |
@@ -575,8 +575,8 @@ the container was killed before writing one, or an older runner image ran.
 characters XML 1.0 does not allow. Surefire writes the ANSI escape of
 captured test output as `&#27;`, so a report with colored output in
 `<system-out>` or a failure message used to stop the run with
-`report-parse`. Before parsing, the runner replaces each such character with
-U+FFFD:
+`report-parse`. As it reads the report, the runner replaces each such
+character with U+FFFD:
 
 - raw C0 control characters other than tab, LF and CR;
 - U+FFFE, U+FFFF and invalid UTF-8, including encoded lone surrogates;
@@ -590,6 +590,25 @@ followed by ESC, and `a` followed by U+FFFD). So when anything was replaced,
 a name that contains U+FFFD refuses the report with `report-name-illegal`.
 This also applies when that U+FFFD was already in the original report: names
 are never compared after a replacement. Names keep their 1024-byte bound.
+
+**Large reports.** Surefire writes each failure's message, stack trace and
+captured logs into the report, so the report of a run whose tests fail
+verbosely (for example, a whole HTML page under assertion and Quarkus logs in
+`<system-out>`) can pass several MiB. The runner decodes the report as a
+stream: it keeps only suite, class and case names, statuses and one digest
+per open suite, and discards the text of `<system-out>`, `<system-err>`,
+failure and error bodies, `<properties>` and any other element as it reads
+it. Memory then grows with the longest single text run, not with the whole
+report. The report may be up to 64 MiB (`MaxReportStreamBytes`); the runner
+checks the size on the opened file and again on the bytes it reads, and
+refuses a larger report with `report-too-large`. Replacing an illegal
+character as it reads gives the same bytes as replacing it in the whole
+report, also when a reference such as `&#27;` is split between two reads, so
+every report that the former 4 MiB, whole-document parser accepted yields the
+same tests and statuses. When a report has several faults, the reason names
+one of them: `report-unreadable` or `report-too-large` first, then
+`report-parse`, then `report-name-illegal`, then the first other bound
+exceeded in document order.
 
 **Trust model.** Repository code runs with the same uid in the tests
 container and can write the termination message file too. The runner

@@ -1,13 +1,14 @@
 package repositorytests
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // Each report refusal names its enumerated reason (issue 960), every reason
@@ -30,11 +31,21 @@ func TestReportRefusalsNameTheirReason(t *testing.T) {
 		"too deep":       {strings.Repeat(`<testsuite name="n">`, MaxSuiteDepth+2) + strings.Repeat(`</testsuite>`, MaxSuiteDepth+2), RunnerFailureReportTooDeep},
 		"long suite":     {`<testsuite name="` + strings.Repeat("x", MaxNameBytes+1) + `"/>`, RunnerFailureReportNameTooLong},
 		"long class":     {`<testsuite><testcase classname="` + strings.Repeat("x", MaxNameBytes+1) + `" name="t"/></testsuite>`, RunnerFailureReportNameTooLong},
-		"too large":      {`<testsuite>` + strings.Repeat(" ", MaxReportBytes) + `</testsuite>`, RunnerFailureReportTooLarge},
+		"illegal name":   {"<testsuite name=\"s\x01\"/>", RunnerFailureReportNameIllegal},
 	} {
 		_, err := ParseJUnit(strings.NewReader(tc.report))
 		if RefusalReason(err) != tc.reason || !errors.Is(err, errRunner) || RunnerFailureCode(TestsContainer, tc.reason) != tc.reason {
 			t.Fatal(name, RefusalReason(err), err)
+		}
+	}
+	if _, err := ParseJUnit(io.MultiReader(strings.NewReader(`<testsuite>`), iotest.ErrReader(errors.New("eio")))); RefusalReason(err) != RunnerFailureReportUnreadable {
+		t.Fatal("unreadable", err)
+	}
+	// Over the byte bound, even when the root closed long before.
+	for name, prefix := range map[string]string{"open": `<testsuite>`, "closed": `<testsuite/>`} {
+		over := io.MultiReader(strings.NewReader(prefix), io.LimitReader(spaces{}, MaxReportStreamBytes))
+		if _, err := ParseJUnit(over); RefusalReason(err) != RunnerFailureReportTooLarge {
+			t.Fatal("too large", name, err)
 		}
 	}
 	if RefusalReason(errors.New("other")) != "" || RefusalReason(nil) != "" {
@@ -45,7 +56,12 @@ func TestReportRefusalsNameTheirReason(t *testing.T) {
 // readReport names a path, a non-regular file and an over-size file.
 func TestReadReportNamesItsRefusals(t *testing.T) {
 	workspace := t.TempDir()
-	if err := os.WriteFile(filepath.Join(workspace, "big.xml"), bytes.Repeat([]byte(" "), MaxReportBytes+1), 0o600); err != nil {
+	// A sparse file: the size check refuses it before anything is read.
+	big, err := os.Create(filepath.Join(workspace, "big.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(big.Truncate(MaxReportStreamBytes+1), big.Close()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(workspace, "dir.xml"), 0o700); err != nil {

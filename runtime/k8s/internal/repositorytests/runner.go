@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,11 +26,14 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
-// Bounds of a JUnit report read from the workspace.
+// Bounds of a JUnit report read from the workspace. The report is decoded as
+// a stream (issue 961): MaxReportStreamBytes bounds the bytes read, not the
+// memory held, which keeps only names, statuses and one digest per open
+// suite (see parseJUnit).
 const (
-	MaxReportBytes = 4 * 1024 * 1024
-	MaxSuiteDepth  = 16
-	MaxNameBytes   = 1024
+	MaxReportStreamBytes = 64 * 1024 * 1024
+	MaxSuiteDepth        = 16
+	MaxNameBytes         = 1024
 )
 
 // searchPath is the PATH the command and its lookup use unless the reviewed
@@ -248,8 +252,9 @@ func noSymlinks(root, rel string) error {
 // readReport opens a JUnit report component by component beneath the
 // workspace with O_NOFOLLOW (no symlink anywhere, no race between check and
 // open) and O_NONBLOCK (a FIFO or device cannot block), and reads it only if
-// it is a regular file within the size bound. A missing report yields no
-// tests. Each refusal carries its enumerated reason (report-*).
+// it is a regular file within MaxReportStreamBytes, which parseJUnit
+// enforces again on the bytes it reads. A missing report yields no tests.
+// Each refusal carries its enumerated reason (report-*).
 func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
 		return nil, refuse(RunnerFailureReportPath)
@@ -289,27 +294,10 @@ func readReport(workspace, rel string, failing func(classname, name string)) (ma
 		return nil, refuse(RunnerFailureReportUnreadable)
 	case !info.Mode().IsRegular():
 		return nil, refuse(RunnerFailureReportNotRegular)
-	case info.Size() > MaxReportBytes:
+	case info.Size() > MaxReportStreamBytes:
 		return nil, refuse(RunnerFailureReportTooLarge)
 	}
-	raw, err := readBounded(f)
-	if err != nil {
-		return nil, err
-	}
-	return parseJUnitBytes(raw, failing)
-}
-
-// readBounded reads at most MaxReportBytes; a longer input (a report that
-// grew after its size was checked) is report-too-large.
-func readBounded(r io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, MaxReportBytes+1))
-	if err != nil {
-		return nil, refuse(RunnerFailureReportUnreadable)
-	}
-	if len(raw) > MaxReportBytes {
-		return nil, refuse(RunnerFailureReportTooLarge)
-	}
-	return raw, nil
+	return parseJUnit(f, failing)
 }
 
 // illegalPlaceholder replaces a character XML 1.0 does not allow.
@@ -362,6 +350,107 @@ func neutralizeIllegal(raw []byte) ([]byte, bool) {
 	return out, replaced
 }
 
+// neutralizeChunk is how many bytes neutralizingReader reads at a time.
+const neutralizeChunk = 32 * 1024
+
+// neutralizingReader streams neutralizeIllegal: its output is, byte for
+// byte, neutralizeIllegal of its whole input, whatever the chunk boundaries.
+// It applies the same bytewise replacement, never parses or rewrites markup,
+// and ends a chunk only where neutralizeIllegal cannot depend on the bytes
+// that follow (safeCut). The tail, a numeric reference or UTF-8 sequence
+// that may still be incomplete, waits for the next chunk.
+type neutralizingReader struct {
+	src      io.Reader
+	chunk    int    // bytes read at a time (more while a reference is open)
+	pending  []byte // read, not yet neutralized
+	buf      []byte // backing store of out
+	out      []byte // neutralized, not yet returned
+	err      error  // io.EOF once src is exhausted, or src's read error
+	replaced bool   // whether anything was replaced so far
+}
+
+func (n *neutralizingReader) Read(p []byte) (int, error) {
+	for len(n.out) == 0 {
+		if n.err != nil {
+			return 0, n.err
+		}
+		n.fill()
+	}
+	c := copy(p, n.out)
+	n.out = n.out[c:]
+	return c, nil
+}
+
+// fill reads one chunk and neutralizes what is safe. While a reference
+// stays open each read is at least as long as what is pending, so even a
+// reference with millions of digits costs linear time.
+func (n *neutralizingReader) fill() {
+	have := len(n.pending)
+	size := max(n.chunk, have)
+	n.pending = slices.Grow(n.pending, size)[:have+size]
+	m, err := io.ReadFull(n.src, n.pending[have:])
+	n.pending = n.pending[:have+m]
+	cut := len(n.pending)
+	switch err {
+	case nil:
+		cut = safeCut(n.pending)
+	case io.EOF, io.ErrUnexpectedEOF:
+		n.err = io.EOF
+	default:
+		n.err = err
+		return
+	}
+	chunk, replaced := neutralizeIllegal(n.pending[:cut])
+	n.replaced = n.replaced || replaced
+	n.buf = append(n.buf[:0], chunk...)
+	n.out = n.buf
+	n.pending = append(n.pending[:0], n.pending[cut:]...)
+}
+
+// safeCut returns the length of a prefix of b that
+// neutralizeIllegal treats the same whatever follows b. It excludes a
+// trailing '&' that may still start a numeric reference (the last '&' is
+// the only one that can, as a reference holds no other '&') and a trailing
+// incomplete UTF-8 sequence. A reference is ASCII and an incomplete
+// sequence ends in non-ASCII bytes, so at most one applies.
+func safeCut(b []byte) int {
+	if amp := bytes.LastIndexByte(b, '&'); amp >= 0 && openReference(b[amp:]) {
+		return amp
+	}
+	for i := len(b) - 1; i >= 0 && i > len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return i
+			}
+			break
+		}
+	}
+	return len(b)
+}
+
+// openReference reports whether b, which starts with '&', is a prefix of a
+// numeric reference that has not ended yet: "&", "&#", "&#x", or one of
+// these followed only by digits of its base. charReference decides any
+// longer input without reading further.
+func openReference(b []byte) bool {
+	if len(b) < 2 {
+		return true
+	}
+	if b[1] != '#' {
+		return false
+	}
+	i, base := 2, 10
+	if i < len(b) && b[i] == 'x' {
+		i, base = 3, 16
+	}
+	for ; i < len(b); i++ {
+		if _, ok := digitValue(b[i], base); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // charReference parses a numeric character reference at the start of b
 // (&#ddd; or &#xhh;, the forms Go's decoder reads) and returns its length
 // and value; a value above the largest character is -1. ok is false for anything else, which is left to the decoder.
@@ -411,119 +500,227 @@ func xmlChar(r rune) bool {
 		r >= 0x20 && r <= 0xD7FF || r >= 0xE000 && r <= 0xFFFD || r >= 0x10000 && r <= 0x10FFFF
 }
 
-type junitCase struct {
-	Name      string    `xml:"name,attr"`
-	Classname string    `xml:"classname,attr"`
-	Failure   *struct{} `xml:"failure"`
-	Error     *struct{} `xml:"error"`
-	Skipped   *struct{} `xml:"skipped"`
-}
-
-type junitSuite struct {
-	Name   string       `xml:"name,attr"`
-	Cases  []junitCase  `xml:"testcase"`
-	Suites []junitSuite `xml:"testsuite"`
-}
-
 // ParseJUnit maps each test case to its status, keyed by a sha256 over the
 // length-prefixed suite path, class and name (no two different triples share
 // an identity). Duplicate identities resolve to the worst status. More than
-// MaxTests cases (counted with duplicates), suites deeper than MaxSuiteDepth
-// or names longer than MaxNameBytes are refused.
+// MaxTests cases (counted with duplicates), suites deeper than MaxSuiteDepth,
+// names longer than MaxNameBytes or more than MaxReportStreamBytes are
+// refused.
 func ParseJUnit(r io.Reader) (map[string]string, error) {
-	raw, err := readBounded(r)
-	if err != nil {
-		return nil, err
-	}
-	return parseJUnitBytes(raw, nil)
+	return parseJUnit(r, nil)
 }
 
-// parseJUnitBytes is ParseJUnit on a bounded report that also reports each
-// failing case's class and name to failing, when set, after the bounds above
-// were checked for it.
+// parseJUnit is ParseJUnit that also reports each failing case's class and
+// name to failing, when set, after the bounds above were checked for it.
 //
-// Characters XML 1.0 does not allow are first replaced (neutralizeIllegal),
-// so control characters in captured output or failure messages, which the
-// verdict never reads, no longer refuse the whole report. The verdict reads
-// only suite, class and case names and statuses. A replaced character in a
-// name could make two different names equal, so when anything was replaced,
-// a suite, class or case name that contains the placeholder refuses the
-// report (report-name-illegal), even if that placeholder was in the original
+// It decodes the report as a stream of tokens (issue 961) and keeps only
+// suite, class and case names, statuses, and one digest per open suite. The
+// character data of system-out, system-err, failure and error bodies,
+// properties and any other element is discarded token by token, so a
+// verbose report costs memory for its largest single text run (bounded by
+// MaxReportStreamBytes), never for the whole report. It reads exactly what
+// the former whole-document parser read: the root element, then the rest of
+// the report only to enforce the byte bound and to learn whether anything
+// was replaced. Every report that parsed before yields the same map.
+//
+// Characters XML 1.0 does not allow are replaced on the fly
+// (neutralizingReader), so control characters in captured output or failure
+// messages, which the verdict never reads, no longer refuse the whole
+// report. A replaced character in a name could make two different names
+// equal, so when anything was replaced anywhere in the report, a suite,
+// class or case name that contains the placeholder refuses the report
+// (report-name-illegal), even if that placeholder was in the original
 // report: names are never compared after a replacement.
-func parseJUnitBytes(raw []byte, failing func(classname, name string)) (map[string]string, error) {
-	raw, replaced := neutralizeIllegal(raw)
-	illegalName := func(names ...string) bool {
-		if !replaced {
-			return false
+//
+// A report with several faults is refused with one of them: an unreadable
+// or over-size report first, then malformed XML, then a name with the
+// placeholder, then the first other bound it exceeds in document order.
+func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
+	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
+	clean := &neutralizingReader{src: limited, chunk: neutralizeChunk}
+	decoder := xml.NewDecoder(clean)
+	decoder.Strict = true
+	decoder.Entity = map[string]string{}
+	stream := junitStream{failing: failing, out: map[string]string{}}
+	syntaxErr := stream.decode(decoder)
+	// The rest is read, not parsed, as before: it still counts toward the
+	// byte bound and its replacements toward the name rule.
+	_, _ = io.Copy(io.Discard, clean)
+	switch {
+	case clean.err != io.EOF:
+		return nil, refuse(RunnerFailureReportUnreadable)
+	case limited.N <= 0:
+		return nil, refuse(RunnerFailureReportTooLarge)
+	case syntaxErr != nil:
+		return nil, refuse(RunnerFailureReportParse)
+	case stream.placeholderName && clean.replaced:
+		return nil, refuse(RunnerFailureReportNameIllegal)
+	case stream.refusal != nil:
+		return nil, stream.refusal
+	}
+	return stream.out, nil
+}
+
+// junitFrame is an open testsuite (with its digest) or testcase element.
+type junitFrame struct {
+	suite           bool
+	scope           [32]byte
+	classname, name string
+	fail, skip      bool
+}
+
+// junitStream is the state of one streaming parse.
+type junitStream struct {
+	failing         func(classname, name string)
+	out             map[string]string
+	frames          []junitFrame // open suites, then at most one case
+	cases           int
+	placeholderName bool  // a name contains illegalPlaceholder
+	refusal         error // the first bound exceeded
+}
+
+var statusRank = map[string]int{Pass: 0, Skip: 1, Fail: 2}
+
+// decode reads tokens up to the end of the root element and returns the
+// decoder's error, if any. After a refusal it keeps reading, without
+// tracking anything, so that malformed XML still refuses as report-parse.
+// The elements the verdict ignores, and everything inside them, are only
+// counted.
+func (s *junitStream) decode(d *xml.Decoder) error {
+	open, ignored := 0, 0
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err
 		}
-		for _, name := range names {
-			if strings.Contains(name, illegalPlaceholder) {
-				return true
+		switch t := token.(type) {
+		case xml.StartElement:
+			open++
+			if s.refusal == nil && (ignored > 0 || !s.start(t)) {
+				ignored++
 			}
+		case xml.EndElement:
+			if open--; open == 0 {
+				return nil
+			}
+			switch {
+			case s.refusal != nil:
+			case ignored > 0:
+				ignored--
+			default:
+				s.end()
+			}
+		}
+	}
+}
+
+// start opens the root, a suite or a case, or records a case's status, and
+// reports whether it opened a frame; false means the element and its
+// content are ignored.
+func (s *junitStream) start(t xml.StartElement) bool {
+	if len(s.frames) == 0 {
+		if t.Name.Local != "testsuites" && t.Name.Local != "testsuite" {
+			s.refusal = refuse(RunnerFailureReportParse)
+			return true
+		}
+		s.openSuite(t, [32]byte{})
+		return true
+	}
+	top := &s.frames[len(s.frames)-1]
+	if !top.suite {
+		switch t.Name.Local {
+		case "failure", "error":
+			top.fail = true
+		case "skipped":
+			top.skip = true
 		}
 		return false
 	}
-	decoder := xml.NewDecoder(bytes.NewReader(raw))
-	decoder.Strict = true
-	decoder.Entity = map[string]string{}
-	var root struct {
-		XMLName xml.Name
-		junitSuite
+	switch t.Name.Local {
+	case "testsuite":
+		s.openSuite(t, top.scope)
+		return true
+	case "testcase":
+		s.openCase(t)
+		return true
 	}
-	if err := decoder.Decode(&root); err != nil || (root.XMLName.Local != "testsuites" && root.XMLName.Local != "testsuite") {
-		return nil, refuse(RunnerFailureReportParse)
+	return false
+}
+
+func (s *junitStream) openSuite(t xml.StartElement, parent [32]byte) {
+	name := attribute(t, "name")
+	switch {
+	case len(s.frames) > MaxSuiteDepth:
+		s.refusal = refuse(RunnerFailureReportTooDeep)
+		return
+	case len(name) > MaxNameBytes:
+		s.refusal = refuse(RunnerFailureReportNameTooLong)
+		return
 	}
-	out := map[string]string{}
-	rank := map[string]int{Pass: 0, Skip: 1, Fail: 2}
-	cases := 0
-	var walk func(junitSuite, [32]byte, int) error
-	walk = func(s junitSuite, parent [32]byte, depth int) error {
-		switch {
-		case depth > MaxSuiteDepth:
-			return refuse(RunnerFailureReportTooDeep)
-		case len(s.Name) > MaxNameBytes:
-			return refuse(RunnerFailureReportNameTooLong)
-		case illegalName(s.Name):
-			return refuse(RunnerFailureReportNameIllegal)
+	s.noteNames(name)
+	// A fixed-size digest per level keeps memory constant in depth.
+	s.frames = append(s.frames, junitFrame{suite: true, scope: sha256.Sum256(append(append(parent[:], framed(name)...), 's'))})
+}
+
+func (s *junitStream) openCase(t xml.StartElement) {
+	classname, name := attribute(t, "classname"), attribute(t, "name")
+	s.cases++
+	switch {
+	case s.cases > MaxTests:
+		s.refusal = refuse(RunnerFailureReportTooManyTests)
+		return
+	case len(name) > MaxNameBytes || len(classname) > MaxNameBytes:
+		s.refusal = refuse(RunnerFailureReportNameTooLong)
+		return
+	}
+	s.noteNames(classname, name)
+	s.frames = append(s.frames, junitFrame{classname: classname, name: name})
+}
+
+// end closes the innermost frame; a closed case gets its status.
+func (s *junitStream) end() {
+	c := s.frames[len(s.frames)-1]
+	s.frames = s.frames[:len(s.frames)-1]
+	if c.suite {
+		return
+	}
+	status := Pass
+	if c.fail {
+		status = Fail
+		if s.failing != nil {
+			s.failing(c.classname, c.name)
 		}
-		// A fixed-size digest per level keeps memory constant in depth.
-		scope := sha256.Sum256(append(append(parent[:], framed(s.Name)...), 's'))
-		for _, c := range s.Cases {
-			cases++
-			switch {
-			case cases > MaxTests:
-				return refuse(RunnerFailureReportTooManyTests)
-			case len(c.Name) > MaxNameBytes || len(c.Classname) > MaxNameBytes:
-				return refuse(RunnerFailureReportNameTooLong)
-			case illegalName(c.Name, c.Classname):
-				return refuse(RunnerFailureReportNameIllegal)
-			}
-			status := Pass
-			if c.Failure != nil || c.Error != nil {
-				status = Fail
-				if failing != nil {
-					failing(c.Classname, c.Name)
-				}
-			} else if c.Skipped != nil {
-				status = Skip
-			}
-			sum := sha256.Sum256(append(append(append(scope[:0:0], scope[:]...), framed(c.Classname)...), framed(c.Name)...))
-			key := hex.EncodeToString(sum[:])
-			if previous, ok := out[key]; !ok || rank[status] > rank[previous] {
-				out[key] = status
-			}
-		}
-		for _, child := range s.Suites {
-			if err := walk(child, scope, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
+	} else if c.skip {
+		status = Skip
 	}
-	if err := walk(root.junitSuite, [32]byte{}, 0); err != nil {
-		return nil, err
+	scope := s.frames[len(s.frames)-1].scope
+	sum := sha256.Sum256(append(append(append(scope[:0:0], scope[:]...), framed(c.classname)...), framed(c.name)...))
+	key := hex.EncodeToString(sum[:])
+	if previous, ok := s.out[key]; !ok || statusRank[status] > statusRank[previous] {
+		s.out[key] = status
 	}
-	return out, nil
+}
+
+// noteNames records whether a name contains the placeholder, which refuses
+// the report once anything anywhere in it was replaced.
+func (s *junitStream) noteNames(names ...string) {
+	for _, name := range names {
+		if strings.Contains(name, illegalPlaceholder) {
+			s.placeholderName = true
+		}
+	}
+}
+
+// attribute returns the value of the last attribute with this local name, in
+// any namespace, as the former struct decoding did; "" when there is none.
+func attribute(t xml.StartElement, local string) string {
+	value := ""
+	for _, a := range t.Attr {
+		if a.Name.Local == local {
+			value = a.Value
+		}
+	}
+	return value
 }
 
 // framed length-prefixes a name so concatenations are unambiguous.

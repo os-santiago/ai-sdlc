@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -433,10 +434,10 @@ func TestRunnerFailuresCarryTheirCode(t *testing.T) {
 	// A report the runner refuses is coded with the refusal's own reason
 	// (issue 960) instead of run-error; its text stays on stderr.
 	for command, code := range map[string]string{
-		"printf 'not xml' > report.xml":          repositorytests.RunnerFailureReportParse,
-		"head -c 4194305 /dev/zero > report.xml": repositorytests.RunnerFailureReportTooLarge,
-		"mkdir report.xml":                       repositorytests.RunnerFailureReportNotRegular,
-		"ln -s go.mod report.xml":                repositorytests.RunnerFailureReportPath,
+		"printf 'not xml' > report.xml": repositorytests.RunnerFailureReportParse,
+		"truncate -s " + strconv.Itoa(repositorytests.MaxReportStreamBytes+1) + " report.xml": repositorytests.RunnerFailureReportTooLarge,
+		"mkdir report.xml":        repositorytests.RunnerFailureReportNotRegular,
+		"ln -s go.mod report.xml": repositorytests.RunnerFailureReportPath,
 		`printf '<testsuite><testcase name="a&#27;"/><testcase name="b"/></testsuite>' > report.xml`: repositorytests.RunnerFailureReportNameIllegal,
 	} {
 		report := settings()
