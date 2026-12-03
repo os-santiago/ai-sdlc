@@ -57,7 +57,12 @@ func reconcileOptionalRole(ctx context.Context, tx *sql.Tx, r optionalRole, quot
 	if _, err := tx.ExecContext(ctx, `INSERT INTO managed_component_roles(component,role_name) VALUES($1,$2) ON CONFLICT DO NOTHING`, r.component, r.role); err != nil {
 		return errors.New("role ownership registration failed")
 	}
+	var database string
+	if err := tx.QueryRowContext(ctx, `SELECT quote_ident(current_database())`).Scan(&database); err != nil {
+		return errors.New("database name unavailable")
+	}
 	statements := []string{
+		`REVOKE TEMPORARY ON DATABASE ` + database + ` FROM ` + r.role,
 		`REVOKE ALL ON SCHEMA ` + quotedSchema + ` FROM ` + r.role,
 		`REVOKE ALL ON ALL TABLES IN SCHEMA ` + quotedSchema + ` FROM ` + r.role,
 		`REVOKE ALL ON FUNCTION public.lock_repair_parent_budget(uuid) FROM ` + r.role,

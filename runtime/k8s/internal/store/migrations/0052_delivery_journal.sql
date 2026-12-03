@@ -31,7 +31,7 @@ CREATE TABLE delivery_runs (
     state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'claimed', 'succeeded', 'failed', 'stopped', 'quarantined')),
     stage text NOT NULL DEFAULT 'build' CHECK (stage IN ('build', 'release', 'deploy', 'production-verify')),
     reason text NOT NULL DEFAULT '' CHECK (reason IN ('', 'superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths',
-        'module-plan-too-long', 'module-unknown', 'source-unverified', 'deployment-unavailable', 'expired', 'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
+        'module-plan-too-long', 'module-unknown', 'module-unselected', 'source-unverified', 'deployment-unavailable', 'expired', 'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
         'revision-mismatch', 'patch-precondition', 'patch-failed', 'rolled-back', 'rollback-uncertain', 'recovery-failed')),
     -- What a rollback answered: the rollout or smoke failure it undid.
     cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'rollout-timeout', 'rollout-failed', 'smoke-failed')),
@@ -101,7 +101,10 @@ CREATE POLICY delivery_run_progress ON delivery_runs FOR UPDATE
 -- in a terminal state; a lapsed claim is never renewed or re-claimed, only
 -- ended as stopped or quarantined; claimed never returns to queued; and
 -- succeeded needs a succeeded smoke check. Identity columns never change.
-CREATE FUNCTION delivery_run_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+-- The function names every table with its schema and fixes its search path
+-- (pg_temp last), so a temporary table can never stand in for a journal
+-- table.
+CREATE FUNCTION delivery_run_transition() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.id <> OLD.id OR NEW.merge_id <> OLD.merge_id OR NEW.module <> OLD.module OR NEW.repository <> OLD.repository
         OR NEW.issue_number <> OLD.issue_number OR NEW.source_sha <> OLD.source_sha OR NEW.merge_record_sha256 <> OLD.merge_record_sha256
@@ -125,7 +128,7 @@ BEGIN
             RAISE EXCEPTION 'a lapsed delivery claim only ends';
         END IF;
     END IF;
-    IF NEW.state = 'succeeded' AND NOT EXISTS (SELECT 1 FROM delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'smoke' AND e.outcome = 'succeeded') THEN
+    IF NEW.state = 'succeeded' AND NOT EXISTS (SELECT 1 FROM public.delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'smoke' AND e.outcome = 'succeeded') THEN
         RAISE EXCEPTION 'a delivery run succeeds only after its smoke checks';
     END IF;
     RETURN NEW;

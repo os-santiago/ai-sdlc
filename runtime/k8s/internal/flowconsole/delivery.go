@@ -275,13 +275,20 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 		if strings.HasPrefix(r.Cause, "rollout-") {
 			rollout = strings.TrimPrefix(r.Cause, "rollout-")
 		}
-		if r.Reason == "rolled-back" {
-			add(stageDeploy, "rollback", flowevent.KindCompleted, "rolled-back", finished, 0, "image", image, "rollback", "succeeded", "reason", r.Cause)
-		} else {
-			add(stageDeploy, "rollback", flowevent.KindQuarantined, r.Reason, finished, 0, "image", image, "rollback", "uncertain", "reason", r.Cause)
+		// A run that ended during its rollback without a rollback reason
+		// (a lapsed claim recovered as uncertain) reads rollback-uncertain,
+		// with the run's own reason as attribute reason.
+		diagnostic, reason := r.Reason, r.Cause
+		if !rollbackReasons[r.Reason] {
+			diagnostic, reason = "rollback-uncertain", r.Reason
 		}
-		outcome := map[bool]string{true: "succeeded", false: "uncertain"}[r.Reason == "rolled-back"]
-		add(stageDeploy, "verdict", flowevent.KindFailed, r.Reason, finished, total, "image", image, "reason", r.Cause, "rollout", rollout, "rollback", outcome)
+		if diagnostic == "rolled-back" {
+			add(stageDeploy, "rollback", flowevent.KindCompleted, "rolled-back", finished, 0, "image", image, "rollback", "succeeded", "reason", reason)
+		} else {
+			add(stageDeploy, "rollback", flowevent.KindQuarantined, diagnostic, finished, 0, "image", image, "rollback", "uncertain", "reason", reason)
+		}
+		outcome := map[bool]string{true: "succeeded", false: "uncertain"}[diagnostic == "rolled-back"]
+		add(stageDeploy, "verdict", flowevent.KindFailed, diagnostic, finished, total, "image", image, "reason", reason, "rollout", rollout, "rollback", outcome)
 		return out
 	}
 	stage := r.Stage

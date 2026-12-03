@@ -41,7 +41,9 @@ identity in ai-sdlc-runtime only. */}}
 {{- $deployments := list }}
 {{- $ports := list }}
 {{- $modules := list }}
+{{- $deploymentModules := list }}
 {{- range $delivery.modules }}
+{{- $deploymentModules = append $deploymentModules (printf "'%s': '%s'" (toString .deployment) (toString .name)) }}
 {{- $deployments = append $deployments (toString .deployment) }}
 {{- $ports = append $ports (int .port) }}
 {{- $modules = append $modules (toString .name) }}
@@ -178,7 +180,8 @@ spec:
 ---
 # The controller's Deployment updates in production: RBAC patch allows any
 # change of the named Deployments, so this policy admits only a change of a
-# container's image, to a manifest module of the pinned registry by digest
+# container's image, to the Deployment's own manifest module in the pinned
+# registry, by digest
 # (files/delivery-deployment-validations.yaml, generated and tested in
 # internal/tektontasks/delivery_deployment_cel_test.go).
 apiVersion: admissionregistration.k8s.io/v1
@@ -199,7 +202,7 @@ spec:
     - name: delivery-controller
       expression: request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $runtimeNamespace $sa | quote }}
   validations:
-    {{- .Files.Get "files/delivery-deployment-validations.yaml" | replace "__REGISTRY__" (regexQuoteMeta .Values.delivery.registry) | replace "__MODULES__" (join "|" $modules) | nindent 4 }}
+    {{- .Files.Get "files/delivery-deployment-validations.yaml" | replace "__REGISTRY_PREFIX__" (printf "'%s/'" .Values.delivery.registry) | replace "__DEPLOYMENT_MODULES__" (printf "{%s}" (join ", " $deploymentModules)) | nindent 4 }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

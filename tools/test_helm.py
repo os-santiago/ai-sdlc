@@ -1104,8 +1104,9 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertEqual(deployments['spec']['matchConditions'][0]['expression'],
                          'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
         rendered = ' '.join(v['expression'] for v in deployments['spec']['validations'])
-        self.assertNotIn('__REGISTRY__', rendered)
-        self.assertIn(r"matches(r'^registry\.ai-sdlc-delivery\.svc\.cluster\.local:5000/(rest-villains|rest-heroes)@sha256:[0-9a-f]{64}$')", rendered)
+        self.assertNotIn('__', rendered)
+        self.assertIn("object.metadata.name in {'rest-villains': 'rest-villains', 'rest-heroes': 'rest-heroes'}", rendered)
+        self.assertIn("startsWith('registry.ai-sdlc-delivery.svc.cluster.local:5000/' + {'rest-villains': 'rest-villains', 'rest-heroes': 'rest-heroes'}[object.metadata.name] + '@sha256:')", rendered)
         binding = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicyBinding' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
         self.assertEqual(binding['spec']['matchResources']['namespaceSelector']['matchLabels'], {'kubernetes.io/metadata.name': 'ai-sdlc-production'})
         self.assertEqual(binding['spec']['validationActions'], ['Deny'])

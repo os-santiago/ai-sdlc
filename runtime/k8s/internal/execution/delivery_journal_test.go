@@ -673,3 +673,38 @@ func TestDeliveryClaimOrderAndClaimedStopsSupersede(t *testing.T) {
 		t.Fatal("an older merge after a claimed newer run", s, err)
 	}
 }
+
+// A temporary table can never stand in for a journal table: the lifecycle
+// trigger names its tables by schema with a fixed search path. (PUBLIC keeps
+// PostgreSQL's default TEMPORARY privilege, which the role inherits; the
+// role's own grant is revoked.)
+func TestDeliveryTriggerIgnoresTemporaryTables(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.AdvanceDelivery(ctx, &run, store.StageProductionVerify); err != nil {
+		t.Fatal(err)
+	}
+	// The controller's own session holds a temporary delivery_effects with a
+	// fake smoke success, then tries to finish the run as succeeded.
+	conn, err := d.delivery.Pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE delivery_effects(run_id text, kind text, outcome text)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO delivery_effects VALUES($1,'smoke','succeeded')`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE public.delivery_runs SET state='succeeded', finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE id=$1`, run.ID); err == nil {
+		t.Fatal("a temporary table faked a smoke success")
+	}
+}

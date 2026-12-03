@@ -349,12 +349,15 @@ func (c *Controller) verifySource(ctx context.Context, inst Installed, run *stor
 		source.MergeRecordSHA256 != run.MergeRecordSHA256 || !source.MergedAt.Equal(run.MergedAt) {
 		return "source-unverified", nil
 	}
+	// The record verifies; the current manifest must still select the
+	// module for its changed paths (a manifest change since the run was
+	// queued may have dropped it).
 	for _, plan := range Plan(inst.Delivery, paths, "", false) {
 		if plan.Module == run.Module && plan.Reason == "" {
 			return "", nil
 		}
 	}
-	return "source-unverified", nil
+	return "module-unselected", nil
 }
 
 // build runs the image pipeline and returns the image pinned by digest, or

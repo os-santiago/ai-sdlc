@@ -417,7 +417,7 @@ func TestLapsedRollbackEndsOnTheBar(t *testing.T) {
 		lane(&run)
 		return []store.FlowDelivery{run}, effects
 	})
-	if f.Progress.StoppedAt != MilestoneDeployed || f.Progress.Cause != "uncertain" || f.Progress.Module != "rest-villains" || bar(f) != "rrrrrrrrrfp" &&
+	if f.Progress.StoppedAt != MilestoneDeployed || f.Progress.Cause != "rollback-uncertain" || f.Progress.Module != "rest-villains" || bar(f) != "rrrrrrrrrfp" &&
 		bar(f) != "rrrrrrrrrsp" {
 		t.Fatal(bar(f), f.Progress)
 	}

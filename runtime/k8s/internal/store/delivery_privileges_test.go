@@ -79,6 +79,12 @@ func TestDeliveryControllerHoldsExactlyItsPrivileges(t *testing.T) {
 		return tables, columns
 	}
 	wantTables, wantColumns := expectedDeliveryGrants(t)
+	// The reviewed golden list: a change of deliveryPrivileges must change
+	// this literal too.
+	if !slices.Equal(wantTables, goldenDeliveryTables) || !slices.Equal(wantColumns, goldenDeliveryColumns) {
+		t.Fatalf("deliveryPrivileges differ from the reviewed list:\n%q\n%q", wantTables, wantColumns)
+	}
+	wantTables, wantColumns = goldenDeliveryTables, goldenDeliveryColumns
 	gotTables, gotColumns := actual()
 	if !slices.Equal(gotTables, wantTables) || !slices.Equal(gotColumns, wantColumns) {
 		t.Fatalf("table grants %v want %v\ncolumn grants %v want %v", gotTables, wantTables, gotColumns, wantColumns)
@@ -177,4 +183,26 @@ func TestDeliveryOneClaimIndex(t *testing.T) {
 			t.Fatal("another constraint refused it", err)
 		}
 	}
+}
+
+var goldenDeliveryTables = []string{"delivery_effects.SELECT", "delivery_runs.SELECT", "merged_records.SELECT", "schema_migrations.SELECT"}
+
+var goldenDeliveryColumns = []string{
+	"delivery_effects.completed_at.UPDATE", "delivery_effects.diagnostic.UPDATE", "delivery_effects.image.INSERT", "delivery_effects.image.UPDATE",
+	"delivery_effects.kind.INSERT", "delivery_effects.outcome.UPDATE", "delivery_effects.previous_image.INSERT", "delivery_effects.record.UPDATE",
+	"delivery_effects.record_sha256.UPDATE", "delivery_effects.resource_name.INSERT", "delivery_effects.resource_name.UPDATE",
+	"delivery_effects.resource_uid.UPDATE", "delivery_effects.run_id.INSERT", "delivery_effects.token.INSERT",
+	"delivery_runs.cause.UPDATE", "delivery_runs.claim_token.UPDATE", "delivery_runs.claim_until.UPDATE", "delivery_runs.finished_at.INSERT",
+	"delivery_runs.finished_at.UPDATE", "delivery_runs.id.INSERT", "delivery_runs.issue_number.INSERT", "delivery_runs.merge_id.INSERT",
+	"delivery_runs.merge_record_sha256.INSERT", "delivery_runs.merged_at.INSERT", "delivery_runs.module.INSERT", "delivery_runs.reason.INSERT",
+	"delivery_runs.reason.UPDATE", "delivery_runs.repository.INSERT", "delivery_runs.source_sha.INSERT", "delivery_runs.stage.UPDATE",
+	"delivery_runs.state.INSERT", "delivery_runs.state.UPDATE", "delivery_runs.updated_at.UPDATE",
+	"execution_candidates.delta.SELECT", "execution_candidates.delta_sha256.SELECT", "execution_candidates.request_id.SELECT",
+	"execution_requests.expires_at.SELECT", "execution_requests.id.SELECT", "execution_requests.state.SELECT",
+	"external_repair_executions.child_request_id.SELECT", "external_repair_executions.round_id.SELECT",
+	"external_review_rounds.publication_id.SELECT", "external_review_rounds.republication_id.SELECT",
+	"merge_requests.created_at.SELECT", "merge_requests.expires_at.SELECT", "merge_requests.gate.SELECT", "merge_requests.id.SELECT",
+	"merge_requests.payload.SELECT", "merge_requests.payload_digest.SELECT", "merge_requests.policy.SELECT", "merge_requests.proof.SELECT",
+	"merge_requests.publication_id.SELECT", "merge_requests.receipt.SELECT", "merge_requests.state.SELECT",
+	"publication_requests.candidate_id.SELECT", "publication_requests.id.SELECT", "publication_requests.payload.SELECT", "publication_requests.repository.SELECT",
 }

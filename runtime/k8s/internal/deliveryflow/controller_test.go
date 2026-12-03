@@ -749,7 +749,6 @@ func TestClaimedRunIsVerifiedAgainstItsMergedRecord(t *testing.T) {
 		"issue":      func(s *store.MergedBuildSource, _ *[]string) { s.IssueNumber = 52 },
 		"record":     func(s *store.MergedBuildSource, _ *[]string) { s.MergeRecordSHA256 = strings.Repeat("c", 64) },
 		"merge time": func(s *store.MergedBuildSource, _ *[]string) { s.MergedAt = s.MergedAt.Add(time.Second) },
-		"module":     func(_ *store.MergedBuildSource, p *[]string) { *p = []string{"rest-heroes/x"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -769,6 +768,24 @@ func TestClaimedRunIsVerifiedAgainstItsMergedRecord(t *testing.T) {
 				t.Fatal(run, h.order())
 			}
 		})
+	}
+	// A verified record whose changed paths no longer select the module
+	// (the manifest changed since it was queued) stops precisely.
+	{
+		h := newHarness(t)
+		id := "merge-" + strings.Repeat("a", 64)
+		h.journal.addMerge(id, []string{"rest-villains/x"}, nil)
+		if err := h.c.enqueue(context.Background(), h.installed); err != nil {
+			t.Fatal(err)
+		}
+		h.installed.Delivery.Modules[0].Paths = []string{"villains-moved/**"}
+		h.journal.paths[id] = []string{"rest-villains/x", "rest-heroes/y"}
+		if _, err := h.c.PollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if run := h.journal.run("rest-villains"); run.Reason != "module-unselected" || len(h.pipelines.created) != 0 {
+			t.Fatal("unselected module", run)
+		}
 	}
 	for name, err := range map[string]error{"unverified": store.ErrDeliveryUnverified, "paths": store.ErrDeliveryChangedPaths, "read": store.ErrDelivery} {
 		t.Run(name, func(t *testing.T) {

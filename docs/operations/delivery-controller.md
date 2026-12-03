@@ -218,6 +218,12 @@ refused.
   - a lapsed claim only ends (it is never renewed or re-claimed);
   - succeeded requires a succeeded smoke check.
 
+  The function names its tables with their schema and fixes its search path
+  (`pg_catalog, public, pg_temp`), so a temporary table can never stand in
+  for a journal table. Role provisioning also revokes the delivery role's
+  own TEMPORARY grant; PUBLIC keeps PostgreSQL's default (other components'
+  tests rely on it), so the role still inherits that privilege.
+
 `delivery_effects`:
 
 - one row per (run, kind);
@@ -301,7 +307,9 @@ The rules a consumer can rely on:
 - **Rollback.** After a rollback, the module's newest event is the deploy
   `verdict`, failed with the rollback's diagnostic (`rolled-back`,
   `rollback-uncertain` or `recovery-failed`), with the failure it answered as
-  attribute `reason`.
+  attribute `reason`. A claim that lapsed during a rollback (recovered as
+  `uncertain`) reads `rollback-uncertain` on the rollback step and the
+  verdict, with `reason=uncertain`.
 - **Clock.** Every event time is a database time of the journal
   (`clock_timestamp()` of the run, effect and finish rows), or 1 ms after the
   module's previous event. No outer event is earlier than its merge, and no
@@ -312,7 +320,11 @@ The rules a consumer can rely on:
   stage where it stopped:
   - kind `stopped-safely`: `superseded`, `environment-mismatch`,
     `registry-mismatch`, `no-changed-paths`, `module-plan-too-long`,
-    `module-unknown`, `expired`;
+    `module-unknown`, `module-unselected` (the current manifest no longer
+    selects the module for the merge's changed paths), `source-unverified`
+    (the claimed row does not match its re-verified merged record),
+    `deployment-unavailable` (the Deployment could not be read; nothing
+    was patched), `expired`;
   - kind `quarantined`: `uncertain`.
 - **No retries.** Nothing is `started` or `waiting` after a stop: the
   controller never retries a run.
@@ -367,16 +379,19 @@ therefore admits an UPDATE only when:
 - the Deployment metadata, spec, pod template metadata and pod spec are
   unchanged, apart from containers' images;
 - every container keeps its name and fields (at most four containers);
-- a changed image is a manifest module of the pinned registry, pinned by
-  digest.
+- a changed image is the Deployment's own module in the pinned registry,
+  pinned by digest (a CEL map from Deployment name to module).
 
 The expressions live in `files/delivery-deployment-validations.yaml`. They
 are generated and CEL-tested in
 `internal/tektontasks/delivery_deployment_cel_test.go`, and were checked on a
 disposable kind cluster: an image change and the rollback are admitted, and
-a tag, another module, a command, replicas, hostNetwork or a label are
-denied. Pod spec fields added by a later Kubernetes release are not
-compared until the list is extended.
+a tag, another module (a sibling module too), a command, replicas,
+hostNetwork or a label are denied. A test compares the field lists with the
+json fields of `corev1.PodSpec`, `corev1.Container` and
+`appsv1.DeploymentSpec` (only `containers`, `image` and `template` are
+handled separately), so a `k8s.io/api` update that adds a field fails CI
+until the list is extended.
 
 **NetworkPolicy.** No ingress. Egress to:
 
