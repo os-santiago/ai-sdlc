@@ -755,6 +755,19 @@ class PlaybookGuards(unittest.TestCase):
                          self.output[-3000:])
         self.assertEqual(self.called('gh'), [])
 
+    def test_images_run_refuses_a_reused_set_without_the_delivery_pin(self):
+        revision = self.commit_source()
+        directory = self.tmp / 'images-run'
+        directory.mkdir()
+        (directory / 'images.lock.json').write_text(json.dumps({'image': {'tag': revision}}))
+        (directory / 'console-images.json').write_text(json.dumps({'revision': revision}))
+        variables = {'ai_sdlc_revision': revision, 'ai_sdlc_images_dir': str(directory),
+                     'ai_sdlc_images_lock': str(directory / 'images.lock.json')}
+        self.assert_failed('images.yml', 'no delivery-images.json', ai_sdlc_install_flags={'delivery': True}, **variables)
+        # Without delivery the reused set is used as it is.
+        self.assertEqual(self.run_playbook('images.yml', **variables), 0, self.output[-3000:])
+        self.assertEqual(self.called('gh'), [])
+
     def test_images_release_lock_is_used_as_is(self):
         revision = self.commit_source()
         lock = self.release_lock(revision, console=revision)

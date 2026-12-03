@@ -217,7 +217,11 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 - **Release locks.** In release-lock mode the lock must be a regular file
   (not a symbolic link) whose image tag is `ai_sdlc_revision`. With the
   console included, `console-images.json` beside it must name the same
-  revision. Nothing is downloaded or written.
+  revision, and so must `delivery-images.json` when `ai_sdlc_install_flags`
+  enables `delivery` (`ai_sdlc_images_include_delivery`; a delivery enabled
+  only through an installation config file needs that variable set). Nothing
+  is downloaded or written. In run mode the images role adds
+  `--include-delivery` and refuses a reused image set without that pin.
 - **Outward actions.** Re-arming edits GitHub issues through the existing `gh`
   session. It runs only with `ai_sdlc_rearm=true`. The label is removed only from issues
   that carry it, and a failed removal stops the play before any label is

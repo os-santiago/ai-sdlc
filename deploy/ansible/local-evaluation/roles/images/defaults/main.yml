@@ -3,7 +3,8 @@
 #      with install_images.py (skipped when the lock exists).
 # release-lock: use the lock prepared earlier at ai_sdlc_images_lock, for
 #      example one published with a release; nothing is downloaded or
-#      written, and the lock (and its console pin) must name ai_sdlc_revision.
+#      written, and the lock (and its console and delivery pins) must name
+#      ai_sdlc_revision.
 ai_sdlc_images_mode: run
 # containers workflow run that published the images of ai_sdlc_revision.
 # Empty: the push run of that commit on main is looked up with gh.
