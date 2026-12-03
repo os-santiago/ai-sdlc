@@ -46,6 +46,18 @@ Requirements:
 The installer and the chart each check the scope again, and so does the
 controller on every poll.
 
+Before the chart, the installer server-side applies the delivery namespace
+(`delivery.namespace`), where the chart renders the controller's Role and
+RoleBinding. It uses the same Namespace as the production role
+(`roles/production/templates/namespace.yaml.j2`): the label
+`app.kubernetes.io/part-of: ai-sdlc`, Pod Security `restricted` (enforce,
+enforce-version `latest`, warn, audit) and the field manager
+`ai-sdlc-production`. A fresh cluster can therefore install with `--delivery`
+before the production baseline runs. The apply is idempotent; the Namespace is
+not Helm-owned and the installer never deletes it, so an install without
+`--delivery` or an uninstall leaves production in place. `plan` reports the
+namespace under `deliveryStation` and touches no cluster.
+
 With `--flow-console` as well, the installer sets `console.outerLoop`, so
 the progress bars count the four delivery milestones (11 instead of 7).
 `--production-url <url>` (requires `--flow-console`) sets

@@ -18,6 +18,11 @@ cd deploy/ansible/local-evaluation
 ansible-playbook production.yml -e ai_sdlc_cluster=ai-sdlc-quarkus
 ```
 
+An install with `--delivery` has already applied the `ai-sdlc-production`
+Namespace with the same labels and field manager as this role
+([delivery-controller.md](delivery-controller.md#enable-it)), so the playbook's
+namespace task finds it unchanged; either may run first on a fresh cluster.
+
 The playbook has no preview mode (`--check` is refused). A rerun changes
 nothing: it keeps the push credential, reuses the base image while the
 registry serves it under the same tag, and keeps the images the Deployments

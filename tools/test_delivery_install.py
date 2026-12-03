@@ -177,7 +177,12 @@ class DeliveryOptionTests(unittest.TestCase):
                         (state / 'kubeconfig').write_text('fixture only\n')
                     if 'kube-system' in argv and 'jsonpath={.metadata.uid}' in argv:
                         return subprocess.CompletedProcess(argv, 0, 'fixture-uid')
+                    if argv[0] == 'kubectl' and 'apply' in argv and json.loads(kwargs.get('input') or '{}').get('kind') == 'Namespace':
+                        captured['events'].append(('namespace', argv[argv.index('apply'):], json.loads(kwargs['input'])))
+                    if argv[0] == 'kubectl' and 'delete' in argv and ('namespace' in argv or 'ns' in argv):
+                        captured['events'].append('namespace-delete')
                     if argv[0] == 'helm' and 'upgrade' in argv:
+                        captured['events'].append('helm-upgrade')
                         # The installer's own values come with the last -f.
                         last = len(argv) - 1 - argv[::-1].index('-f')
                         captured['values'] = json.loads(Path(argv[last + 1]).read_text())
@@ -232,8 +237,14 @@ class DeliveryOptionTests(unittest.TestCase):
         # The pinned migrator validates the manifest strictly before the cluster exists.
         # Tekton CI (the ai-sdlc-ci namespace, quotas and admission policies)
         # is installed before the chart grants the controller its Role there.
+        # The delivery namespace is then server-side applied, with the
+        # production role's labels and field manager, before the chart
+        # renders the controller's Role and RoleBinding in it (#946).
+        namespace = ('namespace', ['apply', '--server-side', '--field-manager', 'ai-sdlc-production', '-f', '-'],
+                     {'apiVersion': 'v1', 'kind': 'Namespace',
+                      'metadata': {'name': 'ai-sdlc-production', 'labels': install.PRODUCTION_NAMESPACE_LABELS}})
         self.assertEqual(on['events'], [('compile', migrator, {'repository': REPOSITORY, 'environment': 'ai-sdlc-production'},
-                                         'ai-sdlc-production'), 'kind-create', 'tekton-ci'])
+                                         'ai-sdlc-production'), 'kind-create', 'tekton-ci', namespace, 'helm-upgrade'])
         self.assertEqual(refused['events'][-1][0], 'compile')
         self.assertNotIn('kind-create', refused['events'])
         self.assertNotIn('values', refused)
@@ -253,9 +264,39 @@ class DeliveryOptionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '--delivery-images requires --delivery'):
             install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), '--delivery-images', 'x.json'])
         off = local()
-        self.assertEqual(off['events'], ['kind-create'])
+        # Without --delivery the namespace is neither applied nor deleted.
+        self.assertEqual(off['events'], ['kind-create', 'helm-upgrade'])
         self.assertIsNone(off['delivery_namespace'])
         self.assertNotIn('delivery', off['values'])
+
+
+class ProductionNamespaceTests(unittest.TestCase):
+    ROLE = install.ROOT / 'deploy/ansible/local-evaluation/roles/production'
+
+    def test_installer_namespace_equals_the_production_role_template(self):
+        import yaml
+        template = (self.ROLE / 'templates/namespace.yaml.j2').read_text()
+        rendered = yaml.safe_load(template.replace('{{ ai_sdlc_production_namespace_name }}', 'ai-sdlc-production'))
+        self.assertEqual(install.production_namespace('ai-sdlc-production'), rendered)
+        # The same field manager as the role's server-side apply.
+        apply = (self.ROLE / 'tasks/apply.yml').read_text()
+        self.assertIn("'apply', '--server-side', '--field-manager', '" + install.PRODUCTION_FIELD_MANAGER + "'", apply)
+
+    def test_apply_is_server_side_and_never_deletes(self):
+        calls = []
+        api = type('Api', (), {'run': staticmethod(lambda argv, **kwargs: calls.append((argv, kwargs)))})
+        for _ in range(2):
+            install.ensure_production_namespace(['kubectl', '--context', 'fixture'], 'ai-sdlc-production', installer=api)
+        # Idempotent: the same declarative apply each time, nothing else.
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], calls[1][0])
+        self.assertEqual(calls[0][0], ['kubectl', '--context', 'fixture', 'apply', '--server-side',
+                                       '--field-manager', 'ai-sdlc-production', '-f', '-'])
+        self.assertNotIn('--force-conflicts', calls[0][0])
+        manifest = json.loads(calls[0][1]['input'])
+        # Not Helm-owned: no Helm labels or release annotations.
+        self.assertNotIn('annotations', manifest['metadata'])
+        self.assertNotIn('app.kubernetes.io/managed-by', manifest['metadata']['labels'])
 
 
 class DeliveryConfigurationTests(unittest.TestCase):

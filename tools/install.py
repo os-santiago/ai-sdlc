@@ -52,6 +52,18 @@ CONSOLE_SERVICE = 'ai-sdlc-flow-console'
 DELIVERY_ROLE = 'delivery-controller'
 DELIVERY_SECRET = 'ai-sdlc-delivery-database'
 DELIVERY_DEPLOYMENT = 'ai-sdlc-delivery-controller'
+# The production namespace the delivery controller deploys to: the same
+# Namespace, labels and field manager as the production role
+# (deploy/ansible/local-evaluation/roles/production/templates/namespace.yaml.j2,
+# kept equal by test_delivery_install).
+PRODUCTION_FIELD_MANAGER = 'ai-sdlc-production'
+PRODUCTION_NAMESPACE_LABELS = {
+    'app.kubernetes.io/part-of': 'ai-sdlc',
+    'pod-security.kubernetes.io/enforce': 'restricted',
+    'pod-security.kubernetes.io/enforce-version': 'latest',
+    'pod-security.kubernetes.io/warn': 'restricted',
+    'pod-security.kubernetes.io/audit': 'restricted',
+}
 
 
 def run(args, **kwargs):
@@ -272,6 +284,23 @@ def remove_delivery_credential(kubectl, cluster_uid, installer=None):
         return False
     api.run(kubectl + ['delete', 'secret', DELIVERY_SECRET, '-n', NAMESPACE, '--wait=true'], stdout=subprocess.DEVNULL)
     return True
+
+
+def production_namespace(name):
+    """The production Namespace exactly as the production role declares it."""
+    return {'apiVersion': 'v1', 'kind': 'Namespace',
+            'metadata': {'name': name, 'labels': dict(PRODUCTION_NAMESPACE_LABELS)}}
+
+
+def ensure_production_namespace(kubectl, name, installer=None):
+    """Server-side apply the delivery namespace before the chart renders the
+    controller's Role and RoleBinding there (issue #946). Idempotent, under
+    the production role's field manager so both co-own the same fields; the
+    Namespace is never Helm-owned and the installer never deletes it, so an
+    install without --delivery or an uninstall leaves production in place."""
+    api = installer or SimpleNamespace(run=run)
+    api.run(kubectl + ['apply', '--server-side', '--field-manager', PRODUCTION_FIELD_MANAGER, '-f', '-'],
+            input=json.dumps(production_namespace(name)), stdout=subprocess.DEVNULL)
 
 
 def console_images(path, lock):
@@ -1274,6 +1303,10 @@ def _main(argv, stack):
         # first, so the grant never exists without them; a Tekton failure then
         # stops before the chart changes the runtime.
         tekton_ci = install_tekton_ci()
+    if delivery:
+        # The chart renders the controller's Role and RoleBinding in the
+        # delivery namespace; on a fresh cluster nothing else has created it.
+        ensure_production_namespace(kubectl, delivery['namespace'])
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
