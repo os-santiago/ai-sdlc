@@ -444,6 +444,39 @@ step, for example `candidate-import-transfer-timeout`:
 The stop and cleanup are unchanged. A failed cleanup after such a stop keeps
 the step, for example `cleanup-after-runs-renew`.
 
+An `observe-container` or `observe-service` stop (also around the import, for
+example `candidate-import-before-observe-container`) adds the refused
+container's role and condition after the stage, as `<role>:<condition>`:
+
+```text
+verification reconciliation stopped safely: tests-observe-container tests:oom-killed
+```
+
+| Role | Container |
+|---|---|
+| `install-runner` | The init container that copies the runner |
+| `transfer` | The import sidecar |
+| `tests` | The tests container |
+| `service` | Any `verification.services` sidecar (never its manifest name) |
+| `unknown` | A status whose name the pod template lacks (never the reported name) |
+
+| Condition | Meaning |
+|---|---|
+| `restarted` | The container restarted or has a previous termination |
+| `image-mismatch` | Its image ID does not match the pinned image |
+| `oom-killed` | It terminated with the runtime reason `OOMKilled` |
+| `signal` | It terminated with an exit code above 128 (a signal, for example 137 or 143) |
+| `exit-nonzero` | It terminated with another nonzero exit code |
+| `unexpected-state` | Any other refused state: a duplicate or unknown status, a waiting error such as a failed start or image pull, a container running when it may not, or a terminated state that does not belong to the container (for `observe-service`, a clean exit before the tests ended) |
+
+Both values are fixed constants: the pod's container names, reasons and
+messages never reach the log. The detail appears only in the log line. The
+`ai_sdlc_stops_total` metric keeps the stage alone. The flow console still
+shows the stop as `uncertain`, because the verification stop record
+(`verification_stops`) carries only the decision, not the stage. A failed
+cleanup after such a stop keeps the detail, for example
+`cleanup-after-tests-observe-container tests:oom-killed`.
+
 A manifest with `verification.dependencies` adds two stops before any pod is
 created: `dependencies-key` (the base tree's dependency key could not be
 computed) and `dependencies-unavailable` (the verifier namespace has no

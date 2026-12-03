@@ -21,8 +21,9 @@ import (
 // only to the cleanup failure, so a refusal it follows still counts as
 // uncertain, as before.
 type cleanupAfter struct {
-	cause error
-	stage string
+	cause  error
+	stage  string
+	detail string // the stop's container detail (testsDetailOf), kept for the log
 }
 
 func (e cleanupAfter) Error() string { return e.cause.Error() }
@@ -119,6 +120,62 @@ func RefusalDetail(err error) string {
 		return ""
 	}
 	return "rule=" + refused.Secret.Rule + " class=" + refused.Secret.PathClass
+}
+
+// testsStop is a repository-tests run stop (a ControllerError) with the
+// container role and condition of the observation that failed (see
+// podtransport.TestsDetail). It unwraps to the ControllerError, so the stop,
+// its stage and its metric are exactly as before; the detail only refines
+// the stop log.
+type testsStop struct {
+	cause  error
+	detail string
+}
+
+func (e testsStop) Error() string { return e.cause.Error() }
+func (e testsStop) Unwrap() error { return e.cause }
+
+// withTestsDetail attaches the failed observation's container detail, when
+// it has one, to the stop it caused.
+func withTestsDetail(stop ControllerError, observed error) error {
+	if detail := podtransport.TestsDetail(observed); detail != "" {
+		return testsStop{cause: stop, detail: detail}
+	}
+	return stop
+}
+
+// testsDetailOf returns the container detail a stop carries, or "".
+func testsDetailOf(err error) string {
+	var stop testsStop
+	if errors.As(err, &stop) {
+		return stop.detail
+	}
+	return ""
+}
+
+// StopDetail is the bounded detail the stop log appends to the stage: a
+// secret refusal's rule and path class (RefusalDetail), or, for a stage
+// ending in observe-container or observe-service (also after a failed
+// cleanup), the container role and condition, for example "tests:oom-killed"
+// in "tests-observe-container tests:oom-killed". Otherwise "". Every value is
+// a known constant; no pod-provided text is ever included.
+func StopDetail(err error) string {
+	if detail := RefusalDetail(err); detail != "" {
+		return detail
+	}
+	stage := DiagnosticStage(err)
+	if !strings.HasSuffix(stage, "-observe-container") && !strings.HasSuffix(stage, "-observe-service") {
+		return ""
+	}
+	detail := testsDetailOf(err)
+	var after cleanupAfter
+	if errors.As(err, &after) {
+		detail = after.detail
+	}
+	if !podtransport.KnownTestsDetail(detail) {
+		return ""
+	}
+	return detail
 }
 
 // RunDiagnostic is one failed repository-tests run's output excerpt, for

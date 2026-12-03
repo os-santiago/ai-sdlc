@@ -106,7 +106,7 @@ are untrusted. They are restricted, not sanitized:
 - The summary is never evidence: `Decide` ignores it, the decision summary
   and the behavior proof never carry it (a candidate that fails is never
   proven), and it is never logged, counted in a metric or added to a stop
-  line, `DiagnosticStage` or `RefusalDetail`.
+  line, `DiagnosticStage`, `RefusalDetail` or `StopDetail`.
 - It is stored in `verification_failures` (migration `0048`). The verifier
   may only insert rows, and no role may update or delete a row. The only
   reader is the orchestrator of an installation that enables verification

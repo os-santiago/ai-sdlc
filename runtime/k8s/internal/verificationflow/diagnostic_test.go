@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 )
 
@@ -182,6 +183,57 @@ func TestDiagnosticNamesTheRepositoryTestsStep(t *testing.T) {
 	}
 	if testsStage("candidate", errors.New("other")) != "candidate" {
 		t.Fatal("unrefined stage changed")
+	}
+}
+
+// A refused repository-tests container adds its role and condition to the
+// stop log (issue 950); the stage, the stop and its metric are unchanged.
+func TestStopDetailNamesTheRefusedContainer(t *testing.T) {
+	detailed := testsStop{cause: ControllerError{"tests-observe-container"}, detail: "tests:oom-killed"}
+	if DiagnosticStage(detailed) != "tests-observe-container" || StopDetail(detailed) != "tests:oom-killed" {
+		t.Fatal("container detail", DiagnosticStage(detailed), StopDetail(detailed))
+	}
+	if !errors.Is(detailed, ControllerError{"tests-observe-container"}) || SandboxUnavailable(detailed) {
+		t.Fatal("stop changed")
+	}
+	for stage, detail := range map[string]string{
+		"baseline-observe-container":                "install-runner:image-mismatch",
+		"candidate-import-before-observe-container": "transfer:restarted",
+		"candidate-ready-after-observe-service":     "service:signal",
+		"tests-observe-service":                     "service:exit-nonzero",
+	} {
+		err := fmt.Errorf("wrapped: %w", testsStop{cause: ControllerError{stage}, detail: detail})
+		if DiagnosticStage(err) != stage || StopDetail(err) != detail {
+			t.Fatal("detail lost", stage, StopDetail(err))
+		}
+		// A failed cleanup after the stop keeps the stage and the detail.
+		after := cleanupAfter{cause: ControllerError{"cleanup"}, stage: stage, detail: testsDetailOf(err)}
+		if DiagnosticStage(after) != "cleanup-after-"+stage || StopDetail(after) != detail {
+			t.Fatal("detail lost after a failed cleanup", stage, StopDetail(after))
+		}
+	}
+	// No detail without a known one on an observe-container or
+	// observe-service stage.
+	for _, err := range []error{
+		ControllerError{"tests-observe-container"},
+		testsStop{cause: ControllerError{"tests-observe-phase"}, detail: "tests:oom-killed"},
+		testsStop{cause: ControllerError{"tests-observe-container"}, detail: "tests:OOMKilled"},
+		testsStop{cause: ControllerError{"tests-observe-container"}, detail: "postgres:restarted"},
+		testsStop{cause: ControllerError{"candidate-observe-other"}, detail: "tests:signal"},
+		cleanupAfter{cause: ControllerError{"cleanup"}, stage: "tests-observe-container", detail: "tests:free text"},
+		errors.New("tests:oom-killed"),
+	} {
+		if got := StopDetail(err); got != "" {
+			t.Fatal("unbounded detail", err, got)
+		}
+	}
+	if got := withTestsDetail(ControllerError{"tests-observe-phase"}, errors.New("other")); got != (ControllerError{"tests-observe-phase"}) {
+		t.Fatal("stop without a detail changed", got)
+	}
+	// A secret refusal keeps its own detail.
+	refused := DecisionError{Reason: SecretRefusal, Secret: secretscan.Finding{Rule: secretscan.RuleAWSAccessKeyID, PathClass: secretscan.ClassConfig}}
+	if StopDetail(refused) != RefusalDetail(refused) || StopDetail(refused) == "" {
+		t.Fatal("secret detail", StopDetail(refused))
 	}
 }
 
