@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
 
 type ReviewModelCall struct {
@@ -28,9 +29,15 @@ func (db *DB) BeginReviewModelCall(ctx context.Context, c ReviewClaim, pod strin
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	call := ReviewModelCall{Claim: c, Sequence: sequence, Token: NewID(), PodUID: pod, RequestDigest: authority.Digest(request)}
-	if !modelUUID.MatchString(pod) || sequence < 1 || sequence > 8 || len(request) < 1 || len(request) > 131072 || !json.Valid(request) {
-		return ReviewModelCall{}, ErrExecution
+	// Refusals of the arguments or of the review's input budget are
+	// deterministic (ModelRefusal); every other error stays ErrExecution.
+	if len(request) > modelmailbox.MaxRequestBytes {
+		return ReviewModelCall{}, ModelRefusal{RefusalRequestTooLarge}
 	}
+	if !modelUUID.MatchString(pod) || sequence < 1 || sequence > 8 || len(request) < 1 || !json.Valid(request) {
+		return ReviewModelCall{}, ModelRefusal{RefusalModelPolicy}
+	}
+	budgetExhausted := false
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		if lockReview(ctx, tx, c) != nil || reviewPending(ctx, tx, c) != nil {
 			return ErrExecution
@@ -41,7 +48,11 @@ func (db *DB) BeginReviewModelCall(ctx context.Context, c ReviewClaim, pod strin
 		}
 		var calls, used int
 		var blocked bool
-		if tx.QueryRowContext(ctx, `SELECT reserved_calls,reserved_input_bytes,EXISTS(SELECT 1 FROM review_model_calls m WHERE m.run_id=$1 AND m.state<>'handed-off') OR EXISTS(SELECT 1 FROM review_effects WHERE run_id=$1 AND kind='export') FROM review_runs WHERE id=$1`, c.ID).Scan(&calls, &used, &blocked) != nil || blocked || calls+1 != sequence || used+len(request) > 1048576 {
+		if tx.QueryRowContext(ctx, `SELECT reserved_calls,reserved_input_bytes,EXISTS(SELECT 1 FROM review_model_calls m WHERE m.run_id=$1 AND m.state<>'handed-off') OR EXISTS(SELECT 1 FROM review_effects WHERE run_id=$1 AND kind='export') FROM review_runs WHERE id=$1`, c.ID).Scan(&calls, &used, &blocked) != nil || blocked || calls+1 != sequence {
+			return ErrExecution
+		}
+		if used+len(request) > 1048576 {
+			budgetExhausted = true
 			return ErrExecution
 		}
 		if _, e := tx.ExecContext(ctx, `INSERT INTO review_model_calls(run_id,sequence,token,pod_uid,request_digest,input_bytes) VALUES($1,$2,$3,$4,$5,$6)`, c.ID, sequence, call.Token, pod, call.RequestDigest, len(request)); e != nil {
@@ -52,6 +63,10 @@ func (db *DB) BeginReviewModelCall(ctx context.Context, c ReviewClaim, pod strin
 		}
 		return checkReviewTime(ctx, tx, c)
 	})
+	if budgetExhausted {
+		// Refused before any write; the transaction rolled back.
+		return ReviewModelCall{}, ModelRefusal{RefusalBudgetExhausted}
+	}
 	if err != nil {
 		return ReviewModelCall{}, ErrExecution
 	}

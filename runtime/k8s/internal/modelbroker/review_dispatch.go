@@ -79,7 +79,11 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			}
 		}
 	}()
-	if d.DB == nil || d.Provider == nil || d.Mailbox == nil || d.Authority == nil || !reviewDigest(d.ConfigurationDigest) || len(profileRaw) > executor.MaxProfileBytes || len(request.Payload) > modelmailbox.MaxRequestBytes {
+	if d.DB == nil || d.Provider == nil || d.Mailbox == nil || d.Authority == nil || !reviewDigest(d.ConfigurationDigest) || len(profileRaw) > executor.MaxProfileBytes {
+		return result, ErrRejected
+	}
+	if len(request.Payload) > modelmailbox.MaxRequestBytes {
+		stage = "request-too-large"
 		return result, ErrRejected
 	}
 	profileRaw = append([]byte(nil), profileRaw...)
@@ -111,7 +115,11 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	sent := request.Payload
 	if finalReviewTurn(request.Sequence, profile.MaxSteps) {
 		sent, err = finalReviewTurnPayload(request.Payload)
-		if err != nil || len(sent) > modelmailbox.MaxRequestBytes || limits.Validate(sent) != nil {
+		if err == nil && len(sent) > modelmailbox.MaxRequestBytes {
+			stage = "request-too-large"
+			return result, ErrRejected
+		}
+		if err != nil || limits.Validate(sent) != nil {
 			return result, ErrRejected
 		}
 	}
@@ -152,6 +160,13 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	stage = "reservation"
 	call, err := d.DB.BeginReviewModelCall(ctx, c, request.PodUID, int(request.Sequence), sent)
 	if err != nil {
+		// A deterministic refusal (store.ModelRefusal) reserved nothing:
+		// reservation-request-too-large, reservation-model-policy or
+		// reservation-budget-exhausted. Any other error stays uncertain.
+		if reason := store.ModelRefusalReason(err); reason != "" {
+			stage = "reservation-" + reason
+			return result, ErrRejected
+		}
 		return result, ErrUncertain
 	}
 	stage = "authorization-dispatch"
@@ -185,7 +200,11 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			return result, ErrRejected
 		}
 		retry, e := reviewReaskPayload(sent)
-		if e != nil || len(retry) > modelmailbox.MaxRequestBytes || limits.Validate(retry) != nil {
+		if e == nil && len(retry) > modelmailbox.MaxRequestBytes {
+			stage = "request-too-large"
+			return result, ErrRejected
+		}
+		if e != nil || limits.Validate(retry) != nil {
 			return result, ErrRejected
 		}
 		stage = "reask-authorization"
