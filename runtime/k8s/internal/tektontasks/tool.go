@@ -23,8 +23,9 @@ type ToolCall struct {
 	Tool     string   `json:"tool"`
 	Target   string   `json:"target"`
 	Packages []string `json:"packages,omitempty"`
-	// Diff is the candidate change against the generation's base revision,
-	// a unified text diff of at most MaxCandidateBytes.
+	// Diff is the change of the generation's workspace against the tree it
+	// started from, a unified text diff of at most MaxCandidateBytes. That
+	// tree is the base revision except in a repair (Rebase).
 	Diff string `json:"diff"`
 }
 
@@ -170,18 +171,50 @@ func (r ToolResult) Text() string {
 // a tool call deletes it; owners are set within seconds of creation.
 const CandidateSweepAge = 10 * time.Minute
 
+// Rebase turns a call's diff, against the tree a repair generation started
+// from (its parent candidate), into the cumulative candidate diff against the
+// base revision. It returns ErrCandidate when the diff does not apply to that
+// tree or the cumulative diff exceeds the bound; any other error is a fault
+// of the controller's own inputs. Every error refuses the call.
+type Rebase func(diff string) (string, error)
+
+// ErrCandidate refuses a repair's tool call whose change does not apply to
+// the tree the generation started from, or whose cumulative change against
+// the base revision exceeds MaxCandidateBytes.
+var ErrCandidate = errors.New("candidate does not apply to the starting tree or exceeds the bound")
+
 // InvokeTool runs one generator tool call: it checks the call against the
 // manifest's tekton.tools and the budget, journals it, runs the catalog
 // pipeline on the base revision with the candidate diff applied, and returns
-// the bounded, strictly decoded summary.
+// the bounded, strictly decoded summary. The call's diff is the candidate.
 func InvokeTool(ctx context.Context, cluster Cluster, journal ToolJournal, budget *ToolBudget, m project.Manifest,
 	call ToolCall, revision, runtimeClass string, poll time.Duration) (ToolResult, error) {
+	return InvokeRebasedTool(ctx, cluster, journal, budget, m, call, nil, revision, runtimeClass, poll)
+}
+
+// InvokeRebasedTool is InvokeTool for a generation whose workspace did not
+// start from the base revision: for a pipeline that takes a candidate, rebase
+// turns the call's diff into the candidate, even an empty one, since the
+// starting tree already differs from the revision. A nil rebase is InvokeTool.
+// The journal records the digest of the call as the generator sent it; the
+// candidate is a function of that call and the generation's fixed trees.
+func InvokeRebasedTool(ctx context.Context, cluster Cluster, journal ToolJournal, budget *ToolBudget, m project.Manifest,
+	call ToolCall, rebase Rebase, revision, runtimeClass string, poll time.Duration) (ToolResult, error) {
 	request, err := FromTool(m, call.Tool, call.Target, call.Packages, revision)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	if call.Diff != "" {
-		request.Candidate = []byte(call.Diff)
+	diff := call.Diff
+	if rebase != nil && candidatePipelines[request.Pipeline] {
+		if diff, err = rebase(diff); err != nil {
+			if errors.Is(err, ErrCandidate) {
+				return ToolResult{}, ErrCandidate
+			}
+			return ToolResult{}, err
+		}
+	}
+	if diff != "" {
+		request.Candidate = []byte(diff)
 		request.CandidateConfigMap = NewCandidateName(request.Candidate)
 		if err := request.Validate(); err != nil {
 			return ToolResult{}, err

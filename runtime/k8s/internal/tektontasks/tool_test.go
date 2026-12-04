@@ -271,3 +271,56 @@ func TestNonMavenResultHasNoVerificationNote(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+// A rebase turns a repair's call diff into the candidate for a pipeline that
+// takes one, even an empty diff; the journal binds the call as sent. A
+// refused rebase costs no budget, journal entry or run, and a pipeline
+// without candidates keeps its rule that the call carries no change.
+func TestRebasedToolCallsRunTheRebasedCandidate(t *testing.T) {
+	call := ToolCall{Tool: "build_test", Target: "rest-villains", Diff: "--- a/A.java\n+++ b/A.java\n@@ -1 +1 @@\n-b\n+c\n"}
+	rebased := "--- a/A.java\n+++ b/A.java\n@@ -1 +1 @@\n-a\n+c\n"
+	var seen []string
+	rebase := func(diff string) (string, error) { seen = append(seen, diff); return rebased, nil }
+	cluster := &fakeCluster{reads: []map[string]any{summaryStatus(failingSummary, rebased)}}
+	journal := &memJournal{}
+	if _, err := InvokeRebasedTool(context.Background(), cluster, journal, &ToolBudget{MaxCalls: 3, MaxSeconds: 600}, manifest(), call, rebase, sha, "", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	data := cluster.configMaps[0]["data"].(map[string]any)
+	if data["candidate.diff"] != rebased || len(seen) != 1 || seen[0] != call.Diff || journal.begun[0] != call.Digest() {
+		t.Fatal("rebased candidate", data["candidate.diff"], seen, journal.begun)
+	}
+	empty := &fakeCluster{reads: []map[string]any{summaryStatus(failingSummary, rebased)}}
+	if _, err := InvokeRebasedTool(context.Background(), empty, &memJournal{}, &ToolBudget{MaxCalls: 1, MaxSeconds: 600}, manifest(), ToolCall{Tool: "build_test", Target: "rest-villains"}, rebase, sha, "", time.Millisecond); err != nil ||
+		len(empty.configMaps) != 1 || seen[1] != "" {
+		t.Fatal("an empty repair diff did not run the starting tree", err, empty.configMaps)
+	}
+	budget := &ToolBudget{MaxCalls: 1, MaxSeconds: 600}
+	refused := &fakeCluster{}
+	refusedJournal := &memJournal{}
+	fault := errors.New("prepared tree unusable")
+	for name, tc := range map[string]struct {
+		rebase Rebase
+		want   error
+	}{
+		"does not apply":   {func(string) (string, error) { return "", ErrCandidate }, ErrCandidate},
+		"controller fault": {func(string) (string, error) { return "", fault }, fault},
+		"oversized": {func(string) (string, error) {
+			return strings.Repeat("x", MaxCandidateBytes+1), nil
+		}, ErrRequest},
+		"binary": {func(string) (string, error) { return "diff --git a/b b/b\nGIT binary patch\n", nil }, ErrRequest},
+	} {
+		_, err := InvokeRebasedTool(context.Background(), refused, refusedJournal, budget, manifest(), call, tc.rebase, sha, "", time.Millisecond)
+		if !errors.Is(err, tc.want) || (tc.want != ErrRequest && errors.Is(err, ErrRequest)) {
+			t.Fatal(name, err)
+		}
+	}
+	if refused.created != nil || len(refused.configMaps) != 0 || len(refusedJournal.begun) != 0 || budget.used != 0 {
+		t.Fatal("a refused rebase reached the cluster, the journal or the budget")
+	}
+	npm := ToolCall{Tool: "npm_lock_update", Target: "ui-super-heroes/src/main/webui", Packages: []string{"vite"}}
+	if _, err := InvokeRebasedTool(context.Background(), &fakeCluster{}, &memJournal{}, &ToolBudget{MaxCalls: 1, MaxSeconds: 0}, manifest(), npm,
+		func(string) (string, error) { t.Fatal("rebased a pipeline without candidates"); return "", nil }, sha, "", time.Millisecond); !errors.Is(err, ErrToolBudget) {
+		t.Fatal("npm call", err)
+	}
+}
