@@ -178,11 +178,18 @@ func (db *DB) CheckReviewClaim(ctx context.Context, c ReviewClaim) error {
 	defer cancel()
 	return db.WithTx(ctx, func(tx *sql.Tx) error { return lockReview(ctx, tx, c) })
 }
+
+// ReviewBudgetExhausted is the stop reason of a review that reached its step
+// budget without a verdict (modelbroker.ReviewBudgetExhausted). Like
+// uncertain it is a safe stop without a verdict, never a refusal of the work.
+// Migration 0057 admits it; an older schema refuses it.
+const ReviewBudgetExhausted = "review-budget-exhausted"
+
 func (db *DB) StopReview(ctx context.Context, c ReviewClaim, reason string) error {
 	c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if AssertComponent(ctx, db.Pool, "verifier") != nil || (reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != "request-changes") {
+	if AssertComponent(ctx, db.Pool, "verifier") != nil || (reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != "request-changes" && reason != ReviewBudgetExhausted) {
 		return ErrExecution
 	}
 	// A lost claim commit may leave Until unknown; the fresh token still scopes

@@ -20,7 +20,7 @@ import (
 
 // The last turn the signed review profile permits is sent to the provider
 // with tool_choice "none" and the broker's fixed note, and a tool proposal
-// there is refused; earlier turns are sent byte for byte. The journal records what was sent, the mailbox reply still
+// there is refused as review-budget-exhausted; earlier turns are sent byte for byte. The journal records what was sent, the mailbox reply still
 // binds the worker's own request, and a turn beyond the budget is named
 // request-turn-budget, apart from binding failures.
 func TestReviewFinalTurnRefusesToolsAndNamesTheBudget(t *testing.T) {
@@ -123,11 +123,16 @@ func TestReviewFinalTurnRefusesToolsAndNamesTheBudget(t *testing.T) {
 			}
 			if scenario == "final-tools" {
 				// A tool proposal on the last turn is refused by the response
-				// policy and never reaches the worker.
-				if err == nil || result.FailureStage != "response-policy" || result.HandoffConfirmed || len(replies) != 1 {
+				// policy and never reaches the worker: the review ended at its
+				// step budget without a verdict (review-budget-exhausted).
+				if err == nil || result.FailureStage != modelbroker.ReviewBudgetExhausted || result.HandoffConfirmed || len(replies) != 1 {
 					t.Fatal("final-turn tool proposal not refused", result, err)
 				}
 				stopped()
+				var reason string
+				if f.Admin.Pool.QueryRow(`SELECT reason FROM review_runs WHERE id=$1`, run.ID).Scan(&reason) != nil || reason != store.ReviewBudgetExhausted {
+					t.Fatal("stop reason", reason)
+				}
 				return
 			}
 			if err != nil || !result.HandoffConfirmed {

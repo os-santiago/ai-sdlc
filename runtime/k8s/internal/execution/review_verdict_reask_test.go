@@ -25,6 +25,7 @@ import (
 type reaskAnswer struct {
 	content, tool, model, finish string
 	toolText                     string // text alongside a tool call
+	calls                        int    // tool calls in a tool answer (default 1)
 }
 
 type reaskHarness struct {
@@ -79,7 +80,11 @@ func newReaskHarness(t *testing.T, reask bool, steps int, answers []reaskAnswer,
 			if a.toolText != "" {
 				message["content"] = a.toolText
 			}
-			message["tool_calls"] = []any{map[string]any{"id": fmt.Sprintf("call-%d", n), "type": "function", "function": map[string]string{"name": a.tool, "arguments": `{"path":"src/a.js"}`}}}
+			var calls []any
+			for i := 0; i < max(1, a.calls); i++ {
+				calls = append(calls, map[string]any{"id": fmt.Sprintf("call-%d-%d", n, i), "type": "function", "function": map[string]string{"name": a.tool, "arguments": fmt.Sprintf(`{"path":"src/a%d.js"}`, i)}})
+			}
+			message["tool_calls"] = calls
 			finish = "tool_calls"
 		}
 		if a.finish != "" {
@@ -348,8 +353,8 @@ func TestReserveReviewReaskGuards(t *testing.T) {
 	admin(`INSERT INTO review_model_calls(run_id,sequence,token,pod_uid,request_digest,input_bytes,state,response_digest,output_bytes,observation,handed_off_at)
  SELECT $1,s,gen_random_uuid(),$2::uuid,repeat('a',64),131072,'handed-off',repeat('b',64),1,'{}'::bytea,clock_timestamp() FROM generate_series(3,8) s`, h.run.ID, h.pod)
 	admin(`UPDATE review_runs SET reserved_input_bytes=1048576 WHERE id=$1`, h.run.ID)
-	if h.db.ReserveReviewReask(ctx, call, retry) == nil {
-		t.Fatal("reserved beyond the review input budget")
+	if err = h.db.ReserveReviewReask(ctx, call, retry); store.ModelRefusalReason(err) != store.RefusalBudgetExhausted {
+		t.Fatal("reserved beyond the review input budget, or not refused as budget-exhausted", err)
 	}
 	admin(`DELETE FROM review_model_calls WHERE run_id=$1 AND sequence>2`, h.run.ID)
 	admin(`UPDATE review_model_calls SET input_bytes=CASE sequence WHEN 1 THEN $2::int ELSE $3::int END WHERE run_id=$1`, h.run.ID, sizes[0], sizes[1])

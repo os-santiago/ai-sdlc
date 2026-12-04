@@ -56,12 +56,32 @@ func TestPromptAsksForTargetedEditsWithinTheAnswerBound(t *testing.T) {
 
 func TestReviewPromptStatesTheTurnBudget(t *testing.T) {
 	p := strings.Join(strings.Fields(BuildReviewPrompt(Assignment{Repository: "owner/repo", IssueNumbers: []int{1}}, "policy", 8)), " ")
-	for _, rule := range []string{"at most 8 model turns in total, including the final answer", "Request several reads in one turn (up to 4)", "give the final answer before the budget ends", "Your last turn allows no tool calls, so it must be the final answer."} {
+	for _, rule := range []string{
+		"at most 8 read steps in total: each read_file, list_dir, search_text or code_query call is one step",
+		"at most 8 model turns, including the final answer",
+		"A turn that requests more reads than remain is not run",
+		"Read first the changed files listed under \"Verified candidate file paths\"",
+		"Request several reads in one turn (up to 4, never more than remain)",
+		"keep at least one turn for the final answer",
+		"From read step 6 on (3 steps or fewer left)",
+		"Your last turn allows no tool calls, so it must be the final answer.",
+	} {
 		if !strings.Contains(p, rule) {
 			t.Fatal("turn budget guidance missing", rule)
 		}
 	}
-	if strings.Index(p, "at most 8 model turns") > strings.Index(p, "<untrusted-review-data>") {
+	if strings.Index(p, "at most 8 read steps") > strings.Index(p, "<untrusted-review-data>") {
 		t.Fatal("budget guidance must precede untrusted data")
+	}
+	// The notice depends only on the limit, and a limit at or below the low
+	// mark has no countdown step.
+	if BuildReviewPrompt(Assignment{Repository: "owner/repo", IssueNumbers: []int{1}}, "policy", 8) != BuildReviewPrompt(Assignment{Repository: "owner/repo", IssueNumbers: []int{1}}, "policy", 8) {
+		t.Fatal("review budget guidance is not deterministic")
+	}
+	if g := reviewBudgetGuidance(3); strings.Contains(g, "From read step") || !strings.Contains(g, "at most 3 read steps") {
+		t.Fatal("small budget guidance", g)
+	}
+	if g := strings.Join(strings.Fields(reviewBudgetGuidance(12)), " "); !strings.Contains(g, "From read step 10 on (3 steps or fewer left)") {
+		t.Fatal("countdown step", g)
 	}
 }

@@ -75,7 +75,17 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			if d.DB != nil {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				defer cancel()
-				_ = d.DB.StopReview(cleanup, c, "uncertain")
+				// A review that ended at its step budget without a verdict
+				// stops with its own enumerated reason. A schema without
+				// that reason (before migration 0057) refuses it, and the
+				// review then stops as uncertain, as before.
+				reason := "uncertain"
+				if stage == ReviewBudgetExhausted {
+					reason = store.ReviewBudgetExhausted
+				}
+				if d.DB.StopReview(cleanup, c, reason) != nil && reason != "uncertain" {
+					_ = d.DB.StopReview(cleanup, c, "uncertain")
+				}
 			}
 		}
 	}()
@@ -125,7 +135,10 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	}
 	// Previous final verdicts end the conversation; source cannot solicit another
 	// response after seeing an unfavorable answer. DB checks contiguous handoffs.
-	reasked := false
+	// used counts the read tool calls handed to the worker so far. SCC's
+	// --max-steps (the profile's maxSteps) bounds tool dispatches, not model
+	// turns (docs/operations/review-model-guard.md, Step budget).
+	reasked, used := false, 0
 	if request.Sequence > 1 {
 		previous, e := d.DB.ReadReviewModelEvidence(ctx, c)
 		if e != nil || len(previous) != int(request.Sequence)-1 {
@@ -137,8 +150,15 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 				return result, ErrRejected
 			}
 			reasked = reasked || o.Reask != nil
+			used += reviewToolCalls(o)
 		}
 	}
+	// The broker never hands the worker more reads than its tool budget
+	// holds, so a larger count is a journal the broker did not write.
+	if used > profile.MaxSteps {
+		return result, ErrRejected
+	}
+	toolFinal := used == profile.MaxSteps
 	stage = "authorization-reservation"
 	until, err := d.authorizeReview(ctx, run, c)
 	if err != nil {
@@ -183,38 +203,114 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		return result, ErrUncertain
 	}
 	stage = "response-policy"
-	final := finalReviewTurn(request.Sequence, profile.MaxSteps)
-	observation, formatOnly, err := observeReviewResponse(response, profile.Model)
+	// The last turn is the signed profile's last model turn, or SCC's own
+	// verdict turn once the worker has dispatched exactly its tool budget
+	// (toolFinal): SCC then sends one request without tools and ends with
+	// exit 22 unless the answer is a verdict it accepts.
+	final := finalReviewTurn(request.Sequence, profile.MaxSteps) || toolFinal
+	observe := func(raw []byte) (ReviewObservation, bool, error) {
+		o, formatOnly, err := observeReviewResponse(raw, profile.Model)
+		// SCC's verdict turn also refuses any code fence, so a fenced
+		// verdict there is a format refusal here, which the re-ask covers.
+		if err == nil && toolFinal && o.Verdict != "" && answerHasFence(raw) {
+			return ReviewObservation{}, true, ErrRejected
+		}
+		return o, formatOnly, err
+	}
+	observation, formatOnly, err := observe(response)
 	// The last permitted turn must be the verdict: a tool proposal there could
 	// only lead to a refused request, so it is refused now.
 	refused := func(o ReviewObservation, err error) bool {
 		return err != nil || (request.Sequence == 1 && o.Verdict != "") || (final && o.Verdict == "")
 	}
-	if refused(observation, err) {
+	// overflowing is a well-formed read request that the worker's remaining
+	// tool budget cannot hold: SCC refuses the whole batch before running any
+	// of it and ends with exit 22, so it would never reach a verdict.
+	overflowing := func(o ReviewObservation, err error) bool {
+		return err == nil && o.Verdict == "" && !final && used+reviewToolCalls(o) > profile.MaxSteps
+	}
+	// resend dispatches the one bounded extra request a review may make for
+	// a worker turn (a format re-ask or a forced verdict): after a fresh
+	// authority check, with its bytes reserved in the review's 1 MiB input
+	// budget, inside the same claim, expiry and profile deadline. A forced
+	// verdict the budget cannot hold stops as review-budget-exhausted.
+	resend := func(retry []byte, forced bool) ([]byte, error) {
+		if len(retry) > modelmailbox.MaxRequestBytes {
+			stage = "request-too-large"
+			if forced {
+				stage = ReviewBudgetExhausted
+			}
+			return nil, ErrRejected
+		}
+		if limits.Validate(retry) != nil {
+			return nil, ErrRejected
+		}
+		stage = "reask-authorization"
+		until, err := d.authorizeReview(ctx, run, c)
+		if err != nil {
+			return nil, ErrUncertain
+		}
+		stage = "reask-reservation"
+		if err = d.DB.ReserveReviewReask(ctx, call, retry); err != nil {
+			if forced && store.ModelRefusalReason(err) == store.RefusalBudgetExhausted {
+				stage = ReviewBudgetExhausted
+				return nil, ErrRejected
+			}
+			return nil, ErrUncertain
+		}
+		retryCtx, cancelRetry := context.WithDeadline(ctx, until)
+		defer cancelRetry()
+		stage = "reask-provider"
+		answer, err := d.Provider.observedInvoke(retryCtx, "reviewer", retry, 32768)
+		if err != nil {
+			return nil, ErrUncertain
+		}
+		stage = "response-policy"
+		return answer, nil
+	}
+	switch {
+	case overflowing(observation, err):
+		// One forced verdict turn, only when the signed profile permits a
+		// re-ask, no earlier turn of this review used it, and the reviewer
+		// has read at least once. The read request never reaches the worker;
+		// the forced request is the sent one with tool_choice "none" and a
+		// fixed note. Its answer must be a verdict, and may approve: the
+		// discarded answer held no verdict for the forced turn to overturn.
+		if !profile.VerdictReask || reasked || request.Sequence == 1 {
+			stage = ReviewBudgetExhausted
+			return result, ErrRejected
+		}
+		retry, e := forcedVerdictPayload(sent)
+		if e != nil {
+			return result, ErrRejected
+		}
+		first := authority.Digest(response)
+		if response, err = resend(retry, true); err != nil {
+			return result, err
+		}
+		observation, _, err = observe(response)
+		if err != nil || observation.Verdict == "" {
+			stage = ReviewBudgetExhausted
+			return result, ErrRejected
+		}
+		observation.Reask = &reviewresult.Reask{RequestSHA256: authority.Digest(retry), FirstResponseSHA256: first}
+	case refused(observation, err):
 		// One bounded re-ask, only when the signed profile permits it, no
 		// earlier turn of this review was re-asked, and the answer broke only
 		// the answer format: text that is not a valid verdict, or a well-formed
 		// tool proposal on the last turn. The refused answer never reaches the
-		// worker; the re-ask is the same request plus a fixed note.
-		if !profile.VerdictReask || reasked || !(formatOnly || (err == nil && final && observation.Verdict == "")) {
+		// worker; the re-ask is the same request plus a fixed note. A last
+		// turn that ends without a verdict stops as review-budget-exhausted.
+		atLimit := err == nil && final && observation.Verdict == ""
+		if !profile.VerdictReask || reasked || !(formatOnly || atLimit) {
+			if atLimit {
+				stage = ReviewBudgetExhausted
+			}
 			return result, ErrRejected
 		}
 		retry, e := reviewReaskPayload(sent)
-		if e == nil && len(retry) > modelmailbox.MaxRequestBytes {
-			stage = "request-too-large"
+		if e != nil {
 			return result, ErrRejected
-		}
-		if e != nil || limits.Validate(retry) != nil {
-			return result, ErrRejected
-		}
-		stage = "reask-authorization"
-		until, err = d.authorizeReview(ctx, run, c)
-		if err != nil {
-			return result, ErrUncertain
-		}
-		stage = "reask-reservation"
-		if err = d.DB.ReserveReviewReask(ctx, call, retry); err != nil {
-			return result, ErrUncertain
 		}
 		first := authority.Digest(response)
 		// A re-ask may repair the format, never turn a refused answer into
@@ -222,16 +318,17 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		// Only a refused text answer can have been an approval: a tool
 		// proposal never qualifies, whatever text accompanies it.
 		mayApprove := formatOnly && firstAnswerApproves(response)
-		retryCtx, cancelRetry := context.WithDeadline(ctx, until)
-		stage = "reask-provider"
-		response, err = d.Provider.observedInvoke(retryCtx, "reviewer", retry, 32768)
-		cancelRetry()
-		if err != nil {
-			return result, ErrUncertain
+		if response, err = resend(retry, false); err != nil {
+			return result, err
 		}
-		stage = "response-policy"
-		observation, _, err = observeReviewResponse(response, profile.Model)
-		if refused(observation, err) || (!mayApprove && observation.Verdict == "approve") {
+		observation, _, err = observe(response)
+		if refused(observation, err) || overflowing(observation, err) {
+			if atLimit || (err == nil && observation.Verdict == "") {
+				stage = ReviewBudgetExhausted
+			}
+			return result, ErrRejected
+		}
+		if !mayApprove && observation.Verdict == "approve" {
 			return result, ErrRejected
 		}
 		observation.Reask = &reviewresult.Reask{RequestSHA256: authority.Digest(retry), FirstResponseSHA256: first}
@@ -287,6 +384,44 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	}
 	result.HandoffConfirmed = true
 	return result, nil
+}
+
+// ReviewBudgetExhausted is the failure stage, and the review's stop reason
+// (store.ReviewBudgetExhausted), of a review that reached its step budget
+// without a verdict: a read request beyond the worker's remaining tool budget
+// that no forced verdict turn could answer, or a last turn without a verdict.
+const ReviewBudgetExhausted = "review-budget-exhausted"
+
+// ReviewForcedVerdictNote is the broker's fixed instruction for the one forced
+// verdict turn of a reviewer whose read request exceeds its remaining tool
+// budget. It carries no source, model or repository content, and restates the
+// rules the verdict parser applies.
+const ReviewForcedVerdictNote = "Your read budget is spent: the reads you just requested cannot run, and no tools remain. Return your verdict now from what you have read. If that is not enough to approve, request changes. Write the final answer as plain text: no code fences, no line that starts with \"<\", and the word \"verdict\" followed by a colon only once, in the last line, which is exactly VERDICT: approve or VERDICT: request_changes."
+
+// reviewToolCalls is the number of read tool calls an observation records.
+func reviewToolCalls(o ReviewObservation) int {
+	n := 0
+	for _, count := range o.Tools {
+		n += count
+	}
+	return n
+}
+
+// answerHasFence reports whether a text answer holds a code fence marker
+// (``` or ~~~), which SCC refuses on its verdict turn.
+func answerHasFence(raw []byte) bool {
+	var answer struct {
+		Choices []struct {
+			Message struct {
+				Content *string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(raw, &answer) != nil || len(answer.Choices) != 1 || answer.Choices[0].Message.Content == nil {
+		return false
+	}
+	text := *answer.Choices[0].Message.Content
+	return strings.Contains(text, "```") || strings.Contains(text, "~~~")
 }
 
 // ReviewFinalTurnNote is the broker's fixed instruction on the last permitted
@@ -720,6 +855,17 @@ func finalReviewTurn(sequence uint64, maxSteps int) bool {
 // request without tools carries no tool_choice. Every other field and
 // message keeps its JSON value; nothing is added beyond the note.
 func finalReviewTurnPayload(raw []byte) ([]byte, error) {
+	return noToolTurnPayload(raw, ReviewFinalTurnNote)
+}
+
+// forcedVerdictPayload is the forced verdict request: the request already
+// sent for the turn, as a last turn (finalReviewTurnPayload) with
+// ReviewForcedVerdictNote instead of ReviewFinalTurnNote.
+func forcedVerdictPayload(sent []byte) ([]byte, error) {
+	return noToolTurnPayload(sent, ReviewForcedVerdictNote)
+}
+
+func noToolTurnPayload(raw []byte, text string) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if authority.DecodeStrict(raw, &fields) != nil || fields == nil {
 		return nil, ErrRejected
@@ -735,7 +881,7 @@ func finalReviewTurnPayload(raw []byte) ([]byte, error) {
 	note, err := encodeVerbatim(struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
-	}{"user", ReviewFinalTurnNote})
+	}{"user", text})
 	if err != nil {
 		return nil, ErrRejected
 	}
