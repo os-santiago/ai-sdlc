@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
@@ -220,13 +221,48 @@ func generatorTools(ctx context.Context, prepared Prepared, load LifecycleLoader
 		return nil, err
 	}
 	budget := &tektontasks.ToolBudget{MaxCalls: p.Tools.Calls, MaxSeconds: p.MaxSeconds}
+	var rebase tektontasks.Rebase
+	if a.Repair != nil || a.ExternalReview != nil {
+		rebase = repairToolRebase(prepared, a.TreeSHA256)
+	}
 	dispatch := &toolDispatch{session: session, authorize: authorize, run: func(ctx context.Context, call tektontasks.ToolCall) (tektontasks.ToolResult, error) {
 		if err := authorizeToolCall(a.Tools, call); err != nil {
 			return tektontasks.ToolResult{}, err
 		}
-		return tektontasks.InvokeTool(ctx, c, journal, budget, m, call, a.SourceSHA, CIRuntimeClass, toolPoll)
+		return tektontasks.InvokeRebasedTool(ctx, c, journal, budget, m, call, rebase, a.SourceSHA, CIRuntimeClass, toolPoll)
 	}}
 	return dispatch.poll, nil
+}
+
+// repairToolRebase is the tool rebase of a repair or external review
+// generation (#988). Its workspace started from the parent candidate's tree,
+// so the generator's diff is against that tree, while the catalog applies the
+// candidate to the base revision. Like candidate capture, the tool sends the
+// cumulative change against the original source: the diff is applied
+// strictly to the starting tree (which must be the assignment's tree), and
+// the result is rendered as one patch from the original source, within the
+// catalog's candidate bound. The trees are the prepared, controller-held
+// ones; nothing is read from the workspace, so the candidate is a pure
+// function of the call. Any failure refuses the call.
+func repairToolRebase(prepared Prepared, startTree string) tektontasks.Rebase {
+	return func(diff string) (string, error) {
+		original, err := workspacebundle.Decode(prepared.originalSource)
+		if err != nil {
+			return "", ErrAuthority
+		}
+		start, err := workspacebundle.Decode(prepared.source)
+		if err != nil {
+			return "", ErrAuthority
+		}
+		if tree, err := start.TreeDigest(); err != nil || tree != startTree {
+			return "", ErrAuthority
+		}
+		current, err := candidate.ApplyGitDiff(start, diff)
+		if err != nil {
+			return "", err
+		}
+		return candidate.Patch(original, current, tektontasks.MaxCandidateBytes)
+	}
 }
 
 // storeToolJournal implements tektontasks.ToolJournal over the store's

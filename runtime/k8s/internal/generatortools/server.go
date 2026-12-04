@@ -94,7 +94,9 @@ func (t Tool) description() string {
 // Relay sends one tool call to the mailbox and returns its status and body.
 type Relay func(ctx context.Context, call []byte) (status int, body []byte, err error)
 
-// Candidate returns the generator's change against the base revision.
+// Candidate returns the generator's change against the tree it started
+// from: the base revision, or a repair's parent candidate (the controller
+// rebases a repair's change onto the base revision).
 type Candidate func(ctx context.Context) (string, error)
 
 type rpcRequest struct {

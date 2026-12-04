@@ -290,6 +290,20 @@ execution controller (worker) ──pods/exec read-tool──┘
   branch moves the branch, not the ref, so committed changes stay in the
   candidate (the ref is not a security boundary: the result is advisory and
   the exported candidate is verified independently).
+- **Repair candidates.** A verification, review or external review repair
+  starts from the parent candidate's tree, so its baseline commit is that
+  tree and the tools server's diff is against it, while `apply-candidate`
+  applies to the base revision. The controller therefore rebases the call,
+  as candidate capture does: it applies the diff strictly (exact hunks, one
+  section per path, regular files only) to the prepared starting tree, which
+  must be the assignment's tree, and sends one patch from the original source
+  to the result, within the same 768 KiB bound. An empty diff then tests the
+  parent candidate's tree, and a diff that does not apply to the starting
+  tree is refused (403) before any journal entry or run. The journal keeps
+  the digest of the call as the generator sent it; the candidate is a pure
+  function of that call and the two prepared trees. First attempts send the
+  generator's diff unchanged, and `npm-lock-update` takes no candidate in
+  either case (#988).
 - **Mailbox route.** `POST /v1/ai-sdlc/tools` exists only when the mailbox is
   started with `--tool-calls` and `--tool-wait-seconds` (from the profile).
   It accepts one call at a time, at most the budgeted number, a body of at
