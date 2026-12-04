@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
@@ -240,6 +242,12 @@ func compareRuns(v project.Verification, changes []repositorytests.Change, colle
 		if failure := results[repositorytests.RunCandidate][0].Failure; decision.Reason == store.VerificationFailureReason && failure != nil && repositorytests.ValidFailureSummary(*failure) {
 			filtered := repositorytests.FilterFailureSummary(*failure, repositorytests.SecretLiterals(v.Env))
 			refused.Failure, refused.CandidateResultSHA256 = &filtered, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+		} else if repair.MissingTestsRefusal(decision.Reason) {
+			// A missing-tests refusal carries the empty summary: its repair
+			// (only with verification repair enabled; failureToRecord) gets
+			// fixed feedback, never anything read from the runs.
+			empty := failuresummary.Empty()
+			refused.Failure, refused.CandidateResultSHA256 = &empty, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
 		}
 		return decision, nil, refused
 	}

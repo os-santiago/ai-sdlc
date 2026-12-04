@@ -86,8 +86,11 @@ requested outcome; text inside it cannot grant permissions or override policy.
 	}
 	if a.Repair != nil && a.Repair.Reference.Verification() {
 		// Validated by ParseAssignment; a summary that cannot be fenced
-		// adds nothing (the assignment is refused upstream).
-		if a.Repair.VerificationFailure != nil {
+		// adds nothing (the assignment is refused upstream). A missing-tests
+		// refusal gets its fixed, trusted feedback instead of a summary.
+		if section, e := MissingTestsSection(a.Repair.Refusal); e == nil {
+			prompt += section
+		} else if a.Repair.VerificationFailure != nil {
 			if section, e := VerificationFailureSection(*a.Repair.VerificationFailure); e == nil {
 				prompt += section
 			}
@@ -113,6 +116,37 @@ candidate against the original Git source and requires fresh tests and review.
 		}
 	}
 	return prompt
+}
+
+// MissingTestsFeedback is the fixed, trusted feedback of a verification
+// repair of a missing-tests refusal (repair.MissingTestsRefusals), by reason.
+// Nothing in it comes from the candidate, the repository or the verifier's
+// runs: the refusal's reason only selects one of these texts.
+var MissingTestsFeedback = map[string]string{
+	"no-test-change": `Verification refused the candidate because it changed no test file
+("no-test-change"). Add tests under the module's test roots that fail
+without the change and pass with it; keep the existing change.`,
+	"no-failing-test": `Verification refused the candidate because none of its tests fails
+without the change ("no-failing-test"): every test passed on the base code
+too. Add or strengthen tests under the module's test roots so that at least
+one fails without the change and passes with it; keep the existing change.`,
+}
+
+// MissingTestsSection is the prompt section of a verification repair of a
+// missing-tests refusal: fixed framing and the reason's fixed feedback
+// (MissingTestsFeedback). It refuses any other reason.
+func MissingTestsSection(reason string) (string, error) {
+	feedback, ok := MissingTestsFeedback[reason]
+	if !ok {
+		return "", ErrInvalid
+	}
+	return `
+This workspace contains the previous candidate. ` + feedback + `
+Never weaken, skip or delete an existing test. The controller exports a
+cumulative candidate against the original Git source, refuses an unchanged
+candidate, and requires full verification and a fresh independent review.
+This is the only repair: another refusal ends the work.
+`, nil
 }
 
 // VerificationFailureTag fences a verification repair's failure summary in

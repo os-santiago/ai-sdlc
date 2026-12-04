@@ -77,7 +77,11 @@ Only a `candidate-failed` refusal records a summary. Decide reaches that
 reason only when every candidate repetition agreed on the exit code and the
 test statuses (otherwise it is `uncertain`); the summary itself is taken from
 the first candidate repetition. Other refusal reasons (`regression`,
-`no-failing-test`, `candidate-analysis` and so on) record none.
+`candidate-analysis` and so on) record none. With
+[verification repair](verification-repair.md#missing-tests-refusals) enabled,
+a `no-test-change` or `no-failing-test` refusal records a record with the
+canonical empty summary, so its repair can be derived; it holds nothing read
+from the runs.
 
 ## Trust boundary
 
@@ -257,9 +261,10 @@ Still open from #837:
 1. **Test failure text.** Compiler messages are kept (#969); test failure
    messages and assertion lines are not (#837 option (b)). Adding the first
    assertion line (option (a)) would need its own trust review.
-2. **Other refusal reasons.** Only `candidate-failed` records a summary and
-   can be repaired; `no-failing-test`, `regression` and `candidate-analysis`
-   would each need their own safe summary.
+2. **Other refusal reasons.** Only `candidate-failed` records a summary;
+   `no-test-change` and `no-failing-test` are repairable with fixed feedback
+   and an empty summary (#975); `regression` and `candidate-analysis` would
+   each need their own safe summary.
 3. **Composition fixture.** A kind/SCC composition run (like
    `tools/verify_review_repair_composition.py`) of refusal, repair,
    verification and review.

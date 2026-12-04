@@ -191,3 +191,14 @@ func Valid(s Summary) bool {
 // Position is a location without its message: two errors at one position
 // are one entry.
 func Position(l Location) Location { return Location{Path: l.Path, Line: l.Line, Column: l.Column} }
+
+// Empty is the summary of a refusal that carries no detail: no failing test,
+// no compiler error, no missing dependency and nothing dropped. A
+// missing-tests refusal (docs/operations/verification-repair.md) records it,
+// so its repair's feedback holds nothing derived from the candidate.
+func Empty() Summary { return Summary{FailingTests: []string{}, CompilerErrors: []Location{}} }
+
+// IsEmpty reports whether s is exactly Empty.
+func IsEmpty(s Summary) bool {
+	return s.FailingTests != nil && s.CompilerErrors != nil && len(s.FailingTests) == 0 && len(s.CompilerErrors) == 0 && !s.MissingDependencies && !s.Truncated
+}

@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -34,7 +34,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-13].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-14].Filename}) {
 		t.Fatal("tool journal migration misclassified")
 	}
 	// 0043 and 0044 add tables too, and 0046 extends the same journal:
@@ -42,23 +42,23 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") ||
 		slices.Contains(RelaxationMigrations, "0044_external_review_repair.sql") || slices.Contains(ToolJournalMigrations, "0044_external_review_repair.sql") ||
 		slices.Contains(RelaxationMigrations, "0046_external_review_declaration.sql") || slices.Contains(AdmissionFeedbackMigrations, "0046_external_review_declaration.sql") ||
-		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-12].Filename, catalog[len(catalog)-11].Filename, catalog[len(catalog)-9].Filename}) {
+		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-13].Filename, catalog[len(catalog)-12].Filename, catalog[len(catalog)-10].Filename}) {
 		t.Fatal("external review migration misclassified")
 	}
 	// 0045 adds a table too: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0045_admission_feedback.sql") || slices.Contains(ToolJournalMigrations, "0045_admission_feedback.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0045_admission_feedback.sql") ||
-		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-10].Filename}) {
+		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-11].Filename}) {
 		t.Fatal("admission feedback migration misclassified")
 	}
 	// 0047 only adds the flow console's SELECT policies: a relaxation.
-	if !slices.Contains(RelaxationMigrations, "0047_flow_console_work_reader.sql") || catalog[len(catalog)-8].Filename != "0047_flow_console_work_reader.sql" {
+	if !slices.Contains(RelaxationMigrations, "0047_flow_console_work_reader.sql") || catalog[len(catalog)-9].Filename != "0047_flow_console_work_reader.sql" {
 		t.Fatal("flow console work reader migration misclassified")
 	}
 	// 0048 adds a table: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0048_verification_failure.sql") || slices.Contains(ToolJournalMigrations, "0048_verification_failure.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0048_verification_failure.sql") || slices.Contains(AdmissionFeedbackMigrations, "0048_verification_failure.sql") ||
-		!slices.Equal(VerificationFailureMigrations, []string{catalog[len(catalog)-7].Filename}) {
+		!slices.Equal(VerificationFailureMigrations, []string{catalog[len(catalog)-8].Filename}) {
 		t.Fatal("verification failure migration misclassified")
 	}
 	// 0049 adds tables and alters repair lineage: admitted only by its own
@@ -66,14 +66,14 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0049_verification_repair.sql") || slices.Contains(ToolJournalMigrations, "0049_verification_repair.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0049_verification_repair.sql") || slices.Contains(AdmissionFeedbackMigrations, "0049_verification_repair.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0049_verification_repair.sql") ||
-		!slices.Equal(VerificationRepairMigrations, []string{catalog[len(catalog)-6].Filename}) {
+		!slices.Equal(VerificationRepairMigrations, []string{catalog[len(catalog)-7].Filename, catalog[len(catalog)-1].Filename}) {
 		t.Fatal("verification repair migration misclassified")
 	}
 	// 0050 adds a table: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0050_verification_stops.sql") || slices.Contains(ToolJournalMigrations, "0050_verification_stops.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0050_verification_stops.sql") || slices.Contains(AdmissionFeedbackMigrations, "0050_verification_stops.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0050_verification_stops.sql") || slices.Contains(VerificationRepairMigrations, "0050_verification_stops.sql") ||
-		!slices.Equal(VerificationStopMigrations, []string{catalog[len(catalog)-5].Filename, catalog[len(catalog)-4].Filename}) {
+		!slices.Equal(VerificationStopMigrations, []string{catalog[len(catalog)-6].Filename, catalog[len(catalog)-5].Filename}) {
 		t.Fatal("verification stop migration misclassified")
 	}
 	// 0051 only narrows the stop record's writer policy: admitted by the
@@ -81,7 +81,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0051_verification_stop_writer.sql") || slices.Contains(ToolJournalMigrations, "0051_verification_stop_writer.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0051_verification_stop_writer.sql") || slices.Contains(AdmissionFeedbackMigrations, "0051_verification_stop_writer.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0051_verification_stop_writer.sql") || slices.Contains(VerificationRepairMigrations, "0051_verification_stop_writer.sql") ||
-		catalog[len(catalog)-4].Filename != "0051_verification_stop_writer.sql" {
+		catalog[len(catalog)-5].Filename != "0051_verification_stop_writer.sql" {
 		t.Fatal("verification stop writer migration misclassified")
 	}
 	// 0052 adds the delivery journal: admitted only by its own reviewed list.
@@ -91,7 +91,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery journal migration misclassified")
 		}
 	}
-	if !slices.Equal(DeliveryJournalMigrations, []string{catalog[len(catalog)-3].Filename}) || catalog[len(catalog)-3].Filename != "0052_delivery_journal.sql" {
+	if !slices.Equal(DeliveryJournalMigrations, []string{catalog[len(catalog)-4].Filename}) || catalog[len(catalog)-4].Filename != "0052_delivery_journal.sql" {
 		t.Fatal("delivery journal migration misclassified")
 	}
 	// 0053 only widens the model allocation, call and repair allowance checks
@@ -108,7 +108,18 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("relaxation migration misclassified", name)
 		}
 	}
-	if catalog[len(catalog)-2].Filename != "0053_model_call_cap_48.sql" || catalog[len(catalog)-1].Filename != "0054_merge_required_check_failed.sql" {
+	if catalog[len(catalog)-3].Filename != "0053_model_call_cap_48.sql" || catalog[len(catalog)-2].Filename != "0054_merge_required_check_failed.sql" {
+		t.Fatal("catalog order changed")
+	}
+	// 0055 extends the verification repair ledger to missing-tests refusals:
+	// admitted only by that reviewed list, never as a relaxation.
+	for _, list := range [][]string{RelaxationMigrations, ToolJournalMigrations, ExternalReviewMigrations, AdmissionFeedbackMigrations,
+		VerificationFailureMigrations, VerificationStopMigrations, DeliveryJournalMigrations} {
+		if slices.Contains(list, "0055_verification_repair_missing_tests.sql") {
+			t.Fatal("missing-tests repair migration misclassified")
+		}
+	}
+	if catalog[len(catalog)-1].Filename != "0055_verification_repair_missing_tests.sql" {
 		t.Fatal("catalog order changed")
 	}
 	changed := slices.Clone(catalog)

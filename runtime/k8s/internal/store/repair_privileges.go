@@ -65,7 +65,7 @@ var verificationRepairOrchestratorPrivileges = []string{
 	`GRANT SELECT ON verification_refusals,verification_repair_handoffs,verification_repair_stops,verification_repair_feedback TO aisdlc_orchestrator`,
 	VerificationFailureRepairRead,
 	`GRANT INSERT(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at) ON execution_repairs TO aisdlc_orchestrator`,
-	`GRANT INSERT(child_request_id,verification_id,failure_digest,summary,summary_digest) ON verification_repair_feedback TO aisdlc_orchestrator`,
+	`GRANT INSERT(child_request_id,verification_id,failure_digest,reason,summary,summary_digest) ON verification_repair_feedback TO aisdlc_orchestrator`,
 }
 
 var verificationRepairWorkerPrivileges = []string{

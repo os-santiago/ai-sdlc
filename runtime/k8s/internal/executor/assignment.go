@@ -145,7 +145,8 @@ type Profile struct {
 	// docs/operations/review-model-guard.md). Reviewer profiles only; omitted
 	// keeps the original fail-closed policy and identical profile digests.
 	VerdictReask bool `json:"verdictReask,omitempty"`
-	// VerificationRepair lets a "candidate-failed" verification refusal of a
+	// VerificationRepair lets a "candidate-failed" or missing-tests
+	// ("no-test-change", "no-failing-test") verification refusal of a
 	// generation derive its one repair (docs/operations/verification-repair.md).
 	// Generation profiles only, present only as true and only with
 	// maxRepairs 1. Bound into the original signed generation through the
