@@ -287,8 +287,16 @@ reservation or provider call, and names the reason:
 
 The broker sends the last permitted turn (`sequence == maxSteps`, from turn 2)
 with [`tool_choice: "none"`](review-model-guard.md#final-turn-no-tool-calls)
-and refuses a tool call there as `model-response-policy`, as it does an
-answer without a valid verdict line. With the opt-in
+and refuses a tool call there as `model-review-budget-exhausted`, and an
+answer without a valid verdict line as `model-response-policy`. Unlike the
+stops in the table above, these come after the provider answered.
+`independent review stopped safely: model-review-budget-exhausted` means the
+reviewer reached its step budget without a verdict: a read request beyond
+its remaining read steps that no
+[forced verdict turn](review-model-guard.md#step-budget-forced-verdict)
+answered, or a last turn without a verdict. The provider received that turn's
+request (and possibly one forced or re-asked request), and the run's reason
+is `review-budget-exhausted`, not `uncertain`. With the opt-in
 [format re-ask](review-model-guard.md#format-re-ask-opt-in), such a turn is
 re-asked once per review before it stops; the re-ask's own steps stop as
 `model-reask-authorization`, `model-reask-reservation` or

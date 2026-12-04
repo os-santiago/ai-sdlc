@@ -31,6 +31,7 @@ func TestReviewDiagnosticStageIsBounded(t *testing.T) {
 		ControllerError{Stage: "model-worker-exit-00"}:              "model-unknown",
 		ControllerError{Stage: "model-provider"}:                    "model-provider",
 		ControllerError{Stage: "model-request-turn-budget"}:         "model-request-turn-budget",
+		ControllerError{Stage: "model-review-budget-exhausted"}:     "model-review-budget-exhausted",
 		ControllerError{Stage: "model-reask-authorization"}:         "model-reask-authorization",
 		ControllerError{Stage: "model-reask-reservation"}:           "model-reask-reservation",
 		ControllerError{Stage: "model-reask-provider"}:              "model-reask-provider",

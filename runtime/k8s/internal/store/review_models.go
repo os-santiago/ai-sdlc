@@ -77,14 +77,18 @@ func (db *DB) BeginReviewModelCall(ctx context.Context, c ReviewClaim, pod strin
 // input budget before the broker re-sends a started call. The call keeps its
 // token and request identity (column grants forbid rewriting them); the
 // re-sent request's digest is bound in the completed observation. It adds no
-// model call: the re-ask answers the same worker turn.
+// model call: the re-ask answers the same worker turn. A request the
+// review's remaining input budget cannot hold is refused before any write
+// with ModelRefusal{RefusalBudgetExhausted}; every other error stays
+// ErrExecution.
 func (db *DB) ReserveReviewReask(ctx context.Context, c ReviewModelCall, request []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if len(request) < 1 || len(request) > 131072 || !json.Valid(request) {
 		return ErrExecution
 	}
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	budgetExhausted := false
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		if lockReview(ctx, tx, c.Claim) != nil || reviewPending(ctx, tx, c.Claim) != nil {
 			return ErrExecution
 		}
@@ -100,6 +104,14 @@ func (db *DB) ReserveReviewReask(ctx context.Context, c ReviewModelCall, request
  (SELECT reserved_input_bytes FROM review_runs WHERE id=$1)<>(SELECT COALESCE(SUM(input_bytes),0) FROM review_model_calls WHERE run_id=$1)`, c.Claim.ID, c.Sequence, c.Token, c.PodUID, c.RequestDigest).Scan(&started, &reasked, &unbalanced) != nil || !started || reasked || unbalanced {
 			return ErrExecution
 		}
+		var used int
+		if tx.QueryRowContext(ctx, `SELECT reserved_input_bytes FROM review_runs WHERE id=$1`, c.Claim.ID).Scan(&used) != nil {
+			return ErrExecution
+		}
+		if used+len(request) > 1048576 {
+			budgetExhausted = true
+			return ErrExecution
+		}
 		r, e := tx.ExecContext(ctx, `UPDATE review_runs SET reserved_input_bytes=reserved_input_bytes+$2 WHERE id=$1 AND reserved_input_bytes+$2<=1048576`, c.Claim.ID, len(request))
 		if e != nil {
 			return ErrExecution
@@ -109,6 +121,11 @@ func (db *DB) ReserveReviewReask(ctx context.Context, c ReviewModelCall, request
 		}
 		return checkReviewTime(ctx, tx, c.Claim)
 	})
+	if budgetExhausted {
+		// Refused before any write; the transaction rolled back.
+		return ModelRefusal{RefusalBudgetExhausted}
+	}
+	return err
 }
 
 // CompleteReviewModelCall stores bounded trusted-controller observations, not

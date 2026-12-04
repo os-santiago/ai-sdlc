@@ -415,3 +415,31 @@ func TestRequiredCheckFailedStopsAtMerged(t *testing.T) {
 		t.Fatal("merged milestone", m, f.Progress, bar(f))
 	}
 }
+
+// Issue #978: a review that reached its step budget without a verdict is a
+// safe stop with its own reason, not a refusal of the work and not a bare
+// uncertain, and the flow stops at reviewed with that reason.
+func TestReviewBudgetExhaustedStopsAtReviewed(t *testing.T) {
+	base := time.Date(2026, 12, 4, 4, 0, 0, 0, time.UTC)
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c"
+	link := store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}
+	j := store.FlowJournal{
+		ObservedAt: base.Add(time.Hour),
+		WorkItems:  []store.FlowWorkItem{{UUID: item, Repository: "example/app", Issues: []int{23}, Status: "running", CreatedAt: base, UpdatedAt: base}},
+		Reviews:    []store.FlowVerdict{{ID: "review-1", FlowLink: link, State: "failed", Reason: "review-budget-exhausted", Cleanup: "complete", CreatedAt: base.Add(5 * time.Minute), ExpiresAt: base.Add(35 * time.Minute), Candidate: "execution-1"}},
+	}
+	events := Derive(j, DeriveOptions{})
+	var verdict *flowevent.Event
+	for i, e := range events {
+		if e.Stage == "review" && e.Step == "verdict" {
+			verdict = &events[i]
+		}
+	}
+	if verdict == nil || verdict.Kind != flowevent.KindStoppedSafely || verdict.Diagnostic != "review-budget-exhausted" || verdict.Attributes["reason"] != "review-budget-exhausted" {
+		t.Fatal("review verdict", verdict)
+	}
+	f := flowWith(t, events, false)
+	if m := milestoneOf(t, f, MilestoneReviewed); m.Diagnostic != "review-budget-exhausted" || f.Progress.StoppedAt != MilestoneReviewed || f.Progress.Cause != "review-budget-exhausted" {
+		t.Fatal("reviewed milestone", m, f.Progress, bar(f))
+	}
+}

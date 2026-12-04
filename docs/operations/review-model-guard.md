@@ -54,8 +54,10 @@ the model or the worker.
   equal.
 - **Read-only.** Only `tool_choice` changes, and the review gateway's tool
   allowlist still narrows the definitions. The response policy refuses any
-  tool call on the last turn outright (`model-response-policy`), on top of the
-  usual four-tool check.
+  tool call on the last turn outright, on top of the usual four-tool check:
+  the review ended at its step budget without a verdict, and stops as
+  `model-review-budget-exhausted` with reason `review-budget-exhausted` (see
+  [Step budget](#step-budget-forced-verdict)).
 - **Verdict.** The answer is parsed by the same policy; it must still be one
   complete choice ending in exactly one verdict line.
 
@@ -206,6 +208,88 @@ A re-asked answer that is still refused stops the review as
 `model-response-policy`, as before. Enabling the option on an existing
 installation changes the review configuration digest, so reviews queued under
 the previous configuration stop; enable it while no review is in flight.
+
+## Step budget: forced verdict
+
+The same `maxSteps` is SCC's `--max-steps`, which counts read tool calls, not
+model turns. A reviewer that asks for up to four reads per turn spends 8 steps
+in two or three turns, long before the eighth model turn. SCC then ends the
+review with exit 22 (budget exhausted) and no verdict in two ways, and the
+review stopped as `model-worker-exit-22`, shown as `uncertain` (quarkus issue
+23 in the epic #938 demo: verification passed on the first attempt, and the
+candidate was never judged):
+
+- a turn that requests more reads than remain: SCC refuses the whole batch
+  before running any of it;
+- a turn after exactly `maxSteps` reads: SCC sends one verdict request
+  without tools and accepts only a plain verdict (no code fence, one verdict
+  marker); it never re-prompts.
+
+The broker counts the reads it has handed to the worker (the tool counts in
+the recorded observations; the worker never receives more than `maxSteps`)
+and now handles both:
+
+- **SCC's verdict turn is a last turn.** After exactly `maxSteps` reads, the
+  next request is treated like the profile's last turn for the response
+  policy: a tool proposal there is refused, and a verdict with a code fence,
+  which SCC would refuse, is a format refusal. The request itself is sent
+  unchanged (SCC already removed the tools). With the format re-ask enabled,
+  either is re-asked once, as above.
+- **Forced verdict turn.** A well-formed read request that the remaining
+  budget cannot hold never reaches the worker. With `verdictReask: true`, and
+  when no earlier turn of the review used its re-ask and the reviewer has
+  read at least once, the broker sends exactly one forced verdict request:
+  the request already sent for that turn with `tool_choice: "none"` (tool
+  definitions kept, as on the last turn) and one fixed user message,
+  `ReviewForcedVerdictNote`:
+  "Your read budget is spent: the reads you just requested cannot run, and no tools remain. Return your verdict now from what you have read. If that is not enough to approve, request changes. Write the final answer as plain text: no code fences, no line that starts with "<", and the word "verdict" followed by a colon only once, in the last line, which is exactly VERDICT: approve or VERDICT: request_changes."
+  It carries no source, model or repository content. The answer must be a
+  verdict the response policy accepts. Unlike a format re-ask it may
+  approve: the discarded answer was a read request that held no verdict, so
+  there is no refused opinion for the forced turn to overturn, and the note
+  asks for `request_changes` when the reads were not enough. The worker
+  receives only the forced verdict, as the answer to its own request, and
+  ends normally (exit 10).
+- **Bounds.** The forced verdict is the re-ask mechanism with another note,
+  so it shares every re-ask bound: one extra provider request per review
+  (format re-ask or forced verdict, never both), no extra journaled call,
+  its bytes reserved by `store.ReserveReviewReask` within the review's 1 MiB
+  input budget before it is sent, a fresh authority check, and the same
+  claim, expiry and profile deadline. Its steps stop as
+  `model-reask-authorization`, `model-reask-reservation` or
+  `model-reask-provider`, like a re-ask's. The observation binds it the same
+  way (`reask: {requestSHA256, firstResponseSHA256}`, the latter being the
+  discarded read request).
+- **Distinct stop.** A review that still ends without a verdict stops as
+  `model-review-budget-exhausted`, and its run records the reason
+  `review-budget-exhausted` (migration 0057) instead of `uncertain`: a read
+  request beyond the budget without the opt-in, after the review's one extra
+  request, on the first turn, or whose forced verdict the input budget cannot
+  hold; a forced turn without a valid verdict; and a last turn (either kind)
+  that ends without a verdict, re-asked or not. Like `uncertain` it is a safe
+  stop without a verdict, never a refusal of the work and never review
+  feedback. A broker running against a schema without 0057 has the reason
+  refused and stops the review as `uncertain`, as before.
+
+The reviewer prompt states the budget the same way (`reviewBudgetGuidance`,
+like the generator's step notice): `maxSteps` read steps and model turns in
+total, a turn that asks for more reads than remain is not run, read the
+changed files listed under "Verified candidate file paths" and their tests
+first (there is no diff), never request more reads than remain, and keep a
+turn for the verdict; from read step `maxSteps - LowSteps(maxSteps) + 1` (step
+6 of 8) it reads nothing new unless the verdict depends on it.
+
+The reviewer step cap stays at 8. Raising it to 12 would need more than the
+parser bound: the journal's `review_model_calls.sequence` check (1 to 8, a
+schema change), the summary and observation bounds in `reviewresult` and the
+broker, and a new signed reviewer profile in the installer (`maxSteps=8`),
+which changes the review configuration digest of every installation. More
+steps also mean more and larger requests against the same 1 MiB input budget.
+The failure was the step budget's meaning, not its size: the prompt promised
+8 turns of up to 4 reads while SCC counted 8 reads. With the corrected
+guidance and the forced verdict, a review that reads 8 files still ends with
+a verdict; raise the cap only if reviews then still end
+`review-budget-exhausted` on candidates that need more reading.
 
 A request beyond `maxSteps` binds but is refused before any journal read,
 reservation or provider call, as `model-request-turn-budget` rather than
