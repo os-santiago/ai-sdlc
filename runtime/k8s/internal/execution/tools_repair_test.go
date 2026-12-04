@@ -286,13 +286,15 @@ func TestRepairToolCallsSendTheCumulativeDeltaAgainstTheBase(t *testing.T) {
 		// any journal entry, ConfigMap or run.
 		stale := generatorDiff(t, g.original, repairedFiles)
 		answer, refusedCluster, refusedJournal, _ := callTool(t, g, m, stale)
-		if answer.Status != 403 || refusedCluster.configMaps != 0 || refusedCluster.created != 0 || refusedJournal.begun != 0 {
+		if answer.Status != 400 || !strings.Contains(string(answer.Payload), "does not apply to the tree this generation started from") ||
+			refusedCluster.configMaps != 0 || refusedCluster.created != 0 || refusedJournal.begun != 0 {
 			t.Fatal(kind, "stale diff", answer.Status, refusedCluster.configMaps, refusedJournal.begun)
 		}
-		// The prepared starting tree must be the assignment's.
+		// The prepared starting tree must be the assignment's; a mismatch is
+		// the controller's fault, not the generator's.
 		tampered := g
 		tampered.prepared.source = tampered.prepared.originalSource
-		if answer, refusedCluster, _, _ := callTool(t, tampered, m, diff); answer.Status != 403 || refusedCluster.configMaps != 0 {
+		if answer, refusedCluster, _, _ := callTool(t, tampered, m, diff); answer.Status != 500 || refusedCluster.configMaps != 0 {
 			t.Fatal(kind, "starting tree that is not the assignment's", answer.Status)
 		}
 	}

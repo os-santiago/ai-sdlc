@@ -203,6 +203,12 @@ func TestControllerRefusesToolsTheAssignmentDoesNotOffer(t *testing.T) {
 		!errors.Is(authorizeToolCall(nil, tektontasks.ToolCall{Tool: "build_test", Target: "rest-villains"}), tektontasks.ErrRequest) {
 		t.Fatal("a tool that is not offered was admitted")
 	}
+	if status, text := toolFailure(tektontasks.ErrCandidate); status != 400 || !strings.Contains(text, "does not apply") {
+		t.Fatal("candidate refusal", status, text)
+	}
+	if status, _ := toolFailure(ErrAuthority); status != 500 {
+		t.Fatal("controller fault status", status)
+	}
 	if status, _ := toolFailure(tektontasks.ErrRequest); status != 403 {
 		t.Fatal("refusal status", status)
 	}

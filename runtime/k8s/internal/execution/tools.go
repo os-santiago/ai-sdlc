@@ -157,6 +157,8 @@ func toolFailure(err error) (int, string) {
 		return 429, "Another tool call of this generation is still running. Tools run one at a time: wait for its result, then call again if needed."
 	case errors.Is(err, tektontasks.ErrToolBudget):
 		return 429, "The tool budget of this generation is exhausted; finish without further tool calls."
+	case errors.Is(err, tektontasks.ErrCandidate):
+		return 400, "The candidate change does not apply to the tree this generation started from, or the cumulative change against the base revision exceeds 768 KiB. Make the change smaller, then call again."
 	case errors.Is(err, tektontasks.ErrRequest):
 		return 403, "The tool call is outside the reviewed manifest scope (tool, target, packages or candidate change)."
 	case errors.Is(err, tektontasks.ErrDeadline), errors.Is(err, context.DeadlineExceeded):
@@ -243,7 +245,9 @@ func generatorTools(ctx context.Context, prepared Prepared, load LifecycleLoader
 // the result is rendered as one patch from the original source, within the
 // catalog's candidate bound. The trees are the prepared, controller-held
 // ones; nothing is read from the workspace, so the candidate is a pure
-// function of the call. Any failure refuses the call.
+// function of the call. A diff that does not apply, or a result over the
+// bound, is tektontasks.ErrCandidate (400 to the generator); unusable
+// prepared trees are ErrAuthority, a controller fault (500).
 func repairToolRebase(prepared Prepared, startTree string) tektontasks.Rebase {
 	return func(diff string) (string, error) {
 		original, err := workspacebundle.Decode(prepared.originalSource)
@@ -259,9 +263,13 @@ func repairToolRebase(prepared Prepared, startTree string) tektontasks.Rebase {
 		}
 		current, err := candidate.ApplyGitDiff(start, diff)
 		if err != nil {
-			return "", err
+			return "", tektontasks.ErrCandidate
 		}
-		return candidate.Patch(original, current, tektontasks.MaxCandidateBytes)
+		patch, err := candidate.Patch(original, current, tektontasks.MaxCandidateBytes)
+		if err != nil {
+			return "", tektontasks.ErrCandidate
+		}
+		return patch, nil
 	}
 }
 

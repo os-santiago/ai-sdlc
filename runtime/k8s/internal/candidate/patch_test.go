@@ -3,7 +3,9 @@ package candidate
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -295,14 +297,14 @@ func TestStartTreeDiffBecomesACumulativePatchForTheOriginalSource(t *testing.T) 
 
 func TestApplyGitDiffRefusesWhatGitWouldNotApplyExactly(t *testing.T) {
 	source := patchBundle(file("a.txt", "one\ntwo\nthree\n"), file("b.txt", "b\n"), file("dir/c.txt", "c\n"))
-	modify := "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -2 +2 @@\n-two\n+TWO\n"
+	modify := "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
 	if got, err := ApplyGitDiff(source, modify); err != nil || string(got.Files[0].Data) != "one\nTWO\nthree\n" {
 		t.Fatal("valid diff", err)
 	}
 	for name, diff := range map[string]string{
-		"offset hunk":         strings.Replace(modify, "@@ -2 +2 @@", "@@ -1 +1 @@", 1),
+		"offset hunk":         strings.Replace(modify, "@@ -1,3 +1,3 @@", "@@ -2,3 +2,3 @@", 1),
 		"stale context":       strings.Replace(modify, "-two", "-tw0", 1),
-		"short hunk":          strings.Replace(modify, "@@ -2 +2 @@", "@@ -2,2 +2,2 @@", 1),
+		"short hunk":          strings.Replace(modify, "@@ -1,3 +1,3 @@", "@@ -1,4 +1,4 @@", 1),
 		"no final newline":    strings.TrimSuffix(modify, "\n"),
 		"repeated path":       modify + strings.Replace(modify, "-two\n+TWO", "-TWO\n+two", 1),
 		"text before section": "junk\n" + modify,
@@ -321,6 +323,8 @@ func TestApplyGitDiffRefusesWhatGitWouldNotApplyExactly(t *testing.T) {
 		"parent path":         "diff --git a/../x b/../x\nnew file mode 100644\n--- /dev/null\n+++ b/../x\n@@ -0,0 +1 @@\n+x\n",
 		"file over directory": "diff --git a/dir b/dir\nnew file mode 100644\n--- /dev/null\n+++ b/dir\n@@ -0,0 +1 @@\n+x\n",
 		"inner no newline":    "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n-b\n+x\n\\ No newline at end of file\n+y\n",
+		"go-only escape":      "diff --git \"a/\\x41\" \"b/\\x41\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/\\x41\"\n@@ -0,0 +1 @@\n+x\n",
+		"unicode escape":      "diff --git \"a/\\u0041\" \"b/\\u0041\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/\\u0041\"\n@@ -0,0 +1 @@\n+x\n",
 	} {
 		if _, err := ApplyGitDiff(source, diff); !errors.Is(err, ErrInvalid) {
 			t.Fatal("accepted:", name, err)
@@ -364,5 +368,176 @@ func TestPatchRefusesBinaryChangesInvalidInputsAndOversizedPatches(t *testing.T)
 	}
 	if _, err := Patch(workspacebundle.Bundle{}, result, 1<<20); !errors.Is(err, ErrInvalid) {
 		t.Fatal("accepted an invalid bundle", err)
+	}
+}
+
+// Hunk placement follows git apply without --unidiff-zero (#989 review): a
+// hunk without trailing context must end the file, a hunk with an old start
+// of 0 or 1 must start it, a hunk is tried first at its new start, and a hunk
+// without a change is refused. The differential check runs git on each case.
+func TestApplyGitDiffPlacesHunksAsGitDoes(t *testing.T) {
+	header := "diff --git a/f b/f\n--- a/f\n+++ b/f\n"
+	for name, tc := range map[string]struct {
+		old, body string
+		ok        bool
+	}{
+		"mid-file insertion with context":                 {"a\nb\nc\nd\n", "@@ -2,2 +2,3 @@\n b\n+x\n c\n", true},
+		"mid-file hunk without trailing context":          {"a\nb\nc\nd\n", "@@ -2,2 +2,3 @@\n b\n c\n+x\n", false},
+		"insertion at end without trailing context":       {"a\nb\nc\nd\n", "@@ -3,2 +3,3 @@\n c\n d\n+x\n", true},
+		"new-file hunk on a non-empty file":               {"a\n", "@@ -0,0 +1 @@\n+x\n", false},
+		"new-file hunk on an empty file":                  {"", "@@ -0,0 +1 @@\n+x\n", true},
+		"insertion before an identical last line":         {"a\nb\nc\nb\n", "@@ -2 +2,2 @@\n b\n+x\n", false},
+		"substitution without context, same last line":    {"b\nc\nb\n", "@@ -1 +1 @@\n-b\n+x\n", false},
+		"leading-context hunk at the start, file goes on": {"a\nb\na\n", "@@ -1 +1,2 @@\n a\n+x\n", false},
+		"context only":                     {"a\nb\n", "@@ -1,2 +1,2 @@\n a\n b\n", false},
+		"new start elsewhere":              {"a\nb\nc\nd\ne\nb\nc\nd\n", "@@ -2,3 +6,4 @@\n b\n+x\n c\n d\n", false},
+		"second hunk at its shifted start": {"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "@@ -1,2 +1,3 @@\n a\n+x\n b\n@@ -8,2 +9,3 @@\n h\n+y\n i\n", true},
+	} {
+		source := patchBundle(file("f", tc.old))
+		_, err := ApplyGitDiff(source, header+tc.body)
+		if (err == nil) != tc.ok {
+			t.Fatal(name, err)
+		}
+		checkAgainstGit(t, name, source, header+tc.body)
+	}
+}
+
+// checkAgainstGit fails when ApplyGitDiff accepts a diff that git apply,
+// with the catalog's flags, refuses or applies to a different tree.
+func checkAgainstGit(t *testing.T, name string, source workspacebundle.Bundle, diff string) {
+	t.Helper()
+	ours, err := ApplyGitDiff(source, diff)
+	if err != nil {
+		return
+	}
+	dir, _, try := gitCheckout(t, source)
+	if out, err := try(diff, "apply", "--index", "--whitespace=nowarn", "-"); err != nil {
+		t.Fatalf("%s: accepted a diff git refuses: %s\n%s", name, out, diff)
+	}
+	sameTree(t, readTree(t, dir), ours)
+}
+
+func TestUnquoteCAcceptsOnlyGitsEscapes(t *testing.T) {
+	for in, want := range map[string]string{`"a/b\"c"`: `a/b"c`, `"a\\b"`: `a\b`, `"\303\251"`: "\u00e9", `"\t\n\a\b\f\r\v"`: "\t\n\a\b\f\r\v"} {
+		if got, err := unquoteC(in); err != nil || got != want {
+			t.Fatal(in, got, err)
+		}
+	}
+	for _, in := range []string{`"\x41"`, `"\u0041"`, `"\'"`, `"\400"`, `"\08"`, `"\1"`, `"a"b"`, `"a`, `a"`, `"\"`} {
+		if got, err := unquoteC(in); err == nil {
+			t.Fatal("accepted", in, got)
+		}
+	}
+}
+
+// FuzzApplyGitDiff checks ApplyGitDiff against git apply: whatever it
+// accepts, git applies to the same tree.
+func FuzzApplyGitDiff(f *testing.F) {
+	for _, seed := range [][2]string{
+		{"a\nb\nc\nd\n", "@@ -2,2 +2,3 @@\n b\n+x\n c\n"},
+		{"a\nb\nc\nb\n", "@@ -2 +2,2 @@\n b\n+x\n"},
+		{"a\n", "@@ -0,0 +1 @@\n+x\n"},
+		{"b\nc\nb\n", "@@ -1 +1 @@\n-b\n+x\n"},
+		{"x\ny", "@@ -1,2 +1,2 @@\n x\n-y\n\\ No newline at end of file\n+z\n"},
+		{"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "@@ -1,2 +1,3 @@\n a\n+x\n b\n@@ -8,2 +9,3 @@\n h\n+y\n i\n"},
+	} {
+		f.Add(seed[0], seed[1])
+	}
+	f.Fuzz(func(t *testing.T, old, body string) {
+		if len(old) > 4096 || len(body) > 4096 {
+			return
+		}
+		checkAgainstGit(t, "fuzz", patchBundle(file("f", old)), "diff --git a/f b/f\n--- a/f\n+++ b/f\n"+body)
+	})
+}
+
+// A large file with two distant edits gets two small hunks, not one hunk
+// spanning the file (#989 review).
+func TestPatchSplitsDistantChangesIntoHunks(t *testing.T) {
+	var old, updated strings.Builder
+	for k := range 20000 {
+		line := fmt.Sprintf("line %05d of a large generated source file\n", k)
+		old.WriteString(line)
+		switch k {
+		case 10:
+			updated.WriteString("changed near the start\n")
+		case 19990:
+			updated.WriteString("changed near the end\n")
+		default:
+			updated.WriteString(line)
+		}
+	}
+	source, result := patchBundle(file("Large.java", old.String())), patchBundle(file("Large.java", updated.String()))
+	patch, err := Patch(source, result, MaxGitDiffBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Len() < 200*1024 || len(patch) > 2048 || strings.Count(patch, "\n@@ ") != 2 {
+		t.Fatal("patch size or hunks", old.Len(), len(patch), patch)
+	}
+	if !strings.Contains(patch, "@@ -8,7 +8,7 @@\n") || !strings.Contains(patch, "@@ -19988,7 +19988,7 @@\n") {
+		t.Fatal("hunk headers", patch)
+	}
+	dir, run := gitRepository(t, source)
+	applyLikeCatalog(run, patch)
+	sameTree(t, readTree(t, dir), result)
+}
+
+// Random edits: every patch rebuilds the result through ApplyGitDiff, and a
+// sample goes through git apply as the catalog runs it.
+func TestPatchRandomEditsApplyExactly(t *testing.T) {
+	r := rand.New(rand.NewSource(989))
+	words := []string{"a\n", "b\n", "c\n", "}\n", "\n", "x\r\n", "end"}
+	lines := func(n int) string {
+		var b strings.Builder
+		for k := range n {
+			w := words[r.Intn(len(words))]
+			if w == "end" {
+				if k != n-1 {
+					continue
+				}
+				w = "last"
+			}
+			b.WriteString(w)
+		}
+		return b.String()
+	}
+	for round := range 400 {
+		oldText := lines(r.Intn(40))
+		newText := []byte(oldText)
+		for range 1 + r.Intn(4) {
+			at := r.Intn(len(newText) + 1)
+			cut := min(at+r.Intn(8), len(newText))
+			newText = append(append(append([]byte{}, newText[:at]...), []byte(lines(r.Intn(4)))...), newText[cut:]...)
+		}
+		if string(newText) == oldText {
+			continue
+		}
+		source, result := patchBundle(file("f", oldText)), patchBundle(file("f", string(newText)))
+		patch, err := Patch(source, result, MaxGitDiffBytes)
+		if err != nil {
+			t.Fatal(round, err)
+		}
+		applied, err := ApplyGitDiff(source, patch)
+		if err != nil {
+			t.Fatalf("round %d: own patch refused: %v\n%q\n%q\n%s", round, err, oldText, newText, patch)
+		}
+		sameTree(t, applied, result)
+		if round%20 == 0 {
+			checkAgainstGit(t, fmt.Sprint(round), source, patch)
+		}
+	}
+}
+
+// Beyond the edit bound the differing middle becomes one change, still exact.
+func TestLineDiffFallsBackBeyondTheEditBound(t *testing.T) {
+	var old, updated []string
+	for k := range 3 * maxDiffEdits {
+		old = append(old, fmt.Sprintf("o%d\n", k))
+		updated = append(updated, fmt.Sprintf("n%d\n", k))
+	}
+	ops := lineDiff(old, updated)
+	if len(ops) != len(old)+len(updated) || ops[0].kind != '-' || ops[len(ops)-1].kind != '+' {
+		t.Fatal("fallback script", len(ops))
 	}
 }

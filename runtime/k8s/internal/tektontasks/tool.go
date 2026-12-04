@@ -173,8 +173,15 @@ const CandidateSweepAge = 10 * time.Minute
 
 // Rebase turns a call's diff, against the tree a repair generation started
 // from (its parent candidate), into the cumulative candidate diff against the
-// base revision. An error refuses the call.
+// base revision. It returns ErrCandidate when the diff does not apply to that
+// tree or the cumulative diff exceeds the bound; any other error is a fault
+// of the controller's own inputs. Every error refuses the call.
 type Rebase func(diff string) (string, error)
+
+// ErrCandidate refuses a repair's tool call whose change does not apply to
+// the tree the generation started from, or whose cumulative change against
+// the base revision exceeds MaxCandidateBytes.
+var ErrCandidate = errors.New("candidate does not apply to the starting tree or exceeds the bound")
 
 // InvokeTool runs one generator tool call: it checks the call against the
 // manifest's tekton.tools and the budget, journals it, runs the catalog
@@ -200,7 +207,10 @@ func InvokeRebasedTool(ctx context.Context, cluster Cluster, journal ToolJournal
 	diff := call.Diff
 	if rebase != nil && candidatePipelines[request.Pipeline] {
 		if diff, err = rebase(diff); err != nil {
-			return ToolResult{}, ErrRequest
+			if errors.Is(err, ErrCandidate) {
+				return ToolResult{}, ErrCandidate
+			}
+			return ToolResult{}, err
 		}
 	}
 	if diff != "" {

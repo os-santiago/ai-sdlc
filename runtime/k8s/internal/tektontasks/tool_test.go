@@ -298,14 +298,20 @@ func TestRebasedToolCallsRunTheRebasedCandidate(t *testing.T) {
 	budget := &ToolBudget{MaxCalls: 1, MaxSeconds: 600}
 	refused := &fakeCluster{}
 	refusedJournal := &memJournal{}
-	for name, r := range map[string]Rebase{
-		"refused": func(string) (string, error) { return "", errors.New("does not apply") },
-		"oversized": func(string) (string, error) {
+	fault := errors.New("prepared tree unusable")
+	for name, tc := range map[string]struct {
+		rebase Rebase
+		want   error
+	}{
+		"does not apply":   {func(string) (string, error) { return "", ErrCandidate }, ErrCandidate},
+		"controller fault": {func(string) (string, error) { return "", fault }, fault},
+		"oversized": {func(string) (string, error) {
 			return strings.Repeat("x", MaxCandidateBytes+1), nil
-		},
-		"binary": func(string) (string, error) { return "diff --git a/b b/b\nGIT binary patch\n", nil },
+		}, ErrRequest},
+		"binary": {func(string) (string, error) { return "diff --git a/b b/b\nGIT binary patch\n", nil }, ErrRequest},
 	} {
-		if _, err := InvokeRebasedTool(context.Background(), refused, refusedJournal, budget, manifest(), call, r, sha, "", time.Millisecond); !errors.Is(err, ErrRequest) {
+		_, err := InvokeRebasedTool(context.Background(), refused, refusedJournal, budget, manifest(), call, tc.rebase, sha, "", time.Millisecond)
+		if !errors.Is(err, tc.want) || (tc.want != ErrRequest && errors.Is(err, ErrRequest)) {
 			t.Fatal(name, err)
 		}
 	}

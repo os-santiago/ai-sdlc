@@ -14,9 +14,9 @@ const patchContext = 3
 
 // Patch renders the change from source to result as a text patch that
 // git apply accepts on a checkout of source: one "diff --git" section per
-// changed path, in path order with deletions first, and at most one hunk per
-// file that spans its first to its last changed line. It is not a minimal
-// diff, but it reconstructs result exactly. A change to a file that contains
+// changed path, in path order with deletions first, with hunks of a line
+// diff and git's three lines of context (writeHunks). It reconstructs result
+// exactly. A change to a file that contains
 // a NUL byte (a binary file for git) is refused, as is a patch over limit
 // bytes. Equal trees yield "".
 func Patch(source, result workspacebundle.Bundle, limit int) (string, error) {
@@ -100,30 +100,8 @@ func writeFilePatch(out *strings.Builder, path string, from, to *workspacebundle
 	// Git ends a name that contains a space with a tab on these lines, so
 	// that a trailing timestamp is not read as part of it.
 	fmt.Fprintf(out, "--- %s%s\n+++ %s%s\n", a, nameTab(a), b, nameTab(b))
-	writeHunk(out, splitLines(oldData), splitLines(newData))
+	writeHunks(out, splitLines(oldData), splitLines(newData))
 	return nil
-}
-
-// writeHunk writes the single hunk between the common leading and trailing
-// lines of two different line lists, with up to patchContext lines of
-// context on each side.
-func writeHunk(out *strings.Builder, old, updated []string) {
-	prefix := 0
-	for prefix < len(old) && prefix < len(updated) && old[prefix] == updated[prefix] {
-		prefix++
-	}
-	suffix := 0
-	for suffix < len(old)-prefix && suffix < len(updated)-prefix && old[len(old)-1-suffix] == updated[len(updated)-1-suffix] {
-		suffix++
-	}
-	lead, trail := min(prefix, patchContext), min(suffix, patchContext)
-	start := prefix - lead
-	oldEnd, newEnd := len(old)-suffix+trail, len(updated)-suffix+trail
-	fmt.Fprintf(out, "@@ -%s +%s @@\n", hunkRange(start, oldEnd-start), hunkRange(start, newEnd-start))
-	writeLines(out, ' ', old[start:prefix])
-	writeLines(out, '-', old[prefix:len(old)-suffix])
-	writeLines(out, '+', updated[prefix:len(updated)-suffix])
-	writeLines(out, ' ', old[len(old)-suffix:oldEnd])
 }
 
 // hunkRange is one side of a hunk header: a side with no lines names the line

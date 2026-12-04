@@ -1,6 +1,7 @@
 package candidate
 
 import (
+	"bytes"
 	"regexp"
 	"sort"
 	"strconv"
@@ -14,10 +15,13 @@ import (
 const MaxGitDiffBytes = 768 * 1024
 
 // ApplyGitDiff applies a text diff, in the shape git diff writes it without
-// renames, to source and returns the resulting tree. It is strict: every
-// hunk must match the file exactly at the line it names (no offset, no fuzz,
-// no whitespace leniency), each path appears once, and only regular files of
-// mode 100644 or 100755 are changed. Binary patches, renames, copies,
+// renames, to source and returns the resulting tree. It is strict, and never
+// more permissive than git apply (without --unidiff-zero): every hunk must
+// change a line and match the file exactly where git tries it first (at its
+// new start in the partly patched file, or at the start for an old start of
+// 0 or 1), with no offset, fuzz or whitespace leniency; a hunk without
+// trailing context must end the file; each path appears once; only regular
+// files of mode 100644 or 100755 without a NUL byte are changed. Binary patches, renames, copies,
 // symbolic links and submodules are refused, as is a result that is not a
 // valid bundle. It never reads a filesystem or runs a program. An empty diff
 // returns source unchanged.
@@ -63,7 +67,10 @@ type hunkLine struct {
 
 type hunk struct {
 	oldStart, oldCount int
-	lines              []hunkLine
+	newStart           int
+	// trailing is the number of context lines after the last change.
+	trailing int
+	lines    []hunkLine
 }
 
 type section struct {
@@ -174,6 +181,7 @@ func parseHunk(lines []string, i int) (hunk, int, error) {
 	}
 	h := hunk{oldCount: count(m[2])}
 	h.oldStart, _ = strconv.Atoi(m[1])
+	h.newStart, _ = strconv.Atoi(m[3])
 	oldLeft, newLeft := h.oldCount, count(m[4])
 	if oldLeft+newLeft == 0 || (h.oldStart == 0 && oldLeft != 0) {
 		return hunk{}, 0, ErrInvalid
@@ -206,6 +214,18 @@ func parseHunk(lines []string, i int) (hunk, int, error) {
 		}
 		h.lines = append(h.lines, line)
 	}
+	changed := false
+	for _, line := range h.lines {
+		if line.kind == ' ' {
+			h.trailing++
+		} else {
+			changed, h.trailing = true, 0
+		}
+	}
+	// git apply refuses a hunk without a change.
+	if !changed {
+		return hunk{}, 0, ErrInvalid
+	}
 	return h, i, nil
 }
 
@@ -234,7 +254,11 @@ func (s section) apply(files map[string]workspacebundle.File) error {
 		out.WriteString(line)
 		return nil
 	}
-	cursor := 0
+	cursor, written := 0, 0
+	if bytes.IndexByte(current.Data, 0) >= 0 {
+		// A binary file for git.
+		return ErrInvalid
+	}
 	for _, h := range s.hunks {
 		// A hunk without old lines names the line it follows.
 		at := h.oldStart - 1
@@ -249,7 +273,21 @@ func (s section) apply(files map[string]workspacebundle.File) error {
 				return ErrInvalid
 			}
 		}
+		written += at - cursor
 		cursor = at
+		// git apply (without --unidiff-zero) first tries a hunk at its new
+		// start in the partly patched file and takes the first place that
+		// matches, so a hunk is applied only where git would try it first:
+		// at its new start, or at the start of the file for an old start
+		// of 0 or 1. A hunk without trailing context must also end the
+		// file (checked below), as git requires.
+		gitAt := max(h.newStart-1, 0)
+		if h.oldStart <= 1 {
+			gitAt = 0
+		}
+		if h.trailing > 0 && gitAt != written || h.oldStart <= 1 && at != 0 {
+			return ErrInvalid
+		}
 		for _, line := range h.lines {
 			if line.kind != '+' {
 				if cursor == len(old) || old[cursor] != line.text {
@@ -257,9 +295,15 @@ func (s section) apply(files map[string]workspacebundle.File) error {
 				}
 				cursor++
 			}
-			if line.kind != '-' && emit(line.text) != nil {
-				return ErrInvalid
+			if line.kind != '-' {
+				if emit(line.text) != nil || strings.IndexByte(line.text, 0) >= 0 {
+					return ErrInvalid
+				}
+				written++
 			}
+		}
+		if h.trailing == 0 && cursor != len(old) {
+			return ErrInvalid
 		}
 	}
 	for _, line := range old[cursor:] {
@@ -284,16 +328,16 @@ func (s section) apply(files map[string]workspacebundle.File) error {
 }
 
 // gitHeaderPath reads the path of a "diff --git" line without renames: both
-// names are the same path, with "a/" and "b/" prefixes, each quoted when it
-// contains a double quote.
+// names are the same path, with "a/" and "b/" prefixes, each in git's C-style
+// quotes when git quotes it (unquoteC).
 func gitHeaderPath(rest string) (string, bool) {
 	if strings.HasPrefix(rest, `"`) {
 		end := closingQuote(rest)
 		if end < 0 || end+2 > len(rest) || rest[end+1] != ' ' {
 			return "", false
 		}
-		a, err := strconv.Unquote(rest[:end+1])
-		b, err2 := strconv.Unquote(rest[end+2:])
+		a, err := unquoteC(rest[:end+1])
+		b, err2 := unquoteC(rest[end+2:])
 		if err != nil || err2 != nil || !strings.HasPrefix(a, "a/") || "b/"+a[2:] != b {
 			return "", false
 		}
@@ -324,7 +368,8 @@ func closingQuote(s string) int {
 }
 
 // patchName reads the name of a "---" or "+++" line: git ends a name that
-// contains a space with a tab, and quotes one that contains a double quote.
+// contains a space with a tab, and C-style quotes a name with a double
+// quote, a backslash or a control character (unquoteC).
 func patchName(line, prefix string) (string, bool) {
 	name, ok := strings.CutPrefix(line, prefix)
 	if !ok {
@@ -332,8 +377,61 @@ func patchName(line, prefix string) (string, bool) {
 	}
 	name = strings.TrimSuffix(name, "\t")
 	if strings.HasPrefix(name, `"`) {
-		unquoted, err := strconv.Unquote(name)
+		unquoted, err := unquoteC(name)
 		return unquoted, err == nil
 	}
 	return name, true
+}
+
+// unquoteC reverses git's C-style name quoting (quote.c unquote_c_style):
+// the whole of s is one double-quoted string whose escapes are \a \b \f
+// \n \r \t \v \\ \" and three octal digits whose value fits a byte.
+// Anything else, such as Go's \x, \u or a single quote escape, is refused.
+func unquoteC(s string) (string, error) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return "", ErrInvalid
+	}
+	var out strings.Builder
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		switch c {
+		case '"':
+			return "", ErrInvalid
+		case '\\':
+		default:
+			out.WriteByte(c)
+			continue
+		}
+		i++
+		if i == len(s)-1 {
+			return "", ErrInvalid
+		}
+		switch c = s[i]; c {
+		case 'a':
+			out.WriteByte('\a')
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case 'n':
+			out.WriteByte('\n')
+		case 'r':
+			out.WriteByte('\r')
+		case 't':
+			out.WriteByte('\t')
+		case 'v':
+			out.WriteByte('\v')
+		case '\\', '"':
+			out.WriteByte(c)
+		case '0', '1', '2', '3':
+			if i+2 >= len(s)-1 || s[i+1] < '0' || s[i+1] > '7' || s[i+2] < '0' || s[i+2] > '7' {
+				return "", ErrInvalid
+			}
+			out.WriteByte((c-'0')<<6 | (s[i+1]-'0')<<3 | (s[i+2] - '0'))
+			i += 2
+		default:
+			return "", ErrInvalid
+		}
+	}
+	return out.String(), nil
 }
