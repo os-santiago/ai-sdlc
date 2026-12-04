@@ -175,7 +175,9 @@ func TestRealCandidateRuntimeFixture(t *testing.T) {
 	}
 
 	state, err := runtime.PollOnce(ctx)
-	if err != nil || state != "candidate-captured" {
+	// The captured state may name the step-budget marker and the generation
+	// step trace counts after it (capturedState).
+	if err != nil || (state != "candidate-captured" && !strings.HasPrefix(state, "candidate-captured ")) {
 		t.Fatal("runtime reconciliation", state, err, "modelCalls", calls.Load(), "requestReadFailures", readFailures.Load(), "responseWriteFailures", responseFailures.Load())
 	}
 	if in.Scenario == "verification" {
