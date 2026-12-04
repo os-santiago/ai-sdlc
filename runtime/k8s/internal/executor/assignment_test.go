@@ -56,7 +56,7 @@ func TestAssignmentRejectsAmbiguityAndExpiredState(t *testing.T) {
 	}
 }
 func TestProfileRejectsUnboundedOrExecutableConfiguration(t *testing.T) {
-	mutations := []func(*Profile){func(p *Profile) { p.MaxSteps = 49 }, func(p *Profile) { p.MaxSeconds = 0 }, func(p *Profile) { p.MaxSeconds = 901 }, func(p *Profile) { p.MaxTokens = 8193 }, func(p *Profile) { p.Model = "with whitespace" }, func(p *Profile) { p.ADevSHA256 = "unpinned" }}
+	mutations := []func(*Profile){func(p *Profile) { p.MaxSteps = 49 }, func(p *Profile) { p.MaxSeconds = 0 }, func(p *Profile) { p.MaxSeconds = 1801 }, func(p *Profile) { p.MaxTokens = 8193 }, func(p *Profile) { p.Model = "with whitespace" }, func(p *Profile) { p.ADevSHA256 = "unpinned" }}
 	for _, mutate := range mutations {
 		p := profileFixture()
 		mutate(&p)

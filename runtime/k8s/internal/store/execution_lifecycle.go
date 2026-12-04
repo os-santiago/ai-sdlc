@@ -26,6 +26,12 @@ type LifecycleBinding struct {
 // MaxStartSeconds bounds LifecycleBinding.StartSeconds.
 const MaxStartSeconds = 300
 
+// MaxGenerationSeconds bounds LifecycleBinding.MaxSeconds: the executor's
+// largest reviewed generation budget (executor.MaxGenerationSeconds, which
+// the store cannot import). The longest claim is therefore 2,360 s
+// (1,800 s + ClaimOverheadSeconds + MaxStartSeconds).
+const MaxGenerationSeconds = 1800
+
 // The nonrenewable lifecycle claim covers, beyond the generation's
 // MaxSeconds and the reviewed StartSeconds, the worst case of every step the
 // worker runs under it, plus an explicit margin for capture:
@@ -96,7 +102,7 @@ func lockLifecycleClaim(ctx context.Context, tx *sql.Tx, claim ExecutionClaim) e
 // command and reviewed profile bound the nonrenewable lifetime. No existing
 // reservation is adopted, even by the same token or after a lost COMMIT ACK.
 func (db *DB) ReserveLifecycle(ctx context.Context, claim ExecutionClaim, binding LifecycleBinding) (Lifecycle, error) {
-	if binding.SourceBytes < 1 || binding.SourceBytes > workspacebundle.MaxWireBytes || binding.MaxSeconds < 1 || binding.MaxSeconds > 900 || binding.StartSeconds < 0 || binding.StartSeconds > MaxStartSeconds || !lifecycleDigest.MatchString(binding.BindingDigest) || !lifecycleDigest.MatchString(binding.SourceDigest) {
+	if binding.SourceBytes < 1 || binding.SourceBytes > workspacebundle.MaxWireBytes || binding.MaxSeconds < 1 || binding.MaxSeconds > MaxGenerationSeconds || binding.StartSeconds < 0 || binding.StartSeconds > MaxStartSeconds || !lifecycleDigest.MatchString(binding.BindingDigest) || !lifecycleDigest.MatchString(binding.SourceDigest) {
 		return Lifecycle{}, ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

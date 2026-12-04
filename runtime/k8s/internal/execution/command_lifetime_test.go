@@ -14,20 +14,21 @@ import (
 // The default generation budget gets 22 minutes 20 seconds: the original
 // 20-minute command plus the lifecycle claim's launcher and capture margins
 // (140 s). A larger reviewed budget extends it second for second, bounded at
-// 900 s.
+// 1,800 s (#986); every lifetime at or below 900 s is unchanged.
 func TestCommandLifetimeKeepsHandoffRoomForLongerGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		seconds int
 		want    time.Duration
 	}{{1, 22*time.Minute + 20*time.Second}, {180, 22*time.Minute + 20*time.Second}, {600, 22*time.Minute + 20*time.Second},
-		{750, 24*time.Minute + 50*time.Second}, {900, 27*time.Minute + 20*time.Second}, {5000, 27*time.Minute + 20*time.Second}} {
+		{750, 24*time.Minute + 50*time.Second}, {900, 27*time.Minute + 20*time.Second}, {1800, 42*time.Minute + 20*time.Second},
+		{1801, 42*time.Minute + 20*time.Second}, {5000, 42*time.Minute + 20*time.Second}} {
 		got := CommandLifetime(tc.seconds, 0)
 		if got != tc.want {
 			t.Fatal("lifetime", tc.seconds, got)
 		}
 		// Queueing, preparation and handoff keep at least the original 480 s
-		// beyond the lifecycle claim (maxSeconds + 260 s, at most 1,160 s).
-		if claim := time.Duration(min(tc.seconds, 900)+store.ClaimOverheadSeconds) * time.Second; got-claim < 480*time.Second {
+		// beyond the lifecycle claim (maxSeconds + 260 s, at most 2,060 s).
+		if claim := time.Duration(min(tc.seconds, executor.MaxGenerationSeconds)+store.ClaimOverheadSeconds) * time.Second; got-claim < 480*time.Second {
 			t.Fatal("handoff room", tc.seconds, got-claim)
 		}
 		if got > time.Hour {
@@ -50,6 +51,8 @@ func TestCommandLifetimeCoversTheToolchainStart(t *testing.T) {
 		{900, 0, 27*time.Minute + 20*time.Second},
 		{900, executor.ToolchainStartSeconds, 30*time.Minute + 20*time.Second},
 		{900, store.MaxStartSeconds + 600, 32*time.Minute + 20*time.Second},
+		{1800, executor.ToolchainStartSeconds, 45*time.Minute + 20*time.Second},
+		{1800, store.MaxStartSeconds + 600, 47*time.Minute + 20*time.Second},
 		{600, -5, 22*time.Minute + 20*time.Second},
 	} {
 		got := CommandLifetime(tc.seconds, tc.start)
@@ -57,7 +60,7 @@ func TestCommandLifetimeCoversTheToolchainStart(t *testing.T) {
 			t.Fatal("lifetime", tc.seconds, tc.start, got)
 		}
 		start := max(0, min(tc.start, store.MaxStartSeconds))
-		claim := time.Duration(min(tc.seconds, 900)+store.ClaimOverheadSeconds+start) * time.Second
+		claim := time.Duration(min(tc.seconds, executor.MaxGenerationSeconds)+store.ClaimOverheadSeconds+start) * time.Second
 		if got-claim != 480*time.Second || got > time.Hour {
 			t.Fatal("handoff room or verifier bound", tc.seconds, tc.start, got-claim)
 		}
@@ -72,7 +75,7 @@ func TestLifecycleClaimKeepsACaptureMarginInTheWorstCase(t *testing.T) {
 	if store.ClaimOverheadSeconds != 260 || time.Duration(store.ClaimCaptureSeconds)*time.Second < podtransport.ExportBound+10*time.Second {
 		t.Fatal("claim overhead", store.ClaimOverheadSeconds, store.ClaimCaptureSeconds)
 	}
-	for _, seconds := range []int{180, 600, 750, 900} {
+	for _, seconds := range []int{180, 600, 750, 900, 1800} {
 		for _, start := range []int{0, executor.ToolchainStartSeconds} {
 			claim := seconds + store.ClaimOverheadSeconds + start
 			worst := store.ClaimReadinessSeconds + start + store.ClaimLauncherSeconds + seconds

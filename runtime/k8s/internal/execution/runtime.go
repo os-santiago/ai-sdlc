@@ -215,12 +215,13 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 }
 
 // capturedState is the worker's log line for a captured candidate: the
-// step-budget marker and the step trace summary (steptrace attribute form),
+// budget marker (step-budget or time-budget) and the step trace summary (steptrace attribute form),
 // both evaluation data only; the candidate goes through the same gates.
 func capturedState(record store.CandidateRecord) string {
 	state := "candidate-captured"
-	if record.GenerationEnded == candidate.GenerationEndedStepBudget {
-		state += " generationEnded=" + candidate.GenerationEndedStepBudget
+	switch record.GenerationEnded {
+	case candidate.GenerationEndedStepBudget, candidate.GenerationEndedTimeBudget:
+		state += " generationEnded=" + record.GenerationEnded
 	}
 	if trace, err := steptrace.DecodeRecord(record.Trace); err == nil {
 		state += " trace=" + trace.Counts().Attribute()

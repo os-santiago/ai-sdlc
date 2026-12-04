@@ -158,9 +158,12 @@ not a strict per-operation security quota. A run that ends on its step budget
 is not a success. When the launcher establishes that the step budget, not the
 time budget, ended SCC, it exits 25 and the controller exports the workspace's
 change, if any, through the same capture bounds as a clean exit; independent
-verification and review then decide, exactly as for any candidate. Time-outs
-and every other nonzero exit still stop before export. See
-[step-budget exit 25](executor-failure-diagnostics.md#step-budget-exit-25).
+verification and review then decide, exactly as for any candidate. A run that
+SCC ended on its time budget exits 26 and is exported the same way, when the
+claim still has room for the export and capture. The launcher's kill at
+`maxSeconds` (124) and every other nonzero exit still stop before export. See
+[step-budget exit 25](executor-failure-diagnostics.md#step-budget-exit-25) and
+[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26).
 
 The offline regression runs the actual SCC process from an immutable executor
 image against a deterministic loopback provider, with no credentials or external
@@ -191,7 +194,7 @@ take minutes. The candidate and verification installations accept two options:
 ./install.sh local ... --model-upstream upstream.json --generation-seconds 900 --generation-steps 48
 ```
 
-`--generation-seconds` (600-900, default 600) sets the profile's `maxSeconds`,
+`--generation-seconds` (600-1800, default 600) sets the profile's `maxSeconds`,
 and `--generation-steps` (24-48, default 24) sets its `maxSteps`. A local
 installation configuration can record the same choice as `generationSeconds`
 and `generationSteps`. The values are written into the reviewed execution
@@ -237,11 +240,47 @@ times the model calls (and provider tokens) of the 32-step installation, 48
 instead of 32 across both attempts. An easy issue that finishes early is
 unaffected: calls are spent only when the generator makes them, and the cap
 only allows more. The generation time budget (`--generation-seconds`, at most
-900 seconds) is unchanged and can end a slow model's generation before its
-calls run out. The selected step budget is part of the reviewed configuration:
+1,800 seconds, see below) can end a slow model's generation before its calls
+run out. The selected step budget is part of the reviewed configuration:
 an installation that wants 48 calls is reinstalled with `--generation-steps
 48`, and installations that keep 24 to 32 steps keep their configuration bytes
 and digest.
+
+#### Generation time maximum and cost
+
+The generation time budget admits up to 1,800 seconds
+([#986](https://github.com/os-santiago/ai-sdlc/issues/986); it was 900). With
+a hosted model bridge that answers in about a minute per call, 900 seconds
+held about 13 to 15 calls, well below the 36 calls a first attempt gets at 48
+steps, and a repair child got even less time. At 1,800 seconds the same bridge
+can use about 28 to 30 calls in one generation.
+
+The cost is wall-clock time per issue. A generation may now hold its executor
+Pod, its worker slot and its claim for up to 30 minutes instead of 15, and an
+issue that needs a first attempt and its one repair (review or verification)
+can spend up to about 30 minutes of generation on each before verification and
+review. The timing envelope below grows with it: at 1,800 s the lifecycle
+claim is 2,060 s, the Pod deadline 2,220 s and the signed command 42 minutes
+20 seconds (45 minutes 20 seconds with a toolchain start, and at most 47
+minutes 20 seconds at the 300 s start bound), still under the
+one-hour bound every command verifier enforces and under the 55-minute repair
+window, so a repair child gets the same window as its original attempt. With
+fewer workers than issues, a longer budget also delays the next issue in the
+queue by as much. Model calls and tokens are bounded separately (the call cap
+above): a longer budget lets a slow model reach them, it does not raise them.
+An easy issue that finishes early is unaffected: SCC ends when the generator
+does.
+
+The runtime's bound is one constant (`executor.MaxGenerationSeconds`, and the
+same value for the store's lifecycle binding). The generator tool window keeps
+its own 120-900 s range, and `--generation-tool-seconds` plus one model call
+window must still fit `--generation-seconds`. The reviewer keeps its 180 s
+profile. No database check bounds the budget, so no migration is needed.
+Installations at or below 900 seconds keep byte-identical configuration and
+digests, and every compiled workload is unchanged at those budgets. Changing
+an installed budget, for example from 900 to 1,800 seconds, requires a
+reinstallation with the new `--generation-seconds`, like any other budget
+change.
 
 #### Answer-token bound
 
@@ -292,12 +331,12 @@ bound would change the reviewed configuration without changing any answer.
 
 All bounds below grow second for second with the seconds above 600:
 
-| Bound | Default (600 s) | At 900 s | Margin it keeps |
-| --- | --- | --- | --- |
-| Lifecycle claim: `maxSeconds` + 260 s (`store.ClaimOverheadSeconds`): 120 s Pod readiness, 80 s launcher start wait and baseline, 60 s capture margin | 860 s | 1,160 s | 60 s for export and capture after a worst-case start and a whole generation |
-| Executor Pod `activeDeadlineSeconds` | 1,020 s | 1,320 s | 160 s beyond the claim |
-| Launcher's absolute bound from process start | 980 s | 1,280 s | 380 s beyond `maxSeconds`; ends 40 s before the Pod deadline |
-| Signed execution command and the worker's bound on one poll | 22 min 20 s | 27 min 20 s | 480 s beyond the claim for queueing, preparation and the verification handoff |
+| Bound | Default (600 s) | At 900 s | At 1,800 s | Margin it keeps |
+| --- | --- | --- | --- | --- |
+| Lifecycle claim: `maxSeconds` + 260 s (`store.ClaimOverheadSeconds`): 120 s Pod readiness, 80 s launcher start wait and baseline, 60 s capture margin | 860 s | 1,160 s | 2,060 s | 60 s for export and capture after a worst-case start and a whole generation |
+| Executor Pod `activeDeadlineSeconds` | 1,020 s | 1,320 s | 2,220 s | 160 s beyond the claim |
+| Launcher's absolute bound from process start | 980 s | 1,280 s | 2,180 s | 380 s beyond `maxSeconds`; ends 40 s before the Pod deadline |
+| Signed execution command and the worker's bound on one poll | 22 min 20 s | 27 min 20 s | 42 min 20 s | 480 s beyond the claim for queueing, preparation and the verification handoff |
 
 The claim covers every step the worker runs under it at its bound: the Pod's
 readiness budget (`podtransport.StartBudget`, 120 s), the launcher's start
@@ -321,12 +360,14 @@ command grew by the same 140 s so the handoff keeps its 480 s.
 With a [generation toolchain](project-manifest-installation.md#optional-a-toolchain-for-the-generator),
 the executor Pod first pulls the pinned verification image and copies the
 toolchain. That start adds 180 s to the readiness budget (120 s to 300 s), to
-the lifecycle claim (1,040 s at the default budget, 1,340 s at 900 s) and to
-the Pod deadline (1,200 s at the default budget, 1,500 s at 900 s), so the
+the lifecycle claim (1,040 s at the default budget, 1,340 s at 900 s, 2,240 s
+at 1,800 s) and to the Pod deadline (1,200 s at the default budget, 1,500 s at
+900 s, 2,400 s at 1,800 s), so the
 claim and the Pod keep their margins. The launcher's
 bound starts with the worker, after the copy, and does not change. The
 signed command and the worker's poll bound grow by the same 180 s (25 minutes
-20 seconds at the default budget, 30 minutes 20 seconds at 900 s), so they
+20 seconds at the default budget, 30 minutes 20 seconds at 900 s, 45 minutes
+20 seconds at 1,800 s), so they
 keep 480 s beyond the longer claim, well under the one-hour bound every
 command verifier enforces. Without a toolchain none of them adds these 180 s.
 
@@ -352,9 +393,11 @@ Above the default, SCC therefore receives a shorter `--max-seconds`: one call
 window plus its 15-second provider-wait slack earlier, capped at an eighth of
 the budget and taken only from the seconds above 600. The last call it starts
 can usually answer before the kill, and SCC then stops with exit 22 and its
-summary (a time-out, which stops before export). Examples: 600 s (default) keeps exactly 600, as before; 650 s gives
-600; 700 s gives 625; 900 s gives 825; and 900 s with a 330-second call window
-gives 788. SCC never receives less than the 600 seconds it had before. To make
+summary (a time-out, exported as the
+[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26)).
+Examples: 600 s (default) keeps exactly 600, as before; 650 s gives 600; 700 s
+gives 625; 900 s gives 825; 900 s with a 330-second call window gives 788;
+1,800 s gives 1,725, and 1,575 with a call window of 210 seconds or more. SCC never receives less than the 600 seconds it had before. To make
 time-outs end gracefully, select a budget at least one call window plus 15
 seconds above 600. See [executor failure diagnostics](executor-failure-diagnostics.md).
 

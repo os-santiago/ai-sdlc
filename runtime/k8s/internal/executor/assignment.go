@@ -227,6 +227,14 @@ func (p Profile) CallWindow() time.Duration {
 // were sized for. Every bound below equals its original value at or below it.
 const BaseSeconds = 600
 
+// MaxGenerationSeconds is the largest reviewed generation budget (a
+// profile's maxSeconds). Every bound that grows with the budget (the Pod
+// deadline, the launcher's process bound, SCC's margin, the lifecycle claim
+// and the command lifetime) derives from it and stays below the one-hour
+// bound every command verifier enforces. It was 900 s before issue #986;
+// every bound at or below 900 s is unchanged.
+const MaxGenerationSeconds = 1800
+
 // The launcher's bounds before it starts the generation's clock: the start
 // wait for the worker's start marker (which covers the source import) and the
 // baseline. The lifecycle claim reserves both (store.ClaimLauncherSeconds).
@@ -254,9 +262,9 @@ func RepairGenerationSeconds(maxSeconds int, expiresAt int64, now time.Time) (in
 	return min(maxSeconds, remaining), true
 }
 
-// extraSeconds is the reviewed generation time above BaseSeconds (0-300).
+// extraSeconds is the reviewed generation time above BaseSeconds (0-1,200).
 func (p Profile) extraSeconds() int {
-	return max(0, min(p.MaxSeconds, 900)-BaseSeconds)
+	return max(0, min(p.MaxSeconds, MaxGenerationSeconds)-BaseSeconds)
 }
 
 // SCCSeconds is the generation budget handed to SCC. SCC checks its time budget
@@ -277,7 +285,8 @@ func SCCSeconds(p Profile) int {
 }
 
 // PodDeadlineSeconds is the executor Pod's activeDeadlineSeconds: the original
-// 1,020 s plus the generation seconds above 600 (at most 1,320 s at 900). The
+// 1,020 s plus the generation seconds above 600 (1,320 s at 900, at most
+// 2,220 s at 1,800). The
 // Pod therefore keeps the same 160 s beyond the lifecycle claim (MaxSeconds
 // plus store.ClaimOverheadSeconds, 260 s) at every reviewed budget, and the
 // default workload is unchanged. The Pod is created after the claim starts,
@@ -287,7 +296,8 @@ func PodDeadlineSeconds(p Profile) int {
 }
 
 // ProcessSeconds is the launcher's absolute bound from process start: the
-// original 980 s plus the generation seconds above 600 (at most 1,280 s). It
+// original 980 s plus the generation seconds above 600 (1,280 s at 900, at
+// most 2,180 s at 1,800). It
 // keeps 380 s beyond MaxSeconds for the bounded start wait (60 s), baseline
 // (20 s), source verification and SCC exit, and always ends 40 s before the
 // Pod deadline.
@@ -338,7 +348,7 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if verificationRepair {
 		keys = append(keys, "verificationRepair")
 	}
-	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > modelmailbox.MaxRequests || p.MaxSeconds < 1 || p.MaxSeconds > 900 || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
+	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > modelmailbox.MaxRequests || p.MaxSeconds < 1 || p.MaxSeconds > MaxGenerationSeconds || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
 		return Profile{}, ErrInvalid
 	}
 	if p.MaxRepairs < 0 || p.MaxRepairs > 1 {
@@ -491,6 +501,13 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 // change, for independent verification and review; it is not success.
 const StepBudgetExitCode = candidate.StepBudgetExitCode
 
+// TimeBudgetExitCode is the launcher's own exit code for an SCC generation
+// that ended with SCC's exit 22 once SCC's time budget had elapsed on the
+// launcher's clocks (budgetExitCode). Like StepBudgetExitCode it is outside
+// SCC's documented codes; the controller exports such a run's candidate
+// when the workspace holds a change and the claim still has room for it.
+const TimeBudgetExitCode = candidate.TimeBudgetExitCode
+
 // budgetExitCode classifies SCC's exit 22 from facts the launcher measures
 // itself, never from SCC's output, summary or audit log, which the generated
 // tools can write. The pinned SCC ends a generation run with exit 22 for its
@@ -502,16 +519,23 @@ const StepBudgetExitCode = candidate.StepBudgetExitCode
 // while a host or VM is suspended, and the wall clock can be stepped, so only
 // when both readings are strictly below SCC's time budget (the larger is
 // compared) can the time budget not have ended the run: it is the step
-// budget. At or after that point the cause is ambiguous (a step budget
-// reached at the deadline looks the same), so the run keeps exit 22 and stops
-// as before. Reviewer runs always keep exit 22. A change of the worker image's
+// budget. At or after that point the run ended on its time budget, or on a
+// step budget reached at the same moment (which looks the same): either way
+// on a budget, so it is TimeBudgetExitCode. SCC ends a time-budget run only
+// between steps (it checks before each model call), so the workspace holds
+// what its completed tool steps wrote; the launcher kills SCC's process group
+// before it exits, so nothing writes to the workspace after the exit.
+// Reviewer runs always keep exit 22. A change of the worker image's
 // SCC_ENGINE_PIN must recheck that SCC still orders its budget checks this way.
 func budgetExitCode(p Profile, monotonic, wall time.Duration) int {
+	if p.Version != ProfileVersion {
+		return 22
+	}
 	elapsed := max(monotonic, wall)
-	if p.Version == ProfileVersion && elapsed >= 0 && elapsed < time.Duration(SCCSeconds(p))*time.Second {
+	if elapsed >= 0 && elapsed < time.Duration(SCCSeconds(p))*time.Second {
 		return StepBudgetExitCode
 	}
-	return 22
+	return TimeBudgetExitCode
 }
 
 // reviewItemsBytes is the room an ExternalReviewItems member may take beyond

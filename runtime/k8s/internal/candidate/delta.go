@@ -24,6 +24,20 @@ var ErrInvalid = errors.New("invalid or oversized unvalidated candidate delta")
 // run's workspace is exported like a clean exit when it holds a change.
 const StepBudgetExitCode = 25
 
+// TimeBudgetExitCode is the executor launcher's exit code for a generation
+// that SCC ended with its exit 22 (BUDGET_EXCEEDED) once its time budget had
+// elapsed on the launcher's own clocks: the time budget, or a step budget
+// reached at the same moment, which the launcher cannot tell apart. Either
+// way the generation ended on a budget, not on an error, so its workspace is
+// exported like a step-budget run's when the claim still has room for it.
+const TimeBudgetExitCode = 26
+
+// BudgetExitCode reports whether code is one of the launcher's budget exit
+// codes, whose workspace is exported for independent verification.
+func BudgetExitCode(code int32) bool {
+	return code == StepBudgetExitCode || code == TimeBudgetExitCode
+}
+
 // NoChangeExitCode is SCC's exit code for a run that ended cleanly without
 // mutating the workspace (engine.SCCNoChanges). The executor reports it as a
 // nonzero worker exit, so the attempt stops before export.
@@ -34,6 +48,21 @@ const NoChangeExitCode = 10
 // verification, review, publication and merge never read it, and it grants
 // nothing.
 const GenerationEndedStepBudget = "step-budget"
+
+// GenerationEndedTimeBudget is the same marker for a generation that ended on
+// its time budget (TimeBudgetExitCode).
+const GenerationEndedTimeBudget = "time-budget"
+
+// GenerationEnded is the marker of a budget exit code, or "" for any other.
+func GenerationEnded(code int32) string {
+	switch code {
+	case StepBudgetExitCode:
+		return GenerationEndedStepBudget
+	case TimeBudgetExitCode:
+		return GenerationEndedTimeBudget
+	}
+	return ""
+}
 
 type Identity struct {
 	Mode   uint32 `json:"mode"`

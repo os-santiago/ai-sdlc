@@ -118,7 +118,7 @@
     "generationSeconds": {
       "type": "integer",
       "minimum": 600,
-      "maximum": 900,
+      "maximum": 1800,
       "description": "Generation time budget in seconds, recorded in the execution configuration; defaults to 600. Requires the candidate or verification profile."
     },
     "generationSteps": {

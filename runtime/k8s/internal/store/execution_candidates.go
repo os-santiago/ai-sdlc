@@ -16,9 +16,10 @@ type CandidateRecord struct {
 	RequestID, AllocationID, PodUID, SourceSHA                       string
 	SourceTreeSHA256, CandidateTreeSHA256, ExportSHA256, DeltaSHA256 string
 	ExportBytes, Changes, ModelCalls                                 int
-	// GenerationEnded is empty for a clean generator exit and
+	// GenerationEnded is empty for a clean generator exit,
 	// candidate.GenerationEndedStepBudget when the generator ended on its
-	// tool-step budget. It is derived from the durable export receipt and the
+	// tool-step budget and candidate.GenerationEndedTimeBudget when it ended
+	// on its time budget. It is derived from the durable export receipt and the
 	// retained worker-exit observation, for evaluation only.
 	GenerationEnded string
 	// Trace is the stored generation step trace (steptrace.Record.Encode),
@@ -96,15 +97,15 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
 		}
 		switch *receipt.ExitCode {
 		case 0:
-		case candidate.StepBudgetExitCode:
-			// A step-budget exit is captured only with its worker-exit
-			// observation already retained for the same Pod, so the durable
-			// diagnostic always marks the candidate.
+		case candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode:
+			// A budget exit (step or time) is captured only with its
+			// worker-exit observation already retained for the same Pod and
+			// code, so the durable diagnostic always marks the candidate.
 			var observed bool
-			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_failures WHERE request_id=$1 AND pod_uid=$2 AND exit_code=$3)`, l.Claim.ID, pod, candidate.StepBudgetExitCode).Scan(&observed) != nil || !observed {
+			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_failures WHERE request_id=$1 AND pod_uid=$2 AND exit_code=$3)`, l.Claim.ID, pod, *receipt.ExitCode).Scan(&observed) != nil || !observed {
 				return ErrExecution
 			}
-			result.GenerationEnded = candidate.GenerationEndedStepBudget
+			result.GenerationEnded = candidate.GenerationEnded(*receipt.ExitCode)
 		default:
 			return ErrExecution
 		}

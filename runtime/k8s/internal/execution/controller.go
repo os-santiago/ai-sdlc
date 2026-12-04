@@ -338,13 +338,23 @@ func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
 // finishGeneration decides, after the original worker exited, whether its
 // workspace is exported and captured. driven is nil for exit zero or the
 // nonzero exit driveModel observed. A nonzero exit stops before export, with
-// one exception: the launcher's step-budget code, once its observation is
-// retained (that row is the candidate's durable marker), goes through the
-// same export and capture as exit zero, with every bound, and then the same
-// independent verification and review. A step-budget run that left no change
-// stops as the worker exit it is.
+// two exceptions: the launcher's budget codes (candidate.BudgetExitCode), the
+// step budget and the time budget. Once such an exit's observation is
+// retained (that row is the candidate's durable marker), the run goes
+// through the same export and capture as exit zero, with every bound, and
+// then the same independent verification and review. The original worker
+// has exited before the export starts: the launcher kills SCC's process group
+// before it exits, and the export requires the worker's terminated state.
+//
+// A step-budget run that left no change stops as the worker exit it is. A
+// time-budget run that left no change goes to the capture, which refuses it
+// with its named reason (capture-no-change, or repair-no-change for a repair
+// whose net tree is unchanged) and its trace counts. A time-budget run ends
+// close to the claim's end, so its export is cut to keep the capture's own
+// bound (captureBound) before the claim, or the command, ends; when no room
+// is left it stops as capture-claim-lapsed without exporting.
 func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd, driven error, stage *string) (record store.CandidateRecord, err error) {
-	stepBudget := false
+	budget := int32(0)
 	if driven != nil {
 		var failure nonzeroWorkerExit
 		if !errors.As(driven, &failure) {
@@ -352,10 +362,24 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		uid, container, code, observationErr := end.WorkerFailure(ctx)
 		recorded := observationErr == nil && code == failure.code && db.RecordExecutionFailure(ctx, l.durable, uid, container, code) == nil
-		if failure.code != candidate.StepBudgetExitCode || !recorded {
+		if !candidate.BudgetExitCode(failure.code) || !recorded {
 			return record, workerFailure{code: failure.code, recorded: recorded, stage: workerExitStage(l.prepared.assignment, failure.code)}
 		}
-		stepBudget = true
+		budget = failure.code
+	}
+	// The capture's deadline: the claim, or ctx (the command's lifetime) when
+	// it ends first.
+	deadline := l.durable.Claim.Until
+	if effective, ok := ctx.Deadline(); ok && effective.Before(deadline) {
+		deadline = effective
+	}
+	reserve := deadline.Add(-captureBound)
+	if budget == candidate.TimeBudgetExitCode && time.Until(reserve) < time.Second {
+		failure := captureFailure{reason: candidate.RefusalClaimLapsed}
+		l.stopped = true
+		stopRefusedCapture(db, l.durable.Claim, failure.reason)
+		*stage = failure.stage()
+		return record, failure
 	}
 	*stage = "export"
 	var exported []byte
@@ -363,7 +387,13 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	// own named step is kept from inside the operation.
 	var exportErr error
 	if err = l.RunEffect(ctx, *stage, func(ctx context.Context, in EffectInput) (store.LifecycleResult, error) {
-		raw, code, e := end.Export(ctx)
+		exportCtx := ctx
+		if budget == candidate.TimeBudgetExitCode {
+			var cancel context.CancelFunc
+			exportCtx, cancel = context.WithDeadline(ctx, reserve)
+			defer cancel()
+		}
+		raw, code, e := end.Export(exportCtx)
 		exported, exportErr = raw, e
 		return store.LifecycleResult{UID: in.PodUID, Digest: workspacebundle.Digest(raw), Bytes: len(raw), ExitCode: &code}, e
 	}); err != nil {
@@ -377,18 +407,14 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	// the claim and ctx (the command's lifetime, which can end first) keep
 	// the capture's own bound after it, so it never costs the capture margin.
 	var trace *steptrace.Trace
-	deadline := l.durable.Claim.Until
-	if effective, ok := ctx.Deadline(); ok && effective.Before(deadline) {
-		deadline = effective
-	}
-	if deadline = deadline.Add(-captureBound); time.Until(deadline) > time.Second {
-		traceCtx, cancel := context.WithDeadline(ctx, deadline)
+	if time.Until(reserve) > time.Second {
+		traceCtx, cancel := context.WithDeadline(ctx, reserve)
 		if t, ok := end.Trace(traceCtx); ok {
 			trace = &t
 		}
 		cancel()
 	}
-	if stepBudget && l.Unchanged(exported) {
+	if budget == candidate.StepBudgetExitCode && l.Unchanged(exported) {
 		failure := workerFailure{code: candidate.StepBudgetExitCode, recorded: true}
 		if trace != nil {
 			failure.trace = steptrace.Record{Trace: *trace, TestFiles: 0}.Counts().Attribute()
@@ -398,8 +424,9 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	*stage = "capture"
 	record, err = l.CaptureCandidateTraced(ctx, exported, trace)
 	if err != nil {
-		// A refused capture names its reason and, like a step-budget run
-		// that left no change, carries the trace counts for the log line.
+		// A refused capture names its reason (also for a time-budget run
+		// that left no change) and, like a step-budget run that left no
+		// change, carries the trace counts for the log line.
 		// Its test files are not counted: the delta may not exist.
 		failure := captureFailure{reason: CaptureRefusalReason(err)}
 		if trace != nil {

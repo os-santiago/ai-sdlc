@@ -1,8 +1,9 @@
 # Executor failure diagnostics
 
 A nonzero exit from the original executor stops the attempt before candidate
-export, with one exception: the [step-budget exit](#step-budget-exit-25), whose
-change is exported for independent verification and review. The controller
+export, with two exceptions: the [step-budget exit](#step-budget-exit-25) and
+the [time-budget exit](#time-budget-exit-26), whose change is exported for
+independent verification and review. The controller
 reobserves that same Pod and container instance, including the termination
 container ID and zero restarts. Within the original live claim it appends the
 bounded exit code to `execution_failures`, then cleans up.
@@ -12,8 +13,9 @@ the database observation time, update or delete a diagnostic. Identical repeated
 observations retain the original timestamp; contradictory observations reject.
 No failure observation grants a candidate, retry, claim renewal or release.
 One observation is also a precondition: a candidate after the
-[step-budget exit](#step-budget-exit-25) is captured only when its code-25 row
-exists for the same request and Pod. The row still grants nothing by itself;
+[step-budget exit](#step-budget-exit-25) or the
+[time-budget exit](#time-budget-exit-26) is captured only when its code-25 or
+code-26 row exists for the same request and Pod. The row still grants nothing by itself;
 the comment in migration 0034 predates this and migrations are not edited.
 
 `workerExitCode` is the observed launcher exit code. The launcher can collapse
@@ -35,8 +37,10 @@ When the installed `maxSeconds` is above the 600-second default, SCC receives a
 shorter time budget than the launcher's kill: one call window plus 15 seconds
 earlier, at most an eighth of `maxSeconds`, and taken only from the seconds above
 600 (825 of 900 seconds with the default window). SCC checks that budget before
-each model call, so a run that runs out of time then normally ends as
-`worker-exit workerExitCode=22`, with no call in flight, instead of exit 124. At
+each model call, so a run that runs out of time then normally ends with SCC's
+exit 22, which the launcher reports as the
+[time-budget exit 26](#time-budget-exit-26), with no call in flight, instead of
+exit 124. At
 the default 600 seconds SCC keeps the full 600, exactly as before, so a
 time-out with a call in flight still ends with 124. Code 124 also remains
 possible above the default when the last call or tool outlasts the margin, for
@@ -61,9 +65,9 @@ generated tools can write:
 - If SCC exits 22 while both readings are strictly below its time budget
   (`--max-seconds`, above), the time budget cannot have ended it: the launcher
   exits **25**, the step budget.
-- At or after that point the cause is ambiguous, because a step budget reached
-  at the deadline looks the same, so the launcher keeps **22**. A time-out
-  therefore stays exit 22 and stops before export, as before. Reviewer runs
+- At or after that point the launcher exits **26**, the
+  [time budget](#time-budget-exit-26). A step budget reached at the deadline
+  looks the same; either way the generation ended on a budget. Reviewer runs
   always keep 22.
 
 A step budget ending is a generator efficiency signal, not a safety signal: in
@@ -97,12 +101,53 @@ It applies on the bundled agent-CLI path as on a model upstream; there the
 16-call ledger usually ends a run first, as a provider refusal rather than an
 exit 22.
 
+#### Time-budget exit 26
+
+Issue #986 (quarkus issue 23): a review repair made 15 model calls in about
+14 minutes through a hosted model bridge, started its first CI tool run at the
+end, and SCC ended on its time budget with exit 22. The flow stopped as
+`worker-exit-22` and the repair's edits were lost, although a step-budget run
+with the same edits would have been exported.
+
+The launcher now exits **26** when SCC exits 22 at or after its time budget
+(the rule above). SCC ends such a run only between steps, before a model call,
+so the workspace holds what its completed tool steps wrote; the launcher kills
+SCC's process group before it exits, and the export starts only once the
+worker container is observed terminated, so nothing writes to the workspace
+during the export. On exit 26 the controller does what it does on exit 25,
+with one more bound:
+
+- It retains the observation in `execution_failures` (code 26) first. Without
+  it, the attempt stops before export.
+- A time-budget run ends close to the end of its lifecycle claim. The export is
+  cut so that the capture keeps its own bound (20 s) before the claim, or the
+  command's lifetime, ends, as the [step trace](generation-step-trace.md) read
+  does. When less than one second is left before that reserve, the attempt
+  stops as `capture-claim-lapsed` without exporting.
+- The export and capture run with every bound of a clean exit. The store
+  accepts a code-26 export receipt only with the code-26 row for the same Pod.
+- A run that left no change goes to the capture, which refuses it with its
+  named reason: `capture-no-change`, or `repair-no-change` for a repair whose
+  net tree is the rejected candidate's. The stop carries the trace counts, and
+  the observed exit 26 stays in `execution_failures`.
+
+A captured time-budget candidate is logged as `candidate reconciliation:
+candidate-captured generationEnded=time-budget trace=...`, with the same durable
+records as a step-budget candidate (code 26 instead of 25). It is the same
+unvalidated data as any other candidate and goes through the same verification
+and independent review. Exit 124, the launcher's kill at `maxSeconds` with a
+call or tool still in flight, still stops before export: SCC did not end the
+run itself.
+
+This changes no configuration: the execution configuration, its digest and
+every compiled workload are unchanged.
+
 #### Telling a time-out from a step-budget stop
 
-Exit 25 is a step-budget stop. Exit 22 is now a time-out, or a step-budget stop
-reached at SCC's time budget. Before this launcher, code 22 covered both
-budgets; for those older records, or to look into an exit 22, use the durable
-records:
+Exit 25 is a step-budget stop. Exit 26 is a time-out, or a step-budget stop
+reached at SCC's time budget. A generation no longer reports exit 22. Before
+these launchers, code 22 covered both budgets; for those older records, or to
+look into an exit 26, use the durable records:
 
 - **Elapsed time.** Compare `execution_failures.observed_at` with the attempt's
   `execution_lifecycles.created_at`. A time-out ends at or after SCC's
@@ -470,7 +515,7 @@ changed nothing net, which stops as `repair-no-change`.
 | Reason | Stage in the log and metric | Meaning | Flow console |
 |---|---|---|---|
 | `repair-unchanged-tree` | `repair-no-change` | A repair's net tree equals the tree it was asked to change: for a verification or review repair, the rejected candidate's tree; for an external review repair, its starting tree once the declaration is taken out. The repair can have edited files and run `build_test` and still addressed nothing. | `stopped-safely`, `repair-no-change` |
-| `no-change` | `capture-no-change` | The export's tree equals the original source tree. | `stopped-safely` |
+| `no-change` | `capture-no-change` | The export's tree equals the original source tree, including after a [time-budget exit](#time-budget-exit-26) that changed nothing. | `stopped-safely` |
 | `export-size` | `capture-export-size` | The export was empty or over the wire bound. | `failed` |
 | `bundle` | `capture-bundle` | The export, or its tree digest, did not decode. The export step already checks the bundle (`export-decode`), so this is unexpected. | `stopped-safely` |
 | `external-review-declaration` | `capture-external-review-declaration` | An external review repair's declaration of the items it addressed was malformed, or named an unknown or repeated item. | `failed` |
@@ -478,7 +523,7 @@ changed nothing net, which stops as `repair-no-change`.
 | `delta-build` | `capture-delta-build` | The delta could not be built, reconstructed or encoded within its bounds, for example too many changes, or an export bound to another source. | `failed` |
 | `store` | `capture-store` | The capture transaction refused or failed. It rechecks the export receipt (Pod, exit code, digest and size) and every model call's confirmed handoff, so a pending or ambiguous call stops here. | `stopped-safely` |
 | `proof-phase` | `capture-proof-phase` | Current authority was refused before or after the insert (policy, intake generation, preparation, placement, model policy or binding), or the lifecycle was not in the phase capture needs. | `stopped-safely` |
-| `claim-lapsed` | `capture-claim-lapsed` | The execution claim ended during the capture. | `stopped-safely` |
+| `claim-lapsed` | `capture-claim-lapsed` | The execution claim ended during the capture, or a [time-budget exit](#time-budget-exit-26) left less than one second before the capture's own bound, so it was not exported. | `stopped-safely` |
 | `timeout` | `capture-timeout` | The capture's own 20-second bound, or the caller's deadline, passed within the claim. | `stopped-safely` |
 | `canceled` | `capture-canceled` | The caller canceled the capture before any deadline passed. | `stopped-safely` |
 | `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |

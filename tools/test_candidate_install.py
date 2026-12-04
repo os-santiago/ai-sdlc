@@ -191,15 +191,53 @@ class CandidateInstallTests(unittest.TestCase):
                 candidate_install.desired_values(install.ROOT, lock_path, lock, generation_steps=steps)
         review = json.loads(values['review']['configJSON'])['profile']
         self.assertEqual((review['maxSeconds'], review['maxSteps']), (180, 8))
-        for seconds, steps in ((599, 24), (901, 24), (600, 23), (600, 49), (True, 24), (600, False),
+        for seconds, steps in ((599, 24), (1801, 24), (600, 23), (600, 49), (True, 24), (600, False),
                                ('900', 24), (600, 24.0), (0, 24), (-600, 24)):
             with self.subTest(seconds=seconds, steps=steps), self.assertRaises(ValueError):
                 candidate_install.desired_values(install.ROOT, lock_path, lock, generation_seconds=seconds,
                                                  generation_steps=steps, model_upstream=True)
 
+    def test_generation_seconds_maximum_is_1800(self):
+        lock_path = install.LOCAL / 'images.lock.json'
+        lock = install.image_lock(lock_path)
+        top = candidate_install.desired_values(install.ROOT, lock_path, lock, verification=True, review=True,
+                                               generation_seconds=1800, generation_steps=48, model_upstream=True)
+        self.assertEqual(json.loads(top['candidate']['configJSON'])['profile']['maxSeconds'], 1800)
+        for seconds in (1801, 3600):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(ValueError, 'from 600 to 1800'):
+                candidate_install.generation_budget(seconds)
+        # An installed 1,800 s budget is reconciled like any other, and only
+        # with the same --generation-seconds.
+        configmap = json.dumps({'data': {'config.json': top['candidate']['configJSON']}})
+        with patch.object(install, 'run', return_value=subprocess.CompletedProcess([], 0, configmap)):
+            candidate_install.require_unchanged_tool_budget(['kubectl'], top)
+            lower = candidate_install.desired_values(install.ROOT, lock_path, lock, verification=True, review=True,
+                                                     generation_seconds=900, generation_steps=48, model_upstream=True)
+            with self.assertRaisesRegex(ValueError, 'generation time budget differs.*requires a reinstallation'):
+                candidate_install.require_unchanged_tool_budget(['kubectl'], lower)
+
+    def test_existing_generation_seconds_keep_their_configuration(self):
+        # Raising the maximum to 1,800 s changes no configuration at or below
+        # 900 s: the only field a selected budget sets is the profile's
+        # maxSeconds, so 600 s and 900 s installations keep byte-identical
+        # configuration and digests.
+        lock_path = install.LOCAL / 'images.lock.json'
+        lock = install.image_lock(lock_path)
+        for kwargs in ({}, {'verification': True, 'review': True, 'repair': True},
+                       {'verification': True, 'review': True, 'model_upstream': True, 'generation_steps': 48}):
+            default = candidate_install.desired_values(install.ROOT, lock_path, lock, **kwargs)
+            for seconds in (600, 900, 1800):
+                selected = candidate_install.desired_values(install.ROOT, lock_path, lock, generation_seconds=seconds, **kwargs)
+                expected = json.loads(json.dumps(default))
+                config = json.loads(expected['candidate']['configJSON'])
+                config['profile']['maxSeconds'] = seconds
+                expected['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
+                with self.subTest(seconds=seconds, **{k: str(v) for k, v in kwargs.items()}):
+                    self.assertEqual(json.dumps(selected, sort_keys=True), json.dumps(expected, sort_keys=True))
+
     def test_generation_budget_option_is_validated_before_tools(self):
         base = ['plan', '--profile', 'candidate']
-        invalid = [base + ['--generation-seconds', '599'], base + ['--generation-seconds', '901'],
+        invalid = [base + ['--generation-seconds', '599'], base + ['--generation-seconds', '1801'],
                    base + ['--generation-steps', '23'], base + ['--generation-steps', '49'],
                    base + ['--generation-steps', '25'], base + ['--generation-seconds', '900', '--generation-steps', '32'],
                    ['plan', '--profile', 'shadow', '--generation-seconds', '900'],
@@ -231,7 +269,7 @@ class CandidateInstallTests(unittest.TestCase):
         with patch.object(install, 'run', return_value=subprocess.CompletedProcess([], 0, configmap)):
             with self.assertRaisesRegex(ValueError, 'tool budget differs.*requires a reinstallation'):
                 candidate_install.require_unchanged_tool_budget(['kubectl'], default)
-        for bad in (0, 901, True, '600', None):
+        for bad in (0, 1801, True, '600', None):
             config = json.loads(default['candidate']['configJSON'])
             config['profile']['maxSeconds'] = bad
             configmap = json.dumps({'data': {'config.json': json.dumps(config)}})

@@ -81,8 +81,8 @@ def load(path):
         raise ValueError('externalReviewResolveNotApplicable requires external review repair and a boolean')
     if config.get('externalReviewRepair') is True and not config.get('externalReviewActors'):
         raise ValueError('External review repair requires externalReviewActors')
-    if 'generationSeconds' in config and (type(config['generationSeconds']) is not int or not 600 <= config['generationSeconds'] <= 900):
-        raise ValueError('generationSeconds must be an integer from 600 to 900')
+    if 'generationSeconds' in config and (type(config['generationSeconds']) is not int or not 600 <= config['generationSeconds'] <= 1800):
+        raise ValueError('generationSeconds must be an integer from 600 to 1800')
     if 'generationSteps' in config and (type(config['generationSteps']) is not int or not 24 <= config['generationSteps'] <= 48):
         raise ValueError('generationSteps must be an integer from 24 to 48')
     if 'generationAnswerTokens' in config and (type(config['generationAnswerTokens']) is not int
