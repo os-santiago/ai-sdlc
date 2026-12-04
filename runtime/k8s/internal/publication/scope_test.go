@@ -148,6 +148,14 @@ func TestPrepareTreeNamesAnUnboundManifest(t *testing.T) {
 			t.Fatal(name, err)
 		}
 	}
+	// A failed reload elsewhere clears the installed manifest: a manifest
+	// repository is then not even Supported, which is ErrManifestUnbound too,
+	// never a terminal refusal.
+	project.SetInstalled(nil)
+	if _, err = PrepareTree(c, m.Digest(), source, raw); !errors.Is(err, ErrManifestUnbound) {
+		t.Fatal("cleared manifest", err)
+	}
+	project.SetInstalled(&m)
 	// Any other refusal is not ErrManifestUnbound.
 	changed := c
 	changed.DeltaSHA256 = strings.Repeat("f", 64)

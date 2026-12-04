@@ -59,16 +59,22 @@ var ErrManifestUnbound = fmt.Errorf("%w: project manifest not bound", ErrPublica
 // the bound manifest); a delta outside the manifest's publication policy is a
 // ScopeError (CheckScope).
 func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle, delta []byte) (TreePlan, error) {
-	if !project.Supported(c.Repository) || c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
+	if c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
 		return TreePlan{}, ErrPublication
 	}
+	// Whether a manifest repository is supported at all depends on the
+	// manifest installed in this process (a failed reload clears it), so an
+	// unsupported repository is ErrManifestUnbound too, never a terminal
+	// refusal. Everything below reads only the manifest bound here.
 	manifest, ok := project.Bound(c.Repository, projectSHA256)
-	if !ok {
+	if !ok || !project.Supported(c.Repository) {
 		return TreePlan{}, ErrManifestUnbound
 	}
 	if len(manifest.Recipes) > 0 {
-		// Reference repositories re-check their reviewed recipe's exact file set.
-		if _, err := verification.Prepare(c.Repository, verification.RecipeForRepository(c.Repository), "AI-SDLC validation recipe: "+verification.RecipeForRepository(c.Repository), source, delta); err != nil {
+		// Reference repositories re-check their reviewed recipe's exact file
+		// set, with the recipe the bound manifest selects.
+		recipe := verification.RecipeForManifest(c.Repository, manifest)
+		if _, err := verification.PrepareBound(c.Repository, manifest, "AI-SDLC validation recipe: "+recipe, source, delta); err != nil {
 			return TreePlan{}, ErrPublication
 		}
 	}

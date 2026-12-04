@@ -122,7 +122,7 @@ console), not a safe stop: with the manifest bound, every remaining
 pinned source and recipe (a delta that no longer matches its digest or
 candidate tree, does not apply, or breaks the reference recipe's file set),
 so retrying cannot succeed. The one refusal that depends on process state, a
-manifest the process does not have bound (`publication.ErrManifestUnbound`,
+manifest the process does not have bound or no longer supports (`publication.ErrManifestUnbound`,
 for example during a reload), keeps the request queued. When recording a refusal fails, the stop line names only its stage
 (`tree-plan` or `source`) and the next poll reaches the same refusal again. A
 schema without 0058 refuses the new reasons, so an older database keeps the

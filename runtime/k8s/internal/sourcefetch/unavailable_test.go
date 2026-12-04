@@ -3,7 +3,9 @@ package sourcefetch
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +42,33 @@ func TestUnavailableClassifiesForgeAvailability(t *testing.T) {
 		if got := Unavailable(c.err); got != c.want {
 			t.Errorf("%s: Unavailable = %v, want %v", name, got, c.want)
 		}
+	}
+}
+
+// A secondary rate limit named only in the response body, and a rate-limited
+// 403 answered to an authenticated reader (responseError), are availability
+// failures too: a token never turns a rate limit into a rejected credential.
+func TestUnavailableCoversBodyAndTokenRateLimits(t *testing.T) {
+	response := func(status int, body string) *http.Response {
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+	}
+	body := `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`
+	if e := httpSourceError(response(403, body)); !Unavailable(e) || !RateLimited(e) {
+		t.Fatal("body-only secondary rate limit", e)
+	}
+	if e := httpSourceError(response(403, `{"message":"Resource not accessible"}`)); Unavailable(e) {
+		t.Fatal("a plain 403 body is an availability failure", e)
+	}
+	authenticated := &Client{repository: "fixture/product", token: strings.Repeat("x", 40)}
+	limited := response(403, "")
+	limited.Header.Set("X-RateLimit-Remaining", "0")
+	if e := authenticated.responseError(limited); !Unavailable(e) || errors.Is(e, errCredentialRejected) {
+		t.Fatal("authenticated rate limit", e)
+	}
+	if e := authenticated.responseError(response(403, body)); !Unavailable(e) || errors.Is(e, errCredentialRejected) {
+		t.Fatal("authenticated secondary rate limit", e)
+	}
+	if e := authenticated.responseError(response(401, "")); Unavailable(e) || !errors.Is(e, errCredentialRejected) {
+		t.Fatal("authenticated 401", e)
 	}
 }
