@@ -257,11 +257,12 @@ can use about 28 to 30 calls in one generation.
 
 The cost is wall-clock time per issue. A generation may now hold its executor
 Pod, its worker slot and its claim for up to 30 minutes instead of 15, and an
-issue that needs a first attempt, a review repair and a verification repair can
-spend up to about 30 minutes of generation per attempt before verification and
+issue that needs a first attempt and its one repair (review or verification)
+can spend up to about 30 minutes of generation on each before verification and
 review. The timing envelope below grows with it: at 1,800 s the lifecycle
 claim is 2,060 s, the Pod deadline 2,220 s and the signed command 42 minutes
-20 seconds (47 minutes 20 seconds with a toolchain start), still under the
+20 seconds (45 minutes 20 seconds with a toolchain start, and at most 47
+minutes 20 seconds at the 300 s start bound), still under the
 one-hour bound every command verifier enforces and under the 55-minute repair
 window, so a repair child gets the same window as its original attempt. With
 fewer workers than issues, a longer budget also delays the next issue in the
