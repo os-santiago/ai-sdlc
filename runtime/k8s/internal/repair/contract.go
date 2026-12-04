@@ -55,6 +55,13 @@ func (r Reference) Valid() bool {
 	return common && reviewID.MatchString(r.ParentReviewID) && workspacebundle.ValidDigest(r.FeedbackSHA256) && workspacebundle.ValidDigest(r.BehaviorSHA256)
 }
 
+// NoChangeStage is the enumerated stop of a verification repair whose
+// generator finished cleanly without changing the refused candidate (SCC exit
+// 10, candidate.NoChangeExitCode). The repair left nothing to verify and the
+// work ends; the worker logs it and the flow console shows it instead of the
+// bare worker exit code.
+const NoChangeStage = "repair-no-change"
+
 // MissingTestsRefusals are the verification refusals that mean "the
 // candidate's tests do not demonstrate the change": it changed no test file
 // ("no-test-change"), or none of its tests fails on the base code

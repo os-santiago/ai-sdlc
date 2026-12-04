@@ -145,6 +145,14 @@ func TestVerificationFailurePromptIsFencedData(t *testing.T) {
 			t.Fatal("framing lacks", phrase)
 		}
 	}
+	// Verification is authoritative over a green CI tool run, and the named
+	// failing tests are investigated for order dependence (#980).
+	for _, phrase := range []string{VerificationAuthorityNote, "Verification's result is authoritative, even if a CI tool such as build_test\npasses on this tree",
+		"order dependence", "data\nassumptions", "environment differences", "change the code or the tests", `"repair-no-change"`} {
+		if !strings.Contains(framing, phrase) {
+			t.Fatal("framing lacks", phrase)
+		}
+	}
 	// The issue data and policy precede the block; the block is last.
 	if !strings.HasSuffix(prompt, end+"\n") || strings.Index(prompt, "<untrusted-issue-data>") > strings.Index(prompt, open) {
 		t.Fatal("block position")

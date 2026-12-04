@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -488,6 +490,11 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 			diagnostic := r.StopReason
 			if r.ExitCode != nil {
 				diagnostic = "worker-exit-" + exitCode
+				// A verification repair that ended without changing the
+				// refused candidate (SCC exit 10) has nothing to verify.
+				if *r.ExitCode == candidate.NoChangeExitCode && repairs[r.ID] == "verification" {
+					diagnostic = repair.NoChangeStage
+				}
 			}
 			d.emit(l, "execution", "stop", flowevent.KindStoppedSafely, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
 				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID]))), key)

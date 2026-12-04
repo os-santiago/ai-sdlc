@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
@@ -32,10 +34,44 @@ type workerFailure struct {
 	// trace is the step trace attribute (steptrace.Counts.Attribute) of a
 	// step-budget run that left no change, for the log line only.
 	trace string
+	// stage names a worker exit with a known meaning; empty is the generic
+	// worker-exit stage.
+	stage string
 }
 
-func (e workerFailure) Error() string { return "execution controller stopped: worker-exit" }
-func (e workerFailure) Unwrap() error { return ControllerError{"worker-exit"} }
+// RepairNoChangeStage is repair.NoChangeStage, the stop of a verification
+// repair that exited without changing the refused candidate.
+const RepairNoChangeStage = repair.NoChangeStage
+
+func (e workerFailure) Error() string {
+	if e.stage != "" {
+		return "execution controller stopped: " + e.stage
+	}
+	return "execution controller stopped: worker-exit"
+}
+func (e workerFailure) Unwrap() error {
+	if e.stage != "" {
+		return ControllerError{e.stage}
+	}
+	return ControllerError{"worker-exit"}
+}
+
+// workerExitStage names a nonzero worker exit of the given assignment: a
+// verification repair that exited with SCC's no-change code is
+// RepairNoChangeStage, any other exit the generic worker-exit stage ("").
+// Only the signed assignment's repair reference is read.
+func workerExitStage(assignment []byte, code int32) string {
+	if code != candidate.NoChangeExitCode {
+		return ""
+	}
+	var a struct {
+		Repair *repair.Assignment `json:"repair"`
+	}
+	if json.Unmarshal(assignment, &a) != nil || a.Repair == nil || !a.Repair.Reference.Verification() {
+		return ""
+	}
+	return RepairNoChangeStage
+}
 
 // WorkerFailureDiagnostic exposes only a finite exit code and persistence flag.
 // Unknown failures remain code zero, never a claim of successful execution.
@@ -104,7 +140,7 @@ func DiagnosticStage(err error) string {
 		}
 	}
 	switch stopped.Stage {
-	case "source-preflight-authority", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
+	case "source-preflight-authority", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
 		return stopped.Stage
 	}
 	if strings.HasPrefix(stopped.Stage, "model-") {
@@ -307,7 +343,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		uid, container, code, observationErr := end.WorkerFailure(ctx)
 		recorded := observationErr == nil && code == failure.code && db.RecordExecutionFailure(ctx, l.durable, uid, container, code) == nil
 		if failure.code != candidate.StepBudgetExitCode || !recorded {
-			return record, workerFailure{code: failure.code, recorded: recorded}
+			return record, workerFailure{code: failure.code, recorded: recorded, stage: workerExitStage(l.prepared.assignment, failure.code)}
 		}
 		stepBudget = true
 	}

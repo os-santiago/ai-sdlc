@@ -38,7 +38,8 @@ func TestMissingTestsRepairGetsOnlyFixedFeedback(t *testing.T) {
 			t.Fatal("fixed feedback", reason, prompt)
 		}
 		if strings.Contains(prompt, VerificationFailureTag) || strings.Contains(prompt, "untrusted-repair-feedback") ||
-			strings.Contains(prompt, a.Repair.Reference.FailureSHA256) || strings.Contains(prompt, a.Repair.Reference.VerificationID) {
+			strings.Contains(prompt, a.Repair.Reference.FailureSHA256) || strings.Contains(prompt, a.Repair.Reference.VerificationID) ||
+			strings.Contains(prompt, VerificationAuthorityNote) {
 			t.Fatal("missing-tests prompt carries more than its fixed feedback", reason)
 		}
 		for _, phrase := range []string{"keep the existing change", "without the change", "pass", "Never weaken, skip or delete an existing test", "This is the only repair"} {

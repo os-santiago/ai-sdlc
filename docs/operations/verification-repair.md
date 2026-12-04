@@ -221,6 +221,74 @@ without backslash, backtick or `&`. Each entry and message is JSON-quoted
 fence or add a line. The workload compiler and the launcher refuse a verification repair
 whose summary cannot be fenced or whose profile does not opt in.
 
+For a `candidate-failed` refusal, the framing also says that verification's
+result is authoritative even when a CI tool such as `build_test` passes on the
+same tree, and asks the generator to investigate each named failing test for
+order dependence, data assumptions and environment differences, then change
+the code or the tests (`executor.VerificationAuthorityNote`; see
+[CI tools and verification](#ci-tools-and-verification)). A missing-tests
+repair keeps its own fixed feedback without this text.
+
+## CI tools and verification
+
+A generator offered CI tools (`tekton.tools`, for example `build_test` on the
+`maven-build-test` pipeline) checks its work with a Tekton run, but
+verification decides. The two run the tests differently, so a test can pass in
+one and fail in the other. For quarkus-super-heroes (issue #980) the
+differences are:
+
+| | `build_test` (catalog `maven-build-test`) | Verification (manifest `verification`) |
+|---|---|---|
+| Scope | One module, the generator's `target`, run from the module directory | The manifest command, here both `rest-villains` and `rest-heroes` with `-f <module>/pom.xml`, one after the other |
+| Maven goal | `verify` | `test` |
+| Test selection | The module's `tekton.modules.<module>.mavenArgs` | The `-Dtest` and other switches in `verification.command` |
+| Services | Catalog sidecars by name: one `postgres` on `127.0.0.1:5432`, database and user `ci`, trust authentication | The manifest's `verification.services`, for example `villains-db` on 5432 and `heroes-db` on 5433, each with its own database and user |
+| Datasource env | Fixed by the catalog task: JDBC and reactive URLs both point at the one `ci` database | `verification.env`, for example a JDBC URL on `villains-db` and a reactive URL on `heroes-db` |
+| Other env | `QUARKUS_DEVSERVICES_ENABLED=false`, `TESTCONTAINERS_RYUK_DISABLED=true`, `MAVEN_OPTS=-Xmx1g` | `verification.env` only (for example `QUARKUS_OTEL_SDK_DISABLED=true`) |
+| Resources | Up to 4 CPU and 6 GiB for Maven | `verification.cpu` and `verification.memory` (2 CPU, 3 GiB) |
+| Workspace | A Tekton volume claim | An `emptyDir` |
+| Repeats | One run per call | `verification.repeat` runs, each on a fresh copy |
+
+Full parity is not possible generically: the catalog task is reviewed with a
+fixed set of named sidecars and no manifest-supplied images or environment,
+while `verification.services` and `verification.env` are arbitrary reviewed
+manifest values that the CI namespace does not admit. So the differences are
+explicit instead:
+
+- each `build_test` result names its Maven `goal`, `services` and `mavenArgs`
+  (`tektontasks.ToolResult`) after a fixed line saying the run approximates
+  verification, which is authoritative;
+- the tool's description and the generator's tool guidance say the same and
+  ask for tests that pass in any order (`executor.CIToolAuthorityNote`);
+- a `candidate-failed` repair prompt says verification's result is
+  authoritative even when `build_test` passes (above).
+
+### Test order
+
+Neither side fixes the test order. Surefire's default `runOrder` is
+`filesystem`: classes run in directory listing order, which depends on the
+file system the workspace is on (a Tekton volume claim or an `emptyDir`,
+under gVisor) and can differ between the two runs and between repeats.
+JUnit 5 orders methods within a class by a deterministic but non-obvious
+hash. A test that counts rows, or expects a given ID, after other tests
+inserted or deleted data in a shared database, or that relies on a mock's
+state another test left behind, can pass in `build_test` and fail in
+verification on the same tree. Such a test is order dependent and the fix
+belongs in the test or the code: reset or isolate the data (a transaction
+per test, a known fixture, a count relative to the state before the action),
+not a pinned `runOrder`. Verification's `repeat` exists to expose this kind
+of flakiness.
+
+### A repair without a change
+
+When the repair generation ends cleanly without changing the refused
+candidate (SCC exit 10, `engine.SCCNoChanges`), there is nothing to verify and
+the work ends. The worker logs the stop as `repair-no-change` (with
+`workerExitCode=10 failureRecorded=true`), and the flow console shows the
+child's `execution` stop with diagnostic `repair-no-change` instead of
+`worker-exit-10`. A review repair or an original generation that exits 10
+keeps `worker-exit-10`.
+
 ## Security analysis
 
 - **Untrusted origin.** Names, locations and compiler messages come from
@@ -288,6 +356,8 @@ for `terminal-rejection`, and `stopped-safely` for any other outcome, with
 attributes `repair` and `status`. The refused verification verdict names its
 decide reason (`decision`), so a missing-tests repair shows the same path as
 a `candidate-failed` one: verification, repair, then the child's generation.
+A repair child that ended without a change stops with diagnostic
+`repair-no-change` ([a repair without a change](#a-repair-without-a-change)).
 When the repaired candidate is refused, the flow ends in `terminal-rejection`
 and its trigger is that latest refusal (the child's own decide reason), not
 the refusal that started the repair. The child's model calls and captured

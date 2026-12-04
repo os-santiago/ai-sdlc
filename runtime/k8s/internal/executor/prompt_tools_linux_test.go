@@ -79,6 +79,9 @@ func TestToolPromptPlansRealisticCIRuns(t *testing.T) {
 		"Never start a run that cannot finish in time", "which changed modules were\nnot built",
 		"no build toolchain", "Check every expected value by hand")
 	mustNotContain(t, prompt, "Because you cannot run the tests", "same kind of run as verification", "The test command above")
+	// Verification, not the CI tool, decides, and tests must not depend on
+	// their order (#980).
+	mustContain(t, prompt, CIToolAuthorityNote, "Verification runs\nthe repository's own test command and decides", "Write tests that pass in any\norder")
 	if guidance, untrusted := strings.Index(prompt, "mcp__ai-sdlc__build_test"), strings.Index(prompt, "<untrusted-issue-data>"); guidance < 0 || guidance > untrusted {
 		t.Fatal("tool guidance must precede the untrusted issue block")
 	}

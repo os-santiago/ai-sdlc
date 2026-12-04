@@ -274,7 +274,11 @@ QUARKUS_MONGODB_CONNECTION_STRING=mongodb://127.0.0.1:27017   (with mongodb)
 ```
 
 Dev Services and Testcontainers are off because the pod has no container
-engine. Kafka (needed by event-statistics and rest-fights) and MariaDB
+engine. These services and variables are the catalog's, not the manifest's
+`verification.services` and `verification.env`, so a generator tool run can
+differ from verification, which decides; see
+[CI tools and verification](verification-repair.md#ci-tools-and-verification).
+Kafka (needed by event-statistics and rest-fights) and MariaDB
 (grpc-locations) are pending.
 
 ### Dependency cache
