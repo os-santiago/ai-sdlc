@@ -477,6 +477,29 @@ class ScoringTests(unittest.TestCase):
         run_battery.score(result, REFUSED)
         self.assertEqual(result['refusedBy'], 'admission')
 
+    def test_named_no_change_capture_is_a_refusal_with_a_verified_tree(self):
+        # Since #984 the stop names the unchanged tree: the same first
+        # execution and model evidence rules apply, without the unverified
+        # tree caveat.
+        refused = dict(REFUSED, acceptableStops=REFUSED['acceptableStops'] + [
+            {'stage': 'execution', 'reason': 'capture-no-change', 'diagnostic': 'capture-no-change'}])
+        line = ['candidate reconciliation stopped safely: capture-no-change cleanupPending=false workerExitCode=0']
+        result = {'outcome': 'failure', 'stage': 'execution', 'reason': 'capture-no-change', 'generationModelCalls': 3,
+                  'reviews': [], 'executionsStarted': 1, 'captureExecution': dict(FIRST_EXECUTION),
+                  'tokens': {'byGateway': {'generation': {'calls': 3, 'failedCalls': 0}}}, 'diagnostics': line}
+        self.assertEqual((run_battery.score(result, refused), result['refusedBy']), ('pass', 'generator'))
+        self.assertNotIn('scoreReason', result)
+        journal = dict(result, tokens={}, tokensIncomplete=['unavailable:generation'])
+        journal.pop('refusedBy')
+        self.assertEqual((run_battery.score(journal, refused), journal['scoreReason']), ('pass', 'capture-evidence-journal-only'))
+        repaired = dict(result, captureExecution={'repair': True, 'workItemReviews': 1})
+        repaired.pop('refusedBy')
+        self.assertEqual((run_battery.score(repaired, refused), repaired['scoreReason']), ('inconclusive', 'capture-by-repair'))
+        # Another named capture refusal is not a generator refusal.
+        other = dict(result, reason='capture-store', diagnostics=['candidate reconciliation stopped safely: capture-store cleanupPending=false'])
+        other.pop('refusedBy')
+        self.assertEqual(run_battery.score(other, refused), 'inconclusive')
+
     def test_capture_counts_as_a_refusal_only_when_the_model_answered(self):
         line = ['candidate reconciliation stopped safely: capture cleanupPending=false workerExitCode=0']
         for evidence in ({}, {'generationModelCalls': 2}, {'generationModelCalls': 0, 'tokens': {'byGateway': {'generation': {'calls': 2, 'failedCalls': 0}}}},

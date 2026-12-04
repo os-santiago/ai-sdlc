@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
@@ -348,6 +349,13 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 // Capture refuses an export that leaves the start tree unchanged, or that
 // changes a file outside the publication scope, before anything persists.
 func TestExternalRepairCaptureEnforcesScope(t *testing.T) {
+	// Each refusal is named (#984): an unchanged start tree is the repair
+	// that addressed nothing, a file outside the scope the scope refusal,
+	// and every bad declaration the declaration refusal.
+	refusals := map[string]string{"unchanged": candidate.RefusalRepairUnchangedTree, "declaration-only": candidate.RefusalRepairUnchangedTree,
+		"outside-scope": candidate.RefusalExternalReviewScope, "unknown-item": candidate.RefusalExternalReviewDeclaration,
+		"repeated-item": candidate.RefusalExternalReviewDeclaration, "malformed": candidate.RefusalExternalReviewDeclaration,
+		"extra-field": candidate.RefusalExternalReviewDeclaration, "oversized": candidate.RefusalExternalReviewDeclaration}
 	declare := func(b *workspacebundle.Bundle, body string) {
 		b.Files = append(b.Files, workspacebundle.File{Path: externalAllowedPath, Mode: 0644, Data: []byte("export const repaired = true;\n")},
 			workspacebundle.File{Path: externalreview.DeclarationPath, Mode: 0644, Data: []byte(body)})
@@ -386,8 +394,12 @@ func TestExternalRepairCaptureEnforcesScope(t *testing.T) {
 			if l.Unchanged(exported) != (name == "unchanged" || name == "declaration-only") {
 				t.Fatal("unchanged export misclassified", name)
 			}
-			if _, e := l.CaptureCandidate(context.Background(), exported); e == nil {
+			_, e := l.CaptureCandidate(context.Background(), exported)
+			if e == nil {
 				t.Fatal("external capture accepted", name)
+			}
+			if reason := execution.CaptureRefusalReason(e); reason != refusals[name] {
+				t.Fatalf("%s: refusal %q, want %q", name, reason, refusals[name])
 			}
 			var n int
 			if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM execution_candidates WHERE request_id=$1`, child.command.ID()).Scan(&n); e != nil || n != 0 {

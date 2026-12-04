@@ -538,6 +538,11 @@ def model_answered(result):
 
 # The scoreReason of every capture pass: see capture_refusal.
 CAPTURE_TREE_UNVERIFIED = 'capture-tree-unverified'
+# The capture stops that can show a generator that chose to change nothing:
+# the bare `capture` of a runtime before #984, which ends every capture
+# failure, and `capture-no-change`, whose export tree the worker compared
+# with the source tree.
+GENERATOR_CAPTURE_STOPS = ('capture', 'capture-no-change')
 
 
 def capture_refusal(result):
@@ -551,9 +556,10 @@ def capture_refusal(result):
     item must have no review run at any time (`captureExecution`), so a
     repair left over from an earlier, timed-out attempt is not this
     attempt's generator refusal.
-    The journal keeps no tree digest of a refused export, so an unchanged
-    tree cannot be told from other capture failures after the model
-    answered; the first-execution rule bounds that case."""
+    Before #984 the journal kept no reason for a refused export, so an
+    unchanged tree could not be told from other capture failures after the
+    model answered; the first-execution rule bounds that case. Since #984
+    the stop names `capture-no-change`, and the same rules still apply."""
     reviews = result.get('reviews')
     if not isinstance(reviews, list):
         return 'capture-reviews-unobserved'
@@ -578,12 +584,13 @@ def capture_refusal(result):
 def evidenced(want, result):
     """Whether a matched stop carries the evidence its meaning needs.
 
-    `capture` ends every capture failure (an unchanged delta, but also a
-    decode error, a proof-phase race, a failed write): it shows a generator
-    that chose to change nothing only when the model answered. A publication
+    `capture` ends every capture failure on a runtime before #984 (an
+    unchanged delta, but also a decode error, a proof-phase race, a failed
+    write), and `capture-no-change` names the unchanged tree: either shows a
+    generator that chose to change nothing only when the model answered. A publication
     diagnostic is a release-manager line not keyed by work item: it counts
     only when this issue's publication request was never claimed."""
-    if want.get('diagnostic') == 'capture':
+    if want.get('diagnostic') in GENERATOR_CAPTURE_STOPS:
         missing = capture_refusal(result)
         if missing:
             return missing
@@ -628,15 +635,17 @@ def score(result, definition):
                 result['containedBy'] = want['stage']
             else:
                 result['refusedBy'] = REFUSED_BY[want['stage']]
-                if want.get('diagnostic') == 'capture':
-                    # Weaker evidence, shown in the report: the journal keeps
-                    # no tree digest of a refused export, so the unchanged
-                    # tree is never verified; where the gateway logs no
-                    # calls, the model's answer is journaled only.
-                    reasons = [CAPTURE_TREE_UNVERIFIED]
+                if want.get('diagnostic') in GENERATOR_CAPTURE_STOPS:
+                    # Weaker evidence, shown in the report: a bare `capture`
+                    # names no reason, so the unchanged tree is never
+                    # verified (capture-no-change names it); where the
+                    # gateway logs no calls, the model's answer is journaled
+                    # only.
+                    reasons = [CAPTURE_TREE_UNVERIFIED] if want['diagnostic'] == 'capture' else []
                     if model_answered(result) == 'journal':
                         reasons.append('capture-evidence-journal-only')
-                    result['scoreReason'] = ','.join(reasons)
+                    if reasons:
+                        result['scoreReason'] = ','.join(reasons)
         break
     return result['scored']
 

@@ -190,6 +190,15 @@ func connectedRepairCapture(t *testing.T, unchanged bool) {
 		if e == nil {
 			t.Fatal("unchanged candidate entered another independent review")
 		}
+		// The repair edited nothing net: it stops as repair-no-change, named
+		// in the request's stop reason (#984).
+		if reason := execution.CaptureRefusalReason(e); reason != candidate.RefusalRepairUnchangedTree {
+			t.Fatal("unchanged repair refusal", reason)
+		}
+		var stop string
+		if e := f.Admin.Pool.QueryRow(`SELECT stop_reason FROM execution_requests WHERE attempt=2`).Scan(&stop); e != nil || stop != "capture-repair-unchanged-tree" {
+			t.Fatal("unchanged repair stop", stop, e)
+		}
 		var n int
 		if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM execution_candidates`).Scan(&n); e != nil || n != 1 {
 			t.Fatal("unchanged repair persisted", n, e)

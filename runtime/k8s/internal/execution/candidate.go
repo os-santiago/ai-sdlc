@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
@@ -30,13 +31,18 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 // step trace, when one was read, with the number of test files the delta
 // changes (traceRecord). The trace is evaluation data only: it never decides
 // the capture, and verification, review and publication never read it.
+//
+// Every refusal is a CaptureRefusal naming one of candidate.CaptureRefusals.
+// Once the capture started, the refusal also stops the execution request
+// with that reason (candidate.CaptureStopReason), or "uncertain" on a schema
+// that does not admit it.
 func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte, trace *steptrace.Trace) (record store.CandidateRecord, err error) {
 	if l == nil || !l.mu.TryLock() {
-		return record, ErrAuthority
+		return record, CaptureRefusal{candidate.RefusalLifecycle}
 	}
 	defer l.mu.Unlock()
 	if l.stopped || l.captured || l.model == nil {
-		return record, ErrAuthority
+		return record, CaptureRefusal{candidate.RefusalLifecycle}
 	}
 	ctx, cancel := context.WithDeadline(ctx, l.durable.Claim.Until)
 	defer cancel()
@@ -44,40 +50,48 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 	defer bound()
 	defer func() {
 		if recover() != nil {
-			err = ErrAuthority
+			err = CaptureRefusal{candidate.RefusalInternal}
 		}
 		if err != nil {
 			record = store.CandidateRecord{}
 			l.stopped = true
-			stopLifecycleClaim(l.db, l.durable.Claim)
+			stopRefusedCapture(l.db, l.durable.Claim, CaptureRefusalReason(err))
 		}
 	}()
+	refuse := func(reason string) (store.CandidateRecord, error) {
+		return store.CandidateRecord{}, CaptureRefusal{reason}
+	}
 	if len(exported) < 1 || len(exported) > workspacebundle.MaxWireBytes {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalExportSize)
 	}
 	raw := bytes.Clone(exported)
 	_, phase, err := l.proofPhase(ctx)
 	if err != nil || phase != "export-ready" {
-		return record, ErrAuthority
+		return refuse(l.authorityRefusal(ctx))
 	}
 	// Repairs export a cumulative delta against the original repository tree,
 	// although the agent's workspace started from the rejected candidate.
 	source, err := workspacebundle.Decode(l.prepared.originalSource)
 	if err != nil {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalPreparedInput)
 	}
 	result, err := workspacebundle.Decode(raw)
 	if err != nil {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalBundle)
 	}
 	assignment, err := executor.ParseAssignment(l.prepared.assignment, workspacebundle.Digest(l.prepared.assignment), time.Now())
 	if err != nil {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalPreparedInput)
 	}
 	if assignment.Repair != nil {
+		// A repair whose net tree is the rejected candidate's addressed
+		// nothing, however many files it edited on the way.
 		tree, e := result.TreeDigest()
-		if e != nil || tree == assignment.Repair.Reference.ParentTreeSHA256 {
-			return record, ErrAuthority
+		if e != nil {
+			return refuse(candidate.RefusalBundle)
+		}
+		if tree == assignment.Repair.Reference.ParentTreeSHA256 {
+			return refuse(candidate.RefusalRepairUnchangedTree)
 		}
 	}
 	var declaration *store.ExternalReviewDeclaration
@@ -88,7 +102,7 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 		// prompt and again before the push).
 		start, e := workspacebundle.Decode(l.prepared.source)
 		if e != nil {
-			return record, ErrAuthority
+			return refuse(candidate.RefusalPreparedInput)
 		}
 		// The generator's declaration of the items it addressed leaves the
 		// workspace first: it is journaled with the candidate, never part of
@@ -96,44 +110,127 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 		// repeated item, refuses the capture.
 		var addressed []string
 		if result, addressed, e = externalreview.TakeDeclaration(start, result, assignment.ExternalReview.Items); e != nil {
-			return record, ErrAuthority
+			return refuse(candidate.RefusalExternalReviewDeclaration)
 		}
 		items, e := externalreview.EncodeItems(assignment.ExternalReview.Items)
 		if e != nil {
-			return record, ErrAuthority
+			return refuse(candidate.RefusalPreparedInput)
 		}
 		declaration = &store.ExternalReviewDeclaration{Items: items, Addressed: externalreview.EncodeAddressed(addressed)}
 		tree, e := result.TreeDigest()
-		if e != nil || tree == assignment.TreeSHA256 || externalRepairDelta(assignment.Repository, l.prepared.projectSHA256, start, result) != nil {
-			return record, ErrAuthority
+		switch {
+		case e != nil:
+			return refuse(candidate.RefusalBundle)
+		case tree == assignment.TreeSHA256:
+			return refuse(candidate.RefusalRepairUnchangedTree)
+		case externalRepairDelta(assignment.Repository, l.prepared.projectSHA256, start, result) != nil:
+			return refuse(candidate.RefusalExternalReviewScope)
+		}
+	}
+	if tree, e := result.TreeDigest(); e == nil {
+		if base, e := source.TreeDigest(); e == nil && tree == base {
+			return refuse(candidate.RefusalNoChange)
 		}
 	}
 	delta, err := candidate.Build(source, result)
 	if err != nil {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalDeltaBuild)
 	}
 	if _, err = candidate.Apply(source, delta); err != nil {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalDeltaBuild)
 	}
 	encoded, err := candidate.Encode(delta)
 	if err != nil {
-		return record, ErrAuthority
+		return refuse(candidate.RefusalDeltaBuild)
 	}
 	if _, phase, err = l.proofPhase(ctx); err != nil || phase != "export-ready" {
-		return record, ErrAuthority
+		return refuse(l.authorityRefusal(ctx))
 	}
 	traced := traceRecord(trace, assignment.Repository, l.prepared.projectSHA256, delta)
 	record, err = l.db.CaptureLifecycleCandidateTraced(ctx, l.durable, l.model.scope.AllocationID, raw, encoded, declaration, traced)
 	if err != nil {
-		return record, ErrAuthority
+		if reason := l.lapse(ctx); reason != "" {
+			return refuse(reason)
+		}
+		return refuse(candidate.RefusalStore)
 	}
 	// All candidate/model database reads precede the final current preparation
 	// check in proofPhase. No blocking artifact read follows that check.
 	if _, phase, err = l.proofPhase(ctx); err != nil || phase != "candidate-captured" {
-		return record, ErrAuthority
+		return refuse(l.authorityRefusal(ctx))
 	}
 	l.captured = true
 	return record, nil
+}
+
+// CaptureRefusal is a refused candidate capture with its enumerated reason
+// (candidate.CaptureRefusals). The authority and lifecycle reasons
+// (candidate.AuthorityCaptureRefusal) unwrap to ErrAuthority; every other
+// reason is a refusal of the exported work and unwraps to ErrCaptureRefused,
+// so the two never read as one another. Both stop the run fail-closed.
+type CaptureRefusal struct{ Reason string }
+
+// ErrCaptureRefused is a capture refused for its exported work, not for
+// authority.
+var ErrCaptureRefused = errors.New("candidate capture refused")
+
+func (e CaptureRefusal) Error() string { return "candidate capture refused: " + e.Reason }
+func (e CaptureRefusal) Unwrap() error {
+	if candidate.AuthorityCaptureRefusal(e.Reason) {
+		return ErrAuthority
+	}
+	return ErrCaptureRefused
+}
+
+// CaptureRefusalReason is the enumerated reason of a capture refusal, or ""
+// for any other error. A reason outside the closed list is "".
+func CaptureRefusalReason(err error) string {
+	var refused CaptureRefusal
+	if errors.As(err, &refused) && candidate.KnownCaptureRefusal(refused.Reason) {
+		return refused.Reason
+	}
+	return ""
+}
+
+// lapse names a refusal caused by the capture's time running out: the claim
+// ended (claim-lapsed), or the capture's own bound ended within the claim
+// (timeout). It is "" while time remains.
+func (l *Lifecycle) lapse(ctx context.Context) string {
+	if !time.Now().Before(l.durable.Claim.Until) {
+		return candidate.RefusalClaimLapsed
+	}
+	if ctx.Err() != nil {
+		return candidate.RefusalTimeout
+	}
+	return ""
+}
+
+// authorityRefusal names a refused proof: a lapse, else proof-phase (current
+// authority refused, or the lifecycle not in the phase the capture needs).
+func (l *Lifecycle) authorityRefusal(ctx context.Context) string {
+	if reason := l.lapse(ctx); reason != "" {
+		return reason
+	}
+	return candidate.RefusalProofPhase
+}
+
+// stopRefusedCapture stops the claim with the refusal's named stop reason.
+// A schema without migration 0059, or an unnamed refusal, stops it as
+// "uncertain", as before. The claim token bounds both: a claim that another
+// path already stopped, or that captured, is never changed.
+func stopRefusedCapture(db *store.DB, claim store.ExecutionClaim, reason string) {
+	if db == nil {
+		return
+	}
+	if candidate.KnownCaptureRefusal(reason) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := db.StopExecutionClaim(ctx, claim, candidate.CaptureStopReason(reason))
+		cancel()
+		if err == nil {
+			return
+		}
+	}
+	stopLifecycleClaim(db, claim)
 }
 
 // traceRecord encodes a read trace with the number of test files the delta

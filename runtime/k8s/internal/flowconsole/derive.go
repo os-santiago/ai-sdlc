@@ -494,8 +494,21 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 			d.emit(l, "execution", "candidate", flowevent.KindCompleted, "", at, ms(at.Sub(start)), 0,
 				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace)), key)
 		case r.State == "stopped":
-			diagnostic := r.StopReason
-			if r.ExitCode != nil {
+			diagnostic, kind := r.StopReason, flowevent.KindStoppedSafely
+			if refusal, ok := candidate.CaptureRefusalOf(r.StopReason); ok {
+				// A refused capture names its reason, even after a
+				// step-budget exit (whose code is also observed). A repair
+				// whose net tree is unchanged addressed nothing: the same
+				// repair-no-change as a repair that exits without a change.
+				// A refusal of the exported work itself is a failed
+				// execution; every other reason is a safe stop.
+				switch {
+				case refusal == candidate.RefusalRepairUnchangedTree:
+					diagnostic = repair.NoChangeStage
+				case candidate.RefusesTheWork(refusal):
+					kind = flowevent.KindFailed
+				}
+			} else if r.ExitCode != nil {
 				diagnostic = "worker-exit-" + exitCode
 				// A verification repair that ended without changing the
 				// refused candidate (SCC exit 10) has nothing to verify.
@@ -503,7 +516,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 					diagnostic = repair.NoChangeStage
 				}
 			}
-			d.emit(l, "execution", "stop", flowevent.KindStoppedSafely, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
+			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
 				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID]))), key)
 		case r.State == "claimed" && r.ClaimUntil != nil && r.ClaimUntil.Before(d.now):
 			d.emit(l, "execution", "lease", flowevent.KindBlocked, "lease-lapsed", *r.ClaimUntil, 0, 0, attrs("phase", r.Phase), key)

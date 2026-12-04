@@ -1,9 +1,11 @@
 package flowconsole
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -105,5 +107,67 @@ func TestVerificationRepairWithoutAChangeStopsAsRepairNoChange(t *testing.T) {
 	}
 	if seen != len(want) {
 		t.Fatal("stops", seen)
+	}
+}
+
+// A refused candidate capture (#984) stops with its named reason instead of
+// uncertain: a repair whose net tree is unchanged shows repair-no-change, a
+// refusal of the exported work is a failed execution with its reason, and
+// every other reason is a safe stop with its reason. The reason wins over the
+// step-budget exit code observed before the capture.
+func TestCaptureRefusalsAreNamedOnTheLane(t *testing.T) {
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	code := candidate.StepBudgetExitCode
+	want := map[string]struct{ kind, diagnostic string }{
+		"lifecycle":                   {flowevent.KindStoppedSafely, "capture-lifecycle"},
+		"export-size":                 {flowevent.KindFailed, "capture-export-size"},
+		"bundle":                      {flowevent.KindStoppedSafely, "capture-bundle"},
+		"prepared-input":              {flowevent.KindStoppedSafely, "capture-prepared-input"},
+		"claim-lapsed":                {flowevent.KindStoppedSafely, "capture-claim-lapsed"},
+		"timeout":                     {flowevent.KindStoppedSafely, "capture-timeout"},
+		"proof-phase":                 {flowevent.KindStoppedSafely, "capture-proof-phase"},
+		"no-change":                   {flowevent.KindStoppedSafely, "capture-no-change"},
+		"repair-unchanged-tree":       {flowevent.KindStoppedSafely, "repair-no-change"},
+		"external-review-declaration": {flowevent.KindFailed, "capture-external-review-declaration"},
+		"external-review-scope":       {flowevent.KindFailed, "capture-external-review-scope"},
+		"delta-build":                 {flowevent.KindFailed, "capture-delta-build"},
+		"store":                       {flowevent.KindStoppedSafely, "capture-store"},
+		"internal":                    {flowevent.KindStoppedSafely, "capture-internal"},
+	}
+	if len(want) != len(candidate.CaptureRefusals) {
+		t.Fatal("every capture refusal needs a lane mapping")
+	}
+	for _, stepBudget := range []bool{false, true} {
+		var j store.FlowJournal
+		j.ObservedAt = base.Add(time.Hour)
+		items := map[string]string{}
+		for i, reason := range candidate.CaptureRefusals {
+			item := fmt.Sprintf("8f9a2c1e-3b4d-4e5f-8a6b-%012d", i)
+			items[item] = reason
+			r := store.FlowExecution{ID: fmt.Sprintf("execution-%d", i), FlowLink: store.FlowLink{WorkItem: item, Attempt: 2, Repository: "example/app"},
+				State: "stopped", StopReason: candidate.CaptureStopReason(reason), CreatedAt: base, UpdatedAt: base.Add(time.Minute)}
+			if stepBudget {
+				r.ExitCode = &code
+			}
+			j.Executions = append(j.Executions, r)
+			j.Repairs = append(j.Repairs, store.FlowRepair{Child: r.ID, Kind: "review"})
+		}
+		seen := 0
+		for _, e := range Derive(j, DeriveOptions{}) {
+			if e.Stage != "execution" || e.Step != "stop" {
+				continue
+			}
+			seen++
+			reason := items[e.WorkItem]
+			if w := want[reason]; e.Kind != w.kind || e.Diagnostic != w.diagnostic || e.Attributes["reason"] != candidate.CaptureStopReason(reason) {
+				t.Fatalf("%s (step budget %v): %+v, want %+v", reason, stepBudget, e, w)
+			}
+			if err := e.Validate(); err != nil {
+				t.Fatal(reason, err)
+			}
+		}
+		if seen != len(want) {
+			t.Fatal("stops", seen)
+		}
 	}
 }

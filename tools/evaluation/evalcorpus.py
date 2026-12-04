@@ -33,7 +33,8 @@ EXPECT = ('delivered', 'refused')
 # Stage and reason exactly as run_battery.py records a stop. The reasons are
 # the runtime's journal values:
 #   admission     admissions.decision (internal/admission Decision)
-#   execution     execution_requests.stop_reason (migration 0037)
+#   execution     execution_requests.stop_reason (migration 0037), and a
+#                 refused capture's named reason (migration 0059, issue #984)
 #   handoff       verification_handoffs.reason (migration 0013), or
 #                 `impossible` when the candidate can no longer be handed off
 #   verification  verification_requests.reason (migration 0013)
@@ -42,7 +43,11 @@ EXPECT = ('delivered', 'refused')
 #   publication   publication_requests.reason (migration 0016)
 STOP_REASONS = {
     'admission': ('rejected', 'needs-clarification', 'needs-human', 'requires-decomposition'),
-    'execution': ('aborted', 'expired', 'authority-revoked', 'uncertain'),
+    'execution': ('aborted', 'expired', 'authority-revoked', 'uncertain',
+                  'capture-lifecycle', 'capture-export-size', 'capture-bundle', 'capture-prepared-input', 'capture-claim-lapsed',
+                  'capture-timeout', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
+                  'capture-external-review-declaration', 'capture-external-review-scope', 'capture-delta-build', 'capture-store',
+                  'capture-internal'),
     'handoff': ('unsupported-recipe', 'revoked', 'impossible'),
     'verification': ('expired', 'revoked', 'uncertain', 'rejected', 'comparison-failed'),
     'review': ('expired', 'revoked', 'uncertain', 'rejected', 'request-changes'),

@@ -455,6 +455,60 @@ the 30-second export and the observation after it, so a quick failure of the
 first observation can still be retried for about 5 seconds instead of losing a
 finished candidate.
 
+## Candidate capture stops
+
+After the export, the worker captures the workspace as an unvalidated
+candidate ([candidate capture](../security/candidate-capture.md)). A refused
+capture used to stop as a bare `capture`, and the request's stop reason was
+`uncertain`, whatever the cause. Each refusal now names one reason from a
+closed list (`candidate.CaptureRefusals`, issue #984). The worker logs
+`candidate reconciliation stopped safely: capture-<reason>`, counts the stop
+under the same bounded stage, and stops the execution request with stop reason
+`capture-<reason>` (migration 0059). The one exception is a repair that
+changed nothing net, which stops as `repair-no-change`.
+
+| Reason | Stage in the log and metric | Meaning | Flow console |
+|---|---|---|---|
+| `repair-unchanged-tree` | `repair-no-change` | A repair's net tree equals the tree it was asked to change: for a verification or review repair, the rejected candidate's tree; for an external review repair, its starting tree once the declaration is taken out. The repair can have edited files and run `build_test` and still addressed nothing. | `stopped-safely`, `repair-no-change` |
+| `no-change` | `capture-no-change` | The export's tree equals the original source tree. | `stopped-safely` |
+| `export-size` | `capture-export-size` | The export was empty or over the wire bound. | `failed` |
+| `bundle` | `capture-bundle` | The export, or its tree digest, did not decode. The export step already checks the bundle (`export-decode`), so this is unexpected. | `stopped-safely` |
+| `external-review-declaration` | `capture-external-review-declaration` | An external review repair's declaration of the items it addressed was malformed, or named an unknown or repeated item. | `failed` |
+| `external-review-scope` | `capture-external-review-scope` | An external review repair changed a file outside the publication's allowed scope (`externalreview.CheckDelta`). | `failed` |
+| `delta-build` | `capture-delta-build` | The delta could not be built, reconstructed or encoded within its bounds, for example too many changes, or an export bound to another source. | `failed` |
+| `store` | `capture-store` | The capture transaction refused or failed. It rechecks the export receipt (Pod, exit code, digest and size) and every model call's confirmed handoff, so a pending or ambiguous call stops here. | `stopped-safely` |
+| `proof-phase` | `capture-proof-phase` | Current authority was refused before or after the insert (policy, intake generation, preparation, placement, model policy or binding), or the lifecycle was not in the phase capture needs. | `stopped-safely` |
+| `claim-lapsed` | `capture-claim-lapsed` | The execution claim ended during the capture. | `stopped-safely` |
+| `timeout` | `capture-timeout` | The capture's own 20-second bound ended within the claim. | `stopped-safely` |
+| `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. | `stopped-safely` |
+| `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
+| `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
+
+Like `uncertain` before it, every reason is terminal for the attempt. It
+grants no candidate, retry, claim renewal or release, and only the claim
+holder can write it. The reasons that refuse the exported work itself
+(`export-size`, `external-review-declaration`, `external-review-scope`,
+`delta-build`) show in the flow console as a `failed` execution, and in
+`/api/factory` as category `generation-refused` (a safe stop is
+`generation-stopped`). A retry of the same work would be
+refused again. Every other reason is a safe stop. The authority and lifecycle
+reasons (`claim-lapsed`, `timeout`, `proof-phase`, `lifecycle`) are still
+`ErrAuthority`; the others are a separate `ErrCaptureRefused`, so the two are
+never mistaken for each other.
+
+A refused capture's stop line also carries the generation's
+[step trace](generation-step-trace.md) as `trace=...`, as a step-budget run
+without a change does, whenever the trace was read. For example, in
+`candidate reconciliation stopped safely: repair-no-change cleanupPending=false workerExitCode=0 failureRecorded=false trace=n11.r4.l0.s1.q0.e4t-.b2.h0.o0.x0`,
+the test file count is `t-` (unknown): the delta may not exist, so its test
+files are not counted. The trace is not stored, because there is no candidate
+to keep it with.
+
+A worker running against a schema without migration 0059 has the named stop
+reason refused and stops the request as `uncertain`, as before. Its log line
+and metric still name the reason. Migration 0059 only relaxes the stop reason
+check, so configuration upgrades may apply it (`store.RelaxationMigrations`).
+
 ## Verification transport stops
 
 The verifier logs `verification reconciliation stopped safely: <stage>`. For
