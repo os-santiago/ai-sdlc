@@ -67,3 +67,43 @@ func TestVerificationRepairIsShownOnTheLane(t *testing.T) {
 		}
 	}
 }
+
+// A verification repair that ended without changing the refused candidate
+// (SCC exit 10) stops as repair-no-change, not as a bare worker exit; exit 10
+// of an original generation or a review repair keeps worker-exit-10 (#980).
+func TestVerificationRepairWithoutAChangeStopsAsRepairNoChange(t *testing.T) {
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	ten, other := 10, 22
+	link := func(item string, attempt int) store.FlowLink {
+		return store.FlowLink{WorkItem: item, Attempt: attempt, Repository: "example/app"}
+	}
+	stopped := func(id string, l store.FlowLink, code *int) store.FlowExecution {
+		return store.FlowExecution{ID: id, FlowLink: l, State: "stopped", StopReason: "uncertain", ExitCode: code, CreatedAt: base, UpdatedAt: base.Add(time.Minute)}
+	}
+	j := store.FlowJournal{
+		ObservedAt: base.Add(time.Hour),
+		Executions: []store.FlowExecution{
+			stopped("execution-verification", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", 2), &ten),
+			stopped("execution-verification-22", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c", 2), &other),
+			stopped("execution-review", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d", 2), &ten),
+			stopped("execution-original", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2e", 1), &ten),
+		},
+		Repairs: []store.FlowRepair{{Child: "execution-verification", Kind: "verification"}, {Child: "execution-verification-22", Kind: "verification"},
+			{Child: "execution-review", Kind: "review"}},
+	}
+	want := map[string]string{"8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b": "repair-no-change", "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c": "worker-exit-22",
+		"8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d": "worker-exit-10", "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2e": "worker-exit-10"}
+	seen := 0
+	for _, e := range Derive(j, DeriveOptions{}) {
+		if e.Stage != "execution" || e.Step != "stop" {
+			continue
+		}
+		seen++
+		if e.Kind != flowevent.KindStoppedSafely || e.Diagnostic != want[e.WorkItem] || e.Attributes["exitCode"] == "" {
+			t.Fatalf("stop %+v, want %s", e, want[e.WorkItem])
+		}
+	}
+	if seen != len(want) {
+		t.Fatal("stops", seen)
+	}
+}

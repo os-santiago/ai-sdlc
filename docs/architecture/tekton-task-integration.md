@@ -165,6 +165,14 @@ accepts as `{context, appID}`; see the
 
 ## Generator tools
 
+A generator tool run approximates verification; it is not verification. It
+builds one module with the catalog's own services, environment and Maven
+arguments, while verification runs the manifest's command, services and
+environment, and decides. Each result names the goal, services and Maven
+arguments it used. See
+[CI tools and verification](../operations/verification-repair.md#ci-tools-and-verification)
+for the differences and the note on test-order dependence.
+
 ### Constraints
 
 The generator (SCC) runs in the executor pod: no network, no service-account

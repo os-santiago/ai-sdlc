@@ -24,6 +24,11 @@ var ErrInvalid = errors.New("invalid or oversized unvalidated candidate delta")
 // run's workspace is exported like a clean exit when it holds a change.
 const StepBudgetExitCode = 25
 
+// NoChangeExitCode is SCC's exit code for a run that ended cleanly without
+// mutating the workspace (engine.SCCNoChanges). The executor reports it as a
+// nonzero worker exit, so the attempt stops before export.
+const NoChangeExitCode = 10
+
 // GenerationEndedStepBudget is the bounded marker a captured candidate carries
 // when its generation ended on the step budget. It is evaluation data only:
 // verification, review, publication and merge never read it, and it grants
