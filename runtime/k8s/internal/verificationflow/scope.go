@@ -21,7 +21,8 @@ var NoRunResultSHA256 = workspacebundle.Digest(nil)
 // empty failure summary: with verification repair enabled it is repairable
 // once with fixed feedback (repair.PublicationScopeRefusals), and nothing
 // derived from the candidate is recorded or passed on. A repository with no
-// bound manifest is left to publication, which refuses it anyway. A policy
+// bound manifest, or with a reference recipe, is left to publication, which
+// refuses such a candidate anyway. A policy
 // that cannot be loaded or no longer authorizes the command stops the run.
 func publicationScope(load PolicyLoader, c verification.Command, d candidate.Delta) (*DecisionError, error) {
 	p, _, _, e := load()
@@ -29,7 +30,11 @@ func publicationScope(load PolicyLoader, c verification.Command, d candidate.Del
 		return nil, ControllerError{"authority"}
 	}
 	m, ok := project.Bound(c.Repository, p.ProjectSHA256)
-	if !ok {
+	if !ok || len(m.Recipes) > 0 {
+		// A reference recipe pins its exact file set already, and its
+		// generation is told no scope (execution.publicationOf), so a scope
+		// refusal here could never be repaired with the scope its feedback
+		// names: publication still refuses such a candidate at once.
 		return nil, nil
 	}
 	reason := publication.ScopeReason(publication.CheckScope(m.Publication, d))

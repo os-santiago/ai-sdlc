@@ -99,9 +99,9 @@ publication:
 
 | Stop line | Reason | Cause |
 |---|---|---|
-| `tree-plan-out-of-publication-scope` | `out-of-publication-scope` | the delta changes a path the bound manifest's `publication` section does not allow (or denies, including the always-denied repository automation), deletes a file, changes a mode, or writes an empty or binary file |
+| `tree-plan-out-of-publication-scope` | `out-of-publication-scope` | the delta changes a path the bound manifest's `publication` section does not allow (or denies, including the always-denied repository automation), deletes a file, changes a mode (in either direction), or writes an empty or binary file |
 | `tree-plan-delta-too-large` | `delta-too-large` | the delta exceeds `maxChangedFiles`, `maxFileBytes` (or the writer's 512 KiB file bound) or `maxChangedBytes`, counted as each changed file's whole new content |
-| `tree-plan-refused` | `tree-plan-refused` | `publication.PrepareTree` refused the plan for another reason, for example a pinned source the delta no longer applies to |
+| `tree-plan-refused` | `tree-plan-refused` | `publication.PrepareTree` refused the plan for another reason, for example a pinned source the delta no longer applies to. While a concurrent reload leaves the installed manifest unbound to the authorizing policy, a refused plan is not terminal: the stop line is `tree-plan` and the request stays queued |
 | `source-exhausted` | `source-unavailable` | the pinned source could not be fetched `publicationflow.MaxSourceAttempts` (5) times in a row |
 
 The scope check needs only the delta and the manifest, so it runs before the

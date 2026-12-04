@@ -12,10 +12,19 @@ import (
 
 // scopeDelta builds a candidate delta from a one-file source to result.
 func scopeDelta(t *testing.T, result []workspacebundle.File) (workspacebundle.Bundle, candidate.Delta) {
+	return scopeDeltaFrom(t, result, false)
+}
+
+// scopeDeltaFrom is scopeDelta whose source also holds an executable
+// pkg/run.go when executable is set.
+func scopeDeltaFrom(t *testing.T, result []workspacebundle.File, executable bool) (workspacebundle.Bundle, candidate.Delta) {
 	t.Helper()
 	source := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("b", 40), Files: []workspacebundle.File{
 		{Path: "pkg/add.go", Mode: 0644, Data: []byte("package pkg\n")},
 		{Path: "api/openapi.yml", Mode: 0644, Data: []byte("openapi: 3.0.0\n")}}}
+	if executable {
+		source.Files = append(source.Files, workspacebundle.File{Path: "pkg/run.go", Mode: 0755, Data: []byte("package pkg\n")})
+	}
 	after := source
 	after.Files = result
 	d, err := candidate.Build(source, after)
@@ -46,6 +55,8 @@ func TestCheckScopeNamesTheReasonClass(t *testing.T) {
 		"automation":      {[]workspacebundle.File{add("package pkg\n"), api, {Path: ".github/workflows/ci.go", Mode: 0644, Data: []byte("package ci\n")}}, project.OutOfPublicationScope},
 		"deleted file":    {[]workspacebundle.File{api}, project.OutOfPublicationScope},
 		"mode change":     {[]workspacebundle.File{{Path: "pkg/add.go", Mode: 0755, Data: []byte("package pkg\n")}, api}, project.OutOfPublicationScope},
+		// The other direction too: an executable file published as 0644.
+		"mode change back": {[]workspacebundle.File{{Path: "pkg/run.go", Mode: 0644, Data: []byte("package pkg\n// x\n")}, add("package pkg\n"), api}, project.OutOfPublicationScope},
 		"empty file":      {[]workspacebundle.File{add(""), api}, project.OutOfPublicationScope},
 		"binary file":     {[]workspacebundle.File{add("package pkg\n\x00"), api}, project.OutOfPublicationScope},
 		"invalid UTF-8":   {[]workspacebundle.File{add("package pkg\n\xff"), api}, project.OutOfPublicationScope},
@@ -56,7 +67,7 @@ func TestCheckScopeNamesTheReasonClass(t *testing.T) {
 		// A path violation wins over a size violation, whatever the order.
 		"both": {[]workspacebundle.File{add(strings.Repeat("x", 61)), {Path: "api/openapi.yml", Mode: 0644, Data: []byte("openapi: 3.1.0\n")}}, project.OutOfPublicationScope},
 	} {
-		_, d := scopeDelta(t, c.files)
+		_, d := scopeDeltaFrom(t, c.files, name == "mode change back")
 		err := CheckScope(scopePolicy, d)
 		if got := ScopeReason(err); got != c.want || (c.want != "" && !errors.Is(err, ErrPublication)) || (c.want == "" && err != nil) {
 			t.Fatalf("%s: reason %q, error %v", name, got, err)

@@ -111,6 +111,28 @@ func TestPublicationScopeRefusesBeforeAnyRun(t *testing.T) {
 	if _, err := publicationScope(load, stale, scopeCandidate(t, map[string]string{"src/main/java/Hero.java": "x\n"})); !errors.As(err, new(ControllerError)) {
 		t.Fatal("stale authority", err)
 	}
+	// A reference recipe pins its file set and its generation is told no
+	// scope, so it is left to publication.
+	recipe := project.Manifest{Version: project.ManifestVersion, Repository: "example/heroes", BaseBranch: "main",
+		Publication: project.Publication{Allow: []string{"src/main/java/**"}, MaxChangedFiles: 2, MaxChangedBytes: 64, MaxFileBytes: 32},
+		Merge:       project.Merge{RulesetID: 7, Required: []project.Check{{Context: "ci", AppID: 1}}},
+		Recipes:     []project.Recipe{{Name: "heroes-fix/v1", Marker: "required"}}}
+	if err := recipe.Validate(); err != nil {
+		t.Fatal("recipe fixture", err)
+	}
+	{
+		project.SetInstalled(&recipe)
+		material, _ := authority.Bootstrap("example/heroes", "ai-sdlc-test")
+		rp := material.Policy
+		rp.ProjectSHA256 = recipe.Digest()
+		rload := func() (authority.Policy, intake.Config, string, error) { return rp, intake.Config{}, "", nil }
+		rc := verification.Command{Repository: recipe.Repository, AuthorityRevision: rp.Revision()}
+		if refused, err := publicationScope(rload, rc, scopeCandidate(t, map[string]string{"src/main/resources/openapi/openapi.yml": "openapi: 3.1.0\n"})); refused != nil || err != nil {
+			t.Fatal("recipe manifest refused", refused, err)
+		}
+		project.SetInstalled(nil)
+		load, c = scopeFixture(t)
+	}
 	other := c
 	other.Repository = "example/other"
 	if refused, err := publicationScope(load, other, scopeCandidate(t, map[string]string{"README.md": "x\n"})); refused != nil || err != nil {
@@ -148,6 +170,21 @@ func TestPublicationScopeRunsBeforeAnyPod(t *testing.T) {
 		}
 		return true
 	})
+	// The refusal branch binds the candidate tree its failure record needs.
+	assigned := token.NoPos
+	ast.Inspect(run.Body, func(n ast.Node) bool {
+		if a, ok := n.(*ast.AssignStmt); ok && len(a.Lhs) == 1 {
+			if id, ok := a.Lhs[0].(*ast.Ident); ok && id.Name == "candidateTree" && assigned == token.NoPos {
+				if sel, ok := a.Rhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "CandidateTreeSHA256" {
+					assigned = a.Pos()
+				}
+			}
+		}
+		return true
+	})
+	if assigned == token.NoPos || assigned < order["publicationScope"] || assigned > order["create"] {
+		t.Fatal("the scope refusal does not bind the candidate tree", assigned)
+	}
 	baseline, scope, create := order["candidateBaseline"], order["publicationScope"], order["create"]
 	if baseline == 0 || scope == 0 || create == 0 || !(baseline < scope && scope < create) {
 		t.Fatal("publication scope is not checked between the baseline and the first create", baseline, scope, create)

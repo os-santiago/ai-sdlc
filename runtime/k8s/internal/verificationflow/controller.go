@@ -317,6 +317,11 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		if fence() != nil {
 			return proof, ControllerError{"authority"}
 		}
+		// No run built a tree: the failure record binds the candidate tree
+		// the delta declares (verification.Prepare checked it against the
+		// command), or it could not be recorded and the refusal would never
+		// be repairable.
+		candidateTree = inputs.Delta().CandidateTreeSHA256
 		return proof, *refused
 	}
 	if c.Recipe == repositorytests.Recipe {

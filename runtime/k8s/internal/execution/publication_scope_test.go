@@ -144,3 +144,28 @@ func TestEveryPublicationRefusalIsTerminal(t *testing.T) {
 		})
 	}
 }
+
+// The installed manifest is the one input PrepareTree reads from the
+// process: while a concurrent reload leaves it unbound to the authorizing
+// policy, a refused plan keeps the request queued instead of stopping it.
+func TestPublicationTreePlanWithAnUnboundManifestStaysQueued(t *testing.T) {
+	f := execution.NewQueuedPublicationTestFixture(t)
+	other := project.Manifest{Version: project.ManifestVersion, Repository: "example/other", BaseBranch: "main",
+		Publication:  project.Publication{Allow: []string{"**"}, MaxChangedFiles: 8, MaxChangedBytes: 65536, MaxFileBytes: 32768},
+		Verification: &project.Verification{Command: []string{"pytest", "-q"}, Result: project.Result{ExitCode: true}, Repeat: 1}}
+	fetches := 0
+	runtime, writer := scopeRuntime(f, func(context.Context, string, string) (workspacebundle.Bundle, error) {
+		// The reload lands between the fetch and the plan.
+		fetches++
+		project.SetInstalled(&other)
+		return f.Source, nil
+	})
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	state, e := runtime.PollOnce(context.Background())
+	if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != "tree-plan" || fetches != 1 || len(writer.sent) != 0 {
+		t.Fatal("stop", state, e, fetches, writer.sent)
+	}
+	if got, reason := publicationOutcome(t, f); got != "queued" || reason != "" {
+		t.Fatal("an unbound manifest stopped the request", got, reason)
+	}
+}

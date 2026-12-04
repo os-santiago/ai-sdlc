@@ -195,8 +195,14 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		// PrepareTree is deterministic for the pinned source, the
 		// digest-bound delta and the authorizing manifest: a refusal now is a
 		// refusal on every retry, so the request stops at once with its reason.
+		// The one input it reads from the process is the installed manifest:
+		// when a concurrent reload left it unbound to the authorizing policy,
+		// the request stays queued for the next poll instead.
 		if reason := publication.ScopeReason(e); reason != "" {
 			return proof, refuse(ctx, db, id, "tree-plan", reason, reason)
+		}
+		if _, bound := project.Bound(c.Repository, authorizing.ProjectSHA256); !bound {
+			return proof, ControllerError{Stage: "tree-plan"}
 		}
 		return proof, refuse(ctx, db, id, "tree-plan", "refused", store.PublicationTreePlanRefused)
 	}

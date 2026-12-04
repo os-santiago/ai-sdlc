@@ -189,7 +189,9 @@ expired in the publication queue. Now:
   recipe, whose assignments and prompts are unchanged;
 - the verifier applies publication's own rules (`publication.CheckScope`)
   to the candidate delta, after the candidate secret baseline and before any
-  pod or ConfigMap exists, over the manifest the authorizing policy binds. A
+  pod or ConfigMap exists, over the manifest the authorizing policy binds
+  (except a reference recipe's, whose recipe pins the exact file set and
+  whose generation is told no scope; publication still checks it). A
   violation is a decision refusal (`comparison-failed`) with decision
   `out-of-publication-scope` (a path no allow pattern matches or a deny
   pattern matches, a deleted file, a mode change, or an empty or binary file)
@@ -201,7 +203,8 @@ expired in the publication queue. Now:
 - with verification repair enabled, the refusal is repairable once exactly
   like a [missing-tests refusal](#missing-tests-refusals): the same failure
   record with the canonical empty summary (its candidate result digest is the
-  digest of empty result lines, since no run happened), refusal fact,
+  digest of empty result lines and its candidate tree the delta's declared
+  tree, since no run happened), refusal fact,
   decision, signed command, orchestrator checks, reserve, budget and closure
   (schema 58 admits the two reasons in the failure record and the child's
   feedback row). The child's prompt holds the fixed text the reason selects

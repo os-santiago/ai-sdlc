@@ -29,7 +29,8 @@ func ScopeReason(err error) string {
 // CheckScope applies the publication rules the writer enforces (validatePlan)
 // to a candidate delta, without the forge or the source tree: every changed
 // path must be one p allows (deny and the always-denied automation win), must
-// stay a non-empty regular 0644 UTF-8 text file without a NUL byte, and the
+// be and stay a regular 0644 file (no mode change in either direction) with
+// non-empty UTF-8 text content without a NUL byte, and the
 // delta must stay within maxChangedFiles, maxFileBytes (and the writer's own
 // per-file bound) and maxChangedBytes. Byte counts are of each changed file's
 // whole new content, which is what a publication sends. A path violation is
@@ -42,7 +43,7 @@ func CheckScope(p project.Publication, d candidate.Delta) error {
 	}
 	for _, change := range d.Changes {
 		after := change.After
-		if !p.Allows(change.Path) || after == nil || after.Mode != 0644 || len(after.Data) == 0 || !utf8.Valid(after.Data) || bytes.IndexByte(after.Data, 0) >= 0 {
+		if !p.Allows(change.Path) || after == nil || after.Mode != 0644 || (change.Before != nil && change.Before.Mode != 0644) || len(after.Data) == 0 || !utf8.Valid(after.Data) || bytes.IndexByte(after.Data, 0) >= 0 {
 			return ScopeError{project.OutOfPublicationScope}
 		}
 	}
