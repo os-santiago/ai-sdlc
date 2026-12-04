@@ -41,6 +41,12 @@ type TreePlan struct {
 	CommitIdentity project.CommitIdentity
 }
 
+// ErrManifestUnbound is PrepareTree's refusal when the manifest installed in
+// this process is not the one projectSHA256 names (for example during a
+// reload). It is the one refusal that depends on process state rather than
+// on the command's inputs, so a caller may retry it. It is ErrPublication.
+var ErrManifestUnbound = fmt.Errorf("%w: project manifest not bound", ErrPublication)
+
 // PrepareTree is pure reconstruction, not a publication authorization. It must
 // be followed by current signed evidence checks and a durable effect journal.
 // Only the finite files in the repository-specific reviewed recipe can be written.
@@ -48,16 +54,17 @@ type TreePlan struct {
 // policy whose Revision is c.AuthorityRevision); publication reconciliation
 // passes the installed policy's and then requires the journaled plan digest.
 // The plan uses only the manifest that policy binds, never a manifest from
-// another policy load. Every refusal is deterministic for its inputs (the
-// pinned source, the digest-bound delta and the bound manifest); a delta
-// outside the manifest's publication policy is a ScopeError (CheckScope).
+// another policy load. Every refusal except ErrManifestUnbound is
+// deterministic for its inputs (the pinned source, the digest-bound delta and
+// the bound manifest); a delta outside the manifest's publication policy is a
+// ScopeError (CheckScope).
 func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle, delta []byte) (TreePlan, error) {
 	if !project.Supported(c.Repository) || c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
 		return TreePlan{}, ErrPublication
 	}
 	manifest, ok := project.Bound(c.Repository, projectSHA256)
 	if !ok {
-		return TreePlan{}, ErrPublication
+		return TreePlan{}, ErrManifestUnbound
 	}
 	if len(manifest.Recipes) > 0 {
 		// Reference repositories re-check their reviewed recipe's exact file set.

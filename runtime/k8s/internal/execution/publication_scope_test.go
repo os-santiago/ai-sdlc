@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
@@ -66,9 +67,14 @@ func TestPublicationTreePlanRefusalIsTerminal(t *testing.T) {
 	}
 }
 
-// A source fetch failure may be transient, so it is retried, but only
-// publicationflow.MaxSourceAttempts times in a row: then the request stops as
-// source-unavailable instead of being retried until it expires.
+// A source fetch failure may be transient, so it is retried. A failure that
+// is not a forge availability failure counts, and only
+// publicationflow.MaxSourceAttempts of them in a row spanning
+// publicationflow.MinSourceFailureWindow stop the request as
+// source-unavailable instead of leaving it queued until it expires. Failures
+// at the poll interval stay queued well past MaxSourceAttempts.
+// (sourcefetch.Unavailable failures, rate limits and 5xx answers, are never
+// counted: TestSourceFailureBound and TestUnavailableClassifiesForgeAvailability.)
 func TestPublicationSourceRetriesAreBounded(t *testing.T) {
 	f := execution.NewQueuedPublicationTestFixture(t)
 	fetches := 0
@@ -76,24 +82,30 @@ func TestPublicationSourceRetriesAreBounded(t *testing.T) {
 		fetches++
 		return workspacebundle.Bundle{}, errors.New("source unavailable")
 	})
+	clock := time.Now()
+	runtime.Now = func() time.Time { return clock }
 	ctx := context.Background()
-	for i := 1; i < publicationflow.MaxSourceAttempts; i++ {
+	poll := func(want string) {
+		t.Helper()
 		state, e := runtime.PollOnce(ctx)
-		if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != "source" {
-			t.Fatal("retry", i, state, e)
-		}
-		if got, _ := publicationOutcome(t, f); got != "queued" {
-			t.Fatal("stopped before the bound", i, got)
+		if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != want {
+			t.Fatal("poll", fetches, state, e)
 		}
 	}
-	state, e := runtime.PollOnce(ctx)
-	if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != "source-exhausted" || fetches != publicationflow.MaxSourceAttempts || len(writer.sent) != 0 {
-		t.Fatal("bound", state, e, fetches, writer.sent)
+	// Twice the attempts at a 5 s poll interval: still queued.
+	for i := 0; i < 2*publicationflow.MaxSourceAttempts; i++ {
+		poll("source")
+		clock = clock.Add(5 * time.Second)
 	}
-	if got, reason := publicationOutcome(t, f); got != "failed" || reason != store.PublicationSourceUnavailable {
-		t.Fatal("request", got, reason)
+	if got, _ := publicationOutcome(t, f); got != "queued" {
+		t.Fatal("stopped within the failure window", got)
 	}
-	if state, e = runtime.PollOnce(ctx); state != "publication-idle" || e != nil {
+	clock = clock.Add(publicationflow.MinSourceFailureWindow)
+	poll("source-exhausted")
+	if got, reason := publicationOutcome(t, f); got != "failed" || reason != store.PublicationSourceUnavailable || len(writer.sent) != 0 {
+		t.Fatal("request", got, reason, writer.sent)
+	}
+	if state, e := runtime.PollOnce(ctx); state != "publication-idle" || e != nil {
 		t.Fatal("the stopped request was retried", state, e)
 	}
 }

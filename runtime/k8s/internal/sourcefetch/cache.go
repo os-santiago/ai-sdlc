@@ -25,6 +25,15 @@ func (e AvailabilityError) Error() string { return "public source temporarily un
 func (e AvailabilityError) Unwrap() error { return ErrSource }
 func RateLimited(err error) bool          { var e AvailabilityError; return errors.As(err, &e) && e.rateLimited }
 
+// Unavailable reports a forge availability failure that says nothing about
+// the requested source: a rate limit (primary or secondary) or a 5xx answer.
+// A caller that bounds its retries must not count it as evidence that the
+// pinned source cannot be read.
+func Unavailable(err error) bool {
+	var e AvailabilityError
+	return errors.As(err, &e) && (e.rateLimited || e.serverError)
+}
+
 // responseError classifies a failed API response. With a credential, HTTP 401
 // and a 403 that is not a rate limit mean the forge refused the credential: a
 // named, non-retried stop, never a fallback to an anonymous read.

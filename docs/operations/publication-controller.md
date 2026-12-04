@@ -101,15 +101,29 @@ publication:
 |---|---|---|
 | `tree-plan-out-of-publication-scope` | `out-of-publication-scope` | the delta changes a path the bound manifest's `publication` section does not allow (or denies, including the always-denied repository automation), deletes a file, changes a mode (in either direction), or writes an empty or binary file |
 | `tree-plan-delta-too-large` | `delta-too-large` | the delta exceeds `maxChangedFiles`, `maxFileBytes` (or the writer's 512 KiB file bound) or `maxChangedBytes`, counted as each changed file's whole new content |
-| `tree-plan-refused` | `tree-plan-refused` | `publication.PrepareTree` refused the plan for another reason, for example a pinned source the delta no longer applies to. While a concurrent reload leaves the installed manifest unbound to the authorizing policy, a refused plan is not terminal: the stop line is `tree-plan` and the request stays queued |
-| `source-exhausted` | `source-unavailable` | the pinned source could not be fetched `publicationflow.MaxSourceAttempts` (5) times in a row |
+| `tree-plan-refused` | `tree-plan-refused` | `publication.PrepareTree` refused the plan for another reason, for example a pinned source the delta no longer applies to. A manifest the process does not have bound (`publication.ErrManifestUnbound`) is not terminal: the stop line is `tree-plan` and the request stays queued |
+| `source-exhausted` | `source-unavailable` | the pinned source could not be read `publicationflow.MaxSourceAttempts` (5) times in a row over at least `publicationflow.MinSourceFailureWindow` (10 minutes), counting only failures that are not forge availability failures |
 
 The scope check needs only the delta and the manifest, so it runs before the
 source is fetched; it applies the same rules as the writer
-(`publication.CheckScope`). A single source fetch failure may be transient
-and keeps the request queued (`source`); only consecutive failures count, and
-a release manager restart starts the count again (the request's expiry still
-bounds it). When recording a refusal fails, the stop line names only its stage
+(`publication.CheckScope`, held equal to the writer's plan check by a
+differential test). A source fetch failure keeps the request queued
+(`source`). A forge availability failure (a rate limit or a 5xx,
+`sourcefetch.Unavailable`) says nothing about the pinned commit and is never
+counted, so a rate-limit window leaves every queued request queued until it
+expires, as before. Other failures (for example a 404 for a commit that is
+gone, a refused archive or a network failure) count; a successful fetch
+forgets them, and so does a release manager restart (the request's expiry
+still bounds it).
+
+`tree-plan-refused` is a refusal of the work (a `failed` verdict in the flow
+console), not a safe stop: with the manifest bound, every remaining
+`PrepareTree` refusal is decided by the candidate's own delta against its
+pinned source and recipe (a delta that no longer matches its digest or
+candidate tree, does not apply, or breaks the reference recipe's file set),
+so retrying cannot succeed. The one refusal that depends on process state, a
+manifest the process does not have bound (`publication.ErrManifestUnbound`,
+for example during a reload), keeps the request queued. When recording a refusal fails, the stop line names only its stage
 (`tree-plan` or `source`) and the next poll reaches the same refusal again. A
 schema without 0058 refuses the new reasons, so an older database keeps the
 earlier behavior: the request stays queued until it expires.
