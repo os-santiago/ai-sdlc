@@ -126,10 +126,10 @@ var MissingTestsFeedback = map[string]string{
 	"no-test-change": `Verification refused the candidate because it changed no test file
 ("no-test-change"). Add tests under the module's test roots that fail
 without the change and pass with it; keep the existing change.`,
-	"no-failing-test": `Verification refused the candidate because none of its tests fails
-without the change ("no-failing-test"): every test passed on the base code
-too. Add or strengthen tests under the module's test roots so that at least
-one fails without the change and passes with it; keep the existing change.`,
+	"no-failing-test": `Verification refused the candidate because none of its tests was shown
+to fail without the change ("no-failing-test"). Add or fix tests under the
+module's test roots that fail on the base code and pass with the change;
+keep the existing change.`,
 }
 
 // MissingTestsSection is the prompt section of a verification repair of a

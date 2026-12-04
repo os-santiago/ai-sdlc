@@ -121,7 +121,9 @@ capacity.
 ## Missing-tests refusals
 
 `no-test-change` (the candidate changed no test file) and `no-failing-test`
-(none of the candidate's tests fails on the base code) mean the same thing:
+(no candidate test was shown to fail on the base code, which also covers
+timeouts, skipped tests and new tests missing from the cross report) mean
+the same thing:
 the change may be right, but its tests do not demonstrate it. A generation
 that ran out of steps before writing its tests ends this way. The fix is
 clear and needs nothing from the candidate, so with verification repair
@@ -162,7 +164,11 @@ chance it needs. The repaired candidate must still pass `Decide` in full
 (fail-to-pass with a per-test report, no regression, no harness change, no
 test deletion) and a fresh independent review, so the repair cannot weaken
 the bar. It cannot loop either: any refusal of the repaired candidate is
-terminal. `no-failing-test` is decided from one cross run; a test that
+terminal. A missing-tests repair also uses up the work item's single repair
+slot, which every verification repair shares with review repair
+(`maxRepairs: 1`): a repaired candidate that the independent review then
+answers with `request_changes` cannot get a review repair, and the work
+ends. `no-failing-test` is decided from one cross run; a test that
 passes on the base code by chance (a flaky test) can therefore make a
 correct candidate pay for one repair round, which the same rules bound.
 

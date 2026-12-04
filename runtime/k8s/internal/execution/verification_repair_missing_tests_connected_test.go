@@ -197,9 +197,16 @@ func TestConnectedVerificationRepairMissingTestsConstraints(t *testing.T) {
 		"another reason":      {`UPDATE verification_repair_feedback SET reason='no-failing-test'`, nil},
 		"candidate-failed":    {`UPDATE verification_repair_feedback SET reason='candidate-failed'`, nil},
 		"other record reason": {`UPDATE verification_failures SET reason='regression' WHERE verification_id=$1`, []any{refused}},
+		// Another allowed reason on the record a feedback row references:
+		// the feedback's foreign key blocks it from the parent side.
+		"allowed record reason": {`UPDATE verification_failures SET reason='no-failing-test' WHERE verification_id=$1`, []any{refused}},
 	} {
-		if _, e := f.Admin.Pool.ExecContext(ctx, q.query, q.args...); e == nil {
+		_, e := f.Admin.Pool.ExecContext(ctx, q.query, q.args...)
+		if e == nil {
 			t.Fatal("constraint admitted", name)
+		}
+		if name == "allowed record reason" && !strings.Contains(e.Error(), "verification_repair_feedback_reason_binding") {
+			t.Fatal("record reason change not blocked by the feedback's foreign key", e)
 		}
 	}
 }

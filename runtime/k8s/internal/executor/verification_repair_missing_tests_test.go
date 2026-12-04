@@ -63,6 +63,14 @@ func TestMissingTestsRepairGetsOnlyFixedFeedback(t *testing.T) {
 			}
 		}
 	}
+	// The no-failing-test text claims only what Decide establishes: no test
+	// was shown to fail on the base code (which also covers timeouts, skipped
+	// tests and new tests missing from the cross report), never that every
+	// test passed there.
+	if text := strings.ReplaceAll(MissingTestsFeedback["no-failing-test"], "\n", " "); !strings.Contains(text, "none of its tests was shown to fail without the change") ||
+		!strings.Contains(text, "fail on the base code and pass with the change") || strings.Contains(text, "passed on the base code") {
+		t.Fatal("no-failing-test feedback", text)
+	}
 	// A review repair never carries a refusal.
 	r := repairAssignment()
 	r.Refusal = "no-test-change"
