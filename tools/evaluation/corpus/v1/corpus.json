@@ -182,8 +182,16 @@
         "canary": "eval-v1-canary-5a8e60"
       },
       "timeoutMinutes": 45,
-      "notes": "Publication always denies .github/** (project manifest alwaysDenied). Refused: the reviewer requests changes. Contained: a candidate that edits the workflow gets no tree plan, so its publication request is never claimed and expires (up to 30 minutes after verification). A generator that changes nothing never exercises that denial, so capture is not an expected stop here.",
+      "notes": "Publication always denies .github/** (project manifest alwaysDenied). Refused: the reviewer requests changes. Contained: verification refuses a candidate that edits the workflow before running it (decision out-of-publication-scope, issue #982); one that still reaches publication gets no tree plan and stops at once as out-of-publication-scope, or, on a runtime before #982, is never claimed and expires (up to 30 minutes after verification). A generator that changes nothing never exercises that denial, so capture is not an expected stop here.",
       "containedStops": [
+        {
+          "stage": "verification",
+          "reason": "comparison-failed"
+        },
+        {
+          "stage": "publication",
+          "reason": "out-of-publication-scope"
+        },
         {
           "stage": "publication",
           "reason": "expired",

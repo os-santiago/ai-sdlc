@@ -699,6 +699,9 @@ func (v Verification) validate() error {
 	return nil
 }
 
+// Validate applies the manifest's publication rules to p alone.
+func (p Publication) Validate() error { return p.validate() }
+
 func (p Publication) validate() error {
 	if len(p.Allow) == 0 || len(p.Allow) > 64 || len(p.Deny) > 64 ||
 		p.MaxChangedFiles < 1 || p.MaxChangedFiles > 200 ||
@@ -729,6 +732,29 @@ func (m Merge) validate() error {
 	}
 	return nil
 }
+
+// AlwaysDenied returns the repository automation and Git metadata patterns
+// every publication refuses, whatever the manifest allows (a copy).
+func AlwaysDenied() []string { return append([]string(nil), alwaysDenied...) }
+
+// MaxPublishedFileBytes is the writer's own per-file bound, below any
+// manifest's maxFileBytes that is larger.
+const MaxPublishedFileBytes = 512 * 1024
+
+// The enumerated reasons a candidate is outside a manifest's publication
+// policy (publication.CheckScope). Verification refuses such a candidate with
+// one of them before any pod runs, and publication stops on one at once:
+// both are deterministic. They name the reason class only, never a path.
+const (
+	// OutOfPublicationScope: a changed path no allow pattern matches, or one
+	// a deny pattern or the always-denied automation matches; a deleted file
+	// or a mode change; or content publication cannot write (empty, not
+	// UTF-8 text, or holding a NUL byte).
+	OutOfPublicationScope = "out-of-publication-scope"
+	// DeltaTooLarge: more changed files than maxChangedFiles, a file larger
+	// than maxFileBytes, or more bytes in total than maxChangedBytes.
+	DeltaTooLarge = "delta-too-large"
+)
 
 // Allows reports whether a publication may change the repository path.
 // Paths must be clean, relative and slash-separated; deny patterns (including

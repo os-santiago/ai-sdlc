@@ -7,8 +7,9 @@
 //     verified candidate (ParentReviewID, FeedbackSHA256, BehaviorSHA256);
 //   - verification repair: a "candidate-failed" verification refusal of the
 //     candidate, with its recorded failure summary, or a missing-tests
-//     refusal ("no-test-change" or "no-failing-test"), with fixed feedback
-//     (FailureSHA256; docs/operations/verification-repair.md).
+//     refusal ("no-test-change" or "no-failing-test") or a publication scope
+//     refusal ("out-of-publication-scope" or "delta-too-large"), with fixed
+//     feedback (FailureSHA256; docs/operations/verification-repair.md).
 package repair
 
 import (
@@ -18,6 +19,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -75,13 +77,38 @@ func MissingTestsRefusal(reason string) bool {
 	return reason == MissingTestsRefusals[0] || reason == MissingTestsRefusals[1]
 }
 
+// PublicationScopeRefusals are the verification refusals of a candidate
+// outside the bound manifest's publication policy (project.
+// OutOfPublicationScope, project.DeltaTooLarge; publication.CheckScope),
+// decided before any verification pod runs. Publication would refuse such a
+// candidate whatever its tests show. With verification repair enabled, such a
+// refusal is repairable once like a missing-tests refusal: its repair
+// receives fixed feedback naming the reason class and the manifest's own
+// publication patterns and limits, never a path or anything else derived from
+// the candidate.
+var PublicationScopeRefusals = []string{project.OutOfPublicationScope, project.DeltaTooLarge}
+
+// PublicationScopeRefusal reports whether reason is one of
+// PublicationScopeRefusals.
+func PublicationScopeRefusal(reason string) bool {
+	return reason == PublicationScopeRefusals[0] || reason == PublicationScopeRefusals[1]
+}
+
+// FixedFeedbackRefusal reports whether reason is a repairable verification
+// refusal whose repair gets fixed feedback selected by the reason and an
+// empty failure summary: a missing-tests or a publication scope refusal.
+func FixedFeedbackRefusal(reason string) bool {
+	return MissingTestsRefusal(reason) || PublicationScopeRefusal(reason)
+}
+
 // Assignment adds the private evidence as untrusted data and a previously
 // derived call ceiling. It cannot authorize another repair or change criteria.
 // A review repair carries the exact feedback. A verification repair of a
 // "candidate-failed" refusal carries the failure summary (test names,
 // compiler error locations and their bounded compiler messages only), read
 // through the authenticated record and filtered again for secrets; one of a
-// missing-tests refusal carries only that refusal's reason (Refusal), which
+// missing-tests or publication scope refusal (FixedFeedbackRefusal) carries
+// only that refusal's reason (Refusal), which
 // selects a fixed feedback text, and no summary. Refusal is omitted for
 // "candidate-failed", so those assignment bytes are unchanged.
 type Assignment struct {
@@ -102,7 +129,7 @@ func (a Assignment) Valid() bool {
 			return false
 		}
 		if a.Refusal != "" {
-			return MissingTestsRefusal(a.Refusal) && a.VerificationFailure == nil
+			return FixedFeedbackRefusal(a.Refusal) && a.VerificationFailure == nil
 		}
 		return a.VerificationFailure != nil && failuresummary.Valid(*a.VerificationFailure)
 	}

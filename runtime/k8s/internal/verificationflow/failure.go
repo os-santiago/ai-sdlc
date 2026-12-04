@@ -93,7 +93,7 @@ func ParseFailureRecord(raw []byte, id, payloadDigest string) (FailureRecord, er
 // ("no-test-change", "no-failing-test") whose summary is exactly empty: its
 // repair feedback is fixed text, so nothing candidate-derived is recorded.
 func (r FailureRecord) valid() bool {
-	reason := r.Reason == store.VerificationFailureReason || (repair.MissingTestsRefusal(r.Reason) && failuresummary.IsEmpty(r.Summary))
+	reason := r.Reason == store.VerificationFailureReason || (repair.FixedFeedbackRefusal(r.Reason) && failuresummary.IsEmpty(r.Summary))
 	return r.Version == failureRecordVersion(r.Summary) && verificationIDPattern.MatchString(r.VerificationID) && workspacebundle.ValidDigest(r.PayloadDigest) &&
 		reason && workspacebundle.ValidDigest(r.CandidateTreeSHA256) && workspacebundle.ValidDigest(r.CandidateResultSHA256) &&
 		repositorytests.ValidFailureSummary(r.Summary)
@@ -115,7 +115,7 @@ func testsPod(c verification.Command, run, tree string, v project.Verification, 
 // repair handoff queues from. Anything else, or a record that does not
 // encode, records none.
 func failureToRecord(summarize, repairable bool, reason string, refused DecisionError, id, payloadDigest, candidateTree string) ([]byte, bool) {
-	if !summarize || reason != "comparison-failed" || refused.Failure == nil || (repair.MissingTestsRefusal(refused.Reason) && !repairable) {
+	if !summarize || reason != "comparison-failed" || refused.Failure == nil || (repair.FixedFeedbackRefusal(refused.Reason) && !repairable) {
 		return nil, false
 	}
 	record, err := encodeFailureRecord(FailureRecord{Version: failureRecordVersion(*refused.Failure), VerificationID: id, PayloadDigest: payloadDigest,

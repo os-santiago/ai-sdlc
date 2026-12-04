@@ -38,12 +38,19 @@ const DefaultStaleWait = 10 * time.Minute
 // (expired, revoked, uncertain, not-sent) is a safe stop without a verdict.
 // A merge stopped because a required check on the pull request's head
 // concluded as failed (required-check-failed, issue #964) is a refusal of the
-// work: its CI failed.
+// work: its CI failed. A publication refused at once because the candidate
+// is outside the manifest's publication policy (out-of-publication-scope,
+// delta-too-large) or its tree plan is refused (tree-plan-refused, issue
+// #982) is a refusal of the work too; a publication whose pinned source
+// could not be fetched within its bounded attempts (source-unavailable) is a
+// safe stop.
+//
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
 const closureWindow = 10 * time.Minute
 
-var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true}
+var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true,
+	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true}
 
 type deriver struct {
 	now    time.Time

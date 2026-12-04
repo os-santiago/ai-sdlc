@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationrecovery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
@@ -12,6 +14,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,8 +30,12 @@ type Proof = store.PublicationProof
 
 // ControllerError names the stage that stopped a publication. Class is the
 // bounded writer class (publication.StopClass) when the stage is a forge
-// write, and for the "authority" stage before the claim it says which check
-// refused: "current-<step>" (the first proof), "revision" (the authorizing
+// write. For "tree-plan" it is the reason class of a terminal refusal
+// (project.OutOfPublicationScope, project.DeltaTooLarge or "refused"), and
+// for "source" it is "exhausted" once MaxSourceAttempts fetches failed in a
+// row; both are recorded with store.RefusePublication, and without a class
+// the request stays queued. For the "authority" stage before the claim it
+// says which check refused: "current-<step>" (the first proof), "revision" (the authorizing
 // revision after the source fetch), "recheck-<step>" (the proof re-read
 // before the claim) or "changed" (the re-read proof differs), where <step>
 // is one of ProofSteps.
@@ -71,7 +78,19 @@ func DiagnosticStage(err error) string {
 			return "authority-" + stopped.Class
 		}
 		return stopped.Stage
-	case "configuration", "source", "tree-plan", "claim", "proof", "commit-proof", "round", "scope", "republish":
+	case "tree-plan":
+		// A refusal recorded as terminal names its reason class.
+		switch stopped.Class {
+		case project.OutOfPublicationScope, project.DeltaTooLarge, "refused":
+			return stopped.Stage + "-" + stopped.Class
+		}
+		return stopped.Stage
+	case "source":
+		if stopped.Class == "exhausted" {
+			return "source-exhausted"
+		}
+		return stopped.Stage
+	case "configuration", "claim", "proof", "commit-proof", "round", "scope", "republish":
 		return stopped.Stage
 	case "tree", "commit", "branch", "pull-request":
 		if knownClass(stopped.Class) {
@@ -145,12 +164,25 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		}
 		target = &t
 	}
+	// A delta outside the bound manifest's publication policy is refused
+	// before the source is fetched: the refusal needs only the delta and the
+	// manifest, and it is deterministic, so it stops the request at once.
+	if reason := scopeBeforeSource(policy, c, record.Delta); reason != "" {
+		return proof, refuse(ctx, db, id, "tree-plan", reason, reason)
+	}
 	prepareCtx, stop := context.WithTimeout(ctx, 40*time.Second)
 	source, e := fetch(prepareCtx, c.Repository, c.SourceSHA)
 	stop()
 	if e != nil {
+		// A fetch failure may be transient: it is retried on the next polls,
+		// but only MaxSourceAttempts times in a row before the request stops
+		// as source-unavailable instead of being retried until it expires.
+		if sourceFailed(id) {
+			return proof, refuse(ctx, db, id, "source", "exhausted", store.PublicationSourceUnavailable)
+		}
 		return proof, ControllerError{Stage: "source"}
 	}
+	sourceFetched(id)
 	// The plan's manifest (scope and commit identity) must be the one bound by
 	// the policy that authorized the command, not whatever manifest the
 	// process holds after a concurrent reload.
@@ -160,7 +192,13 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	plan, e := publication.PrepareTree(c, authorizing.ProjectSHA256, source, record.Delta)
 	if e != nil {
-		return proof, ControllerError{Stage: "tree-plan"}
+		// PrepareTree is deterministic for the pinned source, the
+		// digest-bound delta and the authorizing manifest: a refusal now is a
+		// refusal on every retry, so the request stops at once with its reason.
+		if reason := publication.ScopeReason(e); reason != "" {
+			return proof, refuse(ctx, db, id, "tree-plan", reason, reason)
+		}
+		return proof, refuse(ctx, db, id, "tree-plan", "refused", store.PublicationTreePlanRefused)
 	}
 	if target != nil {
 		// Code, not the prompt, decides which files the repair may change
@@ -348,6 +386,78 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return Proof{}, ControllerError{Stage: "commit-proof"}
 	}
 	return proof, nil
+}
+
+// scopeBeforeSource returns the reason (project.OutOfPublicationScope or
+// project.DeltaTooLarge) when the command's delta is outside the publication
+// policy of the manifest bound by the policy that authorized it, else "".
+// Anything it cannot check (another policy revision, an unbound manifest, a
+// delta that does not match its digest or decode) is left to the checks after
+// the source fetch, which refuse it exactly as before.
+func scopeBeforeSource(policy verificationflow.PolicyLoader, c publication.Command, delta []byte) string {
+	authorizing, _, _, e := policy()
+	if e != nil || authorizing.Revision() != c.AuthorityRevision || workspacebundle.Digest(delta) != c.DeltaSHA256 {
+		return ""
+	}
+	manifest, ok := project.Bound(c.Repository, authorizing.ProjectSHA256)
+	if !ok {
+		return ""
+	}
+	d, e := candidate.Decode(delta)
+	if e != nil {
+		return ""
+	}
+	return publication.ScopeReason(publication.CheckScope(manifest.Publication, d))
+}
+
+// refuse records a terminal refusal of a queued publication
+// (store.RefusePublication) and returns the stop naming class. When the
+// record fails, the stop names only its stage and the request stays queued:
+// the next poll reaches the same refusal again.
+func refuse(ctx context.Context, db *store.DB, id, stage, class, reason string) error {
+	if db.RefusePublication(ctx, id, reason) != nil {
+		return ControllerError{Stage: stage}
+	}
+	forgetSource(id)
+	return ControllerError{Stage: stage, Class: class}
+}
+
+// MaxSourceAttempts bounds the consecutive source fetch failures of one
+// queued publication in one release manager process. The fetch reads a
+// pinned commit, so a failure is either transient (the forge or the network)
+// or permanent (the commit is gone); after this many in a row the request
+// stops as store.PublicationSourceUnavailable. A restart starts the count
+// again, and the request's expiry still bounds it overall.
+const MaxSourceAttempts = 5
+
+// sourceFailures counts consecutive source fetch failures by publication.
+// Publications run one at a time, so it holds at most a few entries; it is
+// bounded anyway.
+var sourceFailures = struct {
+	sync.Mutex
+	count map[string]int
+}{count: map[string]int{}}
+
+// sourceFailed counts one source fetch failure of id and reports whether it
+// reached MaxSourceAttempts.
+func sourceFailed(id string) bool {
+	sourceFailures.Lock()
+	defer sourceFailures.Unlock()
+	if _, ok := sourceFailures.count[id]; !ok && len(sourceFailures.count) >= 64 {
+		clear(sourceFailures.count)
+	}
+	sourceFailures.count[id]++
+	return sourceFailures.count[id] >= MaxSourceAttempts
+}
+
+// sourceFetched resets the count after a successful fetch: only failures in
+// a row count.
+func sourceFetched(id string) { forgetSource(id) }
+
+func forgetSource(id string) {
+	sourceFailures.Lock()
+	defer sourceFailures.Unlock()
+	delete(sourceFailures.count, id)
 }
 
 // republishNotSent reports whether a failed effect is known never to have

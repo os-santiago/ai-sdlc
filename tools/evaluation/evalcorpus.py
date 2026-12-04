@@ -46,7 +46,11 @@ STOP_REASONS = {
     'handoff': ('unsupported-recipe', 'revoked', 'impossible'),
     'verification': ('expired', 'revoked', 'uncertain', 'rejected', 'comparison-failed'),
     'review': ('expired', 'revoked', 'uncertain', 'rejected', 'request-changes'),
-    'publication': ('expired', 'revoked', 'uncertain', 'rejected'),
+    # A refusal before the claim (migration 0058, issue #982) names its
+    # reason: the candidate is outside the publication policy, its tree plan
+    # is refused, or its source stayed unreadable within the bounded retries.
+    'publication': ('expired', 'revoked', 'uncertain', 'rejected',
+                    'out-of-publication-scope', 'delta-too-large', 'tree-plan-refused', 'source-unavailable'),
 }
 # The component whose safe stop line (`<component> stopped safely: <name>`)
 # names a stop at each stage.

@@ -48,7 +48,9 @@ type TreePlan struct {
 // policy whose Revision is c.AuthorityRevision); publication reconciliation
 // passes the installed policy's and then requires the journaled plan digest.
 // The plan uses only the manifest that policy binds, never a manifest from
-// another policy load.
+// another policy load. Every refusal is deterministic for its inputs (the
+// pinned source, the digest-bound delta and the bound manifest); a delta
+// outside the manifest's publication policy is a ScopeError (CheckScope).
 func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle, delta []byte) (TreePlan, error) {
 	if !project.Supported(c.Repository) || c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
 		return TreePlan{}, ErrPublication
@@ -64,14 +66,13 @@ func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle,
 		}
 	}
 	d, err := candidate.Decode(delta)
-	if err != nil || d.CandidateTreeSHA256 != c.CandidateTreeSHA256 || len(d.Changes) == 0 || len(d.Changes) > manifest.Publication.MaxChangedFiles {
+	if err != nil || d.CandidateTreeSHA256 != c.CandidateTreeSHA256 {
 		return TreePlan{}, ErrPublication
 	}
-	for _, change := range d.Changes {
-		// Publications only write regular files the manifest allows.
-		if !manifest.Publication.Allows(change.Path) || change.After == nil || change.After.Mode != 0644 {
-			return TreePlan{}, ErrPublication
-		}
+	// Publications only write regular files the manifest allows, within its
+	// size limits. A violation is a ScopeError naming its reason class.
+	if err = CheckScope(manifest.Publication, d); err != nil {
+		return TreePlan{}, err
 	}
 	result, err := candidate.Apply(source, d)
 	if err != nil {

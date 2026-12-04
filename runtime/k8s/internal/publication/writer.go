@@ -149,7 +149,7 @@ func validatePlan(repository string, p TreePlan) (int, error) {
 	paths, total := map[string]bool{}, 0
 	for _, v := range p.Request.Tree {
 		total += len(v.Content)
-		if !manifest.Publication.Allows(v.Path) || paths[v.Path] || v.Mode != "100644" || v.Type != "blob" || len(v.Content) == 0 || len(v.Content) > 512*1024 || len(v.Content) > manifest.Publication.MaxFileBytes || total > manifest.Publication.MaxChangedBytes || !utf8.ValidString(v.Content) || strings.ContainsRune(v.Content, 0) {
+		if !manifest.Publication.Allows(v.Path) || paths[v.Path] || v.Mode != "100644" || v.Type != "blob" || len(v.Content) == 0 || len(v.Content) > project.MaxPublishedFileBytes || len(v.Content) > manifest.Publication.MaxFileBytes || total > manifest.Publication.MaxChangedBytes || !utf8.ValidString(v.Content) || strings.ContainsRune(v.Content, 0) {
 			return 0, ErrPublication
 		}
 		paths[v.Path] = true

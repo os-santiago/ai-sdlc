@@ -1,0 +1,146 @@
+package execution_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
+)
+
+// scopeRuntime runs the real publication controller over f with fetch, a
+// writer that records every write, and a count of source fetches.
+func scopeRuntime(f execution.QueuedPublicationTestFixture, fetch publicationflow.SourceLoader) (publicationflow.Runtime, *stopAtWriter) {
+	writer := &stopAtWriter{stopAt: "none"}
+	return publicationflow.Runtime{DB: f.DB, Writer: writer,
+		Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, f.Profile, nil },
+		Review: func() (publicationflow.ReviewPolicy, error) {
+			return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
+		},
+		Fetch: fetch}, writer
+}
+
+// publicationOutcome is the request's state and reason.
+func publicationOutcome(t *testing.T, f execution.QueuedPublicationTestFixture) (string, string) {
+	t.Helper()
+	var state, reason string
+	if e := f.Admin.Pool.QueryRow(`SELECT state,reason FROM publication_requests WHERE id=$1`, f.PublicationID).Scan(&state, &reason); e != nil {
+		t.Fatal(e)
+	}
+	return state, reason
+}
+
+// A tree plan the reference recipe refuses after the fetch (here the pinned
+// source no longer matches the delta's base) is deterministic too: the
+// request stops at once as tree-plan-refused.
+func TestPublicationTreePlanRefusalIsTerminal(t *testing.T) {
+	f := execution.NewQueuedPublicationTestFixture(t)
+	changed := f.Source
+	changed.Files = append([]workspacebundle.File(nil), f.Source.Files...)
+	for i := range changed.Files {
+		if changed.Files[i].Path != "README.md" {
+			changed.Files[i].Data = []byte("drifted\n")
+		}
+	}
+	fetches := 0
+	runtime, writer := scopeRuntime(f, func(context.Context, string, string) (workspacebundle.Bundle, error) {
+		fetches++
+		return changed, nil
+	})
+	ctx := context.Background()
+	state, e := runtime.PollOnce(ctx)
+	if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != "tree-plan-refused" || fetches != 1 || len(writer.sent) != 0 {
+		t.Fatal("stop", state, e, fetches, writer.sent)
+	}
+	if got, reason := publicationOutcome(t, f); got != "failed" || reason != store.PublicationTreePlanRefused {
+		t.Fatal("request", got, reason)
+	}
+	if state, e = runtime.PollOnce(ctx); state != "publication-idle" || e != nil || fetches != 1 {
+		t.Fatal("the refused request was retried", state, e, fetches)
+	}
+}
+
+// A source fetch failure may be transient, so it is retried, but only
+// publicationflow.MaxSourceAttempts times in a row: then the request stops as
+// source-unavailable instead of being retried until it expires.
+func TestPublicationSourceRetriesAreBounded(t *testing.T) {
+	f := execution.NewQueuedPublicationTestFixture(t)
+	fetches := 0
+	runtime, writer := scopeRuntime(f, func(context.Context, string, string) (workspacebundle.Bundle, error) {
+		fetches++
+		return workspacebundle.Bundle{}, errors.New("source unavailable")
+	})
+	ctx := context.Background()
+	for i := 1; i < publicationflow.MaxSourceAttempts; i++ {
+		state, e := runtime.PollOnce(ctx)
+		if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != "source" {
+			t.Fatal("retry", i, state, e)
+		}
+		if got, _ := publicationOutcome(t, f); got != "queued" {
+			t.Fatal("stopped before the bound", i, got)
+		}
+	}
+	state, e := runtime.PollOnce(ctx)
+	if state != "publication-stopped" || publicationflow.DiagnosticStage(e) != "source-exhausted" || fetches != publicationflow.MaxSourceAttempts || len(writer.sent) != 0 {
+		t.Fatal("bound", state, e, fetches, writer.sent)
+	}
+	if got, reason := publicationOutcome(t, f); got != "failed" || reason != store.PublicationSourceUnavailable {
+		t.Fatal("request", got, reason)
+	}
+	if state, e = runtime.PollOnce(ctx); state != "publication-idle" || e != nil {
+		t.Fatal("the stopped request was retried", state, e)
+	}
+}
+
+// The release manager may refuse only a queued request, and only with a
+// named refusal reason; the database admits exactly those reasons.
+func TestRefusePublicationIsBounded(t *testing.T) {
+	f := execution.NewQueuedPublicationTestFixture(t)
+	ctx := context.Background()
+	for _, reason := range []string{"expired", "uncertain", "free text", ""} {
+		if f.DB.RefusePublication(ctx, f.PublicationID, reason) == nil {
+			t.Fatal("refused with", reason)
+		}
+	}
+	if f.DB.RefusePublication(ctx, "publication-x", store.PublicationTreePlanRefused) == nil {
+		t.Fatal("refused an invalid id")
+	}
+	if e := f.DB.RefusePublication(ctx, f.PublicationID, store.PublicationTreePlanRefused); e != nil {
+		t.Fatal(e)
+	}
+	if f.DB.RefusePublication(ctx, f.PublicationID, project.DeltaTooLarge) == nil {
+		t.Fatal("refused a request twice")
+	}
+	if _, e := f.Admin.Pool.ExecContext(ctx, `UPDATE publication_requests SET reason='made-up' WHERE id=$1`, f.PublicationID); e == nil {
+		t.Fatal("the schema admitted another reason")
+	}
+}
+
+// Every refusal reason is recorded by the schema (migration 0058) as a
+// terminal stop that leaves no effect and does not quarantine publication.
+func TestEveryPublicationRefusalIsTerminal(t *testing.T) {
+	for _, reason := range store.PublicationRefusals {
+		t.Run(reason, func(t *testing.T) {
+			f := execution.NewQueuedPublicationTestFixture(t)
+			ctx := context.Background()
+			if e := f.DB.RefusePublication(ctx, f.PublicationID, reason); e != nil {
+				t.Fatal(e)
+			}
+			if got, recorded := publicationOutcome(t, f); got != "failed" || recorded != reason {
+				t.Fatal("request", got, recorded)
+			}
+			if blocked, e := f.DB.PublicationBlocked(ctx); e != nil || blocked {
+				t.Fatal("a refusal quarantined publication", e)
+			}
+			if next, e := f.DB.NextPublication(ctx); e != nil || next != "" {
+				t.Fatal("the refused request is still queued", next, e)
+			}
+		})
+	}
+}

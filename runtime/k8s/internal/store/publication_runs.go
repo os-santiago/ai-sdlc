@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -131,6 +132,48 @@ func (db *DB) StopPublication(ctx context.Context, c PublicationClaim, reason st
 	}
 	return nil
 }
+
+// Terminal reasons of a publication refused before its claim (migration
+// 0058). Every one is deterministic for the queued command, so retrying it
+// until expiry would only repeat the refusal: the candidate is outside the
+// bound manifest's publication policy (project.OutOfPublicationScope,
+// project.DeltaTooLarge), its tree plan is refused for another reason
+// (PublicationTreePlanRefused), or its pinned source could not be fetched
+// within the release manager's bounded attempts (PublicationSourceUnavailable).
+const (
+	PublicationTreePlanRefused   = "tree-plan-refused"
+	PublicationSourceUnavailable = "source-unavailable"
+)
+
+// PublicationRefusals is the closed set of RefusePublication reasons.
+var PublicationRefusals = []string{project.OutOfPublicationScope, project.DeltaTooLarge, PublicationTreePlanRefused, PublicationSourceUnavailable}
+
+// RefusePublication stops a queued publication with one of
+// PublicationRefusals. It applies only before any claim: the request was
+// never claimed, so no forge write was planned, journaled or sent, and
+// nothing can be left uncertain. A claimed, published, failed or expired
+// request is refused.
+func (db *DB) RefusePublication(ctx context.Context, id, reason string) error {
+	if !publicationIDPattern.MatchString(id) || !slices.Contains(PublicationRefusals, reason) {
+		return ErrExecution
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExecution
+	}
+	result, e := db.Pool.ExecContext(ctx, `UPDATE publication_requests SET state='failed',reason=$2 WHERE id=$1 AND state='queued' AND claim_token IS NULL AND expires_at>clock_timestamp()
+ AND NOT EXISTS(SELECT 1 FROM publication_effects e WHERE e.request_id=$1)`, id, reason)
+	if e != nil {
+		return ErrExecution
+	}
+	n, e := result.RowsAffected()
+	if e != nil || n != 1 {
+		return ErrExecution
+	}
+	return nil
+}
+
 func (db *DB) NextPublication(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

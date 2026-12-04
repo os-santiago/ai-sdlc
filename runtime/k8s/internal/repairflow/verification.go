@@ -229,13 +229,13 @@ func verificationSummary(ctx context.Context, tx *sql.Tx, id, payloadDigest, fai
 		return "", nil, repair.ErrRepair
 	}
 	parsed, e := verificationflow.ParseFailureRecord(record, id, payloadDigest)
-	if e != nil || (parsed.Reason != store.VerificationFailureReason && !repair.MissingTestsRefusal(parsed.Reason)) {
+	if e != nil || (parsed.Reason != store.VerificationFailureReason && !repair.FixedFeedbackRefusal(parsed.Reason)) {
 		return "", nil, repair.ErrRepair
 	}
 	summary := repositorytests.FilterFailureSummary(parsed.Summary, repositorytests.SecretLiterals(v.Env))
 	raw, e := json.Marshal(summary)
 	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes ||
-		(repair.MissingTestsRefusal(parsed.Reason) && !failuresummary.IsEmpty(summary)) {
+		(repair.FixedFeedbackRefusal(parsed.Reason) && !failuresummary.IsEmpty(summary)) {
 		return "", nil, repair.ErrRepair
 	}
 	return parsed.Reason, raw, nil
