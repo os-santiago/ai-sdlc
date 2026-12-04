@@ -237,15 +237,20 @@ const VerificationFailureReason = "candidate-failed"
 
 // failureRecordReason returns the decide reason a failure record names (its
 // "reason" member; verificationflow.FailureRecord owns the full shape and
-// its consumers parse it). repairable admits the missing-tests reasons.
+// its consumers parse it). The store stays agnostic of the rest: a record
+// that names no reason is a "candidate-failed" one, as before schema 55, and
+// only repairable admits the missing-tests reasons.
 func failureRecordReason(record []byte, repairable bool) (string, bool) {
 	var r struct {
-		Reason string `json:"reason"`
+		Reason *string `json:"reason"`
 	}
 	if json.Unmarshal(record, &r) != nil {
 		return "", false
 	}
-	return r.Reason, r.Reason == VerificationFailureReason || (repairable && repair.MissingTestsRefusal(r.Reason))
+	if r.Reason == nil {
+		return VerificationFailureReason, true
+	}
+	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && repair.MissingTestsRefusal(*r.Reason))
 }
 
 // StopVerificationWithFailure records a refusal ("comparison-failed") and its
