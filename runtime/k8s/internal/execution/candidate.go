@@ -192,15 +192,19 @@ func CaptureRefusalReason(err error) string {
 	return ""
 }
 
-// lapse names a refusal caused by the capture's time running out: the claim
-// ended (claim-lapsed), or the capture's own bound ended within the claim
-// (timeout). It is "" while time remains.
+// lapse names a refusal caused by the capture's context ending: the claim
+// ended (claim-lapsed), the capture's own bound or the caller's deadline
+// passed within the claim (timeout), or the caller canceled it (canceled,
+// never a timeout). It is "" while the context is live.
 func (l *Lifecycle) lapse(ctx context.Context) string {
 	if !time.Now().Before(l.durable.Claim.Until) {
 		return candidate.RefusalClaimLapsed
 	}
-	if ctx.Err() != nil {
+	switch err := ctx.Err(); {
+	case errors.Is(err, context.DeadlineExceeded):
 		return candidate.RefusalTimeout
+	case err != nil:
+		return candidate.RefusalCanceled
 	}
 	return ""
 }

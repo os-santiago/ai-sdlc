@@ -125,6 +125,7 @@ func TestCaptureRefusalsAreNamedOnTheLane(t *testing.T) {
 		"prepared-input":              {flowevent.KindStoppedSafely, "capture-prepared-input"},
 		"claim-lapsed":                {flowevent.KindStoppedSafely, "capture-claim-lapsed"},
 		"timeout":                     {flowevent.KindStoppedSafely, "capture-timeout"},
+		"canceled":                    {flowevent.KindStoppedSafely, "capture-canceled"},
 		"proof-phase":                 {flowevent.KindStoppedSafely, "capture-proof-phase"},
 		"no-change":                   {flowevent.KindStoppedSafely, "capture-no-change"},
 		"repair-unchanged-tree":       {flowevent.KindStoppedSafely, "repair-no-change"},

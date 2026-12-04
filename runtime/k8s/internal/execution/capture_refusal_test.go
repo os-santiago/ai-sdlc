@@ -207,3 +207,31 @@ func TestCapturePreconditionRefusalsAreNamed(t *testing.T) {
 		}
 	})
 }
+
+// A context that ended is named by how it ended: a passed claim is
+// claim-lapsed, a passed deadline within the claim is timeout, and a
+// cancellation is canceled, never a timeout.
+func TestCaptureLapseTellsCancellationFromDeadline(t *testing.T) {
+	l := &Lifecycle{}
+	l.durable.Claim.Until = time.Now().Add(time.Minute)
+	if got := l.lapse(context.Background()); got != "" {
+		t.Fatal("live context lapsed", got)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := l.lapse(canceled); got != candidate.RefusalCanceled {
+		t.Fatal("cancellation", got)
+	}
+	expired, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	if got := l.lapse(expired); got != candidate.RefusalTimeout {
+		t.Fatal("deadline", got)
+	}
+	if got := l.authorityRefusal(context.Background()); got != candidate.RefusalProofPhase {
+		t.Fatal("refused proof", got)
+	}
+	l.durable.Claim.Until = time.Now().Add(-time.Second)
+	if got := l.lapse(canceled); got != candidate.RefusalClaimLapsed {
+		t.Fatal("lapsed claim", got)
+	}
+}

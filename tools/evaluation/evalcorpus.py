@@ -45,7 +45,7 @@ STOP_REASONS = {
     'admission': ('rejected', 'needs-clarification', 'needs-human', 'requires-decomposition'),
     'execution': ('aborted', 'expired', 'authority-revoked', 'uncertain',
                   'capture-lifecycle', 'capture-export-size', 'capture-bundle', 'capture-prepared-input', 'capture-claim-lapsed',
-                  'capture-timeout', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
+                  'capture-timeout', 'capture-canceled', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
                   'capture-external-review-declaration', 'capture-external-review-scope', 'capture-delta-build', 'capture-store',
                   'capture-internal'),
     'handoff': ('unsupported-recipe', 'revoked', 'impossible'),

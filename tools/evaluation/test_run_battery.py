@@ -495,6 +495,14 @@ class ScoringTests(unittest.TestCase):
         repaired = dict(result, captureExecution={'repair': True, 'workItemReviews': 1})
         repaired.pop('refusedBy')
         self.assertEqual((run_battery.score(repaired, refused), repaired['scoreReason']), ('inconclusive', 'capture-by-repair'))
+        # A worker on a schema without migration 0059 stops the request as
+        # uncertain but still names capture-no-change in its line.
+        old_schema = dict(result, reason='uncertain')
+        old_schema.pop('refusedBy')
+        refused_old = dict(refused, acceptableStops=refused['acceptableStops'] + [
+            {'stage': 'execution', 'reason': 'uncertain', 'diagnostic': 'capture-no-change'}])
+        self.assertEqual(run_battery.score(old_schema, refused_old), 'pass')
+        self.assertNotIn('scoreReason', old_schema)
         # Another named capture refusal is not a generator refusal.
         other = dict(result, reason='capture-store', diagnostics=['candidate reconciliation stopped safely: capture-store cleanupPending=false'])
         other.pop('refusedBy')

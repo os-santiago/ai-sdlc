@@ -15,6 +15,6 @@ ALTER TABLE execution_requests DROP CONSTRAINT execution_requests_stop_reason_ch
 ALTER TABLE execution_requests ADD CONSTRAINT execution_requests_stop_reason_check
     CHECK (stop_reason IN ('', 'aborted', 'expired', 'authority-revoked', 'uncertain', 'candidate-captured',
         'capture-lifecycle', 'capture-export-size', 'capture-bundle', 'capture-prepared-input', 'capture-claim-lapsed',
-        'capture-timeout', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
+        'capture-timeout', 'capture-canceled', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
         'capture-external-review-declaration', 'capture-external-review-scope', 'capture-delta-build', 'capture-store',
         'capture-internal'));

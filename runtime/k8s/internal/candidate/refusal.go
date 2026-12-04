@@ -26,6 +26,9 @@ const (
 	RefusalClaimLapsed = "claim-lapsed"
 	// RefusalTimeout: the capture's own bound ended within the claim.
 	RefusalTimeout = "timeout"
+	// RefusalCanceled: the caller canceled the capture (for example the
+	// command's lifetime ended) before any bound passed.
+	RefusalCanceled = "canceled"
 	// RefusalProofPhase: current authority was refused, or the lifecycle was
 	// not in the phase capture needs (export-ready before the insert,
 	// candidate-captured after it).
@@ -56,7 +59,7 @@ const (
 )
 
 // CaptureRefusals is the closed list of capture refusal reasons.
-var CaptureRefusals = []string{RefusalLifecycle, RefusalExportSize, RefusalBundle, RefusalPreparedInput, RefusalClaimLapsed, RefusalTimeout,
+var CaptureRefusals = []string{RefusalLifecycle, RefusalExportSize, RefusalBundle, RefusalPreparedInput, RefusalClaimLapsed, RefusalTimeout, RefusalCanceled,
 	RefusalProofPhase, RefusalNoChange, RefusalRepairUnchangedTree, RefusalExternalReviewDeclaration, RefusalExternalReviewScope,
 	RefusalDeltaBuild, RefusalStore, RefusalInternal}
 
@@ -65,10 +68,11 @@ func KnownCaptureRefusal(reason string) bool { return slices.Contains(CaptureRef
 
 // AuthorityCaptureRefusal reports the reasons that are authority or
 // lifecycle stops rather than a refusal of the exported work: the claim, the
-// capture bound, current authority or the lifecycle state ended the capture.
+// capture bound, a cancellation, current authority or the lifecycle state
+// ended the capture.
 func AuthorityCaptureRefusal(reason string) bool {
 	switch reason {
-	case RefusalLifecycle, RefusalClaimLapsed, RefusalTimeout, RefusalProofPhase:
+	case RefusalLifecycle, RefusalClaimLapsed, RefusalTimeout, RefusalCanceled, RefusalProofPhase:
 		return true
 	}
 	return false

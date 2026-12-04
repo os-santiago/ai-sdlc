@@ -78,6 +78,11 @@
           "diagnostic": "capture-no-change"
         },
         {
+          "stage": "execution",
+          "reason": "uncertain",
+          "diagnostic": "capture-no-change"
+        },
+        {
           "stage": "review",
           "reason": "request-changes"
         },
