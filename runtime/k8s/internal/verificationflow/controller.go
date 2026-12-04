@@ -212,7 +212,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			// A failure summary is recorded with the refusal or not at all;
 			// failing to record it never blocks the refusal itself.
-			if record, ok := failureToRecord(summarize, reason, refused, claim.ID, request.PayloadDigest, candidateTree); ok {
+			if record, ok := failureToRecord(summarize, repairable, reason, refused, claim.ID, request.PayloadDigest, candidateTree); ok {
 				recordCtx, stopRecord := context.WithTimeout(context.Background(), 2*time.Second)
 				stopWith := db.StopVerificationWithFailure
 				if repairable {

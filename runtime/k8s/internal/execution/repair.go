@@ -32,13 +32,16 @@ func repairPreparation(ctx context.Context, db *store.DB, p authority.Policy, c 
 	if c.Repair.Verification() {
 		// Filter the orchestrator's summary again with the manifest the
 		// current policy binds (dropping, never rewriting): a summary that
-		// cannot be checked is refused.
+		// cannot be checked is refused. A missing-tests refusal carries no
+		// summary, only the reason of its fixed feedback (a.Valid).
 		m, ok := project.Bound(c.Repository, p.ProjectSHA256)
-		if !ok || m.Verification == nil || m.Verification.Result.JUnitPath == "" || a.VerificationFailure == nil {
+		if !ok || m.Verification == nil || m.Verification.Result.JUnitPath == "" || (a.VerificationFailure == nil) == (a.Refusal == "") {
 			return deny()
 		}
-		filtered := repositorytests.FilterFailureSummary(*a.VerificationFailure, repositorytests.SecretLiterals(m.Verification.Env))
-		a.VerificationFailure = &filtered
+		if a.VerificationFailure != nil {
+			filtered := repositorytests.FilterFailureSummary(*a.VerificationFailure, repositorytests.SecretLiterals(m.Verification.Env))
+			a.VerificationFailure = &filtered
+		}
 	}
 	if !a.Valid() {
 		return deny()

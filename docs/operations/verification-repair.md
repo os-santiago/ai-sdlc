@@ -5,7 +5,9 @@ When offline verification refuses a candidate because its own tests fail
 generation ([#837](https://github.com/os-santiago/ai-sdlc/issues/837)). The
 repair receives the refusal's bounded failure summary
 ([verification-failure-summary](verification-failure-summary.md)) as untrusted
-data. Its calls and bytes come only from the original work item budget's
+data. A refusal for missing tests (`no-test-change` or `no-failing-test`) is
+repairable the same way, once, with fixed feedback instead of a summary
+([below](#missing-tests-refusals), #975). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
 use (its step budget is clamped below its allocation, so it still ends with a
@@ -40,12 +42,14 @@ Repair also requires a project manifest whose verification declares a per-test
 report (`verification.result.junitPath`). Without one, nothing deterministic
 can tell a weakened test from a fixed one, so the refusal is not repaired
 (outcome `no-test-report`). Schema 49 (`0049_verification_repair.sql`) and
-matching component and mailbox images are required.
+matching component and mailbox images are required; missing-tests refusals
+also need schema 55 (`0055_verification_repair_missing_tests.sql`).
 
 ## How a repair is derived
 
 1. **Refusal fact.** In the transaction that records a `candidate-failed`
-   refusal and its failure record (`verification_failures`, schema 48), the
+   or missing-tests refusal and its failure record (`verification_failures`,
+   schema 48; a missing-tests record holds the empty summary), the
    verifier also inserts a refusal fact (`verification_refusals`) holding the
    record's payload and summary digests. A composite foreign key binds it to
    that exact record. #886's record alone does not suffice because the verifier
@@ -69,13 +73,14 @@ matching component and mailbox images are required.
    policy. Through `ReadVerificationFailureTx(id, payloadDigest)` it reads the
    failure record for the verification it authenticated, parses it with
    `ParseFailureRecord`, requires the reference's digest and filters it again
-   with the manifest's secret literals. Then, in one transaction, it locks the
+   with the manifest's secret literals. A missing-tests record must hold
+   exactly the empty summary. Then, in one transaction, it locks the
    parent budget, derives the child allowance from the budget's remaining
    calls and bytes (the repair reserve plus the first attempt's leftover), and
    inserts three rows: the child lineage
    (`execution_repairs.parent_verification_id`), the child allowance
-   (`repair_model_budgets`) and the filtered summary for the child
-   (`verification_repair_feedback`). It also appends the signed `execute-work`
+   (`repair_model_budgets`) and the filtered summary for the child, with the
+   refusal's reason (`verification_repair_feedback`). It also appends the signed `execute-work`
    command. The work item key in `execution_repairs` allows one repair of
    either kind per issue. The derivation must happen before the original
    request expires, while the original generation, the refused verification
@@ -90,11 +95,13 @@ matching component and mailbox images are required.
 4. **Worker.** The worker starts from the refused candidate's tree. It reads
    only its own child's filtered summary and filters it again with the bound
    manifest's secret literals (dropping, never rewriting). The summary goes
-   into an `<untrusted-verification-failure>` prompt block (below). The worker
+   into an `<untrusted-verification-failure>` prompt block (below); a
+   missing-tests child gets its fixed feedback instead. The worker
    exports a cumulative delta against the original tree; exporting the refused
    tree unchanged is refused.
 5. **Re-verification and review.** These run in full. A refusal of the
-   repaired candidate (`candidate-failed` again records `terminal-rejection`)
+   repaired candidate (`candidate-failed` or a missing-tests reason records
+   `terminal-rejection`)
    or an independent request for changes (review repair's own
    `terminal-rejection`) cannot derive another repair. A refusal for any other
    reason leaves the work as any refusal does.
@@ -110,6 +117,60 @@ external review repair child) is left to the publication and merge flow: its
 stop is a no-op instead of a closure. Duplicate delivery and lost acknowledgements use the
 existing inbox and outbox. They cannot create a second child or replenish
 capacity.
+
+## Missing-tests refusals
+
+`no-test-change` (the candidate changed no test file) and `no-failing-test`
+(no candidate test was shown to fail on the base code, which also covers
+timeouts, skipped tests and new tests missing from the cross report) mean
+the same thing:
+the change may be right, but its tests do not demonstrate it. A generation
+that ran out of steps before writing its tests ends this way. The fix is
+clear and needs nothing from the candidate, so with verification repair
+enabled these refusals are repairable too, through exactly the same route:
+
+- the verifier records their failure record (reason `no-test-change` or
+  `no-failing-test`, the canonical empty summary) and refusal fact in the
+  refusal's transaction, only when the installation enables verification
+  repair. An installation without it records neither, and the refusal stays
+  terminal as before. A verifier that enables failure summaries alone
+  records only `candidate-failed` summaries;
+- the same decision, outcomes, signed command, orchestrator checks (the
+  per-test report requirement included), reserve, budget, call floor, child
+  window, lineage, one repair per work item and closure apply. The signed
+  command and the child's reference are unchanged: the reason lives in the
+  failure record the reference's digest binds, and in the child's feedback
+  row, where a foreign key binds it to the record's reason and a check keeps
+  its summary exactly empty (schema 55);
+- the child's assignment carries the reason (`refusal`) and no summary. The
+  prompt holds fixed, trusted text the reason selects
+  (`executor.MissingTestsFeedback`), for example for `no-test-change`:
+
+  ```text
+  Verification refused the candidate because it changed no test file
+  ("no-test-change"). Add tests under the module's test roots that fail
+  without the change and pass with it; keep the existing change.
+  ```
+
+  followed by the same closing rules (never weaken, skip or delete a test;
+  cumulative export; full verification and review; the only repair). No
+  candidate-derived text, no fence and no context pack focus are added.
+
+**Trade-off.** A refusal that only means "missing tests" now costs one more
+model round, from the same work item budget (the repair reserve and the
+first attempt's leftover), instead of ending the work. In exchange, a
+candidate whose change is right but untested gets the deterministic second
+chance it needs. The repaired candidate must still pass `Decide` in full
+(fail-to-pass with a per-test report, no regression, no harness change, no
+test deletion) and a fresh independent review, so the repair cannot weaken
+the bar. It cannot loop either: any refusal of the repaired candidate is
+terminal. A missing-tests repair also uses up the work item's single repair
+slot, which every verification repair shares with review repair
+(`maxRepairs: 1`): a repaired candidate that the independent review then
+answers with `request_changes` cannot get a review repair, and the work
+ends. `no-failing-test` is decided from one cross run; a test that
+passes on the base code by chance (a flaky test) can therefore make a
+correct candidate pay for one repair round, which the same rules bound.
 
 ## Access
 
@@ -205,7 +266,17 @@ whose summary cannot be fenced or whose profile does not opt in.
   per-test report, which catches a test rewritten to pass trivially. The
   independent review judges whether the tests express the criteria.
 - **Determinism.** Only `candidate-failed`, which `Decide` reaches only when
-  every repetition agreed, records a summary; `uncertain` never does.
+  every repetition agreed, records a summary; `uncertain` never does. A
+  missing-tests refusal records the empty summary and its child's prompt is
+  a fixed text chosen by the reason, so replaying a derivation or a
+  preparation yields the same bytes.
+- **Missing-tests feedback.** It is trusted, reviewed text in the executor,
+  never data: the verifier, orchestrator and worker each refuse a
+  missing-tests record or feedback row whose summary is not exactly empty.
+  The components validate the record (the database stores it as bytes, with
+  only its reason checked); the database also refuses a missing-tests
+  feedback row whose summary is not exactly empty, or whose reason differs
+  from its record's (schema 55).
 
 ## Flow console
 
@@ -214,7 +285,12 @@ A repair child's `execution` `retried` event carries the attribute `repair`
 `verification` event with step `repair` on the refused attempt's lane:
 `progressed` when forwarded (the child follows as the next attempt), `failed`
 for `terminal-rejection`, and `stopped-safely` for any other outcome, with
-attributes `repair` and `status`. The child's model calls and captured
+attributes `repair` and `status`. The refused verification verdict names its
+decide reason (`decision`), so a missing-tests repair shows the same path as
+a `candidate-failed` one: verification, repair, then the child's generation.
+When the repaired candidate is refused, the flow ends in `terminal-rejection`
+and its trigger is that latest refusal (the child's own decide reason), not
+the refusal that started the repair. The child's model calls and captured
 candidate are generative work. Its pods, verification, decisions and closure
 are automated work.
 
@@ -235,7 +311,12 @@ are automated work.
   verifier and the orchestrator; the summary read only for a live child and a
   running work item; a stop that leaves already-published work to the
   publication flow; and a changed installation profile. The parent
-  budget stays unchanged.
+  budget stays unchanged. `TestConnectedVerificationRepairMissingTests*`
+  cover both missing-tests reasons: one child with the empty feedback row and
+  the fixed prompt, a duplicate delivery, a second refusal (also after a
+  `candidate-failed` repair) ending the route, `not-authorized` and
+  `no-test-report`, no record without verification repair, and the schema 55
+  constraints.
 - `internal/store` checks the grants, the migration catalog and the
   configuration upgrade fence (in-flight decisions and derivations).
 - Model and Kubernetes effects in these fixtures are synthetic. A kind/SCC
@@ -244,6 +325,12 @@ are automated work.
 
 **Upgrade.** `0049` creates the ledger empty on every installation and
 alters `execution_repairs` compatibly (every existing row names its review).
+`0055` widens the failure record's reason check, adds a unique binding over
+existing columns and adds the feedback's `reason`, defaulting to
+`candidate-failed` (what every existing row is); the fence admits a source
+without it by the same argument. Its new orchestrator grant column is
+provisioned with the other verification repair grants. Components older
+than 55 never record a missing-tests refusal.
 The configuration upgrade fence admits a source without it. On a source that
 has it, a live refusal awaiting its decision, or a live forwarded repair whose
 child is not derived yet, is in-flight work that the fence refuses.

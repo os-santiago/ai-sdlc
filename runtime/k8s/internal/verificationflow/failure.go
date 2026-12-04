@@ -9,6 +9,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -88,9 +89,13 @@ func ParseFailureRecord(raw []byte, id, payloadDigest string) (FailureRecord, er
 	return r, nil
 }
 
+// valid admits a "candidate-failed" record, or a missing-tests record
+// ("no-test-change", "no-failing-test") whose summary is exactly empty: its
+// repair feedback is fixed text, so nothing candidate-derived is recorded.
 func (r FailureRecord) valid() bool {
+	reason := r.Reason == store.VerificationFailureReason || (repair.MissingTestsRefusal(r.Reason) && failuresummary.IsEmpty(r.Summary))
 	return r.Version == failureRecordVersion(r.Summary) && verificationIDPattern.MatchString(r.VerificationID) && workspacebundle.ValidDigest(r.PayloadDigest) &&
-		r.Reason == store.VerificationFailureReason && workspacebundle.ValidDigest(r.CandidateTreeSHA256) && workspacebundle.ValidDigest(r.CandidateResultSHA256) &&
+		reason && workspacebundle.ValidDigest(r.CandidateTreeSHA256) && workspacebundle.ValidDigest(r.CandidateResultSHA256) &&
 		repositorytests.ValidFailureSummary(r.Summary)
 }
 
@@ -105,10 +110,12 @@ func testsPod(c verification.Command, run, tree string, v project.Verification, 
 // failureToRecord is the record a stopping verification writes with its
 // refusal: only with the installation option, only for a refusal recorded
 // under the live claim ("comparison-failed"), and only when the decision
-// kept a summary. Anything else, or a record that does not encode, records
-// none.
-func failureToRecord(summarize bool, reason string, refused DecisionError, id, payloadDigest, candidateTree string) ([]byte, bool) {
-	if !summarize || reason != "comparison-failed" || refused.Failure == nil {
+// kept a summary. A missing-tests refusal (its summary is empty) is recorded
+// only with repairable (verification repair enabled), where it is what the
+// repair handoff queues from. Anything else, or a record that does not
+// encode, records none.
+func failureToRecord(summarize, repairable bool, reason string, refused DecisionError, id, payloadDigest, candidateTree string) ([]byte, bool) {
+	if !summarize || reason != "comparison-failed" || refused.Failure == nil || (repair.MissingTestsRefusal(refused.Reason) && !repairable) {
 		return nil, false
 	}
 	record, err := encodeFailureRecord(FailureRecord{Version: failureRecordVersion(*refused.Failure), VerificationID: id, PayloadDigest: payloadDigest,

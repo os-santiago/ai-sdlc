@@ -25,7 +25,7 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // bounded reasons, counts and timestamps. Payloads, receipts, proofs, digests,
 // claim tokens, pod/resource identities, deltas, model observations and issue
 // content are deliberately absent. execution_candidates.generation_trace
-// (0055) is the content-free step trace: enumerated tool classes, outcomes
+// (0056) is the content-free step trace: enumerated tool classes, outcomes
 // and size buckets only. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
@@ -519,7 +519,7 @@ func (r *flowReader) workItems(j *FlowJournal, rounds, replies bool) {
 }
 
 // traceReadable reports whether the console may read the candidates' step
-// trace (0055 and its column grant). Roles provisioned before the grant still
+// trace (0056 and its column grant). Roles provisioned before the grant still
 // read every other execution column; their candidates show no trace.
 func (r *flowReader) traceReadable() bool {
 	if r.err != nil {
@@ -527,7 +527,7 @@ func (r *flowReader) traceReadable() bool {
 	}
 	var ok bool
 	// information_schema.columns lists only columns the current role holds a
-	// privilege on, and none of a schema without 0055.
+	// privilege on, and none of a schema without 0056.
 	if err := r.tx.QueryRowContext(r.ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_candidates' AND column_name='generation_trace')`).Scan(&ok); err != nil {
 		r.err = err
 		return false

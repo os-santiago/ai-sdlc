@@ -21,7 +21,9 @@ import (
 )
 
 // Verification repair (docs/operations/verification-repair.md): one bounded
-// repair derived from a "candidate-failed" verification refusal. It reuses
+// repair derived from a "candidate-failed" verification refusal, or from a
+// missing-tests refusal ("no-test-change", "no-failing-test") with fixed
+// feedback instead of a summary. It reuses
 // review repair's authority edge (the repair-candidate and stop-rejected-work
 // operations), reservation, lineage, child allowance and closure; only the
 // trigger, the evidence binding and the feedback differ.
@@ -217,22 +219,26 @@ func verificationStopHandoff(ctx context.Context, db *store.DB, load Loader, in 
 // the only read path, for the verification and payload digest the caller
 // authenticated, parses it, requires the reference's digest and filters it
 // again with the current manifest's secret literals (dropping, never
-// rewriting). The result is the canonical summary the child reads.
-func verificationSummary(ctx context.Context, tx *sql.Tx, id, payloadDigest, failureDigest string, v project.Verification) ([]byte, error) {
+// rewriting). The result is the refusal's reason and the canonical summary
+// the child reads: for a missing-tests refusal, exactly the empty summary
+// (ParseFailureRecord refuses any other), so its child gets only the fixed
+// feedback its reason selects.
+func verificationSummary(ctx context.Context, tx *sql.Tx, id, payloadDigest, failureDigest string, v project.Verification) (string, []byte, error) {
 	record, digest, e := store.ReadVerificationFailureTx(ctx, tx, id, payloadDigest)
 	if e != nil || digest != failureDigest {
-		return nil, repair.ErrRepair
+		return "", nil, repair.ErrRepair
 	}
 	parsed, e := verificationflow.ParseFailureRecord(record, id, payloadDigest)
-	if e != nil || parsed.Reason != store.VerificationFailureReason {
-		return nil, repair.ErrRepair
+	if e != nil || (parsed.Reason != store.VerificationFailureReason && !repair.MissingTestsRefusal(parsed.Reason)) {
+		return "", nil, repair.ErrRepair
 	}
 	summary := repositorytests.FilterFailureSummary(parsed.Summary, repositorytests.SecretLiterals(v.Env))
 	raw, e := json.Marshal(summary)
-	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes {
-		return nil, repair.ErrRepair
+	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes ||
+		(repair.MissingTestsRefusal(parsed.Reason) && !failuresummary.IsEmpty(summary)) {
+		return "", nil, repair.ErrRepair
 	}
-	return raw, nil
+	return parsed.Reason, raw, nil
 }
 
 // verificationEffect is reachable only through the orchestrator's signed
@@ -288,7 +294,7 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 	if !ok || !report {
 		return nil, repair.ErrRepair
 	}
-	summary, e := verificationSummary(ctx, tx, c.Reference.VerificationID, refusal.Verification.PayloadDigest, c.Reference.FailureSHA256, *manifest.Verification)
+	reason, summary, e := verificationSummary(ctx, tx, c.Reference.VerificationID, refusal.Verification.PayloadDigest, c.Reference.FailureSHA256, *manifest.Verification)
 	if e != nil {
 		return nil, e
 	}
@@ -316,7 +322,7 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 	allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 	payload, _ := json.Marshal(child)
 	if e = store.InsertVerificationRepairReservation(ctx, tx, c.WorkItemID, c.Reference.VerificationID, c.Reference.FailureSHA256, original.ID(), parent.Record.AllocationID,
-		child.ID(), store.NewID(), authority.Digest(raw), payload, allowance, summary); e != nil {
+		child.ID(), store.NewID(), authority.Digest(raw), payload, allowance, reason, summary); e != nil {
 		return nil, e
 	}
 	latest, e := load(ctx)

@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0055_generation_trace.sql" {
+	if last != "0056_generation_trace.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -199,6 +199,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='model_allocations_max_calls_check') LIKE '%<= 48)%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='model_calls_sequence_check') LIKE '%<= 48)%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-failed%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%no-test-change%'
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='verification_repair_feedback' AND column_name='reason')
  AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_candidates' AND column_name='generation_trace')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}

@@ -87,7 +87,7 @@ budget by one batch of tool calls.
 | Form | Grammar | Where |
 |---|---|---|
 | Helper output | `<steps>:<per-step>` | the `trace` helper's stdout |
-| Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0055), at most 200 bytes |
+| Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0056), at most 200 bytes |
 | Counts | `n<steps>.r<n>.l<n>.s<n>.q<n>.e<n>t<testFiles>.b<n>.h<n>.o<n>.x<errors>` | flow event attribute `trace`, worker log line |
 
 Each step in `<per-step>` is four characters: the class, the outcome, the
@@ -122,9 +122,9 @@ release.
 
 ## Upgrade
 
-Migration 0055 adds only the nullable column. It adds no table, role or
+Migration 0056 adds only the nullable column. It adds no table, role or
 grant: the worker's existing insert covers the column, and role provisioning
 grants the console's observer the column. The configuration upgrade fence
-admits a source without 0055 (`store.GenerationTraceMigrations`). The trace
+admits a source without 0056 (`store.GenerationTraceMigrations`). The trace
 needs the worker and transfer images of the same release. Until the transfer
 image has the `trace` helper, candidates are captured without a trace.

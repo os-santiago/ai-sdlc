@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 )
 
 type VerificationRequest struct {
@@ -227,9 +228,30 @@ func verificationStopReason(reason string) bool {
 	return false
 }
 
-// VerificationFailureReason is the only refusal whose failure summary is
-// recorded.
+// VerificationFailureReason is the only refusal whose failure summary
+// carries detail. A missing-tests refusal (repair.MissingTestsRefusals)
+// records a failure record too, with an empty summary, but only on an
+// installation that enables verification repair
+// (StopVerificationWithRepairableFailure).
 const VerificationFailureReason = "candidate-failed"
+
+// failureRecordReason returns the decide reason a failure record names (its
+// "reason" member; verificationflow.FailureRecord owns the full shape and
+// its consumers parse it). The store stays agnostic of the rest: a record
+// that names no reason is a "candidate-failed" one, as before schema 55, and
+// only repairable admits the missing-tests reasons.
+func failureRecordReason(record []byte, repairable bool) (string, bool) {
+	var r struct {
+		Reason *string `json:"reason"`
+	}
+	if json.Unmarshal(record, &r) != nil {
+		return "", false
+	}
+	if r.Reason == nil {
+		return VerificationFailureReason, true
+	}
+	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && repair.MissingTestsRefusal(*r.Reason))
+}
 
 // StopVerificationWithFailure records a refusal ("comparison-failed") and its
 // bounded failure record in one transaction, under the live claim, only for
@@ -243,7 +265,9 @@ func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationCla
 // installation that enables verification repair
 // (docs/operations/verification-repair.md): the same transaction also records
 // the refusal fact (verification_refusals) with the record's digests, which
-// the verifier's repair handoff queues from without reading the record.
+// the verifier's repair handoff queues from without reading the record. It
+// also admits a record of a missing-tests refusal ("no-test-change",
+// "no-failing-test"; schema 55).
 func (db *DB) StopVerificationWithRepairableFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte) error {
 	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, true)
 }
@@ -254,6 +278,10 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 	if !modelDigest.MatchString(payloadDigest) || len(record) < 1 || len(record) > MaxVerificationFailureBytes || !json.Valid(record) {
 		return ErrExecution
 	}
+	reason, ok := failureRecordReason(record, repairable)
+	if !ok {
+		return ErrExecution
+	}
 	return db.WithTx(ctx, func(tx *sql.Tx) error {
 		if AssertComponent(ctx, tx, "verifier") != nil {
 			return ErrExecution
@@ -262,7 +290,7 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 		if tx.QueryRowContext(ctx, `SELECT id FROM verification_requests WHERE id=$1 AND claim_token=$2 AND state='claimed' AND payload_digest=$3 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() FOR UPDATE`, c.ID, c.Token, payloadDigest).Scan(&id) != nil {
 			return ErrExecution
 		}
-		if _, e := tx.ExecContext(ctx, `INSERT INTO verification_failures(verification_id,payload_digest,reason,summary,summary_digest) VALUES($1,$2,$3,$4,$5)`, c.ID, payloadDigest, VerificationFailureReason, record, authority.Digest(record)); e != nil {
+		if _, e := tx.ExecContext(ctx, `INSERT INTO verification_failures(verification_id,payload_digest,reason,summary,summary_digest) VALUES($1,$2,$3,$4,$5)`, c.ID, payloadDigest, reason, record, authority.Digest(record)); e != nil {
 			return ErrExecution
 		}
 		if repairable {
@@ -281,8 +309,8 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 		if n, e := r.RowsAffected(); e != nil || n != 1 {
 			return ErrExecution
 		}
-		// The failure record exists only for this decide reason.
-		return recordVerificationStop(ctx, tx, c.ID, VerificationFailureReason)
+		// The failure record exists only for these decide reasons.
+		return recordVerificationStop(ctx, tx, c.ID, reason)
 	})
 }
 

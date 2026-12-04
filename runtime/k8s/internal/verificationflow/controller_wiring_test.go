@@ -113,8 +113,8 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 				}
 			case "failureToRecord":
 				calls[fun.Name]++
-				if len(n.Args) != 6 || !isIdent(n.Args[0], "summarize") || !isIdent(n.Args[1], "reason") || !isIdent(n.Args[2], "refused") {
-					t.Error("failureToRecord must receive the summarize option, the stop reason and the refusal")
+				if len(n.Args) != 7 || !isIdent(n.Args[0], "summarize") || !isIdent(n.Args[1], "repairable") || !isIdent(n.Args[2], "reason") || !isIdent(n.Args[3], "refused") {
+					t.Error("failureToRecord must receive the summarize and repairable options, the stop reason and the refusal")
 				}
 			}
 		case *ast.BlockStmt:
@@ -171,10 +171,10 @@ func TestCandidateFailureFromCompareRunsRecordsItsSummaryOnlyWithTheOption(t *te
 		t.Fatal("not refused", err)
 	}
 	r := failureRecordFixture()
-	if _, ok := failureToRecord(false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
+	if _, ok := failureToRecord(false, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
 		t.Fatal("recorded with the option off")
 	}
-	raw, ok := failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	raw, ok := failureToRecord(true, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
 	if !ok {
 		t.Fatal("not recorded with the option on")
 	}

@@ -45,12 +45,22 @@ func TestCompareRunsAttachesTheFailureSummaryOnlyToACandidateFailure(t *testing.
 	if strings.Contains(refused.Error(), "VillainTest") || strings.Contains(strings.Join(OperatorDiagnostics(refused), " "), "VillainTest") || strings.Contains(DiagnosticStage(refused), "Villain") {
 		t.Fatal("the summary reached a log surface")
 	}
-	// Another refusal reason keeps no summary, even with one in the line.
+	// A missing-tests refusal keeps only the empty summary, even with one
+	// in the line: nothing read from the runs.
 	changes = []repositorytests.Change{{Path: "src/main/A.java"}}
-	if refused = refusal(lines); refused.Reason != "no-test-change" || refused.Failure != nil {
+	if refused = refusal(lines); refused.Reason != "no-test-change" || refused.Failure == nil || !failuresummary.IsEmpty(*refused.Failure) {
+		t.Fatalf("missing-tests refusal: %+v", refused)
+	}
+	// Another refusal reason keeps no summary, even with one in the line.
+	changes = []repositorytests.Change{{Path: "src/test/A.java"}, {Path: "src/test/B.java", Deleted: true}}
+	if refused = refusal(lines); refused.Reason != "test-deleted" || refused.Failure != nil {
 		t.Fatalf("other refusal: %+v", refused)
 	}
 	changes = []repositorytests.Change{{Path: "src/test/A.java"}}
+	passing := map[string]repositorytests.Run{repositorytests.RunBaseline: {ExitCode: 0}, repositorytests.RunCross: {ExitCode: 0}, repositorytests.RunCandidate: {ExitCode: 0}}
+	if refused = refusal(passing); refused.Reason != "no-failing-test" || refused.Failure == nil || !failuresummary.IsEmpty(*refused.Failure) {
+		t.Fatalf("no-failing-test refusal: %+v", refused)
+	}
 	lines[repositorytests.RunCandidate] = repositorytests.Run{ExitCode: 1}
 	if refused = refusal(lines); refused.Reason != "candidate-failed" || refused.Failure != nil {
 		t.Fatalf("no summary asked for: %+v", refused)
@@ -127,7 +137,7 @@ func TestSummarizeWiringFollowsTheOption(t *testing.T) {
 	}
 	r := failureRecordFixture()
 	refused := DecisionError{Reason: "candidate-failed", Failure: &r.Summary, CandidateResultSHA256: r.CandidateResultSHA256}
-	if raw, ok := failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); !ok {
+	if raw, ok := failureToRecord(true, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); !ok {
 		t.Fatal("no record with the option")
 	} else if got, err := ParseFailureRecord(raw, r.VerificationID, r.PayloadDigest); err != nil || got.CandidateTreeSHA256 != r.CandidateTreeSHA256 {
 		t.Fatal(got, err)
@@ -142,7 +152,7 @@ func TestSummarizeWiringFollowsTheOption(t *testing.T) {
 		"no summary kept": {true, "comparison-failed", DecisionError{Reason: "candidate-failed"}},
 		"invalid summary": {true, "comparison-failed", DecisionError{Reason: "candidate-failed", Failure: &repositorytests.FailureSummary{}}},
 	} {
-		if _, ok := failureToRecord(tc.summarize, tc.reason, tc.refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
+		if _, ok := failureToRecord(tc.summarize, false, tc.reason, tc.refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
 			t.Fatal("recorded", name)
 		}
 	}
@@ -185,14 +195,14 @@ func TestFailureRecordVersionFollowsCompilerMessages(t *testing.T) {
 		t.Fatal("stored v1 record refused", err)
 	}
 	refused := DecisionError{Reason: "candidate-failed", CandidateResultSHA256: r.CandidateResultSHA256, Failure: &r.Summary}
-	raw, ok := failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	raw, ok := failureToRecord(true, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
 	if !ok || string(raw) != stored {
 		t.Fatalf("recorded without messages: %s", raw)
 	}
 	withMessage := r.Summary
 	withMessage.CompilerErrors = []repositorytests.SourceLocation{{Path: "src/V.java", Line: 12, Column: 5, Message: "incompatible types: List<String> cannot be converted to int"}}
 	refused.Failure = &withMessage
-	raw, ok = failureToRecord(true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	raw, ok = failureToRecord(true, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
 	if !ok || !strings.Contains(string(raw), `"version":"`+FailureRecordMessagesVersion+`"`) || !strings.Contains(string(raw), `"message":"incompatible types: List<String> cannot be converted to int"`) {
 		t.Fatalf("recorded with a message: %s", raw)
 	}
@@ -229,5 +239,43 @@ func TestFailureRecordVersionFollowsCompilerMessages(t *testing.T) {
 	var decision DecisionError
 	if !errors.As(err, &decision) || decision.Failure == nil || len(decision.Failure.CompilerErrors) != 1 || decision.Failure.CompilerErrors[0].Message != "" || !decision.Failure.Truncated {
 		t.Fatalf("secret message kept: %+v", decision.Failure)
+	}
+}
+
+// A missing-tests refusal records its empty summary only with verification
+// repair enabled (repairable), and a missing-tests record carrying any entry
+// is refused: its repair gets fixed feedback, never candidate data.
+func TestMissingTestsRecordNeedsRepairAndAnEmptySummary(t *testing.T) {
+	r := failureRecordFixture()
+	empty := failuresummary.Empty()
+	for _, reason := range []string{"no-test-change", "no-failing-test"} {
+		refused := DecisionError{Reason: reason, Failure: &empty, CandidateResultSHA256: r.CandidateResultSHA256}
+		if _, ok := failureToRecord(true, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256); ok {
+			t.Fatal("recorded without verification repair", reason)
+		}
+		raw, ok := failureToRecord(true, true, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+		if !ok {
+			t.Fatal("not recorded with verification repair", reason)
+		}
+		if got, err := ParseFailureRecord(raw, r.VerificationID, r.PayloadDigest); err != nil || got.Reason != reason || !failuresummary.IsEmpty(got.Summary) {
+			t.Fatal("missing-tests record refused", reason, err)
+		}
+		withEntry := r
+		withEntry.Reason = reason
+		if _, err := encodeFailureRecord(withEntry); err == nil {
+			t.Fatal("a missing-tests record with an entry was encoded", reason)
+		}
+		truncated := withEntry
+		truncated.Summary = failuresummary.Empty()
+		truncated.Summary.Truncated = true
+		if _, err := encodeFailureRecord(truncated); err == nil {
+			t.Fatal("a missing-tests record with a flag was encoded", reason)
+		}
+	}
+	// Any other refusal reason is never a record.
+	other := r
+	other.Reason, other.Summary = "test-deleted", failuresummary.Empty()
+	if _, err := encodeFailureRecord(other); err == nil {
+		t.Fatal("another reason was encoded")
 	}
 }
