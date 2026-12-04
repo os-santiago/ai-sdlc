@@ -87,6 +87,21 @@ func TestTraceIsSkippedWhenTheClaimHasNoRoomForIt(t *testing.T) {
 	}
 }
 
+// The command's lifetime can end before the claim: the trace then keeps the
+// capture's bound before that deadline instead.
+func TestTraceIsSkippedWhenTheCommandHasNoRoomForIt(t *testing.T) {
+	f, l, _, raw, pod := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	ctx, cancel := context.WithTimeout(context.Background(), captureBound)
+	defer cancel()
+	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), raw: raw, trace: fixtureTrace()}
+	stage := "execution"
+	finishGeneration(ctx, f.db, l, end, nil, &stage)
+	if end.traces != 0 {
+		t.Fatal("trace read into the command's capture margin")
+	}
+}
+
 // The store refuses a trace outside the grammar, and so does the database.
 func TestStoreRefusesAMalformedTrace(t *testing.T) {
 	f, l, _, raw, pod := exitedWorkerFixture(t)

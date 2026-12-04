@@ -4,11 +4,12 @@
 // keeps a path, an argument, a result, file content or model text, so the
 // trace can be logged, stored and shown without review of its contents.
 //
-// The source is the coding agent's (SCC's) JSONL audit log, which already
-// carries no content: a tool_call event names the tool and digests its
-// arguments (a short hash and their byte count), and a tool_result event
-// names the tool, its success and the byte count of its result. The log is
-// written inside the sandbox the generator controls, so a trace is untrusted
+// The source is the coding agent's (SCC's) JSONL audit log. Parse reads only
+// a tool_call event's tool name and argument byte count and a tool_result
+// event's tool name, success and result byte count. The log itself is not
+// content-free (a failed result's error text can name a path or quote
+// arguments); every other field is dropped, and only the trace leaves the
+// executor Pod. The log is written inside the sandbox the generator controls, so a trace is untrusted
 // evaluation data: a forged log can only produce wrong counts in the closed
 // vocabulary below. Verification, review, publication and merge never read it,
 // and it grants nothing.

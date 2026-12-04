@@ -328,10 +328,14 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	}
 	// The step trace is best effort: a trace that cannot be read leaves the
 	// candidate without one and changes nothing else. It is read only while
-	// the claim keeps the capture's own bound after it, so it never costs the
-	// capture margin.
+	// the claim and ctx (the command's lifetime, which can end first) keep
+	// the capture's own bound after it, so it never costs the capture margin.
 	var trace *steptrace.Trace
-	if deadline := l.durable.Claim.Until.Add(-captureBound); time.Until(deadline) > time.Second {
+	deadline := l.durable.Claim.Until
+	if effective, ok := ctx.Deadline(); ok && effective.Before(deadline) {
+		deadline = effective
+	}
+	if deadline = deadline.Add(-captureBound); time.Until(deadline) > time.Second {
 		traceCtx, cancel := context.WithDeadline(ctx, deadline)
 		if t, ok := end.Trace(traceCtx); ok {
 			trace = &t

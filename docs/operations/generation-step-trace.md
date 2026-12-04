@@ -18,12 +18,16 @@ text.
 ## Source
 
 SCC writes a JSONL audit log to `run/audit.jsonl` in the executor workspace
-(`--audit-log`). The log carries no content:
+(`--audit-log`). The trace reads only these fields of it:
 
-- a `tool_call` event names the tool and digests its arguments (a short hash
-  and their byte count);
-- a `tool_result` event names the tool, its success and the byte count of its
-  result.
+- a `tool_call` event's tool name and argument byte count (SCC logs a digest
+  of the arguments, never the arguments);
+- a `tool_result` event's tool name, success and result byte count.
+
+The log itself is not content-free and is not safe to share: a failed
+result's `error` text can name a path or quote part of the arguments, and
+other events carry model names and digests. The trace drops every such field;
+only the trace leaves the Pod.
 
 After the original worker exits and the candidate is exported, the controller
 runs the fixed helper `/workspace-transfer trace` in the executor Pod. The
@@ -40,8 +44,9 @@ The trace is best effort and is evaluation data only:
 - **Not required.** A trace that cannot be read (for example from an older
   transfer image, or with a missing log) leaves the candidate without one and
   changes nothing else.
-- **Bounded in time.** It is read only while the lifecycle claim still leaves
-  the capture its own 20 s bound, so it never uses up the capture margin.
+- **Bounded in time.** It is read only while the lifecycle claim and the
+  command's lifetime, whichever ends first, still leave the capture its own
+  20 s bound, so it never uses up the capture margin.
 - **Never used for decisions.** Verification, review, publication and merge
   never read it, and it grants nothing.
 - **Untrusted.** The generator controls the sandbox that holds the log, so a
