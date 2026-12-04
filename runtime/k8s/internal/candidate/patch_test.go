@@ -53,6 +53,19 @@ func gitCheckout(t *testing.T, b workspacebundle.Bundle) (string, func(stdin str
 	return dir, run, try
 }
 
+// fixtureEnvironment is the test process environment without any GIT_*
+// variable, so an inherited GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or
+// configuration cannot point a fixture at another repository.
+func fixtureEnvironment() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
 // gitCommand runs git in a new directory and returns its combined output.
 func gitCommand(t *testing.T) (string, func(stdin string, args ...string) (string, error)) {
 	t.Helper()
@@ -64,7 +77,7 @@ func gitCommand(t *testing.T) (string, func(stdin string, args ...string) (strin
 	return dir, func(stdin string, args ...string) (string, error) {
 		command := exec.Command(git, append([]string{"-c", "core.symlinks=false", "-c", "core.autocrlf=false"}, args...)...)
 		command.Dir = dir
-		command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME="+home, "LC_ALL=C")
+		command.Env = append(fixtureEnvironment(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME="+home, "LC_ALL=C")
 		command.Stdin = strings.NewReader(stdin)
 		out, err := command.CombinedOutput()
 		return string(out), err

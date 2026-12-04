@@ -56,19 +56,33 @@ func toolBundle(files map[string]string) workspacebundle.Bundle {
 // gitIn runs git in dir, failing the test on an error.
 func gitIn(t *testing.T, dir, stdin string, args ...string) string {
 	t.Helper()
+	out, err := gitTry(t, dir, stdin, args...)
+	if err != nil {
+		t.Fatal(args, err, out)
+	}
+	return out
+}
+
+// gitTry runs git in dir and returns its combined output and error. The
+// environment drops every inherited GIT_* variable, so an inherited GIT_DIR,
+// GIT_WORK_TREE or GIT_INDEX_FILE cannot point it at another repository.
+func gitTry(t *testing.T, dir, stdin string, args ...string) (string, error) {
+	t.Helper()
 	git, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git is not installed")
 	}
 	command := exec.Command(git, append([]string{"-c", "core.quotePath=false", "-c", "core.autocrlf=false"}, args...)...)
 	command.Dir = dir
-	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME="+t.TempDir(), "LC_ALL=C")
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			command.Env = append(command.Env, entry)
+		}
+	}
+	command.Env = append(command.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME="+t.TempDir(), "LC_ALL=C")
 	command.Stdin = strings.NewReader(stdin)
 	out, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatal(args, err, string(out))
-	}
-	return string(out)
+	return string(out), err
 }
 
 // checkout commits b as the only commit of a new repository.
@@ -230,7 +244,7 @@ func TestRepairToolCallsSendTheCumulativeDeltaAgainstTheBase(t *testing.T) {
 		base := checkout(t, g.original)
 		// The defect: the start-tree diff alone is refused by git apply on
 		// the base commit.
-		if _, err := exec.Command("git", "-C", base, "apply", "--check", "--", writeTemp(t, diff)).CombinedOutput(); err == nil {
+		if _, err := gitTry(t, base, diff, "apply", "--check", "-"); err == nil {
 			t.Fatal(kind, "fixture: the start-tree diff applies to the base")
 		}
 		_, cluster, journal, call := callTool(t, g, m, diff)
@@ -308,13 +322,4 @@ func TestFirstAttemptToolCallsSendTheGeneratorDiffUnchanged(t *testing.T) {
 	if candidate.MaxGitDiffBytes != tektontasks.MaxCandidateBytes {
 		t.Fatal("the tool diff bound differs from the catalog's candidate bound")
 	}
-}
-
-func writeTemp(t *testing.T, data string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "candidate.diff")
-	if os.WriteFile(path, []byte(data), 0o600) != nil {
-		t.Fatal("write")
-	}
-	return path
 }
