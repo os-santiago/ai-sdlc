@@ -115,7 +115,10 @@ records:
   `budget_exceeded` for both, and SCC's audit log in `run/audit.jsonl` shows
   which budget ran out (the [isolated tool-budget evidence](../evidence/2026-11-17-scc-tool-budget.json)
   checked a step-budget marker). These files exist only while the executor
-  workspace does; cleanup removes them, so they are not durable evidence.
+  workspace does; cleanup removes them, so they are not durable evidence. The
+  [generation step trace](generation-step-trace.md) keeps a content-free
+  summary of the audit log's tool steps with the candidate, and in the
+  worker's log line.
 
 The first managed Saferus attempt on 2026-11-17 stopped before this capability
 existed. Its seven successful model HTTP responses do not explain its nonzero

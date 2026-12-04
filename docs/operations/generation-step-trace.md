@@ -1,0 +1,130 @@
+# Generation step trace
+
+A generation can spend its whole step budget without a change that
+verification accepts. For example, it can end with `generationEnded=step-budget`,
+no CI tool run and no test change, and be refused with `no-test-change`. The
+model calls show only counts and tokens, so that alone does not show what the
+generator did with its steps. The step trace records, for each tool step, only
+enumerated facts (issue #974):
+
+- the tool class;
+- the outcome class;
+- the input and output sizes, in buckets;
+- whether the step changed the workspace.
+
+It never records a path, an argument, a tool result, file content or model
+text.
+
+## Source
+
+SCC writes a JSONL audit log to `run/audit.jsonl` in the executor workspace
+(`--audit-log`). The log carries no content:
+
+- a `tool_call` event names the tool and digests its arguments (a short hash
+  and their byte count);
+- a `tool_result` event names the tool, its success and the byte count of its
+  result.
+
+After the original worker exits and the candidate is exported, the controller
+runs the fixed helper `/workspace-transfer trace` in the executor Pod. The
+helper:
+
+- opens only `run/audit.jsonl`, never through a symlink, FIFO or device;
+- reads at most 4 MiB of it and skips any event longer than 64 KiB;
+- writes only the encoded trace.
+
+The controller accepts only output that matches the grammar below.
+
+The trace is best effort and is evaluation data only:
+
+- **Not required.** A trace that cannot be read (for example from an older
+  transfer image, or with a missing log) leaves the candidate without one and
+  changes nothing else.
+- **Bounded in time.** It is read only while the lifecycle claim still leaves
+  the capture its own 20 s bound, so it never uses up the capture margin.
+- **Never used for decisions.** Verification, review, publication and merge
+  never read it, and it grants nothing.
+- **Untrusted.** The generator controls the sandbox that holds the log, so a
+  forged log can only produce wrong counts within the closed vocabulary.
+
+## Steps
+
+Each `tool_result` is one step, in the order SCC recorded them. This includes
+a call SCC refused before running it (malformed arguments, a read-only phase).
+The step's input size comes from the matching earlier `tool_call` of the same
+iteration and tool, first in first out. A refused call has no `tool_call`, so
+its input bucket is 0.
+
+| Class | Tools |
+|---|---|
+| `r` read | `read_file` |
+| `l` list | `list_dir` |
+| `s` search | `search_text` |
+| `q` query | `code_query` |
+| `e` edit | `edit_file`, `write_file` |
+| `b` build_test | a generator CI tool, `mcp__ai-sdlc__<tool>` (for example `build_test`) |
+| `h` shell | `run_shell` |
+| `o` other | any other tool (`git`, memory, web, other MCP tools) |
+
+- **Outcome:** `k` (ok) or `f` (error).
+- **Size buckets:** 0 (none), 1 (below 1 KiB), 2 (below 16 KiB), 3 (below
+  256 KiB) and 4 (larger). A failed step's output bucket is 0.
+- **Workspace change:** a step changed the workspace when it is a successful
+  edit or write.
+- **Test files:** SCC's audit log names no path, so the trace cannot tell
+  whether a single step changed a test file. Instead, the record keeps the
+  number of test files the captured candidate changes. These are counted by
+  the test globs of the project manifest that the authorizing policy binds,
+  and are unknown (`-`) without a bound manifest. The paths are matched, never
+  kept.
+
+A trace keeps the first 48 steps (the launcher's step clamp, the 48-call model
+cap) and counts every step up to 9999. A generation can overshoot its step
+budget by one batch of tool calls.
+
+## Encodings
+
+| Form | Grammar | Where |
+|---|---|---|
+| Helper output | `<steps>:<per-step>` | the `trace` helper's stdout |
+| Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0055), at most 200 bytes |
+| Counts | `n<steps>.r<n>.l<n>.s<n>.q<n>.e<n>t<testFiles>.b<n>.h<n>.o<n>.x<errors>` | flow event attribute `trace`, worker log line |
+
+Each step in `<per-step>` is four characters: the class, the outcome, the
+input bucket and the output bucket. For example, `rk12` is a successful
+read with small arguments and a result below 16 KiB, and `ef10` is a failed
+edit. The database checks the stored grammar:
+
+```text
+^(0|[1-9][0-9]{0,3}):(-|0|[1-9][0-9]?):([rlsqebho][kf][0-4][0-4]){0,48}$
+```
+
+The column is written once, in the capture insert. It is `NULL` for a
+candidate without a trace, including every candidate captured before this
+release.
+
+## Where it shows
+
+- **Worker log.** A captured candidate logs
+  `candidate reconciliation: candidate-captured generationEnded=step-budget trace=n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2`.
+  A step-budget run that left no change, and so was not captured, adds
+  `trace=...` to its `stopped safely: worker-exit` line. That trace is not
+  stored: there is no candidate to keep it with.
+- **Flow console.** The `execution/candidate` event carries the counts as
+  attribute `trace` (flow-event v3). In `/api/factory`, the `generating`
+  milestone carries `trace`: the summary line of the lineage head's newest
+  captured candidate, for example
+  `35 steps: 22 read, 6 search, 5 edit (0 test files), 0 build_test, 2 errors`.
+  The line always shows read, search, edit and build_test. It shows list,
+  query, shell and other only when they are nonzero. A trace cut at 48 steps
+  adds `(first 48 traced)`. The per-flow stepper and the progress bar's
+  tooltip show the line.
+
+## Upgrade
+
+Migration 0055 adds only the nullable column. It adds no table, role or
+grant: the worker's existing insert covers the column, and role provisioning
+grants the console's observer the column. The configuration upgrade fence
+admits a source without 0055 (`store.GenerationTraceMigrations`). The trace
+needs the worker and transfer images of the same release. Until the transfer
+image has the `trace` helper, candidates are captured without a trace.

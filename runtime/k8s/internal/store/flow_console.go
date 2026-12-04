@@ -24,7 +24,9 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // flowConsoleColumns is the closed timeline surface: identifiers, states,
 // bounded reasons, counts and timestamps. Payloads, receipts, proofs, digests,
 // claim tokens, pod/resource identities, deltas, model observations and issue
-// content are deliberately absent. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
+// content are deliberately absent. execution_candidates.generation_trace
+// (0055) is the content-free step trace: enumerated tool classes, outcomes
+// and size buckets only. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
@@ -38,7 +40,7 @@ var flowConsoleColumns = map[string][]string{
 	"execution_lifecycles":  {"request_id", "phase", "cleanup_state", "cleanup_attempts", "created_at", "updated_at"},
 	"execution_effects":     {"request_id", "kind", "created_at", "completed_at"},
 	"execution_failures":    {"request_id", "exit_code", "observed_at"},
-	"execution_candidates":  {"request_id", "changes", "model_calls", "created_at"},
+	"execution_candidates":  {"request_id", "changes", "model_calls", "created_at", "generation_trace"},
 	"execution_models":      {"request_id", "allocation_id", "created_at"},
 	"model_calls":           {"allocation_id", "sequence", "state", "response_status", "input_bytes", "output_bytes", "response_handed_off_at"},
 	"verification_requests": {"id", "candidate_id", "state", "reason", "cleanup_state", "expires_at", "claim_until", "created_at"},
@@ -159,6 +161,9 @@ type FlowExecution struct {
 	FailedAt                        *time.Time
 	Changes, ModelCalls             *int
 	CandidateAt                     *time.Time
+	// Trace is the candidate's stored generation step trace
+	// (steptrace.Record.Encode), empty when it has none.
+	Trace string
 }
 
 // FlowEffect is one durable external effect of a stage (a Kubernetes object,
@@ -513,16 +518,37 @@ func (r *flowReader) workItems(j *FlowJournal, rounds, replies bool) {
 	})
 }
 
+// traceReadable reports whether the console may read the candidates' step
+// trace (0055 and its column grant). Roles provisioned before the grant still
+// read every other execution column; their candidates show no trace.
+func (r *flowReader) traceReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	// information_schema.columns lists only columns the current role holds a
+	// privilege on, and none of a schema without 0055.
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_candidates' AND column_name='generation_trace')`).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
+}
+
 func (r *flowReader) executions(j *FlowJournal) {
+	trace := "''"
+	if r.traceReadable() {
+		trace = "COALESCE(c.generation_trace,'')"
+	}
 	r.query(`SELECT r.id,r.work_item_uuid::text,r.attempt,r.repository,r.state,r.stop_reason,r.created_at,r.updated_at,r.expires_at,r.claim_until,
- COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at
+ COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`
  FROM execution_requests r LEFT JOIN execution_lifecycles l ON l.request_id=r.id LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_candidates c ON c.request_id=r.id WHERE r.created_at>=$1 ORDER BY r.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowExecution
 		var claim, lifeAt, lifeUpdated, failedAt, candidateAt sql.NullTime
 		var exitCode, changes, calls sql.NullInt64
 		if err := rows.Scan(&v.ID, &v.WorkItem, &v.Attempt, &v.Repository, &v.State, &v.StopReason, &v.CreatedAt, &v.UpdatedAt, &v.ExpiresAt, &claim,
-			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt); err != nil {
+			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace); err != nil {
 			return err
 		}
 		v.ClaimUntil, v.LifecycleAt, v.LifecycleUpdated, v.FailedAt, v.CandidateAt = timePtr(claim), timePtr(lifeAt), timePtr(lifeUpdated), timePtr(failedAt), timePtr(candidateAt)

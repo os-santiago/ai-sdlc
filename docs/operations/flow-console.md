@@ -439,7 +439,7 @@ Each milestone is reached only by a retained flow event, in this order:
 |---|---|---|
 | 1 | `issue-received` | the first `intake` event of the flow (for a reopened issue, the newest intake event up to the event that restarted its work) |
 | 2 | `admitted` | the `admission/decision` completed that admitted the lineage head (the newest one before it was planned) |
-| 3 | `generating` | an `execution` started (claim) of the lineage head: its newest attempt's, else its first |
+| 3 | `generating` | an `execution` started (claim) of the lineage head: its newest attempt's, else its first. Its `trace` is the [step trace](generation-step-trace.md) summary line of the head's newest captured candidate, when it has one (for example *35 steps: 22 read, 6 search, 5 edit (0 test files), 0 build_test, 2 errors*); the per-flow stepper and the segment tooltip show it |
 | 4 | `verified` | `verification/verdict` completed |
 | 5 | `reviewed` | `review/verdict` completed |
 | 6 | `pr-published` | `publication/verdict` completed |
@@ -617,6 +617,11 @@ console derives these events from the delivery journal (migration 0052). Their
 steps, kinds and diagnostics are pinned in
 [delivery-controller.md](delivery-controller.md#flow-events).
 
+Version 3 also adds the attribute `trace` on an `execution/candidate` event:
+the candidate's [generation step trace](generation-step-trace.md) as
+enumerated counts, for example `n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2` (migration
+0055). It never carries a path, argument, result or model text.
+
 A recorded v2 line still decodes as the same fact, with the same id, in v3
 form. It must use v2 stages and attributes only, and carry `work`. The
 contract document's `accepts` lists v3, v2 and v1. The description of v2
@@ -676,7 +681,7 @@ ids it has not published before.
 | `execution_lifecycles` | `started` (claim), lifecycle `phase` on stops, `quarantined` (`cleanup-uncertain`), `degraded` (`cleanup-retried`) |
 | `execution_effects` | `progressed` for each acknowledged effect, with its duration |
 | `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`) |
-| `execution_candidates` | `changes` and `modelCalls` of the candidate |
+| `execution_candidates` | `changes` and `modelCalls` of the candidate, and `trace`, the counts of its [generation step trace](generation-step-trace.md) when it has one (column `generation_trace`, migration 0055) |
 | `execution_models`, `model_calls` | generator model calls: `progressed` with latency, `degraded` for a non-200 status or an `ambiguous` or `stopped` call |
 | `verification_requests`, `verification_effects` | verification `waiting`, `started`, `progressed`, `completed`, `failed` (`comparison-failed`, `rejected`) or `stopped-safely` (`expired`, `revoked`, `uncertain`), `quarantined` (`cleanup-uncertain`) |
 | `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret` or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |

@@ -19,11 +19,12 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 func run(args []string, input io.Reader, output io.Writer, uidPath, parent string) error {
-	if len(args) == 0 || (args[0] != "import" && args[0] != "export" && args[0] != "review" && args[0] != "ready" && args[0] != "hold") {
+	if len(args) == 0 || (args[0] != "import" && args[0] != "export" && args[0] != "review" && args[0] != "trace" && args[0] != "ready" && args[0] != "hold") {
 		return workspacebundle.ErrInvalid
 	}
 	flags := flag.NewFlagSet("workspace-transfer", flag.ContinueOnError)
@@ -92,6 +93,21 @@ func run(args []string, input io.Reader, output io.Writer, uidPath, parent strin
 			return workspacebundle.ErrInvalid
 		}
 		_, e = output.Write(raw)
+		return e
+	}
+	if args[0] == "trace" {
+		// The generation's content-free step trace (steptrace): only
+		// enumerated classes and size buckets leave the pod, never a path,
+		// argument, result or model text from the audit log.
+		trace, e := steptrace.ReadAudit(parent)
+		if e != nil {
+			return workspacebundle.ErrInvalid
+		}
+		encoded, e := trace.Encode()
+		if e != nil {
+			return workspacebundle.ErrInvalid
+		}
+		_, e = io.WriteString(output, encoded)
 		return e
 	}
 	// Streamed one file at a time; a refusal reason is found before the first

@@ -15,6 +15,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -209,11 +211,21 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if e != nil {
 		return "stopped", e
 	}
+	return capturedState(record), nil
+}
+
+// capturedState is the worker's log line for a captured candidate: the
+// step-budget marker and the step trace summary (steptrace attribute form),
+// both evaluation data only; the candidate goes through the same gates.
+func capturedState(record store.CandidateRecord) string {
+	state := "candidate-captured"
 	if record.GenerationEnded == candidate.GenerationEndedStepBudget {
-		// Evaluation marker only; the candidate goes through the same gates.
-		return "candidate-captured generationEnded=" + candidate.GenerationEndedStepBudget, nil
+		state += " generationEnded=" + candidate.GenerationEndedStepBudget
 	}
-	return "candidate-captured", nil
+	if trace, err := steptrace.DecodeRecord(record.Trace); err == nil {
+		state += " trace=" + trace.Counts().Attribute()
+	}
+	return state
 }
 
 // sandboxState names a poll refused before its claim by the class check.
