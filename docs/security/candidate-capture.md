@@ -59,6 +59,12 @@ bounded observations, not a globally atomic revocation transaction across all
 systems. A later policy change still needs the next component's own current
 authority check.
 
+Every refusal names one reason from a closed list, and the worker stops the
+request with it (`capture-<reason>`, see
+[capture stops](../operations/executor-failure-diagnostics.md#candidate-capture-stops)).
+The reason is a diagnostic only: every refusal stops the attempt in the same
+fail-closed way.
+
 A failed or ambiguous commit exposes no candidate result and stops only the
 original claim. Durable evidence can remain after a lost acknowledgement; it is
 never adopted or replayed as successful work. Local duplicate/concurrent calls

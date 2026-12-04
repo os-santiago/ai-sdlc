@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 )
 
 var ErrExecution = errors.New("execution request unavailable or conflicting")
@@ -21,8 +23,12 @@ type ExecutionClaim struct {
 }
 
 // StopExecutionClaim never stops another claimant or reopens an attempt.
+// Besides the generic reasons it admits a named capture refusal
+// (candidate.CaptureStopReason, migration 0059); a schema without 0059
+// refuses that value, and the caller falls back to "uncertain".
 func (db *DB) StopExecutionClaim(ctx context.Context, claim ExecutionClaim, reason string) error {
-	if reason != "aborted" && reason != "expired" && reason != "authority-revoked" && reason != "uncertain" {
+	_, refusal := candidate.CaptureRefusalOf(reason)
+	if reason != "aborted" && reason != "expired" && reason != "authority-revoked" && reason != "uncertain" && !refusal {
 		return ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)

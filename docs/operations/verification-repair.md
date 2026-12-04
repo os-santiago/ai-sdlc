@@ -348,6 +348,13 @@ child's `execution` stop with diagnostic `repair-no-change` instead of
 `worker-exit-10`. A review repair or an original generation that exits 10
 keeps `worker-exit-10`.
 
+A repair can also edit files and still end where it started: its net tree
+equals the refused candidate's. SCC then exits 0 and the capture refuses the
+export. That refusal is the same outcome, so it stops as `repair-no-change`
+too, for any repair (verification, review or external review). The worker
+logs it with the generation's step trace, and the request's stop reason is
+`capture-repair-unchanged-tree` ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)).
+
 ## Security analysis
 
 - **Untrusted origin.** Names, locations and compiler messages come from

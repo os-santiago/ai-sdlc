@@ -84,12 +84,17 @@ func WorkerFailureDiagnostic(err error) (int32, bool) {
 }
 
 // GenerationTraceDiagnostic returns the bounded step trace summary of a
-// step-budget run that stopped without a change (the attribute form, only
-// enumerated counts), or "" when the stop carries none.
+// step-budget run that stopped without a change, or of a generation whose
+// capture was refused (the attribute form, only enumerated counts), or ""
+// when the stop carries none.
 func GenerationTraceDiagnostic(err error) string {
 	var failed workerFailure
 	if errors.As(err, &failed) {
 		return failed.trace
+	}
+	var refused captureFailure
+	if errors.As(err, &refused) {
+		return refused.trace
 	}
 	return ""
 }
@@ -158,6 +163,11 @@ func DiagnosticStage(err error) string {
 		return stopped.Stage
 	}
 	if detail, ok := strings.CutPrefix(stopped.Stage, "export-"); ok && podtransport.KnownExportStep(detail) {
+		return stopped.Stage
+	}
+	// A refused capture names its reason; an unchanged repair tree is
+	// repair-no-change above, never capture-repair-unchanged-tree.
+	if detail, ok := strings.CutPrefix(stopped.Stage, "capture-"); ok && candidate.KnownCaptureRefusal(detail) && detail != candidate.RefusalRepairUnchangedTree {
 		return stopped.Stage
 	}
 	return "unknown"
@@ -388,10 +398,43 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	*stage = "capture"
 	record, err = l.CaptureCandidateTraced(ctx, exported, trace)
 	if err != nil {
-		return store.CandidateRecord{}, ControllerError{*stage}
+		// A refused capture names its reason and, like a step-budget run
+		// that left no change, carries the trace counts for the log line.
+		// Its test files are not counted: the delta may not exist.
+		failure := captureFailure{reason: CaptureRefusalReason(err)}
+		if trace != nil {
+			failure.trace = steptrace.Record{Trace: *trace, TestFiles: steptrace.UnknownTestFiles}.Counts().Attribute()
+		}
+		*stage = failure.stage()
+		return store.CandidateRecord{}, failure
 	}
 	return record, nil
 }
+
+// captureFailure is a refused candidate capture: its enumerated reason
+// (candidate.CaptureRefusals, "" when unnamed) and the step trace attribute
+// of the generation, for the log line only.
+type captureFailure struct {
+	reason string
+	trace  string
+}
+
+// stage is the capture refusal's diagnostic stage: repair-no-change for a
+// repair whose net tree is unchanged (the same outcome as a verification
+// repair that exits without a change), capture-<reason> for any other named
+// reason, and the generic capture stage otherwise.
+func (e captureFailure) stage() string {
+	switch {
+	case e.reason == candidate.RefusalRepairUnchangedTree:
+		return RepairNoChangeStage
+	case candidate.KnownCaptureRefusal(e.reason):
+		return "capture-" + e.reason
+	}
+	return "capture"
+}
+
+func (e captureFailure) Error() string { return "execution controller stopped: " + e.stage() }
+func (e captureFailure) Unwrap() error { return ControllerError{e.stage()} }
 
 func sameRequest(a, b modelmailbox.Envelope) bool {
 	return a.Version == b.Version && a.RequestSHA256 == b.RequestSHA256 && a.Attempt == b.Attempt && a.PodUID == b.PodUID && a.ExpiresAt == b.ExpiresAt && a.Kind == b.Kind && a.Status == b.Status && a.Sequence == b.Sequence && modelmailbox.Digest(a.Payload) == modelmailbox.Digest(b.Payload)

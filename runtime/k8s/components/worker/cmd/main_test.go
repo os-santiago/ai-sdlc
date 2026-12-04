@@ -18,12 +18,17 @@ func TestCandidateStopCountsTheLoggedStage(t *testing.T) {
 	}{
 		{execution.ControllerError{Stage: "model-provider"}, "model-provider"},
 		{execution.ControllerError{Stage: "export"}, "export"},
+		{execution.ControllerError{Stage: "capture-delta-build"}, "capture-delta-build"},
+		{execution.ControllerError{Stage: "capture-claim-lapsed"}, "capture-claim-lapsed"},
+		{execution.ControllerError{Stage: "repair-no-change"}, "repair-no-change"},
+		{execution.ControllerError{Stage: "capture-private path"}, "unknown"},
 		{execution.ControllerError{Stage: "free text from os-santiago/private"}, "unknown"},
 		{errors.New("pq: password authentication failed for user x"), "authority-or-storage"},
 	} {
 		before, _ := metrics.Default.Sample("ai_sdlc_stops_total", "worker", "candidate", tc.stage)
 		line := candidateStopped(tc.err)
-		// Only a step-budget stop without a change carries a step trace.
+		// Only a step-budget stop without a change, or a refused capture,
+		// carries a step trace.
 		if !strings.HasPrefix(line, "candidate reconciliation stopped safely: "+tc.stage+" ") || strings.Contains(line, " trace=") {
 			t.Fatal(line)
 		}

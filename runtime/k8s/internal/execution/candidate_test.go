@@ -131,6 +131,12 @@ func TestCandidateCapturePersistsExactDeltaAndSealsBudget(t *testing.T) {
 }
 
 func TestCandidateCaptureRejectsUntrustedOrRevokedEvidence(t *testing.T) {
+	// The store checks the export receipt and the model call handoffs in
+	// the capture transaction; current authority and the model policy are
+	// the proof phase.
+	refusals := map[string]string{"bytes": "store", "source": "delta-build", "exit": "store", "pod": "store", "export-size": "store", "missing-export": "store", "empty": "no-change",
+		"pending": "store", "ambiguous": "store", "no-handoff": "store", "no-calls": "store", "stopped-budget": "proof-phase", "generation": "proof-phase", "freeze": "proof-phase",
+		"model-policy": "proof-phase", "missing-model": "proof-phase"}
 	for _, which := range []string{"bytes", "source", "exit", "pod", "export-size", "missing-export", "empty", "pending", "ambiguous", "no-handoff", "no-calls", "stopped-budget", "generation", "freeze", "model-policy", "missing-model"} {
 		t.Run(which, func(t *testing.T) {
 			f, l, _, raw := candidateFixture(t)
@@ -192,8 +198,16 @@ func TestCandidateCaptureRejectsUntrustedOrRevokedEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if record, err := l.CaptureCandidate(context.Background(), raw); err == nil || record.RequestID != "" {
+			record, err := l.CaptureCandidate(context.Background(), raw)
+			if err == nil || record.RequestID != "" {
 				t.Fatal("invalid capture returned evidence")
+			}
+			// Each refusal is named, and the request stops with that name.
+			if reason := CaptureRefusalReason(err); reason != refusals[which] {
+				t.Fatalf("refusal %q, want %q", reason, refusals[which])
+			}
+			if got := storedStop(t, f, l); got != candidate.CaptureStopReason(refusals[which]) {
+				t.Fatal("stored stop reason", got)
 			}
 			if f.Count(t, `SELECT count(*) FROM execution_candidates`) != 0 {
 				t.Fatal("invalid capture persisted")

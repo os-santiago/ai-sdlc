@@ -191,7 +191,7 @@ func TestStepBudgetCandidateKeepsTheCaptureBounds(t *testing.T) {
 	stage := "execution"
 	record, err := finishGeneration(context.Background(), f.db, l, end, nonzeroWorkerExit{candidate.StepBudgetExitCode}, &stage)
 	var stopped ControllerError
-	if err == nil || record.RequestID != "" || !errors.As(err, &stopped) || stopped.Stage != "capture" {
+	if err == nil || record.RequestID != "" || !errors.As(err, &stopped) || stopped.Stage != "capture-delta-build" {
 		t.Fatal("oversized step-budget candidate captured", err)
 	}
 	if f.Count(t, `SELECT count(*) FROM execution_candidates`) != 0 {
