@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -482,7 +483,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				at = *r.CandidateAt
 			}
 			d.emit(l, "execution", "candidate", flowevent.KindCompleted, "", at, ms(at.Sub(start)), 0,
-				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode), key)
+				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace)), key)
 		case r.State == "stopped":
 			diagnostic := r.StopReason
 			if r.ExitCode != nil {
@@ -495,6 +496,17 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 		}
 		d.cleanup(l, "execution", r.Cleanup, r.CleanupAttempts, r.LifecycleUpdated, key)
 	}
+}
+
+// traceAttribute is a stored generation step trace as the event's compact
+// counts (steptrace attribute form), or "" (omitted) when there is none or
+// it does not decode.
+func traceAttribute(stored string) string {
+	record, err := steptrace.DecodeRecord(stored)
+	if err != nil {
+		return ""
+	}
+	return record.Counts().Attribute()
 }
 
 // repairDecisions emits each verification repair decision on the refused

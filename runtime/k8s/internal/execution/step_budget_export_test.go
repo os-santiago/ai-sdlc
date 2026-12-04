@@ -12,6 +12,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -24,6 +25,17 @@ type fakeEnd struct {
 	raw            []byte
 	exports        int
 	exportErr      error
+	// trace is the step trace the end reads; nil reads none.
+	trace  *steptrace.Trace
+	traces int
+}
+
+func (e *fakeEnd) Trace(context.Context) (steptrace.Trace, bool) {
+	e.traces++
+	if e.trace == nil {
+		return steptrace.Trace{}, false
+	}
+	return *e.trace, true
 }
 
 func (e *fakeEnd) WorkerFailure(context.Context) (string, string, int32, error) {

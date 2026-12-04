@@ -90,5 +90,9 @@ func candidateStopped(e error) string {
 	code, recorded := execution.WorkerFailureDiagnostic(e)
 	stage := execution.DiagnosticStage(e)
 	metrics.Stop("worker", "candidate", stage)
-	return "candidate reconciliation stopped safely: " + stage + " cleanupPending=" + strconv.FormatBool(execution.CleanupPending(e)) + " workerExitCode=" + strconv.Itoa(int(code)) + " failureRecorded=" + strconv.FormatBool(recorded)
+	line := "candidate reconciliation stopped safely: " + stage + " cleanupPending=" + strconv.FormatBool(execution.CleanupPending(e)) + " workerExitCode=" + strconv.Itoa(int(code)) + " failureRecorded=" + strconv.FormatBool(recorded)
+	if trace := execution.GenerationTraceDiagnostic(e); trace != "" {
+		line += " trace=" + trace
+	}
+	return line
 }

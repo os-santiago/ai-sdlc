@@ -1,0 +1,208 @@
+package steptrace
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+)
+
+// auditLog is an SCC audit log in its recorded shape (src/core/agent/audit.ts):
+// model calls, tool calls with argument digests, results with sizes, a failed
+// edit whose error text names a path, a refused call without a tool_call, and
+// a CI tool. Paths, arguments and error text appear only where SCC writes
+// them, so the test can check none reaches the trace.
+const auditLog = `{"ts":"2026-12-03T00:00:00Z","type":"llm_request","iteration":1,"model":"m","messages":3,"est_tokens":900}
+{"ts":"2026-12-03T00:00:01Z","type":"llm_response","iteration":1,"model":"m","duration_ms":10,"status":"ok","content_bytes":0,"tool_calls":2,"est_tokens":30}
+{"ts":"2026-12-03T00:00:01Z","type":"tool_call","iteration":1,"name":"read_file","args_digest":{"sha256":"abcdefabcdef","bytes":40}}
+{"ts":"2026-12-03T00:00:01Z","type":"tool_call","iteration":1,"name":"search_text","args_digest":{"sha256":"abcdefabcdef","bytes":2000}}
+{"ts":"2026-12-03T00:00:01Z","type":"tool_result","iteration":1,"name":"search_text","success":true,"duration_ms":3,"result_bytes":20000}
+{"ts":"2026-12-03T00:00:01Z","type":"tool_result","iteration":1,"name":"read_file","success":true,"duration_ms":3,"result_bytes":300000}
+{"ts":"2026-12-03T00:00:02Z","type":"tool_call","iteration":2,"name":"edit_file","args_digest":{"sha256":"abcdefabcdef","bytes":700}}
+{"ts":"2026-12-03T00:00:02Z","type":"tool_result","iteration":2,"name":"edit_file","success":false,"duration_ms":1,"error":"old_string not found in src/main/java/Secret.java"}
+{"ts":"2026-12-03T00:00:03Z","type":"tool_result","name":"write_file","success":false,"phase":"args_parse","error":"Invalid tool arguments JSON for write_file: {\"path\":\"src/x"}
+{"ts":"2026-12-03T00:00:04Z","type":"tool_call","iteration":3,"name":"edit_file","args_digest":{"sha256":"abcdefabcdef","bytes":900}}
+{"ts":"2026-12-03T00:00:04Z","type":"tool_result","iteration":3,"name":"edit_file","success":true,"duration_ms":1,"result_bytes":60}
+{"ts":"2026-12-03T00:00:05Z","type":"tool_call","iteration":4,"name":"mcp__ai-sdlc__build_test","args_digest":{"sha256":"abcdefabcdef","bytes":20}}
+{"ts":"2026-12-03T00:00:09Z","type":"tool_result","iteration":4,"name":"mcp__ai-sdlc__build_test","success":true,"duration_ms":4000,"result_bytes":1500}
+not json
+{"ts":"2026-12-03T00:00:10Z","type":"tool_call","iteration":5,"name":"git","args_digest":{"sha256":"abcdefabcdef","bytes":10}}
+{"ts":"2026-12-03T00:00:10Z","type":"tool_result","iteration":5,"name":"git","success":true,"duration_ms":1,"result_bytes":0}
+`
+
+func TestParseRecordsEnumeratedStepsOnly(t *testing.T) {
+	trace, err := Parse(strings.NewReader(auditLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Step{
+		{ClassSearch, true, 2, 3},
+		{ClassRead, true, 1, 4},
+		{ClassEdit, false, 1, 0},
+		{ClassEdit, false, 0, 0},
+		{ClassEdit, true, 1, 1},
+		{ClassCI, true, 1, 2},
+		{ClassOther, true, 1, 0},
+	}
+	if trace.Total != len(want) || fmt.Sprint(trace.Steps) != fmt.Sprint(want) {
+		t.Fatalf("steps %d %v", trace.Total, trace.Steps)
+	}
+	encoded, err := trace.Encode()
+	if err != nil || encoded != "7:sk23rk14ef10ef00ek11bk12ok10" {
+		t.Fatal("encoding", encoded, err)
+	}
+	for _, leaked := range []string{"Secret", "src", "java", "path", "abcdef", "old_string"} {
+		if strings.Contains(encoded, leaked) {
+			t.Fatal("trace carries content", leaked)
+		}
+	}
+	changed := 0
+	for _, s := range trace.Steps {
+		if s.Changed() {
+			changed++
+		}
+	}
+	if changed != 1 {
+		t.Fatal("workspace changes", changed)
+	}
+}
+
+func TestParseIsBounded(t *testing.T) {
+	var b strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&b, `{"type":"tool_call","iteration":%d,"name":"read_file","args_digest":{"bytes":10}}`+"\n", i)
+		fmt.Fprintf(&b, `{"type":"tool_result","iteration":%d,"name":"read_file","success":true,"result_bytes":10}`+"\n", i)
+	}
+	// An oversized line is skipped, and the next line still counts.
+	b.WriteString(`{"type":"tool_result","name":"read_file","success":true,"pad":"` + strings.Repeat("x", MaxLineBytes) + `"}` + "\n")
+	b.WriteString(`{"type":"tool_result","name":"list_dir","success":true}`)
+	trace, err := Parse(strings.NewReader(b.String()))
+	if err != nil || trace.Total != 61 || len(trace.Steps) != MaxSteps {
+		t.Fatal("bounds", trace.Total, len(trace.Steps), err)
+	}
+	encoded, _ := trace.Encode()
+	if len(encoded) > 5+4*MaxSteps {
+		t.Fatal("encoding size", len(encoded))
+	}
+	// Calls without results never grow the pending queues beyond their bound.
+	var calls strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&calls, `{"type":"tool_call","iteration":%d,"name":"read_file","args_digest":{"bytes":10}}`+"\n", i)
+	}
+	if trace, err = Parse(strings.NewReader(calls.String())); err != nil || trace.Total != 0 {
+		t.Fatal("calls without results", trace, err)
+	}
+	// A log beyond MaxAuditBytes is traced from its start.
+	huge := strings.Repeat(`{"type":"tool_result","name":"read_file","success":true}`+"\n", MaxAuditBytes/40)
+	if trace, err = Parse(strings.NewReader(huge)); err != nil || trace.Total != MaxTotal || len(trace.Steps) != MaxSteps {
+		t.Fatal("huge log", trace.Total, err)
+	}
+}
+
+func TestBucketsAndClasses(t *testing.T) {
+	for n, want := range map[int]uint8{-1: 0, 0: 0, 1: 1, 1023: 1, 1024: 2, 16383: 2, 16384: 3, 262143: 3, 262144: 4, 1 << 30: 4} {
+		if Bucket(n) != want {
+			t.Fatal("bucket", n)
+		}
+	}
+	for name, want := range map[string]byte{"read_file": 'r', "list_dir": 'l', "search_text": 's', "code_query": 'q', "edit_file": 'e', "write_file": 'e',
+		"run_shell": 'h', "mcp__ai-sdlc__build_test": 'b', "mcp__ai-sdlc__npm_lock_update": 'b', "mcp__ai-sdlc__": 'o', "mcp__other__x": 'o', "git": 'o', "memory_write": 'o'} {
+		if Classify(name) != want {
+			t.Fatal("class", name)
+		}
+	}
+}
+
+func TestEncodingRoundTripsAndRejectsEverythingElse(t *testing.T) {
+	trace, _ := Parse(strings.NewReader(auditLog))
+	encoded, _ := trace.Encode()
+	decoded, err := Decode(encoded)
+	if err != nil || fmt.Sprint(decoded) != fmt.Sprint(trace) {
+		t.Fatal("round trip", err)
+	}
+	for _, bad := range []string{"", ":", "1:", "01:", "0:rk00", "1:rk0", "1:zk00", "1:rx00", "1:rk50", "1:rk00\n", "10000:", "1:rk00 ", "-1:"} {
+		if _, err := Decode(bad); err == nil {
+			t.Fatal("decoded", bad)
+		}
+	}
+	record := Record{Trace: trace, TestFiles: 2}
+	stored, err := record.Encode()
+	if err != nil || stored != "7:2:sk23rk14ef10ef00ek11bk12ok10" || len(stored) > MaxRecordBytes {
+		t.Fatal("record", stored, err)
+	}
+	if back, err := DecodeRecord(stored); err != nil || fmt.Sprint(back) != fmt.Sprint(record) {
+		t.Fatal("record round trip", err)
+	}
+	unknown, _ := Record{Trace: trace, TestFiles: UnknownTestFiles}.Encode()
+	if back, err := DecodeRecord(unknown); err != nil || back.TestFiles != UnknownTestFiles || !strings.HasPrefix(unknown, "7:-:") {
+		t.Fatal("unknown test files", unknown, err)
+	}
+	for _, bad := range []Record{{Trace: trace, TestFiles: 65}, {Trace: trace, TestFiles: -2}, {Trace: Trace{Total: 0, Steps: []Step{{ClassRead, true, 0, 0}}}}} {
+		if _, err := bad.Encode(); err == nil {
+			t.Fatal("encoded", bad)
+		}
+	}
+	for _, bad := range []string{"7:sk23", "1:65:rk00", "1:x:rk00", "0:0:rk00", "1:01:rk00"} {
+		if _, err := DecodeRecord(bad); err == nil {
+			t.Fatal("decoded record", bad)
+		}
+	}
+	full := Record{Trace: Trace{Total: MaxTotal}, TestFiles: MaxTestFiles}
+	for range MaxSteps {
+		full.Steps = append(full.Steps, Step{ClassShell, false, 4, 4})
+	}
+	if stored, err := full.Encode(); err != nil || len(stored) != MaxRecordBytes {
+		t.Fatal("largest record", len(stored), err)
+	}
+}
+
+// The attribute is a valid flow event value, round-trips, and its summary
+// reads like the issue's example.
+func TestAttributeAndSummary(t *testing.T) {
+	r := Record{Trace: Trace{Total: 35}, TestFiles: 0}
+	add := func(n int, class byte, ok bool) {
+		for range n {
+			r.Steps = append(r.Steps, Step{Class: class, OK: ok})
+		}
+	}
+	add(21, ClassRead, true)
+	add(1, ClassRead, false)
+	add(6, ClassSearch, true)
+	add(4, ClassEdit, true)
+	add(1, ClassEdit, false)
+	add(2, ClassOther, true)
+	counts := r.Counts()
+	attribute := counts.Attribute()
+	if attribute != "n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2" || !flowevent.IsValue(attribute) {
+		t.Fatal("attribute", attribute)
+	}
+	parsed, ok := ParseAttribute(attribute)
+	if !ok || parsed.Attribute() != attribute {
+		t.Fatal("attribute round trip", parsed)
+	}
+	if line := parsed.Summary(); line != "35 steps: 22 read, 6 search, 5 edit (0 test files), 0 build_test, 2 other, 2 errors" {
+		t.Fatal("summary", line)
+	}
+	// The widest attribute stays within the flow event value grammar.
+	wide := Counts{Steps: MaxTotal, Class: map[byte]int{'r': 48}, Errors: 48, TestFiles: 64}
+	if !flowevent.IsValue(wide.Attribute()) {
+		t.Fatal("wide attribute", wide.Attribute())
+	}
+	if line := wide.Summary(); line != "9999 steps: 48 read, 0 search, 0 edit (64 test files), 0 build_test, 48 errors (first 48 traced)" {
+		t.Fatal("cut summary", line)
+	}
+	one := Counts{Steps: 1, Class: map[byte]int{'h': 1}, Errors: 1, TestFiles: UnknownTestFiles}
+	if line := one.Summary(); line != "1 step: 0 read, 0 search, 0 edit (test files unknown), 0 build_test, 1 shell, 1 error" {
+		t.Fatal("singular summary", line)
+	}
+	if back, ok := ParseAttribute(one.Attribute()); !ok || back.TestFiles != UnknownTestFiles {
+		t.Fatal("unknown test files attribute", one.Attribute())
+	}
+	for _, bad := range []string{"", "n1", "n1.r2.l0.s0.q0.e0t0.b0.h0.o0.x0", "n1.r1.l0.s0.q0.e0t0.b0.h0.o0.x2", "n60.r49.l0.s0.q0.e0t0.b0.h0.o0.x0",
+		"n1.r1.l0.s0.q0.e0t65.b0.h0.o0.x0", "n1.r01.l0.s0.q0.e0t0.b0.h0.o0.x0", "n1.r1.l0.s0.q0.e0.b0.h0.o0.x0"} {
+		if _, ok := ParseAttribute(bad); ok {
+			t.Fatal("parsed", bad)
+		}
+	}
+}

@@ -67,6 +67,8 @@
     if (m.diagnostic && (state === 'failed' || state === 'stopped' || state === 'blocked')) text += ': ' + causeLabel(m.diagnostic, t);
     if (m.module) text += ' (' + m.module + ')';
     if (m.attempt > 1) text += ' · ' + t('fx.attempt', { n: m.attempt });
+    // The generating milestone's step trace summary: enumerated counts only.
+    if (typeof m.trace === 'string' && m.trace) text += ' · ' + m.trace;
     return text;
   }
 
@@ -171,6 +173,7 @@
       el('span', 'pg-gap', between[i] !== null ? t('pg.gap', { d: duration(between[i]) }) : '', li);
       if (m.diagnostic && (state === 'failed' || state === 'stopped' || state === 'blocked')) el('span', 'pg-diag', causeLabel(m.diagnostic, t), li);
       if (m.attempt > 1) el('span', 'pg-attempt', t('fx.attempt', { n: m.attempt }), li);
+      if (typeof m.trace === 'string' && m.trace) el('span', 'pg-trace', m.trace, li);
     });
     return list;
   };

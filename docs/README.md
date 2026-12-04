@@ -24,6 +24,8 @@ Start here:
 - [Dependency proxy and cache](operations/dependency-cache.md): the in-cluster
   Maven and npm proxy, proxy-only dependency tasks and the read-only cache
   offline verification mounts.
+- [Generation step trace](operations/generation-step-trace.md): a bounded,
+  content-free record of what each generation did with its tool steps.
 - [Flow console](operations/flow-console.md): a read-only web timeline of the
   autonomous flow, derived from the journal, and its event contract.
 - [Database backup and restore](operations/backup-and-restore.md): the

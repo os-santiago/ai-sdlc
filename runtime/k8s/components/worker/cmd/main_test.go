@@ -23,7 +23,8 @@ func TestCandidateStopCountsTheLoggedStage(t *testing.T) {
 	} {
 		before, _ := metrics.Default.Sample("ai_sdlc_stops_total", "worker", "candidate", tc.stage)
 		line := candidateStopped(tc.err)
-		if !strings.HasPrefix(line, "candidate reconciliation stopped safely: "+tc.stage+" ") {
+		// Only a step-budget stop without a change carries a step trace.
+		if !strings.HasPrefix(line, "candidate reconciliation stopped safely: "+tc.stage+" ") || strings.Contains(line, " trace=") {
 			t.Fatal(line)
 		}
 		if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "worker", "candidate", tc.stage); after != before+1 {

@@ -10,14 +10,27 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
+
+// captureBound bounds one candidate capture.
+const captureBound = 20 * time.Second
 
 // CaptureCandidate preserves one bounded unvalidated delta. It does not accept
 // generated code, complete an attempt, or grant publication/release authority.
 // Zero changes and zero confirmed model calls are not successful captures.
 func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (record store.CandidateRecord, err error) {
+	return l.CaptureCandidateTraced(ctx, exported, nil)
+}
+
+// CaptureCandidateTraced is CaptureCandidate that also keeps the generation's
+// step trace, when one was read, with the number of test files the delta
+// changes (traceRecord). The trace is evaluation data only: it never decides
+// the capture, and verification, review and publication never read it.
+func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte, trace *steptrace.Trace) (record store.CandidateRecord, err error) {
 	if l == nil || !l.mu.TryLock() {
 		return record, ErrAuthority
 	}
@@ -27,7 +40,7 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 	}
 	ctx, cancel := context.WithDeadline(ctx, l.durable.Claim.Until)
 	defer cancel()
-	ctx, bound := context.WithTimeout(ctx, 20*time.Second)
+	ctx, bound := context.WithTimeout(ctx, captureBound)
 	defer bound()
 	defer func() {
 		if recover() != nil {
@@ -109,7 +122,8 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 	if _, phase, err = l.proofPhase(ctx); err != nil || phase != "export-ready" {
 		return record, ErrAuthority
 	}
-	record, err = l.db.CaptureLifecycleCandidateDeclared(ctx, l.durable, l.model.scope.AllocationID, raw, encoded, declaration)
+	traced := traceRecord(trace, assignment.Repository, l.prepared.projectSHA256, delta)
+	record, err = l.db.CaptureLifecycleCandidateTraced(ctx, l.durable, l.model.scope.AllocationID, raw, encoded, declaration, traced)
 	if err != nil {
 		return record, ErrAuthority
 	}
@@ -120,6 +134,30 @@ func (l *Lifecycle) CaptureCandidate(ctx context.Context, exported []byte) (reco
 	}
 	l.captured = true
 	return record, nil
+}
+
+// traceRecord encodes a read trace with the number of test files the delta
+// changes, by the test globs of the manifest the authorizing policy binds
+// (steptrace.UnknownTestFiles without one). Paths are only matched here,
+// never kept. No trace, or one that cannot be encoded, is "".
+func traceRecord(trace *steptrace.Trace, repository, projectSHA256 string, delta candidate.Delta) string {
+	if trace == nil {
+		return ""
+	}
+	tests := steptrace.UnknownTestFiles
+	if manifest, ok := project.Bound(repository, projectSHA256); ok && manifest.Verification != nil && len(manifest.Verification.TestGlobs) > 0 {
+		tests = 0
+		for _, change := range delta.Changes {
+			if manifest.Verification.MatchesTest(change.Path) {
+				tests++
+			}
+		}
+	}
+	encoded, err := steptrace.Record{Trace: *trace, TestFiles: tests}.Encode()
+	if err != nil {
+		return ""
+	}
+	return encoded
 }
 
 // Unchanged reports whether an exported workspace carries no change to keep:

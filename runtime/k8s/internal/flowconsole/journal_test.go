@@ -226,8 +226,8 @@ func TestJournalDerivesExecutionCandidateModelCallsAndDegradation(t *testing.T) 
 		fmt.Sprintf(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state,output_bytes,response_sha256,response_status,response_handed_off_at) VALUES('%s',1,'%s',1000,262144,%s,'completed',10,'%s',200,%s)`, allocation, digest(1), f.at(10), digest(2), f.at(-49)),
 		fmt.Sprintf(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state,output_bytes,response_sha256,response_status,response_handed_off_at) VALUES('%s',2,'%s',2000,262144,%s,'completed',20,'%s',200,%s)`, allocation, digest(3), f.at(10), digest(4), f.at(-48)),
 		fmt.Sprintf(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state,output_bytes,response_sha256,response_status) VALUES('%s',3,'%s',3000,262144,%s,'ambiguous',0,'%s',503)`, allocation, digest(5), f.at(10), digest(6)),
-		fmt.Sprintf(`INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls,created_at)
- VALUES('%s','%s','%s','%s','%s','%s','%s',10,'%s','\x01',3,2,%s)`, id, allocation, store.NewID(), digest(7)[:40], digest(8), digest(9), digest(10), digest(11), f.at(-47)))
+		fmt.Sprintf(`INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls,created_at,generation_trace)
+ VALUES('%s','%s','%s','%s','%s','%s','%s',10,'%s','\x01',3,2,%s,'3:1:rk12ef10ek11')`, id, allocation, store.NewID(), digest(7)[:40], digest(8), digest(9), digest(10), digest(11), f.at(-47)))
 	f.seed(t, rows...)
 	events := f.derive(t)["execution"]
 	waiting := must(t, events, flowevent.KindWaiting, "queued", "")
@@ -253,11 +253,23 @@ func TestJournalDerivesExecutionCandidateModelCallsAndDegradation(t *testing.T) 
 	}
 	must(t, events, flowevent.KindDegraded, "model-call", "model-status-503")
 	done := must(t, events, flowevent.KindCompleted, "candidate", "")
-	if done.Attributes["changes"] != "3" || done.Attributes["modelCalls"] != "2" || done.DurationMs != int64(2.9*60000) {
+	if done.Attributes["changes"] != "3" || done.Attributes["modelCalls"] != "2" || done.DurationMs != int64(2.9*60000) || done.Attributes["trace"] != "n3.r1.l0.s0.q0.e2t1.b0.h0.o0.x1" {
 		t.Fatalf("candidate %+v", done)
 	}
 	if find(events, flowevent.KindRetried, "", "") != nil {
 		t.Fatal("first attempt reported as retry")
+	}
+	// A console role provisioned before the trace column's grant still reads
+	// the candidate, without its trace.
+	if _, err := f.admin.Pool.Exec(`REVOKE SELECT (generation_trace) ON execution_candidates FROM ` + store.FlowConsoleRole); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.Exec(`GRANT SELECT (generation_trace) ON execution_candidates TO ` + store.FlowConsoleRole)
+	})
+	done = must(t, f.derive(t)["execution"], flowevent.KindCompleted, "candidate", "")
+	if done.Attributes["changes"] != "3" || done.Attributes["trace"] != "" {
+		t.Fatalf("candidate without the trace grant %+v", done)
 	}
 }
 

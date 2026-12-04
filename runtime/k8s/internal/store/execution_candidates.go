@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -20,6 +21,10 @@ type CandidateRecord struct {
 	// tool-step budget. It is derived from the durable export receipt and the
 	// retained worker-exit observation, for evaluation only.
 	GenerationEnded string
+	// Trace is the stored generation step trace (steptrace.Record.Encode),
+	// empty when none was read. It is evaluation data only and grants
+	// nothing.
+	Trace string
 }
 
 // ExternalReviewDeclaration is what an external review repair child
@@ -44,9 +49,24 @@ func (db *DB) CaptureLifecycleCandidate(ctx context.Context, l Lifecycle, alloca
 // required exactly for such a child (its committed external_repair_executions
 // row) and its items must be the ones its round's feedback digest binds.
 func (db *DB) CaptureLifecycleCandidateDeclared(ctx context.Context, l Lifecycle, allocationID string, export []byte, delta []byte, declaration *ExternalReviewDeclaration) (CandidateRecord, error) {
+	return db.CaptureLifecycleCandidateTraced(ctx, l, allocationID, export, delta, declaration, "")
+}
+
+// CaptureLifecycleCandidateTraced is CaptureLifecycleCandidateDeclared with
+// the generation's step trace (steptrace.Record.Encode), or "" for none. A
+// trace outside its grammar refuses the capture; the database checks the same
+// grammar.
+func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, allocationID string, export []byte, delta []byte, declaration *ExternalReviewDeclaration, trace string) (CandidateRecord, error) {
 	d, err := candidate.Decode(delta)
 	if err != nil || len(export) < 1 || len(export) > workspacebundle.MaxWireBytes || !modelUUID.MatchString(allocationID) {
 		return CandidateRecord{}, ErrExecution
+	}
+	var traced sql.NullString
+	if trace != "" {
+		if _, e := steptrace.DecodeRecord(trace); e != nil {
+			return CandidateRecord{}, ErrExecution
+		}
+		traced = sql.NullString{String: trace, Valid: true}
 	}
 	var items []byte
 	var addressed sql.NullString
@@ -57,7 +77,7 @@ func (db *DB) CaptureLifecycleCandidateDeclared(ctx context.Context, l Lifecycle
 		items, addressed = declaration.Items, sql.NullString{String: declaration.Addressed, Valid: true}
 	}
 	result := CandidateRecord{RequestID: l.Claim.ID, AllocationID: allocationID, SourceSHA: d.SourceSHA, SourceTreeSHA256: d.SourceTreeSHA256, CandidateTreeSHA256: d.CandidateTreeSHA256,
-		ExportSHA256: workspacebundle.Digest(export), ExportBytes: len(export), DeltaSHA256: workspacebundle.Digest(delta), Changes: len(d.Changes)}
+		ExportSHA256: workspacebundle.Digest(export), ExportBytes: len(export), DeltaSHA256: workspacebundle.Digest(delta), Changes: len(d.Changes), Trace: trace}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err = db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -122,8 +142,8 @@ func (db *DB) CaptureLifecycleCandidateDeclared(ctx context.Context, l Lifecycle
 				return ErrExecution
 			}
 		}
-		if _, e = tx.ExecContext(ctx, `INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls,external_review_items,external_review_addressed)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, result.RequestID, result.AllocationID, result.PodUID, result.SourceSHA, result.SourceTreeSHA256, result.CandidateTreeSHA256, result.ExportSHA256, result.ExportBytes, result.DeltaSHA256, delta, result.Changes, result.ModelCalls, items, addressed); e != nil {
+		if _, e = tx.ExecContext(ctx, `INSERT INTO execution_candidates(request_id,allocation_id,pod_uid,source_sha,source_tree_sha256,candidate_tree_sha256,export_sha256,export_bytes,delta_sha256,delta,changes,model_calls,external_review_items,external_review_addressed,generation_trace)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, result.RequestID, result.AllocationID, result.PodUID, result.SourceSHA, result.SourceTreeSHA256, result.CandidateTreeSHA256, result.ExportSHA256, result.ExportBytes, result.DeltaSHA256, delta, result.Changes, result.ModelCalls, items, addressed, traced); e != nil {
 			return ErrExecution
 		}
 		column, key := ledger.budgetKey()

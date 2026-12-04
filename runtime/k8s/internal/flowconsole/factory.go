@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 )
 
 // FactoryVersion identifies the /api/factory document.
@@ -822,6 +823,8 @@ const (
 	AttributeRevision           = "revision"
 	AttributeModules            = "modules"
 	AttributeModuleCount        = "moduleCount"
+	// AttributeTrace is a captured candidate's step trace counts.
+	AttributeTrace = "trace"
 	// DiagnosticPlanUnknown marks the outer loop of a run whose run-start
 	// event (its module plan) is missing or invalid.
 	DiagnosticPlanUnknown = "module-plan-unknown"
@@ -1017,6 +1020,11 @@ type FactoryMilestone struct {
 	Sub        string     `json:"sub,omitempty"`
 	// Module names the module that stopped or blocks an outer milestone.
 	Module string `json:"module,omitempty"`
+	// Trace is the generating milestone's step trace summary line, from
+	// the lineage head's newest captured candidate (attribute trace), for
+	// example "35 steps: 22 read, 6 search, 5 edit (0 test files),
+	// 0 build_test, 2 errors". It holds only enumerated counts.
+	Trace string `json:"trace,omitempty"`
 }
 
 // FactoryProgress summarizes the bar: Reached of Total milestones (Total is
@@ -1468,7 +1476,23 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 			p.Repair = ""
 		}
 	}
+	ms[stationMilestone["generation"]].Trace = generationTrace(cycle, inHead)
 	return ms, p, modules
+}
+
+// generationTrace is the step trace summary line of the lineage head's newest
+// captured candidate (its trace attribute), or "" when it has none.
+func generationTrace(cycle []flowevent.Event, inHead func(flowevent.Event) bool) string {
+	line := ""
+	for _, e := range cycle {
+		if e.Stage == "execution" && e.Step == "candidate" && e.Kind == flowevent.KindCompleted && inHead(e) {
+			line = ""
+			if counts, ok := steptrace.ParseAttribute(e.Attributes[AttributeTrace]); ok {
+				line = counts.Summary()
+			}
+		}
+	}
+	return line
 }
 
 // Factory computes the factory document over events (any order), read at

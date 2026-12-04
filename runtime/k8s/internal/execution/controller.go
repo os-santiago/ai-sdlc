@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -28,6 +29,9 @@ func (e nonzeroWorkerExit) Unwrap() error { return errWorkerNonzero }
 type workerFailure struct {
 	code     int32
 	recorded bool
+	// trace is the step trace attribute (steptrace.Counts.Attribute) of a
+	// step-budget run that left no change, for the log line only.
+	trace string
 }
 
 func (e workerFailure) Error() string { return "execution controller stopped: worker-exit" }
@@ -41,6 +45,17 @@ func WorkerFailureDiagnostic(err error) (int32, bool) {
 		return failed.code, failed.recorded
 	}
 	return 0, false
+}
+
+// GenerationTraceDiagnostic returns the bounded step trace summary of a
+// step-budget run that stopped without a change (the attribute form, only
+// enumerated counts), or "" when the stop carries none.
+func GenerationTraceDiagnostic(err error) string {
+	var failed workerFailure
+	if errors.As(err, &failed) {
+		return failed.trace
+	}
+	return ""
 }
 
 func (e ControllerError) Error() string { return "execution controller stopped: " + e.Stage }
@@ -253,12 +268,20 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 type generationEnd interface {
 	WorkerFailure(context.Context) (podUID, containerID string, code int32, err error)
 	Export(context.Context) (raw []byte, code int32, err error)
+	// Trace reads the generation's content-free step trace after the
+	// export; false when it could not be read.
+	Trace(context.Context) (steptrace.Trace, bool)
 }
 
 type sessionEnd struct{ session *podtransport.Session }
 
 func (e sessionEnd) WorkerFailure(ctx context.Context) (string, string, int32, error) {
 	return e.session.WorkerFailure(ctx)
+}
+
+func (e sessionEnd) Trace(ctx context.Context) (steptrace.Trace, bool) {
+	trace, err := e.session.ExportTrace(ctx)
+	return trace, err == nil
 }
 
 func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
@@ -303,11 +326,31 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		return record, ControllerError{*stage}
 	}
+	// The step trace is best effort: a trace that cannot be read leaves the
+	// candidate without one and changes nothing else. It is read only while
+	// the claim and ctx (the command's lifetime, which can end first) keep
+	// the capture's own bound after it, so it never costs the capture margin.
+	var trace *steptrace.Trace
+	deadline := l.durable.Claim.Until
+	if effective, ok := ctx.Deadline(); ok && effective.Before(deadline) {
+		deadline = effective
+	}
+	if deadline = deadline.Add(-captureBound); time.Until(deadline) > time.Second {
+		traceCtx, cancel := context.WithDeadline(ctx, deadline)
+		if t, ok := end.Trace(traceCtx); ok {
+			trace = &t
+		}
+		cancel()
+	}
 	if stepBudget && l.Unchanged(exported) {
-		return record, workerFailure{code: candidate.StepBudgetExitCode, recorded: true}
+		failure := workerFailure{code: candidate.StepBudgetExitCode, recorded: true}
+		if trace != nil {
+			failure.trace = steptrace.Record{Trace: *trace, TestFiles: 0}.Counts().Attribute()
+		}
+		return record, failure
 	}
 	*stage = "capture"
-	record, err = l.CaptureCandidate(ctx, exported)
+	record, err = l.CaptureCandidateTraced(ctx, exported, trace)
 	if err != nil {
 		return store.CandidateRecord{}, ControllerError{*stage}
 	}

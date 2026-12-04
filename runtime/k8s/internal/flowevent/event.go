@@ -148,6 +148,10 @@ var attributeKeys = map[string]bool{
 	// v3: the modules a delivery run selected and their count (its run-start
 	// event).
 	"modules": true, "moduleCount": true,
+	// v3: a captured candidate's generation step trace, as enumerated
+	// counts only (steptrace attribute form, for example
+	// n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2).
+	"trace": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.
