@@ -181,7 +181,14 @@ func RepairAllowed(a Assignment, p Profile) bool {
 	if !a.Repair.Reference.Verification() {
 		return true
 	}
-	if !p.VerificationRepair || a.Repair.VerificationFailure == nil {
+	if !p.VerificationRepair {
+		return false
+	}
+	if a.Repair.Refusal != "" {
+		_, err := MissingTestsSection(a.Repair.Refusal)
+		return err == nil && a.Repair.VerificationFailure == nil
+	}
+	if a.Repair.VerificationFailure == nil {
 		return false
 	}
 	_, err := VerificationFailureSection(*a.Repair.VerificationFailure)

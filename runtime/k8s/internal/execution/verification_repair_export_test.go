@@ -32,6 +32,10 @@ type VerificationRepairOptionsForTest struct {
 	NoRepositoryTools bool
 	// Summary replaces the recorded failure summary.
 	Summary *failuresummary.Summary
+	// Reason records a missing-tests refusal ("no-test-change",
+	// "no-failing-test") with the empty summary instead of
+	// "candidate-failed".
+	Reason string
 }
 
 // NewVerificationRepairFixtureForTest refuses a captured original candidate
@@ -78,7 +82,11 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 	if o.Summary != nil {
 		summary = *o.Summary
 	}
-	refuseRepairable(t, f.Admin, verifier, r.ID, summary)
+	reason := store.VerificationFailureReason
+	if o.Reason != "" {
+		reason, summary = o.Reason, failuresummary.Empty()
+	}
+	refuseRepairable(t, f.Admin, verifier, r.ID, reason, summary)
 	// The installed independent review's public digests; a repaired
 	// candidate is reviewed under them.
 	review := store.ReviewRun{ProfileDigest: authority.Digest([]byte("review profile")), ConfigurationDigest: authority.Digest([]byte("review configuration")),
@@ -90,10 +98,33 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 // with a failure record and refusal fact, through the verifier role.
 func RefuseRepairableForTest(t *testing.T, f RepairFixtureForTest, id string) {
 	t.Helper()
-	refuseRepairable(t, f.Admin, f.Verifier, id, failuresummary.Summary{FailingTests: []string{"tests.test_words.test_again"}, CompilerErrors: []failuresummary.Location{}})
+	refuseRepairable(t, f.Admin, f.Verifier, id, store.VerificationFailureReason, failuresummary.Summary{FailingTests: []string{"tests.test_words.test_again"}, CompilerErrors: []failuresummary.Location{}})
 }
 
-func refuseRepairable(t *testing.T, admin, verifier *store.DB, id string, summary failuresummary.Summary) {
+// RefuseMissingTestsForTest refuses a queued verification with a
+// missing-tests reason, its empty-summary record and refusal fact, through
+// the verifier role.
+func RefuseMissingTestsForTest(t *testing.T, f RepairFixtureForTest, id, reason string) {
+	t.Helper()
+	refuseRepairable(t, f.Admin, f.Verifier, id, reason, failuresummary.Empty())
+}
+
+// failureRecord is verificationflow.FailureRecord (that package imports this
+// one).
+func failureRecord(r store.VerificationRequest, reason, tree string, summary failuresummary.Summary) []byte {
+	record, _ := json.Marshal(struct {
+		Version               string                 `json:"version"`
+		VerificationID        string                 `json:"verificationId"`
+		PayloadDigest         string                 `json:"payloadDigest"`
+		Reason                string                 `json:"reason"`
+		CandidateTreeSHA256   string                 `json:"candidateTreeSHA256"`
+		CandidateResultSHA256 string                 `json:"candidateResultSHA256"`
+		Summary               failuresummary.Summary `json:"summary"`
+	}{recordVersion(summary), r.ID, r.PayloadDigest, reason, tree, authority.Digest([]byte("candidate results")), summary})
+	return record
+}
+
+func refuseRepairable(t *testing.T, admin, verifier *store.DB, id, reason string, summary failuresummary.Summary) {
 	t.Helper()
 	ctx := context.Background()
 	r, e := verifier.ReadVerification(ctx, id)
@@ -120,16 +151,14 @@ func refuseRepairable(t *testing.T, admin, verifier *store.DB, id string, summar
 	if e = admin.Pool.QueryRow(`SELECT candidate_tree_sha256 FROM execution_candidates WHERE request_id=$1`, r.CandidateID).Scan(&tree); e != nil {
 		t.Fatal(e)
 	}
-	// verificationflow.FailureRecord (that package imports this one).
-	record, _ := json.Marshal(struct {
-		Version               string                 `json:"version"`
-		VerificationID        string                 `json:"verificationId"`
-		PayloadDigest         string                 `json:"payloadDigest"`
-		Reason                string                 `json:"reason"`
-		CandidateTreeSHA256   string                 `json:"candidateTreeSHA256"`
-		CandidateResultSHA256 string                 `json:"candidateResultSHA256"`
-		Summary               failuresummary.Summary `json:"summary"`
-	}{recordVersion(summary), r.ID, r.PayloadDigest, store.VerificationFailureReason, tree, authority.Digest([]byte("candidate results")), summary})
+	record := failureRecord(r, reason, tree, summary)
+	if reason != store.VerificationFailureReason {
+		// Only an installation that enables verification repair records a
+		// missing-tests refusal's record.
+		if e = verifier.StopVerificationWithFailure(ctx, c, r.PayloadDigest, record); e == nil {
+			t.Fatal("a missing-tests record without verification repair")
+		}
+	}
 	if e = verifier.StopVerificationWithRepairableFailure(ctx, c, r.PayloadDigest, record); e != nil {
 		t.Fatal("repairable refusal", e)
 	}

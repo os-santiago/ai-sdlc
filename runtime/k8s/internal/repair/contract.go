@@ -6,8 +6,9 @@
 //   - review repair: an authenticated independent request for changes of a
 //     verified candidate (ParentReviewID, FeedbackSHA256, BehaviorSHA256);
 //   - verification repair: a "candidate-failed" verification refusal of the
-//     candidate, with its recorded failure summary (FailureSHA256;
-//     docs/operations/verification-repair.md).
+//     candidate, with its recorded failure summary, or a missing-tests
+//     refusal ("no-test-change" or "no-failing-test"), with fixed feedback
+//     (FailureSHA256; docs/operations/verification-repair.md).
 package repair
 
 import (
@@ -54,17 +55,34 @@ func (r Reference) Valid() bool {
 	return common && reviewID.MatchString(r.ParentReviewID) && workspacebundle.ValidDigest(r.FeedbackSHA256) && workspacebundle.ValidDigest(r.BehaviorSHA256)
 }
 
+// MissingTestsRefusals are the verification refusals that mean "the
+// candidate's tests do not demonstrate the change": it changed no test file
+// ("no-test-change"), or none of its tests fails on the base code
+// ("no-failing-test"). With verification repair enabled, such a refusal is
+// repairable once, like "candidate-failed", but its repair receives only a
+// fixed, trusted feedback text: nothing derived from the candidate.
+var MissingTestsRefusals = []string{"no-test-change", "no-failing-test"}
+
+// MissingTestsRefusal reports whether reason is one of MissingTestsRefusals.
+func MissingTestsRefusal(reason string) bool {
+	return reason == MissingTestsRefusals[0] || reason == MissingTestsRefusals[1]
+}
+
 // Assignment adds the private evidence as untrusted data and a previously
 // derived call ceiling. It cannot authorize another repair or change criteria.
-// A review repair carries the exact feedback; a verification repair carries
-// the failure summary (test names, compiler error locations and their
-// bounded compiler messages only), read
-// through the authenticated record and filtered again for secrets.
+// A review repair carries the exact feedback. A verification repair of a
+// "candidate-failed" refusal carries the failure summary (test names,
+// compiler error locations and their bounded compiler messages only), read
+// through the authenticated record and filtered again for secrets; one of a
+// missing-tests refusal carries only that refusal's reason (Refusal), which
+// selects a fixed feedback text, and no summary. Refusal is omitted for
+// "candidate-failed", so those assignment bytes are unchanged.
 type Assignment struct {
 	Reference           Reference               `json:"reference"`
 	Feedback            string                  `json:"feedback,omitempty"`
 	FinalSHA256         string                  `json:"finalSHA256,omitempty"`
 	VerificationFailure *failuresummary.Summary `json:"verificationFailure,omitempty"`
+	Refusal             string                  `json:"refusal,omitempty"`
 	RemainingCalls      int                     `json:"remainingCalls"`
 }
 
@@ -73,9 +91,15 @@ func (a Assignment) Valid() bool {
 		return false
 	}
 	if a.Reference.Verification() {
-		return a.Feedback == "" && a.FinalSHA256 == "" && a.VerificationFailure != nil && failuresummary.Valid(*a.VerificationFailure)
+		if a.Feedback != "" || a.FinalSHA256 != "" {
+			return false
+		}
+		if a.Refusal != "" {
+			return MissingTestsRefusal(a.Refusal) && a.VerificationFailure == nil
+		}
+		return a.VerificationFailure != nil && failuresummary.Valid(*a.VerificationFailure)
 	}
 	verdict, err := reviewresult.Verdict(a.Feedback)
-	return a.VerificationFailure == nil && utf8.ValidString(a.Feedback) && err == nil && verdict == "request_changes" &&
+	return a.VerificationFailure == nil && a.Refusal == "" && utf8.ValidString(a.Feedback) && err == nil && verdict == "request_changes" &&
 		a.FinalSHA256 == authority.Digest([]byte(a.Feedback))
 }
