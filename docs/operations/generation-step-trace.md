@@ -112,11 +112,13 @@ release.
 
 - **Worker log.** A captured candidate logs
   `candidate reconciliation: candidate-captured generationEnded=step-budget trace=n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2`.
+  A time-budget candidate logs `generationEnded=time-budget` the same way.
   A step-budget run that left no change, and so was not captured, adds
   `trace=...` to its `stopped safely: worker-exit` line. So does a generation
   whose capture was refused, for example
   `stopped safely: repair-no-change ... trace=n11.r4.l0.s1.q0.e4t-.b2.h0.o0.x0`
   ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
+  including a time-budget run that left no change (`capture-no-change`),
   with `t-` because the refused delta's test files are not counted. Neither
   trace is stored: there is no candidate to keep it with.
 - **Flow console.** The `execution/candidate` event carries the counts as

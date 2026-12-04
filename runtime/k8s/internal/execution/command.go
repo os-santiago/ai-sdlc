@@ -63,18 +63,19 @@ const HandoffSeconds = 480
 // per-poll bound, for a reviewed generation budget: the lifecycle claim at the
 // default 600 s budget (store.ClaimOverheadSeconds beyond it) plus
 // HandoffSeconds, 22 minutes 20 seconds. A budget above 600 s extends both by
-// the same number of seconds (at most 27 minutes 20 seconds at the 900 s
-// maximum), so a longer generation keeps the 480 s for preparation and
-// handoff.
+// the same number of seconds (27 minutes 20 seconds at 900 s, at most 42
+// minutes 20 seconds at the 1,800 s maximum, executor.MaxGenerationSeconds),
+// so a longer generation keeps the 480 s for preparation and handoff.
 //
 // startSeconds is the pod start a repository's generation toolchain adds to
 // the lifecycle claim (StartSecondsFor). It extends the command by the same
 // seconds, bounded by store.MaxStartSeconds, so the handoff keeps its 480 s;
-// the longest command (32 minutes 20 seconds) stays well under the one-hour
-// bound every command verifier enforces.
+// the longest command (47 minutes 20 seconds) stays under the one-hour
+// bound every command verifier enforces, and under MaxRepairWindow, so a
+// repair child gets the same window as its original attempt.
 func CommandLifetime(maxSeconds, startSeconds int) time.Duration {
 	start := max(0, min(startSeconds, store.MaxStartSeconds))
-	claim := max(BaseGenerationSeconds, min(maxSeconds, 900)) + store.ClaimOverheadSeconds + start
+	claim := max(BaseGenerationSeconds, min(maxSeconds, executor.MaxGenerationSeconds)) + store.ClaimOverheadSeconds + start
 	return time.Duration(claim+HandoffSeconds) * time.Second
 }
 

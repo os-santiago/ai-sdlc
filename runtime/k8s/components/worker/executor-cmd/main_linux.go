@@ -27,8 +27,9 @@ func main() {
 	defer stop()
 	// The absolute bound also covers unexpected blocking I/O before SCC is
 	// started. It derives from the reviewed profile (980 s at the default
-	// 600 s budget, 1,280 s at 900 s, always 40 s before the Pod deadline);
-	// reading that profile is itself bounded by the default 980 s.
+	// 600 s budget, 1,280 s at 900 s, 2,180 s at 1,800 s, always 40 s before
+	// the Pod deadline); reading that profile is itself bounded by the
+	// default 980 s.
 	bound := make(chan int, 1)
 	go func() { bound <- executor.ProjectedProcessSeconds(executor.InputDirectory, os.Args[2], time.Now()) }()
 	var seconds int

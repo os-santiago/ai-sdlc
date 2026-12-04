@@ -55,7 +55,10 @@ same clamp from its signed `remainingCalls`: 7 steps for an 8-call
 allowance, 11 for a 12-call one. SCC counts every tool as a step and makes at most one model call
 per step plus the final answer, so a generation that uses its whole
 allocation ends on its step budget, and that candidate is exported, captured
-(`generationEnded=step-budget`) and goes through the same verification and
+(`generationEnded=step-budget`; a generation that runs out of time instead is
+captured the same way with `generationEnded=time-budget`, see
+[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26))
+and goes through the same verification and
 review, instead of having a model call refused, which ends the generation
 without a candidate. `ActivateModel` derives the first attempt's allocation
 from the same reviewed model policy and refuses an assignment that disagrees.
@@ -89,8 +92,9 @@ keeps its old allowance, which is the same leftover as before.
 The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.
 The child then runs in its own window: a full generation lifetime from the
-derivation (`execution.RepairExpiry`, 27 minutes 20 seconds for a 900 s generation, at most
-55 minutes), like an external review repair child. Earlier the child inherited
+derivation (`execution.RepairExpiry`, 27 minutes 20 seconds for a 900 s generation and
+42 minutes 20 seconds for a 1,800 s one, at most 55 minutes, which even a
+1,800 s generation with a toolchain start does not reach), like an external review repair child. Earlier the child inherited
 what was left of the first attempt's pod claim, which a 900 s generation,
 its verification and its review had mostly spent: on 2026-11-30 a child was
 derived with 3 minutes 20 seconds left, waited behind another generation and

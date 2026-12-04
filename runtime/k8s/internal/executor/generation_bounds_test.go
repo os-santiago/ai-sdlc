@@ -31,7 +31,7 @@ func compiledFixture(t *testing.T, maxSeconds int) ([]byte, []byte, map[string]a
 // The compiled executor Pod keeps activeDeadlineSeconds 1020 at the default
 // budget and grows with a larger reviewed budget.
 func TestCompiledPodDeadlineFollowsTheGenerationBudget(t *testing.T) {
-	for seconds, want := range map[int]int{60: 1020, 600: 1020, 900: 1320} {
+	for seconds, want := range map[int]int{60: 1020, 600: 1020, 900: 1320, 1800: 2220} {
 		if _, _, spec := compiledFixture(t, seconds); fmt.Sprint(spec["activeDeadlineSeconds"]) != fmt.Sprint(want) {
 			t.Fatal("pod deadline", seconds, spec["activeDeadlineSeconds"])
 		}

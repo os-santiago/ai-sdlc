@@ -13,7 +13,7 @@ import (
 // The launcher derives its absolute bound from the projected, digest-bound
 // profile and keeps the original 980 s for any input it cannot verify.
 func TestProjectedProcessBoundFollowsTheReviewedProfile(t *testing.T) {
-	for seconds, want := range map[int]int{600: 980, 900: 1280} {
+	for seconds, want := range map[int]int{600: 980, 900: 1280, 1800: 2180} {
 		assignment, profile, _ := compiledFixture(t, seconds)
 		dir := t.TempDir()
 		if os.WriteFile(filepath.Join(dir, "assignment.json"), assignment, 0600) != nil || os.WriteFile(filepath.Join(dir, "profile.json"), profile, 0600) != nil {

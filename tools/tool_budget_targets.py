@@ -6,6 +6,9 @@ import candidate_install
 import initial_activation
 from runtime_upgrade_pause import pause_values
 
+# The generation time maximum the original 16-step sources could select.
+ORIGINAL_MAX_GENERATION_SECONDS = 900
+
 
 def targets(source, render, compile_build, *, original=False):
     values = source['values']
@@ -16,8 +19,10 @@ def targets(source, render, compile_build, *, original=False):
             or profile.get('maxSteps') != 16
             # The recorded generation time is carried through unchanged; this
             # transition never resets a selected budget to the 600 s default.
+            # Its original 16-step sources predate the 1,800 s maximum, so
+            # they keep the 600-900 s range they could select.
             or type(profile.get('maxSeconds')) is not int
-            or not candidate_install.MIN_GENERATION_SECONDS <= profile['maxSeconds'] <= candidate_install.MAX_GENERATION_SECONDS
+            or not candidate_install.MIN_GENERATION_SECONDS <= profile['maxSeconds'] <= ORIGINAL_MAX_GENERATION_SECONDS
             # Likewise the recorded answer-token bound.
             or type(profile.get('maxTokens')) is not int
             or not candidate_install.MIN_ANSWER_TOKENS <= profile['maxTokens'] <= candidate_install.MAX_ANSWER_TOKENS

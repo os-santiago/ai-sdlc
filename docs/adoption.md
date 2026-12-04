@@ -82,7 +82,9 @@ With the bundled Codex CLI, replace `--model-upstream upstream.json` with
 
 A slow model, for example a local model on an integrated GPU, can run out of
 the default generation budget of 600 seconds and 24 tool steps. Add
-`--generation-seconds 900` (600-900) to the first installation and, with an
+`--generation-seconds 900` (600-1800; a hosted model bridge at about one
+minute per call may need 1800, at the cost of up to 30 minutes of wall-clock
+time per generation) to the first installation and, with an
 OpenAI-compatible endpoint only, `--generation-steps 32` (24-48; 48 allows up
 to 1.5 times the model calls of 32 on hard issues). Repeat them
 on every later run of the same command; changing them afterwards requires a

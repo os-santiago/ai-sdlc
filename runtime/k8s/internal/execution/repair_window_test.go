@@ -19,6 +19,8 @@ func TestRepairExpiry(t *testing.T) {
 		{900, 0, 27*time.Minute + 20*time.Second},
 		{900, store.MaxStartSeconds, 27*time.Minute + 20*time.Second + time.Duration(store.MaxStartSeconds)*time.Second},
 		{900, 1 << 30, 27*time.Minute + 20*time.Second + time.Duration(store.MaxStartSeconds)*time.Second},
+		{1800, 0, 42*time.Minute + 20*time.Second},
+		{1800, store.MaxStartSeconds, 47*time.Minute + 20*time.Second},
 	} {
 		want := min(c.want, MaxRepairWindow)
 		if got := time.UnixMilli(RepairExpiry(now, c.seconds, c.start)).Sub(now); got != want {

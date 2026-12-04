@@ -127,7 +127,7 @@ func TestSCCTimeBudgetEndsBeforeTheLauncherKill(t *testing.T) {
 // the Pod deadline.
 func TestExecutorBoundsGrowWithTheGenerationBudget(t *testing.T) {
 	for _, tc := range []struct{ maxSeconds, pod, process int }{
-		{45, 1020, 980}, {180, 1020, 980}, {600, 1020, 980}, {750, 1170, 1130}, {900, 1320, 1280},
+		{45, 1020, 980}, {180, 1020, 980}, {600, 1020, 980}, {750, 1170, 1130}, {900, 1320, 1280}, {1800, 2220, 2180},
 	} {
 		p := profileFixture()
 		p.MaxSeconds = tc.maxSeconds
