@@ -313,8 +313,9 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 }
 
 // addRepositoryContext adds the reviewed manifest's workspace context to a
-// generation assignment: the workspace mark, the toolchain, and, only without a
-// toolchain (which already carries it), the verification command. The context
+// generation assignment: the workspace mark, the toolchain, only without a
+// toolchain (which already carries it) the verification command, and the
+// publication scope. The context
 // comes only from the manifest the authorizing policy binds (projectSHA256 is
 // that policy's ProjectSHA256): a concurrent reload that clears or replaces
 // the installed manifest refuses at "manifest" instead of preparing the
@@ -330,7 +331,21 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 	if a.Toolchain == nil {
 		a.Verification = verificationOf(m)
 	}
+	a.Publication = publicationOf(m)
 	return nil
+}
+
+// publicationOf is the publication scope a generation states (#982): the
+// installed manifest's allow and deny patterns and size limits. A repository
+// without a manifest, and a reference repository (whose recipe fixes the
+// exact file set), have none, so their assignments are unchanged.
+func publicationOf(m project.Manifest) *executor.Publication {
+	if len(m.Recipes) > 0 || len(m.Publication.Allow) == 0 {
+		return nil
+	}
+	p := m.Publication
+	return &executor.Publication{Allow: append([]string(nil), p.Allow...), Deny: append([]string(nil), p.Deny...),
+		MaxChangedFiles: p.MaxChangedFiles, MaxChangedBytes: p.MaxChangedBytes, MaxFileBytes: p.MaxFileBytes}
 }
 
 // bindWorkspace sets the assignment's tree digest and its context pack from

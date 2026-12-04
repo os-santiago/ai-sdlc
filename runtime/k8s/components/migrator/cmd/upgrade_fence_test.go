@@ -62,13 +62,29 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 57 {
+	if count < 34 || count > 58 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 57 || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 58 || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 58 {
+		// Reverse 0058: the decision and reason checks without the
+		// publication scope refusals.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.verification_stops DROP CONSTRAINT verification_stops_decision_check;
+ ALTER TABLE public.verification_stops ADD CONSTRAINT verification_stops_decision_check CHECK (decision IN ('', 'incomplete-evidence', 'invalid-delta', 'harness-changed', 'test-deleted', 'no-test-change', 'uncertain', 'candidate-failed', 'no-cross-report', 'regression', 'no-failing-test', 'baseline-failing', 'candidate-secret', 'candidate-analysis'));
+ ALTER TABLE public.verification_failures DROP CONSTRAINT verification_failures_reason_check;
+ ALTER TABLE public.verification_failures ADD CONSTRAINT verification_failures_reason_check CHECK (reason IN ('candidate-failed', 'no-test-change', 'no-failing-test'));
+ ALTER TABLE public.verification_repair_feedback DROP CONSTRAINT verification_repair_feedback_reason_check;
+ ALTER TABLE public.verification_repair_feedback ADD CONSTRAINT verification_repair_feedback_reason_check CHECK (reason IN ('candidate-failed', 'no-test-change', 'no-failing-test'));
+ ALTER TABLE public.publication_requests DROP CONSTRAINT publication_requests_reason_check;
+ ALTER TABLE public.publication_requests ADD CONSTRAINT publication_requests_reason_check CHECK(reason IN ('','expired','revoked','uncertain','rejected'));
+ DELETE FROM public.schema_migrations WHERE filename='0058_publication_scope_refusals.sql'`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:57]
 	}
 	if count < 57 {
 		// Reverse 0057: the review reason check without review-budget-exhausted.

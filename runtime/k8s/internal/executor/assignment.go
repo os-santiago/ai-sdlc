@@ -112,6 +112,32 @@ type Assignment struct {
 	// plus the final answer. First attempts only; omitted keeps the original
 	// assignment bytes and step budget.
 	ModelCalls int `json:"modelCalls,omitempty"`
+	// Publication is the reviewed manifest's publication scope: the paths a
+	// published change may touch and its size limits (#982). The prompt
+	// states it, so the generator keeps its change publishable, and a
+	// publication scope repair names it. Installation-controlled, never
+	// issue or model text; omitted (no installed manifest, or a reference
+	// recipe with its exact file set) keeps the original assignment bytes and
+	// prompt.
+	Publication *Publication `json:"publication,omitempty"`
+}
+
+// Publication is installation-controlled assignment context: the allow and
+// deny patterns and size limits of the repository's reviewed manifest
+// (project.Publication without its commit identity). It only informs the
+// prompt; verification and publication enforce the manifest itself.
+type Publication struct {
+	Allow           []string `json:"allow"`
+	Deny            []string `json:"deny,omitempty"`
+	MaxChangedFiles int      `json:"maxChangedFiles"`
+	MaxChangedBytes int      `json:"maxChangedBytes"`
+	MaxFileBytes    int      `json:"maxFileBytes"`
+}
+
+// valid applies the manifest's own publication rules (bounded counts, safe
+// glob characters), so every pattern the prompt states is reviewed data.
+func (p Publication) valid() bool {
+	return project.Publication{Allow: p.Allow, Deny: p.Deny, MaxChangedFiles: p.MaxChangedFiles, MaxChangedBytes: p.MaxChangedBytes, MaxFileBytes: p.MaxFileBytes}.Validate() == nil
 }
 
 // Verification is installation-controlled assignment context, never issue or
@@ -145,8 +171,9 @@ type Profile struct {
 	// docs/operations/review-model-guard.md). Reviewer profiles only; omitted
 	// keeps the original fail-closed policy and identical profile digests.
 	VerdictReask bool `json:"verdictReask,omitempty"`
-	// VerificationRepair lets a "candidate-failed" or missing-tests
-	// ("no-test-change", "no-failing-test") verification refusal of a
+	// VerificationRepair lets a "candidate-failed", missing-tests
+	// ("no-test-change", "no-failing-test") or publication scope
+	// ("out-of-publication-scope", "delta-too-large") verification refusal of a
 	// generation derive its one repair (docs/operations/verification-repair.md).
 	// Generation profiles only, present only as true and only with
 	// maxRepairs 1. Bound into the original signed generation through the
@@ -390,6 +417,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["modelCalls"] != nil {
 		keys = append(keys, "modelCalls")
 	}
+	if fields["publication"] != nil {
+		keys = append(keys, "publication")
+	}
 	room := reviewItemsBytes(fields["externalReviewItems"]) + memberRoom(fields["contextPack"], "contextPack", MaxContextPackBytes)
 	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
@@ -421,6 +451,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 		return Assignment{}, ErrInvalid
 	}
 	if a.Tools != nil && a.Tools.Validate() != nil {
+		return Assignment{}, ErrInvalid
+	}
+	if a.Publication != nil && !a.Publication.valid() {
 		return Assignment{}, ErrInvalid
 	}
 	for _, part := range strings.Split(a.Repository, "/") {

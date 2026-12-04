@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0057_review_budget_exhausted.sql" {
+	if last != "0058_publication_scope_refusals.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -202,7 +202,9 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%no-test-change%'
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='verification_repair_feedback' AND column_name='reason')
  AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_candidates' AND column_name='generation_trace')
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') NOT LIKE '%review-budget-exhausted%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') LIKE '%review-budget-exhausted%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='publication_requests_reason_check') NOT LIKE '%out-of-publication-scope%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') NOT LIKE '%delta-too-large%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

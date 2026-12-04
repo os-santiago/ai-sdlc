@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 )
 
@@ -161,11 +162,13 @@ func (db *DB) StopVerification(ctx context.Context, c VerificationClaim, reason 
 }
 
 // VerificationDecisions is the closed set of decide reasons a decision
-// refusal may record (verification_stops.decision, migration 0050): the
-// repository-tests rules and the candidate baseline. verificationflow keeps
+// refusal may record (verification_stops.decision, migrations 0050 and 0058):
+// the repository-tests rules, the candidate baseline and the publication
+// scope check (#982). verificationflow keeps
 // the same set (refusalReason) and a test holds them equal.
 var VerificationDecisions = []string{"incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
-	"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing", "candidate-secret", "candidate-analysis"}
+	"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing", "candidate-secret", "candidate-analysis",
+	project.OutOfPublicationScope, project.DeltaTooLarge}
 
 // StopVerificationWithDecision is StopVerification that also names the decide
 // reason of a decision refusal: decision must be empty, or one of
@@ -229,8 +232,8 @@ func verificationStopReason(reason string) bool {
 }
 
 // VerificationFailureReason is the only refusal whose failure summary
-// carries detail. A missing-tests refusal (repair.MissingTestsRefusals)
-// records a failure record too, with an empty summary, but only on an
+// carries detail. A missing-tests or publication scope refusal
+// (repair.FixedFeedbackRefusal) records a failure record too, with an empty summary, but only on an
 // installation that enables verification repair
 // (StopVerificationWithRepairableFailure).
 const VerificationFailureReason = "candidate-failed"
@@ -250,7 +253,7 @@ func failureRecordReason(record []byte, repairable bool) (string, bool) {
 	if r.Reason == nil {
 		return VerificationFailureReason, true
 	}
-	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && repair.MissingTestsRefusal(*r.Reason))
+	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && repair.FixedFeedbackRefusal(*r.Reason))
 }
 
 // StopVerificationWithFailure records a refusal ("comparison-failed") and its

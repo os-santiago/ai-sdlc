@@ -443,3 +443,63 @@ func TestReviewBudgetExhaustedStopsAtReviewed(t *testing.T) {
 		t.Fatal("reviewed milestone", m, f.Progress, bar(f))
 	}
 }
+
+// Issue #982: a publication stopped at once because the candidate is outside
+// the manifest's publication policy, or its tree plan is refused, is the
+// publication stage's failed verdict with that reason (the bar reads
+// "stopped at pr-published: out-of-publication-scope"); a pinned source that
+// stayed unreadable within the bounded attempts is a safe stop, like an
+// expiry. A
+// verification that refused the candidate for the same reason before any
+// pod names it as its decision.
+func TestPublicationScopeRefusalsStopWithTheirReason(t *testing.T) {
+	base := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d"
+	link := store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}
+	for reason, kind := range map[string]string{
+		"out-of-publication-scope": flowevent.KindFailed, "delta-too-large": flowevent.KindFailed,
+		"tree-plan-refused": flowevent.KindFailed, "source-unavailable": flowevent.KindStoppedSafely,
+	} {
+		j := store.FlowJournal{
+			ObservedAt:   base.Add(time.Hour),
+			WorkItems:    []store.FlowWorkItem{{UUID: item, Repository: "example/app", Issues: []int{23}, Status: "running", CreatedAt: base, UpdatedAt: base}},
+			Publications: []store.FlowVerdict{{ID: "publication-1", FlowLink: link, State: "failed", Reason: reason, Cleanup: "complete", CreatedAt: base.Add(5 * time.Minute), ExpiresAt: base.Add(35 * time.Minute), Candidate: "execution-1"}},
+		}
+		events := Derive(j, DeriveOptions{})
+		var verdict *flowevent.Event
+		for i, e := range events {
+			if e.Stage == "publication" && e.Step == "verdict" {
+				verdict = &events[i]
+			}
+		}
+		if verdict == nil || verdict.Kind != kind || verdict.Diagnostic != reason || verdict.Attributes["reason"] != reason {
+			t.Fatal("publication verdict", reason, verdict)
+		}
+		if kind != flowevent.KindFailed {
+			// A safe stop reads like an expiry at publication.
+			continue
+		}
+		f := flowWith(t, events, false)
+		if m := milestoneOf(t, f, MilestonePRPublished); m.State != MilestoneFailed || m.Diagnostic != reason || f.Progress.StoppedAt != MilestonePRPublished || f.Progress.Cause != reason {
+			t.Fatal("pr-published milestone", reason, m, f.Progress, bar(f))
+		}
+	}
+	for _, decision := range []string{"out-of-publication-scope", "delta-too-large"} {
+		stopped := base.Add(6 * time.Minute)
+		j := store.FlowJournal{
+			ObservedAt:    base.Add(time.Hour),
+			WorkItems:     []store.FlowWorkItem{{UUID: item, Repository: "example/app", Issues: []int{23}, Status: "running", CreatedAt: base, UpdatedAt: base}},
+			Verifications: []store.FlowVerdict{{ID: "verification-1", FlowLink: link, State: "failed", Reason: "comparison-failed", Decision: decision, StoppedAt: &stopped, Cleanup: "complete", CreatedAt: base.Add(5 * time.Minute), ExpiresAt: base.Add(35 * time.Minute), Candidate: "execution-1"}},
+		}
+		var verdict *flowevent.Event
+		events := Derive(j, DeriveOptions{})
+		for i, e := range events {
+			if e.Stage == "verification" && e.Step == "verdict" {
+				verdict = &events[i]
+			}
+		}
+		if verdict == nil || verdict.Kind != flowevent.KindFailed || verdict.Attributes["decision"] != decision {
+			t.Fatal("verification verdict", decision, verdict)
+		}
+	}
+}

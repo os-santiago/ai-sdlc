@@ -32,9 +32,10 @@ type VerificationRepairOptionsForTest struct {
 	NoRepositoryTools bool
 	// Summary replaces the recorded failure summary.
 	Summary *failuresummary.Summary
-	// Reason records a missing-tests refusal ("no-test-change",
-	// "no-failing-test") with the empty summary instead of
-	// "candidate-failed".
+	// Reason records a fixed feedback refusal (missing tests:
+	// "no-test-change", "no-failing-test"; publication scope:
+	// "out-of-publication-scope", "delta-too-large") with the empty summary
+	// instead of "candidate-failed".
 	Reason string
 }
 

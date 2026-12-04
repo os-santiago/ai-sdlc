@@ -19,6 +19,14 @@ func TestDiagnosticStageIsBounded(t *testing.T) {
 		{ControllerError{Stage: "pull-request", Class: "status-5xx"}, "pull-request-status-5xx"},
 		{ControllerError{Stage: "tree"}, "tree"},
 		{ControllerError{Stage: "tree-plan"}, "tree-plan"},
+		// A terminal refusal names its reason class (#982).
+		{ControllerError{Stage: "tree-plan", Class: "out-of-publication-scope"}, "tree-plan-out-of-publication-scope"},
+		{ControllerError{Stage: "tree-plan", Class: "delta-too-large"}, "tree-plan-delta-too-large"},
+		{ControllerError{Stage: "tree-plan", Class: "refused"}, "tree-plan-refused"},
+		{ControllerError{Stage: "tree-plan", Class: "status-422"}, "tree-plan"},
+		{ControllerError{Stage: "source"}, "source"},
+		{ControllerError{Stage: "source", Class: "exhausted"}, "source-exhausted"},
+		{ControllerError{Stage: "source", Class: "free text"}, "source"},
 		// The authority stop names which check refused, from closed sets.
 		{ControllerError{Stage: "authority", Class: "current-verification"}, "authority-current-verification"},
 		{ControllerError{Stage: "authority", Class: "recheck-command-expired"}, "authority-recheck-command-expired"},

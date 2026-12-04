@@ -185,7 +185,7 @@ func RepairAllowed(a Assignment, p Profile) bool {
 		return false
 	}
 	if a.Repair.Refusal != "" {
-		_, err := MissingTestsSection(a.Repair.Refusal)
+		_, err := RefusalSection(a.Repair.Refusal, a.Publication)
 		return err == nil && a.Repair.VerificationFailure == nil
 	}
 	if a.Repair.VerificationFailure == nil {

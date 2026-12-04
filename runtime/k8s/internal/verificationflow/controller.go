@@ -307,6 +307,23 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		}
 		return proof, refused
 	}
+	// A candidate publication would refuse is refused here too, before any
+	// pod runs, so no verification, review or publication round is spent on
+	// it (#982). The rules are publication's own (publication.CheckScope),
+	// over the manifest the authorizing policy binds.
+	if refused, e := publicationScope(load, c, inputs.Delta()); e != nil {
+		return proof, e
+	} else if refused != nil {
+		if fence() != nil {
+			return proof, ControllerError{"authority"}
+		}
+		// No run built a tree: the failure record binds the candidate tree
+		// the delta declares (verification.Prepare checked it against the
+		// command), or it could not be recorded and the refusal would never
+		// be repairable.
+		candidateTree = inputs.Delta().CandidateTreeSHA256
+		return proof, *refused
+	}
 	if c.Recipe == repositorytests.Recipe {
 		// The settings come from the manifest the current policy binds; the
 		// command's authority revision covers that digest, and every fence

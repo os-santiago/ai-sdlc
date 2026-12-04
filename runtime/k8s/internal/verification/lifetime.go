@@ -49,6 +49,23 @@ func RecipeForRepository(repository string) string {
 	return ""
 }
 
+// RecipeForManifest is RecipeForRepository for the manifest m a policy binds:
+// the reference recipe of a built-in repository, the repository-tests
+// recipe when m is the repository's manifest with verification, else "". It
+// never reads the manifest installed in this process.
+func RecipeForManifest(repository string, m project.Manifest) string {
+	switch repository {
+	case project.Homedir:
+		return LocaleRecipe
+	case project.Saferus:
+		return LifetimeRecipe
+	}
+	if m.Repository == repository && m.Verification != nil {
+		return repositorytests.Recipe
+	}
+	return ""
+}
+
 func ValidRecipe(repository, recipe string) bool {
 	return recipe != "" && RecipeForRepository(repository) == recipe
 }

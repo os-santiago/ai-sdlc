@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -38,17 +39,37 @@ func (i Inputs) Delta() candidate.Delta { return i.delta }
 
 func Prepare(repository, recipe, issueBody string, source workspacebundle.Bundle, raw []byte) (Inputs, error) {
 	if recipe == repositorytests.Recipe && ValidRecipe(repository, recipe) {
-		// The candidate must apply exactly to the fetched base; the trees and
-		// the decision are built by the repository-tests flow.
-		d, err := candidate.Decode(raw)
-		if err != nil {
-			return Inputs{}, ErrVerification
-		}
-		if _, err := candidate.Apply(source, d); err != nil {
-			return Inputs{}, ErrVerification
-		}
-		return Inputs{delta: d}, nil
+		return prepareRepositoryTests(source, raw)
 	}
+	return prepareReference(repository, recipe, issueBody, source, raw)
+}
+
+// PrepareBound is Prepare for the recipe the manifest m (the one a policy
+// binds) selects (RecipeForManifest). It never reads the manifest installed
+// in this process, so a concurrent reload cannot change its result.
+func PrepareBound(repository string, m project.Manifest, issueBody string, source workspacebundle.Bundle, raw []byte) (Inputs, error) {
+	recipe := RecipeForManifest(repository, m)
+	if recipe == repositorytests.Recipe {
+		return prepareRepositoryTests(source, raw)
+	}
+	return prepareReference(repository, recipe, issueBody, source, raw)
+}
+
+// prepareRepositoryTests requires only that the candidate applies exactly to
+// the fetched base; the trees and the decision are built by the
+// repository-tests flow.
+func prepareRepositoryTests(source workspacebundle.Bundle, raw []byte) (Inputs, error) {
+	d, err := candidate.Decode(raw)
+	if err != nil {
+		return Inputs{}, ErrVerification
+	}
+	if _, err := candidate.Apply(source, d); err != nil {
+		return Inputs{}, ErrVerification
+	}
+	return Inputs{delta: d}, nil
+}
+
+func prepareReference(repository, recipe, issueBody string, source workspacebundle.Bundle, raw []byte) (Inputs, error) {
 	if repository == "os-santiago/saferus" && recipe == LifetimeRecipe {
 		return prepareLifetime(issueBody, source, raw)
 	}

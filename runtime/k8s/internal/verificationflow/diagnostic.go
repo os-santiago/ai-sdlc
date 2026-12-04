@@ -79,7 +79,7 @@ func refusalReason(reason string) bool {
 	switch reason {
 	case "incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
 		"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing",
-		SecretRefusal, "candidate-analysis":
+		SecretRefusal, "candidate-analysis", project.OutOfPublicationScope, project.DeltaTooLarge:
 		return true
 	}
 	return false

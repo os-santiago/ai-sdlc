@@ -7,7 +7,9 @@ repair receives the refusal's bounded failure summary
 ([verification-failure-summary](verification-failure-summary.md)) as untrusted
 data. A refusal for missing tests (`no-test-change` or `no-failing-test`) is
 repairable the same way, once, with fixed feedback instead of a summary
-([below](#missing-tests-refusals), #975). Its calls and bytes come only from the original work item budget's
+([below](#missing-tests-refusals), #975), and so is a refusal of a candidate
+outside the repository's publication scope (`out-of-publication-scope` or
+`delta-too-large`, [below](#publication-scope-refusals), #982). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
 use (its step budget is clamped below its allocation, so it still ends with a
@@ -171,6 +173,63 @@ answers with `request_changes` cannot get a review repair, and the work
 ends. `no-failing-test` is decided from one cross run; a test that
 passes on the base code by chance (a flaky test) can therefore make a
 correct candidate pay for one repair round, which the same rules bound.
+
+## Publication scope refusals
+
+Publication writes only files the bound manifest's `publication` section
+allows, within its size limits, and refuses the whole candidate otherwise.
+Before #982 nothing checked that before publication, so a candidate that could
+never be published spent a whole verification and review round first, then
+expired in the publication queue. Now:
+
+- the generator prompt states the scope from the reviewed manifest
+  (`Assignment.Publication`: the allow and deny patterns, the always-denied
+  repository automation and the limits). It is trusted, reviewed data and is
+  omitted for a repository without an installed manifest and for a reference
+  recipe, whose assignments and prompts are unchanged;
+- the verifier applies publication's own rules (`publication.CheckScope`)
+  to the candidate delta, after the candidate secret baseline and before any
+  pod or ConfigMap exists, over the manifest the authorizing policy binds
+  (except a reference recipe's, whose recipe pins the exact file set and
+  whose generation is told no scope; publication still checks it). A
+  violation is a decision refusal (`comparison-failed`) with decision
+  `out-of-publication-scope` (a path no allow pattern matches or a deny
+  pattern matches, a deleted file, a mode change, or an empty or binary file)
+  or `delta-too-large` (more files than `maxChangedFiles`, a file above
+  `maxFileBytes` or the writer's 512 KiB bound, or more than
+  `maxChangedBytes` in total, counted as each changed file's whole new
+  content). A path violation is reported before a size violation. The
+  decision names the class only, never a path;
+- with verification repair enabled, the refusal is repairable once exactly
+  like a [missing-tests refusal](#missing-tests-refusals): the same failure
+  record with the canonical empty summary (its candidate result digest is the
+  digest of empty result lines and its candidate tree the delta's declared
+  tree, since no run happened), refusal fact,
+  decision, signed command, orchestrator checks, reserve, budget and closure
+  (schema 58 admits the two reasons in the failure record and the child's
+  feedback row). The child's prompt holds the fixed text the reason selects
+  (`executor.PublicationScopeFeedback`) followed by the scope from the
+  child's own assignment, which comes from the reviewed manifest, never from
+  the candidate. For `out-of-publication-scope`:
+
+  ```text
+  Verification refused the candidate before running it because it changes a
+  file outside the repository's publication scope ("out-of-publication-scope"):
+  a path that no allowed pattern matches or that a denied pattern matches, a
+  deleted file, a changed file mode, or an empty or binary file. Publication
+  would refuse the whole candidate. Restore every file outside the scope to its
+  original content and remove every new file outside it, keep the change inside
+  the scope, and keep the tests that demonstrate it.
+  ```
+
+  The workload compiler admits such a repair only when the assignment carries
+  the scope. Without verification repair, the refusal is terminal;
+- publication still checks the scope itself and stops a request outside it at
+  once ([terminal refusals](publication-controller.md#terminal-refusals-before-the-claim)).
+
+A verifier running against a schema without 0058 has the failure record and
+the stop decision refused and records a plain `comparison-failed` refusal,
+which is terminal.
 
 ## Access
 
@@ -354,8 +413,8 @@ A repair child's `execution` `retried` event carries the attribute `repair`
 `progressed` when forwarded (the child follows as the next attempt), `failed`
 for `terminal-rejection`, and `stopped-safely` for any other outcome, with
 attributes `repair` and `status`. The refused verification verdict names its
-decide reason (`decision`), so a missing-tests repair shows the same path as
-a `candidate-failed` one: verification, repair, then the child's generation.
+decide reason (`decision`), so a missing-tests or publication scope repair
+shows the same path as a `candidate-failed` one: verification, repair, then the child's generation.
 A repair child that ended without a change stops with diagnostic
 `repair-no-change` ([a repair without a change](#a-repair-without-a-change)).
 When the repaired candidate is refused, the flow ends in `terminal-rejection`

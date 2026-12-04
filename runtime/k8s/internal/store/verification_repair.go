@@ -274,7 +274,7 @@ func repairFeedback(reason string, summary []byte) bool {
 		return true
 	}
 	empty, _ := json.Marshal(failuresummary.Empty())
-	return repair.MissingTestsRefusal(reason) && bytes.Equal(summary, empty)
+	return repair.FixedFeedbackRefusal(reason) && bytes.Equal(summary, empty)
 }
 
 // ReadVerificationRepairPreparation exposes the filtered summary only for an
