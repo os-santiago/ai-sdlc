@@ -1,6 +1,9 @@
 package candidate
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -35,5 +38,31 @@ func TestCaptureRefusalsAreClosedAndBounded(t *testing.T) {
 	}
 	if !slices.Contains(CaptureRefusals, RefusalRepairUnchangedTree) || RefusesTheWork(RefusalRepairUnchangedTree) || AuthorityCaptureRefusal(RefusalRepairUnchangedTree) {
 		t.Fatal("an unchanged repair tree is a safe repair-no-change stop")
+	}
+}
+
+// The evaluation corpus admits exactly these capture stop reasons for the
+// execution stage (tools/evaluation/evalcorpus.py STOP_REASONS).
+func TestEvaluationCorpusKnowsEveryCaptureStop(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "tools", "evaluation", "evalcorpus.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := regexp.MustCompile(`(?s)'execution': \((.*?)\),\n`).FindSubmatch(raw)
+	if block == nil {
+		t.Fatal("execution stop reasons not found")
+	}
+	var admitted []string
+	for _, m := range regexp.MustCompile(`'(capture-[a-z-]+)'`).FindAllSubmatch(block[1], -1) {
+		admitted = append(admitted, string(m[1]))
+	}
+	var want []string
+	for _, reason := range CaptureRefusals {
+		want = append(want, CaptureStopReason(reason))
+	}
+	slices.Sort(admitted)
+	slices.Sort(want)
+	if !slices.Equal(admitted, want) {
+		t.Fatalf("evalcorpus admits %v, want %v", admitted, want)
 	}
 }

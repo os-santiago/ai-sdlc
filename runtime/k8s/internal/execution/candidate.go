@@ -79,8 +79,18 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 	if err != nil {
 		return refuse(candidate.RefusalBundle)
 	}
-	assignment, err := executor.ParseAssignment(l.prepared.assignment, workspacebundle.Digest(l.prepared.assignment), time.Now())
+	now := time.Now()
+	assignment, err := executor.ParseAssignment(l.prepared.assignment, workspacebundle.Digest(l.prepared.assignment), now)
 	if err != nil {
+		// An assignment refused only because its expiry or its round's
+		// deadline passed is the attempt's time running out, not a bad
+		// prepared input.
+		if reason := l.lapse(ctx); reason != "" {
+			return refuse(reason)
+		}
+		if assignmentLapsed(l.prepared.assignment, now) {
+			return refuse(candidate.RefusalClaimLapsed)
+		}
 		return refuse(candidate.RefusalPreparedInput)
 	}
 	if assignment.Repair != nil {
@@ -207,6 +217,27 @@ func (l *Lifecycle) lapse(ctx context.Context) string {
 		return candidate.RefusalCanceled
 	}
 	return ""
+}
+
+// assignmentLapsed reports whether a signed assignment's expiry, or its
+// external review round's deadline, is at or before now: the bound
+// ParseAssignment refuses on the clock. It reads only those two instants.
+func assignmentLapsed(raw []byte, now time.Time) bool {
+	var a struct {
+		ExpiresAt      int64 `json:"expiresAt"`
+		ExternalReview *struct {
+			Lineage struct {
+				DeadlineAt int64 `json:"deadlineAt"`
+			} `json:"lineage"`
+		} `json:"externalReview"`
+	}
+	if json.Unmarshal(raw, &a) != nil {
+		return false
+	}
+	if a.ExpiresAt > 0 && now.UnixMilli() >= a.ExpiresAt {
+		return true
+	}
+	return a.ExternalReview != nil && a.ExternalReview.Lineage.DeadlineAt > 0 && now.UnixMilli() >= a.ExternalReview.Lineage.DeadlineAt
 }
 
 // authorityRefusal names a refused proof: a lapse, else proof-phase (current

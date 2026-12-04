@@ -376,7 +376,11 @@ tooltips and the *Definitions* panel).
   work item's first event.
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
   blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
-  stops whose diagnostic is uncertain, `tool-error` and `tool-abandoned`,
+  stops whose diagnostic is uncertain, the execution capture stops that point
+  at a fault (`capture-internal`, `capture-store`, `capture-prepared-input`,
+  `capture-proof-phase`, `capture-bundle`; see
+  [capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
+  `tool-error` and `tool-abandoned`,
   `reply-uncertain` and `resolve-uncertain`, stale waits, `model-status-5xx`
   and uncertain or ambiguous model calls. Each is listed with its time,
   station, flow and attempt. It is *resolved* once a later event of the same

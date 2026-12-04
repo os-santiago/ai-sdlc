@@ -481,7 +481,7 @@ changed nothing net, which stops as `repair-no-change`.
 | `claim-lapsed` | `capture-claim-lapsed` | The execution claim ended during the capture. | `stopped-safely` |
 | `timeout` | `capture-timeout` | The capture's own 20-second bound, or the caller's deadline, passed within the claim. | `stopped-safely` |
 | `canceled` | `capture-canceled` | The caller canceled the capture before any deadline passed. | `stopped-safely` |
-| `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. | `stopped-safely` |
+| `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |
 | `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
 | `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
 
@@ -492,7 +492,13 @@ holder can write it. The reasons that refuse the exported work itself
 `delta-build`) show in the flow console as a `failed` execution, and in
 `/api/factory` as category `generation-refused` (a safe stop is
 `generation-stopped`). A retry of the same work would be
-refused again. Every other reason is a safe stop. The authority and lifecycle
+refused again. Every other reason is a safe stop. Of the safe stops, the
+ones that point at a fault rather than an expected outcome stay incidents
+(andon) in `/api/factory`, as their `uncertain` stop was before:
+`capture-internal`, `capture-store`, `capture-prepared-input`,
+`capture-proof-phase` and `capture-bundle`. `capture-no-change`,
+`repair-no-change`, `capture-claim-lapsed`, `capture-timeout`,
+`capture-canceled`, `capture-lifecycle` and the refusals of the work are not. The authority and lifecycle
 reasons (`claim-lapsed`, `timeout`, `canceled`, `proof-phase`, `lifecycle`) are still
 `ErrAuthority`; the others are a separate `ErrCaptureRefused`, so the two are
 never mistaken for each other.

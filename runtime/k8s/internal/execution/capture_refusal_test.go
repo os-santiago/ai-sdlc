@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -233,5 +234,45 @@ func TestCaptureLapseTellsCancellationFromDeadline(t *testing.T) {
 	l.durable.Claim.Until = time.Now().Add(-time.Second)
 	if got := l.lapse(canceled); got != candidate.RefusalClaimLapsed {
 		t.Fatal("lapsed claim", got)
+	}
+}
+
+// An assignment whose expiry or round deadline passed is the attempt's time
+// running out (claim-lapsed), never a bad prepared input.
+func TestExpiredAssignmentIsALapseNotAPreparedInput(t *testing.T) {
+	now := time.Now()
+	ms := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	for name, c := range map[string]struct {
+		raw    string
+		lapsed bool
+	}{
+		"live":           {fmt.Sprintf(`{"expiresAt":%d}`, ms(time.Minute)), false},
+		"expired":        {fmt.Sprintf(`{"expiresAt":%d}`, ms(-time.Second)), true},
+		"at expiry":      {fmt.Sprintf(`{"expiresAt":%d}`, now.UnixMilli()), true},
+		"round deadline": {fmt.Sprintf(`{"expiresAt":%d,"externalReview":{"lineage":{"deadlineAt":%d}}}`, ms(time.Minute), ms(-time.Second)), true},
+		"live round":     {fmt.Sprintf(`{"expiresAt":%d,"externalReview":{"lineage":{"deadlineAt":%d}}}`, ms(time.Minute), ms(time.Minute)), false},
+		"undecodable":    {`{`, false},
+		"no expiry":      {`{}`, false},
+	} {
+		if assignmentLapsed([]byte(c.raw), now) != c.lapsed {
+			t.Fatal(name)
+		}
+	}
+}
+
+// A panic inside the capture is named internal and stops the request so.
+func TestCapturePanicIsInternal(t *testing.T) {
+	f, l, _, raw := candidateFixture(t)
+	// A model policy loader that panics in the first proof phase.
+	l.model.load = func(context.Context) (ModelPolicy, error) { panic("fixture") }
+	record, err := l.CaptureCandidate(context.Background(), raw)
+	if CaptureRefusalReason(err) != candidate.RefusalInternal || record.RequestID != "" {
+		t.Fatal("panic", err)
+	}
+	if got := storedStop(t, f, l); got != "capture-internal" {
+		t.Fatal("stored stop reason", got)
+	}
+	if f.Count(t, `SELECT count(*) FROM execution_candidates`) != 0 {
+		t.Fatal("panicked capture persisted")
 	}
 }

@@ -172,3 +172,35 @@ func TestCaptureRefusalsAreNamedOnTheLane(t *testing.T) {
 		}
 	}
 }
+
+// A named capture stop that points at a fault stays an incident, as its
+// uncertain stop did before #984; expected outcomes and verdicts on the work
+// do not.
+func TestCaptureStopsThatPointAtAFaultAreIncidents(t *testing.T) {
+	incident := map[string]bool{"internal": true, "store": true, "prepared-input": true, "proof-phase": true, "bundle": true}
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	for i, reason := range candidate.CaptureRefusals {
+		j := store.FlowJournal{ObservedAt: base.Add(time.Hour), Executions: []store.FlowExecution{{ID: fmt.Sprintf("execution-%d", i),
+			FlowLink: store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "example/app"},
+			State:    "stopped", StopReason: candidate.CaptureStopReason(reason), CreatedAt: base, UpdatedAt: base.Add(time.Minute)}}}
+		found := false
+		for _, e := range Derive(j, DeriveOptions{}) {
+			if e.Stage == "execution" && e.Step == "stop" {
+				found = true
+				if andon(e) != incident[reason] {
+					t.Fatalf("%s: andon %v, want %v", reason, andon(e), incident[reason])
+				}
+			}
+		}
+		if !found {
+			t.Fatal("no stop", reason)
+		}
+	}
+	// The same diagnostic on another stage is not a capture stop.
+	if andon(flowevent.Event{Stage: "review", Kind: flowevent.KindStoppedSafely, Diagnostic: "capture-store"}) {
+		t.Fatal("a foreign stage's diagnostic counted")
+	}
+	if !andon(flowevent.Event{Stage: "execution", Kind: flowevent.KindStoppedSafely, Diagnostic: "uncertain"}) {
+		t.Fatal("an uncertain stop is still an incident")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 )
@@ -398,14 +399,15 @@ func cause(e flowevent.Event) string {
 // blocks (a lapsed lease, a passed deadline, a person needed), uncertain
 // stops, failed or abandoned tool runs, uncertain forge replies and
 // resolutions, stale queue waits, model server errors and uncertain model
-// calls.
+// calls. A named capture stop (#984) that used to read as uncertain stays an
+// incident when it is not an expected outcome (andonCaptureStops).
 func andon(e flowevent.Event) bool {
 	d := e.Diagnostic
 	switch e.Kind {
 	case flowevent.KindQuarantined, flowevent.KindBlocked:
 		return true
 	case flowevent.KindStoppedSafely:
-		return strings.Contains(d, "uncertain")
+		return strings.Contains(d, "uncertain") || (e.Stage == "execution" && andonCaptureStops[d])
 	case flowevent.KindWaiting:
 		return d == "stale-wait"
 	case flowevent.KindDegraded:
@@ -416,6 +418,20 @@ func andon(e flowevent.Event) bool {
 		return strings.HasPrefix(d, "model-status-5")
 	}
 	return false
+}
+
+// andonCaptureStops are the capture refusals that point at a fault rather
+// than an expected outcome or a verdict on the work: a panic, a failed or
+// refused capture transaction, an undecodable prepared input or export, and
+// refused current authority. No change, an unchanged repair, the work's own
+// refusals, a lapsed claim, a timeout, a cancellation and a lifecycle
+// refusal are not incidents.
+var andonCaptureStops = map[string]bool{
+	candidate.CaptureStopReason(candidate.RefusalInternal):      true,
+	candidate.CaptureStopReason(candidate.RefusalStore):         true,
+	candidate.CaptureStopReason(candidate.RefusalPreparedInput): true,
+	candidate.CaptureStopReason(candidate.RefusalProofPhase):    true,
+	candidate.CaptureStopReason(candidate.RefusalBundle):        true,
 }
 
 func runKey(e flowevent.Event) string {
