@@ -266,8 +266,11 @@ whose summary cannot be fenced or whose profile does not opt in.
   preparation yields the same bytes.
 - **Missing-tests feedback.** It is trusted, reviewed text in the executor,
   never data: the verifier, orchestrator and worker each refuse a
-  missing-tests record or feedback row whose summary is not exactly empty,
-  and the database refuses one too.
+  missing-tests record or feedback row whose summary is not exactly empty.
+  The components validate the record (the database stores it as bytes, with
+  only its reason checked); the database also refuses a missing-tests
+  feedback row whose summary is not exactly empty, or whose reason differs
+  from its record's (schema 55).
 
 ## Flow console
 
@@ -278,9 +281,10 @@ A repair child's `execution` `retried` event carries the attribute `repair`
 for `terminal-rejection`, and `stopped-safely` for any other outcome, with
 attributes `repair` and `status`. The refused verification verdict names its
 decide reason (`decision`), so a missing-tests repair shows the same path as
-a `candidate-failed` one: verification, repair, then the child's generation;
-a refusal of the repaired candidate names the refusal it was repairing as
-its trigger. The child's model calls and captured
+a `candidate-failed` one: verification, repair, then the child's generation.
+When the repaired candidate is refused, the flow ends in `terminal-rejection`
+and its trigger is that latest refusal (the child's own decide reason), not
+the refusal that started the repair. The child's model calls and captured
 candidate are generative work. Its pods, verification, decisions and closure
 are automated work.
 

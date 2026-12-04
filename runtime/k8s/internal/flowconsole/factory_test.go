@@ -619,7 +619,9 @@ func TestFactoryYieldSeparatesRepairedDeliveries(t *testing.T) {
 // A missing-tests verification repair (#975) follows the same path as a
 // candidate-failed one: the refusal at verification, the forwarded decision
 // at repair, then the child's generation. A refusal of the repaired
-// candidate ends the flow with the refusal it was repairing as trigger.
+// candidate ends the flow in terminal-rejection, triggered by that latest
+// refusal (the child's decide reason), not by the one that started the
+// repair.
 func TestFactoryMissingTestsRepairPath(t *testing.T) {
 	for _, reason := range []string{"no-test-change", "no-failing-test"} {
 		b := newFB(t, 22).admitted().stage(1, "execution", C(), "").stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", reason).
@@ -634,10 +636,10 @@ func TestFactoryMissingTestsRepairPath(t *testing.T) {
 		if at < 0 || at+2 >= len(f.Path) || f.Path[at+1] != "repair" || f.Path[at+2] != "generation" {
 			t.Fatalf("%s path: %v", reason, f.Path)
 		}
-		b.stage(2, "verification", flowevent.KindFailed, "comparison-failed", "decision", "no-test-change").
+		b.stage(2, "verification", flowevent.KindFailed, "comparison-failed", "decision", "regression").
 			add(time.Minute, 2, "verification", "repair", flowevent.KindFailed, "terminal-rejection", "status", "terminal-rejection")
 		f = classifyOne(t, b)
-		if f.Trigger == nil || *f.Trigger != (FactoryCause{Station: "verification", Cause: "no-test-change"}) || f.Cause != "terminal-rejection" {
+		if f.Trigger == nil || *f.Trigger != (FactoryCause{Station: "verification", Cause: "regression"}) || f.Cause != "terminal-rejection" {
 			t.Fatalf("%s terminal: %+v", reason, f)
 		}
 	}
