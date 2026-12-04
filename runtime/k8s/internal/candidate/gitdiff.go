@@ -279,13 +279,14 @@ func (s section) apply(files map[string]workspacebundle.File) error {
 		// start in the partly patched file and takes the first place that
 		// matches, so a hunk is applied only where git would try it first:
 		// at its new start, or at the start of the file for an old start
-		// of 0 or 1. A hunk without trailing context must also end the
-		// file (checked below), as git requires.
+		// of 0 or 1, where nothing may precede it in the partly patched
+		// file. A hunk without trailing context must also end the file
+		// (checked below), as git requires.
 		gitAt := max(h.newStart-1, 0)
 		if h.oldStart <= 1 {
 			gitAt = 0
 		}
-		if h.trailing > 0 && gitAt != written || h.oldStart <= 1 && at != 0 {
+		if h.trailing > 0 && gitAt != written || h.oldStart <= 1 && (at != 0 || written != 0) {
 			return ErrInvalid
 		}
 		for _, line := range h.lines {

@@ -389,6 +389,8 @@ func TestApplyGitDiffPlacesHunksAsGitDoes(t *testing.T) {
 		"insertion before an identical last line":         {"a\nb\nc\nb\n", "@@ -2 +2,2 @@\n b\n+x\n", false},
 		"substitution without context, same last line":    {"b\nc\nb\n", "@@ -1 +1 @@\n-b\n+x\n", false},
 		"leading-context hunk at the start, file goes on": {"a\nb\na\n", "@@ -1 +1,2 @@\n a\n+x\n", false},
+		"second hunk at the start after another":          {"", "@@ -0,0 +1 @@\n+x\n@@ -0,0 +2 @@\n+y\n", false},
+		"second start hunk with context after another":    {"a\nb\n", "@@ -1 +1,2 @@\n+x\n a\n@@ -1,2 +2,3 @@\n+y\n a\n b\n", false},
 		"context only":                     {"a\nb\n", "@@ -1,2 +1,2 @@\n a\n b\n", false},
 		"new start elsewhere":              {"a\nb\nc\nd\ne\nb\nc\nd\n", "@@ -2,3 +6,4 @@\n b\n+x\n c\n d\n", false},
 		"second hunk at its shifted start": {"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "@@ -1,2 +1,3 @@\n a\n+x\n b\n@@ -8,2 +9,3 @@\n h\n+y\n i\n", true},
