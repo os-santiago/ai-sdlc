@@ -272,7 +272,7 @@ images. It runs no ai-sdlc code.
 | Browsers | Playwright 1.61.0 driver's `install --with-deps chromium`: Chrome for Testing and Chrome Headless Shell (revision 1228, Chromium 149) plus FFmpeg, in `/ms-playwright`. No Firefox or WebKit |
 | Environment | `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`, `HOME=/tmp` |
 | User | uid/gid 1000 (`ubuntu`); the browsers and Maven are root-owned and read-only, and `/tmp` is the scratch path |
-| Size | About 1.45 GB uncompressed and 0.6 GB compressed (linux/amd64), against about 1.5 GB compressed for the upstream image. The CI smoke test fails above 1.7 GB uncompressed |
+| Size | About 1.45 GB uncompressed and 0.6 GB compressed (linux/amd64), against about 1.5 GB compressed for the upstream image. The smoke test fails above 1.7 GB as the engine reports it (podman: unpacked; docker with the containerd store, as in CI: compressed) |
 
 Maven and the Playwright driver jars are downloaded from Maven Central, or
 its Google Cloud mirror when Central rate-limits the runner, and each is

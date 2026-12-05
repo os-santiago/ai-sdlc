@@ -9,8 +9,10 @@ set -euo pipefail
 toolchain=${1:?toolchain image}
 smoke=${2:?smoke image}
 engine=${CONTAINER:-docker}
-# Uncompressed size budget. The image is about 1.45 GB uncompressed (about
-# 0.6 GB compressed); the upstream Playwright Java image is about 1.5 GB compressed.
+# Size budget on the size the engine reports: podman reports the unpacked size
+# (about 1.45 GB); docker with the containerd image store, as on GitHub runners,
+# reports the compressed content size (about 0.57 GB). The upstream Playwright
+# Java image is about 1.5 GB compressed, so either reading stays below it.
 budget=${SIZE_BUDGET_BYTES:-1700000000}
 scratch=/tmp:rw,exec,size=512m
 run=("$engine" run --rm --network=none --read-only --user 1000:1000 --tmpfs "$scratch"
