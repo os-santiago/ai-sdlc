@@ -50,6 +50,14 @@ var (
 		project.TektonMavenDependencies: "ai-sdlc-maven-dependencies",
 		project.TektonNpmLockUpdate:     "ai-sdlc-npm-lock-update",
 	}
+	// browserPipelines are the reviewed variants for a module that opts into
+	// browser UI tests (project.TektonModule.Browser): the same tasks, with
+	// the maven step in the pinned Playwright Java image. The Pipeline, not
+	// the run, pins the image; admission admits only the reviewed digests.
+	browserPipelines = map[string]string{
+		project.TektonMavenBuildTest:    "ai-sdlc-maven-build-test-browser",
+		project.TektonMavenDependencies: "ai-sdlc-maven-dependencies-browser",
+	}
 )
 
 // Request is one validated invocation of a catalog pipeline.
@@ -60,8 +68,11 @@ type Request struct {
 	Target     string
 	Services   []string
 	MavenArgs  []string
-	Mode       string
-	Packages   []string
+	// Browser runs a Maven pipeline in its -browser variant (from the
+	// manifest's tekton module).
+	Browser  bool
+	Mode     string
+	Packages []string
 	// BaseHead is the current base-branch head; maven-dependencies, the only
 	// writer of the shared cache, runs only when Revision equals it.
 	BaseHead string
@@ -129,7 +140,7 @@ func resolve(m project.Manifest, pipeline, target string, packages []string, com
 		if !ok || len(packages) > 0 {
 			return Request{}, ErrRequest
 		}
-		r.Services, r.MavenArgs = module.Services, module.MavenArgs
+		r.Services, r.MavenArgs, r.Browser = module.Services, module.MavenArgs, module.Browser
 	case "npm":
 		declared := false
 		for _, directory := range m.Tekton.NpmDirectories {
@@ -150,7 +161,8 @@ func resolve(m project.Manifest, pipeline, target string, packages []string, com
 
 // Validate re-checks every field against the catalog's own bounds.
 func (r Request) Validate() error {
-	if pipelines[r.Pipeline] == "" || !repository.MatchString(r.Repository) || !revision.MatchString(r.Revision) {
+	if pipelines[r.Pipeline] == "" || !repository.MatchString(r.Repository) || !revision.MatchString(r.Revision) ||
+		(r.Browser && browserPipelines[r.Pipeline] == "") {
 		return ErrRequest
 	}
 	if r.Pipeline == project.TektonMavenDependencies && r.Revision != r.BaseHead {
@@ -179,6 +191,15 @@ func (r Request) Validate() error {
 		}
 	}
 	return nil
+}
+
+// InstalledPipeline is the name of the installed Pipeline the request runs:
+// the catalog pipeline, or its -browser variant.
+func (r Request) InstalledPipeline() string {
+	if r.Browser {
+		return browserPipelines[r.Pipeline]
+	}
+	return pipelines[r.Pipeline]
 }
 
 // CandidatePriorityClass is the PriorityClass the CI namespace requires on
@@ -214,7 +235,7 @@ func (r Request) PipelineRun(runtimeClass string) (map[string]any, error) {
 			param("packages", strings2any(r.Packages)), param("registry-url", ""))
 	}
 	spec := map[string]any{
-		"pipelineRef":     map[string]any{"name": pipelines[r.Pipeline]},
+		"pipelineRef":     map[string]any{"name": r.InstalledPipeline()},
 		"params":          params,
 		"timeouts":        map[string]any{"pipeline": "1h0m0s"},
 		"taskRunTemplate": map[string]any{"serviceAccountName": ServiceAccount, "podTemplate": pod},
@@ -237,7 +258,7 @@ func (r Request) PipelineRun(runtimeClass string) (map[string]any, error) {
 		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
 		"metadata": map[string]any{
 			"generateName": r.Pipeline + "-", "namespace": Namespace,
-			"labels": map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/pipeline": pipelines[r.Pipeline],
+			"labels": map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/pipeline": r.InstalledPipeline(),
 				"ai-sdlc.io/repository": labelValue(r.Repository), "ai-sdlc.io/revision": r.Revision},
 			"annotations": map[string]any{"ai-sdlc.io/repository": r.Repository, "ai-sdlc.io/target": r.Target},
 		},

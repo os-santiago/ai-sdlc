@@ -5,6 +5,12 @@
 # providers and packaging plugins only when those phases execute; an
 # offline maven-build-test needs all of them.
 #
+# The maven step runs in the step-image parameter's image. A module whose
+# build-test runs in the browser image (ai-sdlc-maven-build-test-browser) fills
+# its cache with ai-sdlc-maven-dependencies-browser, in the same image, so the
+# plugins Maven resolves are those of the Maven that later runs offline, and
+# its UI tests run with the image's browser instead of downloading one.
+#
 # Egress: the ai-sdlc.io/ci-egress: fetch label allows DNS and public HTTPS.
 # With the in-cluster dependency proxy, pass maven-mirror-url and narrow the
 # policy to the proxy (docs/operations/tekton-ci.md).
@@ -32,6 +38,13 @@ spec:
       type: array
       default: []
       description: Extra Maven arguments, passed as separate argv entries.
+    - name: step-image
+      type: string
+      default: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      description: >-
+        Image of the maven step. Only a reviewed catalog pipeline sets it (the
+        -browser pipelines pin the Playwright toolchain image); admission
+        (ai-sdlc-ci-taskrun-step-images) admits only the reviewed digests.
     - name: maven-mirror-url
       type: string
       default: ""
@@ -48,9 +61,11 @@ spec:
     - name: home
       emptyDir:
         sizeLimit: 8Gi
+    # Room for the Playwright driver, which unpacks into /tmp, and the
+    # Chromium profile in the browser variant.
     - name: tmp
       emptyDir:
-        sizeLimit: 2Gi
+        sizeLimit: 4Gi
     - name: postgres-data
       emptyDir:
         sizeLimit: 2Gi
@@ -223,7 +238,7 @@ spec:
         echo 'network policy is not enforced: the Kubernetes API stays reachable' >&2
         exit 1
     - name: maven
-      image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      image: $(params.step-image)
       onError: continue
       computeResources:
         requests:
@@ -248,6 +263,13 @@ spec:
           value: "false"
         - name: TESTCONTAINERS_RYUK_DISABLED
           value: "true"
+        # Browser UI tests (the -browser pipelines' Playwright image): use the
+        # image's browsers and never download one. Without a browser in the
+        # image a UI test fails instead of fetching one.
+        - name: PLAYWRIGHT_BROWSERS_PATH
+          value: /ms-playwright
+        - name: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
+          value: "1"
       args: ["$(params.maven-args[*])"]
       script: |
         #!/bin/bash

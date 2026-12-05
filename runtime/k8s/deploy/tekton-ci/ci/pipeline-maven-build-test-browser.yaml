@@ -1,0 +1,91 @@
+# ai-sdlc-maven-build-test with browser UI tests: the same checkout, candidate
+# and maven-build-test task, with the task's maven step in the pinned
+# Playwright Java image (OpenJDK, Maven and Chromium in /ms-playwright). A
+# project opts a module in with tekton.modules.<module>.browser (the generator
+# tool) or the catalog's "browser" key (tools/tekton_ci_run.py). The image is
+# pinned here, not by the run: a PipelineRun cannot set step-image, and
+# admission admits a TaskRun's step-image only with a reviewed digest
+# (admission-policy.yaml). To switch the image, change it here, in
+# pipeline-maven-dependencies-browser.yaml and in that allowlist together.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-build-test-browser
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Check out a commit at an immutable SHA and run mvn verify offline for one module with a browser for UI tests.
+  params:
+    - name: repository
+      type: string
+    - name: revision
+      type: string
+    - name: module
+      type: string
+      default: "."
+    - name: services
+      type: string
+      default: none
+    - name: maven-args
+      type: array
+      default: []
+  workspaces:
+    - name: source
+    # A generator tool call binds the candidate diff here (a ConfigMap);
+    # without it the pipeline tests the commit itself.
+    - name: candidate
+      optional: true
+    - name: maven-cache
+  tasks:
+    - name: checkout
+      taskRef:
+        name: source-checkout
+      params:
+        - name: repository
+          value: $(params.repository)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: source
+    - name: apply
+      runAfter: [checkout]
+      when:
+        - input: $(workspaces.candidate.bound)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: apply-candidate
+      workspaces:
+        - name: source
+          workspace: source
+        - name: candidate
+          workspace: candidate
+    - name: build-test
+      runAfter: [apply]
+      taskRef:
+        name: maven-build-test
+      params:
+        - name: module
+          value: $(params.module)
+        - name: services
+          value: $(params.services)
+        - name: maven-args
+          value: ["$(params.maven-args[*])"]
+        - name: step-image
+          value: mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+  results:
+    - name: commit
+      value: $(tasks.checkout.results.commit)
+    - name: tree
+      value: $(tasks.apply.results.tree)
+    - name: candidate-sha256
+      value: $(tasks.apply.results.candidate-sha256)
+    - name: summary
+      value: $(tasks.build-test.results.summary)

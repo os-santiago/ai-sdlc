@@ -28,12 +28,29 @@ CI_FILES = ('namespace.yaml', 'serviceaccount.yaml', 'admission-policy.yaml', 'n
             'task-source-checkout.yaml', 'task-apply-candidate.yaml', 'task-maven-build-test.yaml', 'task-maven-dependencies.yaml',
             'task-npm-lock-update.yaml', 'task-dependency-audit.yaml', 'task-oci-image-append.yaml', 'pipeline-maven-build-test.yaml',
             'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml',
-            'pipeline-maven-image.yaml')
+            'pipeline-maven-image.yaml', 'pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml')
 TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit',
          'oci-image-append')
 # The reviewed catalog pipelines.
 PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
-             'ai-sdlc-maven-image')
+             'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser')
+# The maven step of maven-build-test and maven-dependencies runs in the Task's
+# step-image parameter: the Maven image by default, or the Playwright Java
+# image (Chromium in /ms-playwright for browser UI tests) that the -browser
+# pipelines pin. These are the only reviewed values; the admission policy
+# ai-sdlc-ci-taskrun-step-images admits exactly these, and ci_manifests
+# refuses desired state that disagrees. Switching the browser image (for
+# example to a factory-built Chromium image) changes BROWSER_IMAGE, both
+# -browser pipelines and that policy together.
+MAVEN_IMAGE = 'docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976'
+BROWSER_IMAGE = 'mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4'
+STEP_IMAGES = (MAVEN_IMAGE, BROWSER_IMAGE)
+STEP_IMAGE_REFERENCE = '$(params.step-image)'
+STEP_IMAGE_TASKS = ('task-maven-build-test.yaml', 'task-maven-dependencies.yaml')
+BROWSER_PIPELINES = ('pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml')
+# A step-image parameter entry and its value: a Task default or a Pipeline task's value.
+STEP_IMAGE_PARAM = re.compile(r'^\s*- name: step-image\n(?:\s+type: string\n)?\s+(default|value): (\S+)\s*$', re.M)
+STEP_IMAGE_POLICY = re.compile(r"p\.value in \[([^\]]*)\]")
 CI_NAMESPACE = 'ai-sdlc-ci'
 FIELD_MANAGER = 'ai-sdlc-tekton-ci'
 OWNER_ANNOTATION = 'ai-sdlc.io/cluster-uid'
@@ -138,9 +155,34 @@ def ci_manifests():
     raw = {name: (CI_DIR / name).read_bytes() for name in CI_FILES}
     for name, data in raw.items():
         for image in IMAGE_LINE.findall(data.decode('utf-8')):
+            if image == STEP_IMAGE_REFERENCE and name in STEP_IMAGE_TASKS:
+                continue
             if not PINNED_IMAGE.fullmatch(image):
                 raise ValueError('Tekton CI image must be pinned by digest: ' + name)
+    check_step_images({name: data.decode('utf-8') for name, data in raw.items()})
     return raw, digest(b''.join(name.encode() + b'\0' + raw[name] for name in CI_FILES))
+
+
+def check_step_images(texts):
+    """The step-image parameter takes only the reviewed images: each Task that
+    uses it defaults to the Maven image, only the -browser pipelines set it
+    (to BROWSER_IMAGE), and the TaskRun admission policy admits exactly
+    STEP_IMAGES."""
+    for name, text in texts.items():
+        found = STEP_IMAGE_PARAM.findall(text)
+        if text.count('- name: step-image') != len(found):
+            raise ValueError('Unreadable step-image parameter: ' + name)
+        if name in STEP_IMAGE_TASKS:
+            expected = [('default', MAVEN_IMAGE)]
+        elif name in BROWSER_PIPELINES:
+            expected = [('value', BROWSER_IMAGE)]
+        else:
+            expected = []
+        if found != expected:
+            raise ValueError('step-image must be the reviewed image: ' + name)
+    policy = STEP_IMAGE_POLICY.findall(texts['admission-policy.yaml'])
+    if len(policy) != 1 or sorted(re.findall(r"'([^']*)'", policy[0])) != sorted(STEP_IMAGES):
+        raise ValueError('The TaskRun admission policy must admit exactly the reviewed step images')
 
 
 def verify_release(raw, lock):

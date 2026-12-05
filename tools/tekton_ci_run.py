@@ -11,6 +11,10 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
   maven-image         package one module offline and push its runtime image to
                       the delivery registry by digest (cluster administrators)
 
+A catalog module with "browser": true runs maven-build-test and
+maven-dependencies in their -browser pipelines, whose maven step uses the
+pinned Playwright Java image (Chromium for UI tests).
+
 Inputs are validated before any cluster access, and each PipelineRun
 references an installed pipeline (Tekton refuses inline specifications).
 """
@@ -51,7 +55,8 @@ NPM_PACKAGE = re.compile(r'(?:@[a-z0-9][a-z0-9._-]{0,100}/)?[a-z0-9][a-z0-9._-]{
 # refuses a build-test run without it). The class has
 # network=none, so fetch tasks (trusted base inputs, or npm with scripts
 # disabled) always use the default runtime.
-SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test', 'ai-sdlc-maven-image': 'build-test'}
+SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test', 'ai-sdlc-maven-build-test-browser': 'build-test',
+                   'ai-sdlc-maven-image': 'build-test'}
 # Candidate-code pods carry this class; a ResourceQuota allows one at a time.
 CANDIDATE_PRIORITY = 'ai-sdlc-ci-candidate'
 POD_SECURITY = {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
@@ -117,10 +122,12 @@ def load_project(path):
         raise ValueError('A project catalog lists at least one module')
     for name, module in project['modules'].items():
         validate_path(name)
-        if (set(module) != {'status', 'services', 'mavenArgs', 'note'}
+        # browser (optional): run build-test and the cache fill in the
+        # -browser pipelines, with Chromium for UI tests.
+        if (set(module) - {'browser'} != {'status', 'services', 'mavenArgs', 'note'}
                 or module['status'] not in ('supported', 'unverified', 'pending')
                 or not isinstance(module['services'], list) or not isinstance(module['mavenArgs'], list)
-                or not isinstance(module['note'], str)):
+                or not isinstance(module['note'], str) or type(module.get('browser', False)) is not bool):
             raise ValueError('Invalid module entry: ' + name)
         validate_maven_args(module['mavenArgs'])
         if module['status'] != 'pending':
@@ -166,8 +173,16 @@ def pipeline_run(pipeline, repository, revision, params, workspaces, target, run
             'spec': spec}
 
 
-def maven_build_test(repository, revision, module, services, maven_args, runtime_class=None):
-    return pipeline_run('ai-sdlc-maven-build-test', repository, revision,
+def browser_pipeline(pipeline, browser):
+    """The reviewed pipeline for a module: its -browser variant runs the maven
+    step in the pinned Playwright Java image (tekton_ci_install.BROWSER_IMAGE)."""
+    if browser is not True and browser is not False:
+        raise ValueError('browser must be true or false')
+    return pipeline + '-browser' if browser else pipeline
+
+
+def maven_build_test(repository, revision, module, services, maven_args, runtime_class=None, browser=False):
+    return pipeline_run(browser_pipeline('ai-sdlc-maven-build-test', browser), repository, revision,
                         [{'name': 'module', 'value': validate_path(module)},
                          {'name': 'services', 'value': validate_services(services)},
                          {'name': 'maven-args', 'value': validate_maven_args(maven_args)}],
@@ -199,10 +214,10 @@ def maven_image(repository, revision, module, base_image, registry_address, runt
                         module, runtime_class)
 
 
-def maven_dependencies(repository, revision, module, services, maven_args, mirror_url=''):
+def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False):
     if mirror_url and not MIRROR.fullmatch(mirror_url):
         raise ValueError('Invalid Maven mirror URL')
-    return pipeline_run('ai-sdlc-maven-dependencies', repository, revision,
+    return pipeline_run(browser_pipeline('ai-sdlc-maven-dependencies', browser), repository, revision,
                         [{'name': 'module', 'value': validate_path(module)},
                          {'name': 'services', 'value': validate_services(services)},
                          {'name': 'maven-args', 'value': validate_maven_args(maven_args)},
@@ -403,14 +418,15 @@ def render_from_args(args, project):
     entry = module_entry(project, args.module, args.allow_unverified) if project else None
     services = args.services.split(',') if args.services else (entry['services'] if entry else ['none'])
     maven_args = args.maven_arg if args.maven_arg is not None else (entry['mavenArgs'] if entry else [])
+    browser = bool(entry and entry.get('browser', False))
     if args.pipeline == 'maven-build-test':
-        return maven_build_test(repository, args.revision, args.module, services, maven_args, runtime_class)
+        return maven_build_test(repository, args.revision, args.module, services, maven_args, runtime_class, browser)
     if args.pipeline == 'maven-image':
         if args.services or args.maven_arg is not None:
             raise ValueError('maven-image packages with fixed arguments and no services')
         return maven_image(repository, args.revision, args.module, args.base_image or '', args.registry_address or '',
                            runtime_class)
-    return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url)
+    return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser)
 
 
 def main(argv=None):

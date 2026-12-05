@@ -135,20 +135,22 @@
           "postgres"
         ],
         "mavenArgs": [
-          "-Dtest=!UIResourceTests,!*IT",
+          "-Dtest=!*IT",
           "-Dsurefire.failIfNoSpecifiedTests=false",
           "-DskipITs=true"
-        ]
+        ],
+        "browser": true
       },
       "rest-heroes": {
         "services": [
           "postgres"
         ],
         "mavenArgs": [
-          "-Dtest=!UIResourceTests,!*IT",
+          "-Dtest=!*IT",
           "-Dsurefire.failIfNoSpecifiedTests=false",
           "-DskipITs=true"
-        ]
+        ],
+        "browser": true
       }
     },
     "tools": [

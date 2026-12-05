@@ -41,7 +41,8 @@ Everything lives in `runtime/k8s/deploy/tekton-ci/`:
 - `configuration.json`: reviewed overrides of upstream ConfigMaps. Only keys
   that already exist upstream can be set.
 - `ci/`: the CI namespace, ServiceAccount, Maven cache claim, NetworkPolicies,
-  the four catalog Tasks and three Pipelines.
+  admission policies, the catalog Tasks and Pipelines (including the `-browser`
+  variants).
 - `projects/quarkus-super-heroes.json`: the module and npm-directory catalog
   the operator run tool uses. ai-sdlc components read the same information
   from the project manifest's `tekton` section instead.
@@ -71,7 +72,7 @@ Everything lives in `runtime/k8s/deploy/tekton-ci/`:
    webhook can serve before its certificate is trusted), then applies them.
 6. Observes readiness: every required Deployment at its current generation
    with all replicas updated, ready and available; the hardened feature flags
-   in place; the Pipeline present.
+   in place; every catalog Pipeline and Task present.
 
 Re-running `local --tekton-ci` reconciles the same desired state. Omitting the
 option later uninstalls nothing: deleting Tekton's CRDs deletes every run and
@@ -103,6 +104,48 @@ also publishes `image`.
 | `ai-sdlc-npm-lock-update` | `npm-lock-update` | DNS + public HTTPS | no (`--ignore-scripts`) |
 | `ai-sdlc-dependency-audit` | `dependency-audit` | DNS + public HTTPS | no (npm audit on copies; osv-scanner parses POMs) |
 | `ai-sdlc-maven-image` | `maven-build-test` (`-DskipTests -DskipITs`), then `oci-image-append` | none, then the delivery registry only (TCP 5000, no DNS) | yes in the build (offline, sandboxed); the append task runs none |
+| `ai-sdlc-maven-build-test-browser` | `maven-build-test`, maven step in the pinned Playwright image | none | yes (offline) |
+| `ai-sdlc-maven-dependencies-browser` | `maven-dependencies`, maven step in the pinned Playwright image | DNS + public HTTPS | trusted base-branch head only |
+
+**Browser variants (`-browser`).** A module whose tests drive a browser (the
+Playwright `UIResourceTests` of quarkus-super-heroes) runs in the `-browser`
+pipelines. They use the same tasks with the same sandbox, user, read-only
+root, resources, volumes and network as their plain pipelines. The only
+difference is the maven step's image: the Tasks take a `step-image` parameter
+that defaults to the Maven image, and each `-browser` pipeline sets it to
+`mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4`
+(`v1.61.0-noble`: OpenJDK 25, Maven 3.9.12, Chromium, Firefox and WebKit in
+`/ms-playwright`). It is the image verification already uses for these tests
+([browser UI tests](project-manifest-installation.md#optional-browser-ui-tests-playwright),
+which also covers matching the Playwright version). The maven step always sets
+`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` and
+`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`: in the browser image, Playwright finds
+Chromium there; in the Maven image, a UI test fails rather than downloading a
+browser (the cache fill has public HTTPS). The `tmp` volume is 4 GiB, room
+for the Playwright driver, which unpacks into `/tmp`, and the Chromium
+profile. Playwright launches Chromium with `--no-sandbox` and
+`--disable-dev-shm-usage`, so no `/dev/shm` volume or extra privilege is
+needed.
+
+The image is pinned by the reviewed Pipelines, never by a run: no pipeline
+declares `step-image`, `ai-sdlc-ci-pipelineruns` refuses a run that passes it,
+and `ai-sdlc-ci-taskrun-step-images` admits a TaskRun's `step-image` only when
+it is one of the two reviewed digests (the Maven image and the Playwright
+image). The installer refuses desired state where a Task default, a pipeline
+value or that allowlist differs from `MAVEN_IMAGE` and `BROWSER_IMAGE` in
+`tools/tekton_ci_install.py`. To switch the browser image, for example to a
+smaller factory-built Chromium image, change `BROWSER_IMAGE`, both `-browser`
+pipelines and the allowlist together, then reinstall the CI. The image is
+about 1.5 GB compressed; pre-pull it on the CI worker so the first run does
+not wait for the pull.
+
+A module opts in with `"browser": true`: in the operator catalog
+(`projects/*.json`, read by `tools/tekton_ci_run.py`) and in the project
+manifest's `tekton.modules.<module>` (read by the runtime and the generator's
+`build_test` tool). Its `mavenArgs` then select the UI tests too. The cache
+fill of an opted-in module runs `ai-sdlc-maven-dependencies-browser`, in the
+same image, so the cache holds the plugins of the Maven that later runs
+offline, and its UI tests run with the image's browser.
 
 **`ai-sdlc-maven-image`** builds the runtime image of one Quarkus module for
 the production delivery demo ([production-delivery.md](production-delivery.md)).
@@ -433,7 +476,7 @@ code, so the build and test phases are equally untrusted; they run only in
   (labels propagate to pods, where the network policy reads them), and binds
   only a fresh `source` claim (no data source or pre-bound volume) and a
   repository cache, read-only except for `maven-dependencies`. Only cluster
-  administrators may create `maven-dependencies` runs, which write a cache,
+  administrators may create `maven-dependencies` runs (plain or `-browser`), which write a cache,
   and `maven-image` runs, which push to the delivery registry; `maven-image`,
   like `maven-build-test`, must run `build-test` under the sandbox runtime
   class and the candidate quota.
@@ -447,10 +490,13 @@ code, so the build and test phases are equally untrusted; they run only in
   `computeResources`; the source claim only `accessModes` and `resources`. Env,
   volumes, DNS settings or host aliases in a pod template would otherwise let a
   run fake the address the egress gate probes or load a candidate file into a
-  fetch task with `NODE_OPTIONS`. A second policy keeps a PipelineRun's egress label from
+  fetch task with `NODE_OPTIONS`. A run may not pass `step-image`. A second policy keeps a PipelineRun's egress label from
   changing on update (labels propagate to pods created later); cancellation
-  stays allowed. **RBAC must never grant create, update or patch on TaskRuns,
-  CustomRuns or Pods in `ai-sdlc-ci`**: the policies cover PipelineRuns, the
+  stays allowed. A third, `ai-sdlc-ci-taskrun-step-images`, admits a TaskRun
+  only when its `step-image` parameter, if any, is one of the two reviewed
+  digests (see [browser variants](#the-catalog)). **RBAC must never grant create, update or patch on TaskRuns,
+  CustomRuns or Pods in `ai-sdlc-ci`**: the policies cover PipelineRuns (and,
+  for the step image, TaskRuns), the
   Tekton controller creates TaskRuns and Pods itself, and a label patched onto
   a pod changes its egress at once.
 - **Restricted pods.** The namespace enforces restricted Pod Security. Every
@@ -458,7 +504,9 @@ code, so the build and test phases are equally untrusted; they run only in
   escalation, uses RuntimeDefault seccomp, a read-only root filesystem,
   size-limited `emptyDir` volumes and CPU/memory limits. No hostPath.
 - **Pinned images.** Every Task image and every Tekton image is pinned by
-  digest; the installer refuses unpinned images.
+  digest; the installer refuses unpinned images. The one parameterized image,
+  the maven step's `step-image`, defaults to the pinned Maven image and is set
+  only by the `-browser` pipelines, to the pinned Playwright image.
 - **Network.** `ai-sdlc-ci-default-deny` denies all ingress and egress in the
   namespace. Pods of the fetch tasks (`source-checkout`, `maven-dependencies`,
   `npm-lock-update`, selected by the `ai-sdlc.io/ci-egress: fetch` label that
@@ -544,27 +592,51 @@ Logs: `kubectl -n ai-sdlc-ci logs <pipelinerun>-build-test-pod -c step-maven`.
 
 | Module | Status | Services | Notes |
 | --- | --- | --- | --- |
-| rest-villains | supported | postgres | Playwright UI tests excluded (no browser). |
-| rest-heroes | supported | postgres | Reactive client on the same sidecar (5432); passed 85/85 on 2026-11-30 under gVisor. |
+| rest-villains | supported | postgres | `browser`: UI tests included in the `-browser` pipelines (first cluster run pending). |
+| rest-heroes | supported | postgres | `browser`; reactive client on the same sidecar (5432); passed 85/85 without UI tests on 2026-11-30 under gVisor. |
 | rest-narration | unverified | none | In-process WireMock Dev Services may be disabled by the Dev Services switch. |
 | event-statistics | pending | kafka | Needs a Kafka sidecar. |
 | rest-fights | pending | mongodb, kafka | Needs MongoDB and Kafka sidecars. |
 | grpc-locations | pending | mariadb | Needs a MariaDB sidecar. |
 | ui-super-heroes | pending | none | Quinoa downloads Node.js/npm; tests need a browser. |
 
-The exclusions use `-Dtest=!UIResourceTests,!*IT` and
-`-Dit.test=*IT,!UIResourceIT`. `-Dtest`/`-Dit.test` replace the plugins'
-include patterns, so each expression keeps its own class pattern: an
-exclusion-only `-Dtest` made Surefire run the `*IT` integration tests in the
-unit phase, where they fail.
+Both supported modules set `"browser": true` and use `-Dtest=!*IT`, so
+Surefire runs every unit test including `UIResourceTests`, and Failsafe its
+default `*IT` set including `UIResourceIT`. `-Dtest` keeps excluding `*IT`:
+an exclusion-only `-Dtest` without it made Surefire run the integration tests
+in the unit phase, where they fail. Without a browser (the plain pipelines)
+the modules used `-Dtest=!UIResourceTests,!*IT` and
+`-Dit.test=*IT,!UIResourceIT`. The fork serves jQuery from the application,
+so the UI pages need no network (an upstream page that loads it from a CDN
+fails `tableFilters` offline).
 
-The `maven-build-test` step runs in a fixed Maven image without a browser, so
-Tekton runs keep excluding the Playwright UI tests even when the project's
-verification includes them with a browser toolchain image (see
-[browser UI tests](project-manifest-installation.md#optional-browser-ui-tests-playwright)).
-The generator's `build_test` tool then does not report UI failures; the
-verification failure feedback does. Running them here needs a reviewed
-browser variant of the task's Maven step.
+### Enable browser UI tests
+
+The UI tests run in `build_test` only after the operator enables them:
+
+1. Reinstall the Tekton CI from a checkout with the `-browser` pipelines
+   (`./install.sh local ... --tekton-ci`, or the evaluation kit's install).
+   The installer reconciles the new Pipelines, the `step-image` parameter of
+   both Maven Tasks and the new admission policy. Tekton itself is not
+   reinstalled, and existing runs, caches and claims are kept. Until then
+   `./install.sh status --tekton-ci` reports the CI as not ready, because two
+   catalog pipelines are missing, and `-browser` runs are refused.
+2. Optionally pre-pull the Playwright image on the CI worker node.
+3. Fill the cache for each opted-in module from the base-branch head. With the
+   catalog's `"browser": true`, `tekton_ci_run.py maven-dependencies` runs
+   `ai-sdlc-maven-dependencies-browser`.
+4. For the generator, set `"browser": true` and UI-including `mavenArgs` in
+   the project manifest's `tekton.modules` (as in
+   [`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json)),
+   and reinstall the project manifest the usual way
+   ([project manifest installation](project-manifest-installation.md)). The
+   runtime then runs `build_test` for those modules in
+   `ai-sdlc-maven-build-test-browser`. The tool name and its input are
+   unchanged; its result adds `"browser": true` next to `goal`, `services`
+   and `mavenArgs`.
+
+A module without the key keeps the plain pipelines, so an existing manifest or
+catalog behaves as before.
 
 Measured on 2026-11-27 (disposable kind cluster, podman), commit
 `ae00455c01a7a50d89ae8f1db99483abd27abe25`:

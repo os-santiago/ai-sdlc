@@ -139,10 +139,14 @@ type ToolResult struct {
 	// from the reviewed manifest's tekton module: the Maven goal the catalog
 	// task runs, its test service sidecars and its Maven arguments (the test
 	// selection). They can differ from the manifest's verification, which
-	// is authoritative (VerificationNote).
+	// is authoritative (VerificationNote). Browser is set when the module
+	// opted into browser UI tests (project.TektonModule.Browser): the run
+	// used the -browser pipeline, with Chromium, so MavenArgs may select UI
+	// tests.
 	Goal      string          `json:"goal,omitempty"`
 	Services  []string        `json:"services,omitempty"`
 	MavenArgs []string        `json:"mavenArgs,omitempty"`
+	Browser   bool            `json:"browser,omitempty"`
 	Passed    bool            `json:"passed"`
 	Summary   json.RawMessage `json:"summary"`
 }
@@ -289,7 +293,7 @@ func InvokeRebasedTool(ctx context.Context, cluster Cluster, journal ToolJournal
 	result := ToolResult{Tool: call.Tool, Target: call.Target, PipelineRun: outcome.Name, Revision: revision, Tree: outcome.Tree,
 		Passed: passed, Summary: json.RawMessage(outcome.Summary)}
 	if request.Pipeline == project.TektonMavenBuildTest {
-		result.Goal, result.Services, result.MavenArgs = MavenGoal, request.Services, request.MavenArgs
+		result.Goal, result.Services, result.MavenArgs, result.Browser = MavenGoal, request.Services, request.MavenArgs, request.Browser
 	}
 	return result, nil
 }
