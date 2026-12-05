@@ -29,6 +29,10 @@ echo "image size: $size bytes (budget $budget)"
   java -version 2>&1 | grep -q "version \"25\."
   mvn -v | grep -q "^Apache Maven 3\.9\.12 "
   [ -x /usr/local/bin/mvn ]
+  # The verification runner passes no image variables (no JAVA_HOME): only its
+  # fixed PATH (repositorytests.searchPath), HOME, TMPDIR, LC_ALL, TZ and CI.
+  env -i PATH=/usr/local/go/bin:/usr/local/cargo/bin:/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin \
+    HOME=/tmp TMPDIR=/tmp LC_ALL=C.UTF-8 TZ=UTC CI=1 mvn -v | grep -q "^Java version: 25\."
   grep -qx "playwright=1.61.0" /ms-playwright/.toolchain-info
   # Chromium, its headless shell and FFmpeg only: no Firefox or WebKit.
   for entry in /ms-playwright/*; do

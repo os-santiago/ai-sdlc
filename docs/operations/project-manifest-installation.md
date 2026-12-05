@@ -262,15 +262,17 @@ The recommended `verification.image` for Java projects with Playwright tests
 is the factory's `playwright-java` toolchain image. The `containers` workflow
 builds it from
 [`runtime/k8s/components/playwright-java/Containerfile`](../../runtime/k8s/components/playwright-java/Containerfile)
-and publishes, signs and attests it from `main` only, like the component
-images. It runs no ai-sdlc code.
+and publishes it like the component images. Only a push to `main` signs it
+and attests its SBOM, and only that signed `main` publication is accepted by
+`tools/install_images.py`. A `build/**` push also publishes it, unsigned. It
+runs no ai-sdlc code.
 
 | | Contents |
 |---|---|
 | Base | Eclipse Temurin 25 JDK on Ubuntu 24.04, pinned by index digest |
 | Maven | 3.9.12 in `/opt/maven` and `/usr/local/bin/mvn`, SHA-256 pinned (Apache's SHA-512 checked when pinned) |
 | Browsers | Playwright 1.61.0 driver's `install --with-deps chromium`: Chrome for Testing and Chrome Headless Shell (revision 1228, Chromium 149) plus FFmpeg, in `/ms-playwright`. No Firefox or WebKit |
-| Environment | `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`, `HOME=/tmp` |
+| Environment | `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`, `HOME=/tmp`. The runner does not pass image variables, but its default `PATH` contains `/opt/java/openjdk/bin` and `/usr/local/bin`, so `mvn` finds Java without `JAVA_HOME`. The smoke test checks this with the runner's exact environment |
 | User | uid/gid 1000 (`ubuntu`); the browsers and Maven are root-owned and read-only, and `/tmp` is the scratch path |
 | Size | About 1.45 GB uncompressed and 0.6 GB compressed (linux/amd64), against about 1.5 GB compressed for the upstream image. The smoke test fails above 1.7 GB as the engine reports it (podman: unpacked; docker with the containerd store, as in CI: compressed) |
 
@@ -290,8 +292,12 @@ uid 1000 with `--network=none`, a read-only root and only `/tmp` writable, it
 checks the size budget, the JDK, Maven and browser contents, launches Chrome
 Headless Shell directly, and launches Chromium through Playwright 1.61.0 to
 render a page and confirm the network is unreachable. A failing smoke test
-fails the job before its identity artifact is uploaded, so the image is never
-installable. To run it locally:
+fails the job before its identity artifact is uploaded. On `main` the image
+has already been pushed to the registry by then, but without an identity
+artifact the run's publication is incomplete: `tools/install_images.py`
+cannot resolve it and no signature is made. A manifest could still name that
+digest by hand, so take digests only from `toolchain-images.json`. To run it
+locally:
 
 ```bash
 cd runtime/k8s

@@ -54,6 +54,11 @@ class PlaywrightJavaImageTests(unittest.TestCase):
         self.assertIn('SIZE_BUDGET_BYTES', smoke)
         workflow = (ROOT / '.github/workflows/containers.yml').read_text()
         self.assertIn('runtime/k8s/components/playwright-java/smoke.sh', workflow)
+        # The smoke test runs mvn with the verification runner's fixed PATH.
+        runner = (ROOT / 'runtime/k8s/internal/repositorytests/runner.go').read_text()
+        search = re.search(r'^var searchPath = \[\]string\{([^}]*)\}', runner, re.MULTILINE).group(1)
+        expected = ':'.join(re.findall(r'"([^"]+)"', search))
+        self.assertIn('env -i PATH=' + expected + ' ', smoke)
 
 
 if __name__ == '__main__':
