@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -426,6 +427,71 @@ func TestRunnerContainersUseTheTerminationMessageFile(t *testing.T) {
 		}
 		if !stated[TestsContainer] || !stated[InstallRunnerContainer] || len(stated) != 2 {
 			t.Fatal(run, "termination message settings", stated)
+		}
+	}
+}
+
+// The quarkus UI-tests example runs Playwright tests in a pinned image that
+// bundles the browsers (issue #965). It needs no pod change: the browser
+// settings reach the command only through the reviewed settings, and every run
+// keeps the offline sandbox, the non-root read-only security context and the
+// scratch volume that Chromium and the Playwright driver write to (/tmp).
+func TestBrowserExampleRendersInTheOfflineSandbox(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-ui-tests.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := project.ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range RunNames() {
+		p := testPod()
+		p.Run = run
+		p.Verification = *m.Verification
+		p.DependencyCache = project.DependencyClaimName(strings.Repeat("f", 64))
+		w, err := CompilePod(p)
+		if err != nil {
+			t.Fatal(run, err)
+		}
+		var settings project.Verification
+		if err := json.Unmarshal([]byte(w.ConfigMap["data"].(map[string]any)["verification.json"].(string)), &settings); err != nil ||
+			settings.Env["PLAYWRIGHT_BROWSERS_PATH"] != "/ms-playwright" || settings.Env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] != "1" {
+			t.Fatal(run, "the browser settings must reach the runner", settings.Env, err)
+		}
+		spec := w.Pod["spec"].(map[string]any)
+		if spec["runtimeClassName"] != "ai-sdlc-offline" || spec["hostNetwork"] != false || spec["enableServiceLinks"] != false ||
+			spec["automountServiceAccountToken"] != false {
+			t.Fatal(run, "the browser example must keep the offline sandbox", spec)
+		}
+		var tests map[string]any
+		for _, c := range spec["containers"].([]any) {
+			if c.(map[string]any)["name"] == TestsContainer {
+				tests = c.(map[string]any)
+			}
+		}
+		if tests == nil || tests["image"] != m.Verification.Image {
+			t.Fatal(run, "tests container", tests)
+		}
+		if _, env := tests["env"]; env {
+			t.Fatal(run, "the browser settings must not reach the pod spec")
+		}
+		sc := tests["securityContext"].(map[string]any)
+		if sc["runAsNonRoot"] != true || sc["runAsUser"] != float64(1000) || sc["readOnlyRootFilesystem"] != true ||
+			sc["allowPrivilegeEscalation"] != false || !reflect.DeepEqual(sc["capabilities"], map[string]any{"drop": []any{"ALL"}}) {
+			t.Fatal(run, "Chromium runs without privileges: Playwright passes --no-sandbox by default", sc)
+		}
+		scratch := false
+		for _, m := range tests["volumeMounts"].([]any) {
+			scratch = scratch || m.(map[string]any)["name"] == "scratch" && m.(map[string]any)["mountPath"] == ScratchDirectory
+		}
+		for _, v := range spec["volumes"].([]any) {
+			if v.(map[string]any)["name"] == "scratch" && !reflect.DeepEqual(v.(map[string]any)["emptyDir"], map[string]any{"sizeLimit": m.Verification.EphemeralStorage}) {
+				t.Fatal(run, "the scratch volume is sized by verification.ephemeralStorage", v)
+			}
+		}
+		if !scratch {
+			t.Fatal(run, "the tests container needs its writable /tmp for the driver and the browser profile")
 		}
 	}
 }

@@ -3,6 +3,7 @@ package project
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -207,5 +208,36 @@ func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 	without.Verification.TimeoutSeconds, without.Verification.Repeat = 600, 3
 	if err := without.Validate(); err != nil {
 		t.Fatal("a manifest without services must keep its previous validity", err)
+	}
+}
+
+// The quarkus UI-tests example is the reference for Playwright tests in
+// verification (issue #965): the browsers come from the pinned image, never a
+// download, and only the integration tests stay excluded. The Tekton catalog
+// provisions no browser, so its module switches keep excluding UIResourceTests.
+func TestQuarkusUITestsExampleParses(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-ui-tests.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := m.Verification
+	script := strings.Join(v.Command, " ")
+	if !strings.HasPrefix(v.Image, "mcr.microsoft.com/playwright/java@sha256:") ||
+		v.Env["PLAYWRIGHT_BROWSERS_PATH"] != "/ms-playwright" || v.Env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] != "1" ||
+		strings.Contains(script, "UIResourceTests") || strings.Count(script, "'-Dtest=!*IT'") != 2 ||
+		v.Network != "none" || v.Dependencies == nil || len(v.Services) != 2 || v.Result.JUnitPath == "" {
+		t.Fatalf("unexpected UI-tests example: %+v", v)
+	}
+	if m.Tekton == nil || len(m.Tekton.Modules) != 2 {
+		t.Fatal("the example must declare its Tekton modules", m.Tekton)
+	}
+	for name, module := range m.Tekton.Modules {
+		if !slices.Contains(module.MavenArgs, "-Dtest=!UIResourceTests,!*IT") {
+			t.Fatal(name, "the Tekton catalog has no browser: its runs must keep excluding UIResourceTests", module.MavenArgs)
+		}
 	}
 }

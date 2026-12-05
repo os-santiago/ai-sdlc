@@ -351,7 +351,7 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
 |---|---|
 | Fill an empty cache through the proxy only (direct egress refused) | 554 MB; `mvn test -Dmaven.test.failure.ignore=true` resolves the Surefire JUnit Platform provider. `test -Dtest=NoSuchTest` and `dependency:go-offline` do not |
 | Sealed hand-over to `ai-sdlc-verifiers` | Bound, `sealed`; a write from the test pod is refused |
-| Offline test run, read-only tail, PostgreSQL sidecar, deny-all | 75 tests, 1 error (the Playwright UI test downloads a browser), 0 bytes written to the local repository |
+| Offline test run, read-only tail, PostgreSQL sidecar, deny-all | 75 tests, 1 error (the Playwright UI test downloads a browser; see [browser UI tests](project-manifest-installation.md#optional-browser-ui-tests-playwright)), 0 bytes written to the local repository |
 | npm (ui-super-heroes webui, 1397 packages) | `npm ci --offline --ignore-scripts` from a read-only cache, then `react-scripts test`: 35/35 passed with no network |
 | npm lockfile update through the proxy | `npm update <pkg> --package-lock-only --ignore-scripts` exits 0 and writes no `node_modules` |
 
