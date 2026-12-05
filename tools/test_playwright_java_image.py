@@ -22,13 +22,19 @@ class PlaywrightJavaImageTests(unittest.TestCase):
         self.assertRegex(base, r'^docker\.io/library/eclipse-temurin@sha256:[0-9a-f]{64}$')
         froms = [line.split()[1] for line in self.instructions if line.startswith('FROM ')]
         self.assertEqual(froms, ['${BASE}', '${BASE}', 'toolchain', 'toolchain'])
-        adds = [line for line in self.instructions if line.startswith('ADD ')]
-        self.assertEqual(len(adds), 3)
-        for add in adds:
-            self.assertRegex(add, r'^ADD --checksum=sha256:[0-9a-f]{64} +https://(repo1\.maven\.org|archive\.apache\.org)/')
-        # No unpinned fetch in a RUN step.
-        runs = ' '.join(line for line in self.instructions if line.startswith('RUN '))
-        self.assertNotRegex(runs, r'\b(curl|wget)\b')
+        # Every download is checksum-verified, and only in the build-only stage.
+        stages = re.split(r'^FROM ', re.sub(r'\\\n', ' ', self.containerfile), flags=re.MULTILINE)
+        driver = next(stage for stage in stages if stage.startswith('${BASE} AS driver'))
+        fetches = re.findall(r'&& fetch (\S+) "([^"]+)" "\$(\w+)"', driver)
+        self.assertEqual([name for name, _, _ in fetches], ['driver.jar', 'driver-bundle.jar', 'maven.tar.gz'])
+        for _, _, checksum in fetches:
+            self.assertRegex(driver, r'ARG ' + checksum + r'=[0-9a-f]{64}\n')
+        self.assertIn('echo "$3  $1" | sha256sum -c -', driver)
+        self.assertIn("--proto '=https'", driver)
+        self.assertNotRegex(self.containerfile, r'(?m)^ADD ', 'remote ADD bypasses the fetch checks')
+        for stage in stages:
+            if not stage.startswith('${BASE} AS driver'):
+                self.assertNotRegex(stage, r'\b(curl|wget)\b')
 
     def test_chromium_only_with_the_verifier_contract(self):
         self.assertIn('ARG PLAYWRIGHT_VERSION=1.61.0', self.containerfile)

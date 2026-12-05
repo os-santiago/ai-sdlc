@@ -14,29 +14,40 @@
 ARG BASE=docker.io/library/eclipse-temurin@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f
 
 FROM ${BASE} AS driver
-# Pinned downloads: ADD verifies each SHA-256 before the build continues.
-# The Maven Central jars' published SHA-1 and the Apache Maven release's
-# published SHA-512 (0a1be79f...d694f70) were checked when these were pinned.
+# Build-only stage: nothing from it reaches the image except the verified
+# Maven tree and, through a bind mount, the driver that installs Chromium.
+# Every download is checked against the SHA-256 below before it is used. The
+# Maven Central jars' published SHA-1 and the Apache Maven release's published
+# SHA-512 (0a1be79f...d694f70) were checked when these were pinned. Each file
+# is tried on Maven Central and then on its Google Cloud mirror, with retries,
+# because CI runners are rate limited (HTTP 429); the checksum makes the
+# source irrelevant.
 ARG PLAYWRIGHT_VERSION=1.61.0
 ARG MAVEN_VERSION=3.9.12
-ADD --checksum=sha256:3b110c01734e64cf312684c6114b557efb2b81e6b7333c14e910887522c86d90 \
-    https://repo1.maven.org/maven2/com/microsoft/playwright/driver/${PLAYWRIGHT_VERSION}/driver-${PLAYWRIGHT_VERSION}.jar /build/driver.jar
-ADD --checksum=sha256:580bcdb873414c8f710b2ded90f3d0022c104b8a50296069b365ea45fbe27f99 \
-    https://repo1.maven.org/maven2/com/microsoft/playwright/driver-bundle/${PLAYWRIGHT_VERSION}/driver-bundle-${PLAYWRIGHT_VERSION}.jar /build/driver-bundle.jar
-ADD --checksum=sha256:fa2c9948729296c23afd18fd01a90f62cdda09a46191b54a8bc3764c2eee812e \
-    https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz /build/maven.tar.gz
+ARG DRIVER_SHA256=3b110c01734e64cf312684c6114b557efb2b81e6b7333c14e910887522c86d90
+ARG DRIVER_BUNDLE_SHA256=580bcdb873414c8f710b2ded90f3d0022c104b8a50296069b365ea45fbe27f99
+ARG MAVEN_SHA256=fa2c9948729296c23afd18fd01a90f62cdda09a46191b54a8bc3764c2eee812e
 WORKDIR /build
-# The driver jar holds the Playwright package (cli.js, browsers.json) and the
-# driver-bundle jar the Node.js runtime it runs on; the Java driver extracts
-# the same two at test time. Only the Linux x64 runtime is kept.
-RUN jar xf driver.jar driver/package \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && fetch() { \
+         for mirror in https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do \
+           if curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 10 -o "$1" "$mirror/$2" \
+              && echo "$3  $1" | sha256sum -c -; then return 0; fi; \
+           rm -f "$1"; \
+         done; \
+         echo "download failed or checksum mismatch: $2" >&2; return 1; \
+       } \
+    && fetch driver.jar "com/microsoft/playwright/driver/$PLAYWRIGHT_VERSION/driver-$PLAYWRIGHT_VERSION.jar" "$DRIVER_SHA256" \
+    && fetch driver-bundle.jar "com/microsoft/playwright/driver-bundle/$PLAYWRIGHT_VERSION/driver-bundle-$PLAYWRIGHT_VERSION.jar" "$DRIVER_BUNDLE_SHA256" \
+    && fetch maven.tar.gz "org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz" "$MAVEN_SHA256" \
+    && jar xf driver.jar driver/package \
     && jar xf driver-bundle.jar driver/linux/node driver/linux/LICENSE \
     && mv driver/package /opt/playwright-driver \
     && mv driver/linux/node driver/linux/LICENSE /opt/playwright-driver/ \
     && chmod 0755 /opt/playwright-driver/node \
     && mkdir /opt/maven \
     && tar -xzf maven.tar.gz -C /opt/maven --strip-components=1 --no-same-owner \
-    && rm -rf /build
+    && rm -rf /build/*
 
 FROM ${BASE} AS toolchain
 ARG PLAYWRIGHT_VERSION=1.61.0

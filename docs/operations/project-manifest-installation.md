@@ -268,14 +268,16 @@ images. It runs no ai-sdlc code.
 | | Contents |
 |---|---|
 | Base | Eclipse Temurin 25 JDK on Ubuntu 24.04, pinned by index digest |
-| Maven | 3.9.12 in `/opt/maven`, `/usr/local/bin/mvn`, SHA-256 pinned (Apache's SHA-512 checked when pinned) |
+| Maven | 3.9.12 in `/opt/maven` and `/usr/local/bin/mvn`, SHA-256 pinned (Apache's SHA-512 checked when pinned) |
 | Browsers | Playwright 1.61.0 driver's `install --with-deps chromium`: Chrome for Testing and Chrome Headless Shell (revision 1228, Chromium 149) plus FFmpeg, in `/ms-playwright`. No Firefox or WebKit |
 | Environment | `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`, `HOME=/tmp` |
 | User | uid/gid 1000 (`ubuntu`); the browsers and Maven are root-owned and read-only, and `/tmp` is the scratch path |
 | Size | About 1.45 GB uncompressed and 0.6 GB compressed (linux/amd64), against about 1.5 GB compressed for the upstream image. The CI smoke test fails above 1.7 GB uncompressed |
 
-The Playwright driver that installs the browsers is downloaded from Maven
-Central with pinned checksums and is not left in the image: the
+Maven and the Playwright driver jars are downloaded from Maven Central, or
+its Google Cloud mirror when Central rate-limits the runner, and each is
+checked against its pinned SHA-256. The driver that installs the browsers is
+not left in the image: the
 repository's tests bring their own driver jar through the dependency cache,
 and the browser revisions match because the versions match. A repository
 that moves off Playwright 1.61.x needs a new image built with its version
