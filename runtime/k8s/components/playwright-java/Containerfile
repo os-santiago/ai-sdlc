@@ -1,0 +1,78 @@
+# Java + Playwright Chromium toolchain for offline verification of UI tests
+# (verification.image). Not a component: it runs no ai-sdlc code. It holds
+# JDK 25, Maven and the Chromium build that the Playwright Java driver below
+# expects, so a repository's Playwright tests launch a browser with no network.
+# No Firefox or WebKit. Every download is pinned by version and checksum, and
+# the base by digest. See "The factory Playwright Java toolchain image" in
+# docs/operations/project-manifest-installation.md.
+#
+# Keep PLAYWRIGHT_VERSION equal to the com.microsoft.playwright version that
+# the verified repositories use (quarkus-playwright 2.3.10 -> 1.61.0):
+# Playwright looks up browsers by the revision that its driver pins.
+
+# Eclipse Temurin 25 JDK on Ubuntu 24.04 (noble), multi-arch index digest.
+ARG BASE=docker.io/library/eclipse-temurin@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f
+
+FROM ${BASE} AS driver
+# Pinned downloads: ADD verifies each SHA-256 before the build continues.
+# The Maven Central jars' published SHA-1 and the Apache Maven release's
+# published SHA-512 (0a1be79f...d694f70) were checked when these were pinned.
+ARG PLAYWRIGHT_VERSION=1.61.0
+ARG MAVEN_VERSION=3.9.12
+ADD --checksum=sha256:3b110c01734e64cf312684c6114b557efb2b81e6b7333c14e910887522c86d90 \
+    https://repo1.maven.org/maven2/com/microsoft/playwright/driver/${PLAYWRIGHT_VERSION}/driver-${PLAYWRIGHT_VERSION}.jar /build/driver.jar
+ADD --checksum=sha256:580bcdb873414c8f710b2ded90f3d0022c104b8a50296069b365ea45fbe27f99 \
+    https://repo1.maven.org/maven2/com/microsoft/playwright/driver-bundle/${PLAYWRIGHT_VERSION}/driver-bundle-${PLAYWRIGHT_VERSION}.jar /build/driver-bundle.jar
+ADD --checksum=sha256:fa2c9948729296c23afd18fd01a90f62cdda09a46191b54a8bc3764c2eee812e \
+    https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz /build/maven.tar.gz
+WORKDIR /build
+# The driver jar holds the Playwright package (cli.js, browsers.json) and the
+# driver-bundle jar the Node.js runtime it runs on; the Java driver extracts
+# the same two at test time. Only the Linux x64 runtime is kept.
+RUN jar xf driver.jar driver/package \
+    && jar xf driver-bundle.jar driver/linux/node driver/linux/LICENSE \
+    && mv driver/package /opt/playwright-driver \
+    && mv driver/linux/node driver/linux/LICENSE /opt/playwright-driver/ \
+    && chmod 0755 /opt/playwright-driver/node \
+    && mkdir /opt/maven \
+    && tar -xzf maven.tar.gz -C /opt/maven --strip-components=1 --no-same-owner \
+    && rm -rf /build
+
+FROM ${BASE} AS toolchain
+ARG PLAYWRIGHT_VERSION=1.61.0
+ARG MAVEN_VERSION=3.9.12
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    MAVEN_HOME=/opt/maven \
+    HOME=/tmp \
+    LANG=C.UTF-8
+COPY --from=driver /opt/maven /opt/maven
+# Chromium and Chrome Headless Shell (the default for headless launches) plus
+# FFmpeg for video recording, with their system libraries and fonts from the
+# Ubuntu archive. The driver is used only to install them and is then removed:
+# a repository's tests bring their own driver jar (from the dependency cache)
+# and the browser revisions match because the versions do.
+RUN --mount=type=bind,from=driver,source=/opt/playwright-driver,target=/opt/playwright-driver \
+    /opt/playwright-driver/node /opt/playwright-driver/cli.js install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log /tmp/* /root/.cache \
+    && [ -z "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 \( -name 'firefox*' -o -name 'webkit*' \))" ] \
+    && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \
+    && ln -s /opt/maven/bin/mvn /usr/local/bin/mvn \
+    && printf 'playwright=%s\nmaven=%s\n' "$PLAYWRIGHT_VERSION" "$MAVEN_VERSION" > "$PLAYWRIGHT_BROWSERS_PATH"/.toolchain-info \
+    && { getent passwd 1000 >/dev/null || useradd --uid 1000 --user-group --home-dir /tmp --no-create-home --shell /usr/sbin/nologin verifier; }
+# The verifier pod runs as uid 1000 with a read-only root and /tmp as scratch.
+USER 1000:1000
+WORKDIR /tmp
+LABEL org.opencontainers.image.description="JDK 25, Maven and Playwright Chromium for offline UI-test verification" \
+      io.ai-sdlc.playwright.version="${PLAYWRIGHT_VERSION}" \
+      io.ai-sdlc.maven.version="${MAVEN_VERSION}"
+
+# CI-only smoke target (containers.yml): adds the driver back to launch
+# Chromium through Playwright itself. Never published.
+FROM toolchain AS smoke
+COPY --from=driver /opt/playwright-driver /opt/playwright-driver
+COPY components/playwright-java/smoke.js /opt/smoke/smoke.js
+ENTRYPOINT ["/opt/playwright-driver/node", "/opt/smoke/smoke.js"]
+
+# The published image is the toolchain stage (the last stage builds by default).
+FROM toolchain

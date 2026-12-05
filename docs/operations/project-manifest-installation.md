@@ -207,15 +207,13 @@ The parts that differ from a Maven-only manifest are:
 }
 ```
 
-- **The image.** The upstream Playwright Java image
-  `mcr.microsoft.com/playwright/java:v1.61.0-noble`, pinned by its index
-  digest above. It has OpenJDK 25, Maven 3.9.12 (`/usr/local/bin/mvn`, on the
+- **The image.** The example pins the upstream Playwright Java image
+  `mcr.microsoft.com/playwright/java:v1.61.0-noble` by its index digest
+  above. It has OpenJDK 25, Maven 3.9.12 (`/usr/local/bin/mvn`, on the
   runner's default `PATH`), the browser system libraries, and the browsers in
-  `/ms-playwright`. Like `docker.io/library/maven`, it is a third-party
-  toolchain image that the operator pins in the manifest. The ai-sdlc
-  `containers` workflow does not build or publish it. It also ships Firefox
-  and WebKit. A smaller Chromium-only image would have to be built and
-  published, and kept in step with each Playwright release.
+  `/ms-playwright`. It is a third-party image of about 1.5 GB compressed that
+  also ships Firefox and WebKit. The recommended image is the factory's own
+  Chromium-only toolchain image (below), which is about 0.6 GB compressed.
 - **The version must match.** Playwright looks for browsers by revision. The
   image's Playwright driver version must equal the version of the
   repository's `com.microsoft.playwright` dependency (1.61.0 through
@@ -257,6 +255,70 @@ The parts that differ from a Maven-only manifest are:
   [the Tekton catalog](tekton-ci.md#module-catalog)). The generator's
   `build_test` tool therefore does not report UI failures. Verification
   does, and its failure feedback names the failing test.
+
+#### The factory Playwright Java toolchain image
+
+The recommended `verification.image` for Java projects with Playwright tests
+is the factory's `playwright-java` toolchain image. The `containers` workflow
+builds it from
+[`runtime/k8s/components/playwright-java/Containerfile`](../../runtime/k8s/components/playwright-java/Containerfile)
+and publishes, signs and attests it from `main` only, like the component
+images. It runs no ai-sdlc code.
+
+| | Contents |
+|---|---|
+| Base | Eclipse Temurin 25 JDK on Ubuntu 24.04, pinned by index digest |
+| Maven | 3.9.12 in `/opt/maven`, `/usr/local/bin/mvn`, SHA-256 pinned (Apache's SHA-512 checked when pinned) |
+| Browsers | Playwright 1.61.0 driver's `install --with-deps chromium`: Chrome for Testing and Chrome Headless Shell (revision 1228, Chromium 149) plus FFmpeg, in `/ms-playwright`. No Firefox or WebKit |
+| Environment | `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`, `HOME=/tmp` |
+| User | uid/gid 1000 (`ubuntu`); the browsers and Maven are root-owned and read-only, and `/tmp` is the scratch path |
+| Size | About 1.45 GB uncompressed and 0.6 GB compressed (linux/amd64), against about 1.5 GB compressed for the upstream image. The CI smoke test fails above 1.7 GB uncompressed |
+
+The Playwright driver that installs the browsers is downloaded from Maven
+Central with pinned checksums and is not left in the image: the
+repository's tests bring their own driver jar through the dependency cache,
+and the browser revisions match because the versions match. A repository
+that moves off Playwright 1.61.x needs a new image built with its version
+(`PLAYWRIGHT_VERSION` and the two jar checksums in the Containerfile).
+
+Every pull request and push that touches `runtime/k8s/**` builds the image
+and runs
+[`smoke.sh`](../../runtime/k8s/components/playwright-java/smoke.sh): as
+uid 1000 with `--network=none`, a read-only root and only `/tmp` writable, it
+checks the size budget, the JDK, Maven and browser contents, launches Chrome
+Headless Shell directly, and launches Chromium through Playwright 1.61.0 to
+render a page and confirm the network is unreachable. A failing smoke test
+fails the job before its identity artifact is uploaded, so the image is never
+installable. To run it locally:
+
+```bash
+cd runtime/k8s
+podman build -f components/playwright-java/Containerfile -t localhost/ai-sdlc-playwright-java:dev .
+podman build --target smoke -f components/playwright-java/Containerfile -t localhost/ai-sdlc-playwright-java:smoke .
+CONTAINER=podman components/playwright-java/smoke.sh localhost/ai-sdlc-playwright-java:dev localhost/ai-sdlc-playwright-java:smoke
+```
+
+**Switching a manifest to it.** The image digest exists only after a push to
+`main` has published it:
+
+1. Take the successful `containers` push run on `main` for the revision and
+   resolve it with the toolchain images:
+   `python3 tools/install_images.py --include-toolchain --run RUN_ID --revision FULL_COMMIT_SHA --output DIR`.
+   The resolver verifies the keyless signature (see
+   [image-lock upgrades](image-lock-upgrades.md)) and writes
+   `DIR/toolchain-images.json`.
+2. Set `verification.image` to its `images["playwright-java"]` value
+   (`quay.io/os-santiago/ai-sdlc@sha256:...`). Keep
+   `PLAYWRIGHT_BROWSERS_PATH` and `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD` in
+   `verification.env`: the runner passes no image environment.
+3. The cache key includes `verification.image`, so fill and seal a new
+   dependency cache for the changed key, then pre-pull the image on the
+   verification nodes and reinstall the manifest.
+
+Until then the example keeps the upstream digest, which behaves the same for
+Chromium tests. The same `toolchain-images.json` reference can serve any other
+consumer that needs JDK 25, Maven and Playwright Chromium, such as a browser
+variant of a Tekton Maven task.
 
 Measured on 2026-12-05 with podman and gVisor (`runsc` release-20261109.0,
 pod network namespace with loopback only). The tests container ran as uid

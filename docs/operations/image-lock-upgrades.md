@@ -30,10 +30,19 @@ With `--include-console` the resolver also requires the
 with the others, and writes `console-images.json` beside the lock for
 `./install.sh local --flow-console`. The image lock itself is unchanged.
 
+With `--include-toolchain` the resolver also requires the toolchain image
+artifacts of the same run (`toolchain-image-playwright-java`), verifies their
+signatures with the others, and writes `toolchain-images.json`
+(`ai-sdlc.toolchain-images/v1`: the revision and each image as
+`quay.io/os-santiago/ai-sdlc@sha256:...`). Toolchain images run no ai-sdlc
+code. A project manifest references one as its `verification.image`; the
+installer does not read this file, and the image lock is unchanged. See
+[the Playwright Java toolchain image](project-manifest-installation.md#the-factory-playwright-java-toolchain-image).
+
 ### Signature verification
 
 Before it writes any file, the resolver verifies the keyless signature of every
-resolved image digest (all nine, or up to thirteen with the `--include-*`
+resolved image digest (all nine, or up to sixteen with the `--include-*`
 options). On a push to `main`, the `images` job of `containers.yml` builds and
 pushes each image, records its digest, and generates a CycloneDX SBOM of that
 digest. It uploads the SBOM with its SHA-256 and size. The separate `sign` job

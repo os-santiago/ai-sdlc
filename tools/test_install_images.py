@@ -163,6 +163,68 @@ class ImageResolutionTests(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
         self.assertEqual(workflow.count("matrix.component == 'delivery-controller' && 'delivery-image'"), 2)
 
+    def test_toolchain_image_is_its_own_class_selected_only_on_request(self):
+        # Toolchain images (verification.image candidates) publish
+        # toolchain-image-*: never in a default lock or another class,
+        # selected and signature-verified only with include_toolchain.
+        responses = {'actions/runs/123': json.dumps(run()).encode()}
+        catalog = {'total_count': 0, 'artifacts': []}
+        for component in sorted(images.ARTIFACT_COMPONENTS):
+            data, metadata = archive(component)
+            catalog['artifacts'].append(metadata)
+            responses['actions/artifacts/' + str(metadata['id']) + '/zip'] = data
+        data, metadata = archive('worker', changes={'component': 'playwright-java'}, filename='playwright-java.json')
+        catalog['artifacts'].append(dict(metadata, id=202, name='toolchain-image-playwright-java'))
+        responses['actions/artifacts/202/zip'] = data
+        catalog['total_count'] = len(catalog['artifacts'])
+        responses['actions/runs/123/artifacts?per_page=100'] = json.dumps(catalog).encode()
+        class API:
+            def get(self, path):
+                return responses[path]
+        default_lock, default_evidence = images.resolve(API(), RUN, SHA, verify=False)
+        self.assertNotIn('playwright-java', default_evidence['images'])
+        self.assertEqual(set(images.select_artifacts(catalog, RUN, SHA)), images.ARTIFACT_COMPONENTS)
+        verifier = FakeVerifier()
+        lock, evidence = images.resolve(API(), RUN, SHA, include_toolchain=True,
+                                        verify=lambda ids: images.verify_publication(verifier, ids, SHA))
+        self.assertEqual(lock, default_lock)
+        self.assertEqual(evidence['images']['playwright-java']['digest'], DIGEST_B)
+        self.assertIn(('playwright-java', DIGEST_B, SHA), verifier.calls)
+        with self.assertRaises(images.ImageSignatureRejected):
+            images.resolve(API(), RUN, SHA, include_toolchain=True,
+                           verify=lambda ids: images.verify_publication(FakeVerifier({'playwright-java': images.ImageSignatureRejected}), ids, SHA))
+        missing = dict(catalog, artifacts=catalog['artifacts'][:-1], total_count=catalog['total_count'] - 1)
+        with self.assertRaises(ValueError):
+            images.select_artifacts(missing, RUN, SHA, include_toolchain=True)
+        for name in ('toolchain-image-worker', 'image-playwright-java', 'console-image-playwright-java'):
+            wrong = json.loads(json.dumps(catalog))
+            wrong['artifacts'][-1]['name'] = name
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                images.select_artifacts(wrong, RUN, SHA, include_toolchain=True, include_console=True)
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
+        self.assertEqual(workflow.count("matrix.component == 'playwright-java' && 'toolchain-image'"), 2)
+
+    def test_cli_writes_the_toolchain_pin_beside_an_unchanged_lock(self):
+        names = images.ARTIFACT_COMPONENTS | images.TOOLCHAIN_COMPONENTS
+        identities = {name: {'component': name, 'digest': 'sha256:' + ('c' if name == 'playwright-java' else 'b') * 64,
+                             'repository': images.REGISTRY, 'revision': SHA, 'platform': 'linux/amd64'}
+                      for name in names}
+        lock = {'image': {'repository': images.REGISTRY, 'tag': SHA},
+                'components': {key: {'digest': identities[name]['digest']} for key, name in images.COMPONENTS.items()},
+                'migrator': {'digest': identities['migrator']['digest']}}
+        evidence = {'revision': SHA, 'repository': images.REPOSITORY, 'images': identities}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'publication'
+            with patch.object(images, 'resolve', return_value=(lock, evidence)) as resolve, \
+                    patch.object(images, 'pinned_cosign', return_value='cosign'):
+                self.assertEqual(images.main(['--include-toolchain', '--run', str(RUN), '--revision', SHA, '--output', str(output)]), 0)
+            self.assertTrue(resolve.call_args.kwargs['include_toolchain'])
+            self.assertEqual(json.loads((output / 'toolchain-images.json').read_text()),
+                             {'version': 'ai-sdlc.toolchain-images/v1', 'revision': SHA,
+                              'images': {'playwright-java': images.REGISTRY + '@sha256:' + 'c' * 64}})
+            self.assertEqual(json.loads((output / 'images.lock.json').read_text()), lock)
+            self.assertNotIn('sha256:' + 'c' * 64, (output / 'images.lock.json').read_text())
+
     def test_rejects_unreviewed_or_failed_run_before_artifacts(self):
         cases = [{'event': 'pull_request'}, {'head_branch': 'build/unreviewed'}, {'head_sha': 'c' * 40},
                  {'conclusion': 'failure'}, {'status': 'in_progress'}, {'path': '.github/workflows/other.yml'},
@@ -604,6 +666,12 @@ class SignatureVerificationTests(unittest.TestCase):
         self.assertIn("&& 'console-image'", steps[-1])
         self.assertIn('actions/upload-artifact@', steps[-1])
         self.assertEqual(sum("&& 'console-image'" in step for step in steps), 1)
+        # The toolchain smoke test runs before the identity upload, so an
+        # image that fails it never yields an installable identity.
+        smoke = [index for index, step in enumerate(steps) if 'playwright-java/smoke.sh' in step]
+        self.assertEqual(len(smoke), 1)
+        self.assertLess(smoke[0], len(steps) - 1)
+        self.assertIn("if: matrix.component == 'playwright-java'", steps[smoke[0]])
         # The SBOM step retries once with the same pinned action; only the
         # first attempt may fail without failing the job.
         sbom = [step for step in steps if 'anchore/sbom-action@' in step]
