@@ -558,6 +558,14 @@ include patterns, so each expression keeps its own class pattern: an
 exclusion-only `-Dtest` made Surefire run the `*IT` integration tests in the
 unit phase, where they fail.
 
+The `maven-build-test` step runs in a fixed Maven image without a browser, so
+Tekton runs keep excluding the Playwright UI tests even when the project's
+verification includes them with a browser toolchain image (see
+[browser UI tests](project-manifest-installation.md#optional-browser-ui-tests-playwright)).
+The generator's `build_test` tool then does not report UI failures; the
+verification failure feedback does. Running them here needs a reviewed
+browser variant of the task's Maven step.
+
 Measured on 2026-11-27 (disposable kind cluster, podman), commit
 `ae00455c01a7a50d89ae8f1db99483abd27abe25`:
 

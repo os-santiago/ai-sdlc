@@ -14,7 +14,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 
 | Section | What to set |
 |---|---|
-| `verification.image` | The toolchain image pinned by digest. Tests run offline, so dependencies must be vendored, in the image, or in a sealed dependency cache (`verification.dependencies`) |
+| `verification.image` | The toolchain image pinned by digest. Tests run offline, so dependencies must be vendored, in the image, or in a sealed dependency cache (`verification.dependencies`). Browsers for UI tests must be in the image; see [browser UI tests](#optional-browser-ui-tests-playwright) |
 | `verification.command` | The test command as an argument list, run from the repository root |
 | `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it |
 | `verification.testGlobs` | The files that count as tests |
@@ -150,9 +150,10 @@ refused, and lowering `readySeconds` to 120 brings it to exactly 1800.
 The example is for illustration. The Maven image above has no project
 dependencies, and tests run offline, so use a toolchain image that already
 holds the dependency repository. The command excludes `UIResourceTests`,
-which needs a browser that the offline pod does not have. It also excludes
-the `*IT` integration tests: an explicit `-Dtest` overrides Surefire's
-default excludes, and those tests need the packaged application.
+which needs a browser that the Maven image does not have; see
+[browser UI tests](#optional-browser-ui-tests-playwright) to include them. It
+also excludes the `*IT` integration tests: an explicit `-Dtest` overrides
+Surefire's default excludes, and those tests need the packaged application.
 
 Measured on 2026-11-27 in a podman pod with `--network none`:
 - the sidecar used this PostgreSQL image with the example's hardening (uid
@@ -184,6 +185,92 @@ entry to a Task's `sidecars`:
 
 The same rules should hold there: non-root, all capabilities dropped,
 pinned images from the reviewed manifest only, fresh state per task run.
+
+### Optional: browser UI tests (Playwright)
+
+UI tests that drive a browser, such as the Playwright `UIResourceTests` of
+quarkus-super-heroes (`io.quarkiverse.playwright:quarkus-playwright`), can
+run in verification. No pod or runtime change is needed. The browser must be
+in the pinned `verification.image`, because the pod has no network and
+Playwright normally downloads its browsers at run time.
+
+Example: both modules of quarkus-super-heroes with their UI tests
+([`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json)).
+The parts that differ from a Maven-only manifest are:
+
+```json
+"image": "mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4",
+"command": ["sh", "-c", "mvn -B -o -C ... '-Dtest=!*IT' ... -f rest-villains/pom.xml test; ..."],
+"env": {
+  "PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright",
+  "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"
+}
+```
+
+- **The image.** The upstream Playwright Java image
+  `mcr.microsoft.com/playwright/java:v1.61.0-noble`, pinned by its index
+  digest above. It has OpenJDK 25, Maven 3.9.12 (`/usr/local/bin/mvn`, on the
+  runner's default `PATH`), the browser system libraries, and the browsers in
+  `/ms-playwright`. Like `docker.io/library/maven`, it is a third-party
+  toolchain image that the operator pins in the manifest. The ai-sdlc
+  `containers` workflow does not build or publish it. It also ships Firefox
+  and WebKit. A smaller Chromium-only image would have to be built and
+  published, and kept in step with each Playwright release.
+- **The version must match.** Playwright looks for browsers by revision. The
+  image's Playwright driver version must equal the version of the
+  repository's `com.microsoft.playwright` dependency (1.61.0 through
+  `quarkus-playwright` 2.3.10). Read it in `/ms-playwright/.docker-info`.
+  When the repository upgrades Playwright, pin the matching image tag's
+  digest. Otherwise the browser launch fails with "Executable doesn't exist",
+  on the baseline too.
+- **The environment.** The runner passes no image environment to the command
+  (only `PATH`, `HOME`, `TMPDIR`, `LC_ALL`, `TZ`, `CI` and
+  `verification.env`), so the image's own `PLAYWRIGHT_BROWSERS_PATH` is not
+  inherited. Set it in `verification.env`. `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`
+  stops the driver from trying to install browsers when a test starts.
+- **The sandbox.** No browser flags are needed. Playwright launches Chromium
+  with `--no-sandbox` unless a test asks for the Chromium sandbox, and with
+  `--disable-dev-shm-usage`, so the browser runs as the pod's uid 1000 with
+  every capability dropped, no privilege escalation, a read-only root and
+  no `/dev/shm` volume. The Playwright Java driver unpacks into `/tmp` (the
+  scratch volume, bounded by `verification.ephemeralStorage`), and the
+  browser profile goes there too. Recorded videos go under the module's
+  `target/`, in the workspace volume.
+- **Self-contained pages.** The browser has no network either. A page that
+  loads a script or stylesheet from the internet (a CDN) behaves differently
+  offline. In quarkus-super-heroes, both `UIResource/index.html` templates
+  load jQuery from `code.jquery.com`, so `tableFilters` fails offline on the
+  unchanged base code. Every candidate run would then fail
+  (`candidate-failed`). Serve such assets from the application first, for
+  example from `src/main/resources/META-INF/resources/js/`, before you
+  include the UI tests.
+- **Pulls.** The image is about 1.5 GB compressed. Pre-pull it on the nodes
+  that run verification so it fits the 300-second pull budget.
+- **The dependency cache.** The cache key includes `verification.image`, so
+  changing the image needs a new sealed `deps-<key>` claim. Fill and seal it
+  as for any new key (see [the dependency cache](dependency-cache.md)). The
+  Maven dependencies are the same, because the Playwright driver jar
+  (`com.microsoft.playwright:driver-bundle`) is already a test dependency.
+- **Tekton runs do not include them yet.** The catalog's `maven-build-test`
+  task runs in a fixed Maven image without a browser, so the example's
+  `tekton.modules` keep excluding `UIResourceTests` (see
+  [the Tekton catalog](tekton-ci.md#module-catalog)). The generator's
+  `build_test` tool therefore does not report UI failures. Verification
+  does, and its failure feedback names the failing test.
+
+Measured on 2026-12-05 with podman and gVisor (`runsc` release-20261109.0,
+pod network namespace with loopback only). The tests container ran as uid
+1000 with a read-only root, every capability dropped, a clean environment as
+above, 2 CPUs, a 3 GiB memory limit, and a copy of a filled Maven cache
+mounted read-only at `/deps`. The two PostgreSQL sidecars ran with the
+example's hardening.
+- quarkus-super-heroes `main` (`7d78587`) with jQuery served locally in both
+  modules: the example command exited 0 in 146 seconds. `rest-villains`
+  passed 85 tests and `rest-heroes` 72, with 0 failures, and the merged JUnit
+  report held 157 cases. `UIResourceTests` took 13 and 6 seconds.
+- Unchanged `main`, with jQuery loaded from the CDN: `rest-heroes`
+  `UIResourceTests.tableFilters` failed (expected 1 row, found 100), and the
+  other 71 tests passed.
 
 ### Optional: a toolchain for the generator
 
