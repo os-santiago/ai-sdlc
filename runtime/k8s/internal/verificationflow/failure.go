@@ -17,18 +17,25 @@ import (
 )
 
 // FailureRecordVersion names the recorded verification failure record
-// whose summary carries no compiler message, and FailureRecordMessagesVersion
-// the record whose summary carries at least one. A verifier writes v1
-// whenever it can, so a record without messages stays readable by an
-// orchestrator that predates messages; a v1 record with a message is
-// refused, so a reader never takes prose from a record that claims none.
+// whose summary carries no message, FailureRecordMessagesVersion the record
+// whose summary carries at least one compiler message and no test failure
+// message, and FailureRecordTestMessagesVersion the record whose summary
+// carries at least one test failure message (issue 1019). A verifier writes
+// the lowest version that holds the summary, so a record stays readable by
+// an orchestrator that predates what it does not carry; a record with a
+// message its version does not admit is refused, so a reader never takes
+// prose from a record that claims none.
 const (
-	FailureRecordVersion         = "ai-sdlc.verification-failure/v1"
-	FailureRecordMessagesVersion = "ai-sdlc.verification-failure/v2"
+	FailureRecordVersion             = "ai-sdlc.verification-failure/v1"
+	FailureRecordMessagesVersion     = "ai-sdlc.verification-failure/v2"
+	FailureRecordTestMessagesVersion = "ai-sdlc.verification-failure/v3"
 )
 
 // failureRecordVersion is the version a record of summary s is written with.
 func failureRecordVersion(s repositorytests.FailureSummary) string {
+	if failuresummary.HasTestMessages(s) {
+		return FailureRecordTestMessagesVersion
+	}
 	if failuresummary.HasMessages(s) {
 		return FailureRecordMessagesVersion
 	}
@@ -41,10 +48,10 @@ func failureRecordVersion(s repositorytests.FailureSummary) string {
 // It binds the summary to the signed verification command (its ID and
 // payload digest), the candidate tree the runs used and the digest of the
 // candidate result lines the summary was read from. The summary holds test
-// names, compiler error locations and their bounded compiler messages only:
-// untrusted repository data, bounded and charset-restricted, never test
-// failure messages or output. It is never
-// logged and never evidence.
+// names with their bounded failure messages, and compiler error locations
+// with their bounded compiler messages only: untrusted repository data,
+// bounded and charset-restricted, never other output. It is never logged and
+// never evidence.
 type FailureRecord struct {
 	Version               string                         `json:"version"`
 	VerificationID        string                         `json:"verificationId"`

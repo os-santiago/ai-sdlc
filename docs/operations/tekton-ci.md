@@ -227,11 +227,42 @@ pod. A separate step publishes the bounded `summary`:
 reports, `compilerErrors` up to 5 `[ERROR] File.java:[line,col]` lines with the
 workspace prefix removed, and `missingDependencies` reports Maven's offline
 "has not been downloaded" error. Each entry is printable ASCII cut to 100
-characters before escaping. Tekton stores results JSON-escaped in each step's
+characters before escaping.
+
+`failureMessages` ([#1019](https://github.com/os-santiago/ai-sdlc/issues/1019))
+explains failing tests, so a generator sees *why* a test failed, for example
+RestAssured's expected and actual values. It is present only when it has an
+entry:
+
+```json
+"failureMessages":[{"test":"io.v.VillainTest.shouldGetStrongest","type":"java.lang.AssertionError",
+ "message":"1 expectation failed.\nJSON path name doesn't match.\nExpected: is \"Darth Vader\"\nActual: Palpatine\nat io.v.VillainTest.shouldGetStrongest(VillainTest.java:26)"}]
+```
+
+Each entry comes from the first `<failure>` or `<error>` element of a failing
+case, in `failingTests` order: `test` as in `failingTests`, `type` the
+exception type (empty when the report has none), and `message` the element's
+`message` attribute or, without one, the first lines of its body that are not
+stack frames, followed by the test's own first stack frame (its file and
+line). Terminal escapes and bytes outside printable ASCII are removed,
+backslash and backtick become `?`, spaces are collapsed, empty lines dropped,
+and at most 6 lines (joined by `\n`) and 600 bytes are kept; `type` is cut to
+100 characters. `test` is written exactly as in `failingTests`, and only a name
+`failingTests` keeps gets a message. A body is read for at most 400 lines.
+`truncated` is also set when a kept message lost text: dropped lines, a byte
+cut, or a removed or replaced character. The messages
+are untrusted repository output written by code under test: the generator
+receives them inside the tool result's untrusted framing, as data, never
+instructions. `ParseMavenSummary` refuses more than 10 entries or an entry
+outside these bounds.
+
+Tekton stores results JSON-escaped in each step's
 termination message, and the kubelet gives each container min(4,096, 12,288 /
 containers) bytes: 1,755 for the seven containers of a Maven task pod, 3,072
-for `npm-lock-update`. Summaries are trimmed (fewer list entries, then none,
-with `truncated: true`) until their escaped size fits that budget. A live
+for `npm-lock-update`. Summaries are trimmed (fewer failure messages and
+shorter ones first, then fewer list entries, then none, with
+`truncated: true`) until their escaped size fits that budget, so a summary
+usually carries two to five messages. A live
 `dependency-audit` summary of 2,754 bytes was cut to 1,755 and its pipeline
 failed with `CouldntGetPipelineResult` before this rule.
 
@@ -239,7 +270,7 @@ failed with `CouldntGetPipelineResult` before this rule.
 pipeline results from a failed task, so the Maven step uses `onError: continue`
 and the summary step succeeds whenever it wrote a summary. A failing build
 therefore ends in a *succeeded* PipelineRun whose summary carries the failing
-tests and compiler errors. A run passes only when the PipelineRun succeeded,
+tests, their failure messages and compiler errors. A run passes only when the PipelineRun succeeded,
 its `commit` equals the requested revision and the exit code is 0; the run tool
 (`passed`) and the adapter apply that rule. `maven-args` is an array passed as separate argv entries, never
 through a shell; parameters reach scripts only through the environment, and
