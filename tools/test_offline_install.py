@@ -179,6 +179,152 @@ runtime_type = "io.containerd.runc.v2"
         self.assertLessEqual(spec['activeDeadlineSeconds'], 300)
 
 
+class OfflineProbeRetryTests(unittest.TestCase):
+    """A launch failure is retried; a denial never is (#995)."""
+
+    def kubectl(self, failures=(), network=None):
+        """A fake kubectl that runs one whole probe; failures maps a step to
+        the CompletedProcess or exception its next occurrences return."""
+        failures = {step: list(results) for step, results in failures}
+        calls = []
+        local = json.dumps({name: True for name in probe.LOCAL_KEYS})
+
+        def outcome(step, args, stdout=''):
+            calls.append(step)
+            if failures.get(step):
+                result = failures[step].pop(0)
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return subprocess.CompletedProcess(args, 0, stdout, '')
+
+        def run(args, **kwargs):
+            args = args[1:]
+            body = json.loads(kwargs['input']) if kwargs.get('input') else {}
+            if args[:1] == ['create'] and body.get('kind') == 'Namespace':
+                return outcome('namespace', args, json.dumps({'metadata': {'uid': 'ns-uid'}}))
+            if args[:1] == ['create'] and body.get('kind') == 'RuntimeClass':
+                return outcome('runtimeclass', args, json.dumps({'metadata': {'uid': 'rc-uid'}}))
+            if args[:1] == ['create']:
+                return outcome('pod', args)
+            if 'wait' in args and '--for=condition=Ready' in args:
+                return outcome('wait', args)
+            if args[2:4] == ['get', 'pods']:
+                return outcome('pods', args, json.dumps({'items': []}))
+            if args[2:4] == ['get', 'events'] and '--field-selector' in args:
+                return outcome('events', args, json.dumps({'items': [{'message': 'no runtime for "ai-sdlc-missing-x"'}]}))
+            if args[2:4] == ['get', 'events']:
+                return outcome('ns-events', args, json.dumps({'items': []}))
+            if args[2:5] == ['get', 'pod', 'server-a']:
+                return outcome('ip', args, '10.0.0.2')
+            if args[2:5] == ['get', 'pod', 'offline']:
+                return outcome('uid', args, 'pod-uid')
+            if args[2:5] == ['get', 'pod', 'missing-handler']:
+                return outcome('missing', args, json.dumps({'metadata': {'uid': 'm'}, 'status': {'phase': 'Pending'}}))
+            if 'exec' in args and 'scc' in args:
+                return outcome('scc', args, '0.4.2\n')
+            if 'exec' in args and 'local' in args:
+                return outcome('local', args, local)
+            if 'exec' in args:
+                name = args[3]
+                expected = 'unreachable' if name == 'offline' else 'reachable'
+                value = network if network and name == 'offline' else expected
+                return outcome('exec-' + name, args, json.dumps({key: value for key in probe.NETWORK_KEYS}))
+            if args[:1] == ['delete'] or args[:2] == ['wait', '--for=delete']:
+                return outcome('cleanup', args)
+            raise AssertionError('Unexpected probe command: ' + repr(args))
+        return run, calls
+
+    def verify(self, run):
+        self.sleeps = []
+        with patch.object(probe.subprocess, 'run', side_effect=run), \
+             patch.object(probe.secrets, 'token_hex', return_value='x'), \
+             patch('sys.stderr', io.StringIO()):
+            return probe.verify(['kubectl'], 'image', runtime.HANDLER, sleep=self.sleeps.append)
+
+    @staticmethod
+    def failed(stderr, code=1):
+        return subprocess.CompletedProcess([], code, '', stderr)
+
+    def test_a_transient_launch_failure_is_retried_then_passes(self):
+        run, calls = self.kubectl([('wait', [self.failed('error: timed out waiting for the condition on pods/offline')])])
+        result = self.verify(run)
+        self.assertTrue(result['missingHandlerFailsClosed'])
+        self.assertEqual(result['probeAttempts'], 2)
+        self.assertEqual(result['retriedFailureClasses'], ['timeout'])
+        self.assertEqual(self.sleeps, [probe.BACKOFF_SECONDS])
+        self.assertEqual(calls.count('namespace'), 2, 'each attempt uses a fresh namespace')
+        self.assertGreaterEqual(calls.count('cleanup'), 5, 'the failed attempt is cleaned up too')
+
+    def test_a_persistent_launch_failure_stops_after_bounded_attempts(self):
+        exit_failure = self.failed('command terminated with exit code 2')
+        run, calls = self.kubectl([('local', [exit_failure] * 5)])
+        with self.assertRaises(probe.ProbeLaunchError) as raised:
+            self.verify(run)
+        self.assertEqual(calls.count('local'), probe.ATTEMPTS)
+        self.assertEqual(self.sleeps, [probe.BACKOFF_SECONDS, probe.BACKOFF_SECONDS * 2])
+        self.assertEqual((raised.exception.failure_class, raised.exception.exit_code), ('exit', 2))
+        self.assertEqual(str(raised.exception), 'Offline runtime probe command failed; no denial inferred '
+                                                '(class: exit 2; attempts: 3)')
+
+    def test_a_denial_is_never_retried(self):
+        run, calls = self.kubectl(network='reachable')
+        with self.assertRaisesRegex(ValueError, 'did not establish the expected outcome') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertEqual(calls.count('namespace'), 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_cleanup_failure_after_a_denial_is_not_retried(self):
+        run, calls = self.kubectl([('cleanup', [self.failed('connection refused')] * 5)], network='reachable')
+        with self.assertRaisesRegex(ValueError, 'did not establish.*cleanup also failed') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertEqual(calls.count('namespace'), 1)
+
+    def test_the_failure_class_is_reported_and_bounded(self):
+        pulling = {'items': [{'status': {'containerStatuses': [{'state': {'waiting': {'reason': 'ImagePullBackOff'}}}]}}]}
+        sandbox = {'items': [{'reason': 'FailedCreatePodSandBox', 'message': 'runsc: start failed'}]}
+        cases = [
+            ([('wait', [self.failed('error: timed out waiting')]), ('pods', [subprocess.CompletedProcess([], 0, json.dumps(pulling), '')])], 'pull'),
+            ([('wait', [self.failed('error: timed out waiting')]), ('ns-events', [subprocess.CompletedProcess([], 0, json.dumps(sandbox), '')])], 'start'),
+            ([('wait', [self.failed('error: timed out waiting')])], 'timeout'),
+            ([('exec-client', [subprocess.TimeoutExpired('kubectl', 110)])], 'timeout'),
+            ([('exec-client', [self.failed('error: unable to upgrade connection: container not found ("probe")')])], 'start'),
+            ([('local', [self.failed('command terminated with exit code 137')])], 'exit:137'),
+            ([('namespace', [self.failed('error: the server is currently unable to handle the request')])], 'exit:1'),
+        ]
+        for failures, label in cases:
+            with self.subTest(label=label):
+                run, _ = self.kubectl(failures)
+                result = self.verify(run)
+                self.assertEqual(result['retriedFailureClasses'], [label])
+        with self.assertRaises(AssertionError):
+            probe.ProbeLaunchError('x', 'unknown')
+
+    def test_command_output_is_never_copied_into_the_failure(self):
+        run, _ = self.kubectl([('namespace', [self.failed('secret-looking-output')] * 3)])
+        with self.assertRaises(probe.ProbeLaunchError) as raised:
+            self.verify(run)
+        self.assertNotIn('secret-looking-output', str(raised.exception))
+
+    def test_node_probe_retries_only_launch_failures(self):
+        attempts = []
+
+        def once(*_args):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise probe.ProbeLaunchError('Offline runtime node probe command failed', 'start')
+            return {'n': {'scheduledOn': 'n'}}
+        with patch.object(probe, 'verify_nodes_once', side_effect=once), patch('sys.stderr', io.StringIO()):
+            self.assertEqual(probe.verify_nodes(['kubectl'], 'image', runtime.HANDLER, ['n'], sleep=lambda _s: None),
+                             {'n': {'scheduledOn': 'n'}})
+        self.assertEqual(len(attempts), 2)
+        with patch.object(probe, 'verify_nodes_once', side_effect=ValueError('Offline node probe ran on an unexpected node')):
+            with self.assertRaisesRegex(ValueError, 'unexpected node'):
+                probe.verify_nodes(['kubectl'], 'image', runtime.HANDLER, ['n'], sleep=self.fail)
+
+
 class SandboxTaskLimitTests(unittest.TestCase):
     def fake(self, existing=None, reported=('307', '768'), pids_max='2048', kubelet='kind: KubeletConfiguration\n'):
         files = {'/sys/fs/cgroup/pids.max': pids_max + '\n', runtime.KUBELET_CONFIG: kubelet}
