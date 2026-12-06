@@ -1232,6 +1232,16 @@ def _exchange(url, payload, headers, seconds, read):
         if deadline.expired.is_set():  # a body cut short by the deadline
             raise RuntimeError("completion deadline exceeded") from None
         raise stop.error from None
+    except urllib.error.HTTPError as failure:
+        # Same message (and log class) as any other backend failure; the
+        # status (and Retry-After) lets the gateway retry only a transient one.
+        if deadline.expired.is_set():
+            raise RuntimeError("completion deadline exceeded") from None
+        error = RuntimeError("completion backend failed")
+        error.upstream_status = failure.code if type(failure.code) is int else 0
+        error.retry_after = retry_after(failure.headers)
+        failure.close()
+        raise error from None
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException, AttributeError):
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
@@ -1241,6 +1251,23 @@ def _exchange(url, payload, headers, seconds, read):
     if deadline.expired.is_set():
         raise RuntimeError("completion deadline exceeded")
     return result
+
+
+# The longest upstream Retry-After kept (seconds); the gateway bounds its own wait.
+RETRY_AFTER_MAX = 600
+
+
+def retry_after(headers):
+    """An upstream ``Retry-After`` in whole seconds (0-600), or ``None`` when
+    absent, repeated or not a plain number (an HTTP date is not honoured)."""
+    try:
+        values = headers.get_all("Retry-After") or [] if headers is not None else []
+    except AttributeError:
+        return None
+    if len(values) != 1:
+        return None
+    value = values[0].strip()
+    return int(value) if value.isascii() and value.isdigit() and int(value) <= RETRY_AFTER_MAX else None
 
 
 def _read_body(response, deadline):

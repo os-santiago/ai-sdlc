@@ -85,9 +85,11 @@ REPAIR_FORWARDED = 'forwarded'
 # generation, the verifier's serves independent review.
 GATEWAYS = (('generation', 'worker'), ('review', 'verifier'))
 GATEWAY_CONTAINER = 'model-gateway'
-# model-call fields set when a guard re-asked the upstream (model_adapters.py):
-# only the last response's tokens are logged.
-GUARD_RETRIES = ('degenerateRetries', 'rewriteRetries', 'copyRetries', 'deleteRetries')
+# model-call fields set when a guard re-asked the upstream (model_adapters.py),
+# or when the gateway attempted the call again after a transient upstream
+# failure (`retried`, model_gateway.py): only the last response's tokens are
+# logged.
+GUARD_RETRIES = ('degenerateRetries', 'rewriteRetries', 'copyRetries', 'deleteRetries', 'retried')
 
 
 RETRY_DELAYS = (5, 15, 45)
@@ -435,7 +437,7 @@ def aggregate_tokens(events):
         if event.get('outcome') != 'ok':
             totals['failedCalls'] += 1
         if any(type(event.get(key)) is int and event[key] > 0 for key in GUARD_RETRIES):
-            # A guard retried the completion upstream; the event counts only
+            # A guard (or a transient-failure retry) re-asked the upstream; the event counts only
             # the last response, so the earlier tokens are missing.
             totals['retriedCalls'] += 1
         prompt, completion = count(event.get('promptTokens')), count(event.get('completionTokens'))

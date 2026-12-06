@@ -29,6 +29,9 @@ hunk bodies (see [Edit-patch hunk counts](#edit-patch-hunk-counts)).
 The `openai` adapter streams from its upstream and stops a degenerate answer
 (one character or a short unit repeated) as soon as it starts, with one bounded
 retry (see [Streaming and the degenerate-output guard](#streaming-and-the-degenerate-output-guard)).
+The gateway also attempts a completion once more after a transient upstream
+failure, inside the same call (see
+[Transient upstream failures](#transient-upstream-failures)).
 
 Adding another provider means adding one `Adapter` subclass to
 `runtime/k8s/tools/model_adapters.py` (`ADAPTERS`) and the enum value to the
@@ -425,8 +428,64 @@ call's budget remain. The budget is the per-call `seconds`, already bounded by
 the broker's `X-AI-SDLC-Call-Seconds`, and one deadline covers both attempts.
 A second degenerate answer, or a first one with no budget left for a retry,
 fails the call with reason `degenerate`. The guard retries only this detected
-corruption. Every other failure, including `truncated`, is returned at once:
-retrying it is the broker's decision.
+corruption. Apart from one retry of a
+[transient upstream failure](#transient-upstream-failures), every other
+failure, including `truncated`, is returned at once: retrying it is the
+broker's decision.
+
+## Transient upstream failures
+
+A model provider sometimes fails one request and serves the next: a reset
+connection, a gateway error, a restarting server, or, in the local evaluation
+simulator, an invalid turn answered with `502` and excess concurrency refused
+at once with `429` ("local model service busy"). One such failure used to end
+the work item, although most of the call's budget remained. The gateway now
+attempts the completion once more, inside the same call, when all of these
+hold:
+
+- **The failure is transient.** It is a `backend` failure with no HTTP status
+  (connection refused or reset, a socket timeout before the deadline, a stream
+  that reports an error or ends without a finish reason), or an upstream HTTP
+  `429` (busy or rate-limited), `502`, `503`, `504` or `529` (the Anthropic
+  API's "overloaded").
+- **Enough of the budget remains.** At least 30 s
+  (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
+  after the wait. The wait is 1 s, except after a `429`: the upstream's
+  `Retry-After` when it sends whole seconds (at least 1 s; a `Retry-After`
+  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried), otherwise a random
+  2-5 s so gateways sharing one upstream do not return together. The budget is the per-call `seconds` (the broker's
+  `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
+  rarely finishes a real turn, and failing at once names the first cause
+  instead of a later `deadline`.
+- **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
+  own fixed timeout, so it is never retried.
+
+The retry runs only to the call's original deadline: the first attempt's time
+and the wait are spent, never added. It is at most one retry per call
+(`TRANSIENT_RETRIES`).
+
+Never retried: `deadline`, `truncated`, `degenerate`, `oversized`, `invalid`,
+`upstream-status`, `unavailable`, `other`, a request the gateway refuses, and
+any other upstream status, including `400`, `401`, `403`, `404` and `500`.
+These are deterministic, or a policy decision a retry would not change.
+
+The retry is the same logical call. The broker sends one request, receives one
+response and records one call: the call sequence, the `model_calls`
+allocation, the ledger and the SCC step count are unchanged. The gateway holds
+its single model slot across both attempts. A failed attempt's partial answer
+is discarded and never forwarded; each attempt keeps the adapter's own
+response bounds, and only the answer returned is counted. Guards run on each
+attempt as on any call, so the degenerate and rewrite guards may each still
+retry once within an attempt.
+
+The call's one `model-call` event records the retry with `"retried": 1` and
+the first attempt's class in `"retriedReason"` (always `backend` today); its
+`reason`, on a failure, is the retry's:
+
+```json
+{"event": "model-call", "outcome": "ok", "seconds": 78.1, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 1, "retriedReason": "backend"}
+{"event": "model-call", "outcome": "failed", "seconds": 90.3, "budgetSeconds": 250, "reason": "backend", "retried": 1, "retriedReason": "backend"}
+```
 
 ## Rewrite guard
 
@@ -696,9 +755,11 @@ absent otherwise:
 
 The [copy guard](#copy-guard) adds `"copyRetries": 1` and `"copyPassed": 1`,
 and the [destructive-edit guard](#destructive-edit-guard) adds
-`"deleteRetries": 1` and `"deletePassed": 1`, by the same rules. One call
-spends at most one guard retry, so at most one of `rewriteRetries`,
-`copyRetries` and `deleteRetries` is present.
+`"deleteRetries": 1` and `"deletePassed": 1`, by the same rules. One upstream
+attempt spends at most one guard retry, so at most one of `rewriteRetries`,
+`copyRetries` and `deleteRetries` is present, unless the call was attempted
+again after a [transient failure](#transient-upstream-failures): its event
+then merges both attempts' guard retries.
 
 When the [rewrite guard](#rewrite-guard) refused an answer and retried, the
 event carries `"rewriteRetries": 1`, also on a failure of the retry. When a
@@ -710,6 +771,11 @@ content.
 On the review gateway with a [tool allowlist](#review-tool-allowlist), every
 event also carries `"toolsWithheld": N` when the request offered tools outside
 the allowlist (absent otherwise).
+
+A call attempted once more after a transient upstream failure carries
+`"retried": 1` and `"retriedReason"`, on success and on failure (see
+[Transient upstream failures](#transient-upstream-failures)); both are absent
+otherwise.
 
 `reason` is a fixed class: `truncated` (the answer reached its token bound),
 `degenerate` (the answer degenerated into repetition twice, see

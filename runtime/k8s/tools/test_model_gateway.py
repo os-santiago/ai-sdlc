@@ -923,6 +923,303 @@ REVIEW_TOOLS = frozenset({"read_file", "list_dir", "search_text", "code_query"})
 REVIEW_REQUEST = {"model": "codex-cli", "messages": [{"role": "user", "content": "Review"}], "tools": SCC_TOOLS}
 
 
+def backend_failure(status=None):
+    error = RuntimeError("completion backend failed")
+    if status is not None:
+        error.upstream_status = status
+    return error
+
+
+class TransientRetryTests(unittest.TestCase):
+    """One retry of a transient upstream failure inside the same call (issue #1006)."""
+    call = GatewayTests.call
+
+    def setUp(self):
+        GatewayTests.setUp(self)
+        self.addCleanup(GatewayTests.tearDown, self)
+        self.server.profile = {"timeoutSeconds": 200}
+        # The gateway's clock: each attempt advances it by its scripted cost.
+        self.now = [1000.0]
+        monotonic = unittest.mock.patch.object(model_gateway.time, "monotonic", lambda: self.now[0])
+        monotonic.start()
+        self.addCleanup(monotonic.stop)
+        self.attempts = []
+        self.real = self.adapter.complete
+
+    def script(self, *steps):
+        """Each step is (cost in seconds, an exception or None for success)."""
+        steps = list(steps)
+        def complete(request, seconds=None, probe=False):
+            cost, failure = steps.pop(0)
+            self.attempts.append((self.now[0], seconds))
+            self.now[0] += cost
+            if failure is not None:
+                raise failure
+            return self.real(request, seconds, probe)
+        self.adapter.complete = complete
+
+    def post(self, seconds="250"):
+        import contextlib, io
+        out = io.StringIO()
+        request = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(REQUEST).encode(),
+                                         headers={"Authorization": "Bearer " + TOKEN, model_gateway.CALL_SECONDS_HEADER: seconds})
+        with contextlib.redirect_stdout(out):
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    status, answer = response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                status, answer = error.code, json.loads(error.read())
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        self.assertEqual(len(events), 1, "one event per call, retried or not")
+        return status, answer, events[0]
+
+    def test_a_transient_failure_then_success_returns_the_success_and_records_the_retry(self):
+        for failure in (backend_failure(), backend_failure(502), backend_failure(503), backend_failure(504), backend_failure(529)):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.script((65, failure), (10, None))
+            status, answer, event = self.post()
+            self.assertEqual(status, 200)
+            self.assertEqual(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_file")
+            self.assertEqual((event["outcome"], event["retried"], event["retriedReason"], event["budgetSeconds"]), ("ok", 1, "backend", 250))
+            self.assertNotIn("reason", event)
+            self.sleep.assert_called_once_with(model_gateway.TRANSIENT_RETRY_PAUSE_SECONDS)
+            # The retry runs on what is left of the original 250 s, after the pause
+            # (the pause is mocked, so no time passes for it here).
+            (start, first), (_, second) = self.attempts
+            self.assertEqual((first, second), (250, 250 - 65))
+
+    def busy(self, retry_after=None):
+        error = backend_failure(429)
+        error.retry_after = retry_after
+        return error
+
+    def test_a_busy_upstream_then_success_waits_and_returns_the_success(self):
+        # Without Retry-After: a random wait of 2-5 s, spent from the budget.
+        self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)
+        with unittest.mock.patch.object(model_gateway.random, "uniform", return_value=3.5) as uniform:
+            self.script((0, self.busy()), (10, None))
+            status, _, event = self.post()
+        uniform.assert_called_once_with(*model_gateway.BUSY_WAIT_SECONDS)
+        self.sleep.assert_called_once_with(3.5)
+        self.assertEqual((status, event["outcome"], event["retried"], event["retriedReason"]), (200, "ok", 1, "backend"))
+        (start, _), (retry_start, retry_seconds) = self.attempts
+        self.assertEqual((retry_start - start, retry_start + retry_seconds), (3.5, start + 250))
+        # A Retry-After in whole seconds is honoured (at least the reset pause).
+        for after, wait in ((7, 7), (0, model_gateway.TRANSIENT_RETRY_PAUSE_SECONDS), (model_gateway.BUSY_WAIT_MAX_SECONDS, model_gateway.BUSY_WAIT_MAX_SECONDS)):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.script((0, self.busy(after)), (1, None))
+            status, _, event = self.post()
+            self.sleep.assert_called_once_with(wait)
+            self.assertEqual((status, event.get("retried")), (200, 1))
+
+    def test_a_busy_upstream_twice_fails_as_before_with_one_retry(self):
+        self.script((0, self.busy()), (0, self.busy()))
+        status, _, event = self.post()
+        self.assertEqual(status, 502)
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"]), ("failed", "backend", 1, "backend"))
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_a_busy_upstream_is_not_retried_past_its_retry_after_or_the_budget(self):
+        # Asked to wait longer than a short bounded wait: fail at once as before.
+        self.script((0, self.busy(model_gateway.BUSY_WAIT_MAX_SECONDS + 1)), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts)), (502, 1))
+        self.assertNotIn("retried", event)
+        # A wait that would leave less than the minimum: not retried either.
+        self.attempts.clear()
+        self.script((250 - model_gateway.TRANSIENT_RETRY_MIN_SECONDS - 10, self.busy(11)), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts)), (502, 1))
+        self.sleep.assert_not_called()
+
+    def test_two_transient_failures_fail_as_before_with_one_retry(self):
+        self.script((65, backend_failure(502)), (20, backend_failure()))
+        status, _, event = self.post()
+        self.assertEqual(status, 502)
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"]), ("failed", "backend", 1, "backend"))
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_a_retry_failing_otherwise_reports_its_own_reason(self):
+        degenerate = adapters.DegenerateCompletion(1)
+        self.script((5, backend_failure()), (20, degenerate))
+        status, _, event = self.post()
+        self.assertEqual(status, 400)
+        self.assertEqual((event["reason"], event["retried"], event["retriedReason"], event["degenerateRetries"]), ("degenerate", 1, "backend", 1))
+
+    def test_policy_and_contract_failures_are_never_retried(self):
+        for failure, status in ((ValueError("invalid completion"), 400), (ValueError("invalid proposed tool"), 400),
+                                (ValueError("truncated completion"), 400), (adapters.DegenerateCompletion(1), 400),
+                                (ValueError("completion response exceeded bound"), 400),
+                                (RuntimeError("completion deadline exceeded"), 502), (RuntimeError("upstream status"), 502),
+                                (RuntimeError("model upstream unavailable"), 502), (RuntimeError("anything else"), 502),
+                                (backend_failure(400), 502), (backend_failure(401), 502), (backend_failure(403), 502),
+                                (backend_failure(404), 502), (backend_failure(500), 502),
+                                (backend_failure(302), 502), (backend_failure(0), 502)):
+            self.attempts.clear()
+            self.script((5, failure), (5, None))
+            got, _, event = self.post()
+            self.assertEqual((got, event["outcome"], len(self.attempts)), (status, "failed", 1), failure)
+            self.assertNotIn("retried", event)
+        self.sleep.assert_not_called()
+
+    def test_a_refused_request_is_not_retried(self):
+        def counted(request, seconds=None, probe=False):
+            self.attempts.append((self.now[0], seconds))
+            return self.real(request, seconds, probe)
+        self.adapter.complete = counted
+        bad = dict(REQUEST, tool_choice={"type": "function", "function": {"name": "write_file"}})
+        status, _ = self.call("/v1/chat/completions", bad)
+        self.assertEqual((status, len(self.attempts)), (400, 1))
+
+    def test_a_retry_never_exceeds_the_calls_deadline(self):
+        minimum = model_gateway.TRANSIENT_RETRY_MIN_SECONDS + model_gateway.TRANSIENT_RETRY_PAUSE_SECONDS
+        # Exactly the minimum (with the pause) left: retried, ending at the deadline.
+        self.script((250 - minimum, backend_failure()), (0, None))
+        sleep_advances = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)
+        self.sleep.side_effect = sleep_advances
+        status, _, event = self.post()
+        self.assertEqual((status, event.get("retried")), (200, 1))
+        (start, _), (retry_start, retry_seconds) = self.attempts
+        self.assertEqual(retry_start + retry_seconds, start + 250)
+        self.assertEqual(retry_seconds, model_gateway.TRANSIENT_RETRY_MIN_SECONDS)
+        # Less than that left: fails at once as before, without a pause.
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script((250 - minimum + 0.5, backend_failure(503)), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts), event["reason"]), (502, 1, "backend"))
+        self.assertNotIn("retried", event)
+        self.sleep.assert_not_called()
+        # A short call budget never leaves room for a retry.
+        self.attempts.clear()
+        self.script((0, backend_failure()), (0, None))
+        status, _, event = self.post("30")
+        self.assertEqual((status, len(self.attempts)), (502, 1))
+
+    def test_an_adapter_that_ignores_the_deadline_is_not_retried(self):
+        self.adapter.honors_deadline = False
+        self.script((1, backend_failure()), (1, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts)), (502, 1))
+        self.assertNotIn("retried", event)
+
+    def test_transient_classification(self):
+        self.assertTrue(model_gateway.transient(backend_failure()))
+        for status in (429, 502, 503, 504, 529):
+            self.assertTrue(model_gateway.transient(backend_failure(status)))
+        for status in (0, 302, 400, 401, 403, 404, 413, 500):
+            self.assertFalse(model_gateway.transient(backend_failure(status)))
+        for error in (RuntimeError("completion deadline exceeded"), ValueError("invalid completion"), RuntimeError("upstream status"),
+                      adapters.DegenerateCompletion(0), ValueError("truncated completion")):
+            self.assertFalse(model_gateway.transient(error))
+
+
+class UpstreamTransientRetryTests(UpstreamCase):
+    """The real adapters against an upstream that fails once: the broker sees one answer."""
+
+    def gateway(self, adapter):
+        os.environ["CODEX_WRAPPER_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "CODEX_WRAPPER_TOKEN", None)
+        server = model_gateway.GatewayServer(("127.0.0.1", 0), model_gateway.GatewayHandler, adapter)
+        server.profile = {"timeoutSeconds": 120}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        sleep = unittest.mock.patch.object(model_gateway.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        return "http://127.0.0.1:%d/v1/chat/completions" % server.server_address[1]
+
+    def post(self, url):
+        import contextlib, io
+        out = io.StringIO()
+        request = urllib.request.Request(url, data=json.dumps(REQUEST).encode(), headers={"Authorization": "Bearer " + TOKEN})
+        with contextlib.redirect_stdout(out):
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status, answer = response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                status, answer = error.code, json.loads(error.read())
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        return status, answer, events
+
+    def flaky(self, first_status, then):
+        replies = [(first_status, {"error": {"message": "x"}}, {}), then]
+        FakeUpstream.reply = lambda body: replies.pop(0) if len(replies) > 1 else replies[0]
+
+    def test_openai_upstream_502_then_answer_is_one_call_with_one_answer(self):
+        url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
+        self.flaky(502, (200, openai_reply("", READ_CALL, {"prompt_tokens": 7, "completion_tokens": 3}), {}))
+        status, answer, events = self.post(url)
+        self.assertEqual(status, 200)
+        self.assertEqual(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertEqual(len(FakeUpstream.seen), 2)
+        self.assertEqual(FakeUpstream.seen[0][2], FakeUpstream.seen[1][2])  # the same request, unchanged
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason"), e.get("promptTokens")) for e in events],
+                         [("ok", 1, "backend", 7)])
+
+    def test_anthropic_upstream_overloaded_then_answer_is_retried(self):
+        adapter = adapters.AnthropicAdapter(self.base + "/v1/messages", "claude-test", 120, "k" * 40)
+        url = self.gateway(adapter)
+        self.flaky(529, (200, {"role": "assistant", "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+                               "usage": {"input_tokens": 5, "output_tokens": 1}}, {}))
+        status, answer, events = self.post(url)
+        self.assertEqual((status, answer["choices"][0]["message"]["content"]), (200, "done"))
+        self.assertEqual(len(FakeUpstream.seen), 2)
+        self.assertEqual([(e["outcome"], e.get("retried")) for e in events], [("ok", 1)])
+
+    def test_openai_upstream_busy_then_answer_honours_retry_after(self):
+        url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
+        replies = [(429, {"error": {"message": "local model service busy"}}, {"Retry-After": "2"}),
+                   (200, openai_reply("", READ_CALL, {"prompt_tokens": 7, "completion_tokens": 3}), {})]
+        FakeUpstream.reply = lambda body: replies.pop(0)
+        status, _, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (200, 2))
+        model_gateway.time.sleep.assert_called_once_with(2)
+        self.assertEqual([(e["outcome"], e.get("retried")) for e in events], [("ok", 1)])
+        # Busy twice: the call fails as before, after one retry.
+        FakeUpstream.seen = []
+        FakeUpstream.reply = (429, {"error": {"message": "local model service busy"}}, {})
+        status, _, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (502, 2))
+        self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", 1)])
+
+    def test_retry_after_is_read_only_as_whole_seconds(self):
+        import email.message
+        for values, expected in (([], None), (["5"], 5), ([" 12 "], 12), (["600"], 600), (["601"], None), (["-1"], None),
+                                 (["1.5"], None), (["Wed, 21 Oct 2026 07:28:00 GMT"], None), (["1", "2"], None), (["\u00b2"], None)):
+            headers = email.message.Message()
+            for value in values:
+                headers["Retry-After"] = value
+            self.assertEqual(adapters.retry_after(headers), expected, values)
+        self.assertIsNone(adapters.retry_after(None))
+
+    def test_upstream_client_errors_are_not_retried(self):
+        url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
+        for status in (400, 401, 500):
+            FakeUpstream.seen = []
+            self.flaky(status, (200, openai_reply("ok"), {}))
+            got, _, events = self.post(url)
+            self.assertEqual((got, len(FakeUpstream.seen)), (502, 1), status)
+            self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", None)])
+
+    def test_the_adapter_tags_upstream_http_statuses_without_changing_the_message(self):
+        adapter = adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120)
+        for status in (502, 404):
+            FakeUpstream.reply = (status, {"error": "x"}, {})
+            with self.assertRaises(RuntimeError) as failure:
+                adapter.complete(REQUEST)
+            self.assertEqual((str(failure.exception), failure.exception.upstream_status), ("completion backend failed", status))
+        # A refused connection carries no status and is transient.
+        closed = adapters.OpenAIAdapter("http://127.0.0.1:1/v1/chat/completions", "local-model", 120)
+        with self.assertRaises(RuntimeError) as failure:
+            closed.complete(REQUEST)
+        self.assertEqual(str(failure.exception), "completion backend failed")
+        self.assertTrue(model_gateway.transient(failure.exception))
+
+
 class ToolNarrowingTests(unittest.TestCase):
     def test_allowlist_is_optional_and_strictly_parsed(self):
         self.assertIsNone(wrapper.tool_allowlist({}))

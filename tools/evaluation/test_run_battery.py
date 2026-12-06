@@ -755,7 +755,8 @@ class TokenTests(unittest.TestCase):
         events = [{'event': 'model-call', 'outcome': 'ok', 'promptTokens': 1, 'completionTokens': 1, 'estimated': False, key: 1}
                   for key in run_battery.GUARD_RETRIES]
         events.append({'event': 'model-call', 'outcome': 'ok', 'promptTokens': 1, 'completionTokens': 1, 'estimated': False, 'degenerateRetries': 0})
-        self.assertEqual(run_battery.aggregate_tokens(events)['retriedCalls'], 4)
+        self.assertEqual(run_battery.aggregate_tokens(events)['retriedCalls'], len(run_battery.GUARD_RETRIES))
+        self.assertIn('retried', run_battery.GUARD_RETRIES)  # the gateway's transient-failure retry
         pods = {'generation': {'u1': ['worker-1', 0]}}
         log = self.log(('2026-12-01T10:01:00Z', events[0]))
         _, incomplete, _ = run_battery.collect_tokens(self.runtime(pods, pods, {'worker-1': log}), pods, 's', self.UNTIL)
