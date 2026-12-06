@@ -15,7 +15,13 @@ publication waiver or deployment target.
 The writer's pre-send callback commits an intent bound to the actual serialized
 HTTP body. It checks authority again before transport and after the response.
 Tree, commit, branch and PR acknowledgements are ordered and non-replayable.
-Unknown results stop publication and quarantine subsequent work. The final proof
+An ambiguous tree or commit write is first resolved within the claim by a
+read of the expected, content-addressed object
+([lookup](publication-reconciliation.md#resolution-within-the-claim-lookup)):
+it exists, and the effect is acknowledged and publication continues; it is
+proven absent, and the identical request is retried exactly once; anything
+else keeps the effect uncertain. Unknown results stop publication and
+quarantine subsequent work. The final proof
 requires all four receipts and grants neither merge nor deployment authority.
 
 While quarantined, each poll attempts to [reconcile](publication-reconciliation.md)

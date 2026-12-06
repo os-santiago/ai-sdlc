@@ -270,8 +270,17 @@ func (db *DB) BeginPublicationEffect(ctx context.Context, c PublicationClaim, ki
 		if _, _, _, external := republishBinding(payload); external != (kind == "republish") && (kind == "republish" || kind == "branch" || kind == "pull-request") {
 			return ErrExecution
 		}
-		var total, done int
-		if tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE completed_at IS NOT NULL AND not_sent_at IS NULL) FROM publication_effects WHERE request_id=$1`, c.ID).Scan(&total, &done) != nil || total != previous || done != previous {
+		// Every live predecessor is acknowledged. A known-unsent row is only
+		// admitted for a tree or commit (migration 0061): the first attempt of
+		// a retried kind. This kind has no row yet (its first attempt), or
+		// exactly one known-unsent tree or commit row (its single retry).
+		var total, done, unsent, same, sameUnsent int
+		if tx.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE not_sent_at IS NULL),count(*) FILTER(WHERE completed_at IS NOT NULL AND not_sent_at IS NULL),
+ count(*) FILTER(WHERE not_sent_at IS NOT NULL AND kind NOT IN ('tree','commit')),count(*) FILTER(WHERE kind=$2),count(*) FILTER(WHERE kind=$2 AND not_sent_at IS NOT NULL)
+ FROM publication_effects WHERE request_id=$1`, c.ID, kind).Scan(&total, &done, &unsent, &same, &sameUnsent) != nil || total != previous || done != previous || unsent != 0 {
+			return ErrExecution
+		}
+		if same != 0 && (same != 1 || sameUnsent != 1 || !retriable(kind)) {
 			return ErrExecution
 		}
 		if _, e := tx.ExecContext(ctx, `INSERT INTO publication_effects(request_id,kind,token,request_digest) VALUES($1,$2,$3,$4)`, c.ID, kind, effect.Token, digest); e != nil {
@@ -328,6 +337,44 @@ func (db *DB) SealPublicationNotSent(ctx context.Context, effect PublicationEffe
 		return ErrExecution
 	}
 	return nil
+}
+
+// retriable reports whether an effect kind may be retried once after its
+// first attempt is known unsent: only the content-addressed Git objects.
+// Writing the identical tree or commit again creates the same object, so a
+// late first attempt and the retry can never disagree.
+func retriable(kind string) bool { return kind == "tree" || kind == "commit" }
+
+// RecordPublicationEffectAbsent records that the first attempt of an
+// ambiguous tree or commit write is not sent, from a read made under the
+// same live claim: the forge answered 404 for the expected object while the
+// publication's parent commit stayed readable (publication.Reader). It
+// authorizes exactly one retry of the identical request, which the journal
+// admits as a fresh effect (BeginPublicationEffect). It never applies to a
+// branch, pull request or republish, to an acknowledged or already resolved
+// effect, to a retry (a kind with more than one row), or after the claim
+// ended. A late first attempt can only create the same content-addressed
+// object the retry writes, so the record cannot hide a different effect.
+func (db *DB) RecordPublicationEffectAbsent(ctx context.Context, effect PublicationEffect) error {
+	if !retriable(effect.Kind) || !lifecycleUUID.MatchString(effect.Token) || !modelDigest.MatchString(effect.RequestDigest) {
+		return ErrExecution
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return db.WithTx(ctx, func(tx *sql.Tx) error {
+		if lockPublication(ctx, tx, effect.Claim) != nil {
+			return ErrExecution
+		}
+		result, e := tx.ExecContext(ctx, `UPDATE publication_effects SET not_sent_at=clock_timestamp() WHERE request_id=$1 AND kind=$2 AND token=$3 AND request_digest=$4 AND completed_at IS NULL AND not_sent_at IS NULL
+ AND (SELECT count(*) FROM publication_effects o WHERE o.request_id=$1 AND o.kind=$2)=1`, effect.Claim.ID, effect.Kind, effect.Token, effect.RequestDigest)
+		if e != nil {
+			return ErrExecution
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			return ErrExecution
+		}
+		return checkPublicationTime(ctx, tx, effect.Claim)
+	})
 }
 
 type PublicationEvidence struct {

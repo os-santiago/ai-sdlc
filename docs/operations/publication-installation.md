@@ -22,8 +22,18 @@ A successful independent review produces a signed component handoff. The relay
 has exactly the five enabled internal routes, including `verify-artifact` and
 `publish-candidate`. Unauthenticated requests cannot enqueue publication. The
 release manager reads evidence under its own identity, reconstructs the exact
-candidate and journals tree, commit, branch and PR effects. Ambiguous writes
-quarantine publication; the installer cannot resume or adopt them.
+candidate and journals tree, commit, branch and PR effects. An ambiguous tree
+or commit write (a `5xx`, a timeout or a reset after the request left) is
+resolved within its claim by reading the expected Git object, whose SHA is
+computed from the journaled request: an existing object completes the effect
+and the publication continues; a proven-absent object is recorded not sent
+and the identical request is retried once
+([resolution within the claim](publication-reconciliation.md#resolution-within-the-claim-lookup)).
+Any other ambiguous write, and every ambiguous branch or pull request write,
+quarantines publication until read-only
+[reconciliation](publication-reconciliation.md) resolves it; the installer
+cannot resume or adopt it. Upgrading in place applies migration 0061 and
+reconciles an effect that an earlier release left quarantined.
 
 The bounded pilot writes only the two reviewed locale-recipe files and enforces
 `[skip release]` to keep Homedir's public VPS release workflow out of local

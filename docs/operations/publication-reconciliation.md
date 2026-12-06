@@ -13,6 +13,98 @@ The release manager now resolves such an effect itself, by **read-only
 observation of the forge**. It never writes to the forge while reconciling,
 and it changes the journal only when the forge proves what happened.
 
+A tree or commit write is first resolved **within its own claim**, by looking
+up the expected Git object ([resolution within the claim](#resolution-within-the-claim-lookup)).
+Only what that lookup cannot prove, and every branch or pull request effect,
+reaches the quarantine and the reconciliation described below.
+
+## Resolution within the claim (lookup)
+
+Tree and commit effects create Git objects, which are addressed by their
+content. The release manager computes the expected object SHA from the exact
+request it journaled before the POST, so a read can show whether that write
+exists without trusting the lost response.
+
+**Expected SHA.**
+
+- *Tree.* The writer creates the tree with `base_tree` (the pinned source
+  tree) and the changed files. The release manager fetches the whole pinned
+  source snapshot, so it computes both the base tree and the full created
+  tree locally (`publication.GitTreeSHA`): the base tree with the request's
+  entries overlaid, which is what GitHub's create-tree with `base_tree`
+  produces. `CreateTree` already refuses any response whose SHA differs, so
+  the lookup depends on exactly the computation the write path does.
+- *Commit.* The request fixes every input of the commit object: the tree,
+  the single parent, the message with its `Signed-off-by` trailer, and the
+  plan's commit identity as author and committer. Both dates are the claim's
+  commit time (`publication_requests.commit_time`, whole seconds, database
+  time), which `ClaimPublication` journals before any effect and which the
+  request sends as an explicit UTC date. GitHub keeps supplied dates, so the
+  SHA (`commitSHA`, `+0000`) is deterministic. No date is taken from the
+  forge or from the moment of the POST.
+
+Both are tested against real `git` (`write-tree` after `update-index` of the
+base tree and the request's entries, and `commit-tree` with fixed dates).
+
+**When it runs.** Only for a tree or commit attempt whose intent was journaled
+and whose pre-send fence passed, when the writer reports an ambiguous outcome:
+a transport failure (connection reset, TLS failure or deadline after the
+request may have left), a `5xx` status, or a `201` whose body could not be
+read. A `4xx`, a `201` naming another object, or a lost fence after the
+response keeps the quarantine without any read.
+
+**How it decides.** The controller re-derives the expectation from the plan
+and requires its request digest to equal the digest journaled for the
+attempt. It checks current authority (the same fence as every write), reads
+the object with `publication.Reader` (the release manager's publication
+credential, `GET` only, the observation table below), and checks authority
+again:
+
+| Lookup | Effect | Publication |
+| --- | --- | --- |
+| the object exists with the expected SHA (for a commit also its tree, parent, message and identity) | acknowledged with that SHA, as the creation response would have been | continues: the branch and pull request use that commit |
+| `404` while the parent commit stays readable before and after it | recorded not sent (`RecordPublicationEffectAbsent`), then the identical request is sent **once** more as a fresh effect | continues if the retry succeeds or its own ambiguous outcome resolves to an existing object |
+| anything else (another object, an unreadable or rate-limited read, an error) | stays uncertain | quarantined, as before; reconciliation takes over after the settle window |
+
+A retry is never retried: if its lookup also shows absence, the retry stays
+uncertain and quarantines publication. The journal enforces the bound, not
+only the controller (see [publication journal](publication-journal.md)).
+
+Each lookup logs one bounded line, with the effect kind and a closed outcome:
+
+```text
+publication lookup: effect=commit outcome=resolved-by-lookup
+publication lookup: effect=commit outcome=retried-after-absent
+publication lookup: effect=commit outcome=mismatch
+```
+
+The other outcomes are `unavailable` and `absent-after-retry`. The line never
+holds a body, token, URL or forge message.
+
+**Why an absent object can be recorded not sent inside the claim.** GitHub may
+still apply a write after it answered `502`. For a tree or commit that is
+harmless: a late first write creates exactly the object the retry creates,
+with the same SHA, and nothing references it until the branch effect. The
+not-sent record says the object was absent when read; the retry, journaled as
+its own effect, supersedes it. Branch and pull request effects are not
+content-addressed: they keep the single attempt and the settle window.
+
+**Limits.**
+
+- Only tree and commit effects. Branch, pull request and republish effects
+  are unchanged; reading a ref or a pull request could resolve them later,
+  as a separate change.
+- One lookup per attempt and at most one retry per tree or commit, within the
+  claim (120 s) and the run's budget. A slow or failing read keeps the
+  quarantine.
+- A source snapshot whose tree GitHub would represent differently (for
+  example a symlink or submodule, which the source bundle does not carry)
+  already fails the write's own SHA check. The lookup then finds no object
+  under the computed SHA, and the retry's response names another SHA, which
+  the writer refuses (`mismatch`): the effect stays uncertain and quarantines
+  as before.
+- A release without the read-only view (no `Observer`) behaves as before.
+
 ## When it runs
 
 Each publication poll (every 5 s) that finds the quarantine:
@@ -124,10 +216,11 @@ so that table would need its own upgrade bridge.
 Elsewhere the runtime holds that an observation never manufactures a missing
 receipt. For example, deployment recovery never turns an observed image into a
 missing API acknowledgement (see [deployment recovery](deployment-recovery.md)).
-Publication reconciliation is one of **two narrow, named exceptions** to that
-rule; the other is
+Publication reconciliation is one of the **narrow, named exceptions** to that
+rule; another is
 [merge reconciliation](merge-reconciliation.md#principle-exception-an-observed-merge-receipt),
-which follows the same design.
+which follows the same design, and the third is the
+[lookup of a tree or commit within its claim](#principle-exception-a-content-addressed-lookup).
 An observed receipt is recorded only when all of the following hold:
 
 1. The effect is uncertain: begun, with neither a receipt nor a known no-send.
@@ -143,7 +236,31 @@ An observed receipt is recorded only when all of the following hold:
    the published-record reader all reject it. It therefore never leads to a
    publication proof, a merge or a deployment.
 
-Every journal other than these two keeps the rule without exception.
+Every journal other than these keeps the rule without exception.
+
+## Principle exception: a content-addressed lookup
+
+The [lookup within the claim](#resolution-within-the-claim-lookup) records a
+live receipt (not marked `observed`) for a tree or commit from a read. It is
+the third narrow, named exception, and it applies only when all of these hold:
+
+1. The effect is a tree or a commit: a Git object whose SHA is its content.
+   Its existence with the expected SHA is the same fact the creation response
+   reports; the writer accepts a response only when it names that SHA, and
+   the read checks the same fields (for a commit: tree, single parent,
+   message, author, committer and dates).
+2. The expected SHA is computed from the journaled request, and the
+   re-derived request digest equals the digest journaled before the POST.
+3. The attempt is ambiguous (transport, `5xx` or unreadable `201`) after its
+   pre-send fence passed; it is still claimed by the same live claim; and
+   current authority is re-checked before and after the read and again around
+   the acknowledgement.
+4. The read is `GET` only, with the release manager's own credential, and
+   trusts a `404` only while the parent commit stays readable.
+
+Because a Git object cannot differ from its SHA, such a receipt is as strong
+as the lost response, so it may lead to the publication proof. A branch or a
+pull request is mutable and never gets this exception.
 
 ## Safety argument
 
@@ -256,7 +373,20 @@ this change. The bounded log line names the effect kind and the reason.
 
 ## Configuration and migration
 
-There is no new setting, migration or database privilege. The reconciler uses
+The lookup within the claim uses migration
+`0061_publication_lookup_retry.sql`: it replaces the effect table's primary
+key `(request_id, kind)` by a unique index over the rows that are not known
+unsent, so a retry can be journaled next to its unsent first attempt. It is a
+relaxation (every row set the key admitted is still admitted), so a
+configuration upgrade applies it like the other relaxations
+(`store.RelaxationMigrations`). It adds no setting, column, role or privilege;
+the release manager already holds the column grants it writes. Against a
+schema without 0061 the journal refuses the retry's row: the request then
+fails with its first attempt known unsent, so nothing is quarantined, and the
+issue is re-delivered as below.
+
+Reconciliation itself needs no new setting, migration or database privilege.
+The reconciler uses
 the installed publication credential (read endpoints only) and the existing
 release-manager column grants on `publication_effects`. The receipt gains an
 optional `observed` field. It is omitted for every live write, so existing
