@@ -23,8 +23,8 @@ const (
 	// one CI tool run and the final answer.
 	RepairReserveMinCalls = 6
 	// repairReserveDivisor sets the reserve's share of a larger budget: a
-	// quarter (12 of the 48-call cap, so the first attempt gets 36 calls and
-	// 35 SCC steps; 8 of 32).
+	// quarter (16 of the 64-call cap, so the first attempt gets 48 calls and
+	// 47 SCC steps; 12 of 48, 8 of 32).
 	repairReserveDivisor = 4
 )
 

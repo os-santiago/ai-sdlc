@@ -83,8 +83,9 @@ its input bucket is 0.
   and are unknown (`-`) without a bound manifest. The paths are matched, never
   kept.
 
-A trace keeps the first 48 steps (the launcher's step clamp, the 48-call model
-cap) and counts every step up to 9999. A generation can overshoot its step
+A trace keeps the first 64 steps (the launcher's step clamp, the 64-call model
+cap of [#1003](https://github.com/os-santiago/ai-sdlc/issues/1003); 48 before)
+and counts every step up to 9999. A generation can overshoot its step
 budget by one batch of tool calls.
 
 ## Encodings
@@ -92,16 +93,17 @@ budget by one batch of tool calls.
 | Form | Grammar | Where |
 |---|---|---|
 | Helper output | `<steps>:<per-step>` | the `trace` helper's stdout |
-| Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0056), at most 200 bytes |
+| Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0056, widened by 0060), at most 264 bytes |
 | Counts | `n<steps>.r<n>.l<n>.s<n>.q<n>.e<n>t<testFiles>.b<n>.h<n>.o<n>.x<errors>` | flow event attribute `trace`, worker log line |
 
 Each step in `<per-step>` is four characters: the class, the outcome, the
 input bucket and the output bucket. For example, `rk12` is a successful
 read with small arguments and a result below 16 KiB, and `ef10` is a failed
-edit. The database checks the stored grammar:
+edit. The database checks the stored grammar (migration 0060 raised the step
+repetition from 48 to 64):
 
 ```text
-^(0|[1-9][0-9]{0,3}):(-|0|[1-9][0-9]?):([rlsqebho][kf][0-4][0-4]){0,48}$
+^(0|[1-9][0-9]{0,3}):(-|0|[1-9][0-9]?):([rlsqebho][kf][0-4][0-4]){0,64}$
 ```
 
 The column is written once, in the capture insert. It is `NULL` for a
@@ -127,8 +129,8 @@ release.
   captured candidate, for example
   `35 steps: 22 read, 6 search, 5 edit (0 test files), 0 build_test, 2 errors`.
   The line always shows read, search, edit and build_test. It shows list,
-  query, shell and other only when they are nonzero. A trace cut at 48 steps
-  adds `(first 48 traced)`. The per-flow stepper and the progress bar's
+  query, shell and other only when they are nonzero. A trace cut at 64 steps
+  adds `(first 64 traced)`. The per-flow stepper and the progress bar's
   tooltip show the line.
 
 ## Upgrade
@@ -139,3 +141,12 @@ grants the console's observer the column. The configuration upgrade fence
 admits a source without 0056 (`store.GenerationTraceMigrations`). The trace
 needs the worker and transfer images of the same release. Until the transfer
 image has the `trace` helper, candidates are captured without a trace.
+
+Migration 0060 ([#1003](https://github.com/os-santiago/ai-sdlc/issues/1003))
+widens the column's check from 48 to 64 steps together with the model call
+cap. It only relaxes the check and keeps every row, so a configuration upgrade
+applies it (`store.RelaxationMigrations`). New traces keep up to 64 steps.
+Records stored before it, and traces from a previous transfer helper during a
+rolling upgrade, keep only the first 48 steps of a longer run. Readers still
+accept exactly that cut (`steptrace.LegacyMaxSteps`), so the console and the
+worker log keep showing them, with `(first 48 traced)`.

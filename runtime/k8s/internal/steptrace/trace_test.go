@@ -70,7 +70,7 @@ func TestParseRecordsEnumeratedStepsOnly(t *testing.T) {
 
 func TestParseIsBounded(t *testing.T) {
 	var b strings.Builder
-	for i := range 60 {
+	for i := range MaxSteps + 12 {
 		fmt.Fprintf(&b, `{"type":"tool_call","iteration":%d,"name":"read_file","args_digest":{"bytes":10}}`+"\n", i)
 		fmt.Fprintf(&b, `{"type":"tool_result","iteration":%d,"name":"read_file","success":true,"result_bytes":10}`+"\n", i)
 	}
@@ -78,7 +78,7 @@ func TestParseIsBounded(t *testing.T) {
 	b.WriteString(`{"type":"tool_result","name":"read_file","success":true,"pad":"` + strings.Repeat("x", MaxLineBytes) + `"}` + "\n")
 	b.WriteString(`{"type":"tool_result","name":"list_dir","success":true}`)
 	trace, err := Parse(strings.NewReader(b.String()))
-	if err != nil || trace.Total != 61 || len(trace.Steps) != MaxSteps {
+	if err != nil || trace.Total != MaxSteps+13 || len(trace.Steps) != MaxSteps {
 		t.Fatal("bounds", trace.Total, len(trace.Steps), err)
 	}
 	encoded, _ := trace.Encode()
@@ -155,6 +155,47 @@ func TestEncodingRoundTripsAndRejectsEverythingElse(t *testing.T) {
 	if stored, err := full.Encode(); err != nil || len(stored) != MaxRecordBytes {
 		t.Fatal("largest record", len(stored), err)
 	}
+	// The step bound is the 64-call cap (#1003): a trace or record lists at
+	// most 64 steps, and one more is refused on decode.
+	if MaxSteps != 64 || MaxRecordBytes != 264 {
+		t.Fatal("step bound", MaxSteps, MaxRecordBytes)
+	}
+	steps := strings.Repeat("rk00", MaxSteps)
+	if _, err := Decode("64:" + steps); err != nil {
+		t.Fatal("64-step trace refused", err)
+	}
+	if _, err := DecodeRecord("64:0:" + steps); err != nil {
+		t.Fatal("64-step record refused", err)
+	}
+	if _, err := Decode("65:" + steps + "rk00"); err == nil {
+		t.Fatal("65-step trace accepted")
+	}
+	if _, err := DecodeRecord("65:0:" + steps + "rk00"); err == nil {
+		t.Fatal("65-step record accepted")
+	}
+	// Upgrade: a record stored (or a trace written by the previous transfer
+	// helper) before #1003 keeps only its first 48 steps of a longer run, and
+	// stays readable; writers never produce that cut again.
+	legacy := strings.Repeat("rk00", LegacyMaxSteps)
+	if back, err := DecodeRecord("60:2:" + legacy); err != nil || back.Total != 60 || len(back.Steps) != LegacyMaxSteps {
+		t.Fatal("48-step historical record refused", err)
+	} else if line := back.Counts().Summary(); !strings.HasSuffix(line, "(first 48 traced)") {
+		t.Fatal("historical summary", line)
+	} else if parsed, ok := ParseAttribute(back.Counts().Attribute()); !ok || parsed.Traced() != LegacyMaxSteps {
+		t.Fatal("historical attribute refused", back.Counts().Attribute())
+	} else if _, err := back.Encode(); err == nil {
+		t.Fatal("encoded a 48-step cut of a 60-step trace")
+	}
+	if back, err := Decode("9999:" + legacy); err != nil || len(back.Steps) != LegacyMaxSteps {
+		t.Fatal("48-step historical trace refused", err)
+	}
+	// Only the exact historical cut: a run of at most 48 steps lists them all,
+	// and no other short cut is read.
+	for _, bad := range []string{"48:0:" + strings.Repeat("rk00", 47), "60:0:" + strings.Repeat("rk00", 47), "60:0:" + strings.Repeat("rk00", 49)} {
+		if _, err := DecodeRecord(bad); err == nil {
+			t.Fatal("decoded record", len(bad))
+		}
+	}
 }
 
 // The attribute is a valid flow event value, round-trips, and its summary
@@ -185,11 +226,11 @@ func TestAttributeAndSummary(t *testing.T) {
 		t.Fatal("summary", line)
 	}
 	// The widest attribute stays within the flow event value grammar.
-	wide := Counts{Steps: MaxTotal, Class: map[byte]int{'r': 48}, Errors: 48, TestFiles: 64}
+	wide := Counts{Steps: MaxTotal, Class: map[byte]int{'r': MaxSteps}, Errors: MaxSteps, TestFiles: 64}
 	if !flowevent.IsValue(wide.Attribute()) {
 		t.Fatal("wide attribute", wide.Attribute())
 	}
-	if line := wide.Summary(); line != "9999 steps: 48 read, 0 search, 0 edit (64 test files), 0 build_test, 48 errors (first 48 traced)" {
+	if line := wide.Summary(); line != "9999 steps: 64 read, 0 search, 0 edit (64 test files), 0 build_test, 64 errors (first 64 traced)" {
 		t.Fatal("cut summary", line)
 	}
 	one := Counts{Steps: 1, Class: map[byte]int{'h': 1}, Errors: 1, TestFiles: UnknownTestFiles}

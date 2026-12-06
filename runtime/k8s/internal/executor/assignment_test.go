@@ -56,7 +56,7 @@ func TestAssignmentRejectsAmbiguityAndExpiredState(t *testing.T) {
 	}
 }
 func TestProfileRejectsUnboundedOrExecutableConfiguration(t *testing.T) {
-	mutations := []func(*Profile){func(p *Profile) { p.MaxSteps = 49 }, func(p *Profile) { p.MaxSeconds = 0 }, func(p *Profile) { p.MaxSeconds = 1801 }, func(p *Profile) { p.MaxTokens = 8193 }, func(p *Profile) { p.Model = "with whitespace" }, func(p *Profile) { p.ADevSHA256 = "unpinned" }}
+	mutations := []func(*Profile){func(p *Profile) { p.MaxSteps = 65 }, func(p *Profile) { p.MaxSeconds = 0 }, func(p *Profile) { p.MaxSeconds = 1801 }, func(p *Profile) { p.MaxTokens = 8193 }, func(p *Profile) { p.Model = "with whitespace" }, func(p *Profile) { p.ADevSHA256 = "unpinned" }}
 	for _, mutate := range mutations {
 		p := profileFixture()
 		mutate(&p)
@@ -65,11 +65,12 @@ func TestProfileRejectsUnboundedOrExecutableConfiguration(t *testing.T) {
 			t.Fatal("invalid profile accepted")
 		}
 	}
-	// The step bound is the 48-call cap (#968): one model call per step.
+	// The step bound is the 64-call cap (#1003; 48 under #968): one model
+	// call per step.
 	top := profileFixture()
-	top.MaxSteps = 48
+	top.MaxSteps = 64
 	if raw, _ := json.Marshal(top); func() error { _, e := ParseProfile(raw, workspacebundle.Digest(raw)); return e }() != nil {
-		t.Fatal("48 steps refused")
+		t.Fatal("64 steps refused")
 	}
 	raw, _ := json.Marshal(profileFixture())
 	raw = append(raw[:len(raw)-1], []byte(`,"providerURL":"http://attacker"}`)...)

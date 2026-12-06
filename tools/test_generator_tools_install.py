@@ -251,20 +251,23 @@ class GeneratorToolsInstallTests(unittest.TestCase):
                                                '--generation-steps', steps, *options]), 0)
         return [d for d in yaml.safe_load_all(rendered[0]) if d], json.loads(output.getvalue())
 
-    def test_full_install_render_accepts_the_48_call_cap(self):
-        # #968: --generation-steps 48 renders 48 calls with 48 calls' worth of
-        # request (128 KiB) and response (256 KiB) bytes; 49 is refused before
+    def test_full_install_render_accepts_the_64_call_cap(self):
+        # #1003 (48 under #968): --generation-steps 64 renders 64 calls with 64
+        # calls' worth of request (128 KiB) and response (256 KiB) bytes, 48
+        # still renders the bytes it rendered before, and 65 is refused before
         # any tool runs.
         if helm() is None:
             self.skipTest('helm required')
-        docs, _ = self.plan_render(steps='48')
-        execution = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-execution')
-        config = json.loads(execution['data']['config.json'])
-        self.assertEqual(config['profile']['maxSteps'], 48)
-        self.assertEqual(config['model'], {'Limits': {'Calls': 48, 'InputBytes': 6291456, 'OutputBytes': 12582912},
-                                           'ResponseLimit': 262144})
-        with self.assertRaisesRegex(ValueError, 'from 24 to 48'):
-            self.plan_render(steps='49')
+        for steps, input_bytes, output_bytes in (('48', 6291456, 12582912), ('64', 8388608, 16777216)):
+            with self.subTest(steps=steps):
+                docs, _ = self.plan_render(steps=steps)
+                execution = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-execution')
+                config = json.loads(execution['data']['config.json'])
+                self.assertEqual(config['profile']['maxSteps'], int(steps))
+                self.assertEqual(config['model'], {'Limits': {'Calls': int(steps), 'InputBytes': input_bytes, 'OutputBytes': output_bytes},
+                                                   'ResponseLimit': 262144})
+        with self.assertRaisesRegex(ValueError, 'from 24 to 64'):
+            self.plan_render(steps='65')
 
     def test_full_install_render_offers_the_manifest_tools(self):
         if helm() is None:

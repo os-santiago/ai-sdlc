@@ -37,7 +37,7 @@ func TestTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
 				case "content":
 					out = []byte("1:src/Private.java")
 				case "oversized":
-					out = []byte("48:" + strings.Repeat("rk00", 60))
+					out = []byte("64:" + strings.Repeat("rk00", 80))
 				case "helper-exit":
 					conn.WriteMessage(websocket.BinaryMessage, append([]byte{3}, []byte(`{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"1"}]}}`)...))
 					return

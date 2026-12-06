@@ -21,7 +21,8 @@ func TestStepsForCallsStayBelowTheCallAllocation(t *testing.T) {
 		steps, calls, want int
 	}{
 		{"no reserve keeps the profile", 32, 0, 32},
-		{"cap 48 calls, 36 for the first attempt", 48, 36, 35},
+		{"cap 64 calls, 48 for the first attempt", 64, 48, 47},
+		{"48 calls, 36 for the first attempt", 48, 36, 35},
 		{"upstream 32 calls, 24 for the first attempt", 32, 24, 23},
 		{"upstream 24 calls, 18 for the first attempt", 24, 18, 17},
 		{"bundled Codex: 24 steps, 10 of 16 calls", 24, 10, 9},
@@ -62,14 +63,14 @@ func TestAssignmentModelCallsIsFirstAttemptOnly(t *testing.T) {
 	if raw, _ := json.Marshal(a); strings.Contains(string(raw), "modelCalls") {
 		t.Fatal("omitted member serialized")
 	}
-	for _, calls := range []int{1, 24, 36, 48} {
+	for _, calls := range []int{1, 24, 36, 48, 64} {
 		a.ModelCalls = calls
 		if parse(a) != nil {
 			t.Fatal("first attempt refused", calls)
 		}
 	}
 	for name, mutate := range map[string]func(*Assignment){
-		"above the schema": func(a *Assignment) { a.ModelCalls = 49 },
+		"above the schema": func(a *Assignment) { a.ModelCalls = 65 },
 		"later attempt":    func(a *Assignment) { a.Attempt = 2 },
 		"repair":           func(a *Assignment) { a.Attempt, a.Repair = 2, repairAssignment() },
 	} {
@@ -95,7 +96,7 @@ func TestRepairChildStepsFitItsRemainingCalls(t *testing.T) {
 		name   string
 		repair func() *repair.Assignment
 	}{{"review", repairAssignment}, {"verification", verificationRepairAssignment}} {
-		for _, c := range []struct{ steps, calls, want int }{{48, 12, 11}, {48, 48, 47}, {32, 8, 7}, {24, 6, 5}, {24, 30, 24}, {8, 1, 1}} {
+		for _, c := range []struct{ steps, calls, want int }{{64, 16, 15}, {64, 64, 63}, {48, 12, 11}, {48, 48, 47}, {32, 8, 7}, {24, 6, 5}, {24, 30, 24}, {8, 1, 1}} {
 			p := profileFixture()
 			p.MaxSteps, p.MaxSeconds, p.MaxRepairs, p.VerificationRepair = c.steps, 900, 1, true
 			r := kind.repair()
