@@ -79,18 +79,18 @@ func TestExclusions(command []string) []TestExclusion {
 }
 
 // runnerOptionVariables are environment variables that add options to a
-// runner's command line (pytest's PYTEST_ADDOPTS, Maven's MAVEN_ARGS and
-// MAVEN_OPTS), so they can override or extend a selection.
-var runnerOptionVariables = []string{"PYTEST_ADDOPTS", "MAVEN_ARGS", "MAVEN_OPTS"}
+// runner's command line (pytest's PYTEST_ADDOPTS, Maven's MAVEN_ARGS,
+// MAVEN_OPTS and MAVEN_CONFIG), so they can override or extend a selection.
+var runnerOptionVariables = []string{"PYTEST_ADDOPTS", "MAVEN_ARGS", "MAVEN_OPTS", "MAVEN_CONFIG"}
 
 // setsRunnerOptions reports whether any word of the command or its script
-// assigns or exports a runnerOptionVariables name (NAME=value inline, through
-// env or export, or a bare export NAME).
+// assigns, appends to or exports a runnerOptionVariables name (NAME=value or
+// NAME+=value inline, through env or export, or a bare export NAME).
 func setsRunnerOptions(invocations [][]string) bool {
 	for _, words := range invocations {
 		for _, w := range words {
 			name, _, _ := strings.Cut(w, "=")
-			if slices.Contains(runnerOptionVariables, name) {
+			if slices.Contains(runnerOptionVariables, strings.TrimSuffix(name, "+")) {
 				return true
 			}
 		}
@@ -279,21 +279,91 @@ func everyRunExcludes(invocations [][]string, program string, e TestExclusion, w
 // runsSameTests reports whether an invocation may run the tests of an
 // exclusion carried by a run of program. It fails closed: every invocation
 // counts except one whose program differs from program and is an explicit
-// non-runner (nonRunners: echo, cd, [, exit and similar shell builtins and
-// text utilities). So python -m unittest, tox, make, ./gradlew, ./build.sh,
-// java -jar, an alias, a wrapper (env, timeout, xargs) or an expansion
-// ("$runner") all count, and an exclusion they do not carry is dropped. A
+// non-runner: a program word without "/" in nonRunners (echo, cd, [, exit
+// and similar shell builtins and text utilities), or a sed that cannot run a
+// command (safeSed). So python -m unittest, tox, make, ./gradlew, ./build.sh,
+// ./test, bin/echo, java -jar, an alias, a wrapper (env, timeout, xargs), an
+// expansion ("$runner") or sed with an e command all count, and an exclusion they do not carry is dropped. A
 // false match only drops an exclusion, never states one.
 func runsSameTests(words []string, program string) bool {
-	own := invocationProgram(words)
-	return own == program || !slices.Contains(nonRunners, own)
+	if invocationProgram(words) == program {
+		return true
+	}
+	i := programIndex(words)
+	if i < 0 {
+		return false // assignments only: no program runs
+	}
+	own := words[i]
+	switch {
+	case strings.Contains(own, "/"):
+		// ./test, script/test or bin/echo is the repository's or a
+		// path's program, never the shell's builtin or utility.
+		return true
+	case own == "sed":
+		return !safeSed(words[i+1:])
+	}
+	return !slices.Contains(nonRunners, own)
+}
+
+// safeSed reports whether a sed invocation's arguments cannot run a command:
+// GNU sed's e command and the s///e flag execute their text, so sed is a
+// non-runner only with --sandbox (which refuses e, r and w), or when every
+// script it is given is a literal word without the letter e and no script
+// file (-f, --file) is read. Options are single-dash clusters (an e in one
+// takes the next word as a script), --expression=SCRIPT or --long flags; the
+// first other word is the script when no -e gave one, and the rest are files.
+func safeSed(args []string) bool {
+	if slices.Contains(args, "--sandbox") {
+		return true
+	}
+	var scripts []string
+	expression, positional := false, false
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		switch {
+		case w == "--file" || strings.HasPrefix(w, "--file="):
+			return false
+		case strings.HasPrefix(w, "--expression="):
+			scripts, expression = append(scripts, strings.TrimPrefix(w, "--expression=")), true
+		case w == "--expression":
+			if i+1 >= len(args) {
+				return false
+			}
+			scripts, expression = append(scripts, args[i+1]), true
+			i++
+		case strings.HasPrefix(w, "--"):
+		case strings.HasPrefix(w, "-") && len(w) > 1:
+			if strings.ContainsRune(w, 'f') {
+				return false
+			}
+			if strings.ContainsRune(w[1:], 'e') {
+				if i+1 >= len(args) {
+					return false
+				}
+				scripts, expression = append(scripts, args[i+1]), true
+				i++
+			}
+		case !expression && !positional:
+			scripts, positional = append(scripts, w), true
+		}
+	}
+	if len(scripts) == 0 {
+		return false
+	}
+	for _, script := range scripts {
+		if strings.HasSuffix(script, unresolvedWord) || strings.ContainsAny(script, "eE") {
+			return false
+		}
+	}
+	return true
 }
 
 // nonRunners are shell builtins, keywords and text utilities that never run
-// tests or other programs. An assignment-only command ("v=$?") has the empty
-// program. export is listed: an export of a runnerOptionVariables name drops
+// tests or other programs, matched only for a program word without "/"
+// (sed is checked separately: safeSed). An assignment-only command ("v=$?")
+// runs no program. export is listed: an export of a runnerOptionVariables name drops
 // every exclusion (setsRunnerOptions) before this list is consulted.
-var nonRunners = []string{"", "[", "test", "exit", "return", "echo", "printf", "true", "false", ":", "cat", "grep", "head", "tail", "tee", "touch", "mkdir", "rm", "cp", "mv", "ls", "cd", "pushd", "popd", "pwd", "wait", "set", "shift", "export", "unset", "for", "in", "done", "fi", "esac", "}", "sed"}
+var nonRunners = []string{"", "[", "test", "exit", "return", "echo", "printf", "true", "false", ":", "cat", "grep", "head", "tail", "tee", "touch", "mkdir", "rm", "cp", "mv", "ls", "cd", "pushd", "popd", "pwd", "wait", "set", "shift", "export", "unset", "for", "in", "done", "fi", "esac", "}"}
 
 // shellKeywords may precede a command's program.
 var shellKeywords = []string{"do", "then", "else", "elif", "{", "!", "if", "while", "until"}

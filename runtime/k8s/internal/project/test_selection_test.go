@@ -176,6 +176,18 @@ func TestOtherScriptCommandsFailClosed(t *testing.T) {
 		"mvn test '-Dtest=!*IT'; java -jar runner.jar",
 		"alias t=pytest; pytest --ignore=tests/it; t tests/it",
 		"pytest --ignore=tests/it; timeout 60 something",
+		"pytest --ignore=tests/it; ./test",
+		"pytest --ignore=tests/it; script/test",
+		"pytest --ignore=tests/it; bin/echo x",
+		"pytest --ignore=tests/it; ci/cat x",
+		"pytest --ignore=tests/it; sed '1e pytest tests/it' f",
+		"pytest --ignore=tests/it; sed 's/x/pytest tests\\/it/e' f",
+		"pytest --ignore=tests/it; sed -n -e '1d' -e '2e id' f",
+		"pytest --ignore=tests/it; sed --expression=e f",
+		"pytest --ignore=tests/it; sed -f script.sed f",
+		"pytest --ignore=tests/it; sed -nf script.sed f",
+		"pytest --ignore=tests/it; sed \"$s\" f",
+		"pytest --ignore=tests/it; sed",
 	} {
 		if got := TestExclusions([]string{"sh", "-c", script}); got != nil {
 			t.Errorf("%q: %+v", script, got)
@@ -189,6 +201,10 @@ func TestOtherScriptCommandsFailClosed(t *testing.T) {
 	for _, script := range []string{
 		"cd svc; echo start; pytest --ignore=tests/it; v=$?; [ $v = 0 ] || exit $v",
 		"python3 -m pytest --ignore=tests/it",
+		"pytest --ignore=tests/it; sed '1{/^<?xml/d}' \"$f\"",
+		"pytest --ignore=tests/it; sed --sandbox 's/a/b/e' f",
+		"pytest --ignore=tests/it; sed -n -e '1d' f",
+		"./mvnw test '-Dtest=!*IT'; echo done",
 	} {
 		if got := TestExclusions([]string{"sh", "-c", script}); len(got) != 1 {
 			t.Errorf("%q: %+v", script, got)
@@ -206,6 +222,10 @@ func TestRunnerOptionsAndOutsidePathsDropExclusions(t *testing.T) {
 		{"sh", "-c", "PYTEST_ADDOPTS=tests/it pytest --ignore=tests/it"},
 		{"sh", "-c", "export MAVEN_ARGS=-Dtest=FooIT; mvn test '-Dtest=!*IT'"},
 		{"sh", "-c", "MAVEN_OPTS=x; export MAVEN_OPTS; mvn test '-Dtest=!*IT'"},
+		{"sh", "-c", "PYTEST_ADDOPTS+=' tests/it'; pytest --ignore=tests/it"},
+		{"sh", "-c", "export MAVEN_ARGS+=-Dtest=FooIT; mvn test '-Dtest=!*IT'"},
+		{"sh", "-c", "MAVEN_CONFIG=/tmp/cfg mvn test '-Dtest=!*IT'"},
+		{"env", "MAVEN_CONFIG=/tmp/cfg", "mvn", "test", "-Dtest=!*IT"},
 		{"pytest", "--ignore=tests/it", "/repo/tests/it/test_db.py"},
 		{"pytest", "--ignore=tests/it", "../svc/tests/it"},
 		{"pytest", "--ignore=tests/it", "tests/../tests/it/test_db.py"},
@@ -217,6 +237,10 @@ func TestRunnerOptionsAndOutsidePathsDropExclusions(t *testing.T) {
 	v := Verification{Command: []string{"mvn", "test", "-Dtest=!*IT"}}
 	if len(VerificationTestExclusions(v)) != 1 {
 		t.Fatal("plain verification lost its exclusion")
+	}
+	v.Env = map[string]string{"MAVEN_CONFIG": "/tmp/cfg"}
+	if VerificationTestExclusions(v) != nil {
+		t.Fatal("manifest env MAVEN_CONFIG kept the exclusion")
 	}
 	v.Env = map[string]string{"MAVEN_ARGS": "-Dtest=FooIT"}
 	if VerificationTestExclusions(v) != nil || ExcludedTestFiles(v, []string{"src/test/java/FooIT.java"}) != nil {

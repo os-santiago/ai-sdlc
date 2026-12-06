@@ -386,28 +386,39 @@ the new tests failed). Now:
   - pytest runs a positional path even when it is ignored, so a positional
     path the exclusion covers, or any absolute path or one that leaves the
     invocation directory (`..`), drops it;
-  - a word the shell would expand in the run, and any assignment or export
-    of `PYTEST_ADDOPTS`, `MAVEN_ARGS` or `MAVEN_OPTS` in the command or in
-    `verification.env`, drop it;
+  - a word the shell would expand in the run, and any assignment, append
+    (`+=`) or export of `PYTEST_ADDOPTS`, `MAVEN_ARGS`, `MAVEN_OPTS` or
+    `MAVEN_CONFIG` in the command or in `verification.env`, drop it;
   - in a `sh -c` script, every other command counts as a possible test run
-    unless its program is an explicit non-runner (`echo`, `cd`, `[`, `exit`,
-    `export`, `sed` and a few similar builtins and text utilities), and the
-    exclusion must hold there too: `python -m unittest`, `tox`, `make`,
+    unless its program word has no `/` and is an explicit non-runner (`echo`,
+    `cd`, `[`, `exit`, `export` and a few similar builtins and text
+    utilities; `./test`, `script/test` or `bin/echo` always count), or is a
+    `sed` that cannot run a command (GNU sed's `e` command and `s///e` flag
+    execute text): `sed --sandbox`, or `sed` whose every script is a literal
+    word without the letter `e` and that reads no script file (`-f`). The
+    exclusion must hold in every counted command too: `python -m unittest`, `tox`, `make`,
     `./gradlew`, `./build.sh`, `java -jar`, an alias, `env pytest`,
     `sh -c 'pytest it'` or `python3 -m "$runner"` after the excluding run
     drop it; a command substitution (`$(...)` or backquotes) anywhere in
     the script drops every exclusion.
 
   The quarkus UI script, whose two Maven `test` runs both exclude `*IT` and
-  whose other commands are `[`, `exit`, `echo`, `sed` and loop keywords,
-  keeps it. A backslash keeps the next character in the word, and an
+  whose other commands are `[`, `exit`, `echo`, loop keywords and
+  `sed '1{/^<?xml/d}'` (a literal script without `e`), keeps it. A backslash keeps the next character in the word, and an
   unquoted `#` that starts a word starts a comment. This is not a shell
   parser: it states an exclusion only when none of the rules above applies,
   and reads nothing but the command and `verification.env`. It does not read
   repository runner configuration (`.mvn/maven.config`, a POM's Surefire or
   Failsafe settings, `pytest.ini` `addopts`), which can select differently;
   list such files in `verification.harnessGlobs` (the quarkus manifests list
-  `pom.xml`, `**/pom.xml` and `.mvn/**`) so a candidate cannot change them. Any other
+  `pom.xml`, `**/pom.xml` and `.mvn/**`) so a candidate cannot change them.
+  Known non-detections, by design: a Failsafe execution bound in the POM to
+  the `test` phase (or any POM plugin configuration), `.mvn/maven.config`
+  and `.mvn/jvm.config`, a command that copies or writes test files into an
+  included location before the run (`cp`, `mv`, `tee`), and pytest options
+  that change collection without naming an ignored path (`--pyargs`, `-p`
+  plugins, `-o addopts=...`, `-c` or `--rootdir` configuration). A manifest
+  that relies on any of these should not count on the stated exclusions. Any other
   command yields none, and its assignments and prompts are unchanged;
 - a generation whose assignment carries exclusions gets, after the workspace
   guidance and before the issue data, this trusted statement and rule
