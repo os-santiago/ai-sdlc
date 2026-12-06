@@ -199,7 +199,7 @@ Example: both modules of quarkus-super-heroes with their UI tests
 The parts that differ from a Maven-only manifest are:
 
 ```json
-"image": "mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4",
+"image": "quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849",
 "command": ["sh", "-c", "mvn -B -o -C ... '-Dtest=!*IT' ... -f rest-villains/pom.xml test; ..."],
 "env": {
   "PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright",
@@ -207,19 +207,26 @@ The parts that differ from a Maven-only manifest are:
 }
 ```
 
-- **The image.** The example pins the upstream Playwright Java image
-  `mcr.microsoft.com/playwright/java:v1.61.0-noble` by its index digest
-  above. It has OpenJDK 25, Maven 3.9.12 (`/usr/local/bin/mvn`, on the
-  runner's default `PATH`), the browser system libraries, and the browsers in
-  `/ms-playwright`. It is a third-party image of about 1.5 GB compressed that
-  also ships Firefox and WebKit. The recommended image is the factory's own
-  Chromium-only toolchain image (below), which is about 0.57 GB compressed.
+- **The image.** The example pins the factory's own Chromium-only
+  [Playwright Java toolchain image](#the-factory-playwright-java-toolchain-image)
+  by the digest above: the signed `main` publication of `a643b45`
+  (`containers` run 47587693203). It has JDK 25, Maven 3.9.12
+  (`/usr/local/bin/mvn`, on the runner's default `PATH`), the browser system
+  libraries, and Chromium in `/ms-playwright`, in about 0.57 GB compressed.
+  The upstream Playwright Java image
+  `mcr.microsoft.com/playwright/java:v1.61.0-noble`
+  (`mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4`,
+  the example's image until #991) remains a documented alternative that
+  behaves the same for Chromium tests. It is a third-party image of about
+  1.5 GB compressed that also ships Firefox and WebKit, and the Tekton
+  `-browser` pipelines do not admit it.
 - **The version must match.** Playwright looks for browsers by revision. The
   image's Playwright driver version must equal the version of the
   repository's `com.microsoft.playwright` dependency (1.61.0 through
-  `quarkus-playwright` 2.3.10). Read it in `/ms-playwright/.docker-info`.
-  When the repository upgrades Playwright, pin the matching image tag's
-  digest. Otherwise the browser launch fails with "Executable doesn't exist",
+  `quarkus-playwright` 2.3.10). Read it in `/ms-playwright/.toolchain-info`
+  (`/ms-playwright/.docker-info` in the upstream image). When the repository
+  upgrades Playwright, rebuild the toolchain image for that version (or pin
+  the matching upstream tag's digest). Otherwise the browser launch fails with "Executable doesn't exist",
   on the baseline too.
 - **The environment.** The runner passes no image environment to the command
   (only `PATH`, `HOME`, `TMPDIR`, `LC_ALL`, `TZ`, `CI` and
@@ -242,8 +249,9 @@ The parts that differ from a Maven-only manifest are:
   (`candidate-failed`). Serve such assets from the application first, for
   example from `src/main/resources/META-INF/resources/js/`, before you
   include the UI tests.
-- **Pulls.** The image is about 1.5 GB compressed. Pre-pull it on the nodes
-  that run verification so it fits the 300-second pull budget.
+- **Pulls.** The image is about 0.57 GB compressed (the upstream image about
+  1.5 GB). Pre-pull it on the nodes that run verification so it fits the
+  300-second pull budget.
 - **The dependency cache.** The cache key includes `verification.image`, so
   changing the image needs a new sealed `deps-<key>` claim. Fill and seal it
   as for any new key (see [the dependency cache](dependency-cache.md)). The
@@ -252,7 +260,7 @@ The parts that differ from a Maven-only manifest are:
 - **Tekton runs, opt-in.** A `tekton.modules` entry with `"browser": true`
   runs the generator's `build_test` (and the module's cache fill) in the
   catalog's `-browser` pipelines, whose maven step uses this same pinned
-  Playwright image ([browser variants](tekton-ci.md#the-catalog)). The
+  factory image ([browser variants](tekton-ci.md#the-catalog)). The
   example's modules opt in and drop the `UIResourceTests` exclusion, so
   `build_test` reports UI failures before verification does. Without the key
   the module keeps the plain Maven image, and its `mavenArgs` must keep
@@ -330,10 +338,14 @@ CONTAINER=podman components/playwright-java/smoke.sh localhost/ai-sdlc-playwrigh
    dependency cache for the changed key, then pre-pull the image on the
    verification nodes and reinstall the manifest.
 
-Until then the example keeps the upstream digest, which behaves the same for
-Chromium tests. The same `toolchain-images.json` reference can serve any other
-consumer that needs JDK 25, Maven and Playwright Chromium, such as a browser
-variant of a Tekton Maven task.
+The example and the Tekton `-browser` pipelines pin the publication of `main`
+`a643b452efee428444522f8efd4329a744b3101e`, `containers` run 47587693203,
+resolved and signature-verified with
+`tools/install_images.py --include-toolchain --run 47587693203 --revision a643b452efee428444522f8efd4329a744b3101e`:
+`quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849`.
+The Tekton maven step runs it as uid 65532, not 1000: the browsers, Maven and
+the JDK are world-readable and `HOME` and `/tmp` are volumes, so any uid works
+(see [browser variants](tekton-ci.md#the-catalog)).
 
 Measured on 2026-12-05 with podman and gVisor (`runsc` release-20261109.0,
 pod network namespace with loopback only). The tests container ran as uid

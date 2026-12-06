@@ -20,7 +20,9 @@ import (
 // BROWSER_IMAGE) and refuses desired state that disagrees.
 const (
 	mavenStepImage   = "docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976"
-	browserStepImage = "mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4"
+	browserStepImage = "quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849"
+	// mcr.microsoft.com/playwright/java:v1.61.0-noble, pinned until #991.
+	upstreamPlaywrightImage = "mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4"
 )
 
 // browserManifest opts rest-heroes into browser UI tests next to the
@@ -165,8 +167,11 @@ func TestStepImagesArePinnedAndAdmitted(t *testing.T) {
 		{"task default", "CREATE", taskRun(module), "admit"},
 		{"no params", "CREATE", plain(t, map[string]any{"spec": map[string]any{}}), "admit"},
 		{"status update", "UPDATE", taskRun(module, step(browserStepImage)), "admit"},
-		{"tag", "CREATE", taskRun(step("mcr.microsoft.com/playwright/java:v1.61.0-noble")), "deny"},
-		{"other digest", "CREATE", taskRun(step(strings.Replace(browserStepImage, "a2383", "b2383", 1))), "deny"},
+		{"tag", "CREATE", taskRun(step("quay.io/os-santiago/ai-sdlc:playwright-java")), "deny"},
+		{"other digest", "CREATE", taskRun(step(strings.Replace(browserStepImage, "@sha256:fe07", "@sha256:fe08", 1))), "deny"},
+		// The upstream image the -browser pipelines pinned before the factory
+		// image (#991) is no longer reviewed.
+		{"former upstream image", "CREATE", taskRun(step(upstreamPlaywrightImage)), "deny"},
 		{"digest suffix", "CREATE", taskRun(step(browserStepImage + "0")), "deny"},
 		{"other registry", "CREATE", taskRun(step("example.com/playwright/java@sha256:" + strings.Repeat("a", 64))), "deny"},
 		{"array value", "CREATE", taskRun(step([]any{browserStepImage})), "deny"},

@@ -3,7 +3,7 @@
   "repository": "os-santiago/quarkus-super-heroes",
   "baseBranch": "main",
   "verification": {
-    "image": "mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4",
+    "image": "quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849",
     "command": [
       "sh",
       "-c",

@@ -172,7 +172,7 @@ spec:
     - expression: >-
         !has(object.spec.params) || object.spec.params.all(p, !has(p.name) || p.name != 'step-image' ||
           (has(p.value) && p.value in ['docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976',
-                                       'mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4']))
+                                       'quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849']))
       message: a TaskRun's step-image must be a reviewed image pinned by digest
 ---
 apiVersion: admissionregistration.k8s.io/v1

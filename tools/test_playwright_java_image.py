@@ -67,6 +67,10 @@ class PlaywrightJavaImageTests(unittest.TestCase):
         smoke = (COMPONENT / 'smoke.sh').read_text()
         for flag in ('--network=none', '--read-only', '--user 1000:1000', '--cap-drop=ALL', 'no-new-privileges'):
             self.assertIn(flag, smoke)
+        # ...and as the Tekton -browser step does (#991): uid 65532, HOME on a volume.
+        self.assertIn('--user 65532:65532', smoke)
+        self.assertIn('-e HOME=/home/ci', smoke)
+        self.assertIn('"${tekton[@]}" "$smoke"', smoke)
         self.assertIn('SIZE_BUDGET_BYTES', smoke)
         self.assertIn('--entrypoint du "$toolchain" -sbx /', smoke)
         workflow = (ROOT / '.github/workflows/containers.yml').read_text()
