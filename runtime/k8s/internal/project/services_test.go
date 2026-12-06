@@ -226,7 +226,7 @@ func TestQuarkusUITestsExampleParses(t *testing.T) {
 	}
 	v := m.Verification
 	script := strings.Join(v.Command, " ")
-	if !strings.HasPrefix(v.Image, "mcr.microsoft.com/playwright/java@sha256:") ||
+	if !strings.HasPrefix(v.Image, "quay.io/os-santiago/ai-sdlc@sha256:") ||
 		v.Env["PLAYWRIGHT_BROWSERS_PATH"] != "/ms-playwright" || v.Env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] != "1" ||
 		strings.Contains(script, "UIResourceTests") || strings.Count(script, "'-Dtest=!*IT'") != 2 ||
 		v.Network != "none" || v.Dependencies == nil || len(v.Services) != 2 || v.Result.JUnitPath == "" {

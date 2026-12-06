@@ -138,6 +138,14 @@ class DesiredStateTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         tekton.ci_manifests()
 
+    def test_browser_image_is_the_factory_toolchain_used_by_verification(self):
+        # #991: the -browser pipelines and the quarkus UI-tests example run the
+        # same factory-published Chromium toolchain image, so build_test and
+        # verification see the same browser.
+        self.assertRegex(tekton.BROWSER_IMAGE, r'^quay\.io/os-santiago/ai-sdlc@sha256:[0-9a-f]{64}$')
+        example = Path(__file__).resolve().parents[1] / 'examples/quarkus-super-heroes-ui-tests.project.json'
+        self.assertEqual(json.loads(example.read_text())['verification']['image'], tekton.BROWSER_IMAGE)
+
 
 class ReleaseTests(unittest.TestCase):
     def test_release_must_match_digest_and_locked_images(self):

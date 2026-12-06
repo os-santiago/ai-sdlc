@@ -3,7 +3,8 @@
 #   smoke.sh TOOLCHAIN_IMAGE SMOKE_IMAGE
 # TOOLCHAIN_IMAGE is the published stage; SMOKE_IMAGE its `smoke` target.
 # Both run as the verifier pod does: uid 1000, no network, a read-only root,
-# /tmp as the only writable path, every capability dropped.
+# /tmp as the only writable path, every capability dropped; then again as
+# the Tekton -browser step does (uid 65532, HOME=/home/ci).
 # CONTAINER selects the engine (docker by default; podman works too).
 set -euo pipefail
 toolchain=${1:?toolchain image}
@@ -59,3 +60,24 @@ echo "unpacked root filesystem: $size bytes (budget $budget)"
 # Launch Chromium through Playwright itself (driver 1.61.0).
 "${run[@]}" "$smoke"
 echo "playwright launch: ok"
+
+# The Tekton -browser pipelines (#991) run this image's maven step as the
+# Tasks' uid 65532, not the image's 1000, with HOME and /tmp on volumes and a
+# read-only root. The toolchain must not depend on the image user: everything
+# it needs is root-owned and world-readable.
+tekton=("$engine" run --rm --network=none --read-only --user 65532:65532 --tmpfs "$scratch"
+        --tmpfs /home/ci:rw,size=64m -e HOME=/home/ci --cap-drop=ALL --security-opt no-new-privileges)
+# shellcheck disable=SC2016 # the script expands inside the container
+"${tekton[@]}" "$toolchain" sh -eu -c '
+  [ "$(id -u):$(id -g)" = 65532:65532 ] || { echo "not uid 65532" >&2; exit 1; }
+  mvn -v | grep -q "^Java version: 25\."
+  [ -z "$(find /ms-playwright /opt/maven -writable -print -quit 2>/dev/null)" ]
+  [ -z "$(find /ms-playwright /opt/maven /opt/java ! -perm -o=r -print -quit 2>/dev/null)" ] \
+    || { echo "toolchain files unreadable by other users" >&2; exit 1; }
+  shell=$(ls /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell)
+  "$shell" --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom \
+    "data:text/html,<p id=t>offline-ok</p>" 2>/dev/null | grep -q offline-ok
+  echo "tekton step user: ok"
+'
+"${tekton[@]}" "$smoke"
+echo "playwright launch as the tekton step user: ok"

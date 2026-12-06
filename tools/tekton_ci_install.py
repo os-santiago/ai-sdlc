@@ -35,15 +35,19 @@ TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-depend
 PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
              'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser')
 # The maven step of maven-build-test and maven-dependencies runs in the Task's
-# step-image parameter: the Maven image by default, or the Playwright Java
-# image (Chromium in /ms-playwright for browser UI tests) that the -browser
-# pipelines pin. These are the only reviewed values; the admission policy
+# step-image parameter: the Maven image by default, or the factory's
+# playwright-java toolchain image (JDK 25, Maven and Chromium in
+# /ms-playwright for browser UI tests) that the -browser pipelines pin. These
+# are the only reviewed values; the admission policy
 # ai-sdlc-ci-taskrun-step-images admits exactly these, and ci_manifests
-# refuses desired state that disagrees. Switching the browser image (for
-# example to a factory-built Chromium image) changes BROWSER_IMAGE, both
-# -browser pipelines and that policy together.
+# refuses desired state that disagrees. Switching the browser image changes
+# BROWSER_IMAGE, both -browser pipelines and that policy together.
+# BROWSER_IMAGE is the signed main publication of
+# runtime/k8s/components/playwright-java (containers run 47587693203, main
+# a643b452), resolved with tools/install_images.py --include-toolchain; it
+# is also the quarkus UI-tests example's verification.image.
 MAVEN_IMAGE = 'docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976'
-BROWSER_IMAGE = 'mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4'
+BROWSER_IMAGE = 'quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849'
 STEP_IMAGES = (MAVEN_IMAGE, BROWSER_IMAGE)
 STEP_IMAGE_REFERENCE = '$(params.step-image)'
 STEP_IMAGE_TASKS = ('task-maven-build-test.yaml', 'task-maven-dependencies.yaml')

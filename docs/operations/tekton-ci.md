@@ -104,20 +104,30 @@ also publishes `image`.
 | `ai-sdlc-npm-lock-update` | `npm-lock-update` | DNS + public HTTPS | no (`--ignore-scripts`) |
 | `ai-sdlc-dependency-audit` | `dependency-audit` | DNS + public HTTPS | no (npm audit on copies; osv-scanner parses POMs) |
 | `ai-sdlc-maven-image` | `maven-build-test` (`-DskipTests -DskipITs`), then `oci-image-append` | none, then the delivery registry only (TCP 5000, no DNS) | yes in the build (offline, sandboxed); the append task runs none |
-| `ai-sdlc-maven-build-test-browser` | `maven-build-test`, maven step in the pinned Playwright image | none | yes (offline) |
-| `ai-sdlc-maven-dependencies-browser` | `maven-dependencies`, maven step in the pinned Playwright image | DNS + public HTTPS | trusted base-branch head only |
+| `ai-sdlc-maven-build-test-browser` | `maven-build-test`, maven step in the pinned Playwright Java toolchain image | none | yes (offline) |
+| `ai-sdlc-maven-dependencies-browser` | `maven-dependencies`, maven step in the pinned Playwright Java toolchain image | DNS + public HTTPS | trusted base-branch head only |
 
 **Browser variants (`-browser`).** A module whose tests drive a browser (the
 Playwright `UIResourceTests` of quarkus-super-heroes) runs in the `-browser`
 pipelines. They use the same tasks with the same sandbox, user, read-only
 root, resources, volumes and network as their plain pipelines. The only
 difference is the maven step's image: the Tasks take a `step-image` parameter
-that defaults to the Maven image, and each `-browser` pipeline sets it to
-`mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4`
-(`v1.61.0-noble`: OpenJDK 25, Maven 3.9.12, Chromium, Firefox and WebKit in
-`/ms-playwright`). It is the image verification already uses for these tests
+that defaults to the Maven image, and each `-browser` pipeline sets it to the
+factory's [Playwright Java toolchain image](project-manifest-installation.md#the-factory-playwright-java-toolchain-image)
+`quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849`
+(JDK 25, Maven 3.9.12 and Chromium only in `/ms-playwright`; the signed
+publication of `main` `a643b45`, `containers` run 47587693203). It is the
+image verification uses for these tests
 ([browser UI tests](project-manifest-installation.md#optional-browser-ui-tests-playwright),
-which also covers matching the Playwright version). The maven step always sets
+which also covers matching the Playwright version). The image declares uid
+1000, but the step runs as uid 65532 with a read-only root: `/ms-playwright`,
+`/opt/maven` and the JDK are root-owned and world-readable, and `HOME` and
+`/tmp` are the step's volumes, so the image needs no uid of its own. Before
+#991 the pipelines pinned the upstream
+`mcr.microsoft.com/playwright/java:v1.61.0-noble`
+(`sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4`,
+also Firefox and WebKit, about 1.5 GB compressed). It remains an alternative
+for verification, but using it here means changing the reviewed pin below. The maven step always sets
 `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` and
 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`: in the browser image, Playwright finds
 Chromium there; in the Maven image, a UI test fails rather than downloading a
@@ -131,13 +141,15 @@ The image is pinned by the reviewed Pipelines, never by a run: no pipeline
 declares `step-image`, `ai-sdlc-ci-pipelineruns` refuses a run that passes it,
 and `ai-sdlc-ci-taskrun-step-images` admits a TaskRun's `step-image` only when
 it is one of the two reviewed digests (the Maven image and the Playwright
-image). The installer refuses desired state where a Task default, a pipeline
+Java toolchain image). The installer refuses desired state where a Task default, a pipeline
 value or that allowlist differs from `MAVEN_IMAGE` and `BROWSER_IMAGE` in
 `tools/tekton_ci_install.py`. To switch the browser image, for example to a
-smaller factory-built Chromium image, change `BROWSER_IMAGE`, both `-browser`
-pipelines and the allowlist together, then reinstall the CI. The image is
-about 1.5 GB compressed; pre-pull it on the CI worker so the first run does
-not wait for the pull.
+newer toolchain publication, change `BROWSER_IMAGE`, both `-browser`
+pipelines and the allowlist together, then reinstall the CI. Take the digest
+only from a signed `main` publication resolved by
+`tools/install_images.py --include-toolchain`. The image is about 0.57 GB
+compressed; pre-pull it on the CI worker so the first run does not wait for
+the pull.
 
 A module opts in with `"browser": true`: in the operator catalog
 (`projects/*.json`, read by `tools/tekton_ci_run.py`) and in the project
@@ -513,7 +525,8 @@ code, so the build and test phases are equally untrusted; they run only in
 - **Pinned images.** Every Task image and every Tekton image is pinned by
   digest; the installer refuses unpinned images. The one parameterized image,
   the maven step's `step-image`, defaults to the pinned Maven image and is set
-  only by the `-browser` pipelines, to the pinned Playwright image.
+  only by the `-browser` pipelines, to the pinned Playwright Java toolchain
+  image.
 - **Network.** `ai-sdlc-ci-default-deny` denies all ingress and egress in the
   namespace. Pods of the fetch tasks (`source-checkout`, `maven-dependencies`,
   `npm-lock-update`, selected by the `ai-sdlc.io/ci-egress: fetch` label that
@@ -628,7 +641,8 @@ The UI tests run in `build_test` only after the operator enables them:
    reinstalled, and existing runs, caches and claims are kept. Until then
    `./install.sh status --tekton-ci` reports the CI as not ready, because two
    catalog pipelines are missing, and `-browser` runs are refused.
-2. Optionally pre-pull the Playwright image on the CI worker node.
+2. Optionally pre-pull the Playwright Java toolchain image on the CI worker
+   node.
 3. Fill the cache for each opted-in module from the base-branch head. With the
    catalog's `"browser": true`, `tekton_ci_run.py maven-dependencies --wait N`
    runs the plain fill and then `ai-sdlc-maven-dependencies-browser` (the

@@ -1,8 +1,8 @@
 # ai-sdlc-maven-dependencies for a module whose build-test runs in the
 # browser image (ai-sdlc-maven-build-test-browser): the same trusted fill, with
-# the maven step in the same pinned Playwright Java image, so the cache holds
-# the plugins of the Maven that later runs offline and the UI tests run with
-# the image's browser. It runs after the plain fill of the same module
+# the maven step in the same pinned factory playwright-java toolchain image,
+# so the cache holds the plugins of the Maven that later runs offline and the
+# UI tests run with the image's browser. It runs after the plain fill of the same module
 # (tools/tekton_ci_run.py), which covers maven-image's Maven. Like
 # ai-sdlc-maven-dependencies, it writes the shared cache and only cluster
 # administrators may run it.
@@ -61,7 +61,7 @@ spec:
         - name: maven-mirror-url
           value: $(params.maven-mirror-url)
         - name: step-image
-          value: mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
       workspaces:
         - name: source
           workspace: source
