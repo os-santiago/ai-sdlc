@@ -2,8 +2,10 @@
 # browser image (ai-sdlc-maven-build-test-browser): the same trusted fill, with
 # the maven step in the same pinned Playwright Java image, so the cache holds
 # the plugins of the Maven that later runs offline and the UI tests run with
-# the image's browser. Like ai-sdlc-maven-dependencies, it writes the shared
-# cache and only cluster administrators may run it.
+# the image's browser. It runs after the plain fill of the same module
+# (tools/tekton_ci_run.py), which covers maven-image's Maven. Like
+# ai-sdlc-maven-dependencies, it writes the shared cache and only cluster
+# administrators may run it.
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:

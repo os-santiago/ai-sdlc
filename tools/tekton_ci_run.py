@@ -11,9 +11,11 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
   maven-image         package one module offline and push its runtime image to
                       the delivery registry by digest (cluster administrators)
 
-A catalog module with "browser": true runs maven-build-test and
-maven-dependencies in their -browser pipelines, whose maven step uses the
-pinned Playwright Java image (Chromium for UI tests).
+A catalog module with "browser": true runs maven-build-test in its -browser
+pipeline, whose maven step uses the pinned Playwright Java image (Chromium for
+UI tests). Its maven-dependencies fills the cache twice, with --wait: the plain
+pipeline (the Maven image that maven-image packages with), then the -browser
+pipeline, so the cache holds both Mavens' default lifecycle plugins.
 
 Inputs are validated before any cluster access, and each PipelineRun
 references an installed pipeline (Tekton refuses inline specifications).
@@ -397,7 +399,9 @@ def module_entry(project, module, allow_unverified):
     return entry
 
 
-def render_from_args(args, project):
+def render_from_args(args, project, browser=None):
+    """Render the run the arguments name; browser, when not None, overrides
+    the catalog's choice of the -browser variant (render_runs uses it)."""
     repository = args.repository or (project or {}).get('repository')
     if not repository:
         raise ValueError('Name --repository or a --project catalog')
@@ -418,7 +422,8 @@ def render_from_args(args, project):
     entry = module_entry(project, args.module, args.allow_unverified) if project else None
     services = args.services.split(',') if args.services else (entry['services'] if entry else ['none'])
     maven_args = args.maven_arg if args.maven_arg is not None else (entry['mavenArgs'] if entry else [])
-    browser = bool(entry and entry.get('browser', False))
+    if browser is None:
+        browser = bool(entry and entry.get('browser', False))
     if args.pipeline == 'maven-build-test':
         return maven_build_test(repository, args.revision, args.module, services, maven_args, runtime_class, browser)
     if args.pipeline == 'maven-image':
@@ -427,6 +432,20 @@ def render_from_args(args, project):
         return maven_image(repository, args.revision, args.module, args.base_image or '', args.registry_address or '',
                            runtime_class)
     return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser)
+
+
+def render_runs(args, project):
+    """The runs to create, in order. A browser module's cache fill is two
+    runs: the plain fill (Maven image), then the browser fill (Playwright
+    image). Each image's Maven resolves its own default lifecycle plugins
+    (jar, install, clean) into the shared cache: build-test of the module runs
+    in the Playwright image, while maven-image packages it offline in the
+    Maven image, so the cache must hold both sets."""
+    if args.pipeline == 'maven-dependencies' and project is not None:
+        entry = module_entry(project, args.module, args.allow_unverified)
+        if entry.get('browser', False):
+            return [render_from_args(args, project, browser=False), render_from_args(args, project, browser=True)]
+    return [render_from_args(args, project)]
 
 
 def main(argv=None):
@@ -472,13 +491,30 @@ def main(argv=None):
         raise ValueError('--directory is required')
     if args.pipeline == 'dependency-audit' and not args.ecosystem:
         raise ValueError('--ecosystem is required')
-    rendered = render_from_args(args, project)
+    runs = render_runs(args, project)
+    if len(runs) > 1 and not args.wait:
+        # The fills write one cache: the second starts only after the first passed.
+        raise ValueError('A browser module fills the cache twice (plain, then browser); pass --wait')
     kubectl = connect(args.cluster)
-    if 'taskRunSpecs' in rendered['spec']:
+    if 'taskRunSpecs' in runs[0]['spec']:
         require_runtime_class(kubectl, args.runtime_class)
         # The scope limit must reach the pod limit, so the pod bound is what holds.
         pods = json.loads((ROOT / 'runtime/k8s/deploy/local/offline-runtime/kubelet-pods.json').read_text())
         sandbox_ready(args.cluster, pods['podPidsLimit'], kubectl=kubectl)
+    if len(runs) == 1:
+        return create_and_report(kubectl, runs[0], args)
+    observations = []
+    for rendered in runs:
+        observed = create_and_wait(kubectl, rendered, args)
+        observations.append(observed)
+        if not observed['passed']:
+            break
+    ok = len(observations) == len(runs) and all(o['passed'] for o in observations)
+    print(json.dumps({'runs': observations, 'passed': ok}, indent=2))
+    return 0 if ok else 1
+
+
+def create(kubectl, rendered):
     result = run(kubectl + ['create', '-o', 'json', '-f', '-'], input=json.dumps(rendered), capture_output=True, check=False)
     if result.returncode != 0:
         # The rendered run carries no credential; show the API's reason (for
@@ -486,13 +522,21 @@ def main(argv=None):
         lines = result.stderr.strip().splitlines()
         raise ValueError('PipelineRun creation refused: ' + (lines[-1][:300] if lines else 'no reason given'))
     created = json.loads(result.stdout)
-    name = created['metadata']['name']
-    print('Created ' + tekton_ci_install.CI_NAMESPACE + '/' + name, file=sys.stderr)
-    if not args.wait:
-        print(json.dumps(summarize(created), indent=2))
-        return 0
-    observed = wait(kubectl, name, args.wait)
+    print('Created ' + tekton_ci_install.CI_NAMESPACE + '/' + created['metadata']['name'], file=sys.stderr)
+    return created
+
+
+def create_and_wait(kubectl, rendered, args):
+    observed = wait(kubectl, create(kubectl, rendered)['metadata']['name'], args.wait)
     observed['passed'] = passed(observed, args.revision)
+    return observed
+
+
+def create_and_report(kubectl, rendered, args):
+    if not args.wait:
+        print(json.dumps(summarize(create(kubectl, rendered)), indent=2))
+        return 0
+    observed = create_and_wait(kubectl, rendered, args)
     print(json.dumps(observed, indent=2))
     return 0 if observed['passed'] else 1
 

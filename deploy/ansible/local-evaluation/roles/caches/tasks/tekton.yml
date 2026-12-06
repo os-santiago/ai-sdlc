@@ -52,6 +52,10 @@
         quiet: true
 
     # The catalog has no root module; maven-dependencies fills per module.
+    # For a catalog module with "browser": true the tool runs two fills, the
+    # plain pipeline then the -browser one, because maven-image packages in the
+    # Maven image and build-test runs in the Playwright image (--wait is
+    # required for that and always passed here).
     - name: Run maven-dependencies per module
       ansible.builtin.command:
         argv: >-

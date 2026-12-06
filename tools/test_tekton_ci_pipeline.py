@@ -1,6 +1,8 @@
 """Render and validate the reviewed Tekton task catalog and its run tool."""
+import contextlib
 import copy
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -1257,6 +1259,59 @@ class RunToolTests(unittest.TestCase):
                 runner.main(['maven-dependencies', '--project', str(PROJECT), '--revision', SHA, '--module', 'rest-villains'])
         with self.assertRaisesRegex(ValueError, 'catalog'):
             runner.main(['maven-dependencies', '--repository', 'a/b', '--revision', SHA])
+
+    def test_browser_module_fills_the_cache_plain_then_browser(self):
+        # maven-image packages a browser module offline in the Maven image,
+        # whose Maven binds other default plugin versions than the Playwright
+        # image's: the cache needs both fills, the plain one first.
+        def fill(module, created_ok=True, passes=(True, True), wait=600):
+            created, names = [], iter(['run-1', 'run-2'])
+
+            def fake_run(argv, **kwargs):
+                created.append(json.loads(kwargs['input']))
+                return Mock(returncode=0 if created_ok else 1, stdout=json.dumps({'metadata': {'name': next(names)}}), stderr='refused')
+            outcomes = iter(passes)
+
+            def fake_wait(kubectl, name, seconds):
+                ok = next(outcomes)
+                return {'succeeded': True, 'commit': SHA, 'summary': {'mavenExitCode': 0 if ok else 1}, 'pipelineRun': name}
+            argv = ['maven-dependencies', '--project', str(PROJECT), '--module', module] + (['--wait', str(wait)] if wait else [])
+            out = io.StringIO()
+            with patch.object(runner, 'base_head', return_value=SHA), patch.object(runner, 'connect', return_value=['kubectl']), \
+                 patch.object(runner, 'run', side_effect=fake_run), patch.object(runner, 'wait', side_effect=fake_wait), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = runner.main(argv)
+            return code, [c['spec']['pipelineRef']['name'] for c in created], out.getvalue()
+
+        code, pipelines, out = fill('rest-heroes')
+        self.assertEqual((code, pipelines), (0, ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']))
+        report = json.loads(out)
+        self.assertIs(report['passed'], True)
+        self.assertEqual([r['pipelineRun'] for r in report['runs']], ['run-1', 'run-2'])
+        # A failed plain fill stops before the browser fill.
+        code, pipelines, out = fill('rest-heroes', passes=(False,))
+        self.assertEqual((code, pipelines, json.loads(out)['passed']), (1, ['ai-sdlc-maven-dependencies'], False))
+        # A failed browser fill fails the whole fill.
+        code, pipelines, _ = fill('rest-heroes', passes=(True, False))
+        self.assertEqual((code, len(pipelines)), (1, 2))
+        # Two fills of one cache run one after the other, so --wait is required.
+        with self.assertRaisesRegex(ValueError, '--wait'):
+            fill('rest-heroes', wait=0)
+        # A module without the key fills once, with the plain pipeline.
+        project = json.loads(PROJECT.read_text())
+        del project['modules']['rest-heroes']['browser']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'p.json'
+            path.write_text(json.dumps(project))
+            args = runner.argparse.Namespace(pipeline='maven-dependencies', repository=None, revision=SHA, module='rest-heroes',
+                                             services=None, maven_arg=None, allow_unverified=False, runtime_class='ai-sdlc-offline',
+                                             maven_mirror_url='')
+            self.assertEqual([r['spec']['pipelineRef']['name'] for r in runner.render_runs(args, runner.load_project(path))],
+                             ['ai-sdlc-maven-dependencies'])
+            # Build-test of a browser module stays one run, in the browser pipeline.
+            args.pipeline = 'maven-build-test'
+            self.assertEqual([r['spec']['pipelineRef']['name'] for r in runner.render_runs(args, runner.load_project(PROJECT))],
+                             ['ai-sdlc-maven-build-test-browser'])
 
     def test_wait_reports_terminal_result_and_bounds_polling(self):
         done = {'metadata': {'name': 'x', 'namespace': 'ai-sdlc-ci', 'uid': 'u'},

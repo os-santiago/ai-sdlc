@@ -143,9 +143,16 @@ A module opts in with `"browser": true`: in the operator catalog
 (`projects/*.json`, read by `tools/tekton_ci_run.py`) and in the project
 manifest's `tekton.modules.<module>` (read by the runtime and the generator's
 `build_test` tool). Its `mavenArgs` then select the UI tests too. The cache
-fill of an opted-in module runs `ai-sdlc-maven-dependencies-browser`, in the
-same image, so the cache holds the plugins of the Maven that later runs
-offline, and its UI tests run with the image's browser.
+fill of an opted-in module runs twice, one after the other (so `--wait` is
+required): first `ai-sdlc-maven-dependencies` in the Maven image, then
+`ai-sdlc-maven-dependencies-browser` in the Playwright image, and it passes
+only when both pass. Each image's Maven binds its own default lifecycle
+plugin versions (jar, install, clean; the quarkus modules have no parent POM
+that pins them), and the shared cache must serve both offline builds:
+`maven-build-test-browser` in the Playwright image (Maven 3.9.12) and
+`ai-sdlc-maven-image`, which packages the delivery image in the Maven image.
+The plain fill's UI tests fail without a browser, which the fill ignores; the
+browser fill runs them with the image's Chromium.
 
 **`ai-sdlc-maven-image`** builds the runtime image of one Quarkus module for
 the production delivery demo ([production-delivery.md](production-delivery.md)).
@@ -623,8 +630,9 @@ The UI tests run in `build_test` only after the operator enables them:
    catalog pipelines are missing, and `-browser` runs are refused.
 2. Optionally pre-pull the Playwright image on the CI worker node.
 3. Fill the cache for each opted-in module from the base-branch head. With the
-   catalog's `"browser": true`, `tekton_ci_run.py maven-dependencies` runs
-   `ai-sdlc-maven-dependencies-browser`.
+   catalog's `"browser": true`, `tekton_ci_run.py maven-dependencies --wait N`
+   runs the plain fill and then `ai-sdlc-maven-dependencies-browser` (the
+   evaluation kit's cache role does the same per module).
 4. For the generator, set `"browser": true` and UI-including `mavenArgs` in
    the project manifest's `tekton.modules` (as in
    [`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json)),
