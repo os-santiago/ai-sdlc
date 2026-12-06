@@ -101,13 +101,38 @@ func setsRunnerOptions(invocations [][]string) bool {
 // VerificationTestExclusions are the test exclusions of a manifest's
 // verification (TestExclusions of its command), or none when its env sets a
 // runnerOptionVariables name, which could override the selection.
+//
+// Path exclusions are stated relative to the repository root, so they are
+// dropped when verification runs from a workingDir or its script changes
+// directory (cd, pushd, popd): the stated path would name another
+// directory. Class exclusions do not depend on the directory.
 func VerificationTestExclusions(v Verification) []TestExclusion {
 	for name := range v.Env {
 		if slices.Contains(runnerOptionVariables, name) {
 			return nil
 		}
 	}
-	return TestExclusions(v.Command)
+	exclusions := TestExclusions(v.Command)
+	if v.WorkingDir == "" && !changesDirectory(v.Command) {
+		return exclusions
+	}
+	var out []TestExclusion
+	for _, e := range exclusions {
+		if e.Kind != TestPathExclusion {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// changesDirectory reports whether the command's script changes directory.
+func changesDirectory(command []string) bool {
+	for _, words := range commandInvocations(command) {
+		if program := invocationProgram(words); program == "cd" || program == "pushd" || program == "popd" {
+			return true
+		}
+	}
+	return false
 }
 
 // integrationPhases are Maven lifecycle phases at or past integration-test,
@@ -312,6 +337,8 @@ func runsSameTests(words []string, program string) bool {
 //
 //   - before a literal "--", every word is an option or a literal operand:
 //     an expanded word there could become an option, so it refuses;
+//   - no option may follow the first operand (with POSIXLY_CORRECT, sed
+//     takes it as a file, so a later --sandbox would not apply);
 //   - the only options are the exact flags -n -s -z -E -r -u -b, "-e WORD",
 //     "--expression=WORD" (full spelling) and "--sandbox" (which refuses e,
 //     r and w); anything else (-i, -f, -l N, --expr=, a cluster such as -ne)
@@ -336,6 +363,10 @@ func safeSed(args []string) bool {
 		case w == "--":
 			ended = true
 		case strings.HasSuffix(w, unresolvedWord):
+			return false
+		case strings.HasPrefix(w, "-") && len(files) > 0:
+			// With POSIXLY_CORRECT, sed stops parsing options at the
+			// first operand, so a later option word may be a file.
 			return false
 		case w == "--sandbox":
 			sandbox = true
@@ -405,8 +436,8 @@ func invocationProgram(words []string) string {
 // programIndex is the index of an invocation's program word, or -1.
 func programIndex(words []string) int {
 	for i, w := range words {
-		if name, _, ok := strings.Cut(w, "="); ok && name != "" && !strings.HasPrefix(name, "-") && name != unresolvedWord {
-			continue
+		if name, _, ok := strings.Cut(w, "="); ok && shellName.MatchString(strings.TrimSuffix(name, "+")) {
+			continue // a shell assignment (NAME=value or NAME+=value)
 		}
 		if slices.Contains(shellKeywords, w) {
 			continue
@@ -470,7 +501,7 @@ func scriptCommands(script string) [][]string {
 			if unresolved {
 				// An assignment keeps its name, so it is still skipped as
 				// one (v=$? is no program).
-				if name, _, ok := strings.Cut(word.String(), "="); ok && shellName.MatchString(name) {
+				if name, _, ok := strings.Cut(word.String(), "="); ok && shellName.MatchString(strings.TrimSuffix(name, "+")) {
 					words = append(words, name+"="+unresolvedWord)
 				} else {
 					words = append(words, unresolvedWord)
@@ -637,10 +668,8 @@ func (e TestExclusion) ExcludesFile(file, workingDir string) bool {
 // exclusions are still stated, but no changed file is named.
 func ExcludedTestFiles(v Verification, files []string) []string {
 	exclusions := VerificationTestExclusions(v)
-	for _, words := range commandInvocations(v.Command) {
-		if program := invocationProgram(words); program == "cd" || program == "pushd" || program == "popd" {
-			return nil
-		}
+	if changesDirectory(v.Command) {
+		return nil
 	}
 	workingDir := v.WorkingDir
 	var out []string

@@ -67,9 +67,20 @@ func TestExcludedTestFiles(t *testing.T) {
 		t.Fatalf("maven: %q", got)
 	}
 	pytest := []string{"pytest", "--ignore=tests/integration", "--ignore-glob=*_e2e.py"}
-	files = []string{"app/tests/integration/test_db.py", "app/tests/integration_more/test_x.py", "app/tests/unit/test_login_e2e.py", "app/tests/unit/test_login.py", "tests/integration/test_db.py"}
-	if got := ExcludedTestFiles(Verification{Command: pytest, WorkingDir: "app"}, files); !reflect.DeepEqual(got, []string{files[0], files[2]}) {
+	files = []string{"tests/integration/test_db.py", "tests/integration_more/test_x.py", "tests/unit/test_login_e2e.py", "tests/unit/test_login.py", "app/tests/integration/test_db.py"}
+	if got := ExcludedTestFiles(Verification{Command: pytest}, files); !reflect.DeepEqual(got, []string{files[0], files[2]}) {
 		t.Fatalf("pytest: %q", got)
+	}
+	// Path exclusions are stated relative to the repository root: with a
+	// workingDir they are dropped, with their files (review of #1025).
+	if got := VerificationTestExclusions(Verification{Command: pytest, WorkingDir: "app"}); got != nil {
+		t.Fatalf("path exclusions under a workingDir: %+v", got)
+	}
+	if got := ExcludedTestFiles(Verification{Command: pytest, WorkingDir: "app"}, files); got != nil {
+		t.Fatalf("files under a workingDir: %q", got)
+	}
+	if got := VerificationTestExclusions(Verification{Command: []string{"mvn", "test", "-Dtest=!*IT"}, WorkingDir: "svc"}); len(got) != 1 {
+		t.Fatalf("class exclusions keep under a workingDir: %+v", got)
 	}
 	if got := ExcludedTestFiles(Verification{Command: []string{"go", "test", "./..."}}, files); got != nil {
 		t.Fatalf("no exclusions: %q", got)
@@ -206,6 +217,11 @@ func TestOtherScriptCommandsFailClosed(t *testing.T) {
 		"pytest --ignore=tests/it; sed -e 1d -x f",
 		"pytest --ignore=tests/it; sed -e '1e id' -- f",
 		"pytest --ignore=tests/it; sed 's/a/b/e' -- --sandbox",
+		"pytest --ignore=tests/it; POSIXLY_CORRECT=1 sed '1e pytest tests/it' --sandbox /etc/passwd",
+		"pytest --ignore=tests/it; sed -e 1d f -n",
+		"pytest --ignore=tests/it; ./ci=integration",
+		"more=tests/it/test_db.py; export PYTEST_ADDOPTS+=\"$more\"; pytest --ignore=tests/it",
+		"PYTEST_ADDOPTS+=\"$more\" pytest --ignore=tests/it",
 	} {
 		if got := TestExclusions([]string{"sh", "-c", script}); got != nil {
 			t.Errorf("%q: %+v", script, got)
@@ -291,8 +307,12 @@ func TestIgnoreGlobAnchorsAtTheInvocationDirectory(t *testing.T) {
 		t.Fatal("a leading * crosses directories as in fnmatch")
 	}
 	cd := Verification{Command: []string{"sh", "-c", "cd svc && pytest --ignore=tests/it"}}
-	if len(VerificationTestExclusions(cd)) != 1 || ExcludedTestFiles(cd, []string{"svc/tests/it/test_db.py", "tests/it/test_db.py"}) != nil {
-		t.Fatal("a script that changes directory named files")
+	if VerificationTestExclusions(cd) != nil || ExcludedTestFiles(cd, []string{"svc/tests/it/test_db.py", "tests/it/test_db.py"}) != nil {
+		t.Fatal("a script that changes directory kept a path exclusion or named files")
+	}
+	cdMaven := Verification{Command: []string{"sh", "-c", "cd svc && mvn test '-Dtest=!*IT'"}}
+	if len(VerificationTestExclusions(cdMaven)) != 1 || ExcludedTestFiles(cdMaven, []string{"svc/src/test/java/FooIT.java"}) != nil {
+		t.Fatal("a class exclusion after cd: stated, but names no file")
 	}
 }
 

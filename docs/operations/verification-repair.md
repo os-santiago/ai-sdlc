@@ -366,7 +366,9 @@ the new tests failed). Now:
   `executor.ParseAssignment` admits only when each argument is exactly one
   derived exclusion. Recognized: a Maven `-Dtest=` selection's `!PATTERN`
   entries (test classes, or `Class#method`) and pytest `--ignore=PATH` and
-  `--ignore-glob=GLOB` (paths relative to `verification.workingDir`), as an
+  `--ignore-glob=GLOB` (paths relative to the repository root: they are
+  stated only when verification runs from the root and its script does not
+  change directory), as an
   argument or as a word of a `sh -c` or `bash -c` script; arguments and
   patterns outside a conservative charset (no spaces, quotes, angle brackets
   or backslashes) are ignored. An exclusion holds only where it is
@@ -389,6 +391,9 @@ the new tests failed). Now:
   - a word the shell would expand in the run, and any assignment, append
     (`+=`) or export of `PYTEST_ADDOPTS`, `MAVEN_ARGS`, `MAVEN_OPTS` or
     `MAVEN_CONFIG` in the command or in `verification.env`, drop it;
+  - only a valid shell assignment (`NAME=value` or `NAME+=value`, the name
+    kept even when the value is expanded) is skipped as no program, so
+    `./ci=integration` is a program;
   - in a `sh -c` script, every other command counts as a possible test run
     unless its program word has no `/` and is an explicit non-runner (`echo`,
     `cd`, `[`, `exit`, `export` and a few similar builtins and text
@@ -399,7 +404,8 @@ the new tests failed). Now:
     included: before a literal `--` every word must be literal (an expanded
     word could become an option); the only options are the exact flags
     `-n -s -z -E -r -u -b`, `-e WORD`, `--expression=WORD` (full spelling)
-    and `--sandbox` (counted only before `--`); `-i`, `-f`, `-l N`,
+    and `--sandbox` (counted only before `--`); no option may follow the
+    first operand, because with `POSIXLY_CORRECT` sed takes it as a file; `-i`, `-f`, `-l N`,
     `--expr=`, clusters such as `-ne` and any other option refuse; the
     script (every `-e`/`--expression` word, or else the first operand) must
     be a literal without the letter `e` unless `--sandbox` is given; file

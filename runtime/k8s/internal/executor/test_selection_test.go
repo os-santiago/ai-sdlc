@@ -52,7 +52,7 @@ func TestPromptsStateTheVerificationTestSelection(t *testing.T) {
 keeps the tests these arguments name out of its run, so verification never
 executes them:
 - -Dtest=!UIResourceTests,!*IT excludes the test classes (or Class#method tests) matching: UIResourceTests *IT
-- --ignore-glob=tests/e2e_*.py excludes the test files and directories matching: tests/e2e_*.py
+- --ignore-glob=tests/e2e_*.py excludes the test files and directories matching, relative to the repository root: tests/e2e_*.py
 `
 	for _, phrase := range []string{
 		"Put every new test that covers an acceptance criterion in a test class or file that verification executes, never in an excluded one.",

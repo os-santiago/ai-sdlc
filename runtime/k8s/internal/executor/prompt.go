@@ -509,7 +509,7 @@ executes them:
 	for _, e := range exclusions {
 		what := "the test classes (or Class#method tests) matching"
 		if e.Kind == project.TestPathExclusion {
-			what = "the test files and directories matching"
+			what = "the test files and directories matching, relative to the repository root"
 		}
 		fmt.Fprintf(&b, "- %s excludes %s: %s\n", e.Argument, what, strings.Join(e.Patterns, " "))
 	}
