@@ -543,3 +543,31 @@ func TestLineDiffFallsBackBeyondTheEditBound(t *testing.T) {
 		t.Fatal("fallback script", len(ops))
 	}
 }
+
+// Hunks returns the changed regions Patch writes, with the requested context
+// and each line's old and new numbers (issue #1026).
+func TestHunksNumberTheChangedRegionsByCandidateLine(t *testing.T) {
+	old := []byte("a\nb\nc\nd\ne\nf\ng\nh\n")
+	updated := []byte("a\nb\nc\nd\nE\nf\ng\nh\ni\n")
+	hunks := Hunks(old, updated, 1)
+	if len(hunks) != 2 {
+		t.Fatalf("hunks: %+v", hunks)
+	}
+	want := []HunkLine{{' ', 4, 4, "d"}, {'-', 5, 5, "e"}, {'+', 6, 5, "E"}, {' ', 6, 6, "f"}}
+	if fmt.Sprint(hunks[0].Lines) != fmt.Sprint(want) {
+		t.Fatalf("first hunk: %+v", hunks[0].Lines)
+	}
+	if first, last := hunks[0].NewRange(); first != 4 || last != 6 {
+		t.Fatalf("first hunk range: %d-%d", first, last)
+	}
+	if first, last := hunks[1].NewRange(); first != 8 || last != 9 || hunks[1].Lines[1] != (HunkLine{'+', 9, 9, "i"}) {
+		t.Fatalf("second hunk: %+v", hunks[1].Lines)
+	}
+	if Hunks(old, old, 3) != nil {
+		t.Fatal("equal contents have hunks")
+	}
+	removed := Hunks([]byte("a\nb\nc\n"), []byte("a\nc\n"), 0)
+	if first, last := removed[0].NewRange(); len(removed) != 1 || first != 2 || last != 2 {
+		t.Fatalf("removal: %+v", removed)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -29,6 +30,11 @@ type ReviewDispatcher struct {
 	Mailbox             Publisher
 	Authority           ReviewAuthority
 	ConfigurationDigest string
+	// Changes is the verified candidate's changed hunks (issue #1026): a
+	// compressed whole-file read of a changed file reaches the model with
+	// them first (reviewview.Changes.Rewrite). The zero value changes
+	// nothing.
+	Changes reviewview.Changes
 }
 type ReviewDelivery struct {
 	FailureStage                        string
@@ -122,9 +128,15 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// answer; the mailbox reply still binds the worker's own request digest.
 	// The journal keeps only the sent digest: the worker's digest of that turn
 	// stays in the mailbox envelope, and earlier turns record it unchanged.
+	// A compressed read of a file the candidate changed is sent with the
+	// candidate's changed hunks first, never larger (issue #1026); the
+	// hunks come from the verified delta, not from the worker or model.
 	sent := request.Payload
+	if rewritten, n := d.Changes.Rewrite(request.Payload); n > 0 && limits.Validate(rewritten) == nil {
+		sent = rewritten
+	}
 	if finalReviewTurn(request.Sequence, profile.MaxSteps) {
-		sent, err = finalReviewTurnPayload(request.Payload)
+		sent, err = finalReviewTurnPayload(sent)
 		if err == nil && len(sent) > modelmailbox.MaxRequestBytes {
 			stage = "request-too-large"
 			return result, ErrRejected

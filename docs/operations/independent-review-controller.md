@@ -92,6 +92,80 @@ block it, while the reviewer, told the change is unverified, judges whether it
 can break the project's CI. A review prompt without exclusions changes only by
 the rule above; its assignment bytes are unchanged.
 
+## Changed regions first
+
+The reviewer reads the candidate with SCC's `read_file`, and the pinned SCC
+compresses any tool result over 10 KiB to a 5000-character head and a
+3000-character tail. A changed test method in the middle of a 700-line test
+class was then invisible, and a review once requested changes because new
+tests were "not visible in the compressed output" (issue #1026). Three
+deterministic measures close that gap; none of them trusts the model, and none
+changes the review's budgets, fencing or verdict rules.
+
+**Changed-region-first reads.** Preparation builds the verified candidate's
+changed hunks (`reviewview.New`: the line diff of `candidate.Patch` between
+the fetched source and the candidate whose tree digest the command binds,
+three lines of context) and hands them to the review broker. When a model
+request carries a compressed whole-file `read_file` result (no `offset` or
+`limit`, exactly one SCC compression marker) of a file the candidate added or
+modified, the broker sends that result with the candidate's hunks first,
+numbered by candidate line and labelled as the candidate's changes, followed
+by the compressed output with its head shortened so the result is never
+larger than before (`reviewview.Changes.Rewrite`). The hunk section takes at
+most 4000 bytes or half the result; hunks beyond it are named by candidate
+line range. Each shown line is redacted (`secretscan.Redact`) and cut to 240
+bytes. Every other request byte keeps its value; a request without such a
+result is sent byte for byte. The journal records the request sent, and the
+mailbox reply still binds the worker's own request digest, as for the final
+turn. For example:
+
+```text
+[ai-sdlc: rest-villains/src/test/java/.../VillainServiceTests.java is larger than the read output limit, so this read was compressed. The candidate changed this file: its changed hunks, from the verified candidate diff, come first, numbered by candidate line ("+" added, "-" removed, " " unchanged context). Read any other part with read_file offset and limit.]
+@@ candidate lines 647-662 @@
+    647|   }
+    648|
++   650|   @Test
++   651|   void findStrongestVillainFound() {
++   652|     assertThat(service.findStrongestVillain()).isPresent();
+...
+[ai-sdlc: end of the candidate's changes. The compressed read_file output follows.]
+package io.quarkus.sample.villains;
+...
+[... Tool output compressed: 52740 chars → 8000 chars to prevent memory saturation ...]
+...
+```
+
+**Search before concluding absence.** Every review prompt carries
+`executor.ReviewAbsenceRule` as trusted text after the coverage rule:
+
+```text
+A compressed read_file output of a large file shows only part of it; for a
+file the candidate changed it starts with the candidate's changed hunks.
+Before concluding that a test, method or behaviour is absent, search for its
+name with search_text, or read the changed region with read_file offset and
+limit: "not visible in compressed output" is not evidence of absence while
+reads remain. The task data lists, when it fits, each changed file's changed
+candidate lines and the test methods the candidate added or modified.
+```
+
+**Changed lines and test methods.** The review data's body ends with a list
+of the candidate's changes (`reviewview.Changes.Note`): per added or modified
+file, its changed candidate line ranges and, for a test file, the test methods
+whose declaration the candidate added (`addedTestMethods`) or whose span it
+otherwise changed (`modifiedTestMethods`). Methods are found by name pattern,
+not parsed: JUnit-style annotations (`@Test`, `@ParameterizedTest`,
+`@RepeatedTest`, `@TestFactory`, `@TestTemplate`) in `.java` and `.kt` files,
+spanning to the brace that closes the body, and pytest `def test_*` functions
+in `test_*.py` and `*_test.py` files. Names must be plain identifiers; at most
+20 ranges and 40 methods per file are listed, the note is at most 6000 bytes
+(files that do not fit are counted, not listed), and it is left out when the
+review body or the serialized assignment would exceed its bound with it. The
+list sits inside the untrusted review data:
+
+```text
+Candidate changes, extracted deterministically from the verified diff (...): [{"path":"rest-villains/src/test/java/.../VillainServiceTests.java","changedLines":["649-658"],"addedTestMethods":["findStrongestVillainFound","findStrongestVillainNotFound"],"modifiedTestMethods":[]}].
+```
+
 ## Rejection feedback
 
 Schema 36 adds the private, append-only `review_feedback` table. After matching

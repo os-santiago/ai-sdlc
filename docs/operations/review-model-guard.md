@@ -275,8 +275,11 @@ The reviewer prompt states the budget the same way (`reviewBudgetGuidance`,
 like the generator's step notice): `maxSteps` read steps and model turns in
 total, a turn that asks for more reads than remain is not run, read the
 changed files listed under "Verified candidate file paths" and their tests
-first (there is no diff), never request more reads than remain, and keep a
-turn for the verdict; from read step `maxSteps - LowSteps(maxSteps) + 1` (step
+first (there is no diff; the review data lists their changed lines and
+changed test methods, and a compressed read of a changed file shows its
+changed hunks first, see
+[changed regions first](independent-review-controller.md#changed-regions-first)),
+never request more reads than remain, and keep a turn for the verdict; from read step `maxSteps - LowSteps(maxSteps) + 1` (step
 6 of 8) it reads nothing new unless the verdict depends on it.
 
 The reviewer step cap stays at 8. Raising it to 12 would need more than the

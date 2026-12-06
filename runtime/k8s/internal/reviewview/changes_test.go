@@ -1,0 +1,272 @@
+package reviewview
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
+)
+
+const testPath = "rest-villains/src/test/java/io/quarkus/sample/villains/VillainServiceTests.java"
+
+// villainTests returns a 700-line JUnit test class (one line per entry):
+// test methods of seven lines each after a header, then padding.
+// With strongest, the candidate's new test method is inserted from line 650.
+func villainTests(strongest bool) []string {
+	lines := []string{"package io.quarkus.sample.villains;", "", "import org.junit.jupiter.api.Test;", "", "class VillainServiceTests {"}
+	for i := 0; len(lines) < 640; i++ {
+		lines = append(lines,
+			"",
+			"  @Test",
+			fmt.Sprintf("  void existingBehaviourNumber%03dIsUnchangedByTheCandidate() {", i),
+			fmt.Sprintf("    var villain = service.findVillainById(%dL).orElseThrow(); // padding padding", i),
+			"    assertThat(villain).isNotNull(); // padding padding padding padding padding",
+			"    assertThat(villain.name).isNotBlank(); // padding padding padding padding",
+			"  }",
+		)
+	}
+	lines = lines[:649]
+	if strongest {
+		lines = append(lines,
+			"  @Test",
+			"  void findStrongestVillainFound() {",
+			"    assertThat(service.findStrongestVillain()).isPresent();",
+			"  }",
+			"",
+			"  @Test",
+			"  void findStrongestVillainNotFound() {",
+			"    assertThat(service.findStrongestVillain()).isEmpty();",
+			"  }",
+			"",
+		)
+	}
+	// The base file is ten lines shorter, so the change is an insertion.
+	target := 689
+	if strongest {
+		target = 699
+	}
+	for len(lines) < target {
+		lines = append(lines, "  // trailing helper comment line with enough text to fill the tail of the read")
+	}
+	return append(lines, "}")
+}
+
+func bundleOf(path, text string) workspacebundle.Bundle {
+	return workspacebundle.Bundle{Version: workspacebundle.Version, Files: []workspacebundle.File{{Path: path, Mode: 0644, Data: []byte(text)}}}
+}
+
+func changesOf(t *testing.T, path, before, after string) Changes {
+	t.Helper()
+	file := workspacebundle.File{Path: path, Mode: 0644, Data: []byte(after)}
+	return New(bundleOf(path, before), candidate.Delta{Changes: []candidate.Change{{Path: path, After: &file}}})
+}
+
+// sccRead is what the pinned SCC hands the model for a whole-file read_file
+// of text: the file and its line count, compressed to a 5000-character head
+// and a 3000-character tail when over 10 KiB (compressToolResult).
+func sccRead(text string) string {
+	content := text + fmt.Sprintf("\n\n[%d lines total]", strings.Count(text, "\n")+1)
+	if len(content) <= 10*1024 {
+		return content
+	}
+	return content[:5000] + fmt.Sprintf("\n\n[... Tool output compressed: %d chars → 8000 chars to prevent memory saturation ...]\n\n", len(content)) + content[len(content)-3000:]
+}
+
+// A 700-line file with a change at line 650: the compressed read SCC
+// produces shows neither new test, and the view shows the changed hunk
+// first, labelled as the candidate's change, within the same size.
+func TestCompressedReadOfAChangedFileShowsTheChangedHunkFirst(t *testing.T) {
+	before, after := strings.Join(villainTests(false), "\n"), strings.Join(villainTests(true), "\n")
+	if n := strings.Count(after, "\n") + 1; n != 700 {
+		t.Fatalf("fixture has %d lines", n)
+	}
+	compressed := sccRead(after)
+	if strings.Contains(compressed, "findStrongestVillainFound") || strings.Contains(compressed, "findStrongestVillainNotFound") {
+		t.Fatal("fixture: the compressed read already shows the change")
+	}
+	c := changesOf(t, testPath, before, after)
+	view, ok := View(c.Files[0], compressed, len(compressed))
+	if !ok {
+		t.Fatal("no view")
+	}
+	if len(view) > len(compressed) {
+		t.Fatalf("view %d bytes, compressed read %d", len(view), len(compressed))
+	}
+	for _, want := range []string{
+		"[ai-sdlc: " + testPath + " is larger than the read output limit, so this read was compressed. The candidate changed this file: its changed hunks, from the verified candidate diff, come first",
+		"@@ candidate lines 647-662 @@\n",
+		"+   650|   @Test\n+   651|   void findStrongestVillainFound() {\n",
+		"+   656|   void findStrongestVillainNotFound() {\n",
+		"[ai-sdlc: end of the candidate's changes. The compressed read_file output follows.]\npackage io.quarkus.sample.villains;",
+		"[... Tool output compressed: ",
+		"[700 lines total]",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("view lacks %q:\n%s", want, view[:min(len(view), 3000)])
+		}
+	}
+	if strings.Index(view, "findStrongestVillainFound") > strings.Index(view, "package io.quarkus") {
+		t.Fatal("the changed hunk is not first")
+	}
+	if !strings.HasSuffix(view, compressed[strings.Index(compressed, "\n\n[... Tool output compressed"):]) {
+		t.Fatal("the compressed tail changed")
+	}
+	if _, ok := View(c.Files[0], view, len(view)); ok {
+		t.Fatal("a view was rewritten again")
+	}
+	if _, ok := View(c.Files[0], after, len(after)); ok {
+		t.Fatal("an uncompressed read was rewritten")
+	}
+}
+
+// chatRequest is a review chat request whose assistant turn read path with
+// args and got content back.
+func chatRequest(t *testing.T, args, content string) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"model":      "m",
+		"max_tokens": 100,
+		"messages": []any{
+			map[string]any{"role": "system", "content": "review"},
+			map[string]any{"role": "user", "content": "task"},
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": args}}}},
+			map[string]any{"role": "tool", "tool_call_id": "call_1", "content": content},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestRewriteReplacesOnlyCompressedWholeFileReadsOfChangedFiles(t *testing.T) {
+	before, after := strings.Join(villainTests(false), "\n"), strings.Join(villainTests(true), "\n")
+	c := changesOf(t, testPath, before, after)
+	compressed := sccRead(after)
+	raw := chatRequest(t, `{"path":"`+testPath+`"}`, compressed)
+	out, n := c.Rewrite(raw)
+	if n != 1 || len(out) > len(raw) {
+		t.Fatalf("rewrote %d, %d -> %d bytes", n, len(raw), len(out))
+	}
+	var request struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(out, &request) != nil || len(request.Messages) != 4 {
+		t.Fatal("rewritten request is not the same conversation")
+	}
+	tool, _ := request.Messages[3].Content.(string)
+	if !strings.HasPrefix(tool, "[ai-sdlc: "+testPath) || !strings.Contains(tool, "void findStrongestVillainFound() {") {
+		t.Fatalf("tool result not rewritten: %.300s", tool)
+	}
+	if again, n := c.Rewrite(out); n != 0 || string(again) != string(out) {
+		t.Fatal("a rewritten request changed again")
+	}
+	for name, raw := range map[string][]byte{
+		"offset read":       chatRequest(t, `{"path":"`+testPath+`","offset":600}`, compressed),
+		"limit read":        chatRequest(t, `{"path":"`+testPath+`","limit":800}`, compressed),
+		"unchanged file":    chatRequest(t, `{"path":"rest-villains/pom.xml"}`, compressed),
+		"uncompressed read": chatRequest(t, `{"path":"`+testPath+`"}`, "short file\n\n[1 lines total]"),
+		"other tool":        []byte(strings.Replace(string(chatRequest(t, `{"path":"`+testPath+`"}`, compressed)), `"read_file"`, `"list_dir"`, 1)),
+	} {
+		if out, n := c.Rewrite(raw); n != 0 || string(out) != string(raw) {
+			t.Errorf("%s rewritten", name)
+		}
+	}
+	if out, n := (Changes{}).Rewrite(raw); n != 0 || string(out) != string(raw) {
+		t.Error("the zero view rewrote a request")
+	}
+}
+
+// Hunks that exceed the section budget are named by candidate line range,
+// and the view still fits the compressed read.
+func TestViewNamesHunksThatDoNotFit(t *testing.T) {
+	var before, after []string
+	for i := 0; i < 900; i++ {
+		line := fmt.Sprintf("line %04d with some ordinary filler text to make the file large enough", i)
+		before = append(before, line)
+		if i%30 == 15 {
+			line += " // changed by the candidate"
+		}
+		after = append(after, line)
+	}
+	text := strings.Join(after, "\n")
+	c := changesOf(t, "big.txt", strings.Join(before, "\n"), text)
+	compressed := sccRead(text)
+	view, ok := View(c.Files[0], compressed, len(compressed))
+	if !ok || len(view) > len(compressed) {
+		t.Fatalf("view %v, %d > %d", ok, len(view), len(compressed))
+	}
+	if !strings.Contains(view, "@@ candidate lines 13-19 @@") || !strings.Contains(view, "[ai-sdlc: more changed hunks do not fit this view; read them at candidate lines ") || !strings.Contains(view, "and ") {
+		t.Fatalf("view:\n%.6000s", view)
+	}
+	if !strings.Contains(view, "[ai-sdlc: the head of the compressed output below is shortened to make room for the changes above.]") {
+		t.Fatal("the shortened head is not said")
+	}
+}
+
+// The note lists, from the diff, the changed candidate lines of every
+// changed file and the test methods the candidate added or modified in each
+// test file (issue #1026).
+func TestNoteListsAddedAndModifiedTestMethodsFromTheDiff(t *testing.T) {
+	before := villainTests(false)
+	after := villainTests(true)
+	// Modify the body of an existing test, and the declaration of another.
+	after[8] = "    var villain = service.findVillainById(0L).orElseThrow(); // changed"
+	src := workspacebundle.Bundle{Version: workspacebundle.Version, Files: []workspacebundle.File{
+		{Path: testPath, Mode: 0644, Data: []byte(strings.Join(before, "\n"))},
+		{Path: "rest-villains/src/main/java/io/quarkus/sample/villains/VillainService.java", Mode: 0644, Data: []byte("class VillainService {\n}\n")},
+		{Path: "tests/test_api.py", Mode: 0644, Data: []byte("import pytest\n\n\ndef test_list():\n    assert list_villains() == []\n\n\ndef helper():\n    return 1\n")},
+	}}
+	javaTest := workspacebundle.File{Path: testPath, Mode: 0644, Data: []byte(strings.Join(after, "\n"))}
+	service := workspacebundle.File{Path: "rest-villains/src/main/java/io/quarkus/sample/villains/VillainService.java", Mode: 0644, Data: []byte("class VillainService {\n  Optional<Villain> findStrongestVillain() { return Optional.empty(); }\n}\n")}
+	pyTest := workspacebundle.File{Path: "tests/test_api.py", Mode: 0644, Data: []byte("import pytest\n\n\ndef test_list():\n    assert list_villains() == [] # changed\n\n\n@pytest.mark.parametrize('x', [1])\ndef test_strongest(x):\n    assert strongest()\n\n\ndef helper():\n    return 1\n")}
+	c := New(src, candidate.Delta{Changes: []candidate.Change{
+		{Path: service.Path, After: &service},
+		{Path: testPath, After: &javaTest},
+		{Path: pyTest.Path, After: &pyTest},
+	}})
+	note := c.Note()
+	if !strings.HasPrefix(note, NotePrefix) {
+		t.Fatalf("note: %s", note)
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(note, NotePrefix), ".")), &entries); err != nil {
+		t.Fatalf("note JSON: %v: %s", err, note)
+	}
+	got, _ := json.Marshal(entries)
+	want := `[{"changedLines":["2"],"path":"rest-villains/src/main/java/io/quarkus/sample/villains/VillainService.java"},` +
+		`{"addedTestMethods":["findStrongestVillainFound","findStrongestVillainNotFound"],"changedLines":["9","649-658"],"modifiedTestMethods":["existingBehaviourNumber000IsUnchangedByTheCandidate"],"path":"` + testPath + `"},` +
+		`{"addedTestMethods":["test_strongest"],"changedLines":["5-10"],"modifiedTestMethods":["test_list"],"path":"tests/test_api.py"}]`
+	if string(got) != want {
+		t.Fatalf("note entries:\n%s\nwant\n%s", got, want)
+	}
+	if (Changes{}).Note() != "" {
+		t.Fatal("no changes, but a note")
+	}
+}
+
+// A test file whose change touches no test method says so with empty lists,
+// and the note stays within MaxNoteBytes by leaving files out, saying how
+// many.
+func TestNoteIsBounded(t *testing.T) {
+	before, after := villainTests(false), villainTests(false)
+	after[0] = "package io.quarkus.sample.villains; // changed"
+	c := changesOf(t, testPath, strings.Join(before, "\n"), strings.Join(after, "\n"))
+	if note := c.Note(); !strings.Contains(note, `"addedTestMethods":[],"modifiedTestMethods":[]`) {
+		t.Fatalf("note: %s", note)
+	}
+	var many Changes
+	for i := 0; i < 200; i++ {
+		many.Files = append(many.Files, File{Path: fmt.Sprintf("src/main/java/a/very/long/package/path/Component%03d.java", i), Hunks: c.Files[0].Hunks})
+	}
+	note := many.Note()
+	if len(note) > MaxNoteBytes || !strings.Contains(note, "more changed files are not listed here.") {
+		t.Fatalf("note %d bytes: %.200s", len(note), note)
+	}
+}

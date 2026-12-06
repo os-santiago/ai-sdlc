@@ -169,33 +169,104 @@ func backtrack(trace [][]int, n, m int) []lineOp {
 	return ops
 }
 
-// writeHunks writes the hunks of the line diff from old to updated, which
-// differ: changes closer than twice the context are one hunk, as in git, and
-// each hunk has up to patchContext lines of context on each side, fewer only
-// at the start or the end of the file.
-func writeHunks(out *strings.Builder, old, updated []string) {
-	ops := lineDiff(old, updated)
+// hunkSpans groups the changes of ops into hunks: changes closer than twice
+// context are one hunk, as in git, and each hunk has up to context lines of
+// context on each side, fewer only at the start or the end of the file. It
+// returns each hunk's first and last op index.
+func hunkSpans(ops []lineOp, context int) [][2]int {
 	var changes []int
 	for k, op := range ops {
 		if op.kind != ' ' {
 			changes = append(changes, k)
 		}
 	}
+	var spans [][2]int
 	for c := 0; c < len(changes); {
 		last := c
-		for last+1 < len(changes) && changes[last+1]-changes[last]-1 <= 2*patchContext {
+		for last+1 < len(changes) && changes[last+1]-changes[last]-1 <= 2*context {
 			last++
 		}
 		from, to := changes[c], changes[last]
-		for lead := 0; lead < patchContext && from > 0 && ops[from-1].kind == ' '; lead++ {
+		for lead := 0; lead < context && from > 0 && ops[from-1].kind == ' '; lead++ {
 			from--
 		}
-		for trail := 0; trail < patchContext && to+1 < len(ops) && ops[to+1].kind == ' '; trail++ {
+		for trail := 0; trail < context && to+1 < len(ops) && ops[to+1].kind == ' '; trail++ {
 			to++
 		}
-		writeHunk(out, old, updated, ops[from:to+1])
+		spans = append(spans, [2]int{from, to})
 		c = last + 1
 	}
+	return spans
+}
+
+// writeHunks writes the hunks of the line diff from old to updated, which
+// differ, with git's patchContext lines of context (hunkSpans).
+func writeHunks(out *strings.Builder, old, updated []string) {
+	ops := lineDiff(old, updated)
+	for _, span := range hunkSpans(ops, patchContext) {
+		writeHunk(out, old, updated, ops[span[0]:span[1]+1])
+	}
+}
+
+// HunkLine is one line of a Hunk: Kind ' ' keeps a line, '-' removes one
+// and '+' adds one. New is the line's 1-based number in the updated file
+// (for '-', the number of the updated line it would precede), Old its
+// number in the old file (for '+', the old line it would precede). Text is
+// the line without its newline.
+type HunkLine struct {
+	Kind     byte
+	Old, New int
+	Text     string
+}
+
+// Hunk is one changed region of a file, with its context lines.
+type Hunk struct{ Lines []HunkLine }
+
+// NewRange returns the first and last updated-file line numbers the hunk
+// spans (1-based, inclusive); a hunk that only removes lines spans the
+// updated line it would precede.
+func (h Hunk) NewRange() (int, int) {
+	first, last := 0, 0
+	for _, line := range h.Lines {
+		if line.Kind == '-' {
+			continue
+		}
+		if first == 0 {
+			first = line.New
+		}
+		last = line.New
+	}
+	if first == 0 && len(h.Lines) > 0 {
+		first, last = h.Lines[0].New, h.Lines[0].New
+	}
+	return first, last
+}
+
+// Hunks returns the changed regions from old to updated, as the line diff
+// Patch writes, with up to context unchanged lines around each (changes
+// closer than twice context share a hunk). Equal contents have none. It is
+// deterministic and bounded like Patch's diff (maxDiffEdits).
+func Hunks(old, updated []byte, context int) []Hunk {
+	if context < 0 {
+		context = 0
+	}
+	a, b := splitLines(old), splitLines(updated)
+	ops := lineDiff(a, b)
+	var hunks []Hunk
+	for _, span := range hunkSpans(ops, context) {
+		var h Hunk
+		for _, op := range ops[span[0] : span[1]+1] {
+			line := HunkLine{Kind: op.kind, Old: op.i + 1, New: op.j + 1}
+			if op.kind == '+' {
+				line.Text = strings.TrimSuffix(strings.TrimSuffix(b[op.j], "\n"), "\r")
+			} else {
+				line.Text = strings.TrimSuffix(strings.TrimSuffix(a[op.i], "\n"), "\r")
+			}
+			h.Lines = append(h.Lines, line)
+		}
+		hunks = append(hunks, h)
+	}
+	return hunks
 }
 
 func writeHunk(out *strings.Builder, old, updated []string, ops []lineOp) {

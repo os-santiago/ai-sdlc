@@ -21,6 +21,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -95,6 +96,9 @@ type prepared struct {
 	// items is the round an external review repair candidate addressed,
 	// with its generator's declaration; nil for every other candidate.
 	items *externalreview.ReviewItems
+	// changes is the verified candidate's changed hunks, which the review
+	// broker puts first in a compressed read of a changed file (#1026).
+	changes reviewview.Changes
 }
 
 // reviewItems returns the review context of an external review repair
@@ -236,6 +240,8 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 		return prepared{}, e
 	}
 	note := excludedFilesNote(reviewBody, excluded)
+	changes := reviewview.New(source, delta)
+	note += changesNote(reviewBody+note, changes)
 	items, e := reviewItems(record)
 	if e != nil {
 		return prepared{}, e
@@ -243,8 +249,8 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	a := executor.Assignment{ExternalReviewItems: items, Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody + note, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt, TestExclusions: exclusions}
 	assignment, _ := json.Marshal(a)
 	if _, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now()); e != nil && note != "" {
-		// The note is optional context: a review that fits without it is
-		// prepared without it (the assignment's own bounds decide).
+		// The notes are optional context: a review that fits without them
+		// is prepared without them (the assignment's own bounds decide).
 		a.Body = reviewBody
 		assignment, _ = json.Marshal(a)
 		_, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now())
@@ -265,7 +271,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 		return prepared{}, ErrReview
 	}
 	run := store.ReviewRun{ID: store.ReviewID(id, authority.Digest(raw), a.ProfileSHA256, config.Digest(), authority.Digest(assignment)), VerificationID: id, CandidateID: command.CandidateID, WorkItem: command.WorkItemID, BehaviorDigest: authority.Digest(raw), ProfileDigest: a.ProfileSHA256, ConfigurationDigest: config.Digest(), AssignmentDigest: authority.Digest(assignment), ExpiresAt: time.UnixMilli(command.ExpiresAt)}
-	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items}, nil
+	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes}, nil
 }
 
 type currentAuthority struct {
@@ -332,6 +338,19 @@ func excludedFilesNote(body string, excluded []string) string {
 	raw, _ := json.Marshal(excluded)
 	note := "\n\nChanged files that verification's test selection excludes, so verification never executed their tests: " + string(raw) + "."
 	if len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
+}
+
+// changesNote is the review data's deterministic list of the candidate's
+// changes (reviewview.Changes.Note: changed candidate lines per file and the
+// test methods added or modified per test file, issue #1026), or "" when
+// there are none or it does not fit the body bound after body. Like
+// excludedFilesNote it never refuses a review that fits without it.
+func changesNote(body string, changes reviewview.Changes) string {
+	note := changes.Note()
+	if note == "" || len(body)+len(note) > executor.MaxBodyBytes {
 		return ""
 	}
 	return note
