@@ -49,12 +49,12 @@ const (
 // arguments, and the words of a "sh -c" or "bash -c" script, that are a
 // Maven -Dtest= selection with !PATTERN entries or a pytest --ignore= or
 // --ignore-glob= option. A script's commands count separately: an exclusion
-// holds only when every command of the script that runs the same program
+// holds only when every command of the script that may run the same tests
 // carries the same argument, so a later run of the excluded tests (pytest
-// --ignore=it; pytest it) states no exclusion. Identical arguments count
-// once, in command order. It recognizes the selection syntax of these runners
-// only; any other command yields none, which keeps every prompt and review
-// unchanged.
+// --ignore=it; env pytest it) states no exclusion (runsSameTests). Identical
+// arguments count once, in command order. It recognizes the selection syntax
+// of these runners only; any other command yields none, which keeps every
+// prompt and review unchanged.
 func TestExclusions(command []string) []TestExclusion {
 	invocations := commandInvocations(command)
 	var out []TestExclusion
@@ -63,7 +63,7 @@ func TestExclusions(command []string) []TestExclusion {
 		program := invocationProgram(words)
 		for _, word := range words {
 			e, ok := testExclusion(word)
-			if !ok || seen[e.Argument] || len(out) == MaxTestExclusions || !everyRunExcludes(invocations, program, word) {
+			if !ok || seen[e.Argument] || len(out) == MaxTestExclusions || !everyRunExcludes(invocations, program, e.Kind, word) {
 				continue
 			}
 			seen[e.Argument] = true
@@ -73,15 +73,40 @@ func TestExclusions(command []string) []TestExclusion {
 	return out
 }
 
-// everyRunExcludes reports whether every invocation of program carries the
-// argument word.
-func everyRunExcludes(invocations [][]string, program, word string) bool {
+// testRunners are the program base names that run the tests an exclusion of
+// a kind names: Maven for a class exclusion, pytest for a path exclusion.
+var testRunners = map[string][]string{
+	TestClassExclusion: {"mvn", "mvnw", "mvnDebug"},
+	TestPathExclusion:  {"pytest", "py.test"},
+}
+
+// everyRunExcludes reports whether every invocation that may run the tests
+// of an exclusion of kind (runsSameTests) carries the argument word.
+func everyRunExcludes(invocations [][]string, program, kind, word string) bool {
 	for _, words := range invocations {
-		if invocationProgram(words) == program && !slices.Contains(words, word) {
+		if runsSameTests(words, program, kind) && !slices.Contains(words, word) {
 			return false
 		}
 	}
 	return true
+}
+
+// runsSameTests reports whether an invocation may run the tests of an
+// exclusion of kind carried by a run of program: its own program is that
+// program, or any of its words names program or a runner of kind. Naming
+// counts anywhere in the words, so a wrapper (env, timeout, python -m) still
+// counts; a false match only drops an exclusion, never states one.
+func runsSameTests(words []string, program, kind string) bool {
+	if invocationProgram(words) == program {
+		return true
+	}
+	for _, w := range words {
+		base := path.Base(w)
+		if base == program || slices.Contains(testRunners[kind], base) {
+			return true
+		}
+	}
+	return false
 }
 
 // invocationProgram is the base name of an invocation's first word that is
@@ -113,8 +138,9 @@ const unresolvedWord = "\\unresolved"
 
 // scriptCommands splits a script into commands of words: newlines and ;&|()
 // separate commands, whitespace separates words, single and double quotes
-// are removed, and an unquoted # that starts a word starts a comment up to
-// the end of the line. A word with a $, backquote or backslash outside single
+// are removed, an unquoted backslash keeps the next character in the word,
+// and an unquoted # that starts a word starts a comment up to the end of the
+// line. A word with a $, backquote or backslash outside single
 // quotes (an expansion or escape) becomes unresolvedWord. This is enough to
 // find the selection arguments a reviewed script passes; it is not a shell
 // parser, and a word it splits wrongly simply matches no selection syntax.
@@ -123,7 +149,7 @@ func scriptCommands(script string) [][]string {
 	var words []string
 	var word strings.Builder
 	var quote rune
-	started, unresolved, comment := false, false, false
+	started, unresolved, comment, escaped := false, false, false, false
 	flushWord := func() {
 		if started {
 			if unresolved {
@@ -144,6 +170,10 @@ func scriptCommands(script string) [][]string {
 	}
 	for _, r := range script {
 		switch {
+		case escaped:
+			// The escaped character belongs to the word, whatever it is.
+			escaped = false
+			word.WriteRune(r)
 		case comment:
 			if r == '\n' {
 				comment = false
@@ -158,6 +188,8 @@ func scriptCommands(script string) [][]string {
 			word.WriteRune(r)
 		case r == '\'' || r == '"':
 			quote, started = r, true
+		case r == '\\' && quote == 0:
+			escaped, unresolved, started = true, true, true
 		case r == '#' && !started:
 			comment = true
 		case r == ' ' || r == '\t':

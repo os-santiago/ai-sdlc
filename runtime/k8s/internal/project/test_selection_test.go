@@ -87,6 +87,11 @@ func TestScriptExclusionsHoldForEveryRunAndOnlyLiterally(t *testing.T) {
 		`mvn '-Dtest=!Outer$InnerIT'`:                                                    {"-Dtest=!Outer$InnerIT"},
 		`mvn "-Dtest=!Outer$InnerIT"`:                                                    nil,
 		"CI=true pytest --ignore=tests/it; echo done":                                    {"--ignore=tests/it"},
+		"pytest --ignore=tests/integration; env pytest tests/integration":                nil,
+		"pytest --ignore=tests/integration; timeout 60 python3 -m pytest tests":          nil,
+		"mvn '-Dtest=!*IT' test; ./mvnw verify":                                          nil,
+		`pytest tests/unit\ --ignore=tests/integration`:                                  nil,
+		`pytest tests/unit\ x --ignore=tests/it`:                                         {"--ignore=tests/it"},
 	} {
 		var got []string
 		for _, e := range TestExclusions([]string{"sh", "-c", script}) {

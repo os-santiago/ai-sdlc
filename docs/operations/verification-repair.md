@@ -369,10 +369,13 @@ the new tests failed). Now:
   argument or as a word of a `sh -c` or `bash -c` script; arguments and
   patterns outside a conservative charset (no spaces, quotes, angle brackets
   or backslashes) are ignored. In a script, an exclusion holds only when
-  every command that runs the same program carries the same argument (so
-  `pytest --ignore=it; pytest it` states none), an unquoted `#` that starts a
-  word starts a comment, and a word with an expansion or escape (`$`,
-  backquote or backslash outside single quotes) is never stated. Any other
+  every command that may run the same tests carries the same argument: a
+  command whose program is the same, or with any word that names it or the
+  kind's runner (`mvn`, `mvnw`, `pytest`), so `pytest --ignore=it; env pytest
+  it` states none. An unquoted backslash keeps the next character (an escaped
+  space) in the word, an unquoted `#` that starts a word starts a comment,
+  and a word with an expansion or escape (`$`, backquote or backslash outside
+  single quotes) is never stated. Any other
   command yields none, and its assignments and prompts are unchanged;
 - a generation whose assignment carries exclusions gets, after the workspace
   guidance and before the issue data, this trusted statement and rule
