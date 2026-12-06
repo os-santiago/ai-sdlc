@@ -32,8 +32,11 @@ and the identical request is retried once
 Any other ambiguous write, and every ambiguous branch or pull request write,
 quarantines publication until read-only
 [reconciliation](publication-reconciliation.md) resolves it; the installer
-cannot resume or adopt it. Upgrading in place applies migration 0061 and
-reconciles an effect that an earlier release left quarantined.
+cannot resume or adopt it. Upgrading in place applies migration 0061. An
+effect that an earlier release left quarantined is then observed again after
+the settle window, and is resolved only when the forge proves its outcome;
+for example an absent branch stays `unproven` and a different object stays
+`mismatch`, both quarantined until an operator acts.
 
 The bounded pilot writes only the two reviewed locale-recipe files and enforces
 `[skip release]` to keep Homedir's public VPS release workflow out of local

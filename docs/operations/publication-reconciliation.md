@@ -103,12 +103,15 @@ content-addressed: they keep the single attempt and the settle window.
 - One lookup per attempt and at most one retry per tree or commit, within the
   claim (120 s) and the run's budget. A slow or failing read keeps the
   quarantine.
-- A source snapshot whose tree GitHub would represent differently (for
-  example a symlink or submodule, which the source bundle does not carry)
-  already fails the write's own SHA check. The lookup then finds no object
-  under the computed SHA, and the retry's response names another SHA, which
-  the writer refuses (`mismatch`): the effect stays uncertain and quarantines
-  as before.
+- The computed tree covers regular and executable files only. A source with
+  a symlink or a submodule never reaches a write: the source fetch refuses it
+  (`sourcefetch`), and the publication stops at the `source` stage, before any
+  claim, effect or lookup. Look there, not at the lookup, when diagnosing it.
+- A `201` that names another object on the first attempt is not ambiguous:
+  no lookup runs and the effect quarantines (`mismatch`). After an ambiguous
+  first attempt and a proven absence, a retry whose `201` names another
+  object is refused the same way, and the retry stays uncertain and
+  quarantines.
 - A release without the read-only view (no `Observer`) behaves as before.
 
 ## When it runs
@@ -390,8 +393,9 @@ configuration upgrade applies it like the other relaxations
 (`store.RelaxationMigrations`). It adds no setting, column, role or privilege;
 the release manager already holds the column grants it writes. Against a
 schema without 0061 the journal refuses the retry's row: the request then
-fails with its first attempt known unsent, so nothing is quarantined, and the
-issue is re-delivered as below.
+fails with its first attempt known unsent, so nothing is quarantined. The
+runtime does not re-deliver the issue itself: an operator re-labels it, as
+described in [re-delivery](#re-delivery-is-an-operator-action-decision-can-be-changed-later).
 
 Reconciliation itself needs no new setting, migration or database privilege.
 The reconciler uses

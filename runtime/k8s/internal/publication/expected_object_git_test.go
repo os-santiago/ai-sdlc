@@ -3,6 +3,7 @@ package publication
 import (
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,10 @@ func TestExpectedObjectSHAsMatchRealGitObjects(t *testing.T) {
 		"GIT_AUTHOR_DATE=" + date.Format(time.RFC3339), "GIT_COMMITTER_DATE=" + date.Format(time.RFC3339)}
 	run := func(stdin string, args ...string) string {
 		cmd := exec.Command("git", append([]string{"-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-C", dir}, args...)...)
-		cmd.Env = append(os.Environ(), env...)
+		// Inherited Git variables (GIT_INDEX_FILE, GIT_DIR, ...) would point
+		// git at another repository's index; only the fixture's apply.
+		inherited := slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+		cmd.Env = append(inherited, env...)
 		cmd.Stdin = strings.NewReader(stdin)
 		out, e := cmd.Output()
 		if e != nil {
