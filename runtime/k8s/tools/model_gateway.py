@@ -24,6 +24,17 @@ The adapters' rewrite guard (``AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD``, default
 ``write_file`` (a whole rewrite, or a new file copying a read one) and a
 destructive ``edit_file`` (one deleting much of a read file) only from
 the request's own messages, never the workspace.
+
+A completion that fails with a transient upstream failure (``transient``: a
+backend failure without an HTTP status, such as a connection reset or an
+interrupted stream, or an upstream HTTP 502, 503, 504 or 529) is attempted once
+more inside the same call (``TRANSIENT_RETRIES``), only when at least
+``TRANSIENT_RETRY_MIN_SECONDS`` of the call's budget remain and the adapter
+keeps to the deadline it is given. The retry ends at the original deadline. It
+is the same logical call: the broker still sees one request and one response,
+the failed attempt's partial answer is discarded, and each attempt keeps the
+adapter's own response bounds. The call's one event records it
+(``"retried": 1``, ``"retriedReason"``).
 """
 import hmac
 import json
@@ -57,11 +68,24 @@ STAGGER_MAX = 120
 RECHECK_FRACTION = 0.8
 # The broker's remaining wait for this call (modelbroker.CallSecondsHeader).
 CALL_SECONDS_HEADER = "X-AI-SDLC-Call-Seconds"
+# One more attempt after a transient upstream failure (issue #1006), only when
+# at least this much of the call's budget remains: the observed failures came
+# 30-70 s into calls of about 250 s, a retry with less time rarely finishes a
+# real turn, and failing then names the first cause instead of a ``deadline``.
+TRANSIENT_RETRIES = 1
+TRANSIENT_RETRY_MIN_SECONDS = 30
+# A short pause before the retry lets a reset connection or a restarting
+# upstream settle; it is counted in the call's budget.
+TRANSIENT_RETRY_PAUSE_SECONDS = 1
+# Upstream HTTP statuses retried: gateway errors, unavailable and Anthropic's
+# "overloaded". Any other status (a refused, unauthorized, rate-limited or
+# invalid request) is deterministic or the provider's decision: never retried.
+TRANSIENT_STATUSES = frozenset((502, 503, 504, 529))
 
 
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
              degenerate_retries=0, withheld=0, rewrite_retries=0, rewrite_passed=0, copy_retries=0, copy_passed=0,
-             delete_retries=0, delete_passed=0):
+             delete_retries=0, delete_passed=0, retried_reason=None):
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
@@ -71,7 +95,9 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     (``copyRetries``, ``copyPassed``) and a refused destructive edit_file
     (``deleteRetries``, ``deletePassed``), each present only as 1, and, when the installation
     narrows the tools, how many tool definitions the model did not see
-    (``toolsWithheld``). Never request or response content, tool names or paths.
+    (``toolsWithheld``). A call attempted once more after a transient upstream
+    failure records ``"retried": 1`` and the first attempt's bounded class
+    (``retriedReason``). Never request or response content, tool names or paths.
     Logging never changes the response: a failed write is ignored."""
     event = {"event": "model-call", "outcome": outcome, "seconds": round(time.monotonic() - started, 1), "budgetSeconds": seconds}
     if reason is not None:
@@ -90,6 +116,8 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
             event[key] = value
     if type(withheld) is int and 0 < withheld <= 64:
         event["toolsWithheld"] = withheld
+    if retried_reason in TRANSIENT_CLASSES:
+        event["retried"], event["retriedReason"] = 1, retried_reason
     try:
         print(json.dumps(event), flush=True)
     except (OSError, ValueError):
@@ -125,6 +153,29 @@ def failure_class(error):
     return "other"
 
 
+# The failure classes a retry may follow; only "backend" today.
+TRANSIENT_CLASSES = ("backend",)
+
+
+def transient(error):
+    """Whether ``error`` is a transient upstream failure worth one more attempt:
+    a backend failure with no HTTP status (connection refused or reset, a
+    socket timeout before the deadline, a stream cut off or reporting an
+    error), or with a status in ``TRANSIENT_STATUSES``. A deadline, a refused
+    or invalid request or answer, a truncated, degenerate or oversized answer
+    and any other status are never transient."""
+    if failure_class(error) not in TRANSIENT_CLASSES:
+        return False
+    status = getattr(error, "upstream_status", None)
+    return status is None or status in TRANSIENT_STATUSES
+
+
+def _retries(first, second, name):
+    """A guard counter (0 or 1) over both attempts of one call."""
+    return max(getattr(first, name, 0) if type(getattr(first, name, 0)) is int else 0,
+               getattr(second, name, 0) if type(getattr(second, name, 0)) is int else 0)
+
+
 class GatewayHandler(Handler):
     def complete_request(self, request):
         profile = self.server.profile
@@ -138,24 +189,53 @@ class GatewayHandler(Handler):
             # what the model is offered; the broker's own records and policy
             # are unchanged. Proposals for a withheld tool are then unknown.
             request, withheld = narrow_tools(request, self.server.tools)
-            completion = self.server.adapter.complete(request, seconds)
+        except Exception as error:
+            log_call("failed", started, seconds, reason=failure_class(error), withheld=withheld)
+            raise
+        first = retried_reason = None
+        try:
+            try:
+                completion = self.server.adapter.complete(request, seconds)
+            except Exception as error:
+                remaining = self.retry_seconds(error, started, seconds)
+                if remaining is None:
+                    raise
+                # The same logical call: one broker request, one response and
+                # one event; the failed attempt's partial answer is discarded.
+                first, retried_reason = error, failure_class(error)
+                completion = self.server.adapter.complete(request, remaining)
         except Exception as error:
             log_call("failed", started, seconds, reason=failure_class(error),
-                     degenerate_retries=getattr(error, "degenerate_retries", 0), withheld=withheld,
-                     rewrite_retries=getattr(error, "rewrite_retries", 0),
-                     copy_retries=getattr(error, "copy_retries", 0),
-                     delete_retries=getattr(error, "delete_retries", 0))
+                     degenerate_retries=_retries(first, error, "degenerate_retries"), withheld=withheld,
+                     rewrite_retries=_retries(first, error, "rewrite_retries"),
+                     copy_retries=_retries(first, error, "copy_retries"),
+                     delete_retries=_retries(first, error, "delete_retries"), retried_reason=retried_reason)
             raise
         log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
                  recounted=getattr(completion, "edit_patches_recounted", 0),
-                 degenerate_retries=getattr(completion, "degenerate_retries", 0), withheld=withheld,
-                 rewrite_retries=getattr(completion, "rewrite_retries", 0),
+                 degenerate_retries=_retries(first, completion, "degenerate_retries"), withheld=withheld,
+                 rewrite_retries=_retries(first, completion, "rewrite_retries"),
                  rewrite_passed=getattr(completion, "rewrite_passed", 0),
-                 copy_retries=getattr(completion, "copy_retries", 0),
+                 copy_retries=_retries(first, completion, "copy_retries"),
                  copy_passed=getattr(completion, "copy_passed", 0),
-                 delete_retries=getattr(completion, "delete_retries", 0),
-                 delete_passed=getattr(completion, "delete_passed", 0))
+                 delete_retries=_retries(first, completion, "delete_retries"),
+                 delete_passed=getattr(completion, "delete_passed", 0), retried_reason=retried_reason)
         return completion.message
+
+    def retry_seconds(self, error, started, seconds):
+        """The budget left for the one retry of a transient failure, ending at
+        the call's original deadline, or ``None`` when it is not retried: a
+        failure that is not transient, an adapter that does not keep to the
+        seconds it is given (the agent CLI runs on its own timeout), or less
+        than ``TRANSIENT_RETRY_MIN_SECONDS`` left after the pause."""
+        if TRANSIENT_RETRIES < 1 or not transient(error) or not getattr(self.server.adapter, "honors_deadline", False):
+            return None
+        deadline = started + seconds
+        if deadline - time.monotonic() < TRANSIENT_RETRY_MIN_SECONDS + TRANSIENT_RETRY_PAUSE_SECONDS:
+            return None
+        time.sleep(TRANSIENT_RETRY_PAUSE_SECONDS)
+        remaining = deadline - time.monotonic()
+        return remaining if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None
 
     def call_seconds(self, profile):
         """The benchmarked timeout admits the model; each real call may run up

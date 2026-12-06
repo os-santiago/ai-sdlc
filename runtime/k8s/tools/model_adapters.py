@@ -1232,6 +1232,15 @@ def _exchange(url, payload, headers, seconds, read):
         if deadline.expired.is_set():  # a body cut short by the deadline
             raise RuntimeError("completion deadline exceeded") from None
         raise stop.error from None
+    except urllib.error.HTTPError as failure:
+        # Same message (and log class) as any other backend failure; the
+        # status lets the gateway retry only a transient one (502/503/504).
+        if deadline.expired.is_set():
+            raise RuntimeError("completion deadline exceeded") from None
+        error = RuntimeError("completion backend failed")
+        error.upstream_status = failure.code if type(failure.code) is int else 0
+        failure.close()
+        raise error from None
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException, AttributeError):
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
