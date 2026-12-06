@@ -130,17 +130,17 @@ func fetchSource(ctx context.Context, repo, sha string) (workspacebundle.Bundle,
 // Run takes only an identifier from the signed durable queue. No branch, patch,
 // model answer, target URL or permission can be supplied by an external caller.
 func Run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport) (Proof, error) {
-	return run(ctx, db, policy, review, id, writer, nil, fetchSource, time.Now)
+	return run(ctx, db, policy, review, id, writer, nil, fetchSource, time.Now, lookup{})
 }
 
 // RunRepublishing is Run with a republisher, which an external review repair
 // candidate requires (its command carries ExternalReview). Without one such a
 // candidate stops at "configuration"; no other candidate uses it.
 func RunRepublishing(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport, republisher Republisher) (Proof, error) {
-	return run(ctx, db, policy, review, id, writer, republisher, fetchSource, time.Now)
+	return run(ctx, db, policy, review, id, writer, republisher, fetchSource, time.Now, lookup{})
 }
 
-func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport, republisher Republisher, fetch SourceLoader, now func() time.Time) (proof Proof, err error) {
+func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader, review ReviewLoader, id string, writer Transport, republisher Republisher, fetch SourceLoader, now func() time.Time, look lookup) (proof Proof, err error) {
 	if db == nil || policy == nil || review == nil || writer == nil || fetch == nil || now == nil {
 		return proof, ControllerError{Stage: "configuration"}
 	}
@@ -258,20 +258,22 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	// class is the bounded writer class of the last forge write that failed.
 	class := ""
-	effect := func(kind string, invoke func(publication.WriteFence) (store.PublicationReceipt, error)) error {
-		var intent store.PublicationEffect
-		calls := 0
+	// send makes one attempt of kind: the writer's pre-send fence (call 1)
+	// journals a fresh intent, and call 2 re-checks authority after the
+	// forge answered.
+	send := func(kind string, invoke func(publication.WriteFence) (store.PublicationReceipt, error)) attempt {
+		var a attempt
 		transportFence := func(ctx context.Context, digest string) error {
 			if !workspacebundle.ValidDigest(digest) {
 				return publication.ErrPublication
 			}
-			calls++
-			if calls == 1 {
+			a.calls++
+			if a.calls == 1 {
 				if fence(ctx) != nil {
 					return publication.ErrPublication
 				}
 				var e error
-				intent, e = db.BeginPublicationEffect(ctx, claim, kind, digest)
+				a.intent, e = db.BeginPublicationEffect(ctx, claim, kind, digest)
 				if e != nil {
 					return e
 				}
@@ -279,69 +281,116 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 					cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
 					defer stop()
 					// Still in the writer's pre-send callback: transport has not started.
-					_ = db.SealPublicationNotSent(cleanup, intent)
+					_ = db.SealPublicationNotSent(cleanup, a.intent)
 					return publication.ErrPublication
 				}
 				return nil
 			}
-			if calls != 2 || intent.RequestDigest != digest {
+			if a.calls != 2 || a.intent.RequestDigest != digest {
 				return publication.ErrPublication
 			}
 			return fence(ctx)
 		}
-		receipt, e := invoke(transportFence)
-		if republishNotSent(e, calls, intent.Token != "") {
+		a.receipt, a.err = invoke(transportFence)
+		return a
+	}
+	acknowledge := func(a attempt, receipt store.PublicationReceipt) (store.PublicationReceipt, error) {
+		if fence(ctx) != nil || db.AcknowledgePublicationEffect(ctx, a.intent, receipt) != nil || fence(ctx) != nil {
+			return store.PublicationReceipt{}, publication.ErrPublication
+		}
+		return receipt, nil
+	}
+	// effect journals and sends kind. For a tree or commit (expect is set)
+	// an ambiguous failure is resolved within the claim by reading the
+	// expected content-addressed object (resolveByLookup).
+	effect := func(kind string, invoke func(publication.WriteFence) (store.PublicationReceipt, error), expect func() (publication.Expectation, error)) (store.PublicationReceipt, error) {
+		a := send(kind, invoke)
+		if republishNotSent(a.err, a.calls, a.intent.Token != "") {
 			// The republisher returned before its pre-send fence passed (the
 			// branch had already moved, or the fence refused call 2): no write
 			// was sent, so the intent is sealed and nothing is quarantined.
 			cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
 			defer stop()
-			_ = db.SealPublicationNotSent(cleanup, intent)
-			return publication.ErrPublication
+			_ = db.SealPublicationNotSent(cleanup, a.intent)
+			return store.PublicationReceipt{}, publication.ErrPublication
 		}
-		if e != nil || calls != 2 || intent.Token == "" || receipt.Kind != kind {
-			return publication.ErrPublication
+		for retried := false; ; retried = true {
+			if a.err == nil && a.calls == 2 && a.intent.Token != "" && a.receipt.Kind == kind {
+				return acknowledge(a, a.receipt)
+			}
+			if expect == nil || look.observer == nil || !lookupEligible(a, class) {
+				return store.PublicationReceipt{}, publication.ErrPublication
+			}
+			x, state := resolveByLookup(ctx, look.observer, fence, a.intent, expect)
+			switch state {
+			case publication.ObservedExact:
+				// The expected object exists: the same evidence the
+				// creation response would have given (its SHA, and for a
+				// commit its tree, parent, message and identity).
+				look.logf("publication lookup: effect=%s outcome=%s", kind, ResolvedByLookup)
+				class = ""
+				return acknowledge(a, store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: kind, SHA: x.SHA})
+			case publication.ObservedAbsent:
+				// Proven absent: the attempt is recorded not sent and the
+				// identical request is sent exactly once more, as a fresh
+				// effect. A retry is never retried.
+				if retried || db.RecordPublicationEffectAbsent(ctx, a.intent, x.SHA) != nil {
+					look.logf("publication lookup: effect=%s outcome=%s", kind, lookupStays(retried, state))
+					return store.PublicationReceipt{}, publication.ErrPublication
+				}
+				look.logf("publication lookup: effect=%s outcome=%s", kind, RetriedAfterAbsent)
+				class = ""
+				a = send(kind, invoke)
+			default:
+				look.logf("publication lookup: effect=%s outcome=%s", kind, lookupStays(retried, state))
+				return store.PublicationReceipt{}, publication.ErrPublication
+			}
 		}
-		if fence(ctx) != nil || db.AcknowledgePublicationEffect(ctx, intent, receipt) != nil {
-			return publication.ErrPublication
-		}
-		return fence(ctx)
 	}
 	stage = "tree"
-	if effect("tree", func(f publication.WriteFence) (store.PublicationReceipt, error) {
+	if _, e := effect("tree", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 		sha, e := writer.CreateTree(ctx, f, plan)
 		class = publication.StopClass(e)
 		if e != nil || sha != plan.ExpectedTreeSHA {
 			return store.PublicationReceipt{}, publication.ErrPublication
 		}
 		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "tree", SHA: sha}, nil
-	}) != nil {
+	}, func() (publication.Expectation, error) {
+		// The tree's identity is computed from the planned files.
+		return publication.ExpectTree(plan, c.SourceSHA)
+	}); e != nil {
 		return proof, ControllerError{Stage: stage, Class: class}
 	}
 	stage = "commit"
-	commit := ""
-	if effect("commit", func(f publication.WriteFence) (store.PublicationReceipt, error) {
-		var e error
-		// A republished commit's only parent is the head it fast-forwards
-		// (republishAuthority checked that the target's is the command's).
-		commit, e = writer.CreateCommit(ctx, f, plan, publication.CommitParent(c), claim.CommitTime)
+	// A republished commit's only parent is the head it fast-forwards
+	// (republishAuthority checked that the target's is the command's).
+	parent := publication.CommitParent(c)
+	written, e := effect("commit", func(f publication.WriteFence) (store.PublicationReceipt, error) {
+		sha, e := writer.CreateCommit(ctx, f, plan, parent, claim.CommitTime)
 		class = publication.StopClass(e)
-		if e != nil || !workspacebundle.ValidSourceSHA(commit) {
+		if e != nil || !workspacebundle.ValidSourceSHA(sha) {
 			return store.PublicationReceipt{}, publication.ErrPublication
 		}
-		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "commit", SHA: commit}, nil
-	}) != nil {
+		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "commit", SHA: sha}, nil
+	}, func() (publication.Expectation, error) {
+		// The commit's identity is computed from the journaled request:
+		// the plan's tree, message and identity, the parent, and the
+		// claim's commit time as author and committer date.
+		return publication.ExpectCommit(plan, parent, claim.CommitTime)
+	})
+	if e != nil {
 		return proof, ControllerError{Stage: stage, Class: class}
 	}
+	commit := written.SHA
 	if target != nil {
 		stage = "republish"
-		if effect("republish", func(f publication.WriteFence) (store.PublicationReceipt, error) {
+		if _, e := effect("republish", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 			e := republisher.FastForward(ctx, f, target.Branch, target.ParentHeadSHA, commit)
 			if e != nil {
 				return store.PublicationReceipt{}, e
 			}
 			return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "republish", SHA: commit, Branch: target.Branch, PullRequest: target.PullRequest}, nil
-		}) != nil {
+		}, nil); e != nil {
 			return proof, ControllerError{Stage: stage}
 		}
 		stage = "proof"
@@ -358,19 +407,19 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return proof, nil
 	}
 	stage = "branch"
-	if effect("branch", func(f publication.WriteFence) (store.PublicationReceipt, error) {
+	if _, e := effect("branch", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 		e := writer.CreateBranch(ctx, f, plan, commit)
 		class = publication.StopClass(e)
 		if e != nil {
 			return store.PublicationReceipt{}, e
 		}
 		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "branch", SHA: commit, Branch: plan.Branch}, nil
-	}) != nil {
+	}, nil); e != nil {
 		return proof, ControllerError{Stage: stage, Class: class}
 	}
 	stage = "pull-request"
 	number := 0
-	if effect("pull-request", func(f publication.WriteFence) (store.PublicationReceipt, error) {
+	if _, e := effect("pull-request", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 		pr, e := writer.CreatePullRequest(ctx, f, plan, c.SourceSHA, commit, planDigest)
 		class = publication.StopClass(e)
 		if e != nil || pr.HeadSHA != commit || pr.Branch != plan.Branch || pr.Number < 1 {
@@ -378,7 +427,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		}
 		number = pr.Number
 		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "pull-request", SHA: commit, Branch: plan.Branch, PullRequest: number}, nil
-	}) != nil {
+	}, nil); e != nil {
 		return proof, ControllerError{Stage: stage, Class: class}
 	}
 	stage = "proof"
@@ -511,7 +560,9 @@ type Runtime struct {
 	// whose round was never recorded as pushed.
 	ExternalReview bool
 	// Reconciler and Observer, when both set, resolve an uncertain effect
-	// that quarantines publication by a read-only forge observation.
+	// that quarantines publication by a read-only forge observation. The
+	// Observer alone also resolves an ambiguous tree or commit write within
+	// its claim (resolveByLookup).
 	Reconciler *publicationrecovery.Reconciler
 	Observer   publicationrecovery.Observer
 	// Fetch reads the pinned source the plan is rebuilt from. Nil uses the
@@ -520,6 +571,9 @@ type Runtime struct {
 	// Now is the clock of the source failure window (MinSourceFailureWindow).
 	// Nil uses time.Now; a test supplies a controlled clock instead.
 	Now func() time.Time
+	// Log receives the bounded lookup lines of an ambiguous tree or commit
+	// write (resolveByLookup). Nil uses log.Printf.
+	Log func(string, ...any)
 }
 
 func (r Runtime) PollOnce(ctx context.Context) (string, error) {
@@ -573,7 +627,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if now == nil {
 		now = time.Now
 	}
-	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetch, now); e != nil {
+	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetch, now, lookup{r.Observer, r.Log}); e != nil {
 		return "publication-stopped", e
 	}
 	return "pull-request-published", nil

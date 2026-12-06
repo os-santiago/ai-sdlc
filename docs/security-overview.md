@@ -28,14 +28,23 @@ that must pass before consequential actions. The detailed controls are in
   [signed execution requests](security/signed-execution-requests.md)).
 - **Fail closed, keep evidence.** An uncertain state stops the stage. Effects
   are journaled before they are sent, cleanup is acknowledged, and no stop
-  silently retries a consequential action. An observation never manufactures a
-  missing receipt. There are two narrow, named exceptions:
+  silently retries a consequential action. The one retry is visible: an
+  ambiguous Git tree or commit write whose expected object a read proved
+  absent is sent once more as its own journaled effect and logged
+  (`retried-after-absent`, see
+  [publication lookup](operations/publication-reconciliation.md#resolution-within-the-claim-lookup)). An observation never manufactures a
+  missing receipt. There are three narrow, named exceptions. Two are
   [publication reconciliation](operations/publication-reconciliation.md#principle-exception-an-observed-receipt)
   and [merge reconciliation](operations/merge-reconciliation.md#principle-exception-an-observed-merge-receipt).
   For an uncertain effect of a request that has already failed, and only after
   the settle window, each may record an `observed: true` receipt from a
   read-only observation that exactly matches the journaled planned digest. Such
   a receipt never leads to a terminal record that requires a live receipt.
+  The third is the
+  [content-addressed lookup](operations/publication-reconciliation.md#principle-exception-a-content-addressed-lookup)
+  of an ambiguous Git tree or commit write within its live claim: a read of
+  the object whose SHA is computed from the journaled request is the same
+  fact the creation response reports, so it completes the effect.
 - **Independent checks before consequential actions.** A candidate must pass
   behaviour verification and an independent read-only review before it can be
   published. Merge, build, provenance, promotion and deployment are each gated

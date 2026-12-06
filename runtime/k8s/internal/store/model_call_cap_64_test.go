@@ -15,7 +15,8 @@ import (
 // every row byte-identical, the schema refused 49 calls before and admits 64
 // after, and the generation trace check follows steptrace.MaxSteps.
 func TestModelCallCap64MigrationKeepsInstalledRows(t *testing.T) {
-	db, _, source := upgradeFixture(t, 1)
+	// Omit 0060 and the later 0061.
+	db, _, source := upgradeFixture(t, 2)
 	if source[len(source)-1].Filename != "0059_capture_refusal_reasons.sql" {
 		t.Fatal("fixture is not the schema before 0060")
 	}

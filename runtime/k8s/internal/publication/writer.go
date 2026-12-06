@@ -24,7 +24,9 @@ import (
 
 // Writer is an inactive transport primitive. Its trusted caller MUST commit a
 // fresh effect intent before calling, revalidate current durable authority via
-// fence, and quarantine every ambiguous result. It cannot resume/adopt a branch,
+// fence, and quarantine every ambiguous result it cannot resolve (only a
+// tree or commit may be resolved, by a read of its content-addressed object
+// under the same claim; publicationflow). It cannot resume/adopt a branch,
 // update a ref, merge, release, deploy or derive authority from a model response.
 // Only supported repositories are accepted and URLs are fixed. The commit
 // identity comes from the plan, which resolves it from the installed manifest.
