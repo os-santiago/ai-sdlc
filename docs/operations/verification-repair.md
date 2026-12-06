@@ -394,8 +394,19 @@ the new tests failed). Now:
     `cd`, `[`, `exit`, `export` and a few similar builtins and text
     utilities; `./test`, `script/test` or `bin/echo` always count), or is a
     `sed` that cannot run a command (GNU sed's `e` command and `s///e` flag
-    execute text): `sed --sandbox`, or `sed` whose every script is a literal
-    word without the letter `e` and that reads no script file (`-f`). The
+    execute text). That `sed` check is a strict allowlist that refuses
+    everything else, getopt's abbreviated long options and reordering
+    included: before a literal `--` every word must be literal (an expanded
+    word could become an option); the only options are the exact flags
+    `-n -s -z -E -r -u -b`, `-e WORD`, `--expression=WORD` (full spelling)
+    and `--sandbox` (counted only before `--`); `-i`, `-f`, `-l N`,
+    `--expr=`, clusters such as `-ne` and any other option refuse; the
+    script (every `-e`/`--expression` word, or else the first operand) must
+    be a literal without the letter `e` unless `--sandbox` is given; file
+    words before `--` must be literal, must not start with `-` and must
+    not contain `{ } * ? [`, while after `--` any word, `"$f"` included, is
+    a file. Words with an unquoted glob or brace expansion count as
+    expanded everywhere in the script. The
     exclusion must hold in every counted command too: `python -m unittest`, `tox`, `make`,
     `./gradlew`, `./build.sh`, `java -jar`, an alias, `env pytest`,
     `sh -c 'pytest it'` or `python3 -m "$runner"` after the excluding run
@@ -404,7 +415,9 @@ the new tests failed). Now:
 
   The quarkus UI script, whose two Maven `test` runs both exclude `*IT` and
   whose other commands are `[`, `exit`, `echo`, loop keywords and
-  `sed '1{/^<?xml/d}'` (a literal script without `e`), keeps it. A backslash keeps the next character in the word, and an
+  `sed -e '1{/^<?xml/d}' -- "$f"`, keeps it. (Its earlier form
+  `sed '1{/^<?xml/d}' "$f"` passes an expanded file word before `--` and
+  states no exclusion.) A backslash keeps the next character in the word, and an
   unquoted `#` that starts a word starts a comment. This is not a shell
   parser: it states an exclusion only when none of the rules above applies,
   and reads nothing but the command and `verification.env`. It does not read

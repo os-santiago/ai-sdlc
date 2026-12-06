@@ -7,7 +7,7 @@
     "command": [
       "sh",
       "-c",
-      "mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps '-Dtest=!*IT' -Dsurefire.failIfNoSpecifiedTests=false -f rest-villains/pom.xml test; v=$?; mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps '-Dtest=!*IT' -Dsurefire.failIfNoSpecifiedTests=false -f rest-heroes/pom.xml test; h=$?; { echo '<testsuites>'; for f in rest-villains/target/surefire-reports/TEST-*.xml rest-heroes/target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && sed '1{/^<?xml/d}' \"$f\"; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; [ $h = 0 ] || exit 1; exit $v"
+      "mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps '-Dtest=!*IT' -Dsurefire.failIfNoSpecifiedTests=false -f rest-villains/pom.xml test; v=$?; mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps '-Dtest=!*IT' -Dsurefire.failIfNoSpecifiedTests=false -f rest-heroes/pom.xml test; h=$?; { echo '<testsuites>'; for f in rest-villains/target/surefire-reports/TEST-*.xml rest-heroes/target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; [ $h = 0 ] || exit 1; exit $v"
     ],
     "timeoutSeconds": 600,
     "cpu": "2",

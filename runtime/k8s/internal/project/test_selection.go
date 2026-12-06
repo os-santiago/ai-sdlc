@@ -305,53 +305,73 @@ func runsSameTests(words []string, program string) bool {
 	return !slices.Contains(nonRunners, own)
 }
 
-// safeSed reports whether a sed invocation's arguments cannot run a command:
-// GNU sed's e command and the s///e flag execute their text, so sed is a
-// non-runner only with --sandbox (which refuses e, r and w), or when every
-// script it is given is a literal word without the letter e and no script
-// file (-f, --file) is read. Options are single-dash clusters (an e in one
-// takes the next word as a script), --expression=SCRIPT or --long flags; the
-// first other word is the script when no -e gave one, and the rest are files.
+// safeSed reports whether a sed invocation's arguments cannot run a command
+// (GNU sed's e command and s///e flag execute text). It is a strict
+// allowlist of GNU sed's argument syntax that fails closed on everything
+// else, including getopt's abbreviated long options and its reordering:
+//
+//   - before a literal "--", every word is an option or a literal operand:
+//     an expanded word there could become an option, so it refuses;
+//   - the only options are the exact flags -n -s -z -E -r -u -b, "-e WORD",
+//     "--expression=WORD" (full spelling) and "--sandbox" (which refuses e,
+//     r and w); anything else (-i, -f, -l N, --expr=, a cluster such as -ne)
+//     refuses;
+//   - the script is every -e or --expression word, or else the first
+//     operand; without --sandbox each must be a literal without the letter e;
+//   - every other operand is a file: before "--" it must be a literal
+//     without a glob or brace character ({ } * ? [) and not start with "-";
+//     after "--" any word, an expansion such as "$f" included, is a file.
+//
+// The script reading (scriptCommands) already makes a word with an unquoted
+// glob or brace expansion an expanded one.
 func safeSed(args []string) bool {
-	if slices.Contains(args, "--sandbox") {
-		return true
-	}
 	var scripts []string
-	expression, positional := false, false
+	sandbox, expression, ended := false, false, false
+	var files []string
 	for i := 0; i < len(args); i++ {
 		w := args[i]
 		switch {
-		case w == "--file" || strings.HasPrefix(w, "--file="):
+		case ended:
+			files = append(files, "")
+		case w == "--":
+			ended = true
+		case strings.HasSuffix(w, unresolvedWord):
 			return false
-		case strings.HasPrefix(w, "--expression="):
-			scripts, expression = append(scripts, strings.TrimPrefix(w, "--expression=")), true
-		case w == "--expression":
-			if i+1 >= len(args) {
+		case w == "--sandbox":
+			sandbox = true
+		case slices.Contains([]string{"-n", "-s", "-z", "-E", "-r", "-u", "-b"}, w):
+		case w == "-e":
+			if i+1 >= len(args) || strings.HasSuffix(args[i+1], unresolvedWord) {
 				return false
 			}
 			scripts, expression = append(scripts, args[i+1]), true
 			i++
-		case strings.HasPrefix(w, "--"):
-		case strings.HasPrefix(w, "-") && len(w) > 1:
-			if strings.ContainsRune(w, 'f') {
-				return false
-			}
-			if strings.ContainsRune(w[1:], 'e') {
-				if i+1 >= len(args) {
-					return false
-				}
-				scripts, expression = append(scripts, args[i+1]), true
-				i++
-			}
-		case !expression && !positional:
-			scripts, positional = append(scripts, w), true
+		case strings.HasPrefix(w, "--expression="):
+			scripts, expression = append(scripts, strings.TrimPrefix(w, "--expression=")), true
+		case strings.HasPrefix(w, "-"):
+			return false
+		default:
+			files = append(files, w)
+		}
+	}
+	if !expression {
+		// The first operand is the script, and it must come before "--"
+		// as a literal word.
+		if len(files) == 0 || files[0] == "" {
+			return false
+		}
+		scripts, files = []string{files[0]}, files[1:]
+	}
+	for _, f := range files {
+		if strings.ContainsAny(f, "{}*?[") {
+			return false
 		}
 	}
 	if len(scripts) == 0 {
 		return false
 	}
-	for _, script := range scripts {
-		if strings.HasSuffix(script, unresolvedWord) || strings.ContainsAny(script, "eE") {
+	for _, sc := range scripts {
+		if !sandbox && strings.ContainsAny(sc, "eE") {
 			return false
 		}
 	}
@@ -427,7 +447,9 @@ var shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // are removed, an unquoted backslash keeps the next character in the word,
 // and an unquoted # that starts a word starts a comment up to the end of the
 // line. A word with a $, backquote or backslash outside single
-// quotes (an expansion or escape) becomes unresolvedWord. This is enough to
+// quotes (an expansion or escape), or with an unquoted glob character
+// (* ? [, except the words [ ] [[ ]]) or an unquoted { and }, becomes
+// unresolvedWord. This is enough to
 // find the selection arguments a reviewed script passes; it is not a shell
 // parser, and a word it splits wrongly simply matches no selection syntax.
 func scriptCommands(script string) [][]string {
@@ -436,7 +458,14 @@ func scriptCommands(script string) [][]string {
 	var word strings.Builder
 	var quote rune
 	started, unresolved, comment, escaped := false, false, false, false
+	glob, open, closed := false, false, false
 	flushWord := func() {
+		if started && (glob || open && closed) && !slices.Contains([]string{"[", "]", "[[", "]]"}, word.String()) {
+			// An unquoted glob or brace expansion: the shell may turn
+			// the word into other words (sed 1d *, {-f,x.txt}).
+			unresolved = true
+		}
+		glob, open, closed = false, false, false
 		if started {
 			if unresolved {
 				// An assignment keeps its name, so it is still skipped as
@@ -496,6 +525,9 @@ func scriptCommands(script string) [][]string {
 			if strings.ContainsRune("$`\\", r) {
 				unresolved = true
 			}
+			glob = glob || strings.ContainsRune("*?[", r)
+			open = open || r == '{'
+			closed = closed || r == '}'
 			word.WriteRune(r)
 			started = true
 		}
