@@ -72,10 +72,11 @@ The review data then ends with the verified candidate's changed files whose
 tests the selection excludes (`project.ExcludedTestFiles`: a class pattern
 matches a `.java`, `.kt`, `.groovy` or `.scala` file's class name, a
 qualified one such as `com.example.FooIT` its package directories too, and a
-path pattern its path under `verification.workingDir`, with an `--ignore-glob`
-matched as pytest's fnmatch anchored there, on the file or a directory above
-it; a script that changes directory
-names no file). The list is left out
+path pattern its repository path, with an `--ignore-glob` matched as pytest's
+fnmatch anchored at the root, on the file or a directory above it. Path
+exclusions are stated only for a verification that runs from the repository
+root without changing directory, and a script that changes directory names
+no file). The list is left out
 when the review body or the serialized assignment would exceed its bound
 with it, so a review that prepared before still prepares:
 
