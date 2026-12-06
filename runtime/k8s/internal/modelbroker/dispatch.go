@@ -302,8 +302,9 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 		return result, ErrUncertain
 	}
 	stage = "authorization-publication"
-	// A stale-evidence wait leaves the publication's 5 seconds before the
-	// mailbox stops waiting.
+	// A stale-evidence wait leaves the publication's first attempts (10
+	// seconds) before the mailbox stops waiting; a repeated pod observation
+	// then has no room and is not made (see PublicationBound).
 	until, err = d.authorizeWaiting(ctx, scope, time.UnixMilli(request.ExpiresAt).Add(-10*time.Second))
 	if err != nil {
 		stage = refusedStage(stage, err)
@@ -323,7 +324,7 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	}
 	publicationCtx, stopPublicationAuthority := context.WithDeadline(ctx, until)
 	defer stopPublicationAuthority()
-	publishCtx, stopPublish := context.WithTimeout(publicationCtx, 5*time.Second)
+	publishCtx, stopPublish := context.WithTimeout(publicationCtx, PublicationBound)
 	stage = "publication"
 	err = d.Mailbox.Publish(publishCtx, reply)
 	stopPublish()
@@ -359,11 +360,24 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	return result, nil
 }
 
+// PublicationBound bounds one mailbox publication (Publisher.Publish): the
+// pod observation before it (one 5-second GET) and one repeat of that GET
+// after a transient failure, the respond exchange (5 s), the observation
+// after it (5 s) and the pauses between attempts. The executor transport
+// repeats its before-observation only while the exchange and the
+// after-observation keep their 10 seconds, so with the 5-second bound used
+// before #1016 it never could: one slow or refused pod GET right after a
+// completed model call stopped the call uncertain
+// (model-publication-before-observation). The bound never extends a
+// publication past the mailbox window or the current authority (until), and
+// a publication that succeeds early returns as early as before.
+const PublicationBound = 21 * time.Second
+
 // SafeFailureStage is an allowlist, never exception text, provider output,
 // request content or a command. It can safely be emitted by the controller.
 func SafeFailureStage(stage string) string {
 	switch stage {
-	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
+	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-before-observation-unavailable", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
 		return stage
 	}
 	if publicationWorkerExit.MatchString(stage) || publicationHelperExit.MatchString(stage) || authorizationRefusalStage.MatchString(stage) || reservationRefusalStage.MatchString(stage) {
@@ -405,7 +419,7 @@ var reservationRefusalStage = regexp.MustCompile(`^reservation-(request-too-larg
 
 func safePublicationStage(stage string) string {
 	switch stage {
-	case "envelope", "encoding", "before-observation", "helper-transport", "helper-exit", "receipt", "after-observation":
+	case "envelope", "encoding", "before-observation", "before-observation-unavailable", "helper-transport", "helper-exit", "receipt", "after-observation":
 		return stage
 	}
 	if publicationHelperExit.MatchString("publication-" + stage) {
