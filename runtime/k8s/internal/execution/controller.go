@@ -162,6 +162,9 @@ func DiagnosticStage(err error) string {
 	if detail, ok := strings.CutPrefix(stopped.Stage, "execution-read-"); ok && podtransport.KnownReadStep(detail) {
 		return stopped.Stage
 	}
+	if detail, ok := strings.CutPrefix(stopped.Stage, "execution-tool-read-"); ok && podtransport.KnownReadStep(detail) {
+		return stopped.Stage
+	}
 	if detail, ok := strings.CutPrefix(stopped.Stage, "export-"); ok && podtransport.KnownExportStep(detail) {
 		return stopped.Stage
 	}
@@ -487,6 +490,11 @@ type modelSession interface {
 // is checked again, without observing, reading or delivering anything, until
 // the refusal's own bound; then it stops as execution-authority-snapshot-stale.
 // Any other refusal, and the end of ctx (the claim), stop at once as before.
+//
+// A transient request read failure (podtransport.TransientRead) is read again
+// on the next cycle, up to maxConsecutiveReadFailures in a row and within
+// modelReadStreakBound; nothing is delivered for it. Any other read failure
+// stops at once as execution-read-<step>.
 func driveModel(ctx context.Context, session modelSession, authorize func(context.Context) error, deliver func(context.Context, modelmailbox.Envelope) error) error {
 	return driveGeneration(ctx, session, authorize, deliver, nil)
 }
@@ -497,6 +505,7 @@ func driveModel(ctx context.Context, session modelSession, authorize func(contex
 func driveGeneration(ctx context.Context, session modelSession, authorize func(context.Context) error, deliver func(context.Context, modelmailbox.Envelope) error, tools func(context.Context) error) error {
 	var previous modelmailbox.Envelope
 	var staleUntil time.Time
+	reads := readTolerance{path: "generator model read", bound: modelReadStreakBound}
 	for {
 		if ctx.Err() != nil {
 			return driveStop{"execution-authority"}
@@ -529,10 +538,20 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 			}
 			return nil
 		}
+		started := controllerNow()
 		request, err := session.ReadRequest(ctx)
 		if err != nil && !errors.Is(err, modelmailbox.ErrPending) {
 			if !errors.Is(err, podtransport.ErrWorkerExited) {
-				if step := podtransport.ReadStep(err); step != "" {
+				// A transient failure observed nothing (a request it returned
+				// with an after-observation failure was not delivered): read
+				// again next cycle, within the streak bounds (#1008).
+				if ctx.Err() == nil && reads.tolerate(err, started) {
+					if !pauseDrive(ctx) {
+						return driveStop{"execution-authority"}
+					}
+					continue
+				}
+				if step := readStep(err); step != "" {
 					return driveStop{"execution-read-" + step}
 				}
 				return driveStop{"execution-read"}
@@ -555,6 +574,7 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 			}
 			return driveStop{"execution-exit-race"}
 		}
+		reads.reset()
 		if err == nil {
 			if request.Sequence == previous.Sequence && previous.Sequence != 0 {
 				if !sameRequest(request, previous) {
