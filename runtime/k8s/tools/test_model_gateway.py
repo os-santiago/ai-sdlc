@@ -989,6 +989,51 @@ class TransientRetryTests(unittest.TestCase):
             (start, first), (_, second) = self.attempts
             self.assertEqual((first, second), (250, 250 - 65))
 
+    def busy(self, retry_after=None):
+        error = backend_failure(429)
+        error.retry_after = retry_after
+        return error
+
+    def test_a_busy_upstream_then_success_waits_and_returns_the_success(self):
+        # Without Retry-After: a random wait of 2-5 s, spent from the budget.
+        self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds)
+        with unittest.mock.patch.object(model_gateway.random, "uniform", return_value=3.5) as uniform:
+            self.script((0, self.busy()), (10, None))
+            status, _, event = self.post()
+        uniform.assert_called_once_with(*model_gateway.BUSY_WAIT_SECONDS)
+        self.sleep.assert_called_once_with(3.5)
+        self.assertEqual((status, event["outcome"], event["retried"], event["retriedReason"]), (200, "ok", 1, "backend"))
+        (start, _), (retry_start, retry_seconds) = self.attempts
+        self.assertEqual((retry_start - start, retry_start + retry_seconds), (3.5, start + 250))
+        # A Retry-After in whole seconds is honoured (at least the reset pause).
+        for after, wait in ((7, 7), (0, model_gateway.TRANSIENT_RETRY_PAUSE_SECONDS), (model_gateway.BUSY_WAIT_MAX_SECONDS, model_gateway.BUSY_WAIT_MAX_SECONDS)):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.script((0, self.busy(after)), (1, None))
+            status, _, event = self.post()
+            self.sleep.assert_called_once_with(wait)
+            self.assertEqual((status, event.get("retried")), (200, 1))
+
+    def test_a_busy_upstream_twice_fails_as_before_with_one_retry(self):
+        self.script((0, self.busy()), (0, self.busy()))
+        status, _, event = self.post()
+        self.assertEqual(status, 502)
+        self.assertEqual((event["outcome"], event["reason"], event["retried"], event["retriedReason"]), ("failed", "backend", 1, "backend"))
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_a_busy_upstream_is_not_retried_past_its_retry_after_or_the_budget(self):
+        # Asked to wait longer than a short bounded wait: fail at once as before.
+        self.script((0, self.busy(model_gateway.BUSY_WAIT_MAX_SECONDS + 1)), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts)), (502, 1))
+        self.assertNotIn("retried", event)
+        # A wait that would leave less than the minimum: not retried either.
+        self.attempts.clear()
+        self.script((250 - model_gateway.TRANSIENT_RETRY_MIN_SECONDS - 10, self.busy(11)), (0, None))
+        status, _, event = self.post()
+        self.assertEqual((status, len(self.attempts)), (502, 1))
+        self.sleep.assert_not_called()
+
     def test_two_transient_failures_fail_as_before_with_one_retry(self):
         self.script((65, backend_failure(502)), (20, backend_failure()))
         status, _, event = self.post()
@@ -1010,7 +1055,7 @@ class TransientRetryTests(unittest.TestCase):
                                 (RuntimeError("completion deadline exceeded"), 502), (RuntimeError("upstream status"), 502),
                                 (RuntimeError("model upstream unavailable"), 502), (RuntimeError("anything else"), 502),
                                 (backend_failure(400), 502), (backend_failure(401), 502), (backend_failure(403), 502),
-                                (backend_failure(404), 502), (backend_failure(429), 502), (backend_failure(500), 502),
+                                (backend_failure(404), 502), (backend_failure(500), 502),
                                 (backend_failure(302), 502), (backend_failure(0), 502)):
             self.attempts.clear()
             self.script((5, failure), (5, None))
@@ -1062,9 +1107,9 @@ class TransientRetryTests(unittest.TestCase):
 
     def test_transient_classification(self):
         self.assertTrue(model_gateway.transient(backend_failure()))
-        for status in (502, 503, 504, 529):
+        for status in (429, 502, 503, 504, 529):
             self.assertTrue(model_gateway.transient(backend_failure(status)))
-        for status in (0, 302, 400, 401, 403, 404, 413, 429, 500):
+        for status in (0, 302, 400, 401, 403, 404, 413, 500):
             self.assertFalse(model_gateway.transient(backend_failure(status)))
         for error in (RuntimeError("completion deadline exceeded"), ValueError("invalid completion"), RuntimeError("upstream status"),
                       adapters.DegenerateCompletion(0), ValueError("truncated completion")):
@@ -1125,9 +1170,35 @@ class UpstreamTransientRetryTests(UpstreamCase):
         self.assertEqual(len(FakeUpstream.seen), 2)
         self.assertEqual([(e["outcome"], e.get("retried")) for e in events], [("ok", 1)])
 
+    def test_openai_upstream_busy_then_answer_honours_retry_after(self):
+        url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
+        replies = [(429, {"error": {"message": "local model service busy"}}, {"Retry-After": "2"}),
+                   (200, openai_reply("", READ_CALL, {"prompt_tokens": 7, "completion_tokens": 3}), {})]
+        FakeUpstream.reply = lambda body: replies.pop(0)
+        status, _, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (200, 2))
+        model_gateway.time.sleep.assert_called_once_with(2)
+        self.assertEqual([(e["outcome"], e.get("retried")) for e in events], [("ok", 1)])
+        # Busy twice: the call fails as before, after one retry.
+        FakeUpstream.seen = []
+        FakeUpstream.reply = (429, {"error": {"message": "local model service busy"}}, {})
+        status, _, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (502, 2))
+        self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", 1)])
+
+    def test_retry_after_is_read_only_as_whole_seconds(self):
+        import email.message
+        for values, expected in (([], None), (["5"], 5), ([" 12 "], 12), (["600"], 600), (["601"], None), (["-1"], None),
+                                 (["1.5"], None), (["Wed, 21 Oct 2026 07:28:00 GMT"], None), (["1", "2"], None), (["\u00b2"], None)):
+            headers = email.message.Message()
+            for value in values:
+                headers["Retry-After"] = value
+            self.assertEqual(adapters.retry_after(headers), expected, values)
+        self.assertIsNone(adapters.retry_after(None))
+
     def test_upstream_client_errors_are_not_retried(self):
         url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
-        for status in (400, 401, 429, 500):
+        for status in (400, 401, 500):
             FakeUpstream.seen = []
             self.flaky(status, (200, openai_reply("ok"), {}))
             got, _, events = self.post(url)

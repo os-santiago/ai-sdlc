@@ -436,8 +436,9 @@ broker's decision.
 ## Transient upstream failures
 
 A model provider sometimes fails one request and serves the next: a reset
-connection, a gateway error, a restarting server, or (in the local evaluation
-simulator) an invalid turn answered with `502`. One such failure used to end
+connection, a gateway error, a restarting server, or, in the local evaluation
+simulator, an invalid turn answered with `502` and excess concurrency refused
+at once with `429` ("local model service busy"). One such failure used to end
 the work item, although most of the call's budget remained. The gateway now
 attempts the completion once more, inside the same call, when all of these
 hold:
@@ -445,10 +446,14 @@ hold:
 - **The failure is transient.** It is a `backend` failure with no HTTP status
   (connection refused or reset, a socket timeout before the deadline, a stream
   that reports an error or ends without a finish reason), or an upstream HTTP
-  `502`, `503`, `504` or `529` (the Anthropic API's "overloaded").
+  `429` (busy or rate-limited), `502`, `503`, `504` or `529` (the Anthropic
+  API's "overloaded").
 - **Enough of the budget remains.** At least 30 s
   (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
-  after a 1 s pause. The budget is the per-call `seconds` (the broker's
+  after the wait. The wait is 1 s, except after a `429`: the upstream's
+  `Retry-After` when it sends whole seconds (at least 1 s; a `Retry-After`
+  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried), otherwise a random
+  2-5 s so gateways sharing one upstream do not return together. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause
   instead of a later `deadline`.
@@ -456,14 +461,13 @@ hold:
   own fixed timeout, so it is never retried.
 
 The retry runs only to the call's original deadline: the first attempt's time
-and the pause are spent, never added. It is at most one retry per call
+and the wait are spent, never added. It is at most one retry per call
 (`TRANSIENT_RETRIES`).
 
 Never retried: `deadline`, `truncated`, `degenerate`, `oversized`, `invalid`,
 `upstream-status`, `unavailable`, `other`, a request the gateway refuses, and
-any other upstream status, including `400`, `401`, `403`, `404`, `429`
-(rate-limited: the provider's decision) and `500`. These are deterministic, or
-a policy or capacity decision a retry would not change.
+any other upstream status, including `400`, `401`, `403`, `404` and `500`.
+These are deterministic, or a policy decision a retry would not change.
 
 The retry is the same logical call. The broker sends one request, receives one
 response and records one call: the call sequence, the `model_calls`

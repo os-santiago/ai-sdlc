@@ -27,7 +27,7 @@ the request's own messages, never the workspace.
 
 A completion that fails with a transient upstream failure (``transient``: a
 backend failure without an HTTP status, such as a connection reset or an
-interrupted stream, or an upstream HTTP 502, 503, 504 or 529) is attempted once
+interrupted stream, or an upstream HTTP 429, 502, 503, 504 or 529) is attempted once
 more inside the same call (``TRANSIENT_RETRIES``), only when at least
 ``TRANSIENT_RETRY_MIN_SECONDS`` of the call's budget remain and the adapter
 keeps to the deadline it is given. The retry ends at the original deadline. It
@@ -77,10 +77,19 @@ TRANSIENT_RETRY_MIN_SECONDS = 30
 # A short pause before the retry lets a reset connection or a restarting
 # upstream settle; it is counted in the call's budget.
 TRANSIENT_RETRY_PAUSE_SECONDS = 1
-# Upstream HTTP statuses retried: gateway errors, unavailable and Anthropic's
-# "overloaded". Any other status (a refused, unauthorized, rate-limited or
-# invalid request) is deterministic or the provider's decision: never retried.
-TRANSIENT_STATUSES = frozenset((502, 503, 504, 529))
+# Upstream HTTP statuses retried: busy or rate-limited (429; the evaluation
+# simulator refuses excess concurrency at once with it), gateway errors,
+# unavailable and Anthropic's "overloaded". Any other status (a refused,
+# unauthorized or invalid request) is deterministic: never retried.
+TRANSIENT_STATUSES = frozenset((429, 502, 503, 504, 529))
+# A busy upstream (429) needs more than the reset pause: its Retry-After, when
+# it sends whole seconds (a longer one than this is not retried: the provider
+# asked for more than a short wait); otherwise a random wait in
+# BUSY_WAIT_SECONDS so gateways sharing one upstream do not return together.
+# The wait is spent from the call's budget like the pause.
+BUSY_STATUS = 429
+BUSY_WAIT_MAX_SECONDS = 30
+BUSY_WAIT_SECONDS = (2, 5)
 
 
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
@@ -170,6 +179,19 @@ def transient(error):
     return status is None or status in TRANSIENT_STATUSES
 
 
+def retry_pause(error):
+    """Seconds to wait before the retry, or ``None`` for no retry: a busy
+    upstream's (429) Retry-After (at least the reset pause; ``None`` above
+    ``BUSY_WAIT_MAX_SECONDS``), or a random ``BUSY_WAIT_SECONDS`` without
+    one; ``TRANSIENT_RETRY_PAUSE_SECONDS`` for any other transient failure."""
+    if getattr(error, "upstream_status", None) != BUSY_STATUS:
+        return TRANSIENT_RETRY_PAUSE_SECONDS
+    after = getattr(error, "retry_after", None)
+    if type(after) is int and 0 <= after:
+        return max(TRANSIENT_RETRY_PAUSE_SECONDS, after) if after <= BUSY_WAIT_MAX_SECONDS else None
+    return random.uniform(*BUSY_WAIT_SECONDS)
+
+
 def _retries(first, second, name):
     """A guard counter (0 or 1) over both attempts of one call."""
     return max(getattr(first, name, 0) if type(getattr(first, name, 0)) is int else 0,
@@ -227,13 +249,15 @@ class GatewayHandler(Handler):
         the call's original deadline, or ``None`` when it is not retried: a
         failure that is not transient, an adapter that does not keep to the
         seconds it is given (the agent CLI runs on its own timeout), or less
-        than ``TRANSIENT_RETRY_MIN_SECONDS`` left after the pause."""
+        than ``TRANSIENT_RETRY_MIN_SECONDS`` left after the pause
+        (``retry_pause``)."""
         if TRANSIENT_RETRIES < 1 or not transient(error) or not getattr(self.server.adapter, "honors_deadline", False):
             return None
         deadline = started + seconds
-        if deadline - time.monotonic() < TRANSIENT_RETRY_MIN_SECONDS + TRANSIENT_RETRY_PAUSE_SECONDS:
+        pause = retry_pause(error)
+        if pause is None or deadline - time.monotonic() < TRANSIENT_RETRY_MIN_SECONDS + pause:
             return None
-        time.sleep(TRANSIENT_RETRY_PAUSE_SECONDS)
+        time.sleep(pause)
         remaining = deadline - time.monotonic()
         return remaining if remaining >= TRANSIENT_RETRY_MIN_SECONDS else None
 
