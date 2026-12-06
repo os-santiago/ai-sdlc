@@ -112,7 +112,11 @@ not appear in any stage: filling a cache is an operator step
 (`tools/tekton_ci_run.py maven-dependencies`, admitted only for cluster
 administrators); every
 `post.check` must be one of `merge.required`; at most 16 modules, 16
-directories, 8 pre, 8 post and 4 tools.
+directories, 8 pre, 8 post and 4 tools. A module may set `"browser": true`
+(omitted when false, so digests are unchanged): its Maven pipelines then run
+in their reviewed `-browser` variants, whose maven step uses a pinned
+Playwright Java image with Chromium, so its `mavenArgs` may select browser UI
+tests ([browser variants](../operations/tekton-ci.md#the-catalog)).
 
 ## Adapter
 
@@ -126,8 +130,9 @@ directories, 8 pre, 8 post and 4 tools.
   names (`npm update` takes no versions and stays within `package.json`
   ranges; no URLs, paths or shell syntax, at most 16). Everything else comes from the manifest and the runtime.
 - `Request.PipelineRun(runtimeClass)` renders the object (installed pipeline
-  reference, token-free restricted pods, read-only cache for build-test,
-  optional sandbox for build-test only). A test checks its parameters against
+  reference, the `-browser` variant for a module with `browser`, token-free
+  restricted pods, read-only cache for build-test, optional sandbox for
+  build-test only). A test checks its parameters against
   the installed Pipeline YAML.
 - `Run(ctx, cluster, request, runtimeClass, poll)` creates the run once and
   polls until it finishes, or cancels it when the context ends; a succeeded

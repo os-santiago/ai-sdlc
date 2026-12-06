@@ -1,5 +1,6 @@
 # Check out one trusted commit (the current base-branch head) and fill the
-# shared Maven cache for one module. The only pipeline that writes the cache.
+# shared Maven cache for one module. With its browser variant
+# (ai-sdlc-maven-dependencies-browser), the only pipelines that write the cache.
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:

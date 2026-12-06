@@ -1,0 +1,74 @@
+# ai-sdlc-maven-dependencies for a module whose build-test runs in the
+# browser image (ai-sdlc-maven-build-test-browser): the same trusted fill, with
+# the maven step in the same pinned Playwright Java image, so the cache holds
+# the plugins of the Maven that later runs offline and the UI tests run with
+# the image's browser. It runs after the plain fill of the same module
+# (tools/tekton_ci_run.py), which covers maven-image's Maven. Like
+# ai-sdlc-maven-dependencies, it writes the shared cache and only cluster
+# administrators may run it.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-dependencies-browser
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Fill the shared Maven cache for one module from a trusted commit, in the browser image.
+  params:
+    - name: repository
+      type: string
+    - name: revision
+      type: string
+    - name: module
+      type: string
+      default: "."
+    - name: services
+      type: string
+      default: none
+    - name: maven-args
+      type: array
+      default: []
+    - name: maven-mirror-url
+      type: string
+      default: ""
+  workspaces:
+    - name: source
+    - name: maven-cache
+  tasks:
+    - name: checkout
+      taskRef:
+        name: source-checkout
+      params:
+        - name: repository
+          value: $(params.repository)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: source
+    - name: dependencies
+      runAfter: [checkout]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module)
+        - name: services
+          value: $(params.services)
+        - name: maven-args
+          value: ["$(params.maven-args[*])"]
+        - name: maven-mirror-url
+          value: $(params.maven-mirror-url)
+        - name: step-image
+          value: mcr.microsoft.com/playwright/java@sha256:a23837c4bb84165c2156f64411ae79d7e42ef91c9d8f960691d06c5d43a684f4
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+  results:
+    - name: commit
+      value: $(tasks.checkout.results.commit)
+    - name: summary
+      value: $(tasks.dependencies.results.summary)

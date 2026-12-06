@@ -8,26 +8,26 @@
       "services": [
         "postgres"
       ],
+      "browser": true,
       "mavenArgs": [
-        "-Dtest=!UIResourceTests,!*IT",
-        "-Dit.test=*IT,!UIResourceIT",
+        "-Dtest=!*IT",
         "-Dsurefire.failIfNoSpecifiedTests=false",
         "-Dfailsafe.failIfNoSpecifiedTests=false"
       ],
-      "note": "Playwright UI tests are excluded: the pipeline provisions no browser. -Dtest and -Dit.test replace the plugins' include patterns, so each keeps its own class pattern."
+      "note": "Browser UI tests (UIResourceTests, UIResourceIT) included: build-test and the cache fill run in the -browser pipelines (pinned Playwright Java image, Chromium). The fork serves jQuery locally, so the UI tests need no network. The browser variant awaits its first cluster run; before it (Maven image, UI tests excluded) the module passed."
     },
     "rest-heroes": {
       "status": "supported",
       "services": [
         "postgres"
       ],
+      "browser": true,
       "mavenArgs": [
-        "-Dtest=!UIResourceTests,!*IT",
-        "-Dit.test=*IT,!UIResourceIT",
+        "-Dtest=!*IT",
         "-Dsurefire.failIfNoSpecifiedTests=false",
         "-Dfailsafe.failIfNoSpecifiedTests=false"
       ],
-      "note": "Reactive PostgreSQL client on the same sidecar (port 5432, database ci). Passed 2026-11-30 on a gVisor kind worker: maven-build-test 85 tests, 0 failures, after maven-dependencies (85)."
+      "note": "Browser UI tests (UIResourceTests, UIResourceIT) included: build-test and the cache fill run in the -browser pipelines (pinned Playwright Java image, Chromium). The fork serves jQuery locally, so the UI tests need no network. Reactive PostgreSQL client on the same sidecar (port 5432, database ci). Passed 2026-11-30 on a gVisor kind worker without UI tests: maven-build-test 85 tests, 0 failures, after maven-dependencies (85); the browser variant awaits its first cluster run."
     },
     "rest-narration": {
       "status": "unverified",

@@ -505,7 +505,11 @@ Manifest example for quarkus-super-heroes, added to its project manifest:
 ```
 
 The generator then sees `mcp__ai-sdlc__build_test` with the target enum
-`rest-heroes` and `rest-villains`. `-DskipITs=true` keeps a tool call to the
+`rest-heroes` and `rest-villains`. These modules exclude `UIResourceTests`
+because they run in the plain Maven image; with `"browser": true` and
+`-Dtest=!*IT` instead they run the UI tests in the `-browser` pipeline
+([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)), and each
+result adds `"browser": true`. `-DskipITs=true` keeps a tool call to the
 unit tests, so it fits the per-call window; the independent verification still
 runs the manifest's full `verification` command. Each tool run is one module in
 its own pod, so the catalog's single `postgres` sidecar on port 5432 serves

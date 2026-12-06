@@ -301,9 +301,11 @@ differences are:
 | Scope | One module, the generator's `target`, run from the module directory | The manifest command, here both `rest-villains` and `rest-heroes` with `-f <module>/pom.xml`, one after the other |
 | Maven goal | `verify` | `test` |
 | Test selection | The module's `tekton.modules.<module>.mavenArgs` | The `-Dtest` and other switches in `verification.command` |
+| Toolchain image | The catalog's pinned Maven image; with `tekton.modules.<module>.browser`, the `-browser` pipeline's pinned Playwright Java image (#992) | `verification.image` |
+| Browser UI tests | Only with `browser`: then `mavenArgs` can include them (for example `-Dtest=!*IT`), and they run with the image's Chromium; without it they must stay excluded | Whatever `verification.command` selects, with the browser of `verification.image` (for example the Playwright `UIResourceTests`, #965) |
 | Services | Catalog sidecars by name: one `postgres` on `127.0.0.1:5432`, database and user `ci`, trust authentication | The manifest's `verification.services`, for example `villains-db` on 5432 and `heroes-db` on 5433, each with its own database and user |
 | Datasource env | Fixed by the catalog task: JDBC and reactive URLs both point at the one `ci` database | `verification.env`, for example a JDBC URL on `villains-db` and a reactive URL on `heroes-db` |
-| Other env | `QUARKUS_DEVSERVICES_ENABLED=false`, `TESTCONTAINERS_RYUK_DISABLED=true`, `MAVEN_OPTS=-Xmx1g` | `verification.env` only (for example `QUARKUS_OTEL_SDK_DISABLED=true`) |
+| Other env | `QUARKUS_DEVSERVICES_ENABLED=false`, `TESTCONTAINERS_RYUK_DISABLED=true`, `MAVEN_OPTS=-Xmx1g`, `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` | `verification.env` only (for example `QUARKUS_OTEL_SDK_DISABLED=true`, and the same two Playwright variables in the UI-tests example) |
 | Resources | Up to 4 CPU and 6 GiB for Maven | `verification.cpu` and `verification.memory` (2 CPU, 3 GiB) |
 | Workspace | A Tekton volume claim | An `emptyDir` |
 | Repeats | One run per call | `verification.repeat` runs, each on a fresh copy |
@@ -321,6 +323,18 @@ explicit instead:
   ask for tests that pass in any order (`executor.CIToolAuthorityNote`);
 - a `candidate-failed` repair prompt says verification's result is
   authoritative even when `build_test` passes (above).
+
+Browser UI tests used to be a gap: `build_test` ran in a Maven image without
+a browser, so its modules excluded `UIResourceTests`, and a UI regression
+reached the generator only through verification feedback after a whole
+verification round. Once a module is enabled with `"browser": true` and
+UI-including `mavenArgs` (as in
+[`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json);
+see [enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)),
+`build_test` runs the UI tests too, in the same Playwright image as that
+verification, and its result says `"browser": true`. The remaining
+differences above (goal, services, environment, order) still apply, and
+verification still decides.
 
 ### Test order
 

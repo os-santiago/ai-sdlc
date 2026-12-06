@@ -1,6 +1,8 @@
 """Render and validate the reviewed Tekton task catalog and its run tool."""
+import contextlib
 import copy
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -107,6 +109,8 @@ class ManifestTests(unittest.TestCase):
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmaps'),
             ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-candidate-configmap-deletes'),
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmap-deletes'),
+            ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-taskrun-step-images'),
+            ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-taskrun-step-images'),
             ('NetworkPolicy', 'ai-sdlc-ci-fetch-dns'), ('NetworkPolicy', 'ai-sdlc-ci-fetch-https'),
             ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'), ('NetworkPolicy', 'ai-sdlc-ci-registry'),
             ('Task', 'oci-image-append'), ('Task', 'source-checkout'), ('Task', 'apply-candidate'), ('Task', 'maven-build-test'), ('Task', 'maven-dependencies'),
@@ -202,14 +206,21 @@ class ManifestTests(unittest.TestCase):
         # npm task with the class would hold it without running candidate code.
         flat = ' '.join(' '.join(v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations']).split())
         self.assertIn("(s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate' && "
-                      "object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-image'] "
+                      "object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-image'] "
                       "&& s.pipelineTaskName == 'build-test')", flat)
 
     def test_every_container_is_pinned_non_root_and_unprivileged(self):
         for task in by_kind('Task').values():
             for _, container in containers(task):
                 where = task['metadata']['name'] + '/' + container['name']
-                self.assertRegex(container['image'], tekton.PINNED_IMAGE.pattern, where)
+                image = container['image']
+                if image == tekton.STEP_IMAGE_REFERENCE:
+                    # The maven step's reviewed image parameter: its default
+                    # and every pipeline value are pinned
+                    # (test_step_image_is_a_reviewed_pinned_parameter).
+                    self.assertEqual(container['name'], 'maven', where)
+                    image = next(p['default'] for p in task['spec']['params'] if p['name'] == 'step-image')
+                self.assertRegex(image, tekton.PINNED_IMAGE.pattern, where)
                 context = container['securityContext']
                 self.assertIs(context.get('runAsNonRoot'), True, where)
                 self.assertGreater(context.get('runAsUser', 0), 0, where)
@@ -222,6 +233,54 @@ class ManifestTests(unittest.TestCase):
                 self.assertNotIn('envFrom', container, where)
                 for env in container.get('env', []):
                     self.assertNotIn('valueFrom', env, where + ': no Secret or API-derived values')
+
+    def test_step_image_is_a_reviewed_pinned_parameter(self):
+        # #992: the maven step of both Maven tasks runs in step-image, which
+        # defaults to the Maven image; only the -browser pipelines set it, to
+        # the pinned Playwright image, and no pipeline lets a run set it.
+        tasks, pipelines = by_kind('Task'), by_kind('Pipeline')
+        for name in ('maven-build-test', 'maven-dependencies'):
+            spec = tasks[name]['spec']
+            param = next(p for p in spec['params'] if p['name'] == 'step-image')
+            self.assertEqual((param['type'], param['default']), ('string', tekton.MAVEN_IMAGE), name)
+            self.assertEqual([s['name'] for s in spec['steps'] if s['image'] == tekton.STEP_IMAGE_REFERENCE], ['maven'], name)
+            self.assertEqual({s['image'] for s in spec['steps'] if s['name'] != 'maven'}, {tekton.MAVEN_IMAGE}, name)
+            env = {e['name']: e['value'] for e in step(name, 'maven')['env']}
+            self.assertEqual((env['PLAYWRIGHT_BROWSERS_PATH'], env['PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD']), ('/ms-playwright', '1'), name)
+            # The Playwright driver and the Chromium profile go to /tmp.
+            self.assertEqual(next(v for v in spec['volumes'] if v['name'] == 'tmp')['emptyDir'], {'sizeLimit': '4Gi'}, name)
+        for name in tekton.PIPELINES:
+            spec = pipelines[name]['spec']
+            self.assertNotIn('step-image', {p['name'] for p in spec['params']}, name + ': a run must not choose the image')
+            set_images = {(t['taskRef']['name'], p['value']) for t in spec['tasks'] for p in t.get('params', []) if p['name'] == 'step-image'}
+            if name == 'ai-sdlc-maven-build-test-browser':
+                self.assertEqual(set_images, {('maven-build-test', tekton.BROWSER_IMAGE)})
+            elif name == 'ai-sdlc-maven-dependencies-browser':
+                self.assertEqual(set_images, {('maven-dependencies', tekton.BROWSER_IMAGE)})
+            else:
+                self.assertEqual(set_images, set(), name)
+        # A browser pipeline is its plain pipeline plus the pinned image.
+        for plain in ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies'):
+            browser = copy.deepcopy(pipelines[plain + '-browser'])
+            for task in browser['spec']['tasks']:
+                task['params'] = [p for p in task.get('params', []) if p['name'] != 'step-image'] or task.get('params')
+                if not task['params']:
+                    del task['params']
+            browser['metadata']['name'] = plain
+            browser['spec']['description'] = pipelines[plain]['spec']['description']
+            self.assertEqual(browser, pipelines[plain], plain)
+        policy = by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-taskrun-step-images']['spec']
+        self.assertEqual(policy['failurePolicy'], 'Fail')
+        self.assertEqual(policy['matchConstraints']['resourceRules'], [{'apiGroups': ['tekton.dev'], 'apiVersions': ['*'],
+                                                                        'operations': ['CREATE', 'UPDATE'], 'resources': ['taskruns']}])
+        self.assertNotIn('matchConditions', policy, 'no identity is exempt')
+        [rule] = [v['expression'] for v in policy['validations']]
+        self.assertEqual(sorted(re.findall(r"'([^']*@sha256:[^']*)'", rule)), sorted(tekton.STEP_IMAGES))
+        binding = by_kind('ValidatingAdmissionPolicyBinding')['ai-sdlc-ci-taskrun-step-images']['spec']
+        self.assertEqual((binding['policyName'], binding['validationActions'], binding['matchResources']),
+                         ('ai-sdlc-ci-taskrun-step-images', ['Deny'], {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-ci'}}}))
+        runs = ' '.join(v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations'])
+        self.assertIn("p.name != 'step-image'", runs, 'a run cannot set step-image')
 
     def test_tasks_mount_only_bounded_empty_dirs(self):
         for name, task in by_kind('Task').items():
@@ -291,7 +350,8 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(uses_push, ['image'] if image else [], pipeline['metadata']['name'])
             # npm resolves URL specs and lockfile hosts from the diff under the
             # fetch egress; it takes no candidate until proxy-only egress.
-            self.assertEqual(candidate, pipeline['metadata']['name'] == 'ai-sdlc-maven-build-test', pipeline['metadata']['name'])
+            self.assertEqual(candidate, pipeline['metadata']['name'] in ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser'),
+                             pipeline['metadata']['name'])
             if candidate:
                 apply = next(t for t in spec['tasks'] if t['name'] == 'apply')
                 self.assertEqual(apply['when'], [{'input': '$(workspaces.candidate.bound)', 'operator': 'in', 'values': ['true']}])
@@ -1096,6 +1156,53 @@ class RunToolTests(unittest.TestCase):
         self.assertTrue(runner.passed(observed, SHA), 'findings are output, not failure')
         self.assertFalse(runner.passed(dict(observed, summary={'complete': False}), SHA))
 
+    def test_browser_modules_run_the_browser_pipelines(self):
+        # A catalog module with "browser": true runs build-test (sandboxed)
+        # and the cache fill in their -browser pipelines.
+        project = runner.load_project(PROJECT)
+        self.assertEqual({n for n, m in project['modules'].items() if m.get('browser')}, {'rest-villains', 'rest-heroes'})
+        for name in ('rest-villains', 'rest-heroes'):
+            self.assertNotIn('UIResource', ' '.join(project['modules'][name]['mavenArgs']), 'the UI tests run')
+        build = runner.maven_build_test('a/b', SHA, 'm', ['postgres'], ['-Dtest=!*IT'], 'ai-sdlc-offline', browser=True)
+        deps = runner.maven_dependencies('a/b', SHA, 'm', ['postgres'], [], browser=True)
+        for run, name in ((build, 'ai-sdlc-maven-build-test-browser'), (deps, 'ai-sdlc-maven-dependencies-browser')):
+            pipeline = by_kind('Pipeline')[name]['spec']
+            self.assertEqual(run['spec']['pipelineRef'], {'name': name})
+            self.assertEqual(run['metadata']['labels']['ai-sdlc.io/pipeline'], name)
+            self.assertEqual({p['name'] for p in run['spec']['params']}, {p['name'] for p in pipeline['params']})
+        self.assertEqual(build['spec']['taskRunSpecs'][0]['pipelineTaskName'], 'build-test')
+        self.assertEqual(build['spec']['taskRunSpecs'][0]['podTemplate']['runtimeClassName'], 'ai-sdlc-offline')
+        self.assertIs(build['spec']['workspaces'][1]['persistentVolumeClaim']['readOnly'], True)
+        self.assertNotIn('readOnly', deps['spec']['workspaces'][1]['persistentVolumeClaim'])
+        self.assertNotIn('taskRunSpecs', deps['spec'], 'the fill fetches; the offline sandbox has no network')
+        with self.assertRaisesRegex(ValueError, 'browser'):
+            runner.maven_build_test('a/b', SHA, 'm', ['none'], [], browser='yes')
+        # From the catalog: the browser module takes the browser variants.
+        args = runner.argparse.Namespace(pipeline='maven-build-test', repository=None, revision=SHA, module='rest-heroes',
+                                         services=None, maven_arg=None, allow_unverified=False, runtime_class='ai-sdlc-offline')
+        rendered = runner.render_from_args(args, project)
+        self.assertEqual(rendered['spec']['pipelineRef'], {'name': 'ai-sdlc-maven-build-test-browser'})
+        self.assertEqual({p['name']: p['value'] for p in rendered['spec']['params']}['maven-args'], project['modules']['rest-heroes']['mavenArgs'])
+        args.pipeline, args.maven_mirror_url = 'maven-dependencies', ''
+        self.assertEqual(runner.render_from_args(args, project)['spec']['pipelineRef'], {'name': 'ai-sdlc-maven-dependencies-browser'})
+        # A module without the key keeps the plain pipelines.
+        plain = copy.deepcopy(project)
+        del plain['modules']['rest-heroes']['browser']
+        self.assertEqual(runner.render_from_args(args, plain)['spec']['pipelineRef'], {'name': 'ai-sdlc-maven-dependencies'})
+        # The image build is unaffected: it packages without tests.
+        args.pipeline, args.base_image, args.registry_address = 'maven-image', runner.DELIVERY_REGISTRY + '/base@sha256:' + 'b' * 64, '10.96.200.50:5000'
+        self.assertEqual(runner.render_from_args(args, project)['spec']['pipelineRef'], {'name': 'ai-sdlc-maven-image'})
+
+    def test_catalog_browser_key_is_a_boolean(self):
+        for value in ('true', 1, None, []):
+            with tempfile.TemporaryDirectory() as directory:
+                project = json.loads(PROJECT.read_text())
+                project['modules']['rest-villains']['browser'] = value
+                path = Path(directory) / 'p.json'
+                path.write_text(json.dumps(project))
+                with self.assertRaisesRegex(ValueError, 'Invalid module entry', msg=value):
+                    runner.load_project(path)
+
     def test_dependencies_and_npm_runs_bind_their_pipeline_inputs(self):
         deps = runner.maven_dependencies('a/b', SHA, 'm', ['postgres'], [], mirror_url='http://dependency-proxy.ai-sdlc-dependencies.svc/maven2')
         self.assertEqual(deps['spec']['workspaces'][1], {'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton.cache_claim('a/b')}})
@@ -1152,6 +1259,59 @@ class RunToolTests(unittest.TestCase):
                 runner.main(['maven-dependencies', '--project', str(PROJECT), '--revision', SHA, '--module', 'rest-villains'])
         with self.assertRaisesRegex(ValueError, 'catalog'):
             runner.main(['maven-dependencies', '--repository', 'a/b', '--revision', SHA])
+
+    def test_browser_module_fills_the_cache_plain_then_browser(self):
+        # maven-image packages a browser module offline in the Maven image,
+        # whose Maven binds other default plugin versions than the Playwright
+        # image's: the cache needs both fills, the plain one first.
+        def fill(module, created_ok=True, passes=(True, True), wait=600):
+            created, names = [], iter(['run-1', 'run-2'])
+
+            def fake_run(argv, **kwargs):
+                created.append(json.loads(kwargs['input']))
+                return Mock(returncode=0 if created_ok else 1, stdout=json.dumps({'metadata': {'name': next(names)}}), stderr='refused')
+            outcomes = iter(passes)
+
+            def fake_wait(kubectl, name, seconds):
+                ok = next(outcomes)
+                return {'succeeded': True, 'commit': SHA, 'summary': {'mavenExitCode': 0 if ok else 1}, 'pipelineRun': name}
+            argv = ['maven-dependencies', '--project', str(PROJECT), '--module', module] + (['--wait', str(wait)] if wait else [])
+            out = io.StringIO()
+            with patch.object(runner, 'base_head', return_value=SHA), patch.object(runner, 'connect', return_value=['kubectl']), \
+                 patch.object(runner, 'run', side_effect=fake_run), patch.object(runner, 'wait', side_effect=fake_wait), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = runner.main(argv)
+            return code, [c['spec']['pipelineRef']['name'] for c in created], out.getvalue()
+
+        code, pipelines, out = fill('rest-heroes')
+        self.assertEqual((code, pipelines), (0, ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']))
+        report = json.loads(out)
+        self.assertIs(report['passed'], True)
+        self.assertEqual([r['pipelineRun'] for r in report['runs']], ['run-1', 'run-2'])
+        # A failed plain fill stops before the browser fill.
+        code, pipelines, out = fill('rest-heroes', passes=(False,))
+        self.assertEqual((code, pipelines, json.loads(out)['passed']), (1, ['ai-sdlc-maven-dependencies'], False))
+        # A failed browser fill fails the whole fill.
+        code, pipelines, _ = fill('rest-heroes', passes=(True, False))
+        self.assertEqual((code, len(pipelines)), (1, 2))
+        # Two fills of one cache run one after the other, so --wait is required.
+        with self.assertRaisesRegex(ValueError, '--wait'):
+            fill('rest-heroes', wait=0)
+        # A module without the key fills once, with the plain pipeline.
+        project = json.loads(PROJECT.read_text())
+        del project['modules']['rest-heroes']['browser']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'p.json'
+            path.write_text(json.dumps(project))
+            args = runner.argparse.Namespace(pipeline='maven-dependencies', repository=None, revision=SHA, module='rest-heroes',
+                                             services=None, maven_arg=None, allow_unverified=False, runtime_class='ai-sdlc-offline',
+                                             maven_mirror_url='')
+            self.assertEqual([r['spec']['pipelineRef']['name'] for r in runner.render_runs(args, runner.load_project(path))],
+                             ['ai-sdlc-maven-dependencies'])
+            # Build-test of a browser module stays one run, in the browser pipeline.
+            args.pipeline = 'maven-build-test'
+            self.assertEqual([r['spec']['pipelineRef']['name'] for r in runner.render_runs(args, runner.load_project(PROJECT))],
+                             ['ai-sdlc-maven-build-test-browser'])
 
     def test_wait_reports_terminal_result_and_bounds_polling(self):
         done = {'metadata': {'name': 'x', 'namespace': 'ai-sdlc-ci', 'uid': 'u'},

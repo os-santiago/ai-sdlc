@@ -28,6 +28,12 @@ type Tekton struct {
 type TektonModule struct {
 	Services  []string `json:"services"`
 	MavenArgs []string `json:"mavenArgs,omitempty"`
+	// Browser opts the module into browser UI tests: its Maven pipelines run
+	// in their reviewed -browser variants (ai-sdlc-maven-build-test-browser,
+	// ai-sdlc-maven-dependencies-browser), whose maven step uses a pinned
+	// Playwright Java image with Chromium. MavenArgs then select the UI tests
+	// too. Omitted when false, so existing manifests keep their digest.
+	Browser bool `json:"browser,omitempty"`
 }
 
 // TektonInvocation runs one pipeline for one declared target. Pipelines that

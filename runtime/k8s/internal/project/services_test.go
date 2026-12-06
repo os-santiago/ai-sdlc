@@ -213,8 +213,8 @@ func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 
 // The quarkus UI-tests example is the reference for Playwright tests in
 // verification (issue #965): the browsers come from the pinned image, never a
-// download, and only the integration tests stay excluded. The Tekton catalog
-// provisions no browser, so its module switches keep excluding UIResourceTests.
+// download, and only the integration tests stay excluded. Its Tekton modules
+// opt into the browser pipelines (#992), so build_test runs the UI tests too.
 func TestQuarkusUITestsExampleParses(t *testing.T) {
 	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-ui-tests.project.json")
 	if err != nil {
@@ -236,8 +236,8 @@ func TestQuarkusUITestsExampleParses(t *testing.T) {
 		t.Fatal("the example must declare its Tekton modules", m.Tekton)
 	}
 	for name, module := range m.Tekton.Modules {
-		if !slices.Contains(module.MavenArgs, "-Dtest=!UIResourceTests,!*IT") {
-			t.Fatal(name, "the Tekton catalog has no browser: its runs must keep excluding UIResourceTests", module.MavenArgs)
+		if !module.Browser || !slices.Contains(module.MavenArgs, "-Dtest=!*IT") || strings.Contains(strings.Join(module.MavenArgs, " "), "UIResource") {
+			t.Fatal(name, "the module must run its UI tests in the browser pipeline, as verification does", module.MavenArgs)
 		}
 	}
 }

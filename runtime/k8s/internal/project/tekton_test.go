@@ -80,3 +80,30 @@ func TestInvalidTektonSectionsAreRefused(t *testing.T) {
 		}
 	}
 }
+
+// A module's browser opt-in (#992) is bound into the digest when set and
+// absent from the canonical form when not, so manifests without it keep
+// their digest.
+func TestTektonBrowserOptInIsOptionalAndBound(t *testing.T) {
+	m := withTekton()
+	if strings.Contains(string(m.Canonical()), "browser") {
+		t.Fatal("an unset browser opt-in is encoded")
+	}
+	ui := withTekton()
+	ui.Tekton.Modules["rest-villains"] = TektonModule{Services: []string{"postgres"}, MavenArgs: []string{"-Dtest=!*IT"}, Browser: true}
+	raw, _ := json.Marshal(ui)
+	parsed, err := ParseManifest(raw)
+	if err != nil || !parsed.Tekton.Modules["rest-villains"].Browser || parsed.Digest() != ui.Digest() || ui.Digest() == m.Digest() {
+		t.Fatal("browser opt-in round trip", err)
+	}
+	if !strings.Contains(string(ui.Canonical()), `"browser":true`) {
+		t.Fatal("the browser opt-in is not encoded")
+	}
+	// It is a JSON boolean, nothing else.
+	for _, value := range []string{`"true"`, `1`} {
+		bad := strings.Replace(string(raw), `"browser":true`, `"browser":`+value, 1)
+		if _, err := ParseManifest([]byte(bad)); err == nil {
+			t.Fatal("accepted browser value", value)
+		}
+	}
+}

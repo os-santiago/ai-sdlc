@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -104,6 +105,38 @@ class DesiredStateTests(unittest.TestCase):
                 (Path(directory) / 'extra.yaml').write_text('kind: Secret\n')
                 with self.assertRaisesRegex(ValueError, 'Unexpected'):
                     tekton.ci_manifests()
+
+
+    def test_ci_manifests_refuse_unreviewed_step_images(self):
+        # #992: step-image takes only the reviewed images, in the reviewed places.
+        browser = tekton.CI_DIR / 'pipeline-maven-build-test-browser.yaml'
+        other = 'mcr.microsoft.com/playwright/java@sha256:' + 'e' * 64
+        cases = {
+            'pipeline-maven-build-test-browser.yaml': lambda t: t.replace(tekton.BROWSER_IMAGE, other),
+            'pipeline-maven-dependencies-browser.yaml': lambda t: t.replace(tekton.BROWSER_IMAGE, tekton.MAVEN_IMAGE),
+            'task-maven-build-test.yaml': lambda t: t.replace('default: ' + tekton.MAVEN_IMAGE, 'default: ' + tekton.BROWSER_IMAGE),
+            'pipeline-maven-build-test.yaml': lambda t: t.replace('          value: ["$(params.maven-args[*])"]\n',
+                                                                  '          value: ["$(params.maven-args[*])"]\n'
+                                                                  '        - name: step-image\n          value: ' + tekton.BROWSER_IMAGE + '\n'),
+            'admission-policy.yaml': lambda t: t.replace(tekton.BROWSER_IMAGE, other, 1),
+            'task-npm-lock-update.yaml': lambda t: re.sub(r'image: \S+@sha256:\S+', 'image: $(params.step-image)', t, count=1),
+            # An unreadable parameter entry is refused, not skipped.
+            'task-maven-dependencies.yaml': lambda t: t.replace('    - name: step-image\n      type: string\n',
+                                                                '    - name: step-image\n      type: string\n      x: y\n'),
+        }
+        self.assertIn(tekton.BROWSER_IMAGE, browser.read_text())
+        for name, change in cases.items():
+            with tempfile.TemporaryDirectory() as directory, self.subTest(name):
+                for file in tekton.CI_FILES:
+                    (Path(directory) / file).write_bytes((tekton.CI_DIR / file).read_bytes())
+                with patch.object(tekton, 'CI_DIR', Path(directory)):
+                    tekton.ci_manifests()
+                    target = Path(directory) / name
+                    changed = change(target.read_text())
+                    self.assertNotEqual(changed, target.read_text())
+                    target.write_text(changed)
+                    with self.assertRaises(ValueError):
+                        tekton.ci_manifests()
 
 
 class ReleaseTests(unittest.TestCase):

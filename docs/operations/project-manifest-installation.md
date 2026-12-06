@@ -249,12 +249,16 @@ The parts that differ from a Maven-only manifest are:
   as for any new key (see [the dependency cache](dependency-cache.md)). The
   Maven dependencies are the same, because the Playwright driver jar
   (`com.microsoft.playwright:driver-bundle`) is already a test dependency.
-- **Tekton runs do not include them yet.** The catalog's `maven-build-test`
-  task runs in a fixed Maven image without a browser, so the example's
-  `tekton.modules` keep excluding `UIResourceTests` (see
-  [the Tekton catalog](tekton-ci.md#module-catalog)). The generator's
-  `build_test` tool therefore does not report UI failures. Verification
-  does, and its failure feedback names the failing test.
+- **Tekton runs, opt-in.** A `tekton.modules` entry with `"browser": true`
+  runs the generator's `build_test` (and the module's cache fill) in the
+  catalog's `-browser` pipelines, whose maven step uses this same pinned
+  Playwright image ([browser variants](tekton-ci.md#the-catalog)). The
+  example's modules opt in and drop the `UIResourceTests` exclusion, so
+  `build_test` reports UI failures before verification does. Without the key
+  the module keeps the plain Maven image, and its `mavenArgs` must keep
+  excluding the UI tests. Enabling it needs the Tekton CI reinstalled from a
+  checkout with those pipelines
+  ([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)).
 
 #### The factory Playwright Java toolchain image
 
