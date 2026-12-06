@@ -130,7 +130,7 @@ worker (generation) and verifier (review) pods logged within its window:
 | `tokens.calls`, `tokens.failedCalls` | Model calls, and those that did not end `ok` |
 | `tokens.estimatedCalls` | Calls whose counts the adapter estimated, because the upstream reported no usage (`estimated` not `false`) |
 | `tokens.withoutUsage` | Calls that logged no counts (a failed call), so their tokens are unknown |
-| `tokens.retriedCalls` | Calls where a guard re-asked the upstream (`degenerateRetries`, `rewriteRetries`, `copyRetries`, `deleteRetries`): only the last response's tokens are logged |
+| `tokens.retriedCalls` | Calls where a guard re-asked the upstream (`degenerateRetries`, `rewriteRetries`, `copyRetries`, `deleteRetries`) or the gateway retried a transient upstream failure (`retried`): only the last response's tokens are logged |
 | `tokens.byGateway` | The same per gateway, `generation` and `review`; a gateway the installation does not run is absent |
 | `tokensComplete`, `tokensIncomplete` | `false`, with the reasons: `unreadable` (a gateway's pods or log could not be read), `restart:<gateway>` (a container restarted or was replaced; `gatewayRestarts` names it), `guard-retries`, `unavailable:<gateway>` (the journal shows calls but the gateway logged none: the agent-CLI gateway emits no `model-call` events, so its zero is not a count) |
 
