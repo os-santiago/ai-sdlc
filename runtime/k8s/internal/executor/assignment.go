@@ -120,6 +120,34 @@ type Assignment struct {
 	// recipe with its exact file set) keeps the original assignment bytes and
 	// prompt.
 	Publication *Publication `json:"publication,omitempty"`
+	// TestExclusions are the arguments of the reviewed manifest's
+	// verification command that keep tests out of verification's run
+	// (project.TestExclusions, issue #1001), for example
+	// -Dtest=!UIResourceTests,!*IT. The generation and review prompts state
+	// them, so new acceptance tests go where verification runs them and the
+	// review counts only executed tests as coverage. Installation-controlled,
+	// never issue or model text; omitted (no manifest, or a command that
+	// excludes no tests) keeps the original assignment bytes and prompt.
+	TestExclusions []string `json:"testExclusions,omitempty"`
+}
+
+// testExclusions are the assignment's TestExclusions with their patterns, or
+// nil when any argument is not exactly one exclusion that project.TestExclusions
+// derives (ParseAssignment refuses such an assignment).
+func testExclusions(args []string) []project.TestExclusion {
+	if len(args) == 0 || len(args) > project.MaxTestExclusions {
+		return nil
+	}
+	exclusions := project.TestExclusions(args)
+	if len(exclusions) != len(args) {
+		return nil
+	}
+	for i, e := range exclusions {
+		if e.Argument != args[i] {
+			return nil
+		}
+	}
+	return exclusions
 }
 
 // Publication is installation-controlled assignment context: the allow and
@@ -430,6 +458,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["publication"] != nil {
 		keys = append(keys, "publication")
 	}
+	if fields["testExclusions"] != nil {
+		keys = append(keys, "testExclusions")
+	}
 	room := reviewItemsBytes(fields["externalReviewItems"]) + memberRoom(fields["contextPack"], "contextPack", MaxContextPackBytes)
 	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
@@ -464,6 +495,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 		return Assignment{}, ErrInvalid
 	}
 	if a.Publication != nil && !a.Publication.valid() {
+		return Assignment{}, ErrInvalid
+	}
+	if fields["testExclusions"] != nil && testExclusions(a.TestExclusions) == nil {
 		return Assignment{}, ErrInvalid
 	}
 	for _, part := range strings.Split(a.Repository, "/") {

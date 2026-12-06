@@ -155,7 +155,7 @@ func TestPreparationAddsVerificationOnlyWithoutAToolchain(t *testing.T) {
 		t.Fatal(err)
 	}
 	if a.Workspace != executor.WorkspaceOfflineTests || a.Toolchain != nil ||
-		!reflect.DeepEqual(a.Verification, &executor.Verification{Command: []string{"python3", "-m", "unittest"}, WorkingDir: "svc"}) {
+		!reflect.DeepEqual(a.Verification, &executor.Verification{Command: []string{"python3", "-m", "unittest"}, WorkingDir: "svc"}) || a.TestExclusions != nil {
 		t.Fatalf("offline assignment without a toolchain %+v", a)
 	}
 	m.Generation = &project.Generation{Toolchain: &project.Toolchain{Root: "/usr/local/go", Path: []string{"bin"}}}
@@ -165,15 +165,26 @@ func TestPreparationAddsVerificationOnlyWithoutAToolchain(t *testing.T) {
 	if err := addRepositoryContext(&a, m.Digest()); err != nil {
 		t.Fatal(err)
 	}
-	if a.Workspace != executor.WorkspaceOfflineTests || a.Toolchain == nil || a.Verification != nil {
+	if a.Workspace != executor.WorkspaceOfflineTests || a.Toolchain == nil || a.Verification != nil || a.TestExclusions != nil {
 		t.Fatalf("toolchain assignment %+v", a)
+	}
+	// A command that excludes tests carries its exclusions (issue #1001),
+	// with or without a toolchain.
+	m.Verification.Command = []string{"mvn", "test", "-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false"}
+	project.SetInstalled(&m)
+	a = executor.Assignment{Repository: "example/service"}
+	if err := addRepositoryContext(&a, m.Digest()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.TestExclusions, []string{"-Dtest=!UIResourceTests,!*IT"}) {
+		t.Fatalf("test exclusions %+v", a.TestExclusions)
 	}
 	project.SetInstalled(nil)
 	a = executor.Assignment{Repository: project.Homedir}
 	if err := addRepositoryContext(&a, ""); err != nil {
 		t.Fatal(err)
 	}
-	if a.Workspace != "" || a.Toolchain != nil || a.Verification != nil {
+	if a.Workspace != "" || a.Toolchain != nil || a.Verification != nil || a.TestExclusions != nil {
 		t.Fatalf("reference assignment %+v", a)
 	}
 }
