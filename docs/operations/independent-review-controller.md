@@ -68,8 +68,8 @@ tests the selection excludes (`project.ExcludedTestFiles`: a class pattern
 matches a `.java`, `.kt`, `.groovy` or `.scala` file's class name, a
 qualified one such as `com.example.FooIT` its package directories too, and a
 path pattern its path under `verification.workingDir`). The list is left out
-when it would push the review body past the assignment's 32 KiB bound, so a
-review that prepared before still prepares:
+when the review body or the serialized assignment would exceed its bound
+with it, so a review that prepared before still prepares:
 
 ```text
 Changed files that verification's test selection excludes, so verification never executed their tests: ["rest-villains/src/test/java/.../VillainResourceIT.java"].

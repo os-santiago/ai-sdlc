@@ -368,15 +368,22 @@ the new tests failed). Now:
   `--ignore-glob=GLOB` (paths relative to `verification.workingDir`), as an
   argument or as a word of a `sh -c` or `bash -c` script; arguments and
   patterns outside a conservative charset (no spaces, quotes, angle brackets
-  or backslashes) are ignored. In a script, an exclusion holds only when
-  every command that may run the same tests carries the same argument: a
-  command whose program is the same or an expansion (`"$runner"`), with any
-  word that names it or the kind's runner (`mvn`, `mvnw`, `pytest`), or a
-  wrapper (`env`, `exec`, `xargs`, `eval`, a shell) with an expanded word, so
-  `pytest --ignore=it; env pytest it` states none. A backslash keeps the next
-  character (an escaped space, or a quote inside double quotes) in the word, an unquoted `#` that starts a word starts a comment,
-  and a word with an expansion or escape (`$`, backquote or backslash outside
-  single quotes) is never stated. Any other
+  or backslashes) are ignored. An exclusion holds only where it is
+  effective: Maven applies a run's last `-Dtest=` (and a `-D test=` or
+  `--define` form could set it too), pytest runs a path given as a positional
+  argument even when it is ignored, and a word the shell would expand could
+  change the selection. In a `sh -c` script, it must hold in every command
+  that may run the same tests: a command whose program is the same or an
+  expansion (`"$runner"`); one with any word naming that program, the kind's
+  runner (`mvn`, `mvnw`, `pytest`) or a program that runs nested code (a
+  shell, `eval`, `source`, `xargs`); and one with an expanded word whose
+  program is not a known non-runner utility (`[`, `exit`, `echo`, `sed` and
+  similar). So `pytest --ignore=it; env pytest it`, `... ; sh -c 'pytest it'`
+  and `... ; python3 -m "$runner" it` state none, while the quarkus UI
+  script, whose two Maven runs both exclude `*IT`, keeps it. A backslash
+  keeps the next character in the word, and an unquoted `#` that starts a
+  word starts a comment. This is a conservative reading, not a shell
+  parser: when in doubt it drops the exclusion. Any other
   command yields none, and its assignments and prompts are unchanged;
 - a generation whose assignment carries exclusions gets, after the workspace
   guidance and before the issue data, this trusted statement and rule

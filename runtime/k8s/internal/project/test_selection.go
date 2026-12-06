@@ -64,7 +64,7 @@ func TestExclusions(command []string) []TestExclusion {
 		program := invocationProgram(words)
 		for _, word := range words {
 			e, ok := testExclusion(word)
-			if !ok || seen[e.Argument] || len(out) == MaxTestExclusions || !everyRunExcludes(invocations, program, e.Kind, word) {
+			if !ok || seen[e.Argument] || len(out) == MaxTestExclusions || !everyRunExcludes(invocations, program, e, word) {
 				continue
 			}
 			seen[e.Argument] = true
@@ -74,6 +74,52 @@ func TestExclusions(command []string) []TestExclusion {
 	return out
 }
 
+// effectiveIn reports whether the exclusion e, carried by the argument word,
+// holds in the run words: the run carries word and has no word the shell
+// would expand (which could replace or extend the selection); for a class
+// exclusion, word is the run's last -Dtest= (Maven applies the last one) and
+// no -D or --define form could set test another way; for a path exclusion,
+// no positional argument names a file or directory the exclusion covers
+// (pytest runs an explicitly named path).
+func effectiveIn(words []string, e TestExclusion, word string) bool {
+	if !slices.Contains(words, word) || slices.ContainsFunc(words, func(w string) bool { return strings.HasSuffix(w, unresolvedWord) }) {
+		return false
+	}
+	if e.Kind == TestClassExclusion {
+		last := ""
+		for _, w := range words {
+			if w == "-D" || strings.HasPrefix(w, "--define") {
+				return false
+			}
+			if strings.HasPrefix(w, "-Dtest=") {
+				last = w
+			}
+		}
+		return last == word
+	}
+	ignore := strings.HasPrefix(word, "--ignore=")
+	for _, w := range words[1:] {
+		if strings.HasPrefix(w, "-") {
+			continue
+		}
+		w = strings.TrimSuffix(strings.TrimPrefix(w, "./"), "/")
+		for _, p := range e.Patterns {
+			if ignore && (w == p || strings.HasPrefix(w, p+"/")) {
+				return false
+			}
+			if !ignore {
+				if ok, _ := path.Match(p, w); ok {
+					return false
+				}
+				if ok, _ := path.Match(p, path.Base(w)); ok {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // testRunners are the program base names that run the tests an exclusion of
 // a kind names: Maven for a class exclusion, pytest for a path exclusion.
 var testRunners = map[string][]string{
@@ -81,11 +127,12 @@ var testRunners = map[string][]string{
 	TestPathExclusion:  {"pytest", "py.test"},
 }
 
-// everyRunExcludes reports whether every invocation that may run the tests
-// of an exclusion of kind (runsSameTests) carries the argument word.
-func everyRunExcludes(invocations [][]string, program, kind, word string) bool {
+// everyRunExcludes reports whether e, carried by the argument word in a run
+// of program, holds (effectiveIn) in every invocation that may run its tests
+// (runsSameTests).
+func everyRunExcludes(invocations [][]string, program string, e TestExclusion, word string) bool {
 	for _, words := range invocations {
-		if runsSameTests(words, program, kind) && !slices.Contains(words, word) {
+		if runsSameTests(words, program, e.Kind) && !effectiveIn(words, e, word) {
 			return false
 		}
 	}
@@ -94,28 +141,35 @@ func everyRunExcludes(invocations [][]string, program, kind, word string) bool {
 
 // runsSameTests reports whether an invocation may run the tests of an
 // exclusion of kind carried by a run of program: its own program is that
-// program or unknown (an expansion such as "$runner"), any of its words names
-// program or a runner of kind (so env pytest and python3 -m pytest count), or
-// it is a wrapper (env, exec, xargs, eval, a shell...) with any word the
-// shell would expand. A false match only drops an exclusion, never states
-// one.
+// program or unknown (an expansion such as "$runner"); any of its words names
+// program, a runner of kind (so env pytest and python3 -m pytest count) or a
+// program that runs nested code (a shell, eval, source, xargs); or it has a
+// word the shell would expand and its program is not a known non-runner
+// utility (so python3 -m "$runner" counts). A false match only drops an
+// exclusion, never states one.
 func runsSameTests(words []string, program, kind string) bool {
 	own := invocationProgram(words)
 	if own == program || own == unresolvedWord {
 		return true
 	}
-	wrapper := slices.Contains(runWrappers, own)
 	for _, w := range words {
 		base := path.Base(w)
-		if base == program || slices.Contains(testRunners[kind], base) || (wrapper && strings.HasSuffix(w, unresolvedWord)) {
+		if base == program || slices.Contains(testRunners[kind], base) || slices.Contains(nestedRunners, base) {
+			return true
+		}
+		if strings.HasSuffix(w, unresolvedWord) && !slices.Contains(nonRunners, own) {
 			return true
 		}
 	}
 	return false
 }
 
-// runWrappers run another program named by their arguments.
-var runWrappers = []string{"env", "exec", "command", "builtin", "time", "timeout", "nice", "nohup", "stdbuf", "xargs", "sudo", "eval", "source", ".", "sh", "bash", "dash", "zsh", "ksh"}
+// nestedRunners run code their arguments name.
+var nestedRunners = []string{"sh", "bash", "dash", "zsh", "ksh", "eval", "source", ".", "xargs"}
+
+// nonRunners are utilities and builtins that never run tests, so an expanded
+// argument to them (exit $v, [ -f "$f" ]) drops no exclusion.
+var nonRunners = []string{"", "[", "test", "exit", "return", "echo", "printf", "true", "false", "sed", "cat", "grep", "head", "tail", "tee", "touch", "mkdir", "rm", "cp", "mv", "ls", "cd", "wait", "set", "shift", "for", "done", "fi", "esac", "}"}
 
 // shellKeywords may precede a command's program.
 var shellKeywords = []string{"do", "then", "else", "elif", "{", "!", "if", "while", "until"}

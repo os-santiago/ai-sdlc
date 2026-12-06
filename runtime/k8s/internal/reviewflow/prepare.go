@@ -235,14 +235,21 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if e != nil {
 		return prepared{}, e
 	}
-	reviewBody += excludedFilesNote(reviewBody, excluded)
+	note := excludedFilesNote(reviewBody, excluded)
 	items, e := reviewItems(record)
 	if e != nil {
 		return prepared{}, e
 	}
-	a := executor.Assignment{ExternalReviewItems: items, Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt, TestExclusions: exclusions}
+	a := executor.Assignment{ExternalReviewItems: items, Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody + note, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt, TestExclusions: exclusions}
 	assignment, _ := json.Marshal(a)
-	if _, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now()); e != nil {
+	if _, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now()); e != nil && note != "" {
+		// The note is optional context: a review that fits without it is
+		// prepared without it (the assignment's own bounds decide).
+		a.Body = reviewBody
+		assignment, _ = json.Marshal(a)
+		_, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now())
+	}
+	if e != nil {
 		return prepared{}, ErrReview
 	}
 	current, _, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
