@@ -1,9 +1,10 @@
 // Package failuresummary defines the bounded, structured detail of a failed
 // candidate test run (docs/operations/verification-failure-summary.md): which
-// tests failed, where the compiler stopped and with which bounded compiler
-// message, and whether a dependency was missing from the offline cache. It
-// holds names, locations and sanitized compiler messages only, never
-// assertion text, test failure messages or output.
+// tests failed and with which bounded failure message, where the compiler
+// stopped and with which bounded compiler message, and whether a dependency
+// was missing from the offline cache. It holds names, locations, sanitized
+// compiler messages and sanitized test failure messages (issue 1019) only,
+// never other output.
 //
 // It is a leaf package (it imports only the secret scanner) so that the
 // verifier's runner, the orchestrator's repair derivation and the worker's
@@ -17,7 +18,10 @@
 // not make an entry safe to follow. A compiler message is the one prose
 // field: it is cut to MaxMessage bytes of a printable ASCII allowlist
 // (CleanMessage), dropped when it carries a secret, and can still read like
-// an instruction, so consumers render it only as fenced, untrusted data.
+// an instruction, so consumers render it only as fenced, untrusted data. A
+// test failure message (TestFailure) is the same kind of prose, from the
+// test report: a few lines of printable ASCII (CleanTestMessage), dropped
+// when it carries a secret, rendered only as fenced, untrusted data.
 package failuresummary
 
 import (
@@ -30,9 +34,14 @@ import (
 
 // Summary is the structured detail of a failed candidate run.
 type Summary struct {
-	FailingTests        []string   `json:"failingTests"`
-	CompilerErrors      []Location `json:"compilerErrors"`
-	MissingDependencies bool       `json:"missingDependencies"`
+	FailingTests   []string   `json:"failingTests"`
+	CompilerErrors []Location `json:"compilerErrors"`
+	// FailureMessages explain failing tests: at most one per name of
+	// FailingTests, in the same order. Omitted from JSON when empty, so
+	// summaries recorded before them encode, decode and compare byte for
+	// byte as before.
+	FailureMessages     []TestFailure `json:"failureMessages,omitempty"`
+	MissingDependencies bool          `json:"missingDependencies"`
 	// Truncated reports that an entry or a compiler message was dropped or
 	// cut: beyond a count, length or size bound, with a byte outside the
 	// allowed charset, or carrying a secret.
@@ -53,6 +62,18 @@ type Location struct {
 	Message string `json:"message,omitempty"`
 }
 
+// TestFailure is a failing test's bounded failure message, from its report:
+// Test is the FailingTests name it explains, Type the failure's exception
+// type (empty when it had none or it was dropped) and Message the failure
+// message after CleanTestMessage: the report's message, or without one the
+// first lines of the failure body that are not stack frames, followed by the
+// test's own first stack frame.
+type TestFailure struct {
+	Test    string `json:"test"`
+	Type    string `json:"type,omitempty"`
+	Message string `json:"message"`
+}
+
 // Bounds of a Summary.
 const (
 	MaxFailingTests   = 8
@@ -62,11 +83,18 @@ const (
 	MaxSourceColumn   = 100_000
 	// MaxMessage bounds one compiler message, in bytes.
 	MaxMessage = 160
+	// MaxFailureMessages bounds the test failure messages, one per failing
+	// test at most; MaxTestMessage bounds one message, in bytes, and
+	// MaxTestMessageLines its lines.
+	MaxFailureMessages  = MaxFailingTests
+	MaxTestMessage      = 600
+	MaxTestMessageLines = 6
 	// MaxEncodedBytes bounds a summary's encoding/json form (HTML escaping
 	// on, the larger form), so a summary always fits the 4096-byte failure
 	// record with its envelope and the 4096-byte repair summary. A summary
 	// without messages at every other bound encodes to less than 3000
-	// bytes, so Fit can always reach it by dropping messages.
+	// bytes, so Fit can always reach it by dropping messages (test failure
+	// messages first).
 	MaxEncodedBytes = 3072
 )
 
@@ -109,6 +137,81 @@ func CleanMessage(raw string) (kept string, cut bool) {
 	return kept, cut
 }
 
+// testMessageByte reports whether a byte may appear in a line of a test
+// failure message: printable ASCII except backslash and backtick.
+func testMessageByte(c byte) bool { return c >= ' ' && c <= '~' && c != '\\' && c != '`' }
+
+// ValidTestMessage reports whether a test failure message has at most
+// MaxTestMessageLines non-empty lines joined by "\n", each of single-spaced
+// testMessageByte bytes without a leading or trailing space, within
+// MaxTestMessage bytes.
+func ValidTestMessage(s string) bool {
+	if s == "" || len(s) > MaxTestMessage {
+		return false
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > MaxTestMessageLines {
+		return false
+	}
+	for _, line := range lines {
+		if line == "" || line[0] == ' ' || line[len(line)-1] == ' ' || strings.Contains(line, "  ") {
+			return false
+		}
+		for i := 0; i < len(line); i++ {
+			if !testMessageByte(line[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// CleanTestMessage turns a test failure message as reported (terminal
+// escapes already removed) into a summary message, as the Tekton
+// maven-build-test summary does: tabs become spaces, other bytes outside
+// printable ASCII are removed, backslash and backtick become '?', runs of
+// spaces become one, empty lines are dropped, and at most
+// MaxTestMessageLines lines and MaxTestMessage bytes are kept. cut reports
+// that lines or bytes were dropped or rewritten (the summary is then marked
+// truncated); a tab or a run of spaces is not a cut.
+// Unlike a compiler message, it is rewritten, not dropped: assertion text
+// routinely holds non-ASCII values. It never checks for secrets: the caller
+// filters the message as reported and as kept.
+func CleanTestMessage(raw string) (kept string, cut bool) {
+	var lines []string
+	for _, line := range strings.Split(raw, "\n") {
+		var b strings.Builder
+		for i := 0; i < len(line); i++ {
+			switch c := line[i]; {
+			case c == '\t':
+				b.WriteByte(' ')
+			case c == '\\' || c == '`':
+				b.WriteByte('?')
+				cut = true
+			case testMessageByte(c):
+				b.WriteByte(c)
+			default:
+				cut = true
+			}
+		}
+		if clean := strings.Join(strings.Fields(b.String()), " "); clean != "" {
+			if len(lines) == MaxTestMessageLines {
+				cut = true
+				break
+			}
+			lines = append(lines, clean)
+		}
+	}
+	kept = strings.Join(lines, "\n")
+	if len(kept) > MaxTestMessage {
+		kept, cut = strings.TrimRight(kept[:MaxTestMessage], " \n"), true
+	}
+	return kept, cut
+}
+
+// HasTestMessages reports whether s carries a test failure message.
+func HasTestMessages(s Summary) bool { return len(s.FailureMessages) > 0 }
+
 // HasMessages reports whether any compiler error of s carries a message.
 func HasMessages(s Summary) bool {
 	for _, l := range s.CompilerErrors {
@@ -128,10 +231,20 @@ func encodedSize(s Summary) int {
 	return len(raw)
 }
 
-// Fit drops compiler messages, last first, until s encodes within
-// MaxEncodedBytes, and marks it truncated when it dropped one. It never
-// changes a name or a location, and never changes the caller's slices.
+// Fit drops test failure messages, then compiler messages, last first, until
+// s encodes within MaxEncodedBytes, and marks it truncated when it dropped
+// one. It never changes a name or a location, and never changes the caller's
+// slices.
 func Fit(s Summary) Summary {
+	if encodedSize(s) <= MaxEncodedBytes {
+		return s
+	}
+	for len(s.FailureMessages) > 0 && encodedSize(s) > MaxEncodedBytes {
+		s.FailureMessages, s.Truncated = s.FailureMessages[:len(s.FailureMessages)-1], true
+	}
+	if len(s.FailureMessages) == 0 {
+		s.FailureMessages = nil
+	}
 	if encodedSize(s) <= MaxEncodedBytes {
 		return s
 	}
@@ -166,8 +279,9 @@ func ValidLocation(l Location) bool {
 func CredentialShaped(entry string) bool { return secretscan.Redact(entry) != entry }
 
 // Valid checks a summary's shape: non-nil lists within their bounds, sorted
-// unique names, unique positions, the charsets, no credential-shaped entry
-// or message, and the encoded size bound.
+// unique names, unique positions, test failure messages that each explain a
+// distinct failing test in FailingTests order, the charsets, no
+// credential-shaped entry or message, and the encoded size bound.
 func Valid(s Summary) bool {
 	if s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > MaxFailingTests || len(s.CompilerErrors) > MaxCompilerErrors {
 		return false
@@ -185,6 +299,19 @@ func Valid(s Summary) bool {
 		}
 		seen[position] = true
 	}
+	if len(s.FailureMessages) > MaxFailureMessages {
+		return false
+	}
+	next := 0 // FailingTests index after the last explained name
+	for _, m := range s.FailureMessages {
+		for next < len(s.FailingTests) && s.FailingTests[next] != m.Test {
+			next++
+		}
+		if next == len(s.FailingTests) || (m.Type != "" && (!ValidName(m.Type) || CredentialShaped(m.Type))) || !ValidTestMessage(m.Message) || CredentialShaped(m.Message) {
+			return false
+		}
+		next++
+	}
 	return encodedSize(s) <= MaxEncodedBytes
 }
 
@@ -200,5 +327,5 @@ func Empty() Summary { return Summary{FailingTests: []string{}, CompilerErrors: 
 
 // IsEmpty reports whether s is exactly Empty.
 func IsEmpty(s Summary) bool {
-	return s.FailingTests != nil && s.CompilerErrors != nil && len(s.FailingTests) == 0 && len(s.CompilerErrors) == 0 && !s.MissingDependencies && !s.Truncated
+	return s.FailingTests != nil && s.CompilerErrors != nil && len(s.FailingTests) == 0 && len(s.CompilerErrors) == 0 && len(s.FailureMessages) == 0 && !s.MissingDependencies && !s.Truncated
 }

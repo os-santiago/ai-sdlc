@@ -13,20 +13,22 @@ import (
 
 // FailureSummary is the structured, deterministic detail of a failed
 // candidate run, for a later repair generation (docs/operations/
-// verification-failure-summary.md): which tests failed, where the compiler
-// stopped and with which bounded compiler message, and whether a dependency
-// was missing from the offline cache. It holds names, locations and
-// sanitized compiler messages only, never assertion text, test failure
-// messages or output. The shape and its validation live in the leaf package failuresummary, so
-// the repair derivation and the worker share them.
+// verification-failure-summary.md): which tests failed and with which
+// bounded failure message, where the compiler stopped and with which bounded
+// compiler message, and whether a dependency was missing from the offline
+// cache. It holds names, locations, sanitized compiler messages and
+// sanitized test failure messages only, never other output. The shape and its
+// validation live in the leaf package failuresummary, so the repair
+// derivation and the worker share them.
 //
 // Trust boundary: test names and paths are repository data (the candidate's
 // included). They are bounded, restricted to a strict identifier charset
 // (an entry with any other byte is dropped, never rewritten) and validated
 // again by ParseRun and by the verifier. A compiler message is cut to
 // failuresummary.MaxMessage bytes of a printable ASCII allowlist, dropped
-// when it carries a secret, and remains untrusted prose. The summary is
-// never evidence: Decide ignores it.
+// when it carries a secret, and remains untrusted prose; so is a test failure
+// message (testFailure), from the report. The summary is never evidence:
+// Decide ignores it.
 type FailureSummary = failuresummary.Summary
 
 // SourceLocation is a compiler error's file, position and bounded message
@@ -120,12 +122,24 @@ func SensitiveFailureEntry(entry string, literals []string) bool {
 // worker before a repair reads it.
 func FilterFailureSummary(s FailureSummary, literals []string) FailureSummary {
 	out := FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{}, MissingDependencies: s.MissingDependencies, Truncated: s.Truncated}
+	kept := map[string]bool{}
 	for _, name := range s.FailingTests {
 		if SensitiveFailureEntry(name, literals) {
 			out.Truncated = true
 			continue
 		}
 		out.FailingTests = append(out.FailingTests, name)
+		kept[name] = true
+	}
+	for _, m := range s.FailureMessages {
+		if !kept[m.Test] || SensitiveFailureEntry(m.Message, literals) {
+			out.Truncated = true
+			continue
+		}
+		if m.Type != "" && SensitiveFailureEntry(m.Type, literals) {
+			m.Type, out.Truncated = "", true
+		}
+		out.FailureMessages = append(out.FailureMessages, m)
 	}
 	for _, l := range s.CompilerErrors {
 		if SensitiveFailureEntry(l.Path, literals) {
@@ -149,10 +163,12 @@ type failureCollector struct {
 	workingDir string
 	literals   []string
 	names      map[string]bool
-	locations  []SourceLocation
-	seen       map[SourceLocation]bool // by position (failuresummary.Position)
-	missing    bool
-	truncated  bool
+	// messages holds the first failure message of each failing name.
+	messages  map[string]failuresummary.TestFailure
+	locations []SourceLocation
+	seen      map[SourceLocation]bool // by position (failuresummary.Position)
+	missing   bool
+	truncated bool
 	// files and filesTruncated build CompileErrors, only when locate is set.
 	locate         bool
 	files          map[string]bool
@@ -160,7 +176,8 @@ type failureCollector struct {
 }
 
 func newFailureCollector(workspace string, literals []string) *failureCollector {
-	return &failureCollector{workspace: workspace, literals: literals, names: map[string]bool{}, seen: map[SourceLocation]bool{}, files: map[string]bool{}}
+	return &failureCollector{workspace: workspace, literals: literals, names: map[string]bool{}, messages: map[string]failuresummary.TestFailure{},
+		seen: map[SourceLocation]bool{}, files: map[string]bool{}}
 }
 
 // line inspects one output line (terminal escapes already removed). A line
@@ -288,8 +305,9 @@ func (f *failureCollector) relative(name string) (string, bool) {
 	return joined, true
 }
 
-// failingCase records one failing report case.
-func (f *failureCollector) failingCase(classname, name string) {
+// failingCase records one failing report case and the first failure message
+// of its name.
+func (f *failureCollector) failingCase(classname, name string, failure caseFailure) {
 	full := name
 	if classname != "" {
 		full = classname + "." + name
@@ -299,11 +317,87 @@ func (f *failureCollector) failingCase(classname, name string) {
 		return
 	}
 	f.names[full] = true
+	if _, ok := f.messages[full]; !ok {
+		if m, ok := f.testFailure(full, classname, failure); ok {
+			f.messages[full] = m
+		}
+	}
+}
+
+// failureText composes a failure's message as reported: the message
+// attribute, or without one the first lines of the body that are not stack
+// frames, then the test's own first stack frame ("at <class>.<method>(<file>:
+// <line>)"), which locates the failing assertion. cut reports body lines
+// dropped beyond failuresummary.MaxTestMessageLines.
+func failureText(classname string, failure caseFailure) (text string, cut bool) {
+	var lines []string
+	attribute := strings.TrimSpace(failure.message) != ""
+	if attribute {
+		lines = append(lines, failure.message)
+	}
+	frame := ""
+	for _, line := range strings.Split(failure.body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "at "):
+			if frame == "" && classname != "" && strings.HasPrefix(trimmed, "at "+classname+".") {
+				frame = trimmed
+			}
+		case strings.HasPrefix(trimmed, "... ") && strings.HasSuffix(trimmed, " more"):
+		case !attribute && trimmed != "":
+			if len(lines) == failuresummary.MaxTestMessageLines {
+				cut = true
+				continue
+			}
+			lines = append(lines, trimmed)
+		}
+	}
+	if frame != "" {
+		lines = append(lines, frame)
+	}
+	return strings.Join(lines, "\n"), cut
+}
+
+// neutralizedEscape is a terminal CSI sequence whose escape byte, which XML
+// 1.0 does not allow, the report reader replaced with illegalPlaceholder.
+var neutralizedEscape = regexp.MustCompile(illegalPlaceholder + `\[[0-?]*[ -/]*[@-~]`)
+
+// testFailure is the bounded failure message of a kept failing name: the
+// workspace prefix removed from any path in it, terminal escapes removed,
+// cleaned by failuresummary.CleanTestMessage, and dropped when it carries a
+// secret, checked on the text as reported and as kept. A type that is not a
+// valid name or carries a secret is dropped alone. A cut capture, dropped
+// body lines, a cleaning cut or a drop marks the summary truncated.
+func (f *failureCollector) testFailure(test, classname string, failure caseFailure) (failuresummary.TestFailure, bool) {
+	text, bodyCut := failureText(classname, failure)
+	raw := strings.ReplaceAll(text, path.Clean(f.workspace)+"/", "")
+	raw = terminalEscape.ReplaceAllString(neutralizedEscape.ReplaceAllString(strings.ReplaceAll(raw, "\r", ""), ""), "")
+	kept, cut := failuresummary.CleanTestMessage(raw)
+	if cut || bodyCut || failure.cut {
+		f.truncated = true
+	}
+	if kept == "" {
+		return failuresummary.TestFailure{}, false
+	}
+	if SensitiveFailureEntry(raw, f.literals) || SensitiveFailureEntry(kept, f.literals) {
+		f.truncated = true
+		return failuresummary.TestFailure{}, false
+	}
+	m := failuresummary.TestFailure{Test: test, Message: kept}
+	if kind := strings.TrimSpace(failure.kind); kind != "" {
+		if failuresummary.ValidName(kind) && !SensitiveFailureEntry(kind, f.literals) {
+			m.Type = kind
+		} else {
+			f.truncated = true
+		}
+	}
+	return m, true
 }
 
 // summary returns the bounded summary: the first MaxFailingTests names in
-// byte order and the first MaxCompilerErrors locations in output order, with
-// messages dropped from the last until it fits failuresummary.MaxEncodedBytes.
+// byte order with their failure messages and the first MaxCompilerErrors
+// locations in output order, with messages dropped from the last (test
+// failure messages first) until it fits failuresummary.MaxEncodedBytes.
 func (f *failureCollector) summary() *FailureSummary {
 	s := &FailureSummary{FailingTests: make([]string, 0, len(f.names)), CompilerErrors: append([]SourceLocation{}, f.locations...), MissingDependencies: f.missing, Truncated: f.truncated}
 	for name := range f.names {
@@ -312,6 +406,11 @@ func (f *failureCollector) summary() *FailureSummary {
 	sort.Strings(s.FailingTests)
 	if len(s.FailingTests) > MaxFailingTests {
 		s.FailingTests, s.Truncated = s.FailingTests[:MaxFailingTests], true
+	}
+	for _, name := range s.FailingTests {
+		if m, ok := f.messages[name]; ok {
+			s.FailureMessages = append(s.FailureMessages, m)
+		}
 	}
 	fitted := failuresummary.Fit(*s)
 	return &fitted
