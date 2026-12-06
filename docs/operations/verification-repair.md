@@ -322,7 +322,8 @@ generator could have caught that gap itself, so:
   example a tie, an empty state or an error status). Map a criterion only to a
   test that verification executes: a test that verification's test selection
   excludes (stated below when the verification command excludes tests) never
-  runs there and covers nothing. Add each missing test; a
+  runs there and covers nothing, unless the issue explicitly asks for that
+  test. Add each missing test; a
   criterion that describes no behaviour (documentation only, for example)
   needs none. The independent review requests changes for a behaviour without
   a test, even when the code is right. This check is your own process: the criteria remain
@@ -371,14 +372,17 @@ the new tests failed). Now:
   or backslashes) are ignored. An exclusion holds only where it is
   effective, and every rule below drops it rather than state it:
   - the run's program is the kind's runner: `mvn`, `mvnw` or `mvnDebug` for
-    `-Dtest`, and `pytest`, `py.test` or `python -m pytest` for `--ignore`
+    `-Dtest`, and `pytest`, `py.test` or `python -m pytest` (only
+    flag-only interpreter options before `-m`) for `--ignore`
     (a selection given to `make`, `env`, a script or any other program
     states nothing);
   - Maven applies a run's last `-Dtest=`, and a `-D test=` or `--define`
     form could set it too; Failsafe reads `it.test`, not `test`, so a run
     that names a phase at or past `integration-test` (`verify`, `install`,
-    `deploy`) or a `failsafe` goal states none unless it also passes
-    `-DskipITs`, `-DskipITs=true`, `-DskipTests` or `-DskipTests=true`;
+    `deploy`) or a `failsafe` goal states none unless its last `skipITs`
+    property is true (`-DskipITs` or `-DskipITs=true`); `-DskipTests` does
+    not count, because Failsafe 3.6.0 and later no longer skip integration
+    tests for it;
   - pytest runs a positional path even when it is ignored, so a positional
     path the exclusion covers, or any absolute path or one that leaves the
     invocation directory (`..`), drops it;

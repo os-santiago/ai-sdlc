@@ -40,7 +40,9 @@ verification executes it (`executor.ReviewExecutedCoverageRule`, issue
 ```text
 A test is acceptance coverage only if
 verification executes it: a criterion covered only by tests that
-verification's test selection excludes is not covered.
+verification's test selection excludes is not covered (request changes),
+unless the issue explicitly assigns that criterion to such a test; then it
+counts as covered, and your answer says that this coverage is unverified.
 ```
 
 When the bound manifest's `verification.command` excludes tests (a Maven
@@ -57,8 +59,8 @@ executes them:
 - -Dtest=!UIResourceTests,!*IT excludes the test classes (or Class#method tests) matching: UIResourceTests *IT
 A criterion covered only by tests in an excluded test class or file is not
 covered: request changes. The only exception is a criterion that the issue
-explicitly assigns to an excluded test: it may be covered there, and your
-answer says that this coverage is unverified. A change to an excluded test
+explicitly assigns to an excluded test: it counts as covered there (judge
+the rest as usual), and your answer says that this coverage is unverified. A change to an excluded test
 class or file is unverified: request changes when it could break the
 project's own CI, for example a test added to an ordered or shared-state
 integration test class whose other tests count or reuse the rows it creates.
@@ -71,7 +73,8 @@ tests the selection excludes (`project.ExcludedTestFiles`: a class pattern
 matches a `.java`, `.kt`, `.groovy` or `.scala` file's class name, a
 qualified one such as `com.example.FooIT` its package directories too, and a
 path pattern its path under `verification.workingDir`, with an `--ignore-glob`
-matched as pytest's fnmatch anchored there; a script that changes directory
+matched as pytest's fnmatch anchored there, on the file or a directory above
+it; a script that changes directory
 names no file). The list is left out
 when the review body or the serialized assignment would exceed its bound
 with it, so a review that prepared before still prepares:

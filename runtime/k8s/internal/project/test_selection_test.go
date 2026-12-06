@@ -143,16 +143,18 @@ func TestQualifiedClassExclusionMatchesThePackagePath(t *testing.T) {
 // -Dtest says, unless it skips integration tests (audit of #1025).
 func TestClassExclusionsStopAtFailsafe(t *testing.T) {
 	for command, want := range map[string]bool{
-		"mvn test -Dtest=!*IT":                      true,
-		"mvn verify -Dtest=!*IT":                    false,
-		"mvn install -Dtest=!*IT":                   false,
-		"mvn integration-test -Dtest=!*IT":          false,
-		"mvn deploy -Dtest=!*IT":                    false,
-		"mvn failsafe:integration-test -Dtest=!*IT": false,
-		"mvn verify -Dtest=!*IT -DskipITs":          true,
-		"mvn verify -Dtest=!*IT -DskipITs=true":     true,
-		"mvn verify -Dtest=!*IT -DskipTests":        true,
-		"mvn verify -Dtest=!*IT -DskipITs=false":    false,
+		"mvn test -Dtest=!*IT":                                  true,
+		"mvn verify -Dtest=!*IT":                                false,
+		"mvn install -Dtest=!*IT":                               false,
+		"mvn integration-test -Dtest=!*IT":                      false,
+		"mvn deploy -Dtest=!*IT":                                false,
+		"mvn failsafe:integration-test -Dtest=!*IT":             false,
+		"mvn verify -Dtest=!*IT -DskipITs":                      true,
+		"mvn verify -Dtest=!*IT -DskipITs=true":                 true,
+		"mvn verify -Dtest=!*IT -DskipTests":                    false,
+		"mvn verify -Dtest=!*IT -DskipITs=true -DskipITs=false": false,
+		"mvn verify -Dtest=!*IT -DskipITs=false -DskipITs":      true,
+		"mvn verify -Dtest=!*IT -DskipITs=false":                false,
 	} {
 		if got := len(TestExclusions(strings.Fields(command))) == 1; got != want {
 			t.Errorf("%q: stated %t", command, got)
@@ -245,5 +247,27 @@ func TestIgnoreGlobAnchorsAtTheInvocationDirectory(t *testing.T) {
 	cd := Verification{Command: []string{"sh", "-c", "cd svc && pytest --ignore=tests/it"}}
 	if len(VerificationTestExclusions(cd)) != 1 || ExcludedTestFiles(cd, []string{"svc/tests/it/test_db.py", "tests/it/test_db.py"}) != nil {
 		t.Fatal("a script that changes directory named files")
+	}
+}
+
+// python -m pytest counts only with flag-only interpreter options before -m,
+// and an --ignore-glob covers what lies under a directory it matches
+// (review of #1025).
+func TestPythonModeAndGlobDirectories(t *testing.T) {
+	for command, want := range map[string]bool{
+		"python3 -m pytest --ignore=tests/it":                true,
+		"/usr/bin/python3 -B -u -m pytest --ignore=tests/it": true,
+		"python3 -c import -m pytest --ignore=tests/it":      false,
+		"python3 script.py -m pytest --ignore=tests/it":      false,
+		"python3 -W ignore -m pytest --ignore=tests/it":      false,
+		"pytest --ignore-glob=tests/it tests/it/test_db.py":  false,
+	} {
+		if got := len(TestExclusions(strings.Fields(command))) == 1; got != want {
+			t.Errorf("%q: stated %t", command, got)
+		}
+	}
+	e := TestExclusion{Argument: "--ignore-glob=tests/i*", Kind: TestPathExclusion, Patterns: []string{"tests/i*"}}
+	if !e.ExcludesFile("tests/it/test_db.py", "") || !e.ExcludesFile("tests/it/sub/test_x.py", "") || e.ExcludesFile("tests/unit/test_x.py", "") {
+		t.Fatal("glob directory pruning")
 	}
 }

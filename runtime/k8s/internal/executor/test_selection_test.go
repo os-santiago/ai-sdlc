@@ -21,13 +21,13 @@ func flatText(s string) string { return strings.Join(strings.Fields(s), " ") }
 func TestPromptsCountOnlyExecutedTestsAsCoverage(t *testing.T) {
 	for _, phrase := range []string{
 		"Map a criterion only to a test that verification executes",
-		"a test that verification's test selection excludes (stated below when the verification command excludes tests) never runs there and covers nothing",
+		"a test that verification's test selection excludes (stated below when the verification command excludes tests) never runs there and covers nothing, unless the issue explicitly asks for that test.",
 	} {
 		if !strings.Contains(flatText(AcceptanceCoverageCheck), phrase) {
 			t.Fatalf("coverage check lacks %q", phrase)
 		}
 	}
-	if flatText(ReviewExecutedCoverageRule) != "A test is acceptance coverage only if verification executes it: a criterion covered only by tests that verification's test selection excludes is not covered." {
+	if flatText(ReviewExecutedCoverageRule) != "A test is acceptance coverage only if verification executes it: a criterion covered only by tests that verification's test selection excludes is not covered (request changes), unless the issue explicitly assigns that criterion to such a test; then it counts as covered, and your answer says that this coverage is unverified." {
 		t.Fatalf("review rule changed: %q", ReviewExecutedCoverageRule)
 	}
 	a := assignmentFixture(time.Now())
@@ -66,7 +66,7 @@ executes them:
 	}
 	for _, phrase := range []string{
 		"A criterion covered only by tests in an excluded test class or file is not covered: request changes.",
-		"The only exception is a criterion that the issue explicitly assigns to an excluded test: it may be covered there, and your answer says that this coverage is unverified.",
+		"The only exception is a criterion that the issue explicitly assigns to an excluded test: it counts as covered there (judge the rest as usual), and your answer says that this coverage is unverified.",
 		"A change to an excluded test class or file is unverified: request changes when it could break the project's own CI",
 		"a test added to an ordered or shared-state integration test class whose other tests count or reuse the rows it creates",
 		"The task data lists the changed files this selection excludes",

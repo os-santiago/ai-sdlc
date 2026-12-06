@@ -115,20 +115,23 @@ func VerificationTestExclusions(v Verification) []TestExclusion {
 var integrationPhases = []string{"pre-integration-test", "integration-test", "post-integration-test", "verify", "install", "deploy"}
 
 // reachesFailsafe reports whether a Maven run may run Failsafe: it names a
-// phase at or past integration-test or a failsafe goal, and does not skip
-// integration tests (-DskipITs, -DskipITs=true, -DskipTests,
-// -DskipTests=true).
+// phase at or past integration-test or a failsafe goal, and its last skipITs
+// property is not true (-DskipITs or -DskipITs=true; Maven keeps a
+// property's last value). -DskipTests does not count: since Failsafe 3.6.0
+// it no longer skips integration tests.
 func reachesFailsafe(words []string) bool {
-	reaches := false
+	reaches, skip := false, false
 	for _, w := range words {
 		switch {
-		case w == "-DskipITs" || w == "-DskipITs=true" || w == "-DskipTests" || w == "-DskipTests=true":
-			return false
+		case w == "-DskipITs":
+			skip = true
+		case strings.HasPrefix(w, "-DskipITs="):
+			skip = w == "-DskipITs=true"
 		case slices.Contains(integrationPhases, w) || strings.Contains(w, "failsafe"):
 			reaches = true
 		}
 	}
-	return reaches
+	return reaches && !skip
 }
 
 // runsKind reports whether a run's program is a runner of kind: Maven for a
@@ -143,9 +146,22 @@ func runsKind(words []string, kind string) bool {
 	if kind != TestPathExclusion || !pythonProgram.MatchString(program) {
 		return false
 	}
-	i := slices.Index(words, "-m")
-	return i >= 0 && i+1 < len(words) && words[i+1] == "pytest"
+	// Only flag-only interpreter options may precede -m pytest: -c, a
+	// script or any other argument selects another mode.
+	for i := programIndex(words) + 1; i < len(words); i++ {
+		switch w := words[i]; {
+		case w == "-m":
+			return i+1 < len(words) && words[i+1] == "pytest"
+		case !slices.Contains(pythonFlags, w):
+			return false
+		}
+	}
+	return false
 }
+
+// pythonFlags are Python interpreter options that take no value and do not
+// select what runs.
+var pythonFlags = []string{"-b", "-bb", "-B", "-d", "-E", "-I", "-O", "-OO", "-P", "-q", "-R", "-s", "-S", "-u", "-v"}
 
 // pythonProgram is a Python interpreter's base name.
 var pythonProgram = regexp.MustCompile(`^python(3(\.[0-9]+)?)?$`)
@@ -197,7 +213,8 @@ func effectiveIn(words []string, e TestExclusion, word string) bool {
 // relative to the invocation directory: an --ignore path covers itself and
 // everything under it; an --ignore-glob covers what it matches with pytest's
 // fnmatch semantics, anchored at the invocation directory (pytest makes the
-// glob absolute against it), where * and ? also match "/".
+// glob absolute against it), where * and ? also match "/", on the path or
+// any directory above it.
 func (e TestExclusion) coversPath(rel string) bool {
 	for _, p := range e.Patterns {
 		if strings.HasPrefix(e.Argument, "--ignore=") {
@@ -207,6 +224,13 @@ func (e TestExclusion) coversPath(rel string) bool {
 			}
 		} else if fnmatch(path.Clean(p), rel) {
 			return true
+		} else {
+			// pytest does not descend into a directory the glob matches.
+			for dir := path.Dir(rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
+				if fnmatch(path.Clean(p), dir) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -275,22 +299,31 @@ var nonRunners = []string{"", "[", "test", "exit", "return", "echo", "printf", "
 var shellKeywords = []string{"do", "then", "else", "elif", "{", "!", "if", "while", "until"}
 
 // invocationProgram is an invocation's first word that is not a NAME=value
-// assignment or a shell keyword: its base name, or unresolvedWord when the
-// shell would expand it.
+// assignment or a shell keyword (programIndex): its base name, or
+// unresolvedWord when the shell would expand it.
 func invocationProgram(words []string) string {
-	for _, w := range words {
+	i := programIndex(words)
+	if i < 0 {
+		return ""
+	}
+	if words[i] == unresolvedWord {
+		return unresolvedWord
+	}
+	return path.Base(words[i])
+}
+
+// programIndex is the index of an invocation's program word, or -1.
+func programIndex(words []string) int {
+	for i, w := range words {
 		if name, _, ok := strings.Cut(w, "="); ok && name != "" && !strings.HasPrefix(name, "-") && name != unresolvedWord {
 			continue
 		}
 		if slices.Contains(shellKeywords, w) {
 			continue
 		}
-		if w == unresolvedWord {
-			return w
-		}
-		return path.Base(w)
+		return i
 	}
-	return ""
+	return -1
 }
 
 // commandInvocations are the command's runs: the command itself, or, for a

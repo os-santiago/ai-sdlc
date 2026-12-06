@@ -113,15 +113,17 @@ func surfaceDigests(t *testing.T, edit func(*Assignment, *Profile)) [4]string {
 // check's rule that only a test verification executes covers a criterion,
 // and the review prompt with the matching ReviewExecutedCoverageRule (issue
 // #1001); no assignment, configuration or workload changed, and the
-// fixtures carry no test exclusions, so no test selection statement.
+// fixtures carry no test exclusions, so no test selection statement. Both
+// rules then deliberately gained the same explicit exception for a test the
+// issue asks for in an excluded class, reported as unverified.
 func TestSurfacesWithoutShellOmissionOrPackAreByteIdenticalToMain(t *testing.T) {
 	golden := map[string][4]string{
-		"plain":                 {"e71327394b141c496120a76836a4f3de9c4f7c412538eece1414b7e8e9c5c510", "17d605697ad03cd38b081d96df7d059c4c34911313a6627bd4d40cfe9d0bf385", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "bc3b52598234420c3f156b424cd315230959420f6a74d5a11a27aa58848d6694"},
-		"offline":               {"81b7754999043cc0836e1b2e64d92b8665a6302614e8de63548c08cfaf1b63e8", "84095bd6e7355867d73173bb8a44ac1bd0d8913361fee328dae97f8992104fe6", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "77076271d4736080ad6c092356404a757093f0b0d64421c5cddc2b8f9d7a04b4"},
-		"toolchain":             {"c8cd5c3f6a2bb89029fe0efe5d39bea28bb510a0236b165bedf44c238aa69571", "d5853be1a24993535acca40f85c2ce853299f7e8fe0df87763df0e878c1cc24b", "b53539d6a2c56bb1d6ef53df713269b6ac6c782269e0a2ff7194e31c8a7b51b1", "683c5a8fb97e7e86773fc705739778ac4c9b162b00a6316045f6540f9ed8fef8"},
-		"tools-without-profile": {"3f8130dac3ba8262208c435dbd71dc25e177936c87d9a6485b6dcaa7e3e1b07f", "5689ee1d4b30928fc574d5d395fde985b65c060f6db266c4f2712a62129430f3", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "6f316c014ae7d5d3064e13f4386584df7ac3298137026b1ba89f41e19760f420"},
-		"tools-toolchain":       {"d33e225a4aa2ed3db0c549684fb2fec18b27c8362eb65f7f51cbd429c54a5a32", "b016e1aad5f9315e543b09336bd5d14ace934cd133fd3eb56bde9937fc95d4c2", "120866fa3d08baf514eae39bab8fe839118c4163e38c7b73ed2104fcc1be05d8", "724eafb0319aca09825b3c3e3a0b051ecdd7afb4901a13f33e7ac1cc0c3cbf5b"},
-		"review":                {"4600618a9c1908e1d235d35155c03ec69000ffc06079f68a316b17987fae04f5", "a77d8b268ce9ed1062659f1927a7b1ab301c2293505cb239266adb82c674339e", "5fae1979aef30b854a9d372b17bd788e31c8e4a4b43545f4cdfc27c879e3b9ee", "8f5f773bc1c4f5151f54509e4a8909982d97909a5aff960cd362ac509bbcb3a5"},
+		"plain":                 {"e71327394b141c496120a76836a4f3de9c4f7c412538eece1414b7e8e9c5c510", "d233a52b7e01c147f966c3efdff2e54357866ad4c90ded417408c25fa52499e4", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "bc3b52598234420c3f156b424cd315230959420f6a74d5a11a27aa58848d6694"},
+		"offline":               {"81b7754999043cc0836e1b2e64d92b8665a6302614e8de63548c08cfaf1b63e8", "68a53b83f66f2494f81de87c47505682c7f170d651197fdb98d45f2b26363baa", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "77076271d4736080ad6c092356404a757093f0b0d64421c5cddc2b8f9d7a04b4"},
+		"toolchain":             {"c8cd5c3f6a2bb89029fe0efe5d39bea28bb510a0236b165bedf44c238aa69571", "d5aa96b14567dc0c51c4f7def17ee95c424c770fa7f421fc31a726a9c5a491f3", "b53539d6a2c56bb1d6ef53df713269b6ac6c782269e0a2ff7194e31c8a7b51b1", "683c5a8fb97e7e86773fc705739778ac4c9b162b00a6316045f6540f9ed8fef8"},
+		"tools-without-profile": {"3f8130dac3ba8262208c435dbd71dc25e177936c87d9a6485b6dcaa7e3e1b07f", "b6b1cf117a00077ea3258729aa8e92bc31cf957fc67f948930ad4b2026660da4", "edff1ffbfd8554d8d59749e1461083db31c5b0adb1a7fb263493ff7c72aa5484", "6f316c014ae7d5d3064e13f4386584df7ac3298137026b1ba89f41e19760f420"},
+		"tools-toolchain":       {"d33e225a4aa2ed3db0c549684fb2fec18b27c8362eb65f7f51cbd429c54a5a32", "b9cead7d6a74b61491020523c586ebc423ea85e3318190862982b6f1bc873231", "120866fa3d08baf514eae39bab8fe839118c4163e38c7b73ed2104fcc1be05d8", "724eafb0319aca09825b3c3e3a0b051ecdd7afb4901a13f33e7ac1cc0c3cbf5b"},
+		"review":                {"4600618a9c1908e1d235d35155c03ec69000ffc06079f68a316b17987fae04f5", "37b1ab9adfaf662df9d7477458c1b14a43d3c0a6e1ed66a8853e95e6a81d7d9d", "5fae1979aef30b854a9d372b17bd788e31c8e4a4b43545f4cdfc27c879e3b9ee", "8f5f773bc1c4f5151f54509e4a8909982d97909a5aff960cd362ac509bbcb3a5"},
 	}
 	cases := surfaceCases()
 	if len(cases) != len(golden) {
