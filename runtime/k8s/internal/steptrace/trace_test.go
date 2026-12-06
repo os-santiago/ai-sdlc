@@ -173,6 +173,29 @@ func TestEncodingRoundTripsAndRejectsEverythingElse(t *testing.T) {
 	if _, err := DecodeRecord("65:0:" + steps + "rk00"); err == nil {
 		t.Fatal("65-step record accepted")
 	}
+	// Upgrade: a record stored (or a trace written by the previous transfer
+	// helper) before #1003 keeps only its first 48 steps of a longer run, and
+	// stays readable; writers never produce that cut again.
+	legacy := strings.Repeat("rk00", LegacyMaxSteps)
+	if back, err := DecodeRecord("60:2:" + legacy); err != nil || back.Total != 60 || len(back.Steps) != LegacyMaxSteps {
+		t.Fatal("48-step historical record refused", err)
+	} else if line := back.Counts().Summary(); !strings.HasSuffix(line, "(first 48 traced)") {
+		t.Fatal("historical summary", line)
+	} else if parsed, ok := ParseAttribute(back.Counts().Attribute()); !ok || parsed.Traced() != LegacyMaxSteps {
+		t.Fatal("historical attribute refused", back.Counts().Attribute())
+	} else if _, err := back.Encode(); err == nil {
+		t.Fatal("encoded a 48-step cut of a 60-step trace")
+	}
+	if back, err := Decode("9999:" + legacy); err != nil || len(back.Steps) != LegacyMaxSteps {
+		t.Fatal("48-step historical trace refused", err)
+	}
+	// Only the exact historical cut: a run of at most 48 steps lists them all,
+	// and no other short cut is read.
+	for _, bad := range []string{"48:0:" + strings.Repeat("rk00", 47), "60:0:" + strings.Repeat("rk00", 47), "60:0:" + strings.Repeat("rk00", 49)} {
+		if _, err := DecodeRecord(bad); err == nil {
+			t.Fatal("decoded record", len(bad))
+		}
+	}
 }
 
 // The attribute is a valid flow event value, round-trips, and its summary

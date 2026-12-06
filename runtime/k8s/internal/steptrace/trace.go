@@ -31,6 +31,18 @@ import (
 // batch of tool calls; Total still counts every step.
 const MaxSteps = 64
 
+// LegacyMaxSteps is the step bound before #1003 (the 48-call cap). A trace,
+// record or attribute written then, or by a transfer helper of that release
+// during a rolling upgrade, lists only its first 48 steps. Readers still
+// accept that cut (readable); writers always keep MaxSteps.
+const LegacyMaxSteps = 48
+
+// readable: n traced steps of total are what Encode writes (min(total,
+// MaxSteps)) or the historical cut at LegacyMaxSteps.
+func readable(total, n int) bool {
+	return n == min(total, MaxSteps) || (total > LegacyMaxSteps && n == LegacyMaxSteps)
+}
+
 // MaxTotal bounds the step count a trace reports.
 const MaxTotal = 9999
 
@@ -271,7 +283,8 @@ func (t Trace) Encode() (string, error) {
 	return strconv.Itoa(t.Total) + ":" + encodeSteps(t.Steps), nil
 }
 
-// Decode accepts exactly the form Encode writes.
+// Decode accepts exactly the form Encode writes, and a trace cut at
+// LegacyMaxSteps by an earlier helper.
 func Decode(raw string) (Trace, error) {
 	m := tracePattern.FindStringSubmatch(raw)
 	if m == nil {
@@ -280,7 +293,7 @@ func Decode(raw string) (Trace, error) {
 	total, _ := strconv.Atoi(m[1])
 	steps, ok := decodeSteps(m[2])
 	t := Trace{Total: total, Steps: steps}
-	if !ok || !t.valid() {
+	if !ok || t.Total > MaxTotal || !readable(t.Total, len(t.Steps)) {
 		return Trace{}, ErrInvalid
 	}
 	return t, nil
@@ -316,7 +329,8 @@ func (r Record) Encode() (string, error) {
 	return strconv.Itoa(r.Total) + ":" + tests + ":" + encodeSteps(r.Steps), nil
 }
 
-// DecodeRecord accepts exactly the form Record.Encode writes.
+// DecodeRecord accepts exactly the form Record.Encode writes, and a record
+// stored with the LegacyMaxSteps cut before #1003.
 func DecodeRecord(raw string) (Record, error) {
 	m := recordPattern.FindStringSubmatch(raw)
 	if m == nil {
@@ -329,7 +343,7 @@ func DecodeRecord(raw string) (Record, error) {
 	}
 	steps, ok := decodeSteps(m[3])
 	r := Record{Trace: Trace{Total: total, Steps: steps}, TestFiles: tests}
-	if !ok || !r.valid() || tests > MaxTestFiles {
+	if !ok || r.Total > MaxTotal || !readable(r.Total, len(r.Steps)) || tests > MaxTestFiles {
 		return Record{}, ErrInvalid
 	}
 	return r, nil
@@ -391,7 +405,7 @@ func (c Counts) Attribute() string {
 var attributePattern = regexp.MustCompile(`^n(0|[1-9][0-9]{0,3})\.r(0|[1-9][0-9]?)\.l(0|[1-9][0-9]?)\.s(0|[1-9][0-9]?)\.q(0|[1-9][0-9]?)\.e(0|[1-9][0-9]?)t(-|0|[1-9][0-9]?)\.b(0|[1-9][0-9]?)\.h(0|[1-9][0-9]?)\.o(0|[1-9][0-9]?)\.x(0|[1-9][0-9]?)$`)
 
 // ParseAttribute accepts exactly the form Counts.Attribute writes for a
-// valid record.
+// valid record, including one cut at LegacyMaxSteps.
 func ParseAttribute(raw string) (Counts, bool) {
 	m := attributePattern.FindStringSubmatch(raw)
 	if m == nil {
@@ -409,7 +423,7 @@ func ParseAttribute(raw string) (Counts, bool) {
 	if m[7] != "-" {
 		c.TestFiles = n(m[7])
 	}
-	if traced := c.Traced(); traced != min(c.Steps, MaxSteps) || c.Errors > traced || c.TestFiles > MaxTestFiles {
+	if traced := c.Traced(); !readable(c.Steps, traced) || c.Errors > traced || c.TestFiles > MaxTestFiles {
 		return Counts{}, false
 	}
 	return c, true

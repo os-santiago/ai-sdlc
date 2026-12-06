@@ -145,4 +145,8 @@ image has the `trace` helper, candidates are captured without a trace.
 Migration 0060 ([#1003](https://github.com/os-santiago/ai-sdlc/issues/1003))
 widens the column's check from 48 to 64 steps together with the model call
 cap. It only relaxes the check and keeps every row, so a configuration upgrade
-applies it (`store.RelaxationMigrations`).
+applies it (`store.RelaxationMigrations`). New traces keep up to 64 steps.
+Records stored before it, and traces from a previous transfer helper during a
+rolling upgrade, keep only the first 48 steps of a longer run. Readers still
+accept exactly that cut (`steptrace.LegacyMaxSteps`), so the console and the
+worker log keep showing them, with `(first 48 traced)`.
