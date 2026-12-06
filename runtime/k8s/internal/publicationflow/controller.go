@@ -334,7 +334,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 				// Proven absent: the attempt is recorded not sent and the
 				// identical request is sent exactly once more, as a fresh
 				// effect. A retry is never retried.
-				if retried || db.RecordPublicationEffectAbsent(ctx, a.intent) != nil {
+				if retried || db.RecordPublicationEffectAbsent(ctx, a.intent, x.SHA) != nil {
 					look.logf("publication lookup: effect=%s outcome=%s", kind, lookupStays(retried, state))
 					return store.PublicationReceipt{}, publication.ErrPublication
 				}

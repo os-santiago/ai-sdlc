@@ -28,7 +28,11 @@ that must pass before consequential actions. The detailed controls are in
   [signed execution requests](security/signed-execution-requests.md)).
 - **Fail closed, keep evidence.** An uncertain state stops the stage. Effects
   are journaled before they are sent, cleanup is acknowledged, and no stop
-  silently retries a consequential action. An observation never manufactures a
+  silently retries a consequential action. The one retry is visible: an
+  ambiguous Git tree or commit write whose expected object a read proved
+  absent is sent once more as its own journaled effect and logged
+  (`retried-after-absent`, see
+  [publication lookup](operations/publication-reconciliation.md#resolution-within-the-claim-lookup)). An observation never manufactures a
   missing receipt. There are three narrow, named exceptions. Two are
   [publication reconciliation](operations/publication-reconciliation.md#principle-exception-an-observed-receipt)
   and [merge reconciliation](operations/merge-reconciliation.md#principle-exception-an-observed-merge-receipt).

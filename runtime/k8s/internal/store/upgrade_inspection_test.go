@@ -208,6 +208,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') LIKE '%capture-repair-unchanged-tree%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_generation_trace_check') LIKE '%{0,64}%'
  AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='publication_effects_pkey')
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='publication_effects_check1')
  AND to_regclass('public.publication_effects_attempt') IS NULL`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}

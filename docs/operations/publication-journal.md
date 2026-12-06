@@ -11,9 +11,12 @@ expiry. A fresh, exclusive 120-second claim cannot be renewed or adopted.
 Four ordered effects record an exact HTTP request digest before transport:
 Git tree, commit, new branch and pull request. Each acknowledgement records only
 checked identifiers. Missing replies stop the claim; an unresolved effect blocks
-subsequent publication. On the write path, `SealPublicationNotSent` records a
-no-send only when the writer knows it never entered the transport, under the
-live claim. HTTP errors never establish that an operation did not happen.
+subsequent publication. An effect's `not_sent_at` means one of two things:
+the writer knows it never entered the transport (`SealPublicationNotSent`,
+under the live claim), or a read proved the planned object absent (a tree or
+commit lookup under the live claim, below, or reconciliation after the
+settle window). HTTP errors alone never establish that an operation did not
+happen.
 
 A tree or commit is the one exception on the write path
 ([lookup within the claim](publication-reconciliation.md#resolution-within-the-claim-lookup)).
@@ -24,8 +27,11 @@ stays readable, and only under the live claim. That authorizes exactly one
 retry of the identical request, journaled as a fresh effect row with its own
 token. Since migration 0061 the table's key is a unique index over the rows
 that are not known unsent, so the retry sits next to its unsent first
-attempt. `BeginPublicationEffect` admits that second row only for a tree or
-commit whose single earlier row is known unsent, and
+attempt. The lookup stores its absence record (the kind and the expected
+object SHA) in that row's receipt column, which 0061 admits on a known-unsent
+row only. `BeginPublicationEffect` admits the second row only for a tree or
+commit whose single earlier row carries that record and the identical
+request digest; a pre-send seal never unlocks a retry.
 `RecordPublicationEffectAbsent` refuses a kind that already has two rows, so
 there is never a third attempt. A branch, pull request or republish keeps
 its single attempt. Evidence, proofs and reconciliation read only the rows

@@ -63,7 +63,7 @@ again:
 | Lookup | Effect | Publication |
 | --- | --- | --- |
 | the object exists with the expected SHA (for a commit also its tree, parent, message and identity) | acknowledged with that SHA, as the creation response would have been | continues: the branch and pull request use that commit |
-| `404` while the parent commit stays readable before and after it | recorded not sent (`RecordPublicationEffectAbsent`), then the identical request is sent **once** more as a fresh effect | continues if the retry succeeds or its own ambiguous outcome resolves to an existing object |
+| `404` while the parent commit stays readable before and after it | recorded not sent with an absence record naming the expected SHA (`RecordPublicationEffectAbsent`), then the identical request is sent **once** more as a fresh effect | continues if the retry succeeds or its own ambiguous outcome resolves to an existing object |
 | anything else (another object, an unreadable or rate-limited read, an error) | stays uncertain | quarantined, as before; reconciliation takes over after the settle window |
 
 A retry is never retried: if its lookup also shows absence, the retry stays
@@ -80,6 +80,12 @@ publication lookup: effect=commit outcome=mismatch
 
 The other outcomes are `unavailable` and `absent-after-retry`. The line never
 holds a body, token, URL or forge message.
+
+**An identical object that already exists.** If the same tree or commit
+already exists before the write (someone pushed identical content, or it is
+reachable through the fork network), the lookup acknowledges it as existing.
+That has no integrity consequence: the object is fully determined by its SHA,
+so it is exactly the object the request creates.
 
 **Why an absent object can be recorded not sent inside the claim.** GitHub may
 still apply a write after it answered `502`. For a tree or commit that is
@@ -376,8 +382,10 @@ this change. The bounded log line names the effect kind and the reason.
 The lookup within the claim uses migration
 `0061_publication_lookup_retry.sql`: it replaces the effect table's primary
 key `(request_id, kind)` by a unique index over the rows that are not known
-unsent, so a retry can be journaled next to its unsent first attempt. It is a
-relaxation (every row set the key admitted is still admitted), so a
+unsent, so a retry can be journaled next to its unsent first attempt, and it
+admits a receipt-column value (the absence record) on a known-unsent row. It
+is a relaxation (every row the previous constraints admitted is still
+admitted), so a
 configuration upgrade applies it like the other relaxations
 (`store.RelaxationMigrations`). It adds no setting, column, role or privilege;
 the release manager already holds the column grants it writes. Against a

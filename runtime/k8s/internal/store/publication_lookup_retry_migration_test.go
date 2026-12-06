@@ -63,8 +63,13 @@ func TestPublicationLookupRetryMigrationKeepsInstalledRows(t *testing.T) {
 	}
 	retry := effect("commit", "0b7d5c1e-1013-4d1a-9c51-000000000003", "NULL")
 	second := effect("tree", "0b7d5c1e-1013-4d1a-9c51-000000000004", "NULL")
-	if probe(retry) == nil || probe(second) == nil {
-		t.Fatal("the schema before 0061 admitted a second row of a kind")
+	// A known-unsent row may carry its absence record; any other row without
+	// completion may not, and a completed row needs its receipt.
+	absence := `UPDATE publication_effects SET receipt='{}'::bytea,receipt_digest=repeat('b',64) WHERE token='0b7d5c1e-1013-4d1a-9c51-000000000002'`
+	pending := `UPDATE publication_effects SET receipt='{}'::bytea,receipt_digest=repeat('b',64) WHERE token='0b7d5c1e-1013-4d1a-9c51-000000000001'`
+	bare := `UPDATE publication_effects SET completed_at=clock_timestamp() WHERE token='0b7d5c1e-1013-4d1a-9c51-000000000001'`
+	if probe(retry) == nil || probe(second) == nil || probe(absence) == nil {
+		t.Fatal("the schema before 0061 admitted a second row of a kind or a receipt on an unsent row")
 	}
 	before := snapshot()
 	if err := db.Migrate(ctx); err != nil {
@@ -80,6 +85,12 @@ func TestPublicationLookupRetryMigrationKeepsInstalledRows(t *testing.T) {
 	}
 	if probe(second) == nil || probe(retry, effect("commit", "0b7d5c1e-1013-4d1a-9c51-000000000005", "NULL")) == nil {
 		t.Fatal("two rows of a kind that are not known unsent were admitted")
+	}
+	if err := probe(absence); err != nil {
+		t.Fatal("an absence record on a known-unsent row was refused", err)
+	}
+	if probe(pending) == nil || probe(bare) == nil {
+		t.Fatal("a receipt without completion or a completion without a receipt was admitted")
 	}
 	var primary bool
 	var index string

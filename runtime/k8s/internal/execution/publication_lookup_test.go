@@ -398,6 +398,7 @@ func TestPublicationLookupReconcilesAnExistingQuarantinedCommit(t *testing.T) {
 func TestPublicationRetryJournalRules(t *testing.T) {
 	ctx := context.Background()
 	digest := func(s string) string { return authority.Digest([]byte(s)) }
+	absentSHA := strings.Repeat("e", 40)
 	receipt := func(kind, sha string) store.PublicationReceipt {
 		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: kind, SHA: strings.Repeat(sha, 40)}
 	}
@@ -426,13 +427,13 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 		}
 		forged := tree
 		forged.Token = "00000000-0000-4000-8000-000000000000"
-		if db.RecordPublicationEffectAbsent(ctx, forged) == nil {
+		if db.RecordPublicationEffectAbsent(ctx, forged, absentSHA) == nil {
 			t.Fatal("absence recorded for another intent")
 		}
-		if db.RecordPublicationEffectAbsent(ctx, tree) != nil {
+		if db.RecordPublicationEffectAbsent(ctx, tree, absentSHA) != nil {
 			t.Fatal("first attempt absence refused")
 		}
-		if db.RecordPublicationEffectAbsent(ctx, tree) == nil {
+		if db.RecordPublicationEffectAbsent(ctx, tree, absentSHA) == nil {
 			t.Fatal("absence recorded twice")
 		}
 		retry, e := db.BeginPublicationEffect(ctx, claim, "tree", digest("tree"))
@@ -440,7 +441,7 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 			t.Fatal("retry refused", e)
 		}
 		// The retry itself can never be marked unsent by lookup: no third attempt.
-		if db.RecordPublicationEffectAbsent(ctx, retry) == nil {
+		if db.RecordPublicationEffectAbsent(ctx, retry, absentSHA) == nil {
 			t.Fatal("retry recorded absent")
 		}
 		if db.AcknowledgePublicationEffect(ctx, retry, receipt("tree", "b")) != nil {
@@ -450,7 +451,7 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 		if e != nil {
 			t.Fatal("commit after a retried tree", e)
 		}
-		if db.RecordPublicationEffectAbsent(ctx, commit) != nil {
+		if db.RecordPublicationEffectAbsent(ctx, commit, absentSHA) != nil {
 			t.Fatal("commit absence refused")
 		}
 		commit, e = db.BeginPublicationEffect(ctx, claim, "commit", digest("commit"))
@@ -465,7 +466,7 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if db.RecordPublicationEffectAbsent(ctx, branch) == nil {
+		if db.RecordPublicationEffectAbsent(ctx, branch, absentSHA) == nil {
 			t.Fatal("branch absence recorded")
 		}
 		// A branch sealed before its send is never retried.
@@ -480,7 +481,7 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 	t.Run("no-second-live-attempt", func(t *testing.T) {
 		f, claim := claimed(t)
 		tree, e := f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree"))
-		if e != nil || f.DB.RecordPublicationEffectAbsent(ctx, tree) != nil {
+		if e != nil || f.DB.RecordPublicationEffectAbsent(ctx, tree, absentSHA) != nil {
 			t.Fatal(e)
 		}
 		if _, e = f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree")); e != nil {
@@ -504,6 +505,60 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 		}
 		failed(t, f)
 	})
+	t.Run("retry-needs-the-identical-request", func(t *testing.T) {
+		f, claim := claimed(t)
+		commitTree, e := f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree"))
+		if e != nil || f.DB.RecordPublicationEffectAbsent(ctx, commitTree, absentSHA) != nil {
+			t.Fatal(e)
+		}
+		// The absence record names the kind and the expected object.
+		var raw []byte
+		if e := f.Admin.Pool.QueryRow(`SELECT receipt FROM publication_effects WHERE request_id=$1 AND kind='tree' AND not_sent_at IS NOT NULL AND completed_at IS NULL`, f.PublicationID).Scan(&raw); e != nil {
+			t.Fatal(e)
+		}
+		var absence store.PublicationAbsence
+		if authority.DecodeStrict(raw, &absence) != nil || absence != (store.PublicationAbsence{Version: "ai-sdlc.publication-absence/v1", Kind: "tree", SHA: absentSHA}) {
+			t.Fatal("absence record", string(raw))
+		}
+		if _, e = f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("another tree")); e == nil {
+			t.Fatal("a retry with another request digest was admitted")
+		}
+		failed(t, f)
+	})
+	t.Run("pre-send-seal-never-unlocks-a-retry", func(t *testing.T) {
+		f, claim := claimed(t)
+		tree, e := f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree"))
+		if e != nil || f.DB.SealPublicationNotSent(ctx, tree) != nil {
+			t.Fatal("seal", e)
+		}
+		// A sealed row is known unsent but carries no lookup-proven absence.
+		if f.DB.RecordPublicationEffectAbsent(ctx, tree, absentSHA) == nil {
+			t.Fatal("absence recorded on a sealed row")
+		}
+		if _, e = f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree")); e == nil {
+			t.Fatal("a pre-send seal unlocked a retry")
+		}
+		failed(t, f)
+	})
+	t.Run("malformed-absence-never-unlocks-a-retry", func(t *testing.T) {
+		f, claim := claimed(t)
+		tree, e := f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if f.DB.RecordPublicationEffectAbsent(ctx, tree, "not-a-sha") == nil {
+			t.Fatal("absence without an object SHA")
+		}
+		// A known-unsent row whose record is not an absence of this kind.
+		forged := []byte(`{"version":"ai-sdlc.publication-absence/v1","kind":"commit","sha":"` + absentSHA + `"}`)
+		if _, e := f.Admin.Pool.Exec(`UPDATE publication_effects SET not_sent_at=clock_timestamp(),receipt=$2,receipt_digest=$3 WHERE request_id=$1 AND kind='tree'`, f.PublicationID, forged, authority.Digest(forged)); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree")); e == nil {
+			t.Fatal("an absence record of another kind unlocked a retry")
+		}
+		failed(t, f)
+	})
 	t.Run("absence-needs-the-live-claim", func(t *testing.T) {
 		f, claim := claimed(t)
 		tree, e := f.DB.BeginPublicationEffect(ctx, claim, "tree", digest("tree"))
@@ -513,7 +568,7 @@ func TestPublicationRetryJournalRules(t *testing.T) {
 		if f.DB.StopPublication(ctx, claim, "uncertain") != nil {
 			t.Fatal("stop")
 		}
-		if f.DB.RecordPublicationEffectAbsent(ctx, tree) == nil {
+		if f.DB.RecordPublicationEffectAbsent(ctx, tree, absentSHA) == nil {
 			t.Fatal("absence recorded after the claim ended")
 		}
 		if blocked, e := f.DB.PublicationBlocked(ctx); e != nil || !blocked {
