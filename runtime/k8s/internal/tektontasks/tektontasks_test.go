@@ -198,7 +198,28 @@ func TestSummariesAreDecodedStrictlyAndBounded(t *testing.T) {
 	if s, err := ParseMavenSummary(failing); err != nil || s.Passed() || s.FailingTests[0] != "a.B.c" {
 		t.Fatal("failing summary", err)
 	}
+	if s, err := ParseMavenSummary(testFailureSummary); err != nil || len(s.FailureMessages) != 3 || s.FailureMessages[0].Type != "org.opentest4j.AssertionFailedError" {
+		t.Fatal("summary with failure messages", err)
+	}
+	message := func(m string) string {
+		return strings.Replace(failing, `"compilerErrors":[]`, `"compilerErrors":[],"failureMessages":[`+m+`]`, 1)
+	}
+	if _, err := ParseMavenSummary(message(`{"test":"a.B.c","type":"","message":"x"}`)); err != nil {
+		t.Fatal("a message without a type", err)
+	}
+	eleven := strings.TrimSuffix(strings.Repeat(`{"test":"a.B.c","type":"T","message":"x"},`, 11), ",")
 	for _, bad := range []string{
+		message(eleven),
+		message(`{"test":"a.B.c","type":"T","message":""}`),
+		message(`{"test":"","type":"T","message":"x"}`),
+		message(`{"test":"a.B.c","type":"T","message":"` + strings.Repeat("x", MaxFailureMessageBytes+1) + `"}`),
+		message(`{"test":"a.B.c","type":"T","message":"a\nb\nc\nd\ne\nf\ng"}`),
+		message(`{"test":"a.B.c","type":"T","message":"a\n\nb"}`),
+		message(`{"test":"a.B.c","type":"T","message":"a\tb"}`),
+		message(`{"test":"a.B.c","type":"T","message":"a\\b"}`),
+		message(`{"test":"a.B.c","type":"T","message":"café"}`),
+		message(`{"test":"a.B.c","type":"` + strings.Repeat("T", MaxFailureNameBytes+1) + `","message":"x"}`),
+		message(`{"test":"a.B.c","type":"T","message":"x","extra":1}`),
 		strings.Replace(good, `"module"`, `"extra":1,"module"`, 1),
 		strings.Replace(good, `"failingTests":[]`, `"failingTests":["a","b","c","d","e","f","g","h","i","j","k"]`, 1),
 		strings.Replace(good, `"failingTests":[],`, ``, 1),

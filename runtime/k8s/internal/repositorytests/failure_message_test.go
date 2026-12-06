@@ -2,6 +2,7 @@ package repositorytests
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -145,5 +146,138 @@ func TestCompilerMessagesWithSecretsAreDropped(t *testing.T) {
 	}
 	if ValidFailureSummary(FailureSummary{FailingTests: []string{}, CompilerErrors: []SourceLocation{{Path: "A.java", Line: 1, Message: "x " + token}}}) {
 		t.Fatal("a token-shaped message was valid")
+	}
+}
+
+// surefireFailures is a surefire report as Quarkus' RestAssured, AssertJ and
+// an unexpected exception write it (issue 1019).
+const surefireFailures = `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.v.VillainTest" tests="4" errors="1" skipped="0" failures="2">
+  <testcase name="shouldGetStrongest" classname="io.v.VillainTest" time="0.5">
+    <failure message="1 expectation failed.&#10;JSON path name doesn&apos;t match.&#10;Expected: is &quot;Darth Vader&quot;&#10;  Actual: Palpatine&#10;" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+1 expectation failed.
+JSON path name doesn't match.
+Expected: is "Darth Vader"
+  Actual: Palpatine
+
+	at java.base/jdk.internal.reflect.DirectConstructorHandleAccessor.newInstance(DirectConstructorHandleAccessor.java:62)
+	at io.restassured.internal.ResponseSpecificationImpl.assertThat(ResponseSpecificationImpl.groovy:1)
+	at io.v.VillainTest.shouldGetStrongest(VillainTest.java:26)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+]]></failure>
+    <system-out><![CDATA[2026-12-06 INFO output]]></system-out>
+  </testcase>
+  <testcase name="assertj" classname="io.v.VillainTest" time="0.1">
+    <failure message="&#10;expected: 3&#10; but was: 2" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: 
+expected: 3
+ but was: 2
+	at io.v.VillainTest.assertj(VillainTest.java:40)
+</failure>
+  </testcase>
+  <testcase name="boom" classname="io.v.VillainTest" time="0.1">
+    <error type="java.lang.NullPointerException"><![CDATA[java.lang.NullPointerException: Cannot invoke "String.length()" because "s" is null
+	at a.b.C.m1(C.java:1)
+	at a.b.C.m2(C.java:2)
+	at io.v.VillainTest.boom(VillainTest.java:51)
+Caused by: java.lang.IllegalStateException: inner
+	... 3 more
+]]></error>
+  </testcase>
+  <testcase name="ok" classname="io.v.VillainTest" time="0.1"/>
+</testsuite>
+`
+
+func summarizeReport(t *testing.T, report string, literals []string) *FailureSummary {
+	t.Helper()
+	f := newFailureCollector("/workspaces/repository", literals)
+	if _, err := parseJUnitClasses(strings.NewReader(report), f.failingCase, nil); err != nil {
+		t.Fatal(err)
+	}
+	s := f.summary()
+	if !ValidFailureSummary(*s) {
+		t.Fatalf("invalid summary %+v", s)
+	}
+	return s
+}
+
+// A RestAssured multi-line message, an AssertJ message and an error with a
+// stack trace: the message attribute (or the body's first lines that are not
+// frames), then the test's own frame.
+func TestFailureMessagesFromSurefireReports(t *testing.T) {
+	s := summarizeReport(t, surefireFailures, nil)
+	want := []failuresummary.TestFailure{
+		{Test: "io.v.VillainTest.assertj", Type: "org.opentest4j.AssertionFailedError",
+			Message: "expected: 3\nbut was: 2\nat io.v.VillainTest.assertj(VillainTest.java:40)"},
+		{Test: "io.v.VillainTest.boom", Type: "java.lang.NullPointerException",
+			Message: "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"s\" is null\nCaused by: java.lang.IllegalStateException: inner\nat io.v.VillainTest.boom(VillainTest.java:51)"},
+		{Test: "io.v.VillainTest.shouldGetStrongest", Type: "java.lang.AssertionError",
+			Message: "1 expectation failed.\nJSON path name doesn't match.\nExpected: is \"Darth Vader\"\nActual: Palpatine\nat io.v.VillainTest.shouldGetStrongest(VillainTest.java:26)"},
+	}
+	if !reflect.DeepEqual(s.FailureMessages, want) || s.Truncated {
+		t.Fatalf("messages %#v truncated %v", s.FailureMessages, s.Truncated)
+	}
+	// The same report parsed without a summary yields the same statuses.
+	plain, err := ParseJUnit(strings.NewReader(surefireFailures))
+	withMessages, err2 := parseJUnitClasses(strings.NewReader(surefireFailures), func(string, string, caseFailure) {}, nil)
+	if err != nil || err2 != nil || !reflect.DeepEqual(plain, withMessages) {
+		t.Fatal("capturing failures changed the parse", err, err2)
+	}
+}
+
+// Messages are cleaned (terminal escapes, non-ASCII, backslash, backtick,
+// spaces), bounded in lines and bytes, and the captured body is bounded
+// while the parse still reads the whole report.
+func TestFailureMessageBoundsAndCleaning(t *testing.T) {
+	lines := make([]string, 20)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d", i)
+	}
+	report := `<testsuite name="s">` +
+		`<testcase classname="a.B" name="esc"><failure message="&#27;[31mred&#27;[0m  &#233;\x` + "`" + `tab&#9;x"/></testcase>` +
+		`<testcase classname="a.B" name="lines"><failure message="` + strings.Join(lines, "&#10;") + `"/></testcase>` +
+		`<testcase classname="a.B" name="long"><failure message="` + strings.Repeat("y", 5000) + `"/></testcase>` +
+		`<testcase classname="a.B" name="body"><failure>` + strings.Repeat("z", 2*MaxFailureCaptureBytes) + `<nested>skip me</nested>more</failure></testcase>` +
+		`</testsuite>`
+	s := summarizeReport(t, report, nil)
+	got := map[string]string{}
+	for _, m := range s.FailureMessages {
+		got[m.Test] = m.Message
+	}
+	if got["a.B.esc"] != "red ?x?tab x" || got["a.B.lines"] != strings.Join(lines[:failuresummary.MaxTestMessageLines], "\n") ||
+		got["a.B.long"] != strings.Repeat("y", failuresummary.MaxTestMessage) || got["a.B.body"] != strings.Repeat("z", failuresummary.MaxTestMessage) || !s.Truncated {
+		t.Fatalf("%q truncated %v", got, s.Truncated)
+	}
+	// Eight long messages exceed the encoded bound: the last are dropped.
+	var many strings.Builder
+	many.WriteString(`<testsuite name="s">`)
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&many, `<testcase classname="a.B" name="t%d"><failure message="%s"/></testcase>`, i, strings.Repeat("&lt;q&gt; ", 60))
+	}
+	many.WriteString(`</testsuite>`)
+	s = summarizeReport(t, many.String(), nil)
+	if len(s.FailingTests) != MaxFailingTests || len(s.FailureMessages) == 0 || len(s.FailureMessages) >= MaxFailingTests || !s.Truncated {
+		t.Fatalf("bounded messages: %d names, %d messages, truncated %v", len(s.FailingTests), len(s.FailureMessages), s.Truncated)
+	}
+	if raw, _ := json.Marshal(s); len(raw) > failuresummary.MaxEncodedBytes {
+		t.Fatal("over the encoded bound", len(raw))
+	}
+}
+
+// A message or type carrying a secret is dropped (the name stays), and the
+// filter applies the manifest's literals again.
+func TestFailureMessageSecretsAreDropped(t *testing.T) {
+	report := `<testsuite name="s">` +
+		`<testcase classname="a.B" name="token"><failure message="got ghp_` + strings.Repeat("A", 36) + `" type="T"/></testcase>` +
+		`<testcase classname="a.B" name="literal"><failure message="password is Sup3rS3cretValue" type="T"/></testcase>` +
+		`<testcase classname="a.B" name="plain"><failure message="expected 1" type="T"/></testcase>` +
+		`</testsuite>`
+	s := summarizeReport(t, report, []string{"Sup3rS3cretValue"})
+	if len(s.FailingTests) != 3 || len(s.FailureMessages) != 1 || s.FailureMessages[0].Test != "a.B.plain" || !s.Truncated {
+		t.Fatalf("%+v", s)
+	}
+	unfiltered := summarizeReport(t, report, nil)
+	filtered := FilterFailureSummary(*unfiltered, []string{"expected 1", "Sup3rS3cretValue"})
+	if len(filtered.FailingTests) != 3 || len(filtered.FailureMessages) != 0 || !filtered.Truncated || !ValidFailureSummary(filtered) {
+		t.Fatalf("filtered %+v", filtered)
 	}
 }

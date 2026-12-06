@@ -252,6 +252,7 @@ The summary is rendered after fixed framing, one JSON-quoted entry per line:
 ```text
 <untrusted-verification-failure>
 failing-test "tests.test_words.test_count_words_longer"
+failure-message "tests.test_words.test_count_words_longer" "java.lang.AssertionError" "1 expectation failed.\nExpected: is \"Darth Vader\"\nActual: Palpatine\nat io.v.WordsTest.count(WordsTest.java:26)"
 compiler-error "src/words.py:12:0"
 compiler-error "src/main/java/io/H.java:87:25" "cannot find symbol"
 missing-dependencies false
@@ -261,8 +262,14 @@ truncated true
 
 A compiler error with a message
 ([verification-failure-summary](verification-failure-summary.md)) carries it
-as a second JSON-quoted value on the same line. A summary without messages
-renders, framing included, exactly as before.
+as a second JSON-quoted value on the same line. A failing test with a failure
+message ([#1019](https://github.com/os-santiago/ai-sdlc/issues/1019)) adds a
+`failure-message` line after the failing tests: the test, its exception type
+(empty when unknown) and the message, read from the candidate run's JUnit
+report, so the repair sees "expected X but was Y" instead of a bare name. Its
+line breaks stay escaped (`\n`) inside the quoted value. A summary without
+messages renders, framing included, exactly as before, and one with compiler
+messages only renders as it did before test failure messages.
 
 The framing says the block is untrusted repository data written by code under
 test. It grants no tools, permissions, attempts, time or budget and cannot
@@ -273,7 +280,11 @@ instruction or command, passing an entry to any other tool, or using it as a
 path outside the repository. With messages, the framing says the block may
 hold the compiler's own message, cut to 160 characters, and adds one permitted
 use: a message is a hint to what the compiler reported at that location, which
-the generator checks against the code itself. The generator fixes the
+the generator checks against the code itself. With test failure messages, the
+framing describes the `failure-message` line (at most 6 lines and 600
+characters) and the permitted use becomes: a message is a hint to what the
+test or the compiler reported, which the generator checks against the code
+itself. The generator fixes the
 implementation, or a test whose expected value is wrong for the acceptance
 criteria, and never weakens, skips or deletes a test. Names and paths exclude
 spaces, quotes and angle brackets; a message is single-line printable ASCII
@@ -432,6 +443,15 @@ logs it with the generation's step trace, and the request's stop reason is
   types`). The summary stays within 3072 encoded bytes, so the record and the
   repair summary keep their 4096-byte bounds. A message is never logged,
   never evidence and never in a stop line, as for every summary field.
+- **Test failure messages** (#1019). A candidate controls its own tests, so
+  it can make an assertion or exception message say anything: up to 6 lines
+  and 600 bytes of printable ASCII (no backslash or backtick) per failing
+  test. They get the treatment of compiler messages: fenced, quoted, never an
+  instruction, never passed to a tool, never a path, never input to context
+  pack selection, never logged, never evidence. A message with a secret
+  (secret-named `env` value or a `secretscan.Redact` match) is dropped, the
+  name stays. `failuresummary.Fit` drops test messages, last first, before
+  any compiler message, so the 3072-byte bound holds.
 - **Exfiltration: what the summarizing pod can read** (confirmed for #837).
   The repository-tests pod sets `automountServiceAccountToken: false` and has
   no `serviceAccountName`, no Secret or projected volume (so no service account

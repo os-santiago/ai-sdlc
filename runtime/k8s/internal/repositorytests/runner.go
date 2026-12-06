@@ -111,7 +111,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 		result.Diagnostic = output.Diagnostic(SecretLiterals(v.Env))
 	}
 	if found && v.Result.JUnitPath != "" {
-		var failing func(classname, name string)
+		var failing func(classname, name string, failure caseFailure)
 		if code != 0 && r.Summarize {
 			failing = failure.failingCase
 		}
@@ -275,12 +275,13 @@ func noSymlinks(root, rel string) error {
 // enforces again on the bytes it reads. A missing report yields no tests.
 // Each refusal carries its enumerated reason (report-*).
 func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
-	return readReportClasses(workspace, rel, failing, nil)
+	return readReportClasses(workspace, rel, withoutFailure(failing), nil)
 }
 
 // readReportClasses is readReport that also records each case's ClassKey in
-// classes, when set (see Run.Classes).
-func readReportClasses(workspace, rel string, failing func(classname, name string), classes map[string]string) (map[string]string, error) {
+// classes, when set (see Run.Classes), and reports each failing case's
+// caseFailure.
+func readReportClasses(workspace, rel string, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
 		return nil, refuse(RunnerFailureReportPath)
 	}
@@ -640,7 +641,9 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // It decodes the report as a stream of tokens (issue 961) and keeps only
 // suite, class and case names, statuses, and one digest per open suite. The
 // character data of system-out, system-err, failure and error bodies,
-// properties and any other element is discarded token by token. The
+// properties and any other element is discarded token by token, except that
+// a summarizing parse (parseJUnitClasses with a failing callback) keeps at
+// most MaxFailureCaptureBytes of a failing case's first failure element. The
 // decoder still holds one token at a time: a verbose report costs memory for
 // its largest single token (one text run, or one tag with its attributes,
 // such as a failure message attribute), bounded by MaxReportStreamBytes,
@@ -666,13 +669,42 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // order. Parsing stops tracking names at the first bound, so a placeholder
 // name after it does not change the reason.
 func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
-	return parseJUnitClasses(r, failing, nil)
+	return parseJUnitClasses(r, withoutFailure(failing), nil)
 }
+
+// withoutFailure adapts a failing-case callback that does not read the
+// failure; nil stays nil, so nothing is captured.
+func withoutFailure(failing func(classname, name string)) func(string, string, caseFailure) {
+	if failing == nil {
+		return nil
+	}
+	return func(classname, name string, _ caseFailure) { failing(classname, name) }
+}
+
+// MaxFailureCaptureBytes bounds what a parse with a failing callback keeps of
+// a failing case's first failure or error element (issue 1019): its type
+// attribute, its message attribute and the start of its character data, each
+// cut at this many bytes. The rest is discarded token by token like any other
+// ignored content, so a parse holds at most one case's capture.
+const MaxFailureCaptureBytes = 8 * 1024
+
+// caseFailure is the bounded capture of a failing case's first failure or
+// error element: its type and message attributes and the start of its body
+// (a stack trace, usually), as reported. It is untrusted repository output;
+// the failure collector cleans and bounds it (testFailure) before anything
+// keeps it.
+type caseFailure struct {
+	kind, message, body string
+}
+
+// cutCapture bounds one captured value.
+func cutCapture(s string) string { return strings.Clone(s[:min(len(s), MaxFailureCaptureBytes)]) }
 
 // parseJUnitClasses is parseJUnit that also records, when classes is set,
 // each case's ClassKey by its identity. It is filled only from cases that
-// passed every bound, and is meaningful only when the parse succeeds.
-func parseJUnitClasses(r io.Reader, failing func(classname, name string), classes map[string]string) (map[string]string, error) {
+// passed every bound, and is meaningful only when the parse succeeds. A
+// failing callback also receives each failing case's caseFailure.
+func parseJUnitClasses(r io.Reader, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
 	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
 	clean := &neutralizingReader{src: limited, chunk: neutralizeChunk}
 	decoder := xml.NewDecoder(clean)
@@ -704,11 +736,16 @@ type junitFrame struct {
 	scope           [32]byte
 	classname, name string
 	fail, skip      bool
+	// failure and body capture the case's first failure or error element,
+	// only with a failing callback.
+	failure caseFailure
+	body    []byte
 }
 
 // junitStream is the state of one streaming parse.
 type junitStream struct {
-	failing         func(classname, name string)
+	failing         func(classname, name string, failure caseFailure)
+	capturing       bool // inside a case's first failure or error element
 	out             map[string]string
 	classes         map[string]string // ClassKey by identity, when set
 	frames          []junitFrame      // open suites, then at most one case
@@ -743,6 +780,13 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 			if s.refusal == nil && (ignored > 0 || !s.start(t)) {
 				ignored++
 			}
+		case xml.CharData:
+			// Only the failure element's own text, never a nested element's.
+			if s.capturing && ignored == 1 && s.refusal == nil {
+				top := &s.frames[len(s.frames)-1]
+				room := MaxFailureCaptureBytes - len(top.body)
+				top.body = append(top.body, t[:min(room, len(t))]...)
+			}
 		case xml.EndElement:
 			if open--; open == 0 {
 				return nil
@@ -750,7 +794,9 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 			switch {
 			case s.refusal != nil:
 			case ignored > 0:
-				ignored--
+				if ignored--; ignored == 0 {
+					s.capturing = false
+				}
 			default:
 				s.end()
 			}
@@ -774,6 +820,10 @@ func (s *junitStream) start(t xml.StartElement) bool {
 	if !top.suite {
 		switch t.Name.Local {
 		case "failure", "error":
+			if !top.fail && s.failing != nil {
+				top.failure = caseFailure{kind: cutCapture(attribute(t, "type")), message: cutCapture(attribute(t, "message"))}
+				s.capturing = true
+			}
 			top.fail = true
 		case "skipped":
 			top.skip = true
@@ -832,7 +882,8 @@ func (s *junitStream) end() {
 	if c.fail {
 		status = Fail
 		if s.failing != nil {
-			s.failing(c.classname, c.name)
+			c.failure.body = string(c.body)
+			s.failing(c.classname, c.name, c.failure)
 		}
 	} else if c.skip {
 		status = Skip

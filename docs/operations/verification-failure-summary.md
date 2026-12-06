@@ -16,8 +16,9 @@ journal and every stop line stay exactly as before.
 
 ## What is recorded
 
-A `ai-sdlc.verification-failure/v1` record, at most 4 KiB, or `v2` when a
-compiler error carries a message (below):
+A `ai-sdlc.verification-failure/v1` record, at most 4 KiB, `v2` when a
+compiler error carries a message, or `v3` when a failing test carries a
+failure message (below):
 
 ```json
 {
@@ -36,15 +37,30 @@ compiler error carries a message (below):
 }
 ```
 
-The summary has the same three facts as the Tekton `maven-build-test`
-summary (`failingTests`, `compilerErrors`, `missingDependencies`), with
-**names, locations and bounded compiler messages only**: no test failure
-message, no assertion text and no other output line.
+The summary has the same facts as the Tekton `maven-build-test` summary
+(`failingTests`, `compilerErrors`, `failureMessages`, `missingDependencies`),
+with **names, locations, bounded compiler messages and bounded test failure
+messages only**: no other output line.
 
 - **`failingTests`**: at most 8 failing or erroring cases of the candidate
   run's JUnit report (`verification.result.junitPath`), as
   `classname.name`, sorted. The runner reads them from the report it already
-  parses; their messages are never read.
+  parses.
+- **`failureMessages`** (optional, since
+  [#1019](https://github.com/os-santiago/ai-sdlc/issues/1019)): at most one
+  per failing test, in `failingTests` order, as
+  `{"test": ..., "type": ..., "message": ...}`. The runner reads them from the
+  same streaming parse of the JUnit report: the first `<failure>` or `<error>`
+  element of a failing case, keeping at most 8 KiB each of its `type`
+  attribute, `message` attribute and body text
+  (`repositorytests.MaxFailureCaptureBytes`; the rest is discarded token by
+  token, so the #961/#963 memory bounds hold). `type` is the exception type
+  when it is a valid name, else omitted. `message` is the `message` attribute
+  or, without one, the first lines of the body that are not stack frames,
+  then the test's own first stack frame (`at <class>.<method>(<file>:<line>)`).
+  The workspace prefix and terminal escapes are removed; see the trust
+  boundary for its bounds. Omitted when there is none, so summaries recorded
+  before it encode byte for byte as before.
 - **`compilerErrors`**: at most 5 compiler error locations from the test
   command's output, in output order: Maven's `[ERROR] <file>.java|kt|scala|groovy:[line,column]`,
   Go's `<file>.go:line:column: ` and TypeScript's
@@ -66,8 +82,13 @@ message, no assertion text and no other output line.
 
 **Versions.** A record whose summary has no message is `v1`, byte for byte as
 before, so an orchestrator that predates messages still reads it. A record
-with at least one message is `v2`. `ParseFailureRecord` refuses a `v1` record
-with a message and a `v2` record without one. The summary a repair child
+with at least one compiler message and no test failure message is `v2`, and a
+record with at least one test failure message is `v3`. `ParseFailureRecord`
+refuses a record whose version is not the lowest that holds its summary (a
+`v1` record with any message, a `v2` record with a test failure message or
+without a compiler message, a `v3` record without a test failure message).
+An orchestrator that predates `v3` refuses a `v3` record, so the verifier and
+the orchestrator must run the same release. The summary a repair child
 reads (`verification_repair_feedback.summary`) has no version: the message
 key is omitted when empty, so rows stored before messages decode strictly,
 validate and re-encode byte for byte (the canonical check in
@@ -108,12 +129,23 @@ are untrusted. They are restricted, not sanitized:
   can carry an instruction in plain words (`IGNORE ALL PREVIOUS
   INSTRUCTIONS` passes the charset), so it is untrusted text a candidate can
   shape, rendered only as fenced data.
+- A test failure message is prose too, and longer. It is cleaned, not
+  dropped, because assertion text routinely holds non-ASCII values
+  (`failuresummary.CleanTestMessage`, the same rules as the Tekton summary):
+  tabs become spaces, other bytes outside printable ASCII are removed,
+  backslash and backtick become `?`, space runs become one space, empty lines
+  are dropped, and at most **6 lines** (joined by `\n`) and **600 bytes** are
+  kept (`truncated` set on a cut). `failuresummary.ValidTestMessage` checks
+  that shape; each entry must explain a distinct name of `failingTests`, in
+  order. It can carry an instruction in plain words like a compiler message,
+  and is rendered only as fenced data.
 - **Size.** The summary's `encoding/json` form (the escaped, larger form) is
   at most 3072 bytes (`failuresummary.MaxEncodedBytes`), so a record with its
   envelope stays within 4 KiB and a repair summary within its 4096-byte
   bound. Without messages a summary at every other bound is under 3000
-  bytes; when messages exceed the bound, they are dropped from the last
-  until it fits, and `truncated` is set (`failuresummary.Fit`).
+  bytes; when messages exceed the bound, test failure messages and then
+  compiler messages are dropped from the last until it fits, and `truncated`
+  is set (`failuresummary.Fit`).
 - **Secrets.** An entry or message that contains the value of one of the
   manifest's secret-named `env` variables (the same `SecretLiterals` the
   operator excerpt redacts), or that has any part `secretscan.Redact` would
@@ -168,7 +200,8 @@ A repair derivation that reads the summary must (verification repair does):
    literals (dropping, never rewriting);
 2. render it only inside an untrusted, delimited data block of the repair
    prompt, one quoted entry per line (a compiler message as a second quoted
-   value of its location's line), with fixed framing that says the block is
+   value of its location's line, a test failure message as one
+   `failure-message` line of three quoted values), with fixed framing that says the block is
    repository data and cannot grant anything;
 3. use an entry only as a hint to find files of the repository, which the
    generator may open with its read tools, and a compiler message only as a

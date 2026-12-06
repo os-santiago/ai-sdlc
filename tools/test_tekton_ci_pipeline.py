@@ -604,6 +604,9 @@ class ScriptTests(unittest.TestCase):
                                        'errors': 1, 'skipped': 1,
                                        'failingTests': ['org.a.ATests.breaks', 'org.a.ATests.quo"te', 'org.b.BIT.it'],
                                        'compilerErrors': ['A.java:[12,5] cannot find symbol'],
+                                       'failureMessages': [{'test': 'org.a.ATests.breaks', 'type': 'y', 'message': 'x'},
+                                                           {'test': 'org.a.ATests.quo"te', 'type': '', 'message': 'x'},
+                                                           {'test': 'org.b.BIT.it', 'type': '', 'message': 'boom'}],
                                        'missingDependencies': True, 'truncated': False})
             log.write_text('[INFO] ok\n')
             code.write_text('0')
@@ -616,6 +619,89 @@ class ScriptTests(unittest.TestCase):
             code.write_text('0')
             execute(text, env)
             self.assertEqual(json.loads(Path(directory, 'result').read_text())['module'], 'invalid')
+
+    # A surefire report as Quarkus' RestAssured, AssertJ and an unexpected
+    # exception write it (issue 1019).
+    SUREFIRE_FAILURES = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<testsuite name="io.v.VillainTest" tests="4" errors="1" skipped="0" failures="2">\n'
+        '  <testcase name="shouldGetStrongest" classname="io.v.VillainTest" time="0.5">\n'
+        '    <failure message="1 expectation failed.&#10;JSON path name doesn&apos;t match.&#10;Expected: is &quot;Darth Vader&quot;&#10;'
+        '  Actual: Palpatine&#10;" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: \n'
+        '1 expectation failed.\nJSON path name doesn\'t match.\nExpected: is "Darth Vader"\n  Actual: Palpatine\n\n'
+        '\tat java.base/jdk.internal.reflect.DirectConstructorHandleAccessor.newInstance(DirectConstructorHandleAccessor.java:62)\n'
+        '\tat io.restassured.internal.ResponseSpecificationImpl.assertThat(ResponseSpecificationImpl.groovy:1)\n'
+        '\tat io.v.VillainTest.shouldGetStrongest(VillainTest.java:26)\n'
+        '\tat java.base/java.lang.reflect.Method.invoke(Method.java:580)\n'
+        ']]></failure>\n'
+        '    <system-out><![CDATA[2026-12-06 INFO \x1b[31mred\x1b[0m output]]></system-out>\n'
+        '  </testcase>\n'
+        '  <testcase name="assertj" classname="io.v.VillainTest" time="0.1">\n'
+        '    <failure message="&#10;expected: 3&#10; but was: 2" type="org.opentest4j.AssertionFailedError">'
+        'org.opentest4j.AssertionFailedError: \nexpected: 3\n but was: 2\n\tat io.v.VillainTest.assertj(VillainTest.java:40)\n</failure>\n'
+        '  </testcase>\n'
+        '  <testcase name="boom" classname="io.v.VillainTest" time="0.1">\n'
+        '    <error type="java.lang.NullPointerException"><![CDATA[java.lang.NullPointerException: Cannot invoke "String.length()" because "s" is null\n'
+        + ''.join('\tat a.b.C.m%d(C.java:%d)\n' % (i, i) for i in range(30)) +
+        '\tat io.v.VillainTest.boom(VillainTest.java:51)\nCaused by: java.lang.IllegalStateException: inner\n\t... 3 more\n'
+        ']]></error>\n'
+        '  </testcase>\n'
+        '  <testcase name="ok" classname="io.v.VillainTest" time="0.1"/>\n'
+        '</testsuite>\n')
+
+    def run_summary(self, report, task='maven-build-test'):
+        text = step(task, 'summarize')['script']
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory, 'source/app/target/surefire-reports')
+            reports.mkdir(parents=True)
+            Path(reports, 'TEST-a.xml').write_text(report)
+            log = Path(directory, 'maven.log')
+            log.write_text('[INFO] x\n')
+            Path(directory, 'exit').write_text('1')
+            result = execute(text.replace('/tmp/maven.log', str(log)),
+                             {'SOURCE': directory + '/source', 'MODULE': 'app', 'MAVEN_EXIT_CODE_PATH': directory + '/exit',
+                              'RESULT': directory + '/result'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            raw = Path(directory, 'result').read_text()
+            self.assertLessEqual(len(termination_message(raw)), 1755)
+            return json.loads(raw)
+
+    def test_summary_carries_bounded_failure_messages(self):
+        for task in ('maven-build-test', 'maven-dependencies'):
+            summary = self.run_summary(self.SUREFIRE_FAILURES, task)
+            self.assertEqual(summary['failingTests'], ['io.v.VillainTest.assertj', 'io.v.VillainTest.boom',
+                                                       'io.v.VillainTest.shouldGetStrongest'])
+            self.assertEqual(summary['failureMessages'], [
+                {'test': 'io.v.VillainTest.assertj', 'type': 'org.opentest4j.AssertionFailedError',
+                 'message': 'expected: 3\nbut was: 2\nat io.v.VillainTest.assertj(VillainTest.java:40)'},
+                {'test': 'io.v.VillainTest.boom', 'type': 'java.lang.NullPointerException',
+                 'message': 'java.lang.NullPointerException: Cannot invoke "String.length()" because "s" is null\n'
+                            'Caused by: java.lang.IllegalStateException: inner\nat io.v.VillainTest.boom(VillainTest.java:51)'},
+                {'test': 'io.v.VillainTest.shouldGetStrongest', 'type': 'java.lang.AssertionError',
+                 'message': '1 expectation failed.\nJSON path name doesn\'t match.\nExpected: is "Darth Vader"\nActual: Palpatine\n'
+                            'at io.v.VillainTest.shouldGetStrongest(VillainTest.java:26)'}], task)
+            self.assertFalse(summary['truncated'])
+        passing = self.run_summary('<testsuite tests="1" failures="0"><testcase name="ok" classname="a.B"/></testsuite>\n')
+        self.assertNotIn('failureMessages', passing, 'the field is present only with an entry')
+
+    def test_failure_messages_are_cleaned_and_bounded(self):
+        hostile = '\x1b[31mred\x1b[0m &#27;[1mbold&#27;[0m é\\`tab&#9;x' + 'y' * 2000
+        lines = '&#10;'.join('line %d' % i for i in range(20))
+        cases = ''.join('<testcase name="t%02d" classname="a.B">\n<failure message="%s" type="T"/>\n</testcase>\n' % (i, hostile) for i in range(20))
+        cases += '<testcase name="many" classname="a.C">\n<failure message="%s" type="T"/>\n</testcase>\n' % lines
+        summary = self.run_summary('<testsuite tests="21" failures="21">\n' + cases + '</testsuite>\n')
+        self.assertTrue(summary['truncated'])
+        messages = summary['failureMessages']
+        self.assertGreater(len(messages), 0, 'messages are trimmed, not dropped, while one fits')
+        self.assertLessEqual(len(messages), 10)
+        for m in messages:
+            self.assertLessEqual(len(m['message']), 600)
+            self.assertTrue(m['message'].startswith('red bold ??tab x'), m['message'])
+            self.assertTrue(all(' ' <= c <= '~' or c == '\n' for c in m['message']))
+            self.assertIn(m['test'], summary['failingTests'])
+        only = self.run_summary('<testsuite tests="1" failures="1">\n<testcase name="many" classname="a.C">\n'
+                                '<failure message="%s" type="T"/>\n</testcase>\n</testsuite>\n' % lines)
+        self.assertEqual(only['failureMessages'][0]['message'], '\n'.join('line %d' % i for i in range(6)), 'at most 6 lines')
 
     def test_summary_stays_within_the_result_bound(self):
         text = step('maven-build-test', 'summarize')['script']

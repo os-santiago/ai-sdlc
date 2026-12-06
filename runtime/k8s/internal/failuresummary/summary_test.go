@@ -141,3 +141,51 @@ func TestSummariesWithoutMessagesKeepTheirEncoding(t *testing.T) {
 		t.Fatalf("message encoding: %s", raw)
 	}
 }
+
+// Test failure messages (issue 1019): cleaned and bounded, one per failing
+// test in FailingTests order, dropped by Fit before compiler messages.
+func TestTestFailureMessages(t *testing.T) {
+	if kept, cut := CleanTestMessage("  a\t b  \n\néc\\d`\n1\n2\n3\n4\n5\n6"); kept != "a b\nc?d?\n1\n2\n3\n4" || !cut {
+		t.Fatalf("clean %q %v", kept, cut)
+	}
+	if kept, cut := CleanTestMessage(strings.Repeat("x", MaxTestMessage) + "\nmore"); kept != strings.Repeat("x", MaxTestMessage) || !cut {
+		t.Fatal("byte bound", len(kept), cut)
+	}
+	if kept, cut := CleanTestMessage("expected: 3\n but was: 2"); kept != "expected: 3\nbut was: 2" || cut {
+		t.Fatalf("plain %q %v", kept, cut)
+	}
+	s := Summary{FailingTests: []string{"a.B.x", "a.B.y", "a.B.z"}, CompilerErrors: []Location{{Path: "A.java", Line: 1, Message: "cannot find symbol"}},
+		FailureMessages: []TestFailure{{Test: "a.B.x", Type: "java.lang.AssertionError", Message: "expected 1"}, {Test: "a.B.z", Message: "boom"}}}
+	if !Valid(s) || !HasTestMessages(s) || IsEmpty(Summary{FailingTests: []string{}, CompilerErrors: []Location{}, FailureMessages: s.FailureMessages}) {
+		t.Fatal("valid summary refused")
+	}
+	for name, messages := range map[string][]TestFailure{
+		"not failing":  {{Test: "a.B.w", Message: "x"}},
+		"out of order": {{Test: "a.B.z", Message: "x"}, {Test: "a.B.x", Message: "y"}},
+		"duplicate":    {{Test: "a.B.x", Message: "x"}, {Test: "a.B.x", Message: "y"}},
+		"empty":        {{Test: "a.B.x", Message: ""}},
+		"bad type":     {{Test: "a.B.x", Type: "a b", Message: "x"}},
+		"control":      {{Test: "a.B.x", Message: "a\x1bb"}},
+		"space":        {{Test: "a.B.x", Message: "a \nb"}},
+		"secret":       {{Test: "a.B.x", Message: "token ghp_" + strings.Repeat("A1b2", 9)}},
+	} {
+		bad := s
+		bad.FailureMessages = messages
+		if Valid(bad) {
+			t.Fatal("accepted", name)
+		}
+	}
+	// Fit drops test messages, last first, before any compiler message.
+	big := s
+	big.FailureMessages = []TestFailure{{Test: "a.B.x", Message: strings.Repeat("<", MaxTestMessage)}, {Test: "a.B.y", Message: strings.Repeat("<", MaxTestMessage)},
+		{Test: "a.B.z", Message: strings.Repeat("<", MaxTestMessage)}}
+	fitted := Fit(big)
+	if len(fitted.FailureMessages) != 0 || !fitted.Truncated || fitted.CompilerErrors[0].Message == "" || !Valid(fitted) || len(big.FailureMessages) != 3 {
+		t.Fatalf("fit %+v", fitted)
+	}
+	big.FailureMessages = big.FailureMessages[:1]
+	big.FailureMessages[0].Message = strings.Repeat("x", MaxTestMessage)
+	if fitted := Fit(big); len(fitted.FailureMessages) != 1 || fitted.Truncated {
+		t.Fatalf("a summary within the bound changed: %+v", fitted)
+	}
+}

@@ -150,8 +150,9 @@ func writeTerminationCode(path string, err error) {
 //
 // With the summarize argument (the candidate run of installations that enable
 // verification failure summaries) a failed run's result line also carries a
-// repositorytests.FailureSummary: failing test names and compiler error
-// locations with their bounded, sanitized compiler messages only.
+// repositorytests.FailureSummary: failing test names with their bounded,
+// sanitized failure messages, and compiler error locations with their
+// bounded, sanitized compiler messages only.
 //
 // With the locate argument (the cross run) a failed run's result line also
 // carries repositorytests.CompileErrors: the repository files the compiler

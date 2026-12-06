@@ -279,3 +279,45 @@ func TestMissingTestsRecordNeedsRepairAndAnEmptySummary(t *testing.T) {
 		t.Fatal("another reason was encoded")
 	}
 }
+
+// A summary with a test failure message (issue 1019) is recorded as v3, which
+// a v1 or v2 claim cannot carry, and v3 without one is refused. The largest
+// summary with every kind of message, after Fit, still fits the record.
+func TestFailureRecordVersionFollowsTestFailureMessages(t *testing.T) {
+	r := failureRecordFixture()
+	r.Summary.FailureMessages = []failuresummary.TestFailure{{Test: r.Summary.FailingTests[0], Type: "java.lang.AssertionError",
+		Message: "1 expectation failed.\nExpected: is \"Darth Vader\"\nActual: Palpatine"}}
+	refused := DecisionError{Reason: "candidate-failed", CandidateResultSHA256: r.CandidateResultSHA256, Failure: &r.Summary}
+	raw, ok := failureToRecord(true, false, "comparison-failed", refused, r.VerificationID, r.PayloadDigest, r.CandidateTreeSHA256)
+	if !ok || !strings.Contains(string(raw), `"version":"`+FailureRecordTestMessagesVersion+`"`) ||
+		!strings.Contains(string(raw), `"failureMessages":[{"test":"a.B.c","type":"java.lang.AssertionError","message":"1 expectation failed.\nExpected: is \"Darth Vader\"\nActual: Palpatine"}]`) {
+		t.Fatalf("recorded with a test message: %s", raw)
+	}
+	if got, err := ParseFailureRecord(raw, r.VerificationID, r.PayloadDigest); err != nil || len(got.Summary.FailureMessages) != 1 {
+		t.Fatal("v3 record refused", err)
+	}
+	for _, older := range []string{FailureRecordVersion, FailureRecordMessagesVersion} {
+		if _, err := ParseFailureRecord([]byte(strings.Replace(string(raw), FailureRecordTestMessagesVersion, older, 1)), r.VerificationID, r.PayloadDigest); err == nil {
+			t.Fatal("an older record with a test message was accepted", older)
+		}
+	}
+	without := failureRecordFixture()
+	plain, _ := encodeFailureRecord(without)
+	if _, err := ParseFailureRecord([]byte(strings.Replace(string(plain), FailureRecordVersion, FailureRecordTestMessagesVersion, 1)), r.VerificationID, r.PayloadDigest); err == nil {
+		t.Fatal("a v3 record without a test message was accepted")
+	}
+	big := repositorytests.FailureSummary{FailingTests: []string{}, CompilerErrors: []repositorytests.SourceLocation{}, Truncated: true}
+	for i := 0; i < repositorytests.MaxFailingTests; i++ {
+		name := string(rune('a'+i)) + strings.Repeat("$", repositorytests.MaxFailureName-1)
+		big.FailingTests = append(big.FailingTests, name)
+		big.FailureMessages = append(big.FailureMessages, failuresummary.TestFailure{Test: name, Type: "T", Message: strings.Repeat("\"", failuresummary.MaxTestMessage)})
+	}
+	for i := 0; i < repositorytests.MaxCompilerErrors; i++ {
+		big.CompilerErrors = append(big.CompilerErrors, repositorytests.SourceLocation{Path: string(rune('a'+i)) + strings.Repeat("b", repositorytests.MaxFailureName-1), Line: 10_000_000, Column: 100_000, Message: strings.Repeat("x", 160)})
+	}
+	big = failuresummary.Fit(big)
+	r.Version, r.Summary = failureRecordVersion(big), big
+	if raw, err := encodeFailureRecord(r); err != nil || len(raw) > store.MaxVerificationFailureBytes {
+		t.Fatal("the largest record with messages does not fit", err)
+	}
+}

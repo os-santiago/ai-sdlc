@@ -10,6 +10,7 @@ import (
 	"errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"regexp"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,17 +38,72 @@ var pipelineRuns = schema.GroupVersionResource{Group: "tekton.dev", Version: "v1
 
 // MavenSummary is the bounded result of maven-build-test and maven-dependencies.
 type MavenSummary struct {
-	Module              string   `json:"module"`
-	MavenExitCode       int      `json:"mavenExitCode"`
-	Reports             int      `json:"reports"`
-	Tests               int      `json:"tests"`
-	Failures            int      `json:"failures"`
-	Errors              int      `json:"errors"`
-	Skipped             int      `json:"skipped"`
-	FailingTests        []string `json:"failingTests"`
-	CompilerErrors      []string `json:"compilerErrors"`
-	MissingDependencies bool     `json:"missingDependencies"`
-	Truncated           bool     `json:"truncated"`
+	Module         string   `json:"module"`
+	MavenExitCode  int      `json:"mavenExitCode"`
+	Reports        int      `json:"reports"`
+	Tests          int      `json:"tests"`
+	Failures       int      `json:"failures"`
+	Errors         int      `json:"errors"`
+	Skipped        int      `json:"skipped"`
+	FailingTests   []string `json:"failingTests"`
+	CompilerErrors []string `json:"compilerErrors"`
+	// FailureMessages explain failing tests (issue 1019); the task omits the
+	// field when it has no entry, as every summary before it did.
+	FailureMessages     []MavenFailureMessage `json:"failureMessages,omitempty"`
+	MissingDependencies bool                  `json:"missingDependencies"`
+	Truncated           bool                  `json:"truncated"`
+}
+
+// MavenFailureMessage is one failing test's bounded failure message, read
+// from its surefire or failsafe report: the test as "class.name", the
+// failure's exception type, and the message attribute (or, without one, the
+// first lines of the failure body that are not stack frames) followed by the
+// test's own first stack frame. The task removes terminal escapes and every
+// byte outside printable ASCII, replaces backslash and backtick, collapses
+// spaces and keeps at most MaxFailureMessageLines lines joined by "\n". It is
+// untrusted repository output: data for the generator, never instructions.
+type MavenFailureMessage struct {
+	Test    string `json:"test"`
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+// Bounds of a Maven summary's failure messages, as the catalog task writes
+// them (deploy/tekton-ci/ci/task-maven-build-test.yaml).
+const (
+	MaxFailureMessages     = 10
+	MaxFailureMessageBytes = 600
+	MaxFailureMessageLines = 6
+	MaxFailureNameBytes    = 100
+)
+
+// validFailureMessage checks one entry's bounds and charset: printable ASCII
+// without backslash or backtick, and "\n" between non-empty lines of the
+// message only.
+func validFailureMessage(m MavenFailureMessage) bool {
+	printable := func(s string, newline bool) bool {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c < ' ' || c > '~' || c == '\\' || c == '`') && !(newline && c == '\n') {
+				return false
+			}
+		}
+		return true
+	}
+	if m.Test == "" || len(m.Test) > MaxFailureNameBytes || len(m.Type) > MaxFailureNameBytes || m.Message == "" ||
+		len(m.Message) > MaxFailureMessageBytes || !printable(m.Test, false) || !printable(m.Type, false) || !printable(m.Message, true) {
+		return false
+	}
+	lines := strings.Split(m.Message, "\n")
+	if len(lines) > MaxFailureMessageLines {
+		return false
+	}
+	for _, line := range lines {
+		if line == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // Passed reports Maven's verdict; the task itself succeeds whenever it
@@ -102,8 +158,13 @@ func ParseMavenSummary(raw string) (MavenSummary, error) {
 	var s MavenSummary
 	if strict(raw, &s) != nil || s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > 10 ||
 		len(s.CompilerErrors) > 5 || s.MavenExitCode < 0 || s.MavenExitCode > 255 || s.Reports < 0 || s.Tests < 0 ||
-		s.Failures < 0 || s.Errors < 0 || s.Skipped < 0 {
+		s.Failures < 0 || s.Errors < 0 || s.Skipped < 0 || len(s.FailureMessages) > MaxFailureMessages {
 		return MavenSummary{}, ErrOutcome
+	}
+	for _, m := range s.FailureMessages {
+		if !validFailureMessage(m) {
+			return MavenSummary{}, ErrOutcome
+		}
 	}
 	return s, nil
 }
