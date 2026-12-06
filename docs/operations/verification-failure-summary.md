@@ -135,7 +135,9 @@ are untrusted. They are restricted, not sanitized:
   tabs become spaces, other bytes outside printable ASCII are removed,
   backslash and backtick become `?`, space runs become one space, empty lines
   are dropped, and at most **6 lines** (joined by `\n`) and **600 bytes** are
-  kept (`truncated` set on a cut). `failuresummary.ValidTestMessage` checks
+  kept. `truncated` is set when a message lost text: dropped lines or
+  bytes, a removed or replaced character, or a capture cut at 8 KiB; a tab
+  or a run of spaces is not a loss. `failuresummary.ValidTestMessage` checks
   that shape; each entry must explain a distinct name of `failingTests`, in
   order. It can carry an instruction in plain words like a compiler message,
   and is rendered only as fenced data.

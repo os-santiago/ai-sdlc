@@ -172,7 +172,8 @@ func ValidTestMessage(s string) bool {
 // printable ASCII are removed, backslash and backtick become '?', runs of
 // spaces become one, empty lines are dropped, and at most
 // MaxTestMessageLines lines and MaxTestMessage bytes are kept. cut reports
-// that lines or bytes were dropped (the summary is then marked truncated).
+// that lines or bytes were dropped or rewritten (the summary is then marked
+// truncated); a tab or a run of spaces is not a cut.
 // Unlike a compiler message, it is rewritten, not dropped: assertion text
 // routinely holds non-ASCII values. It never checks for secrets: the caller
 // filters the message as reported and as kept.
@@ -186,8 +187,11 @@ func CleanTestMessage(raw string) (kept string, cut bool) {
 				b.WriteByte(' ')
 			case c == '\\' || c == '`':
 				b.WriteByte('?')
+				cut = true
 			case testMessageByte(c):
 				b.WriteByte(c)
+			default:
+				cut = true
 			}
 		}
 		if clean := strings.Join(strings.Fields(b.String()), " "); clean != "" {

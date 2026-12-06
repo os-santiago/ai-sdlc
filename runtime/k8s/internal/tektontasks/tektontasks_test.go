@@ -204,8 +204,10 @@ func TestSummariesAreDecodedStrictlyAndBounded(t *testing.T) {
 	message := func(m string) string {
 		return strings.Replace(failing, `"compilerErrors":[]`, `"compilerErrors":[],"failureMessages":[`+m+`]`, 1)
 	}
-	if _, err := ParseMavenSummary(message(`{"test":"a.B.c","type":"","message":"x"}`)); err != nil {
-		t.Fatal("a message without a type", err)
+	for _, ok := range []string{`{"test":"a.B.c","type":"","message":"x"}`, `{"test":"a.B.c\\d","type":"T","message":"x"}`} {
+		if _, err := ParseMavenSummary(message(ok)); err != nil {
+			t.Fatal("a message without a type, or a test with a backslash as in failingTests", ok, err)
+		}
 	}
 	eleven := strings.TrimSuffix(strings.Repeat(`{"test":"a.B.c","type":"T","message":"x"},`, 11), ",")
 	for _, bad := range []string{

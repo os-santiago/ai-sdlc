@@ -246,8 +246,11 @@ exception type (empty when the report has none), and `message` the element's
 stack frames, followed by the test's own first stack frame (its file and
 line). Terminal escapes and bytes outside printable ASCII are removed,
 backslash and backtick become `?`, spaces are collapsed, empty lines dropped,
-and at most 6 lines (joined by `\n`) and 600 bytes are kept; `test` and `type`
-are cut to 100 characters. A body is read for at most 400 lines. The messages
+and at most 6 lines (joined by `\n`) and 600 bytes are kept; `type` is cut to
+100 characters. `test` is written exactly as in `failingTests`, and only a name
+`failingTests` keeps gets a message. A body is read for at most 400 lines.
+`truncated` is also set when a kept message lost text: dropped lines, a byte
+cut, or a removed or replaced character. The messages
 are untrusted repository output written by code under test: the generator
 receives them inside the tool result's untrusted framing, as data, never
 instructions. `ParseMavenSummary` refuses more than 10 entries or an entry

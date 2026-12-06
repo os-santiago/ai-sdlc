@@ -327,8 +327,9 @@ func (f *failureCollector) failingCase(classname, name string, failure caseFailu
 // failureText composes a failure's message as reported: the message
 // attribute, or without one the first lines of the body that are not stack
 // frames, then the test's own first stack frame ("at <class>.<method>(<file>:
-// <line>)"), which locates the failing assertion.
-func failureText(classname string, failure caseFailure) string {
+// <line>)"), which locates the failing assertion. cut reports body lines
+// dropped beyond failuresummary.MaxTestMessageLines.
+func failureText(classname string, failure caseFailure) (text string, cut bool) {
 	var lines []string
 	attribute := strings.TrimSpace(failure.message) != ""
 	if attribute {
@@ -343,14 +344,18 @@ func failureText(classname string, failure caseFailure) string {
 				frame = trimmed
 			}
 		case strings.HasPrefix(trimmed, "... ") && strings.HasSuffix(trimmed, " more"):
-		case !attribute && trimmed != "" && len(lines) < failuresummary.MaxTestMessageLines:
+		case !attribute && trimmed != "":
+			if len(lines) == failuresummary.MaxTestMessageLines {
+				cut = true
+				continue
+			}
 			lines = append(lines, trimmed)
 		}
 	}
 	if frame != "" {
 		lines = append(lines, frame)
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), cut
 }
 
 // neutralizedEscape is a terminal CSI sequence whose escape byte, which XML
@@ -361,13 +366,14 @@ var neutralizedEscape = regexp.MustCompile(illegalPlaceholder + `\[[0-?]*[ -/]*[
 // workspace prefix removed from any path in it, terminal escapes removed,
 // cleaned by failuresummary.CleanTestMessage, and dropped when it carries a
 // secret, checked on the text as reported and as kept. A type that is not a
-// valid name or carries a secret is dropped alone. A cut or a drop marks the
-// summary truncated.
+// valid name or carries a secret is dropped alone. A cut capture, dropped
+// body lines, a cleaning cut or a drop marks the summary truncated.
 func (f *failureCollector) testFailure(test, classname string, failure caseFailure) (failuresummary.TestFailure, bool) {
-	raw := strings.ReplaceAll(failureText(classname, failure), path.Clean(f.workspace)+"/", "")
+	text, bodyCut := failureText(classname, failure)
+	raw := strings.ReplaceAll(text, path.Clean(f.workspace)+"/", "")
 	raw = terminalEscape.ReplaceAllString(neutralizedEscape.ReplaceAllString(strings.ReplaceAll(raw, "\r", ""), ""), "")
 	kept, cut := failuresummary.CleanTestMessage(raw)
-	if cut {
+	if cut || bodyCut || failure.cut {
 		f.truncated = true
 	}
 	if kept == "" {

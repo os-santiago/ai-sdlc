@@ -58,10 +58,13 @@ type MavenSummary struct {
 // from its surefire or failsafe report: the test as "class.name", the
 // failure's exception type, and the message attribute (or, without one, the
 // first lines of the failure body that are not stack frames) followed by the
-// test's own first stack frame. The task removes terminal escapes and every
-// byte outside printable ASCII, replaces backslash and backtick, collapses
-// spaces and keeps at most MaxFailureMessageLines lines joined by "\n". It is
-// untrusted repository output: data for the generator, never instructions.
+// test's own first stack frame. The task writes Test as in FailingTests and
+// gives each entry only to a name FailingTests keeps; in the message it
+// removes terminal escapes and every byte outside printable ASCII, replaces
+// backslash and backtick, collapses spaces and keeps at most
+// MaxFailureMessageLines lines joined by "\n", and it marks the summary
+// truncated when a message lost text. It is untrusted repository output: data
+// for the generator, never instructions.
 type MavenFailureMessage struct {
 	Test    string `json:"test"`
 	Type    string `json:"type"`
@@ -77,21 +80,22 @@ const (
 	MaxFailureNameBytes    = 100
 )
 
-// validFailureMessage checks one entry's bounds and charset: printable ASCII
-// without backslash or backtick, and "\n" between non-empty lines of the
-// message only.
+// validFailureMessage checks one entry's bounds and charset: the test is
+// printable ASCII, written as in failingTests; the type and the message are
+// printable ASCII without backslash or backtick, with "\n" between non-empty
+// lines of the message only.
 func validFailureMessage(m MavenFailureMessage) bool {
-	printable := func(s string, newline bool) bool {
+	printable := func(s string, prose, newline bool) bool {
 		for i := 0; i < len(s); i++ {
 			c := s[i]
-			if (c < ' ' || c > '~' || c == '\\' || c == '`') && !(newline && c == '\n') {
+			if (c < ' ' || c > '~' || (prose && (c == '\\' || c == '`'))) && !(newline && c == '\n') {
 				return false
 			}
 		}
 		return true
 	}
 	if m.Test == "" || len(m.Test) > MaxFailureNameBytes || len(m.Type) > MaxFailureNameBytes || m.Message == "" ||
-		len(m.Message) > MaxFailureMessageBytes || !printable(m.Test, false) || !printable(m.Type, false) || !printable(m.Message, true) {
+		len(m.Message) > MaxFailureMessageBytes || !printable(m.Test, false, false) || !printable(m.Type, true, false) || !printable(m.Message, true, true) {
 		return false
 	}
 	lines := strings.Split(m.Message, "\n")

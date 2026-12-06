@@ -281,3 +281,27 @@ func TestFailureMessageSecretsAreDropped(t *testing.T) {
 		t.Fatalf("filtered %+v", filtered)
 	}
 }
+
+// Every loss marks the summary truncated: a byte the cleaner removes, body
+// lines beyond the line bound, and a capture cut at MaxFailureCaptureBytes;
+// a message kept whole does not.
+func TestFailureMessageLossesMarkTruncated(t *testing.T) {
+	one := func(failure string) *FailureSummary {
+		return summarizeReport(t, `<testsuite name="s"><testcase classname="a.B" name="t">`+failure+`</testcase></testsuite>`, nil)
+	}
+	if s := one(`<failure message="expected 1 but was 2"/>`); s.Truncated || len(s.FailureMessages) != 1 {
+		t.Fatalf("whole message: %+v", s)
+	}
+	if s := one(`<failure message="expected caf&#233;"/>`); !s.Truncated || s.FailureMessages[0].Message != "expected caf" {
+		t.Fatalf("removed byte: %+v", s)
+	}
+	if s := one("<failure>1\n2\n3\n4\n5\n6\n7</failure>"); !s.Truncated || s.FailureMessages[0].Message != "1\n2\n3\n4\n5\n6" {
+		t.Fatalf("dropped body line: %+v", s)
+	}
+	if s := one("<failure>1\n2\n3\n4\n5\n6</failure>"); s.Truncated {
+		t.Fatalf("six body lines are whole: %+v", s)
+	}
+	if s := one(`<failure message="` + strings.Repeat(" ", MaxFailureCaptureBytes) + `expected 1 but was 2"/>`); !s.Truncated || len(s.FailureMessages) != 0 {
+		t.Fatalf("cut capture: %+v", s)
+	}
+}

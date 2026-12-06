@@ -692,13 +692,16 @@ const MaxFailureCaptureBytes = 8 * 1024
 // error element: its type and message attributes and the start of its body
 // (a stack trace, usually), as reported. It is untrusted repository output;
 // the failure collector cleans and bounds it (testFailure) before anything
-// keeps it.
+// keeps it. cut reports that a value was cut at MaxFailureCaptureBytes.
 type caseFailure struct {
 	kind, message, body string
+	cut                 bool
 }
 
-// cutCapture bounds one captured value.
-func cutCapture(s string) string { return strings.Clone(s[:min(len(s), MaxFailureCaptureBytes)]) }
+// cutCapture bounds one captured value and reports whether it cut it.
+func cutCapture(s string) (string, bool) {
+	return strings.Clone(s[:min(len(s), MaxFailureCaptureBytes)]), len(s) > MaxFailureCaptureBytes
+}
 
 // parseJUnitClasses is parseJUnit that also records, when classes is set,
 // each case's ClassKey by its identity. It is filled only from cases that
@@ -786,6 +789,9 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 				top := &s.frames[len(s.frames)-1]
 				room := MaxFailureCaptureBytes - len(top.body)
 				top.body = append(top.body, t[:min(room, len(t))]...)
+				if len(t) > room {
+					top.failure.cut = true
+				}
 			}
 		case xml.EndElement:
 			if open--; open == 0 {
@@ -821,7 +827,9 @@ func (s *junitStream) start(t xml.StartElement) bool {
 		switch t.Name.Local {
 		case "failure", "error":
 			if !top.fail && s.failing != nil {
-				top.failure = caseFailure{kind: cutCapture(attribute(t, "type")), message: cutCapture(attribute(t, "message"))}
+				kind, kindCut := cutCapture(attribute(t, "type"))
+				message, messageCut := cutCapture(attribute(t, "message"))
+				top.failure = caseFailure{kind: kind, message: message, cut: kindCut || messageCut}
 				s.capturing = true
 			}
 			top.fail = true

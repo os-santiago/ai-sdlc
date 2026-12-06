@@ -702,6 +702,25 @@ class ScriptTests(unittest.TestCase):
         only = self.run_summary('<testsuite tests="1" failures="1">\n<testcase name="many" classname="a.C">\n'
                                 '<failure message="%s" type="T"/>\n</testcase>\n</testsuite>\n' % lines)
         self.assertEqual(only['failureMessages'][0]['message'], '\n'.join('line %d' % i for i in range(6)), 'at most 6 lines')
+        self.assertTrue(only['truncated'], 'dropped lines mark the summary truncated')
+
+    def test_failure_messages_follow_the_kept_names_and_mark_every_loss(self):
+        def report(*cases):
+            return ('<testsuite tests="%d" failures="%d">\n' % (len(cases), len(cases))
+                    + ''.join('<testcase name="%s" classname="a.B">\n%s\n</testcase>\n' % c for c in cases) + '</testsuite>\n')
+        whole = self.run_summary(report(('t', '<failure message="expected 1 but was 2" type="T"/>')))
+        self.assertEqual((whole['failureMessages'][0]['message'], whole['truncated']), ('expected 1 but was 2', False))
+        accent = self.run_summary(report(('t', '<failure message="expected caf&#233;" type="T"/>')))
+        self.assertEqual((accent['failureMessages'][0]['message'], accent['truncated']), ('expected caf', True))
+        body = self.run_summary(report(('t', '<failure>' + '\n'.join(str(i) for i in range(7)) + '</failure>')))
+        self.assertEqual((body['failureMessages'][0]['message'], body['truncated']), ('0\n1\n2\n3\n4\n5', True))
+        spaced = self.run_summary(report(('case  one', '<failure message="x" type="T"/>')))
+        self.assertEqual(spaced['failureMessages'][0]['test'], spaced['failingTests'][0], 'test is written as in failingTests')
+        # t00 has no message and t10 is not among the ten kept names.
+        cases = [('t00', '<failure/>')] + [('t%02d' % i, '<failure message="m%d" type="T"/>' % i) for i in range(1, 11)]
+        kept = self.run_summary(report(*cases))
+        self.assertEqual(kept['failingTests'], ['a.B.t%02d' % i for i in range(10)])
+        self.assertEqual([m['test'] for m in kept['failureMessages']], ['a.B.t%02d' % i for i in range(1, 10)])
 
     def test_summary_stays_within_the_result_bound(self):
         text = step('maven-build-test', 'summarize')['script']
