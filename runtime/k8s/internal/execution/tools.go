@@ -43,6 +43,8 @@ type toolDispatch struct {
 	// authorize is rechecked while a tool runs; a refusal cancels the run.
 	authorize func(context.Context) error
 	previous  modelmailbox.Envelope
+	// reads tolerates a bounded streak of transient read failures.
+	reads readTolerance
 }
 
 // toolAnswerMargin is how long before the request expires the controller
@@ -54,13 +56,29 @@ var toolAuthorizeEvery = 10 * time.Second
 
 // poll answers one pending tool call, if any. The generator waits for the
 // answer, so no model request is pending while a tool runs.
+//
+// A transient read failure (podtransport.TransientRead) observed nothing and
+// counts as "nothing pending" this poll: the read is idempotent, and a call
+// is run only after a successful read, so tolerating it never runs a call
+// twice. A streak of maxConsecutiveReadFailures, or one that outlasts
+// toolReadStreakBound, stops as execution-tool-read-<step>; any other read
+// failure stops at once.
 func (d *toolDispatch) poll(ctx context.Context) error {
+	started := controllerNow()
 	request, err := d.session.ReadToolRequest(ctx)
-	if errors.Is(err, modelmailbox.ErrPending) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, modelmailbox.ErrPending) {
+		d.reads.path, d.reads.bound = "generator tool read", toolReadStreakBound
+		if ctx.Err() == nil && d.reads.tolerate(err, started) {
+			return nil
+		}
+		if step := readStep(err); step != "" {
+			return driveStop{"execution-tool-read-" + step}
+		}
 		return driveStop{"execution-tool-read"}
+	}
+	d.reads.reset()
+	if err != nil {
+		return nil
 	}
 	if d.previous.Sequence != 0 && request.Sequence == d.previous.Sequence {
 		if !sameRequest(request, d.previous) {

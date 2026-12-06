@@ -235,6 +235,14 @@ func TestReadStopNamesTheBoundedReadStep(t *testing.T) {
 	if DiagnosticStage(ControllerError{"execution-read-sensitive"}) != "unknown" {
 		t.Fatal("unbounded read step")
 	}
+	for _, stage := range []string{"execution-tool-read", "execution-tool-read-helper-transport-exec", "execution-tool-read-helper-exit-124", "execution-tool-read-envelope", "execution-tool-read-before-observation"} {
+		if got := DiagnosticStage(ControllerError{stage}); got != stage {
+			t.Fatalf("%s: %q", stage, got)
+		}
+	}
+	if DiagnosticStage(ControllerError{"execution-tool-read-sensitive"}) != "unknown" {
+		t.Fatal("unbounded tool read step")
+	}
 }
 
 func TestExportStopNamesTheBoundedExportStep(t *testing.T) {

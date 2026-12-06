@@ -364,6 +364,49 @@ func (e readError) Error() string    { return "mailbox read failed at " + e.step
 func (e readError) Unwrap() error    { return e.cause }
 func (e readError) ReadStep() string { return e.step }
 
+// TransientRead reports whether this failed read observed nothing because
+// the path to the pod failed transiently, so the same idempotent read may be
+// made again on a later poll (see TransientRead).
+func (e readError) TransientRead() bool {
+	switch e.step {
+	case "helper-transport-exec", "helper-transport-relay", "helper-transport-deadline", "helper-exit-124":
+		return true
+	case "before-observation", "after-observation":
+		return errors.Is(e.cause, errPodUnavailable)
+	}
+	return false
+}
+
+// TransientRead reports whether err is a mailbox read failure of the
+// transport class: the exec upgrade or stream failed, the API server's relay
+// to the kubelet failed, the exchange's deadline ended (after readExchange's
+// own repeats, where they apply), the helper hit its own 5-second limit
+// (exit 124), or the pod observation before or after the read could not be
+// read at all. Such a read returned no request, so the caller may treat it as
+// "not observed" and read again later.
+//
+// Everything else is not transient and must stop the caller at once: an
+// invalid or misbound envelope, any other helper exit, a permission refusal,
+// a refused upgrade or protocol violation (plain helper-transport), an
+// expired session, a cancelled ctx, and a pod observation that was read but
+// failed validation (identity, spec, restarts or images). An observed worker
+// exit is not a read failure at all (ErrWorkerExited).
+func TransientRead(err error) bool {
+	var failed readError
+	return errors.As(err, &failed) && readSteps.MatchString(failed.step) && failed.TransientRead()
+}
+
+// podUnavailable is a pod observation whose GET failed (transport error or
+// a 429/5xx answer, after retryTransient's repeats) in a live session: no
+// pod state was read. It unwraps to ErrTransport, so every caller decides as
+// before; only TransientRead tells it apart from a refused observation.
+type podUnavailable struct{}
+
+func (podUnavailable) Error() string { return "pod observation unavailable" }
+func (podUnavailable) Unwrap() error { return ErrTransport }
+
+var errPodUnavailable error = podUnavailable{}
+
 func readFailure(step string, err error) error {
 	if errors.Is(err, ErrWorkerExited) {
 		// An observed exit is not a read failure; callers handle it.

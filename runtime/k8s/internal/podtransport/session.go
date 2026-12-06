@@ -3,6 +3,7 @@ package podtransport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -195,6 +196,14 @@ func (s *Session) inspect(ctx context.Context, allowWorkerExit bool) (observatio
 		return observation{}, ErrTransport
 	}
 	raw, status, err := retryTransient(ctx, s.expires, func() ([]byte, int, error) { return s.readPod(ctx) })
+	if (err != nil && !errors.Is(err, ErrPermission)) || (err == nil && transientStatus(status)) {
+		// The pod could not be read (after retryTransient's own repeats):
+		// nothing was observed. An expired session or an ended ctx is not
+		// such a failure. Every answer that was read is validated below.
+		if ctx.Err() == nil && time.Now().Before(s.expires) {
+			return observation{}, errPodUnavailable
+		}
+	}
 	if err != nil {
 		return observation{}, err
 	}

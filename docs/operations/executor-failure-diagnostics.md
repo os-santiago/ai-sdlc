@@ -396,6 +396,57 @@ connection while the API server restarts) count as `exec` and are retried
 within the same bounds. Controllers older than this change report all these
 causes as `helper-transport`.
 
+### Transient read failures across polls (generator)
+
+A generator drive also answers generator tool calls, reading each pending
+call with the fixed `/model-mailbox read-tool` helper (one exchange, 15-second
+bound). A failed tool read stops as `candidate reconciliation stopped safely:
+execution-tool-read-<step>` with the steps above (`execution-tool-read` when
+the failure has no named step). Controllers older than issue #1008 report
+every tool read failure as plain `execution-tool-read`.
+
+In quarkus-super-heroes#27, one failed tool read ended a generation that was
+running normally (issue #1008). Both generator reads, the model request read
+and the tool read, now treat a failure of the transport class as "nothing
+observed this poll" and read again on the next drive cycle:
+
+- `helper-transport-exec`, `helper-transport-relay`, `helper-transport-deadline`
+  (for the model read, only after the in-read repeats above);
+- `helper-exit-124`: the helper reached its own 5-second limit;
+- `before-observation` or `after-observation` only when the pod GET itself
+  failed (a transport error or a 429/5xx answer after the pod read's own
+  repeats) while the session was still valid. Nothing was read, so nothing
+  was validated.
+
+The third consecutive transient failure on the same read stops the run, as
+`execution-read-<step>` or `execution-tool-read-<step>`. Any read that
+observes the mailbox (a request or "nothing pending") resets the count. A
+streak is also bounded in time, measured from the start of its first failed
+read: 110 seconds for tool reads (the shortest tool window, 120 seconds, less
+the 10-second answer margin) and 50 seconds for model reads (the shortest
+model call window, 60 seconds, less the same margin). A transient failure
+after that bound stops the run, so tolerance never pushes a request that was
+already pending when the streak began past its answer deadline.
+
+Every other failure still stops at once: an invalid or misbound envelope
+(`envelope`), any other helper exit, a permission refusal, a refused upgrade
+or protocol violation (plain `helper-transport`), an expired assignment
+(`helper-transport-expired`), a cancelled controller, and a pod observation
+that was read but did not match the binding (identity, specification,
+restarts or images). An observed worker exit is handled as before. A
+tolerated failure returned no request, so nothing is delivered or run for it;
+a tool call still runs at most once, only after a successful read. The worker
+log names each tolerated failure, the stop, and the recovery:
+
+```text
+generator tool read tolerated: step=helper-transport-exec consecutive=1 limit=3
+generator tool read recovered: consecutive=1
+generator model read stopping: step=helper-transport-relay transient=true consecutive=3 limit=3
+generator tool read stopping: step=envelope transient=false consecutive=1
+```
+
+The independent review's drive (`model-mailbox-read-<step>`) is unchanged.
+
 ## Readiness stops
 
 An attempt that stops before the executor runs logs a `readiness` stage. A

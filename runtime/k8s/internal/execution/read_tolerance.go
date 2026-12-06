@@ -1,0 +1,95 @@
+package execution
+
+import (
+	"errors"
+	"log"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+)
+
+// maxConsecutiveReadFailures is how many transient mailbox read failures in a
+// row stop a generation: up to one fewer are tolerated as "not observed this
+// poll" (#1008).
+const maxConsecutiveReadFailures = 3
+
+// Tolerated streak bounds. A failed read observed nothing, so the request it
+// may have missed is unknown; the streak is bounded instead by the shortest
+// window any such request can have, less toolAnswerMargin, measured from the
+// start of the streak's first failed read. A failure later than that stops, so
+// tolerance never runs a request that was already pending when the streak
+// began past its answer deadline.
+var (
+	toolReadStreakBound  = time.Duration(executor.MinToolSeconds)*time.Second - toolAnswerMargin
+	modelReadStreakBound = time.Duration(executor.DefaultCallSeconds)*time.Second - toolAnswerMargin
+)
+
+// readLog records tolerated read failures and the final stop; tests replace it.
+var readLog = log.Printf
+
+// mailboxReadFailure is the classification podtransport read failures carry
+// (podtransport.TransientRead and ReadStep).
+type mailboxReadFailure interface {
+	ReadStep() string
+	TransientRead() bool
+}
+
+// readTolerance tolerates a bounded streak of transient mailbox read
+// failures. Integrity failures (an invalid or misbound envelope, another
+// helper exit, a refused or invalid pod observation, a permission refusal, an
+// expired session) are never tolerated. A read that returns anything else
+// (a request, nothing pending) ends the streak.
+type readTolerance struct {
+	path     string
+	bound    time.Duration
+	failures int
+	since    time.Time
+}
+
+// readStep is the bounded step of a failed mailbox read, or "".
+func readStep(err error) string {
+	var failed mailboxReadFailure
+	if errors.As(err, &failed) && podtransport.KnownReadStep(failed.ReadStep()) {
+		return failed.ReadStep()
+	}
+	return ""
+}
+
+// tolerate reports whether the failed read that started at started may be
+// treated as not observed. It logs the step and the consecutive count, both
+// for a tolerated failure and for the one that stops.
+func (t *readTolerance) tolerate(err error, started time.Time) bool {
+	step := readStep(err)
+	if step == "" {
+		step = "unnamed"
+	}
+	var failed mailboxReadFailure
+	if !errors.As(err, &failed) || !failed.TransientRead() || !podtransport.KnownReadStep(failed.ReadStep()) {
+		readLog("%s stopping: step=%s transient=false consecutive=%d", t.path, step, t.failures+1)
+		return false
+	}
+	if t.failures == 0 {
+		t.since = started
+	}
+	t.failures++
+	if t.failures >= maxConsecutiveReadFailures {
+		readLog("%s stopping: step=%s transient=true consecutive=%d limit=%d", t.path, step, t.failures, maxConsecutiveReadFailures)
+		return false
+	}
+	if !controllerNow().Before(t.since.Add(t.bound)) {
+		readLog("%s stopping: step=%s transient=true consecutive=%d window=%s", t.path, step, t.failures, t.bound)
+		return false
+	}
+	readLog("%s tolerated: step=%s consecutive=%d limit=%d", t.path, step, t.failures, maxConsecutiveReadFailures)
+	return true
+}
+
+// reset ends the streak after a read that observed the mailbox.
+func (t *readTolerance) reset() {
+	if t.failures > 0 {
+		readLog("%s recovered: consecutive=%d", t.path, t.failures)
+	}
+	t.failures = 0
+	t.since = time.Time{}
+}
