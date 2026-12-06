@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -46,5 +47,20 @@ func TestReviewTestSelectionComesFromTheBoundManifest(t *testing.T) {
 	c.AuthorityRevision = p.Revision()
 	if _, _, err = testSelection(load, c, changed); !errors.Is(err, ErrReview) {
 		t.Fatal("a cleared manifest accepted", err)
+	}
+}
+
+// The excluded-files note never pushes the review body past the
+// assignment's bound: a review prepared before the note still prepares.
+func TestExcludedFilesNoteFitsTheBodyBound(t *testing.T) {
+	excluded := []string{"src/test/java/FooIT.java"}
+	if note := excludedFilesNote("body", excluded); !strings.Contains(note, `["src/test/java/FooIT.java"]`) {
+		t.Fatal(note)
+	}
+	if excludedFilesNote("body", nil) != "" {
+		t.Fatal("note without excluded files")
+	}
+	if note := excludedFilesNote(strings.Repeat("x", executor.MaxBodyBytes-20), excluded); note != "" {
+		t.Fatal("note beyond the body bound")
 	}
 }

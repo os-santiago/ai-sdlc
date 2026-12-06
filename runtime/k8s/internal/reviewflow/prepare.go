@@ -235,10 +235,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if e != nil {
 		return prepared{}, e
 	}
-	if len(excluded) > 0 {
-		excludedRaw, _ := json.Marshal(excluded)
-		reviewBody += "\n\nChanged files that verification's test selection excludes, so verification never executed their tests: " + string(excludedRaw) + "."
-	}
+	reviewBody += excludedFilesNote(reviewBody, excluded)
 	items, e := reviewItems(record)
 	if e != nil {
 		return prepared{}, e
@@ -316,6 +313,23 @@ func testSelection(load verificationflow.PolicyLoader, c verification.Command, c
 		return nil, nil, nil
 	}
 	return execution.TestExclusionsOf(m), project.ExcludedTestFiles(m.Verification.Command, m.Verification.WorkingDir, changed), nil
+}
+
+// excludedFilesNote is the review data's list of changed files whose tests
+// verification's test selection excludes, or "" when there are none or the
+// list does not fit the body bound after body: the prompt's rule still
+// applies, and the reviewer can read the changed paths themselves, so a long
+// issue never refuses a review that would have been prepared before.
+func excludedFilesNote(body string, excluded []string) string {
+	if len(excluded) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(excluded)
+	note := "\n\nChanged files that verification's test selection excludes, so verification never executed their tests: " + string(raw) + "."
+	if len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
 }
 
 func verificationSummary(b verificationflow.BehaviorProof) string {

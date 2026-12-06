@@ -2,6 +2,7 @@ package project
 
 import (
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -47,65 +48,132 @@ const (
 // TestExclusions derives the test exclusions of a verification command: its
 // arguments, and the words of a "sh -c" or "bash -c" script, that are a
 // Maven -Dtest= selection with !PATTERN entries or a pytest --ignore= or
-// --ignore-glob= option. Identical arguments count once, in command order.
-// It recognizes the selection syntax of these runners only; any other
-// command yields none, which keeps every prompt and review unchanged.
+// --ignore-glob= option. A script's commands count separately: an exclusion
+// holds only when every command of the script that runs the same program
+// carries the same argument, so a later run of the excluded tests (pytest
+// --ignore=it; pytest it) states no exclusion. Identical arguments count
+// once, in command order. It recognizes the selection syntax of these runners
+// only; any other command yields none, which keeps every prompt and review
+// unchanged.
 func TestExclusions(command []string) []TestExclusion {
+	invocations := commandInvocations(command)
 	var out []TestExclusion
 	seen := map[string]bool{}
-	for _, word := range commandWords(command) {
-		e, ok := testExclusion(word)
-		if !ok || seen[e.Argument] || len(out) == MaxTestExclusions {
-			continue
+	for _, words := range invocations {
+		program := invocationProgram(words)
+		for _, word := range words {
+			e, ok := testExclusion(word)
+			if !ok || seen[e.Argument] || len(out) == MaxTestExclusions || !everyRunExcludes(invocations, program, word) {
+				continue
+			}
+			seen[e.Argument] = true
+			out = append(out, e)
 		}
-		seen[e.Argument] = true
-		out = append(out, e)
 	}
 	return out
 }
 
-// commandWords are the command's arguments, with the script of a shell's -c
-// option split into words: whitespace and ;&|() separate words, and single and
-// double quotes are removed. This is enough to find the selection arguments
-// a reviewed script passes; it is not a shell parser, and a word it splits
-// wrongly simply matches no selection syntax.
-func commandWords(command []string) []string {
-	words := append([]string(nil), command...)
-	for i := 0; i+2 < len(command); i++ {
-		if shell := path.Base(command[i]); (shell == "sh" || shell == "bash") && command[i+1] == "-c" {
-			words = append(words, scriptWords(command[i+2])...)
-			break
+// everyRunExcludes reports whether every invocation of program carries the
+// argument word.
+func everyRunExcludes(invocations [][]string, program, word string) bool {
+	for _, words := range invocations {
+		if invocationProgram(words) == program && !slices.Contains(words, word) {
+			return false
 		}
 	}
-	return words
+	return true
 }
 
-func scriptWords(script string) []string {
+// invocationProgram is the base name of an invocation's first word that is
+// not a NAME=value assignment.
+func invocationProgram(words []string) string {
+	for _, w := range words {
+		if name, _, ok := strings.Cut(w, "="); ok && name != "" && !strings.HasPrefix(name, "-") {
+			continue
+		}
+		return path.Base(w)
+	}
+	return ""
+}
+
+// commandInvocations are the command's runs: the command itself, or, for a
+// shell's -c option, the script's commands (scriptCommands).
+func commandInvocations(command []string) [][]string {
+	for i := 0; i+2 < len(command); i++ {
+		if shell := path.Base(command[i]); (shell == "sh" || shell == "bash") && command[i+1] == "-c" {
+			return scriptCommands(command[i+2])
+		}
+	}
+	return [][]string{command}
+}
+
+// unresolvedWord replaces a script word whose value the shell would expand
+// or unescape: it fails safeSelection, so it is never stated as literal.
+const unresolvedWord = "\\unresolved"
+
+// scriptCommands splits a script into commands of words: newlines and ;&|()
+// separate commands, whitespace separates words, single and double quotes
+// are removed, and an unquoted # that starts a word starts a comment up to
+// the end of the line. A word with a $, backquote or backslash outside single
+// quotes (an expansion or escape) becomes unresolvedWord. This is enough to
+// find the selection arguments a reviewed script passes; it is not a shell
+// parser, and a word it splits wrongly simply matches no selection syntax.
+func scriptCommands(script string) [][]string {
+	var commands [][]string
 	var words []string
 	var word strings.Builder
 	var quote rune
-	flush := func() {
-		if word.Len() > 0 {
-			words = append(words, word.String())
-			word.Reset()
+	started, unresolved, comment := false, false, false
+	flushWord := func() {
+		if started {
+			if unresolved {
+				words = append(words, unresolvedWord)
+			} else {
+				words = append(words, word.String())
+			}
 		}
+		word.Reset()
+		started, unresolved = false, false
+	}
+	flushCommand := func() {
+		flushWord()
+		if len(words) > 0 {
+			commands = append(commands, words)
+		}
+		words = nil
 	}
 	for _, r := range script {
 		switch {
+		case comment:
+			if r == '\n' {
+				comment = false
+				flushCommand()
+			}
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote != 0:
+			if quote == '"' && strings.ContainsRune("$`\\", r) {
+				unresolved = true
+			}
 			word.WriteRune(r)
 		case r == '\'' || r == '"':
-			quote = r
-		case strings.ContainsRune(" \t\n;&|()", r):
-			flush()
+			quote, started = r, true
+		case r == '#' && !started:
+			comment = true
+		case r == ' ' || r == '\t':
+			flushWord()
+		case strings.ContainsRune("\n;&|()", r):
+			flushCommand()
 		default:
+			if strings.ContainsRune("$`\\", r) {
+				unresolved = true
+			}
 			word.WriteRune(r)
+			started = true
 		}
 	}
-	flush()
-	return words
+	flushCommand()
+	return commands
 }
 
 func testExclusion(word string) (TestExclusion, bool) {
@@ -153,7 +221,8 @@ func safeSelection(s string) bool {
 // matches the file's class name (its base name without a .java, .kt, .groovy
 // or .scala extension; a pattern's directories and .java or .class suffix are
 // ignored); a Class#method pattern excludes single methods, never a whole
-// file. A path pattern matches the file's path relative to workingDir: an
+// file; a qualified pattern (com.example.FooIT) matches the class's package
+// directories too. A path pattern matches the file's path relative to workingDir: an
 // --ignore path matches that path or a directory above it, an --ignore-glob
 // matches the path or its base name.
 func (e TestExclusion) ExcludesFile(file, workingDir string) bool {
@@ -172,7 +241,15 @@ func (e TestExclusion) ExcludesFile(file, workingDir string) bool {
 				continue
 			}
 			p = strings.TrimSuffix(strings.TrimSuffix(path.Base(p), ".java"), ".class")
-			if ok, _ := path.Match(p, strings.TrimSuffix(path.Base(rel), ext)); ok {
+			// A qualified name (com.example.FooIT) names the class's
+			// package directories: match it against as many trailing path
+			// elements.
+			qualified := strings.Split(p, ".")
+			elements := strings.Split(strings.TrimSuffix(rel, ext), "/")
+			if len(qualified) > len(elements) {
+				continue
+			}
+			if ok, _ := path.Match(strings.Join(qualified, "/"), strings.Join(elements[len(elements)-len(qualified):], "/")); ok {
 				return true
 			}
 		case strings.HasPrefix(e.Argument, "--ignore="):

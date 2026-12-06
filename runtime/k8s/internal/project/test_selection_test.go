@@ -43,7 +43,7 @@ func TestTestExclusionsRecognizeOnlyExclusionSyntax(t *testing.T) {
 			t.Errorf("%q: %+v", command, got)
 		}
 	}
-	if got := TestExclusions([]string{"/bin/bash", "-c", `mvn "-Dtest=!*IT";mvn -Dtest=\!X`}); len(got) != 1 || got[0].Argument != "-Dtest=!*IT" {
+	if got := TestExclusions([]string{"/bin/bash", "-c", `mvn "-Dtest=!*IT" -Dtest=\!X`}); len(got) != 1 || got[0].Argument != "-Dtest=!*IT" {
 		t.Fatalf("shell script: %+v", got)
 	}
 }
@@ -68,5 +68,47 @@ func TestExcludedTestFiles(t *testing.T) {
 	}
 	if got := ExcludedTestFiles([]string{"go", "test", "./..."}, "", files); got != nil {
 		t.Fatalf("no exclusions: %q", got)
+	}
+}
+
+// A script states an exclusion only when every run of its program carries
+// it, never from a comment, and never for a word the shell would expand or
+// unescape (review findings on #1025).
+func TestScriptExclusionsHoldForEveryRunAndOnlyLiterally(t *testing.T) {
+	for script, want := range map[string][]string{
+		"pytest --ignore=tests/integration; pytest tests/integration":                    nil,
+		"mvn '-Dtest=!*IT' -f a/pom.xml test; v=$?; mvn '-Dtest=!*IT' -f b/pom.xml test": {"-Dtest=!*IT"},
+		"mvn '-Dtest=!*IT' -f a/pom.xml test && mvn -f b/pom.xml test":                   nil,
+		"pytest # --ignore=tests/integration":                                            nil,
+		"pytest --ignore=tests/it # comment\n":                                           {"--ignore=tests/it"},
+		"mvn '-Dtest=!Foo#slow'":                                                         {"-Dtest=!Foo#slow"},
+		`SKIP=tests/integration; pytest --ignore="$SKIP"`:                                nil,
+		"pytest --ignore=$SKIP":                                                          nil,
+		`mvn '-Dtest=!Outer$InnerIT'`:                                                    {"-Dtest=!Outer$InnerIT"},
+		`mvn "-Dtest=!Outer$InnerIT"`:                                                    nil,
+		"CI=true pytest --ignore=tests/it; echo done":                                    {"--ignore=tests/it"},
+	} {
+		var got []string
+		for _, e := range TestExclusions([]string{"sh", "-c", script}) {
+			got = append(got, e.Argument)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: %q", script, got)
+		}
+	}
+}
+
+func TestQualifiedClassExclusionMatchesThePackagePath(t *testing.T) {
+	e := TestExclusion{Argument: "-Dtest=!com.example.FooIT", Kind: TestClassExclusion, Patterns: []string{"com.example.FooIT"}}
+	for file, want := range map[string]bool{
+		"src/test/java/com/example/FooIT.java": true,
+		"src/test/java/org/example/FooIT.java": false,
+		"src/test/java/com/example/BarIT.java": false,
+		"FooIT.java":                           false,
+		"src/test/kotlin/com/example/FooIT.kt": true,
+	} {
+		if e.ExcludesFile(file, "") != want {
+			t.Errorf("%s: want %t", file, want)
+		}
 	}
 }

@@ -26,6 +26,9 @@ const (
 	AssignmentVersion  = "ai-sdlc.executor-assignment/v1"
 	ProfileVersion     = "ai-sdlc.executor-profile/v1"
 	MaxAssignmentBytes = 64 * 1024
+	// MaxBodyBytes bounds an assignment's issue body (with any controller
+	// context a review appends to it).
+	MaxBodyBytes = 32 * 1024
 	// MaxReviewItemsBytes bounds the encoded ExternalReviewItems member of a
 	// review assignment: at most 16 KiB of fenced items plus at most ten
 	// declared IDs. A review assignment may exceed MaxAssignmentBytes by
@@ -505,7 +508,7 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 			return Assignment{}, ErrInvalid
 		}
 	}
-	if len(a.IssueNumbers) < 1 || len(a.IssueNumbers) > 16 || len(a.AcceptanceCriteria) < 1 || len(a.AcceptanceCriteria) > 8 || len(a.Title) > 256 || strings.TrimSpace(a.Title) == "" || len(a.Body) > 32*1024 || strings.TrimSpace(a.Body) == "" {
+	if len(a.IssueNumbers) < 1 || len(a.IssueNumbers) > 16 || len(a.AcceptanceCriteria) < 1 || len(a.AcceptanceCriteria) > 8 || len(a.Title) > 256 || strings.TrimSpace(a.Title) == "" || len(a.Body) > MaxBodyBytes || strings.TrimSpace(a.Body) == "" {
 		return Assignment{}, ErrInvalid
 	}
 	seen := map[int]bool{}
