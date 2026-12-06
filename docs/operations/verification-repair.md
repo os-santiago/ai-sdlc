@@ -319,7 +319,11 @@ generator could have caught that gap itself, so:
   Before you finish, check acceptance-criteria coverage: list each acceptance
   criterion in the untrusted issue data below and map it to the test (file and
   method) that exercises it, including every edge case the criterion names (for
-  example a tie, an empty state or an error status). Add each missing test; a
+  example a tie, an empty state or an error status). Map a criterion only to a
+  test that verification executes: a test that verification's test selection
+  excludes (stated below when the verification command excludes tests) never
+  runs there and covers nothing, unless the issue explicitly asks for that
+  test. Add each missing test; a
   criterion that describes no behaviour (documentation only, for example)
   needs none. The independent review requests changes for a behaviour without
   a test, even when the code is right. This check is your own process: the criteria remain
@@ -342,6 +346,128 @@ the issue. Attempt budgets, `maxRepairs`, profiles and the repair allowance
 are unchanged, and so are the assignment, SCC configuration and workload
 bytes: only the generation prompt text changed. The review prompt is
 unchanged.
+
+### Only executed tests count as coverage
+
+Issue #1001 came from a run where the generator added the acceptance tests
+to `VillainResourceIT`, an ordered integration test class whose tests share
+the database rows they create. The verification command excludes `*IT`
+(`-Dtest=!UIResourceTests,!*IT`), so verification, the CI tools and the
+failing-to-passing check never ran those tests; the independent review still
+accepted them as coverage, and the fork's required CI, which runs the
+integration tests, failed (the new rows broke existing count assertions, and
+the new tests failed). Now:
+
+- the coverage self-check above maps a criterion only to a test that
+  verification executes (every generation prompt, unconditionally);
+- the controller derives the verification command's test exclusions from the
+  bound manifest (`project.TestExclusions`, `execution.TestExclusionsOf`) and
+  carries their arguments in the assignment's `testExclusions` field, which
+  `executor.ParseAssignment` admits only when each argument is exactly one
+  derived exclusion. Recognized: a Maven `-Dtest=` selection's `!PATTERN`
+  entries (test classes, or `Class#method`) and pytest `--ignore=PATH` and
+  `--ignore-glob=GLOB` (paths relative to the repository root: they are
+  stated only when verification runs from the root and its script does not
+  change directory), as an
+  argument or as a word of a `sh -c` or `bash -c` script; arguments and
+  patterns outside a conservative charset (no spaces, quotes, angle brackets
+  or backslashes) are ignored. An exclusion holds only where it is
+  effective, and every rule below drops it rather than state it:
+  - the run's program is the kind's runner: `mvn`, `mvnw` or `mvnDebug` for
+    `-Dtest`, and `pytest`, `py.test` or `python -m pytest` (only
+    flag-only interpreter options before `-m`) for `--ignore`
+    (a selection given to `make`, `env`, a script or any other program
+    states nothing);
+  - Maven applies a run's last `-Dtest=`, and a `-D test=` or `--define`
+    form could set it too; Failsafe reads `it.test`, not `test`, so a run
+    that names a phase at or past `integration-test` (`verify`, `install`,
+    `deploy`) or a `failsafe` goal states none unless its last `skipITs`
+    property is true (`-DskipITs` or `-DskipITs=true`); `-DskipTests` does
+    not count, because Failsafe 3.6.0 and later no longer skip integration
+    tests for it;
+  - pytest runs a positional path even when it is ignored, so a positional
+    path the exclusion covers, or any absolute path or one that leaves the
+    invocation directory (`..`), drops it;
+  - a word the shell would expand in the run, and any assignment, append
+    (`+=`) or export of `PYTEST_ADDOPTS`, `MAVEN_ARGS`, `MAVEN_OPTS` or
+    `MAVEN_CONFIG` in the command or in `verification.env`, drop it;
+  - only a valid shell assignment (`NAME=value` or `NAME+=value`, the name
+    kept even when the value is expanded) is skipped as no program, so
+    `./ci=integration` is a program;
+  - in a `sh -c` script, every other command counts as a possible test run
+    unless its program word has no `/` and is an explicit non-runner (`echo`,
+    `cd`, `[`, `exit`, `export` and a few similar builtins and text
+    utilities; `./test`, `script/test` or `bin/echo` always count), or is a
+    `sed` that cannot run a command (GNU sed's `e` command and `s///e` flag
+    execute text). That `sed` check is a strict allowlist that refuses
+    everything else, getopt's abbreviated long options and reordering
+    included: before a literal `--` every word must be literal (an expanded
+    word could become an option); the only options are the exact flags
+    `-n -s -z -E -r -u -b`, `-e WORD`, `--expression=WORD` (full spelling)
+    and `--sandbox` (allowed as a harmless flag); no option may follow the
+    first operand, because with `POSIXLY_CORRECT` sed takes it as a file; `-i`, `-f`, `-l N`,
+    `--expr=`, clusters such as `-ne` and any other option refuse; the
+    script (every `-e`/`--expression` word, or else the first operand) must
+    be a literal without the letter `e`, with or without `--sandbox` (GNU
+    sed compiles each `-e` script when it reaches it, so `--sandbox`
+    protects only the scripts after it and never relaxes this rule); file
+    words before `--` must be literal, must not start with `-` and must
+    not contain `{ } * ? [`, while after `--` any word, `"$f"` included, is
+    a file. Words with an unquoted glob or brace expansion count as
+    expanded everywhere in the script. The
+    exclusion must hold in every counted command too: `python -m unittest`, `tox`, `make`,
+    `./gradlew`, `./build.sh`, `java -jar`, an alias, `env pytest`,
+    `sh -c 'pytest it'` or `python3 -m "$runner"` after the excluding run
+    drop it; a command substitution (`$(...)` or backquotes) anywhere in
+    the script drops every exclusion.
+
+  The quarkus UI script, whose two Maven `test` runs both exclude `*IT` and
+  whose other commands are `[`, `exit`, `echo`, loop keywords and
+  `sed -e '1{/^<?xml/d}' -- "$f"`, keeps it. (Its earlier form
+  `sed '1{/^<?xml/d}' "$f"` passes an expanded file word before `--` and
+  states no exclusion.) A backslash keeps the next character in the word, and an
+  unquoted `#` that starts a word starts a comment. This is not a shell
+  parser: it states an exclusion only when none of the rules above applies,
+  and reads nothing but the command and `verification.env`. It does not read
+  repository runner configuration (`.mvn/maven.config`, a POM's Surefire or
+  Failsafe settings, `pytest.ini` `addopts`), which can select differently;
+  list such files in `verification.harnessGlobs` (the quarkus manifests list
+  `pom.xml`, `**/pom.xml` and `.mvn/**`) so a candidate cannot change them.
+  Known non-detections, by design: a Failsafe execution bound in the POM to
+  the `test` phase (or any POM plugin configuration), `.mvn/maven.config`
+  and `.mvn/jvm.config`, a command that copies or writes test files into an
+  included location before the run (`cp`, `mv`, `tee`), and pytest options
+  that change collection without naming an ignored path (`--pyargs`, `-p`
+  plugins, `-o addopts=...`, `-c` or `--rootdir` configuration). A manifest
+  that relies on any of these should not count on the stated exclusions. Any other
+  command yields none, and its assignments and prompts are unchanged;
+- a generation whose assignment carries exclusions gets, after the workspace
+  guidance and before the issue data, this trusted statement and rule
+  (`executor.TestSelectionGeneratorRule`), shown for the quarkus manifest:
+
+  ```text
+  Verification's test selection: the repository's reviewed verification command
+  keeps the tests these arguments name out of its run, so verification never
+  executes them:
+  - -Dtest=!UIResourceTests,!*IT excludes the test classes (or Class#method tests) matching: UIResourceTests *IT
+  Put every new test that covers an acceptance criterion in a test class or file
+  that verification executes, never in an excluded one. Do not add tests to an
+  excluded test class or file, and do not change one in a way that changes the
+  data or state its other tests rely on (rows it inserts, counts it asserts,
+  its test order): verification cannot check that change, and the project's own
+  CI, which may run those tests, fails on it. The only exception is an issue
+  that explicitly asks for a change to an excluded test: then make that change,
+  keep the other tests' data and order intact, and say in your answer that
+  verification did not run it.
+  ```
+
+The independent review applies the same rule; see
+[executed test coverage](independent-review-controller.md#executed-test-coverage).
+The derivation reads only the existing `verification.command`: no manifest
+field was added, so manifest digests, policies and installations are
+unchanged. Implicit runner defaults are not derived (for example Maven
+Surefire's default includes, which skip `*IT` classes even without
+`-Dtest`), nor are inclusion-only selections such as `-Dtest=FooTest`.
 
 ## CI tools and verification
 

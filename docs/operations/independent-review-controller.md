@@ -31,6 +31,67 @@ all handed-off model calls and the model-evidence digest. It grants no publicati
 capability. The next stage must revalidate this evidence before signing a
 publication command.
 
+## Executed test coverage
+
+Every review prompt says that a test is acceptance coverage only if
+verification executes it (`executor.ReviewExecutedCoverageRule`, issue
+#1001):
+
+```text
+A test is acceptance coverage only if
+verification executes it: a criterion covered only by tests that
+verification's test selection excludes is not covered (request changes),
+unless the issue explicitly assigns that criterion to such a test; then it
+counts as covered, and your answer says that this coverage is unverified.
+```
+
+When the bound manifest's `verification.command` excludes tests (a Maven
+`-Dtest=!PATTERN` entry, or pytest `--ignore=` or `--ignore-glob=`; see
+[only executed tests count as coverage](verification-repair.md#only-executed-tests-count-as-coverage)),
+preparation also carries those arguments in the review assignment's
+`testExclusions`, and the prompt states them before the policy and the
+review data, followed by `executor.TestSelectionReviewRule`:
+
+```text
+Verification's test selection: the repository's reviewed verification command
+keeps the tests these arguments name out of its run, so verification never
+executes them:
+- -Dtest=!UIResourceTests,!*IT excludes the test classes (or Class#method tests) matching: UIResourceTests *IT
+A criterion covered only by tests in an excluded test class or file is not
+covered: request changes. The only exception is a criterion that the issue
+explicitly assigns to an excluded test: it counts as covered there (judge
+the rest as usual), and your answer says that this coverage is unverified. A change to an excluded test
+class or file is unverified: request changes when it could break the
+project's own CI, for example a test added to an ordered or shared-state
+integration test class whose other tests count or reuse the rows it creates.
+The task data lists the changed files this selection excludes, when there are
+any.
+```
+
+The review data then ends with the verified candidate's changed files whose
+tests the selection excludes (`project.ExcludedTestFiles`: a class pattern
+matches a `.java`, `.kt`, `.groovy` or `.scala` file's class name, a
+qualified one such as `com.example.FooIT` its package directories too, and a
+path pattern its repository path, with an `--ignore-glob` matched as pytest's
+fnmatch anchored at the root, on the file or a directory above it. Path
+exclusions are stated only for a verification that runs from the repository
+root without changing directory, and a script that changes directory names
+no file). The list is left out
+when the review body or the serialized assignment would exceed its bound
+with it, so a review that prepared before still prepares:
+
+```text
+Changed files that verification's test selection excludes, so verification never executed their tests: ["rest-villains/src/test/java/.../VillainResourceIT.java"].
+```
+
+Both come only from the manifest the command's policy binds and the verified
+delta's paths; preparation refuses (`ErrReview`) when that manifest is no
+longer bound. Verification itself does not refuse such a candidate: an issue
+may legitimately ask for a change to an integration test, and a refusal would
+block it, while the reviewer, told the change is unverified, judges whether it
+can break the project's CI. A review prompt without exclusions changes only by
+the rule above; its assignment bytes are unchanged.
+
 ## Rejection feedback
 
 Schema 36 adds the private, append-only `review_feedback` table. After matching

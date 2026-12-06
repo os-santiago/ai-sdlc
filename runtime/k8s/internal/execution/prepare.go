@@ -332,7 +332,23 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 		a.Verification = verificationOf(m)
 	}
 	a.Publication = publicationOf(m)
+	a.TestExclusions = TestExclusionsOf(m)
 	return nil
+}
+
+// TestExclusionsOf returns the arguments of the manifest's verification
+// command that keep tests out of verification's run (project.TestExclusions,
+// issue #1001), or nil. They come only from the reviewed manifest, so a
+// command that excludes no tests keeps every assignment unchanged.
+func TestExclusionsOf(m project.Manifest) []string {
+	if m.Verification == nil {
+		return nil
+	}
+	var args []string
+	for _, e := range project.VerificationTestExclusions(*m.Verification) {
+		args = append(args, e.Argument)
+	}
+	return args
 }
 
 // publicationOf is the publication scope a generation states (#982): the

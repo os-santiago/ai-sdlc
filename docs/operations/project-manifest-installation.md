@@ -15,7 +15,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 | Section | What to set |
 |---|---|
 | `verification.image` | The toolchain image pinned by digest. Tests run offline, so dependencies must be vendored, in the image, or in a sealed dependency cache (`verification.dependencies`). Browsers for UI tests must be in the image; see [browser UI tests](#optional-browser-ui-tests-playwright) |
-| `verification.command` | The test command as an argument list, run from the repository root |
+| `verification.command` | The test command as an argument list, run from the repository root. Tests it effectively excludes (a Maven `-Dtest=!PATTERN` entry in a run that does not reach Failsafe, pytest `--ignore=` or `--ignore-glob=`, also inside a `sh -c` script; `PYTEST_ADDOPTS`, `MAVEN_ARGS` or `MAVEN_OPTS` in `verification.env` drop them) are stated to the generator and the independent review, which count only executed tests as acceptance coverage; see [only executed tests count as coverage](verification-repair.md#only-executed-tests-count-as-coverage) |
 | `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it |
 | `verification.testGlobs` | The files that count as tests |
 | `verification.harnessGlobs` | Files a candidate may not change (build, dependency and test configuration, and the configuration of any `verification.analysis` tool, such as `.golangci.yml`, so a candidate cannot switch off its own analysis) |

@@ -20,6 +20,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -230,13 +231,25 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if summary := verificationSummary(behavior); summary != "" {
 		reviewBody += "\n\n" + summary
 	}
+	exclusions, excluded, e := testSelection(policy, command, scope)
+	if e != nil {
+		return prepared{}, e
+	}
+	note := excludedFilesNote(reviewBody, excluded)
 	items, e := reviewItems(record)
 	if e != nil {
 		return prepared{}, e
 	}
-	a := executor.Assignment{ExternalReviewItems: items, Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt}
+	a := executor.Assignment{ExternalReviewItems: items, Version: executor.AssignmentVersion, WorkItemID: command.WorkItemID, Attempt: 1, Repository: command.Repository, SourceSHA: command.SourceSHA, TreeSHA256: treeDigest, ProfileSHA256: authority.Digest(config.Profile), AuthorityRevision: command.AuthorityRevision, IssueNumbers: []int{command.IssueNumber}, Title: snapshot.Issue.Title, Body: reviewBody + note, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), ExpiresAt: command.ExpiresAt, TestExclusions: exclusions}
 	assignment, _ := json.Marshal(a)
-	if _, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now()); e != nil {
+	if _, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now()); e != nil && note != "" {
+		// The note is optional context: a review that fits without it is
+		// prepared without it (the assignment's own bounds decide).
+		a.Body = reviewBody
+		assignment, _ = json.Marshal(a)
+		_, e = executor.ParseAssignment(assignment, authority.Digest(assignment), time.Now())
+	}
+	if e != nil {
 		return prepared{}, ErrReview
 	}
 	current, _, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
@@ -282,6 +295,46 @@ func (a currentAuthority) AuthorizeReview(ctx context.Context, run store.ReviewR
 		return time.Time{}, ErrReview
 	}
 	return claim.Until, nil
+}
+
+// testSelection returns the review's test selection context (issue #1001):
+// the arguments of the bound manifest's verification that keep tests out of
+// verification's run (execution.TestExclusionsOf) and the changed
+// files whose tests they exclude, in changed order. Both come from the
+// manifest the command's policy binds and the verified delta's paths, never
+// from the candidate's content; a repository without a manifest or with a
+// command that excludes no tests has neither, so its review assignment is
+// unchanged.
+func testSelection(load verificationflow.PolicyLoader, c verification.Command, changed []string) ([]string, []string, error) {
+	p, _, _, e := load()
+	if e != nil || p.Revision() != c.AuthorityRevision {
+		return nil, nil, ErrReview
+	}
+	m, ok := project.BoundOrNone(c.Repository, p.ProjectSHA256)
+	if !ok {
+		return nil, nil, ErrReview
+	}
+	if m.Verification == nil {
+		return nil, nil, nil
+	}
+	return execution.TestExclusionsOf(m), project.ExcludedTestFiles(*m.Verification, changed), nil
+}
+
+// excludedFilesNote is the review data's list of changed files whose tests
+// verification's test selection excludes, or "" when there are none or the
+// list does not fit the body bound after body: the prompt's rule still
+// applies, and the reviewer can read the changed paths themselves, so a long
+// issue never refuses a review that would have been prepared before.
+func excludedFilesNote(body string, excluded []string) string {
+	if len(excluded) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(excluded)
+	note := "\n\nChanged files that verification's test selection excludes, so verification never executed their tests: " + string(raw) + "."
+	if len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
 }
 
 // verificationSummary tells the reviewer what the repository's own tests
