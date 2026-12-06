@@ -404,11 +404,13 @@ the new tests failed). Now:
     included: before a literal `--` every word must be literal (an expanded
     word could become an option); the only options are the exact flags
     `-n -s -z -E -r -u -b`, `-e WORD`, `--expression=WORD` (full spelling)
-    and `--sandbox` (counted only before `--`); no option may follow the
+    and `--sandbox` (allowed as a harmless flag); no option may follow the
     first operand, because with `POSIXLY_CORRECT` sed takes it as a file; `-i`, `-f`, `-l N`,
     `--expr=`, clusters such as `-ne` and any other option refuse; the
     script (every `-e`/`--expression` word, or else the first operand) must
-    be a literal without the letter `e` unless `--sandbox` is given; file
+    be a literal without the letter `e`, with or without `--sandbox` (GNU
+    sed compiles each `-e` script when it reaches it, so `--sandbox`
+    protects only the scripts after it and never relaxes this rule); file
     words before `--` must be literal, must not start with `-` and must
     not contain `{ } * ? [`, while after `--` any word, `"$f"` included, is
     a file. Words with an unquoted glob or brace expansion count as

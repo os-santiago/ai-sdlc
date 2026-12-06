@@ -338,13 +338,15 @@ func runsSameTests(words []string, program string) bool {
 //   - before a literal "--", every word is an option or a literal operand:
 //     an expanded word there could become an option, so it refuses;
 //   - no option may follow the first operand (with POSIXLY_CORRECT, sed
-//     takes it as a file, so a later --sandbox would not apply);
+//     takes it as a file);
 //   - the only options are the exact flags -n -s -z -E -r -u -b, "-e WORD",
-//     "--expression=WORD" (full spelling) and "--sandbox" (which refuses e,
-//     r and w); anything else (-i, -f, -l N, --expr=, a cluster such as -ne)
+//     "--expression=WORD" (full spelling) and "--sandbox" (allowed as a
+//     harmless flag); anything else (-i, -f, -l N, --expr=, a cluster such as -ne)
 //     refuses;
 //   - the script is every -e or --expression word, or else the first
-//     operand; without --sandbox each must be a literal without the letter e;
+//     operand; each must be a literal without the letter e (--sandbox never
+//     relaxes this: sed compiles each -e script when getopt reaches it, so
+//     --sandbox protects only the scripts after it);
 //   - every other operand is a file: before "--" it must be a literal
 //     without a glob or brace character ({ } * ? [) and not start with "-";
 //     after "--" any word, an expansion such as "$f" included, is a file.
@@ -353,7 +355,7 @@ func runsSameTests(words []string, program string) bool {
 // glob or brace expansion an expanded one.
 func safeSed(args []string) bool {
 	var scripts []string
-	sandbox, expression, ended := false, false, false
+	expression, ended := false, false
 	var files []string
 	for i := 0; i < len(args); i++ {
 		w := args[i]
@@ -369,7 +371,6 @@ func safeSed(args []string) bool {
 			// first operand, so a later option word may be a file.
 			return false
 		case w == "--sandbox":
-			sandbox = true
 		case slices.Contains([]string{"-n", "-s", "-z", "-E", "-r", "-u", "-b"}, w):
 		case w == "-e":
 			if i+1 >= len(args) || strings.HasSuffix(args[i+1], unresolvedWord) {
@@ -402,7 +403,7 @@ func safeSed(args []string) bool {
 		return false
 	}
 	for _, sc := range scripts {
-		if !sandbox && strings.ContainsAny(sc, "eE") {
+		if strings.ContainsAny(sc, "eE") {
 			return false
 		}
 	}
