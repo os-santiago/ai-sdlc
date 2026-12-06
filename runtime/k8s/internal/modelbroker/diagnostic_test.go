@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
@@ -25,6 +26,8 @@ func TestBrokerEmitsOnlyAllowlistedPublicationStage(t *testing.T) {
 		err         error
 	}{
 		{"helper-transport", "publication-helper-transport", nil},
+		{"before-observation", "publication-before-observation", nil},
+		{"before-observation-unavailable", "publication-before-observation-unavailable", nil},
 		{"helper-exit-124", "publication-helper-exit-124", nil},
 		{"helper-exit-0", "publication-unknown", nil},
 		{"helper-exit-256", "publication-unknown", nil},
@@ -78,5 +81,27 @@ func TestPublicationHelperExitStageIsBounded(t *testing.T) {
 		if SafeFailureStage(bad) != "unknown" {
 			t.Fatal(bad)
 		}
+	}
+}
+
+// One publication gets PublicationBound, never beyond the mailbox window, so
+// the transport can repeat a transiently failed pod observation (#1016).
+func TestPublicationGetsItsBoundWithinTheMailboxWindow(t *testing.T) {
+	var deadline time.Time
+	var bounded bool
+	d, a, profile, request := brokerFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(completionBody)
+	}, publisherFunc(func(ctx context.Context, _ modelmailbox.Envelope) error {
+		deadline, bounded = ctx.Deadline()
+		return fixturePublicationDiagnostic("before-observation-unavailable")
+	}))
+	started := time.Now()
+	result, err := d.Deliver(context.Background(), a.ID, profile, request)
+	if err == nil || result.FailureStage != "publication-before-observation-unavailable" || result.HandoffConfirmed {
+		t.Fatal("publication stop changed", result, err)
+	}
+	if !bounded || deadline.After(time.Now().Add(PublicationBound)) || deadline.Before(started.Add(PublicationBound-time.Second)) || deadline.After(time.UnixMilli(request.ExpiresAt)) {
+		t.Fatal("publication bound", deadline.Sub(started))
 	}
 }

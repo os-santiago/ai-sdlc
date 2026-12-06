@@ -364,7 +364,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	}
 	publicationCtx, stop := context.WithDeadline(ctx, until)
 	defer stop()
-	publishCtx, stopPublish := context.WithTimeout(publicationCtx, 5*time.Second)
+	publishCtx, stopPublish := context.WithTimeout(publicationCtx, PublicationBound)
 	stage = "publication"
 	err = d.Mailbox.Publish(publishCtx, reply)
 	stopPublish()

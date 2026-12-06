@@ -33,6 +33,30 @@ the run at the profile's `maxSeconds` while the call was still in flight: the
 generation ran out of time, not a transport fault. The publication still stops
 the call as uncertain, as before.
 
+A model call stop also names the request it stopped:
+`request=<sequence> requestHeldSeconds=<n> requestWindowLeftSeconds=<n>`, the
+mailbox sequence of the request, the whole seconds from the controller's read
+of it to the stop, and the whole seconds left of its mailbox window at the stop
+(negative once the window had passed). These are finite numbers only, never
+request or response content.
+
+`model-publication-before-observation` means the publication's pod
+observation, made before anything is sent to the mailbox, was read and
+refused: a changed or restarted instance, a terminated worker whose
+termination does not name the pinned container, a permission refusal, or an
+observation that ran out of the session or the publication's time. Before
+#1016 an unreadable pod was logged under this name too. It does not mean that the worker exited 0 (an exit of the pinned worker is named
+`model-publication-worker-exit-<code>`, above).
+`model-publication-before-observation-unavailable` means that pod could not
+be read at all (a transport failure or a 429/5xx answer), after the
+observation's own repeat. One publication, observation included, has 21
+seconds (`modelbroker.PublicationBound`), never beyond the mailbox window or
+the current authority, so a transiently failed observation is read again once
+before the call stops. Until #1016 it had 5 seconds, which left the
+observation no room to repeat: one slow or refused pod GET right after a
+completed model call stopped that call uncertain. The respond exchange itself
+is never repeated.
+
 When the installed `maxSeconds` is above the 600-second default, SCC receives a
 shorter time budget than the launcher's kill: one call window plus 15 seconds
 earlier, at most an eighth of `maxSeconds`, and taken only from the seconds above
@@ -193,6 +217,25 @@ without response headers; see
 
 As with every publication failure, the call stays uncertain and is never
 retried by this diagnostic.
+
+## Model call timeout chain
+
+For a profile call window `W` (`callSeconds`, 60 seconds when omitted), every
+timeout in the generator's model path ends after the one that decides it:
+
+| Bound | Value | Set by |
+| --- | --- | --- |
+| Gateway upstream budget (`budgetSeconds`) | at most `W - 20` | the model upstream document; the installer and the worker's benchmark admission refuse a larger one |
+| Broker call cut-off | 15 seconds before the mailbox window ends | `modelbroker.Dispatcher.Deliver` |
+| Mailbox window | `W` | the mailbox's `--wait-seconds` |
+| SCC attempt and connect timeouts | `W + 15` | `executor.SCCToolConfiguration` and `SC_PROVIDER_CONNECT_TIMEOUT_MS` |
+
+SCC therefore never abandons, and retries, a call that the broker may still
+complete; such a call ends at the broker or the mailbox first. SCC makes one
+model call at a time and ends a run (exit 0 included) only after its last call
+returned, so a zero exit with one of its calls still in flight does not occur.
+A test checks the SCC end of the chain for every window
+(`TestSCCOutwaitsTheMailboxWindowForEveryCallWindow`).
 
 ## Model authorization stops
 

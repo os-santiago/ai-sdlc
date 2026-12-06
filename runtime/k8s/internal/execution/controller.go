@@ -101,6 +101,42 @@ func GenerationTraceDiagnostic(err error) string {
 
 func (e ControllerError) Error() string { return "execution controller stopped: " + e.Stage }
 
+// modelRequestStop is a model call stop (a model-* ControllerError) that
+// names the request it stopped, for the log line only: its mailbox sequence,
+// how long the controller held it (from its read to the stop) and how much of
+// its mailbox window was left at the stop. Every decision sees the same
+// ControllerError; these are finite numbers, never request content.
+type modelRequestStop struct {
+	stop             ControllerError
+	sequence         uint64
+	held, windowLeft time.Duration
+}
+
+func newModelRequestStop(request modelmailbox.Envelope, observed, stopped time.Time) *modelRequestStop {
+	return &modelRequestStop{sequence: request.Sequence, held: stopped.Sub(observed), windowLeft: time.UnixMilli(request.ExpiresAt).Sub(stopped)}
+}
+
+func (e modelRequestStop) Error() string { return e.stop.Error() }
+func (e modelRequestStop) Unwrap() error { return e.stop }
+
+// ModelRequestStopForTest is a stopped model call at stage for other
+// packages' tests (the worker's log line); it grants and decides nothing.
+func ModelRequestStopForTest(stage string, sequence uint64, held, windowLeft time.Duration) error {
+	return modelRequestStop{stop: ControllerError{stage}, sequence: sequence, held: held, windowLeft: windowLeft}
+}
+
+// ModelRequestDiagnostic returns the stopped model request's sequence, the
+// whole seconds the controller held it and the whole seconds left of its
+// mailbox window (negative once the window had passed), when err stopped a
+// model call; ok is false for every other stop.
+func ModelRequestDiagnostic(err error) (sequence uint64, heldSeconds, windowLeftSeconds int64, ok bool) {
+	var stopped modelRequestStop
+	if !errors.As(err, &stopped) || stopped.sequence < 1 || stopped.sequence > modelmailbox.MaxRequests {
+		return 0, 0, 0, false
+	}
+	return stopped.sequence, int64(stopped.held / time.Second), int64(stopped.windowLeft / time.Second), true
+}
+
 // cleanupFailure preserves the original stop cause. Cleanup failure must not
 // erase the stage that made a model call uncertain.
 // step names the failed cleanup step for the diagnostic when there is no
@@ -295,10 +331,13 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 	}
 	stage = "execution"
 	dispatcher := modelbroker.Dispatcher{DB: db, Provider: provider, Mailbox: session, Authority: l}
+	var stoppedRequest *modelRequestStop
 	if err = driveGeneration(ctx, session, func(ctx context.Context) error { _, e := l.Authorize(ctx, scope); return e }, func(ctx context.Context, request modelmailbox.Envelope) error {
+		observed := controllerNow()
 		result, e := dispatcher.Deliver(ctx, scope.AllocationID, prepared.Profile(), request)
 		if e != nil || !result.HandoffConfirmed {
 			stage = "model-" + modelbroker.SafeFailureStage(result.FailureStage)
+			stoppedRequest = newModelRequestStop(request, observed, controllerNow())
 			return ErrAuthority
 		}
 		return nil
@@ -306,6 +345,10 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 		var stopped driveStop
 		if stage == "execution" && errors.As(err, &stopped) {
 			stage = stopped.stage
+		}
+		if stoppedRequest != nil && strings.HasPrefix(stage, "model-") {
+			stoppedRequest.stop = ControllerError{stage}
+			return record, *stoppedRequest
 		}
 		return record, ControllerError{stage}
 	}

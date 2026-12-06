@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
@@ -35,5 +36,17 @@ func TestCandidateStopCountsTheLoggedStage(t *testing.T) {
 		if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "worker", "candidate", tc.stage); after != before+1 {
 			t.Fatal(tc.stage, before, after)
 		}
+	}
+}
+
+// A stopped model call names its request's sequence, how long the controller
+// held it and what was left of its window; other stops carry no request.
+func TestCandidateStopNamesTheStoppedModelRequest(t *testing.T) {
+	line := candidateStopped(execution.ModelRequestStopForTest("model-publication-before-observation", 7, 115*time.Second, 184*time.Second))
+	if !strings.HasPrefix(line, "candidate reconciliation stopped safely: model-publication-before-observation ") || !strings.Contains(line, " request=7 requestHeldSeconds=115 requestWindowLeftSeconds=184") {
+		t.Fatal(line)
+	}
+	if line := candidateStopped(execution.ControllerError{Stage: "model-provider"}); strings.Contains(line, "request=") {
+		t.Fatal(line)
 	}
 }
