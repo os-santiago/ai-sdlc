@@ -46,11 +46,19 @@ class ProbeLaunchError(ValueError):
 
 
 def command_failure(stderr, returncode):
-    """The bounded class of a failed kubectl call, from its exit and stderr."""
+    """The bounded class of a failed kubectl call, from its exit and stderr.
+
+    A command run inside a probe pod that exits by itself (code below 128)
+    is a check that failed, for example the fixture refusing a writable root:
+    a denial, never retried. A signal exit (128 and above) is a launch
+    failure."""
     text = (stderr or '').lower()
     exited = EXIT_STDERR.search(text)
     if exited:
-        return 'exit', int(exited.group(1))
+        code = int(exited.group(1))
+        if code < 128:
+            raise ValueError('Offline runtime probe check failed inside the probe pod (exit code %d)' % code)
+        return 'exit', code
     if 'timed out' in text or 'deadline exceeded' in text:
         return 'timeout', None
     if any(marker in text for marker in START_STDERR):
@@ -86,7 +94,9 @@ def kubectl_call(kubectl, timeout, summary):
                                     input=json.dumps(value) if value is not None else None,
                                     capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise ProbeLaunchError(summary, 'timeout') from None
+            # The context is kept: a timeout during cleanup after a denial
+            # must still lead denial() to that denial.
+            raise ProbeLaunchError(summary, 'timeout')
         if result.returncode:
             raise ProbeLaunchError(summary, *command_failure(result.stderr, result.returncode))
         return result.stdout
@@ -116,13 +126,28 @@ def denial(error):
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
-        if not isinstance(error, ProbeLaunchError):
+        if not isinstance(error, (ProbeLaunchError, subprocess.TimeoutExpired)):
             return error
         if error.__cause__ is not None:
             error = error.__cause__
         else:
             error = None if error.__suppress_context__ else error.__context__
     return None
+
+
+def cleanup_call(call):
+    """call() for cleanup. A failed cleanup stops verification rather than
+    being retried, so that a later attempt cannot hide leftover resources."""
+    def cleanup(args, value=None):
+        try:
+            return call(args, value)
+        except ProbeLaunchError as error:
+            denied = denial(error)
+            if denied is not None:
+                raise ValueError(str(denied) + '; probe cleanup also failed') from error
+            raise ValueError('Offline runtime probe cleanup failed; temporary resources may remain (class: '
+                             + error.label() + ')') from error
+    return cleanup
 
 
 def retried(attempt, attempts=ATTEMPTS, backoff=BACKOFF_SECONDS, sleep=time.sleep):
@@ -239,12 +264,13 @@ def verify_once(kubectl, image, runtime_class):
                 raise ValueError('Missing-handler fail-closed behavior was not established')
             time.sleep(1)
     finally:
+        cleanup = cleanup_call(call)
         try:
             if uid:
-                network_probe.cleanup_namespace(call, namespace, uid)
+                network_probe.cleanup_namespace(cleanup, namespace, uid)
         finally:
             if missing_uid:
-                call(['delete', '--raw', '/apis/node.k8s.io/v1/runtimeclasses/' + missing_class, '-f', '-'],
+                cleanup(['delete', '--raw', '/apis/node.k8s.io/v1/runtimeclasses/' + missing_class, '-f', '-'],
                      {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': missing_uid}})
     return dict(local, nativePositiveControls=True, tcp4Blocked=True, udp4Blocked=True,
                 tcp6MappedBlocked=True, udp6MappedBlocked=True, sccVersion=scc,
@@ -254,7 +280,8 @@ def verify_once(kubectl, image, runtime_class):
 
 def verify_nodes(kubectl, image, runtime_class, nodes, attempts=ATTEMPTS, sleep=time.sleep):
     """verify_nodes_once(), retried only on launch failures with no denial inferred."""
-    return retried(lambda: verify_nodes_once(kubectl, image, runtime_class, nodes), attempts, sleep=sleep)[0]
+    result, failures = retried(lambda: verify_nodes_once(kubectl, image, runtime_class, nodes), attempts, sleep=sleep)
+    return {'nodes': result, 'probeAttempts': len(failures) + 1, 'retriedFailureClasses': failures}
 
 
 def verify_nodes_once(kubectl, image, runtime_class, nodes):
@@ -292,5 +319,5 @@ def verify_nodes_once(kubectl, image, runtime_class, nodes):
             results[node] = {'scheduledOn': scheduled, 'gvisor': True, 'localChecks': True}
     finally:
         if uid:
-            network_probe.cleanup_namespace(call, namespace, uid)
+            network_probe.cleanup_namespace(cleanup_call(call), namespace, uid)
     return results

@@ -145,7 +145,7 @@ three-pod verification with six PostgreSQL sidecars ran on the same node.
   CI worker too, where they compete with CI and verification runs for that
   worker's CPU, memory and `maxPods` slots.
 - The installer verifies the runtime with the usual conformance probe and also
-  runs one sandboxed pod pinned to each worker (`nodeVerification` in the
+  runs one sandboxed pod pinned to each worker (`nodeVerification.nodes` in the
   report). `local` also runs the network-policy conformance on the workers
   (`workerNetworkPolicyVerification`).
 

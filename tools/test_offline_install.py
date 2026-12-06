@@ -257,15 +257,15 @@ class OfflineProbeRetryTests(unittest.TestCase):
         self.assertGreaterEqual(calls.count('cleanup'), 5, 'the failed attempt is cleaned up too')
 
     def test_a_persistent_launch_failure_stops_after_bounded_attempts(self):
-        exit_failure = self.failed('command terminated with exit code 2')
+        exit_failure = self.failed('command terminated with exit code 137')
         run, calls = self.kubectl([('local', [exit_failure] * 5)])
         with self.assertRaises(probe.ProbeLaunchError) as raised:
             self.verify(run)
         self.assertEqual(calls.count('local'), probe.ATTEMPTS)
         self.assertEqual(self.sleeps, [probe.BACKOFF_SECONDS, probe.BACKOFF_SECONDS * 2])
-        self.assertEqual((raised.exception.failure_class, raised.exception.exit_code), ('exit', 2))
+        self.assertEqual((raised.exception.failure_class, raised.exception.exit_code), ('exit', 137))
         self.assertEqual(str(raised.exception), 'Offline runtime probe command failed; no denial inferred '
-                                                '(class: exit 2; attempts: 3)')
+                                                '(class: exit 137; attempts: 3)')
 
     def test_a_denial_is_never_retried(self):
         run, calls = self.kubectl(network='reachable')
@@ -275,12 +275,33 @@ class OfflineProbeRetryTests(unittest.TestCase):
         self.assertEqual(calls.count('namespace'), 1)
         self.assertEqual(self.sleeps, [])
 
+    def test_a_failed_check_inside_the_probe_pod_is_a_denial(self):
+        # The fixture exits 2 when a local check fails, e.g. a writable root.
+        run, calls = self.kubectl([('local', [self.failed('command terminated with exit code 2')] * 3)])
+        with self.assertRaisesRegex(ValueError, r'check failed inside the probe pod \(exit code 2\)') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertEqual(calls.count('local'), 1)
+        self.assertEqual(self.sleeps, [])
+
     def test_a_cleanup_failure_after_a_denial_is_not_retried(self):
-        run, calls = self.kubectl([('cleanup', [self.failed('connection refused')] * 5)], network='reachable')
-        with self.assertRaisesRegex(ValueError, 'did not establish.*cleanup also failed') as raised:
+        for failure in (self.failed('connection refused'), subprocess.TimeoutExpired('kubectl', 110)):
+            with self.subTest(failure=type(failure).__name__):
+                run, calls = self.kubectl([('cleanup', [failure] * 5)], network='reachable')
+                with self.assertRaisesRegex(ValueError, 'did not establish.*cleanup also failed') as raised:
+                    self.verify(run)
+                self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+                self.assertEqual(calls.count('namespace'), 1)
+
+    def test_a_cleanup_failure_stops_instead_of_retrying(self):
+        # A later attempt in a new namespace must not hide leftover resources.
+        run, calls = self.kubectl([('wait', [self.failed('error: timed out waiting')]),
+                                   ('cleanup', [subprocess.TimeoutExpired('kubectl', 110)])])
+        with self.assertRaisesRegex(ValueError, r'cleanup failed; temporary resources may remain \(class: timeout\)') as raised:
             self.verify(run)
         self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
         self.assertEqual(calls.count('namespace'), 1)
+        self.assertEqual(self.sleeps, [])
 
     def test_the_failure_class_is_reported_and_bounded(self):
         pulling = {'items': [{'status': {'containerStatuses': [{'state': {'waiting': {'reason': 'ImagePullBackOff'}}}]}}]}
@@ -318,7 +339,8 @@ class OfflineProbeRetryTests(unittest.TestCase):
             return {'n': {'scheduledOn': 'n'}}
         with patch.object(probe, 'verify_nodes_once', side_effect=once), patch('sys.stderr', io.StringIO()):
             self.assertEqual(probe.verify_nodes(['kubectl'], 'image', runtime.HANDLER, ['n'], sleep=lambda _s: None),
-                             {'n': {'scheduledOn': 'n'}})
+                             {'nodes': {'n': {'scheduledOn': 'n'}}, 'probeAttempts': 2,
+                              'retriedFailureClasses': ['start']})
         self.assertEqual(len(attempts), 2)
         with patch.object(probe, 'verify_nodes_once', side_effect=ValueError('Offline node probe ran on an unexpected node')):
             with self.assertRaisesRegex(ValueError, 'unexpected node'):

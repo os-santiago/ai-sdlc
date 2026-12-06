@@ -204,16 +204,23 @@ timeouts and unexpected server responses fail verification. Probe namespaces
 and the missing-handler RuntimeClass are deleted with UID preconditions.
 
 A probe command that fails before any result was checked is a launch failure,
-not a denial: a gVisor sandbox start race just after node creation or a slow
-image pull can cause one. The installer retries the whole probe in a fresh
-namespace up to three times, waiting 10 s and then 20 s, and reports each
-failure with one class: `timeout`, `pull`, `start` or `exit <code>`. Command
-output is never copied into the message. A failed check, unexpected output, or
-a denial whose cleanup also failed is never retried and stops the install, as
-before. After three launch failures the install stops with
+not a denial. A gVisor sandbox start race just after node creation, or a slow
+image pull, can cause one. The installer retries the whole probe in a fresh
+namespace up to three times, waiting 10 s and then 20 s. It reports each
+failure with one class: `timeout`, `pull`, `start` or `exit <code>`. The
+message never includes command output. Some failures are never retried and
+stop the install, as before:
+
+- a failed check;
+- unexpected output;
+- a command inside a probe pod that exits on its own (code below 128): the
+  fixture exits this way when a local check fails;
+- any failed cleanup, so that a later attempt cannot hide leftover resources.
+
+After three launch failures the install stops with
 `no denial inferred (class: ...; attempts: 3)`. A passing report records
 `probeAttempts` and `retriedFailureClasses`. The per-node probe on workers
-follows the same rule.
+follows the same rule, and its results move under `nodeVerification.nodes`.
 
 Native routed IPv6 and remote-cluster behavior are not validated by an
 IPv4-mapped test. No model request, repository task, stage transition or release
