@@ -19,14 +19,14 @@ const (
 	MaxResponseBytes = 256 * 1024
 	MaxEnvelopeBytes = MaxResponseBytes*4/3 + 4096
 	// MaxRequests is the most model calls one generation allocation may make
-	// (#968): the work item cap, split between a first attempt and its repair
-	// reserve. Every call's request and reserved response stay within
+	// (#968, raised to 64 by #1003): the work item cap, split between a first
+	// attempt and its repair reserve. Every call's request and reserved response stay within
 	// MaxRequestBytes and MaxResponseBytes, so the allocation's byte bounds
 	// below are exactly MaxRequests calls' worth and never bind first.
-	MaxRequests = 48
+	MaxRequests = 64
 	// MaxAllocationInputBytes and MaxAllocationOutputBytes bound one
-	// allocation's cumulative request and reserved response bytes (6 MiB and
-	// 12 MiB; migration 0053_model_call_cap_48.sql).
+	// allocation's cumulative request and reserved response bytes (8 MiB and
+	// 16 MiB; migration 0060_model_call_cap_64.sql).
 	MaxAllocationInputBytes  = MaxRequests * MaxRequestBytes
 	MaxAllocationOutputBytes = MaxRequests * MaxResponseBytes
 	// Generator tool calls (Tekton catalog runs on the candidate tree): the

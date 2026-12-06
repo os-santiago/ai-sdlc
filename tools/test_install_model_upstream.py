@@ -68,18 +68,19 @@ class ModelUpstreamInstallTests(unittest.TestCase):
         self.assertEqual(result['model']['Limits'], {'Calls': 32, 'InputBytes': 4194304, 'OutputBytes': 32 * 262144})
 
     def test_the_call_cap_scales_the_byte_quotas(self):
-        # 48 steps (#968): 48 calls with one request bound (128 KiB) and one
-        # response limit (256 KiB) each, the runtime's allocation bounds; up
-        # to 32 steps the reviewed 4 MiB input quota is unchanged.
-        for steps, input_bytes in ((24, 4194304), (32, 4194304), (33, 33 * 131072), (48, 6291456)):
+        # 64 steps (#1003; 48 under #968): 64 calls with one
+        # request bound (128 KiB) and one response limit (256 KiB) each, the
+        # runtime's allocation bounds; up to 32 steps the reviewed 4 MiB input
+        # quota is unchanged, and 33 to 48 steps keep the quotas they had.
+        for steps, input_bytes in ((24, 4194304), (32, 4194304), (33, 33 * 131072), (48, 6291456), (64, 8388608)):
             config = json.loads(values()['candidate']['configJSON'])
             config['profile'].update(maxSteps=steps, maxSeconds=900)
             selected = dict(values(), candidate={'configJSON': json.dumps(config)})
             result = json.loads(candidate_install.apply_model_upstream(selected, write(UPSTREAM))['candidate']['configJSON'])
             with self.subTest(steps=steps):
                 self.assertEqual(result['model']['Limits'], {'Calls': steps, 'InputBytes': input_bytes, 'OutputBytes': steps * 262144})
-                self.assertLessEqual(result['model']['Limits']['InputBytes'], 6 * 1024 * 1024)
-                self.assertLessEqual(result['model']['Limits']['OutputBytes'], 12 * 1024 * 1024)
+                self.assertLessEqual(result['model']['Limits']['InputBytes'], 8 * 1024 * 1024)
+                self.assertLessEqual(result['model']['Limits']['OutputBytes'], 16 * 1024 * 1024)
 
     def test_the_benchmark_answer_envelope_follows_the_answer_bound(self):
         # Default: the envelope reviewed before the option existed.
@@ -96,7 +97,7 @@ class ModelUpstreamInstallTests(unittest.TestCase):
         limits = json.loads(result['candidate']['configJSON'])['model']
         # Each call still reserves the 256 KiB response limit: 8192 tokens fit
         # within it at up to 32 bytes per token, and 24 calls within 6 MiB
-        # (48 calls within the 12 MiB allocation bound).
+        # (64 calls within the 16 MiB allocation bound).
         self.assertGreaterEqual(limits['ResponseLimit'], 8192 * 32)
         self.assertLessEqual(limits['Limits']['OutputBytes'], 8 * 1024 * 1024)
 

@@ -43,7 +43,8 @@ external review repair round has its own allowance and never uses the reserve.
 
 | Budget | First attempt (SCC steps) | Reserve (repair minimum) |
 |---|---|---|
-| 48 calls, 6 MiB in, 12 MiB out (`--generation-steps 48` with an upstream, the cap) | 36 calls, 4.5 MiB, 9 MiB (35 steps) | 12 calls, 1.5 MiB, 3 MiB |
+| 64 calls, 8 MiB in, 16 MiB out (`--generation-steps 64` with an upstream, the cap) | 48 calls, 6 MiB, 12 MiB (47 steps) | 16 calls, 2 MiB, 4 MiB |
+| 48 calls, 6 MiB in, 12 MiB out (`--generation-steps 48` with an upstream) | 36 calls, 4.5 MiB, 9 MiB (35 steps) | 12 calls, 1.5 MiB, 3 MiB |
 | 32 calls, 4 MiB in, 8 MiB out (`--generation-steps 32` with an upstream) | 24 calls, 3 MiB, 6 MiB (23 steps) | 8 calls, 1 MiB, 2 MiB |
 | 24 calls, 4 MiB in, 6 MiB out (upstream default) | 18 calls, 3 MiB, 4.5 MiB (17 steps) | 6 calls, 1 MiB, 1.5 MiB |
 | 16 calls, 2 MiB in, 4 MiB out (bundled Codex adapter, 24 steps) | 10 calls, 1.25 MiB, 2.5 MiB (9 steps) | 6 calls, 0.75 MiB, 1.5 MiB |
@@ -52,7 +53,7 @@ The first attempt's signed assignment carries its call allocation
 (`modelCalls`), and the launcher clamps SCC's step budget to one less
 (`executor.StepsForCalls`). A review or verification repair child gets the
 same clamp from its signed `remainingCalls`: 7 steps for an 8-call
-allowance, 11 for a 12-call one. SCC counts every tool as a step and makes at most one model call
+allowance, 11 for a 12-call one, 15 for a 16-call one. SCC counts every tool as a step and makes at most one model call
 per step plus the final answer, so a generation that uses its whole
 allocation ends on its step budget, and that candidate is exported, captured
 (`generationEnded=step-budget`; a generation that runs out of time instead is
@@ -74,11 +75,17 @@ that fits keeps the same outcome. The bundled Codex adapter's first attempt
 drops from 24 steps to 9, because its 16 calls are shared with the reserve.
 On quarkus issue 23 the 32-call split was still too tight: the first attempt
 spent its 23 steps, saw its build fail and had no step left to fix it, and its
-8-call repair also ended on its step budget. The cap is therefore 48 calls
-([#968](https://github.com/os-santiago/ai-sdlc/issues/968)): with
-`--generation-steps 48` the first attempt gets 36 calls and the reserve 12. A
-hard issue can use up to 1.5 times the calls of a 32-step installation; an
-easy one is unaffected (see
+8-call repair also ended on its step budget. The cap was therefore raised to
+48 calls ([#968](https://github.com/os-santiago/ai-sdlc/issues/968)): with
+`--generation-steps 48` the first attempt gets 36 calls and the reserve 12. On
+quarkus-super-heroes issue 27 that split was still too tight: the first
+attempt ended on its step budget (35 of 35 steps, 18 of them reads) and so did
+its review repair (12 of 12). The cap is now 64 calls
+([#1003](https://github.com/os-santiago/ai-sdlc/issues/1003)): with
+`--generation-steps 64` the first attempt gets 48 calls and the reserve 16,
+with the same reserve rule. A hard issue can use up to 4/3 the calls of a
+48-step installation (twice those of a 32-step one); an easy one is unaffected
+(see
 [model call cap and cost](candidate-runtime.md#model-call-cap-and-cost)).
 The reserve is fixed in code, derived only from the reviewed budget, response
 limit and profile, so every component and every replay computes the same

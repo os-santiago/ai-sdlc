@@ -110,6 +110,7 @@ class InstallationConfigurationTests(unittest.TestCase):
             path = Path(tmp) / 'install.json'
             jsonschema.validate(dict(candidate, generationSeconds=900, generationSteps=48), schema)
             jsonschema.validate(dict(candidate, generationSeconds=1800, generationSteps=48), schema)
+            jsonschema.validate(dict(candidate, generationSeconds=900, generationSteps=64), schema)
             with self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(candidate, generationSeconds=1801), schema)
             selected = dict(candidate, generationSeconds=900, generationSteps=24)
@@ -148,7 +149,7 @@ class InstallationConfigurationTests(unittest.TestCase):
                     install.main(['status', '--config', str(path)])
             invalid = [dict(candidate, generationSeconds=599), dict(candidate, generationSeconds=1801),
                        dict(candidate, generationSeconds=True), dict(candidate, generationSeconds='900'),
-                       dict(candidate, generationSteps=23), dict(candidate, generationSteps=49),
+                       dict(candidate, generationSteps=23), dict(candidate, generationSteps=65),
                        dict(candidate, generationSteps=24.0), dict(self.fixture, generationSeconds=900),
                        dict(self.fixture, generationSteps=32)]
             for config in invalid:

@@ -18,6 +18,9 @@ func TestRepairReserveSplitsTheBudgetWithoutRaisingIt(t *testing.T) {
 		reserve  ModelLimits
 	}{
 		// The upstream installation in #955: 32 calls, 4 MiB in, 8 MiB out.
+		// The 64-call cap (#1003): 64 calls, 8 MiB in, 16 MiB out leave the
+		// first attempt 48 calls, 6 MiB and 12 MiB.
+		{"upstream-64", ModelLimits{64, 8 * mib, 16 * mib}, 262144, ModelLimits{16, 2 * mib, 4 * mib}},
 		// The 48-call cap (#968): 48 calls, 6 MiB in, 12 MiB out leave the
 		// first attempt 36 calls, 4.5 MiB and 9 MiB.
 		{"upstream-48", ModelLimits{48, 6 * mib, 12 * mib}, 262144, ModelLimits{12, 1536 * 1024, 3 * mib}},

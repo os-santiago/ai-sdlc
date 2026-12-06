@@ -191,11 +191,11 @@ and reads the prompt at about 250-500 tokens per second, so a single call can
 take minutes. The candidate and verification installations accept two options:
 
 ```bash
-./install.sh local ... --model-upstream upstream.json --generation-seconds 900 --generation-steps 48
+./install.sh local ... --model-upstream upstream.json --generation-seconds 900 --generation-steps 64
 ```
 
 `--generation-seconds` (600-1800, default 600) sets the profile's `maxSeconds`,
-and `--generation-steps` (24-48, default 24) sets its `maxSteps`. A local
+and `--generation-steps` (24-64, default 24) sets its `maxSteps`. A local
 installation configuration can record the same choice as `generationSeconds`
 and `generationSteps`. The values are written into the reviewed execution
 configuration, so they are part of the profile digest that every signed
@@ -206,11 +206,12 @@ The provider-call ledger follows the model path, and so does the step range:
 
 - With a [model upstream](model-gateway-adapters.md), the allocation derives
   from the steps: one call per step, with the response limit reserved per call
-  (32 calls and 8 MiB at 32 steps, 48 calls and 12 MiB at 48 steps). The input
-  quota stays 4 MiB up to 32 steps and grows by the 128 KiB request bound per
-  call above it, to 6 MiB at 48 steps, so neither byte quota binds before the
-  call count does. Any step budget from 24 to 48 is accepted; 48 is the
-  runtime's per-allocation model call cap (see the cost note below).
+  (32 calls and 8 MiB at 32 steps, 48 calls and 12 MiB at 48 steps, 64 calls
+  and 16 MiB at 64 steps). The input quota stays 4 MiB up to 32 steps and
+  grows by the 128 KiB request bound per call above it, to 6 MiB at 48 steps
+  and 8 MiB at 64 steps, so neither byte quota binds before the call count
+  does. Any step budget from 24 to 64 is accepted; 64 is the runtime's
+  per-allocation model call cap (see the cost note below).
 - With the bundled Codex adapter, the allocation stays at its reviewed 16 calls
   and byte quotas. Reaching 32 tool steps within 16 calls needs two or more
   tools per response on average, so the call ledger, not the step budget, would
@@ -221,30 +222,39 @@ The provider-call ledger follows the model path, and so does the step range:
 
 #### Model call cap and cost
 
-The runtime admits at most 48 model calls per generation allocation
-([#968](https://github.com/os-santiago/ai-sdlc/issues/968); it was 32). The
+The runtime admits at most 64 model calls per generation allocation
+([#1003](https://github.com/os-santiago/ai-sdlc/issues/1003); it was 48 since
+[#968](https://github.com/os-santiago/ai-sdlc/issues/968), and 32 before). The
 executor profile, the signed assignment's `modelCalls`, a repair's
-`remainingCalls`, the model mailbox's request sequence and the database checks
-(migration `0053_model_call_cap_48.sql`) all carry the same bound, and the
-allocation byte bounds are 48 calls' worth: 6 MiB of requests and 12 MiB of
-reserved responses. The migration only widens those checks and keeps every
-existing row, so it is a relaxation migration that a configuration upgrade
-applies.
+`remainingCalls`, the model mailbox's request sequence, the step trace and the
+database checks (migration `0060_model_call_cap_64.sql`, after
+`0053_model_call_cap_48.sql`) all carry the same bound, and the allocation
+byte bounds are 64 calls' worth: 8 MiB of requests and 16 MiB of reserved
+responses. The per-call bounds are unchanged (128 KiB per request, 256 KiB
+per reserved response), and so are the work item budget (128 calls, 16 MiB
+in, 32 MiB out), which still holds two whole allocations, and the memory and
+size limits of the executor Pod, the model mailbox (one request and one
+response envelope at a time) and the bridge. A step trace grows to at most
+5 + 4 x 64 bytes (`generation_trace` up to 264 characters). The migration only
+widens those checks and keeps every existing row, so it is a relaxation
+migration that a configuration upgrade applies.
 
-With `--generation-steps 48` and a repair reserve, the first attempt gets 36
-calls (35 SCC steps) and a repair at least 12 (see
-[review repair](review-repair.md#repair-reserve)). At 32 steps a first attempt
-got 24 calls, which a medium Java change could spend before its first build
-failure was fixed. The cost trade-off: a hard issue can now use up to 1.5
-times the model calls (and provider tokens) of the 32-step installation, 48
-instead of 32 across both attempts. An easy issue that finishes early is
-unaffected: calls are spent only when the generator makes them, and the cap
-only allows more. The generation time budget (`--generation-seconds`, at most
-1,800 seconds, see below) can end a slow model's generation before its calls
-run out. The selected step budget is part of the reviewed configuration:
-an installation that wants 48 calls is reinstalled with `--generation-steps
-48`, and installations that keep 24 to 32 steps keep their configuration bytes
-and digest.
+With `--generation-steps 64` and a repair reserve, the first attempt gets 48
+calls (47 SCC steps) and a repair at least 16 (see
+[review repair](review-repair.md#repair-reserve)). At 48 steps the split was
+36 / 12: on a medium Java change (quarkus-super-heroes issue 27) the first
+attempt ended on its step budget (35 of 35 steps, 18 of them reads) and so
+did the review repair (12 of 12). The cost trade-off: a hard issue can now use
+up to 4/3 the model calls (and provider tokens) of the 48-step installation,
+64 instead of 48 across both attempts, and twice those of a 32-step one. An
+easy issue that finishes early is unaffected: calls are spent only when the
+generator makes them, and the cap only allows more. The generation time budget
+(`--generation-seconds`, at most 1,800 seconds, see below) can end a slow
+model's generation before its calls run out. The selected step budget is part
+of the reviewed configuration: an installation that wants 64 calls is
+reinstalled with `--generation-steps 64` (no runtime transition changes a
+selected budget), and installations that keep 24 to 48 steps keep their
+configuration bytes and digest.
 
 #### Generation time maximum and cost
 
@@ -252,7 +262,7 @@ The generation time budget admits up to 1,800 seconds
 ([#986](https://github.com/os-santiago/ai-sdlc/issues/986); it was 900). With
 a hosted model bridge that answers in about a minute per call, 900 seconds
 held about 13 to 15 calls, well below the 36 calls a first attempt gets at 48
-steps, and a repair child got even less time. At 1,800 seconds the same bridge
+steps (48 at 64 steps), and a repair child got even less time. At 1,800 seconds the same bridge
 can use about 28 to 30 calls in one generation.
 
 The cost is wall-clock time per issue. A generation may now hold its executor
@@ -310,7 +320,7 @@ Everything else derives from the recorded `maxTokens`: the mailbox's
 with a short verdict. The call ledger reserves the 256 KiB response limit for
 every call, whatever the bound. That covers 8192 tokens at up to 32 bytes per
 token, and each call's reservation is counted in the output quota, which
-grows with the calls (8 MiB for 32 calls, 12 MiB for 48), so the answer bound
+grows with the calls (8 MiB for 32 calls, 12 MiB for 48, 16 MiB for 64), so the answer bound
 changes no byte quota.
 
 With a model upstream, the worker gateway's startup benchmark uses the bound as

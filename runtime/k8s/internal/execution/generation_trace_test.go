@@ -114,13 +114,16 @@ func TestStoreRefusesAMalformedTrace(t *testing.T) {
 	if _, err := f.db.CaptureLifecycleCandidateTraced(context.Background(), store.Lifecycle{}, "", raw, nil, nil, "1:0:src/Private.java"); err == nil {
 		t.Fatal("malformed trace accepted")
 	}
-	for _, bad := range []string{"1:0:src/x", "1:0:rk0", "01:0:rk00", "1:100:rk00", "1:0:" + strings.Repeat("rk00", 49)} {
+	for _, bad := range []string{"1:0:src/x", "1:0:rk0", "01:0:rk00", "1:100:rk00", "1:0:" + strings.Repeat("rk00", steptrace.MaxSteps+1)} {
 		if _, err := f.Admin.Pool.Exec(`UPDATE execution_candidates SET generation_trace=$1`, bad); err == nil {
 			t.Fatal("database accepted", bad)
 		}
 	}
-	if _, err := f.Admin.Pool.Exec(`UPDATE execution_candidates SET generation_trace='1:0:rk00'`); err != nil {
-		t.Fatal("database refused a valid trace", err)
+	// The largest record steptrace writes (64 steps, #1003) is admitted.
+	for _, good := range []string{"9999:64:" + strings.Repeat("hf44", steptrace.MaxSteps), "1:0:rk00"} {
+		if _, err := f.Admin.Pool.Exec(`UPDATE execution_candidates SET generation_trace=$1`, good); err != nil {
+			t.Fatal("database refused a valid trace", good, err)
+		}
 	}
 }
 

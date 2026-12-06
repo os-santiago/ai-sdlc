@@ -7,18 +7,19 @@ import re
 import secrets
 
 # Generation budget bounds selectable at installation. The defaults are the
-# reviewed profile; the maxima stay within the runtime's own limits (48 steps,
+# reviewed profile; the maxima stay within the runtime's own limits (64 steps,
 # the per-allocation model call cap modelmailbox.MaxRequests; 1,800 s,
 # executor.MaxGenerationSeconds) and the lifecycle's 2,060 s ceiling
 # (maxSeconds + 260 s, plus a toolchain's start). A budget of at most 900 s
 # renders exactly the configuration it rendered before the 1,800 s maximum.
 DEFAULT_GENERATION_SECONDS, MIN_GENERATION_SECONDS, MAX_GENERATION_SECONDS = 600, 600, 1800
-DEFAULT_GENERATION_STEPS, MIN_GENERATION_STEPS, MAX_GENERATION_STEPS = 24, 24, 48
+DEFAULT_GENERATION_STEPS, MIN_GENERATION_STEPS, MAX_GENERATION_STEPS = 24, 24, 64
 # With a model upstream every step may make one model call, each with a
 # request of at most 128 KiB (modelmailbox.MaxRequestBytes). The input quota
 # keeps its reviewed 4 MiB up to 32 steps (so those configurations and their
 # digests are unchanged) and grows to one request bound per call above it:
-# 6 MiB at 48 steps, the runtime's allocation bound.
+# 6 MiB at 48 steps and 8 MiB at 64 steps, the runtime's allocation bound
+# (modelmailbox.MaxAllocationInputBytes).
 MAX_REQUEST_BYTES, BASE_INPUT_BYTES = 131072, 4194304
 # Requested output tokens per model answer (the profile's maxTokens). The
 # maximum is the runtime's own cap: executor profile validation, the mailbox
@@ -48,7 +49,7 @@ def generation_budget(seconds=None, steps=None, model_upstream=False):
     if type(seconds) is not int or not MIN_GENERATION_SECONDS <= seconds <= MAX_GENERATION_SECONDS:
         raise ValueError('Generation seconds must be an integer from 600 to ' + str(MAX_GENERATION_SECONDS))
     if type(steps) is not int or not MIN_GENERATION_STEPS <= steps <= MAX_GENERATION_STEPS:
-        raise ValueError('Generation steps must be an integer from 24 to 48')
+        raise ValueError('Generation steps must be an integer from 24 to ' + str(MAX_GENERATION_STEPS))
     if steps > DEFAULT_GENERATION_STEPS and model_upstream is not True:
         raise ValueError('--generation-steps above 24 requires --model-upstream: the bundled Codex adapter keeps '
                          'its 16-call provider ledger, which a larger step budget would not raise')

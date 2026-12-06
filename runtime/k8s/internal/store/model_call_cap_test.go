@@ -8,41 +8,42 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
 
-// The per-allocation model call cap is 48 (#968) and the byte bounds are
-// exactly 48 calls' worth of requests and reserved responses.
+// The per-allocation model call cap is 64 (#1003; 48 under #968) and the
+// byte bounds are exactly 64 calls' worth of requests and reserved responses.
 func TestModelCallCapBounds(t *testing.T) {
-	if modelmailbox.MaxRequests != 48 || modelmailbox.MaxAllocationInputBytes != 6291456 || modelmailbox.MaxAllocationOutputBytes != 12582912 {
+	if modelmailbox.MaxRequests != 64 || modelmailbox.MaxAllocationInputBytes != 8388608 || modelmailbox.MaxAllocationOutputBytes != 16777216 {
 		t.Fatal("model call cap", modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes)
 	}
-	top := ModelLimits{Calls: 48, InputBytes: 6291456, OutputBytes: 12582912}
+	top := ModelLimits{Calls: 64, InputBytes: 8388608, OutputBytes: 16777216}
 	if !validModelLimits(top, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) {
 		t.Fatal("the cap was refused")
 	}
 	for name, l := range map[string]ModelLimits{
-		"calls":  {Calls: 49, InputBytes: top.InputBytes, OutputBytes: top.OutputBytes},
-		"input":  {Calls: 48, InputBytes: top.InputBytes + 1, OutputBytes: top.OutputBytes},
-		"output": {Calls: 48, InputBytes: top.InputBytes, OutputBytes: top.OutputBytes + 1},
+		"calls":  {Calls: 65, InputBytes: top.InputBytes, OutputBytes: top.OutputBytes},
+		"input":  {Calls: 64, InputBytes: top.InputBytes + 1, OutputBytes: top.OutputBytes},
+		"output": {Calls: 64, InputBytes: top.InputBytes, OutputBytes: top.OutputBytes + 1},
 	} {
 		if validModelLimits(l, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) {
 			t.Fatal("above the cap accepted:", name)
 		}
 	}
-	ref := ModelCallRef{AllocationID: NewID(), PodUID: NewID(), Sequence: 48, RequestSHA256: strings.Repeat("a", 64)}
+	ref := ModelCallRef{AllocationID: NewID(), PodUID: NewID(), Sequence: 64, RequestSHA256: strings.Repeat("a", 64)}
 	if !validModelRef(ref) {
-		t.Fatal("call 48 refused")
+		t.Fatal("call 64 refused")
 	}
-	if ref.Sequence = 49; validModelRef(ref) {
-		t.Fatal("call 49 accepted")
+	if ref.Sequence = 65; validModelRef(ref) {
+		t.Fatal("call 65 accepted")
 	}
 }
 
-// Migration 0053 upgrades an installed database with existing model rows:
-// it keeps every row byte-identical, refused 33 calls before and admits 48
-// after, and still refuses 49 calls and bytes beyond 48 calls' worth.
+// Migrations 0053 and 0060 upgrade an installed database at the original
+// 32-call schema with existing model rows: they keep every row
+// byte-identical, the schema refused 33 calls before and admits 64 after,
+// and it still refuses 65 calls and bytes beyond 64 calls' worth.
 func TestModelCallCapMigrationKeepsInstalledRows(t *testing.T) {
-	// Omit 0053 and every later migration (0054 to 0059), so the fixture is
+	// Omit 0053 and every later migration (0054 to 0060), so the fixture is
 	// the schema right before 0053.
-	db, _, source := upgradeFixture(t, 7)
+	db, _, source := upgradeFixture(t, 8)
 	if source[len(source)-1].Filename != "0052_delivery_journal.sql" {
 		t.Fatal("fixture is not the schema before 0053")
 	}
@@ -95,17 +96,17 @@ func TestModelCallCapMigrationKeepsInstalledRows(t *testing.T) {
 	if snapshot() != before {
 		t.Fatal("the migration changed installed model rows")
 	}
-	if err := probe(allocation("48", "6291456", "12582912")); err != nil {
-		t.Fatal("the 48-call allocation was refused", err)
+	if err := probe(allocation("64", "8388608", "16777216")); err != nil {
+		t.Fatal("the 64-call allocation was refused", err)
 	}
-	if err := probe(call("48")); err != nil {
-		t.Fatal("call 48 was refused", err)
+	if err := probe(call("64")); err != nil {
+		t.Fatal("call 64 was refused", err)
 	}
 	for name, statement := range map[string]string{
-		"49 calls":     allocation("49", "6291456", "12582912"),
-		"input bytes":  allocation("48", "6291457", "12582912"),
-		"output bytes": allocation("48", "6291456", "12582913"),
-		"call 49":      call("49"),
+		"65 calls":     allocation("65", "8388608", "16777216"),
+		"input bytes":  allocation("64", "8388609", "16777216"),
+		"output bytes": allocation("64", "8388608", "16777217"),
+		"call 65":      call("65"),
 	} {
 		if probe(statement) == nil {
 			t.Fatal("above the cap admitted:", name)
@@ -114,7 +115,7 @@ func TestModelCallCapMigrationKeepsInstalledRows(t *testing.T) {
 	// The repair allowances need a full lineage to insert; their checks
 	// carry the same bounds.
 	for _, table := range []string{"model_allocations", "repair_model_budgets", "external_repair_model_budgets"} {
-		for column, bound := range map[string]string{"max_calls": "48", "max_input_bytes": "6291456", "max_output_bytes": "12582912"} {
+		for column, bound := range map[string]string{"max_calls": "64", "max_input_bytes": "8388608", "max_output_bytes": "16777216"} {
 			var def string
 			if err := db.Pool.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname=$1`, table+"_"+column+"_check").Scan(&def); err != nil || !strings.Contains(def, "<= "+bound+")") {
 				t.Fatal(table, column, def, err)

@@ -62,13 +62,32 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 59 {
+	if count < 34 || count > 60 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 59 || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 60 || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 60 {
+		// Reverse 0060: the 48-call model allocation, call and repair
+		// allowance checks and the 48-step generation trace check.
+		var reverse strings.Builder
+		for _, table := range []string{"model_allocations", "repair_model_budgets", "external_repair_model_budgets"} {
+			fmt.Fprintf(&reverse, `ALTER TABLE public.%[1]s DROP CONSTRAINT %[1]s_max_calls_check; ALTER TABLE public.%[1]s ADD CONSTRAINT %[1]s_max_calls_check CHECK (max_calls BETWEEN 1 AND 48);
+ ALTER TABLE public.%[1]s DROP CONSTRAINT %[1]s_max_input_bytes_check; ALTER TABLE public.%[1]s ADD CONSTRAINT %[1]s_max_input_bytes_check CHECK (max_input_bytes BETWEEN 1 AND 6291456);
+ ALTER TABLE public.%[1]s DROP CONSTRAINT %[1]s_max_output_bytes_check; ALTER TABLE public.%[1]s ADD CONSTRAINT %[1]s_max_output_bytes_check CHECK (max_output_bytes BETWEEN 1 AND 12582912);
+`, table)
+		}
+		if _, err = db.Pool.ExecContext(ctx, reverse.String()+`ALTER TABLE public.model_calls DROP CONSTRAINT model_calls_sequence_check;
+ ALTER TABLE public.model_calls ADD CONSTRAINT model_calls_sequence_check CHECK (sequence BETWEEN 1 AND 48);
+ ALTER TABLE public.execution_candidates DROP CONSTRAINT execution_candidates_generation_trace_check;
+ ALTER TABLE public.execution_candidates ADD CONSTRAINT execution_candidates_generation_trace_check CHECK (generation_trace ~ '^(0|[1-9][0-9]{0,3}):(-|0|[1-9][0-9]?):([rlsqebho][kf][0-4][0-4]){0,48}$');
+ DELETE FROM public.schema_migrations WHERE filename='0060_model_call_cap_64.sql'`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:59]
 	}
 	if count < 59 {
 		// Reverse 0059: the execution stop reason check without the named
@@ -742,13 +761,14 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (55), a source
-// missing only the missing-tests repair extension (54), a source missing
-// only the model call cap relaxation (52), a source missing only the flow
+// The configuration protocol admits the current catalog (60), a source
+// missing only the 64-call cap relaxation (59), the catalog of the
+// missing-tests repair extension (55), a source missing only that extension
+// (54), a source missing only the 48-call cap relaxation (52), a source missing only the flow
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60} {
 		db, name, connection, catalog := upgradeProtocolFixture(t, count)
 		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
 		if err != nil {

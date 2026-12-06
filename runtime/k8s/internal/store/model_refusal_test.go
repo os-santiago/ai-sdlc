@@ -30,7 +30,7 @@ func TestModelReservationRefusalsAreDeterministic(t *testing.T) {
 		"request-too-large": {oversized, time.Minute, 1, RefusalRequestTooLarge},
 		"window":            {valid, 30 * time.Second, 1, RefusalModelPolicy},
 		"shape":             {[]byte(`{"model":"fixture-model","messages":[]}`), time.Minute, 1, RefusalModelPolicy},
-		"sequence":          {valid, time.Minute, 49, RefusalModelPolicy},
+		"sequence":          {valid, time.Minute, modelmailbox.MaxRequests + 1, RefusalModelPolicy},
 		"empty":             {nil, time.Minute, 1, RefusalModelPolicy},
 	} {
 		t.Run(name, func(t *testing.T) {

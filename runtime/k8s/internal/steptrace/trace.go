@@ -27,9 +27,9 @@ import (
 )
 
 // MaxSteps bounds the steps a trace keeps: the launcher's step clamp (the
-// 48-call model cap). A generation can overshoot its step budget by one
+// 64-call model cap, modelmailbox.MaxRequests). A generation can overshoot its step budget by one
 // batch of tool calls; Total still counts every step.
-const MaxSteps = 48
+const MaxSteps = 64
 
 // MaxTotal bounds the step count a trace reports.
 const MaxTotal = 9999
@@ -251,8 +251,8 @@ func decodeSteps(raw string) ([]Step, bool) {
 }
 
 var (
-	tracePattern  = regexp.MustCompile(`^(0|[1-9][0-9]{0,3}):(([rlsqebho][kf][0-4][0-4]){0,48})$`)
-	recordPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,3}):(-|0|[1-9][0-9]?):(([rlsqebho][kf][0-4][0-4]){0,48})$`)
+	tracePattern  = regexp.MustCompile(`^(0|[1-9][0-9]{0,3}):(([rlsqebho][kf][0-4][0-4]){0,64})$`)
+	recordPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,3}):(-|0|[1-9][0-9]?):(([rlsqebho][kf][0-4][0-4]){0,64})$`)
 )
 
 // valid: a trace keeps every step up to MaxSteps, so it lists exactly
