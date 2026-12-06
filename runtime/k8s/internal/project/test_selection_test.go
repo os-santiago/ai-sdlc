@@ -97,6 +97,8 @@ func TestScriptExclusionsHoldForEveryRunAndOnlyLiterally(t *testing.T) {
 		`pytest --ignore=tests/it; v=$?; [ $v = 0 ] || exit $v`:                                      {"--ignore=tests/it"},
 		`pytest "tests/unit\" --ignore=tests/integration"`:                                           nil,
 		`pytest "tests/unit\" x" --ignore=tests/it`:                                                  nil,
+		"pytest --ignore=tests/integration\noutput=\"$(pytest tests/integration)\"":                  nil,
+		"pytest --ignore=tests/integration; x=`pytest tests/integration`":                            nil,
 		"pytest --ignore=it; sh -c 'pytest it'":                                                      nil,
 		"runner=pytest\npytest --ignore=tests/integration\npython3 -m \"$runner\" tests/integration": nil,
 		"mvn test '-Dtest=!*IT' -Dtest=FooIT":                                                        nil,

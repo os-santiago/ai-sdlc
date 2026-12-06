@@ -194,11 +194,19 @@ func invocationProgram(words []string) string {
 }
 
 // commandInvocations are the command's runs: the command itself, or, for a
-// shell's -c option, the script's commands (scriptCommands).
+// shell's -c option, the script's commands (scriptCommands), plus one
+// unknown run when the script has a command substitution.
 func commandInvocations(command []string) [][]string {
 	for i := 0; i+2 < len(command); i++ {
 		if shell := path.Base(command[i]); (shell == "sh" || shell == "bash") && command[i+1] == "-c" {
-			return scriptCommands(command[i+2])
+			commands := scriptCommands(command[i+2])
+			if strings.Contains(command[i+2], "$(") || strings.ContainsRune(command[i+2], '`') {
+				// A command substitution runs commands this reading does
+				// not split out: count it as an unknown run, which drops
+				// every exclusion.
+				commands = append(commands, []string{unresolvedWord})
+			}
+			return commands
 		}
 	}
 	return [][]string{command}

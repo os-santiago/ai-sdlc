@@ -378,7 +378,8 @@ the new tests failed). Now:
   runner (`mvn`, `mvnw`, `pytest`) or a program that runs nested code (a
   shell, `eval`, `source`, `xargs`); and one with an expanded word whose
   program is not a known non-runner utility (`[`, `exit`, `echo`, `sed` and
-  similar). So `pytest --ignore=it; env pytest it`, `... ; sh -c 'pytest it'`
+  similar); a command substitution (`$(...)` or backquotes) anywhere in the
+  script drops every exclusion. So `pytest --ignore=it; env pytest it`, `... ; sh -c 'pytest it'`
   and `... ; python3 -m "$runner" it` state none, while the quarkus UI
   script, whose two Maven runs both exclude `*IT`, keeps it. A backslash
   keeps the next character in the word, and an unquoted `#` that starts a
