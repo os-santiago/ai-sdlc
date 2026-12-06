@@ -21,6 +21,10 @@ ARTIFACT_COMPONENTS = set(COMPONENTS.values()) | {'migrator', 'model-mailbox', '
 SHA = re.compile('[a-f0-9]{40}')
 DIGEST = re.compile('sha256:[a-f0-9]{64}')
 MAX_RESPONSE = 1024 * 1024
+# Optional toolchain images (toolchain-image-<component>): verification.image
+# candidates that run no ai-sdlc code. Selected only with --include-toolchain
+# and pinned in toolchain-images.json, never in the installer image lock.
+TOOLCHAIN_COMPONENTS = {'playwright-java'}
 # Keyless signer identity: only this repository's containers workflow, running
 # on refs/heads/main for a push, signs runtime images (containers.yml `sign`).
 WORKFLOW_REF = 'refs/heads/main'
@@ -86,11 +90,12 @@ def validate_run(run, run_id, revision):
         raise ValueError('Expected a successful exact-revision main container publication')
 
 
-def select_artifacts(catalog, run_id, revision, include_build=False, include_release=False, include_browser=False, include_console=False, include_delivery=False):
+def select_artifacts(catalog, run_id, revision, include_build=False, include_release=False, include_browser=False, include_console=False, include_delivery=False, include_toolchain=False):
     # The optional flow console and delivery controller are their own
     # artifact classes (console-image-, delivery-image-), selected only on
-    # request and never part of the default image lock.
-    expected = ARTIFACT_COMPONENTS | ({'artifact-builder', 'build-controller'} if include_build else set()) | ({'deployer'} if include_release else set()) | ({'browser-verifier'} if include_browser else set()) | ({'flow-console'} if include_console else set()) | ({'delivery-controller'} if include_delivery else set())
+    # request and never part of the default image lock. So are the toolchain
+    # images (toolchain-image-).
+    expected = ARTIFACT_COMPONENTS | ({'artifact-builder', 'build-controller'} if include_build else set()) | ({'deployer'} if include_release else set()) | ({'browser-verifier'} if include_browser else set()) | ({'flow-console'} if include_console else set()) | ({'delivery-controller'} if include_delivery else set()) | (TOOLCHAIN_COMPONENTS if include_toolchain else set())
     if include_release and not include_build: raise ValueError('Release images require complete build publication')
     if include_browser and not include_release: raise ValueError('Browser images require complete release publication')
     if (not isinstance(catalog, dict) or type(catalog.get('total_count')) is not int
@@ -111,10 +116,12 @@ def select_artifacts(catalog, run_id, revision, include_build=False, include_rel
             prefix = 'console-image-'
         if include_delivery and isinstance(name, str) and name.startswith('delivery-image-'):
             prefix = 'delivery-image-'
+        if include_toolchain and isinstance(name, str) and name.startswith('toolchain-image-'):
+            prefix = 'toolchain-image-'
         if not isinstance(name, str) or not name.startswith(prefix):
             continue
         component = name[len(prefix):]
-        if (prefix == 'supply-chain-image-') != (component in ('artifact-builder', 'build-controller')) or (prefix=='release-image-') != (component=='deployer') or (prefix=='browser-image-') != (component=='browser-verifier') or (prefix=='console-image-') != (component=='flow-console') or (prefix=='delivery-image-') != (component=='delivery-controller'):
+        if (prefix == 'supply-chain-image-') != (component in ('artifact-builder', 'build-controller')) or (prefix=='release-image-') != (component=='deployer') or (prefix=='browser-image-') != (component=='browser-verifier') or (prefix=='console-image-') != (component=='flow-console') or (prefix=='delivery-image-') != (component=='delivery-controller') or (prefix=='toolchain-image-') != (component in TOOLCHAIN_COMPONENTS):
             raise ValueError('Unexpected component publication artifact class')
         origin = item.get('workflow_run', {})
         if not isinstance(origin, dict):
@@ -301,14 +308,14 @@ def signature_verifier(api, revision, allow_unsigned_legacy, refuse_ineligible=F
     return verify
 
 
-def resolve(api, run_id, revision, include_build=False, include_release=False, include_browser=False, *, verify, include_console=False, include_delivery=False):
+def resolve(api, run_id, revision, include_build=False, include_release=False, include_browser=False, *, verify, include_console=False, include_delivery=False, include_toolchain=False):
     """Resolve a publication. verify is required: a signature_verifier()
     callback, or False only where a caller documents why it cannot verify."""
     if verify is not False and not callable(verify):
         raise ValueError('resolve() requires a signature verifier or an explicit verify=False')
     run = decode(api.get('actions/runs/' + str(run_id)))
     validate_run(run, run_id, revision)
-    artifacts = select_artifacts(decode(api.get('actions/runs/' + str(run_id) + '/artifacts?per_page=100')), run_id, revision, include_build, include_release, include_browser, include_console, include_delivery)
+    artifacts = select_artifacts(decode(api.get('actions/runs/' + str(run_id) + '/artifacts?per_page=100')), run_id, revision, include_build, include_release, include_browser, include_console, include_delivery, include_toolchain)
     identities = {}
     for component, artifact in sorted(artifacts.items()):
         identities[component] = image_identity(api.get('actions/artifacts/' + str(artifact['id']) + '/zip'), artifact, component, revision)
@@ -341,6 +348,7 @@ def main(argv=None):
     parser.add_argument('--include-build', action='store_true', help='Also require exact-main publisher and build-controller identities')
     parser.add_argument('--include-console', action='store_true', help='Also require the exact-main flow console image and write console-images.json (the image lock is unchanged)')
     parser.add_argument('--include-delivery', action='store_true', help='Also require the exact-main delivery controller image and write delivery-images.json (the image lock is unchanged)')
+    parser.add_argument('--include-toolchain', action='store_true', help='Also require the exact-main toolchain images (playwright-java) and write toolchain-images.json (the image lock is unchanged)')
     parser.add_argument('--run', type=int, required=True, help='Successful containers workflow run on main')
     parser.add_argument('--revision', required=True, help='Exact reviewed source commit')
     parser.add_argument('--output', type=Path, required=True, help='New directory for image lock and evidence')
@@ -357,7 +365,8 @@ def main(argv=None):
         api = GitHub()
         verify = signature_verifier(api, args.revision, args.allow_unsigned_legacy, refuse_ineligible=True, cosign=verifier)
         lock, evidence = resolve(api, args.run, args.revision, args.include_build, args.include_release, args.include_browser,
-                                 verify=verify, include_console=args.include_console, include_delivery=args.include_delivery)
+                                 verify=verify, include_console=args.include_console, include_delivery=args.include_delivery,
+                                 include_toolchain=args.include_toolchain)
         args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
         (args.output / 'images.lock.json').write_text(json.dumps(lock, indent=2) + '\n')
         evidence_json = json.dumps(evidence, indent=2) + '\n'
@@ -374,6 +383,12 @@ def main(argv=None):
             delivery = {'version': 'ai-sdlc.delivery-images/v1', 'revision': args.revision,
                         'digest': evidence['images']['delivery-controller']['digest']}
             (args.output / 'delivery-images.json').write_text(json.dumps(delivery, indent=2) + '\n')
+        if args.include_toolchain:
+            # verification.image references, verified with every other image above.
+            toolchain = {'version': 'ai-sdlc.toolchain-images/v1', 'revision': args.revision,
+                         'images': {name: REGISTRY + '@' + evidence['images'][name]['digest']
+                                    for name in sorted(TOOLCHAIN_COMPONENTS)}}
+            (args.output / 'toolchain-images.json').write_text(json.dumps(toolchain, indent=2) + '\n')
         if args.include_browser:
             browser={'version':'ai-sdlc.browser-images/v1','revision':args.revision,
                      'image':REGISTRY+'@'+evidence['images']['browser-verifier']['digest']}

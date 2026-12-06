@@ -1,0 +1,136 @@
+# Java + Playwright Chromium toolchain for offline verification of UI tests
+# (verification.image). Not a component: it runs no ai-sdlc code. It holds
+# JDK 25, Maven and the Chromium build that the Playwright Java driver below
+# expects, so a repository's Playwright tests launch a browser with no network.
+# No Firefox or WebKit. The base is pinned by digest; Maven, the Playwright
+# driver and the browser archives by version and SHA-256; the Ubuntu packages
+# (browser libraries, fonts, curl) by an archive snapshot date. See "The
+# factory Playwright Java toolchain image" in
+# docs/operations/project-manifest-installation.md.
+#
+# Keep PLAYWRIGHT_VERSION equal to the com.microsoft.playwright version that
+# the verified repositories use (quarkus-playwright 2.3.10 -> 1.61.0):
+# Playwright looks up browsers by the revision that its driver pins.
+
+# Eclipse Temurin 25 JDK on Ubuntu 24.04 (noble), multi-arch index digest.
+ARG BASE=docker.io/library/eclipse-temurin@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f
+
+FROM ${BASE} AS driver
+# Build-only stage: nothing from it reaches the image except the verified
+# Maven tree and, through bind mounts, the driver and the verified browser
+# archives that install Chromium. Every file is checked against the SHA-256
+# below before it is used, and each is tried on two sources with retries
+# (CI runners are rate limited, HTTP 429); the checksum makes the source
+# irrelevant. When pinned, the Maven Central SHA-1 values and the Apache Maven
+# SHA-512 (0a1be79f...d694f70) matched, and the Chrome for Testing archives
+# from the Playwright CDN were byte-identical to Google's
+# chrome-for-testing-public bucket.
+ARG PLAYWRIGHT_VERSION=1.61.0
+ARG MAVEN_VERSION=3.9.12
+# Must equal the driver's browsers.json (checked below).
+ARG CHROMIUM_VERSION=149.0.7827.55
+ARG FFMPEG_REVISION=1011
+ARG DRIVER_SHA256=3b110c01734e64cf312684c6114b557efb2b81e6b7333c14e910887522c86d90
+ARG DRIVER_BUNDLE_SHA256=580bcdb873414c8f710b2ded90f3d0022c104b8a50296069b365ea45fbe27f99
+ARG MAVEN_SHA256=fa2c9948729296c23afd18fd01a90f62cdda09a46191b54a8bc3764c2eee812e
+ARG CHROME_SHA256=13113b963ac22fffdad898a677591028e4397c46c1daa9e61811258eed6e35b5
+ARG HEADLESS_SHELL_SHA256=410c9407d5de3fea80d9398666be06f2aa09154a3fa7b327dc254e336bb4c4b7
+ARG FFMPEG_SHA256=ebc74fc5b94830176a3c2914ae96bd8bc7f6a91f4f33890230f84a172ee61ccc
+# Ubuntu archive snapshot: every apt install resolves to the packages of
+# this date (GPG-verified by apt). Keep it no older than the base image and
+# bump it with the base digest to pick up security updates.
+ARG UBUNTU_SNAPSHOT=20261205T000000Z
+WORKDIR /build
+COPY components/playwright-java/mirror.js /opt/playwright-mirror.js
+RUN echo "APT::Snapshot \"$UBUNTU_SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot \
+    && apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && fetch() { \
+         out=$1 sum=$2; shift 2; mkdir -p "$(dirname "$out")"; \
+         for url in "$@"; do \
+           if curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 10 -o "$out" "$url" \
+              && echo "$sum  $out" | sha256sum -c -; then return 0; fi; \
+           rm -f "$out"; \
+         done; \
+         echo "download failed or checksum mismatch: $out" >&2; return 1; \
+       } \
+    && central=https://repo1.maven.org/maven2 gcs=https://maven-central.storage-download.googleapis.com/maven2 \
+    && pw=com/microsoft/playwright \
+    && fetch driver.jar "$DRIVER_SHA256" "$central/$pw/driver/$PLAYWRIGHT_VERSION/driver-$PLAYWRIGHT_VERSION.jar" "$gcs/$pw/driver/$PLAYWRIGHT_VERSION/driver-$PLAYWRIGHT_VERSION.jar" \
+    && fetch driver-bundle.jar "$DRIVER_BUNDLE_SHA256" "$central/$pw/driver-bundle/$PLAYWRIGHT_VERSION/driver-bundle-$PLAYWRIGHT_VERSION.jar" "$gcs/$pw/driver-bundle/$PLAYWRIGHT_VERSION/driver-bundle-$PLAYWRIGHT_VERSION.jar" \
+    && mvn=org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz \
+    && fetch maven.tar.gz "$MAVEN_SHA256" "$central/$mvn" "$gcs/$mvn" \
+    && cft=builds/cft/$CHROMIUM_VERSION/linux64 \
+    && fetch "/opt/playwright-mirror/$cft/chrome-linux64.zip" "$CHROME_SHA256" \
+         "https://cdn.playwright.dev/$cft/chrome-linux64.zip" \
+         "https://storage.googleapis.com/chrome-for-testing-public/$CHROMIUM_VERSION/linux64/chrome-linux64.zip" \
+    && fetch "/opt/playwright-mirror/$cft/chrome-headless-shell-linux64.zip" "$HEADLESS_SHELL_SHA256" \
+         "https://cdn.playwright.dev/$cft/chrome-headless-shell-linux64.zip" \
+         "https://storage.googleapis.com/chrome-for-testing-public/$CHROMIUM_VERSION/linux64/chrome-headless-shell-linux64.zip" \
+    && ffmpeg=builds/ffmpeg/$FFMPEG_REVISION/ffmpeg-linux.zip \
+    && fetch "/opt/playwright-mirror/$ffmpeg" "$FFMPEG_SHA256" \
+         "https://cdn.playwright.dev/dbazure/download/playwright/$ffmpeg" \
+         "https://playwright.download.prss.microsoft.com/dbazure/download/playwright/$ffmpeg" \
+    && jar xf driver.jar driver/package \
+    && jar xf driver-bundle.jar driver/linux/node driver/linux/LICENSE \
+    && mv driver/package /opt/playwright-driver \
+    && mv driver/linux/node driver/linux/LICENSE /opt/playwright-driver/ \
+    && chmod 0755 /opt/playwright-driver/node \
+    && /opt/playwright-driver/node -e ' \
+         const b = Object.fromEntries(require("/opt/playwright-driver/browsers.json").browsers.map((x) => [x.name, x])); \
+         const [chromium, ffmpeg] = process.argv.slice(1); \
+         if (b.chromium.browserVersion !== chromium || b["chromium-headless-shell"].browserVersion !== chromium || b.ffmpeg.revision !== ffmpeg) { \
+           console.error("browsers.json does not match CHROMIUM_VERSION/FFMPEG_REVISION"); process.exit(1); }' \
+         "$CHROMIUM_VERSION" "$FFMPEG_REVISION" \
+    && mkdir /opt/maven \
+    && tar -xzf maven.tar.gz -C /opt/maven --strip-components=1 --no-same-owner \
+    && rm -rf /build/*
+
+FROM ${BASE} AS toolchain
+ARG PLAYWRIGHT_VERSION=1.61.0
+ARG MAVEN_VERSION=3.9.12
+ARG UBUNTU_SNAPSHOT=20261205T000000Z
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    MAVEN_HOME=/opt/maven \
+    HOME=/tmp \
+    LANG=C.UTF-8
+COPY --from=driver /opt/maven /opt/maven
+# Chromium and Chrome Headless Shell (the default for headless launches) plus
+# FFmpeg for video recording, with their system libraries and fonts from the
+# Ubuntu snapshot. The installer downloads only from the local mirror of the
+# verified archives (PLAYWRIGHT_DOWNLOAD_HOST); Playwright itself checks
+# sizes only. The driver is used only to install them and is then removed:
+# a repository's tests bring their own driver jar (from the dependency cache)
+# and the browser revisions match because the versions do.
+RUN --mount=type=bind,from=driver,source=/opt,target=/mnt/driver \
+    echo "APT::Snapshot \"$UBUNTU_SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot \
+    && { /mnt/driver/playwright-driver/node /mnt/driver/playwright-mirror.js /mnt/driver/playwright-mirror 8099 & } \
+    && mirror=$! \
+    && sleep 1 \
+    && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD= PLAYWRIGHT_DOWNLOAD_HOST=http://127.0.0.1:8099 \
+       /mnt/driver/playwright-driver/node /mnt/driver/playwright-driver/cli.js install --with-deps chromium \
+    && kill "$mirror" \
+    && rm -f /etc/apt/apt.conf.d/50snapshot \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log /tmp/* /root/.cache \
+    && [ -z "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 \( -name 'firefox*' -o -name 'webkit*' \))" ] \
+    && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \
+    && ln -s /opt/maven/bin/mvn /usr/local/bin/mvn \
+    && printf 'playwright=%s\nmaven=%s\nubuntu-snapshot=%s\n' "$PLAYWRIGHT_VERSION" "$MAVEN_VERSION" "$UBUNTU_SNAPSHOT" > "$PLAYWRIGHT_BROWSERS_PATH"/.toolchain-info \
+    && { getent passwd 1000 >/dev/null || useradd --uid 1000 --user-group --home-dir /tmp --no-create-home --shell /usr/sbin/nologin verifier; }
+# The verifier pod runs as uid 1000 with a read-only root and /tmp as scratch.
+USER 1000:1000
+WORKDIR /tmp
+LABEL org.opencontainers.image.description="JDK 25, Maven and Playwright Chromium for offline UI-test verification" \
+      io.ai-sdlc.playwright.version="${PLAYWRIGHT_VERSION}" \
+      io.ai-sdlc.maven.version="${MAVEN_VERSION}" \
+      io.ai-sdlc.ubuntu.snapshot="${UBUNTU_SNAPSHOT}"
+
+# CI-only smoke target (containers.yml): adds the driver back to launch
+# Chromium through Playwright itself. Never published.
+FROM toolchain AS smoke
+COPY --from=driver /opt/playwright-driver /opt/playwright-driver
+COPY components/playwright-java/smoke.js /opt/smoke/smoke.js
+ENTRYPOINT ["/opt/playwright-driver/node", "/opt/smoke/smoke.js"]
+
+# The published image is the toolchain stage (the last stage builds by default).
+FROM toolchain
