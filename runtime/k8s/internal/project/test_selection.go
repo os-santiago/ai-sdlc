@@ -2,6 +2,7 @@ package project
 
 import (
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -93,28 +94,45 @@ func everyRunExcludes(invocations [][]string, program, kind, word string) bool {
 
 // runsSameTests reports whether an invocation may run the tests of an
 // exclusion of kind carried by a run of program: its own program is that
-// program, or any of its words names program or a runner of kind. Naming
-// counts anywhere in the words, so a wrapper (env, timeout, python -m) still
-// counts; a false match only drops an exclusion, never states one.
+// program or unknown (an expansion such as "$runner"), any of its words names
+// program or a runner of kind (so env pytest and python3 -m pytest count), or
+// it is a wrapper (env, exec, xargs, eval, a shell...) with any word the
+// shell would expand. A false match only drops an exclusion, never states
+// one.
 func runsSameTests(words []string, program, kind string) bool {
-	if invocationProgram(words) == program {
+	own := invocationProgram(words)
+	if own == program || own == unresolvedWord {
 		return true
 	}
+	wrapper := slices.Contains(runWrappers, own)
 	for _, w := range words {
 		base := path.Base(w)
-		if base == program || slices.Contains(testRunners[kind], base) {
+		if base == program || slices.Contains(testRunners[kind], base) || (wrapper && strings.HasSuffix(w, unresolvedWord)) {
 			return true
 		}
 	}
 	return false
 }
 
-// invocationProgram is the base name of an invocation's first word that is
-// not a NAME=value assignment.
+// runWrappers run another program named by their arguments.
+var runWrappers = []string{"env", "exec", "command", "builtin", "time", "timeout", "nice", "nohup", "stdbuf", "xargs", "sudo", "eval", "source", ".", "sh", "bash", "dash", "zsh", "ksh"}
+
+// shellKeywords may precede a command's program.
+var shellKeywords = []string{"do", "then", "else", "elif", "{", "!", "if", "while", "until"}
+
+// invocationProgram is an invocation's first word that is not a NAME=value
+// assignment or a shell keyword: its base name, or unresolvedWord when the
+// shell would expand it.
 func invocationProgram(words []string) string {
 	for _, w := range words {
-		if name, _, ok := strings.Cut(w, "="); ok && name != "" && !strings.HasPrefix(name, "-") {
+		if name, _, ok := strings.Cut(w, "="); ok && name != "" && !strings.HasPrefix(name, "-") && name != unresolvedWord {
 			continue
+		}
+		if slices.Contains(shellKeywords, w) {
+			continue
+		}
+		if w == unresolvedWord {
+			return w
 		}
 		return path.Base(w)
 	}
@@ -136,6 +154,9 @@ func commandInvocations(command []string) [][]string {
 // or unescape: it fails safeSelection, so it is never stated as literal.
 const unresolvedWord = "\\unresolved"
 
+// shellName is a shell variable name.
+var shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // scriptCommands splits a script into commands of words: newlines and ;&|()
 // separate commands, whitespace separates words, single and double quotes
 // are removed, an unquoted backslash keeps the next character in the word,
@@ -153,7 +174,13 @@ func scriptCommands(script string) [][]string {
 	flushWord := func() {
 		if started {
 			if unresolved {
-				words = append(words, unresolvedWord)
+				// An assignment keeps its name, so it is still skipped as
+				// one (v=$? is no program).
+				if name, _, ok := strings.Cut(word.String(), "="); ok && shellName.MatchString(name) {
+					words = append(words, name+"="+unresolvedWord)
+				} else {
+					words = append(words, unresolvedWord)
+				}
 			} else {
 				words = append(words, word.String())
 			}
@@ -179,6 +206,10 @@ func scriptCommands(script string) [][]string {
 				comment = false
 				flushCommand()
 			}
+		case quote == '"' && r == '\\':
+			// Inside double quotes a backslash escapes the next character
+			// (a quote, for example), which stays in the word.
+			escaped, unresolved = true, true
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote != 0:

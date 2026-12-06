@@ -92,6 +92,11 @@ func TestScriptExclusionsHoldForEveryRunAndOnlyLiterally(t *testing.T) {
 		"mvn '-Dtest=!*IT' test; ./mvnw verify":                                          nil,
 		`pytest tests/unit\ --ignore=tests/integration`:                                  nil,
 		`pytest tests/unit\ x --ignore=tests/it`:                                         {"--ignore=tests/it"},
+		`runner=pytest; pytest --ignore=tests/integration; "$runner" tests/integration`:  nil,
+		`pytest --ignore=tests/integration; env "$RUNNER" tests/integration`:             nil,
+		`pytest --ignore=tests/it; v=$?; [ $v = 0 ] || exit $v`:                          {"--ignore=tests/it"},
+		`pytest "tests/unit\" --ignore=tests/integration"`:                               nil,
+		`pytest "tests/unit\" x" --ignore=tests/it`:                                      {"--ignore=tests/it"},
 	} {
 		var got []string
 		for _, e := range TestExclusions([]string{"sh", "-c", script}) {

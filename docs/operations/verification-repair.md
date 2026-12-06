@@ -370,10 +370,11 @@ the new tests failed). Now:
   patterns outside a conservative charset (no spaces, quotes, angle brackets
   or backslashes) are ignored. In a script, an exclusion holds only when
   every command that may run the same tests carries the same argument: a
-  command whose program is the same, or with any word that names it or the
-  kind's runner (`mvn`, `mvnw`, `pytest`), so `pytest --ignore=it; env pytest
-  it` states none. An unquoted backslash keeps the next character (an escaped
-  space) in the word, an unquoted `#` that starts a word starts a comment,
+  command whose program is the same or an expansion (`"$runner"`), with any
+  word that names it or the kind's runner (`mvn`, `mvnw`, `pytest`), or a
+  wrapper (`env`, `exec`, `xargs`, `eval`, a shell) with an expanded word, so
+  `pytest --ignore=it; env pytest it` states none. A backslash keeps the next
+  character (an escaped space, or a quote inside double quotes) in the word, an unquoted `#` that starts a word starts a comment,
   and a word with an expansion or escape (`$`, backquote or backslash outside
   single quotes) is never stated. Any other
   command yields none, and its assignments and prompts are unchanged;
