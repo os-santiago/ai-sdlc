@@ -3,6 +3,7 @@ package project
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -29,14 +30,18 @@ func TestTestExclusionsFromTheExampleManifests(t *testing.T) {
 }
 
 func TestTestExclusionsRecognizeOnlyExclusionSyntax(t *testing.T) {
-	got := TestExclusions([]string{"pytest", "-q", "--ignore=tests/integration/", "--ignore-glob=*_e2e.py", "--ignore=tests/integration/", "-Dtest=FooTest", "-Dtest=Foo,!Bar#slow", "-DskipITs=true", "--ignore=<x>"})
+	got := TestExclusions([]string{"pytest", "-q", "--ignore=tests/integration/", "--ignore-glob=*_e2e.py", "--ignore=tests/integration/", "-Dtest=Foo,!Bar#slow", "--ignore=<x>"})
 	want := []TestExclusion{
 		{Argument: "--ignore=tests/integration/", Kind: TestPathExclusion, Patterns: []string{"tests/integration"}},
 		{Argument: "--ignore-glob=*_e2e.py", Kind: TestPathExclusion, Patterns: []string{"*_e2e.py"}},
-		{Argument: "-Dtest=Foo,!Bar#slow", Kind: TestClassExclusion, Patterns: []string{"Bar#slow"}},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("%+v", got)
+		t.Fatalf("pytest (a -Dtest given to pytest states nothing): %+v", got)
+	}
+	got = TestExclusions([]string{"mvn", "test", "-Dtest=FooTest", "-Dtest=Foo,!Bar#slow", "-DskipITs=true", "--ignore=tests/it"})
+	want = []TestExclusion{{Argument: "-Dtest=Foo,!Bar#slow", Kind: TestClassExclusion, Patterns: []string{"Bar#slow"}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("maven (an --ignore given to Maven states nothing): %+v", got)
 	}
 	for _, command := range [][]string{{"go", "test", "./..."}, {"mvn", "test"}, {"sh", "-c", "go test ./..."}, {"echo", "-c", "mvn '-Dtest=!*IT'"}} {
 		if got := TestExclusions(command); got != nil {
@@ -58,15 +63,15 @@ func TestExcludedTestFiles(t *testing.T) {
 		"rest-villains/src/main/java/ITConfig.java",
 		"rest-villains/src/test/resources/VillainIT.sql",
 	}
-	if got := ExcludedTestFiles(maven, "", files); !reflect.DeepEqual(got, []string{files[0], files[2]}) {
+	if got := ExcludedTestFiles(Verification{Command: maven}, files); !reflect.DeepEqual(got, []string{files[0], files[2]}) {
 		t.Fatalf("maven: %q", got)
 	}
 	pytest := []string{"pytest", "--ignore=tests/integration", "--ignore-glob=*_e2e.py"}
 	files = []string{"app/tests/integration/test_db.py", "app/tests/integration_more/test_x.py", "app/tests/unit/test_login_e2e.py", "app/tests/unit/test_login.py", "tests/integration/test_db.py"}
-	if got := ExcludedTestFiles(pytest, "app", files); !reflect.DeepEqual(got, []string{files[0], files[2]}) {
+	if got := ExcludedTestFiles(Verification{Command: pytest, WorkingDir: "app"}, files); !reflect.DeepEqual(got, []string{files[0], files[2]}) {
 		t.Fatalf("pytest: %q", got)
 	}
-	if got := ExcludedTestFiles([]string{"go", "test", "./..."}, "", files); got != nil {
+	if got := ExcludedTestFiles(Verification{Command: []string{"go", "test", "./..."}}, files); got != nil {
 		t.Fatalf("no exclusions: %q", got)
 	}
 }
@@ -130,5 +135,115 @@ func TestQualifiedClassExclusionMatchesThePackagePath(t *testing.T) {
 		if e.ExcludesFile(file, "") != want {
 			t.Errorf("%s: want %t", file, want)
 		}
+	}
+}
+
+// Failsafe reads it.test, not test: a Maven run that reaches the
+// integration-test phase or a failsafe goal runs the *IT classes whatever
+// -Dtest says, unless it skips integration tests (audit of #1025).
+func TestClassExclusionsStopAtFailsafe(t *testing.T) {
+	for command, want := range map[string]bool{
+		"mvn test -Dtest=!*IT":                      true,
+		"mvn verify -Dtest=!*IT":                    false,
+		"mvn install -Dtest=!*IT":                   false,
+		"mvn integration-test -Dtest=!*IT":          false,
+		"mvn deploy -Dtest=!*IT":                    false,
+		"mvn failsafe:integration-test -Dtest=!*IT": false,
+		"mvn verify -Dtest=!*IT -DskipITs":          true,
+		"mvn verify -Dtest=!*IT -DskipITs=true":     true,
+		"mvn verify -Dtest=!*IT -DskipTests":        true,
+		"mvn verify -Dtest=!*IT -DskipITs=false":    false,
+	} {
+		if got := len(TestExclusions(strings.Fields(command))) == 1; got != want {
+			t.Errorf("%q: stated %t", command, got)
+		}
+	}
+}
+
+// Fail closed: in a script, every command except an explicit non-runner may
+// run the excluded tests, so an exclusion it does not carry is dropped; a
+// selection given to a program that is not the kind's runner states nothing.
+func TestOtherScriptCommandsFailClosed(t *testing.T) {
+	for _, script := range []string{
+		"pytest --ignore=tests/it; python -m unittest discover",
+		"pytest --ignore=tests/it; tox",
+		"pytest --ignore=tests/it; python3 -c 'import pytest; pytest.main()'",
+		"pytest --ignore=tests/it; make test",
+		"mvn test '-Dtest=!*IT'; ./gradlew test",
+		"mvn test '-Dtest=!*IT'; ./build.sh",
+		"mvn test '-Dtest=!*IT'; java -jar runner.jar",
+		"alias t=pytest; pytest --ignore=tests/it; t tests/it",
+		"pytest --ignore=tests/it; timeout 60 something",
+	} {
+		if got := TestExclusions([]string{"sh", "-c", script}); got != nil {
+			t.Errorf("%q: %+v", script, got)
+		}
+	}
+	for _, command := range [][]string{{"make", "test", "-Dtest=!*IT"}, {"env", "mvn", "test", "-Dtest=!*IT"}, {"tox", "--ignore=tests/it"}} {
+		if got := TestExclusions(command); got != nil {
+			t.Errorf("%q: %+v", command, got)
+		}
+	}
+	for _, script := range []string{
+		"cd svc; echo start; pytest --ignore=tests/it; v=$?; [ $v = 0 ] || exit $v",
+		"python3 -m pytest --ignore=tests/it",
+	} {
+		if got := TestExclusions([]string{"sh", "-c", script}); len(got) != 1 {
+			t.Errorf("%q: %+v", script, got)
+		}
+	}
+}
+
+// Runner option variables can override a selection, so any assignment or
+// export of them drops every exclusion, in the command and in the manifest
+// env; a positional pytest path that leaves the invocation directory drops
+// it too.
+func TestRunnerOptionsAndOutsidePathsDropExclusions(t *testing.T) {
+	for _, command := range [][]string{
+		{"env", "PYTEST_ADDOPTS=tests/it", "pytest", "--ignore=tests/it"},
+		{"sh", "-c", "PYTEST_ADDOPTS=tests/it pytest --ignore=tests/it"},
+		{"sh", "-c", "export MAVEN_ARGS=-Dtest=FooIT; mvn test '-Dtest=!*IT'"},
+		{"sh", "-c", "MAVEN_OPTS=x; export MAVEN_OPTS; mvn test '-Dtest=!*IT'"},
+		{"pytest", "--ignore=tests/it", "/repo/tests/it/test_db.py"},
+		{"pytest", "--ignore=tests/it", "../svc/tests/it"},
+		{"pytest", "--ignore=tests/it", "tests/../tests/it/test_db.py"},
+	} {
+		if got := TestExclusions(command); got != nil {
+			t.Errorf("%q: %+v", command, got)
+		}
+	}
+	v := Verification{Command: []string{"mvn", "test", "-Dtest=!*IT"}}
+	if len(VerificationTestExclusions(v)) != 1 {
+		t.Fatal("plain verification lost its exclusion")
+	}
+	v.Env = map[string]string{"MAVEN_ARGS": "-Dtest=FooIT"}
+	if VerificationTestExclusions(v) != nil || ExcludedTestFiles(v, []string{"src/test/java/FooIT.java"}) != nil {
+		t.Fatal("manifest env MAVEN_ARGS kept the exclusion")
+	}
+}
+
+// An --ignore-glob matches with pytest's fnmatch semantics anchored at the
+// invocation directory (no base-name fallback), and a script that changes
+// directory names no changed file.
+func TestIgnoreGlobAnchorsAtTheInvocationDirectory(t *testing.T) {
+	e := TestExclusion{Argument: "--ignore-glob=tests/e2e_*.py", Kind: TestPathExclusion, Patterns: []string{"tests/e2e_*.py"}}
+	for file, want := range map[string]bool{
+		"tests/e2e_login.py":       true,
+		"tests/sub/e2e_login.py":   false,
+		"other/tests/e2e_login.py": false,
+		"svc/tests/e2e_login.py":   false,
+		"tests/e2e_dir/test_x.py":  true,
+	} {
+		if e.ExcludesFile(file, "") != want {
+			t.Errorf("%s: want %t", file, want)
+		}
+	}
+	star := TestExclusion{Argument: "--ignore-glob=*_e2e.py", Kind: TestPathExclusion, Patterns: []string{"*_e2e.py"}}
+	if !star.ExcludesFile("svc/tests/unit/test_login_e2e.py", "svc") || star.ExcludesFile("svc/tests/test_login.py", "svc") {
+		t.Fatal("a leading * crosses directories as in fnmatch")
+	}
+	cd := Verification{Command: []string{"sh", "-c", "cd svc && pytest --ignore=tests/it"}}
+	if len(VerificationTestExclusions(cd)) != 1 || ExcludedTestFiles(cd, []string{"svc/tests/it/test_db.py", "tests/it/test_db.py"}) != nil {
+		t.Fatal("a script that changes directory named files")
 	}
 }

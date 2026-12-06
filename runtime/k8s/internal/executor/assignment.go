@@ -135,20 +135,21 @@ type Assignment struct {
 }
 
 // testExclusions are the assignment's TestExclusions with their patterns, or
-// nil when any argument is not exactly one exclusion that project.TestExclusions
-// derives (ParseAssignment refuses such an assignment).
+// nil when any argument is not one exclusion that project.ParseTestExclusion
+// parses, or repeats one (ParseAssignment refuses such an assignment).
 func testExclusions(args []string) []project.TestExclusion {
 	if len(args) == 0 || len(args) > project.MaxTestExclusions {
 		return nil
 	}
-	exclusions := project.TestExclusions(args)
-	if len(exclusions) != len(args) {
-		return nil
-	}
-	for i, e := range exclusions {
-		if e.Argument != args[i] {
+	exclusions := make([]project.TestExclusion, 0, len(args))
+	seen := map[string]bool{}
+	for _, arg := range args {
+		e, ok := project.ParseTestExclusion(arg)
+		if !ok || seen[arg] {
 			return nil
 		}
+		seen[arg] = true
+		exclusions = append(exclusions, e)
 	}
 	return exclusions
 }

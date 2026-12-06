@@ -58,6 +58,7 @@ executes them:
 		"Put every new test that covers an acceptance criterion in a test class or file that verification executes, never in an excluded one.",
 		"Do not add tests to an excluded test class or file, and do not change one in a way that changes the data or state its other tests rely on (rows it inserts, counts it asserts, its test order)",
 		"the project's own CI, which may run those tests, fails on it.",
+		"The only exception is an issue that explicitly asks for a change to an excluded test: then make that change, keep the other tests' data and order intact, and say in your answer that verification did not run it.",
 	} {
 		if !strings.Contains(flatText(TestSelectionGeneratorRule), phrase) {
 			t.Fatalf("generator rule lacks %q", phrase)
@@ -65,6 +66,7 @@ executes them:
 	}
 	for _, phrase := range []string{
 		"A criterion covered only by tests in an excluded test class or file is not covered: request changes.",
+		"The only exception is a criterion that the issue explicitly assigns to an excluded test: it may be covered there, and your answer says that this coverage is unverified.",
 		"A change to an excluded test class or file is unverified: request changes when it could break the project's own CI",
 		"a test added to an ordered or shared-state integration test class whose other tests count or reuse the rows it creates",
 		"The task data lists the changed files this selection excludes",

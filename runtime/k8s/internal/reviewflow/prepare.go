@@ -297,11 +297,9 @@ func (a currentAuthority) AuthorizeReview(ctx context.Context, run store.ReviewR
 	return claim.Until, nil
 }
 
-// verificationSummary tells the reviewer what the repository's own tests
-// showed (v2 proofs only). A weak decision needs the reviewer's judgement.
 // testSelection returns the review's test selection context (issue #1001):
-// the arguments of the bound manifest's verification command that keep tests
-// out of verification's run (execution.TestExclusionsOf) and the changed
+// the arguments of the bound manifest's verification that keep tests out of
+// verification's run (execution.TestExclusionsOf) and the changed
 // files whose tests they exclude, in changed order. Both come from the
 // manifest the command's policy binds and the verified delta's paths, never
 // from the candidate's content; a repository without a manifest or with a
@@ -319,7 +317,7 @@ func testSelection(load verificationflow.PolicyLoader, c verification.Command, c
 	if m.Verification == nil {
 		return nil, nil, nil
 	}
-	return execution.TestExclusionsOf(m), project.ExcludedTestFiles(m.Verification.Command, m.Verification.WorkingDir, changed), nil
+	return execution.TestExclusionsOf(m), project.ExcludedTestFiles(*m.Verification, changed), nil
 }
 
 // excludedFilesNote is the review data's list of changed files whose tests
@@ -339,6 +337,8 @@ func excludedFilesNote(body string, excluded []string) string {
 	return note
 }
 
+// verificationSummary tells the reviewer what the repository's own tests
+// showed (v2 proofs only). A weak decision needs the reviewer's judgement.
 func verificationSummary(b verificationflow.BehaviorProof) string {
 	if b.Version != verificationflow.BehaviorProofV2 {
 		return ""

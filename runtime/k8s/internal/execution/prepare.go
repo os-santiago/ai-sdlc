@@ -345,7 +345,7 @@ func TestExclusionsOf(m project.Manifest) []string {
 		return nil
 	}
 	var args []string
-	for _, e := range project.TestExclusions(m.Verification.Command) {
+	for _, e := range project.VerificationTestExclusions(*m.Verification) {
 		args = append(args, e.Argument)
 	}
 	return args

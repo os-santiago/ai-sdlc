@@ -28,8 +28,9 @@ type TestExclusion struct {
 
 // Kinds of TestExclusion.
 const (
-	// TestClassExclusion patterns name test classes (a Maven Surefire or
-	// Failsafe -Dtest=!PATTERN entry), or single test methods as
+	// TestClassExclusion patterns name test classes (a Maven Surefire
+	// -Dtest=!PATTERN entry; Failsafe reads it.test, so a run that reaches
+	// the integration-test phase states none), or single test methods as
 	// Class#method.
 	TestClassExclusion = "class"
 	// TestPathExclusion patterns name test files or directories relative to
@@ -58,6 +59,9 @@ const (
 // prompt and review unchanged.
 func TestExclusions(command []string) []TestExclusion {
 	invocations := commandInvocations(command)
+	if setsRunnerOptions(invocations) {
+		return nil
+	}
 	var out []TestExclusion
 	seen := map[string]bool{}
 	for _, words := range invocations {
@@ -74,6 +78,78 @@ func TestExclusions(command []string) []TestExclusion {
 	return out
 }
 
+// runnerOptionVariables are environment variables that add options to a
+// runner's command line (pytest's PYTEST_ADDOPTS, Maven's MAVEN_ARGS and
+// MAVEN_OPTS), so they can override or extend a selection.
+var runnerOptionVariables = []string{"PYTEST_ADDOPTS", "MAVEN_ARGS", "MAVEN_OPTS"}
+
+// setsRunnerOptions reports whether any word of the command or its script
+// assigns or exports a runnerOptionVariables name (NAME=value inline, through
+// env or export, or a bare export NAME).
+func setsRunnerOptions(invocations [][]string) bool {
+	for _, words := range invocations {
+		for _, w := range words {
+			name, _, _ := strings.Cut(w, "=")
+			if slices.Contains(runnerOptionVariables, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// VerificationTestExclusions are the test exclusions of a manifest's
+// verification (TestExclusions of its command), or none when its env sets a
+// runnerOptionVariables name, which could override the selection.
+func VerificationTestExclusions(v Verification) []TestExclusion {
+	for name := range v.Env {
+		if slices.Contains(runnerOptionVariables, name) {
+			return nil
+		}
+	}
+	return TestExclusions(v.Command)
+}
+
+// integrationPhases are Maven lifecycle phases at or past integration-test,
+// where Failsafe runs the *IT classes with its own it.test selection.
+var integrationPhases = []string{"pre-integration-test", "integration-test", "post-integration-test", "verify", "install", "deploy"}
+
+// reachesFailsafe reports whether a Maven run may run Failsafe: it names a
+// phase at or past integration-test or a failsafe goal, and does not skip
+// integration tests (-DskipITs, -DskipITs=true, -DskipTests,
+// -DskipTests=true).
+func reachesFailsafe(words []string) bool {
+	reaches := false
+	for _, w := range words {
+		switch {
+		case w == "-DskipITs" || w == "-DskipITs=true" || w == "-DskipTests" || w == "-DskipTests=true":
+			return false
+		case slices.Contains(integrationPhases, w) || strings.Contains(w, "failsafe"):
+			reaches = true
+		}
+	}
+	return reaches
+}
+
+// runsKind reports whether a run's program is a runner of kind: Maven for a
+// class exclusion, pytest (or python -m pytest) for a path exclusion. A
+// selection argument passed to any other program (make, a wrapper, a
+// script) states nothing.
+func runsKind(words []string, kind string) bool {
+	program := invocationProgram(words)
+	if slices.Contains(testRunners[kind], program) {
+		return true
+	}
+	if kind != TestPathExclusion || !pythonProgram.MatchString(program) {
+		return false
+	}
+	i := slices.Index(words, "-m")
+	return i >= 0 && i+1 < len(words) && words[i+1] == "pytest"
+}
+
+// pythonProgram is a Python interpreter's base name.
+var pythonProgram = regexp.MustCompile(`^python(3(\.[0-9]+)?)?$`)
+
 // effectiveIn reports whether the exclusion e, carried by the argument word,
 // holds in the run words: the run carries word and has no word the shell
 // would expand (which could replace or extend the selection); for a class
@@ -82,10 +158,13 @@ func TestExclusions(command []string) []TestExclusion {
 // no positional argument names a file or directory the exclusion covers
 // (pytest runs an explicitly named path).
 func effectiveIn(words []string, e TestExclusion, word string) bool {
-	if !slices.Contains(words, word) || slices.ContainsFunc(words, func(w string) bool { return strings.HasSuffix(w, unresolvedWord) }) {
+	if !slices.Contains(words, word) || !runsKind(words, e.Kind) || slices.ContainsFunc(words, func(w string) bool { return strings.HasSuffix(w, unresolvedWord) }) {
 		return false
 	}
 	if e.Kind == TestClassExclusion {
+		if reachesFailsafe(words) {
+			return false
+		}
 		last := ""
 		for _, w := range words {
 			if w == "-D" || strings.HasPrefix(w, "--define") {
@@ -97,27 +176,61 @@ func effectiveIn(words []string, e TestExclusion, word string) bool {
 		}
 		return last == word
 	}
-	ignore := strings.HasPrefix(word, "--ignore=")
 	for _, w := range words[1:] {
 		if strings.HasPrefix(w, "-") {
 			continue
 		}
-		w = strings.TrimSuffix(strings.TrimPrefix(w, "./"), "/")
-		for _, p := range e.Patterns {
-			if ignore && (w == p || strings.HasPrefix(w, p+"/")) {
-				return false
-			}
-			if !ignore {
-				if ok, _ := path.Match(p, w); ok {
-					return false
-				}
-				if ok, _ := path.Match(p, path.Base(w)); ok {
-					return false
-				}
-			}
+		// A positional path outside the invocation directory (absolute,
+		// or leaving it with ..) cannot be compared: drop the exclusion.
+		w = path.Clean(w)
+		if path.IsAbs(w) || w == ".." || strings.HasPrefix(w, "../") {
+			return false
+		}
+		if e.coversPath(w) {
+			return false
 		}
 	}
 	return true
+}
+
+// coversPath reports whether a path exclusion covers rel, a clean path
+// relative to the invocation directory: an --ignore path covers itself and
+// everything under it; an --ignore-glob covers what it matches with pytest's
+// fnmatch semantics, anchored at the invocation directory (pytest makes the
+// glob absolute against it), where * and ? also match "/".
+func (e TestExclusion) coversPath(rel string) bool {
+	for _, p := range e.Patterns {
+		if strings.HasPrefix(e.Argument, "--ignore=") {
+			p = path.Clean(p)
+			if rel == p || strings.HasPrefix(rel, p+"/") {
+				return true
+			}
+		} else if fnmatch(path.Clean(p), rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// fnmatch is Python's fnmatch.fnmatch on a POSIX path for the charset
+// safeSelection admits: * matches any run of characters, "/" included, and
+// ? any one character; every other character is literal.
+func fnmatch(pattern, name string) bool {
+	var re strings.Builder
+	re.WriteString("^")
+	for _, r := range pattern {
+		switch r {
+		case '*':
+			re.WriteString(".*")
+		case '?':
+			re.WriteString(".")
+		default:
+			re.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	re.WriteString("$")
+	matched, err := regexp.MatchString(re.String(), name)
+	return err == nil && matched
 }
 
 // testRunners are the program base names that run the tests an exclusion of
@@ -132,7 +245,7 @@ var testRunners = map[string][]string{
 // (runsSameTests).
 func everyRunExcludes(invocations [][]string, program string, e TestExclusion, word string) bool {
 	for _, words := range invocations {
-		if runsSameTests(words, program, e.Kind) && !effectiveIn(words, e, word) {
+		if runsSameTests(words, program) && !effectiveIn(words, e, word) {
 			return false
 		}
 	}
@@ -140,36 +253,23 @@ func everyRunExcludes(invocations [][]string, program string, e TestExclusion, w
 }
 
 // runsSameTests reports whether an invocation may run the tests of an
-// exclusion of kind carried by a run of program: its own program is that
-// program or unknown (an expansion such as "$runner"); any of its words names
-// program, a runner of kind (so env pytest and python3 -m pytest count) or a
-// program that runs nested code (a shell, eval, source, xargs); or it has a
-// word the shell would expand and its program is not a known non-runner
-// utility (so python3 -m "$runner" counts). A false match only drops an
-// exclusion, never states one.
-func runsSameTests(words []string, program, kind string) bool {
+// exclusion carried by a run of program. It fails closed: every invocation
+// counts except one whose program differs from program and is an explicit
+// non-runner (nonRunners: echo, cd, [, exit and similar shell builtins and
+// text utilities). So python -m unittest, tox, make, ./gradlew, ./build.sh,
+// java -jar, an alias, a wrapper (env, timeout, xargs) or an expansion
+// ("$runner") all count, and an exclusion they do not carry is dropped. A
+// false match only drops an exclusion, never states one.
+func runsSameTests(words []string, program string) bool {
 	own := invocationProgram(words)
-	if own == program || own == unresolvedWord {
-		return true
-	}
-	for _, w := range words {
-		base := path.Base(w)
-		if base == program || slices.Contains(testRunners[kind], base) || slices.Contains(nestedRunners, base) {
-			return true
-		}
-		if strings.HasSuffix(w, unresolvedWord) && !slices.Contains(nonRunners, own) {
-			return true
-		}
-	}
-	return false
+	return own == program || !slices.Contains(nonRunners, own)
 }
 
-// nestedRunners run code their arguments name.
-var nestedRunners = []string{"sh", "bash", "dash", "zsh", "ksh", "eval", "source", ".", "xargs"}
-
-// nonRunners are utilities and builtins that never run tests, so an expanded
-// argument to them (exit $v, [ -f "$f" ]) drops no exclusion.
-var nonRunners = []string{"", "[", "test", "exit", "return", "echo", "printf", "true", "false", "sed", "cat", "grep", "head", "tail", "tee", "touch", "mkdir", "rm", "cp", "mv", "ls", "cd", "wait", "set", "shift", "for", "done", "fi", "esac", "}"}
+// nonRunners are shell builtins, keywords and text utilities that never run
+// tests or other programs. An assignment-only command ("v=$?") has the empty
+// program. export is listed: an export of a runnerOptionVariables name drops
+// every exclusion (setsRunnerOptions) before this list is consulted.
+var nonRunners = []string{"", "[", "test", "exit", "return", "echo", "printf", "true", "false", ":", "cat", "grep", "head", "tail", "tee", "touch", "mkdir", "rm", "cp", "mv", "ls", "cd", "pushd", "popd", "pwd", "wait", "set", "shift", "export", "unset", "for", "in", "done", "fi", "esac", "}", "sed"}
 
 // shellKeywords may precede a command's program.
 var shellKeywords = []string{"do", "then", "else", "elif", "{", "!", "if", "while", "until"}
@@ -301,6 +401,12 @@ func scriptCommands(script string) [][]string {
 	return commands
 }
 
+// ParseTestExclusion parses one selection argument as TestExclusions does,
+// without the command context that decides whether it holds: an assignment
+// carries arguments TestExclusions derived, and its reader needs only their
+// kind and patterns.
+func ParseTestExclusion(word string) (TestExclusion, bool) { return testExclusion(word) }
+
 func testExclusion(word string) (TestExclusion, bool) {
 	if len(word) > maxTestExclusionArgBytes || !safeSelection(word) {
 		return TestExclusion{}, false
@@ -347,9 +453,10 @@ func safeSelection(s string) bool {
 // or .scala extension; a pattern's directories and .java or .class suffix are
 // ignored); a Class#method pattern excludes single methods, never a whole
 // file; a qualified pattern (com.example.FooIT) matches the class's package
-// directories too. A path pattern matches the file's path relative to workingDir: an
-// --ignore path matches that path or a directory above it, an --ignore-glob
-// matches the path or its base name.
+// directories too. A path pattern matches the file's path relative to
+// workingDir (coversPath): an --ignore path matches that path or a directory
+// above it, an --ignore-glob matches with pytest's fnmatch semantics anchored
+// at workingDir.
 func (e TestExclusion) ExcludesFile(file, workingDir string) bool {
 	rel := file
 	if workingDir != "" {
@@ -377,15 +484,8 @@ func (e TestExclusion) ExcludesFile(file, workingDir string) bool {
 			if ok, _ := path.Match(strings.Join(qualified, "/"), strings.Join(elements[len(elements)-len(qualified):], "/")); ok {
 				return true
 			}
-		case strings.HasPrefix(e.Argument, "--ignore="):
-			if rel == p || strings.HasPrefix(rel, p+"/") {
-				return true
-			}
 		default:
-			if ok, _ := path.Match(p, rel); ok {
-				return true
-			}
-			if ok, _ := path.Match(p, path.Base(rel)); ok {
+			if e.coversPath(rel) {
 				return true
 			}
 		}
@@ -394,9 +494,20 @@ func (e TestExclusion) ExcludesFile(file, workingDir string) bool {
 }
 
 // ExcludedTestFiles returns the files, in their order, whose tests the
-// verification command (from workingDir) never runs, by TestExclusions.
-func ExcludedTestFiles(command []string, workingDir string, files []string) []string {
-	exclusions := TestExclusions(command)
+// manifest's verification (its command from its workingDir) never runs, by
+// VerificationTestExclusions.
+//
+// A script that changes directory (cd, pushd, popd) runs its commands from
+// a directory this reading does not track, so it matches no file: the
+// exclusions are still stated, but no changed file is named.
+func ExcludedTestFiles(v Verification, files []string) []string {
+	exclusions := VerificationTestExclusions(v)
+	for _, words := range commandInvocations(v.Command) {
+		if program := invocationProgram(words); program == "cd" || program == "pushd" || program == "popd" {
+			return nil
+		}
+	}
+	workingDir := v.WorkingDir
 	var out []string
 	for _, file := range files {
 		for _, e := range exclusions {

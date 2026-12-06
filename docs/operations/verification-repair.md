@@ -369,22 +369,41 @@ the new tests failed). Now:
   argument or as a word of a `sh -c` or `bash -c` script; arguments and
   patterns outside a conservative charset (no spaces, quotes, angle brackets
   or backslashes) are ignored. An exclusion holds only where it is
-  effective: Maven applies a run's last `-Dtest=` (and a `-D test=` or
-  `--define` form could set it too), pytest runs a path given as a positional
-  argument even when it is ignored, and a word the shell would expand could
-  change the selection. In a `sh -c` script, it must hold in every command
-  that may run the same tests: a command whose program is the same or an
-  expansion (`"$runner"`); one with any word naming that program, the kind's
-  runner (`mvn`, `mvnw`, `pytest`) or a program that runs nested code (a
-  shell, `eval`, `source`, `xargs`); and one with an expanded word whose
-  program is not a known non-runner utility (`[`, `exit`, `echo`, `sed` and
-  similar); a command substitution (`$(...)` or backquotes) anywhere in the
-  script drops every exclusion. So `pytest --ignore=it; env pytest it`, `... ; sh -c 'pytest it'`
-  and `... ; python3 -m "$runner" it` state none, while the quarkus UI
-  script, whose two Maven runs both exclude `*IT`, keeps it. A backslash
-  keeps the next character in the word, and an unquoted `#` that starts a
-  word starts a comment. This is a conservative reading, not a shell
-  parser: when in doubt it drops the exclusion. Any other
+  effective, and every rule below drops it rather than state it:
+  - the run's program is the kind's runner: `mvn`, `mvnw` or `mvnDebug` for
+    `-Dtest`, and `pytest`, `py.test` or `python -m pytest` for `--ignore`
+    (a selection given to `make`, `env`, a script or any other program
+    states nothing);
+  - Maven applies a run's last `-Dtest=`, and a `-D test=` or `--define`
+    form could set it too; Failsafe reads `it.test`, not `test`, so a run
+    that names a phase at or past `integration-test` (`verify`, `install`,
+    `deploy`) or a `failsafe` goal states none unless it also passes
+    `-DskipITs`, `-DskipITs=true`, `-DskipTests` or `-DskipTests=true`;
+  - pytest runs a positional path even when it is ignored, so a positional
+    path the exclusion covers, or any absolute path or one that leaves the
+    invocation directory (`..`), drops it;
+  - a word the shell would expand in the run, and any assignment or export
+    of `PYTEST_ADDOPTS`, `MAVEN_ARGS` or `MAVEN_OPTS` in the command or in
+    `verification.env`, drop it;
+  - in a `sh -c` script, every other command counts as a possible test run
+    unless its program is an explicit non-runner (`echo`, `cd`, `[`, `exit`,
+    `export`, `sed` and a few similar builtins and text utilities), and the
+    exclusion must hold there too: `python -m unittest`, `tox`, `make`,
+    `./gradlew`, `./build.sh`, `java -jar`, an alias, `env pytest`,
+    `sh -c 'pytest it'` or `python3 -m "$runner"` after the excluding run
+    drop it; a command substitution (`$(...)` or backquotes) anywhere in
+    the script drops every exclusion.
+
+  The quarkus UI script, whose two Maven `test` runs both exclude `*IT` and
+  whose other commands are `[`, `exit`, `echo`, `sed` and loop keywords,
+  keeps it. A backslash keeps the next character in the word, and an
+  unquoted `#` that starts a word starts a comment. This is not a shell
+  parser: it states an exclusion only when none of the rules above applies,
+  and reads nothing but the command and `verification.env`. It does not read
+  repository runner configuration (`.mvn/maven.config`, a POM's Surefire or
+  Failsafe settings, `pytest.ini` `addopts`), which can select differently;
+  list such files in `verification.harnessGlobs` (the quarkus manifests list
+  `pom.xml`, `**/pom.xml` and `.mvn/**`) so a candidate cannot change them. Any other
   command yields none, and its assignments and prompts are unchanged;
 - a generation whose assignment carries exclusions gets, after the workspace
   guidance and before the issue data, this trusted statement and rule
@@ -400,7 +419,10 @@ the new tests failed). Now:
   excluded test class or file, and do not change one in a way that changes the
   data or state its other tests rely on (rows it inserts, counts it asserts,
   its test order): verification cannot check that change, and the project's own
-  CI, which may run those tests, fails on it.
+  CI, which may run those tests, fails on it. The only exception is an issue
+  that explicitly asks for a change to an excluded test: then make that change,
+  keep the other tests' data and order intact, and say in your answer that
+  verification did not run it.
   ```
 
 The independent review applies the same rule; see
