@@ -9,17 +9,23 @@ set -euo pipefail
 toolchain=${1:?toolchain image}
 smoke=${2:?smoke image}
 engine=${CONTAINER:-docker}
-# Size budget on the size the engine reports: podman reports the unpacked size
-# (about 1.45 GB); docker with the containerd image store, as on GitHub runners,
-# reports the compressed content size (about 0.57 GB). The upstream Playwright
-# Java image is about 1.5 GB compressed, so either reading stays below it.
-budget=${SIZE_BUDGET_BYTES:-1700000000}
+# Size budget on the unpacked root filesystem, measured inside the container
+# with du (as root, so nothing is skipped as unreadable). Engines report
+# different sizes (podman: unpacked; docker with the containerd store, as on
+# GitHub runners: compressed), so their figure is printed only. The image is
+# about 1.43 GB unpacked and 0.57 GB compressed; the upstream Playwright Java
+# image is about 1.5 GB compressed.
+budget=${SIZE_BUDGET_BYTES:-1600000000}
 scratch=/tmp:rw,exec,size=512m
 run=("$engine" run --rm --network=none --read-only --user 1000:1000 --tmpfs "$scratch"
      --cap-drop=ALL --security-opt no-new-privileges)
 
-size=$("$engine" image inspect --format '{{.Size}}' "$toolchain")
-echo "image size: $size bytes (budget $budget)"
+echo "engine-reported image size: $("$engine" image inspect --format '{{.Size}}' "$toolchain") bytes"
+size=$("$engine" run --rm --network=none --read-only --user 0:0 --cap-drop=ALL --cap-add=DAC_READ_SEARCH \
+  --security-opt no-new-privileges --entrypoint du "$toolchain" -sbx /)
+size=${size%%[[:space:]]*}
+echo "unpacked root filesystem: $size bytes (budget $budget)"
+[ "$size" -gt 100000000 ] || { echo "implausible size measurement: $size" >&2; exit 1; }
 [ "$size" -le "$budget" ] || { echo "image exceeds its size budget" >&2; exit 1; }
 
 # shellcheck disable=SC2016 # the script expands inside the container

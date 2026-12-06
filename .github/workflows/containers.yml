@@ -104,6 +104,23 @@ jobs:
         run: |
           python3 -m unittest discover -s tools -p test_playwright_java_image.py -v
           bash runtime/k8s/components/playwright-java/smoke.sh localhost/ai-sdlc-playwright-java:smoke-toolchain localhost/ai-sdlc-playwright-java:smoke
+      # On publication runs, bind the smoke test to the pushed digest: the image
+      # pulled by digest must have exactly the tested image's layers.
+      - name: Check the pushed toolchain digest has the smoke-tested layers
+        if: matrix.component == 'playwright-java' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/build/'))
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull --platform linux/amd64 "quay.io/os-santiago/ai-sdlc@$DIGEST" >/dev/null
+          pushed=$(docker image inspect --format '{{json .RootFS.Layers}}' "quay.io/os-santiago/ai-sdlc@$DIGEST")
+          tested=$(docker image inspect --format '{{json .RootFS.Layers}}' localhost/ai-sdlc-playwright-java:smoke-toolchain)
+          if [ "$pushed" != "$tested" ]; then
+            echo "the pushed digest's layers differ from the smoke-tested image" >&2
+            exit 1
+          fi
+          echo "pushed digest $DIGEST has the smoke-tested layers"
       - name: Record immutable image identity
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/build/'))
         env:

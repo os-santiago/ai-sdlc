@@ -22,19 +22,35 @@ class PlaywrightJavaImageTests(unittest.TestCase):
         self.assertRegex(base, r'^docker\.io/library/eclipse-temurin@sha256:[0-9a-f]{64}$')
         froms = [line.split()[1] for line in self.instructions if line.startswith('FROM ')]
         self.assertEqual(froms, ['${BASE}', '${BASE}', 'toolchain', 'toolchain'])
-        # Every download is checksum-verified, and only in the build-only stage.
-        stages = re.split(r'^FROM ', re.sub(r'\\\n', ' ', self.containerfile), flags=re.MULTILINE)
+        # Every file download is checksum-verified, and only in the build-only stage.
+        code = re.sub(r'(?m)^[ \t]*#.*\n', '', self.containerfile)
+        stages = re.split(r'^FROM ', re.sub(r'\\\n', ' ', code), flags=re.MULTILINE)
         driver = next(stage for stage in stages if stage.startswith('${BASE} AS driver'))
-        fetches = re.findall(r'&& fetch (\S+) "([^"]+)" "\$(\w+)"', driver)
-        self.assertEqual([name for name, _, _ in fetches], ['driver.jar', 'driver-bundle.jar', 'maven.tar.gz'])
-        for _, _, checksum in fetches:
+        fetches = re.findall(r'&& fetch (\S+) "\$(\w+)"', driver)
+        self.assertEqual([name for name, _ in fetches], [
+            'driver.jar', 'driver-bundle.jar', 'maven.tar.gz',
+            '"/opt/playwright-mirror/$cft/chrome-linux64.zip"',
+            '"/opt/playwright-mirror/$cft/chrome-headless-shell-linux64.zip"',
+            '"/opt/playwright-mirror/$ffmpeg"'])
+        for _, checksum in fetches:
             self.assertRegex(driver, r'ARG ' + checksum + r'=[0-9a-f]{64}\n')
-        self.assertIn('echo "$3  $1" | sha256sum -c -', driver)
+        self.assertIn('echo "$sum  $out" | sha256sum -c -', driver)
         self.assertIn("--proto '=https'", driver)
         self.assertNotRegex(self.containerfile, r'(?m)^ADD ', 'remote ADD bypasses the fetch checks')
         for stage in stages:
             if not stage.startswith('${BASE} AS driver'):
                 self.assertNotRegex(stage, r'\b(curl|wget)\b')
+        # The browsers come only from the local mirror of the verified archives.
+        toolchain = next(stage for stage in stages if stage.startswith('${BASE} AS toolchain'))
+        self.assertIn('PLAYWRIGHT_DOWNLOAD_HOST=http://127.0.0.1:8099', toolchain)
+        self.assertIn('playwright-mirror.js /mnt/driver/playwright-mirror 8099', toolchain)
+        self.assertIn('b.chromium.browserVersion !== chromium', driver)
+        # apt resolves against a dated Ubuntu snapshot in both stages that install packages.
+        snapshot = re.findall(r'ARG UBUNTU_SNAPSHOT=(\d{8}T\d{6}Z)', self.containerfile)
+        self.assertEqual(len(snapshot), 2)
+        self.assertEqual(len(set(snapshot)), 1)
+        self.assertLess(driver.index('APT::Snapshot'), driver.index('apt-get update'))
+        self.assertLess(toolchain.index('APT::Snapshot'), toolchain.index('install --with-deps chromium'))
 
     def test_chromium_only_with_the_verifier_contract(self):
         self.assertIn('ARG PLAYWRIGHT_VERSION=1.61.0', self.containerfile)
@@ -52,6 +68,7 @@ class PlaywrightJavaImageTests(unittest.TestCase):
         for flag in ('--network=none', '--read-only', '--user 1000:1000', '--cap-drop=ALL', 'no-new-privileges'):
             self.assertIn(flag, smoke)
         self.assertIn('SIZE_BUDGET_BYTES', smoke)
+        self.assertIn('--entrypoint du "$toolchain" -sbx /', smoke)
         workflow = (ROOT / '.github/workflows/containers.yml').read_text()
         self.assertIn('runtime/k8s/components/playwright-java/smoke.sh', workflow)
         # The smoke test runs mvn with the verification runner's fixed PATH.
