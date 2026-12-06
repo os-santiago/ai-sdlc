@@ -91,6 +91,11 @@ func candidateStopped(e error) string {
 	stage := execution.DiagnosticStage(e)
 	metrics.Stop("worker", "candidate", stage)
 	line := "candidate reconciliation stopped safely: " + stage + " cleanupPending=" + strconv.FormatBool(execution.CleanupPending(e)) + " workerExitCode=" + strconv.Itoa(int(code)) + " failureRecorded=" + strconv.FormatBool(recorded)
+	// A stopped model call names its request: the mailbox sequence, how long
+	// the controller held it and what was left of its window (#1016).
+	if sequence, held, left, ok := execution.ModelRequestDiagnostic(e); ok {
+		line += " request=" + strconv.FormatUint(sequence, 10) + " requestHeldSeconds=" + strconv.FormatInt(held, 10) + " requestWindowLeftSeconds=" + strconv.FormatInt(left, 10)
+	}
 	if trace := execution.GenerationTraceDiagnostic(e); trace != "" {
 		line += " trace=" + trace
 	}

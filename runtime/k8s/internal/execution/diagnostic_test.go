@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 )
 
@@ -64,6 +66,43 @@ func TestCleanupFailurePreservesPrimaryDiagnostic(t *testing.T) {
 		value := cleanupFailure{cause: fmt.Errorf("secret-wrapper: %w", err)}
 		if got := DiagnosticStage(value); got != "unknown" && got != "authority-or-storage" {
 			t.Fatal("underlying sensitive error leaked", got)
+		}
+	}
+}
+
+// A stopped model call carries its request's sequence, how long the
+// controller held it and what was left of its window, through the cleanup
+// wrapper, for the log line only (#1016). Its stage and cleanup flag are
+// unchanged, and no other stop carries a request.
+func TestModelRequestStopNamesTheRequestOnly(t *testing.T) {
+	observed := time.Now()
+	request := modelmailbox.Envelope{Sequence: 7, ExpiresAt: observed.Add(300 * time.Second).UnixMilli(), Payload: []byte("private model request")}
+	stop := newModelRequestStop(request, observed, observed.Add(115500*time.Millisecond))
+	stop.stop = ControllerError{"model-publication-before-observation"}
+	for _, err := range []error{*stop, cleanupFailure{cause: *stop}} {
+		sequence, held, left, ok := ModelRequestDiagnostic(err)
+		if !ok || sequence != 7 || held != 115 || left != 184 {
+			t.Fatal("request diagnostic", sequence, held, left, ok)
+		}
+		if DiagnosticStage(err) != "model-publication-before-observation" || strings.Contains(err.Error(), "private") {
+			t.Fatal("stage or content changed", err)
+		}
+		var stopped ControllerError
+		if !errors.As(err, &stopped) || stopped.Stage != "model-publication-before-observation" {
+			t.Fatal("controller error chain lost")
+		}
+	}
+	if !CleanupPending(cleanupFailure{cause: *stop}) || CleanupPending(*stop) {
+		t.Fatal("cleanup flag changed")
+	}
+	// A window that had already passed is reported negative, as observed.
+	late := newModelRequestStop(request, observed, observed.Add(301*time.Second))
+	if _, _, left, ok := ModelRequestDiagnostic(*late); !ok || left != -1 {
+		t.Fatal("passed window", left, ok)
+	}
+	for _, err := range []error{ControllerError{"model-provider"}, workerFailure{code: 1}, modelRequestStop{sequence: 0}, modelRequestStop{sequence: modelmailbox.MaxRequests + 1}} {
+		if _, _, _, ok := ModelRequestDiagnostic(err); ok {
+			t.Fatal("request diagnostic without a valid request", err)
 		}
 	}
 }

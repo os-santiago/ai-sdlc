@@ -454,8 +454,17 @@ func (s *Session) Publish(ctx context.Context, e modelmailbox.Envelope) (err err
 	// was in flight) is named by its bounded exit code. A retry of this read
 	// must leave the respond exchange and the after-observation their time, or
 	// a clean refusal before anything was sent would become an ambiguous one.
+	//
+	// A pod that could not be read at all (errPodUnavailable, after those
+	// repeats) is named before-observation-unavailable: nothing was observed
+	// and nothing was sent. A pod that was read and refused (a changed or
+	// restarted instance, an unpinned terminal ID, a permission refusal) keeps
+	// before-observation.
 	observed, err := s.inspect(withReadReserve(ctx, 2*readAttemptBound), true)
 	if err != nil {
+		if errors.Is(err, errPodUnavailable) {
+			stage = "before-observation-unavailable"
+		}
 		return err
 	}
 	if observed.workerExitCode != nil {
