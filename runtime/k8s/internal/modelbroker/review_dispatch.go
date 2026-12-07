@@ -126,8 +126,10 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// sent is what the provider receives and what the journal records. On the
 	// last permitted turn the broker sets tool_choice "none", so the model must
 	// answer; the mailbox reply still binds the worker's own request digest.
-	// The journal keeps only the sent digest: the worker's digest of that turn
-	// stays in the mailbox envelope, and earlier turns record it unchanged.
+	// The journal keeps only the sent digest: the worker's digest of a turn
+	// stays in the mailbox envelope. A turn the broker changes neither here
+	// (a final turn, a rewritten compressed read) records the worker's own
+	// request bytes.
 	// A compressed read of a file the candidate changed is sent with the
 	// candidate's changed hunks first, never larger (issue #1026); the
 	// hunks come from the verified delta, not from the worker or model.

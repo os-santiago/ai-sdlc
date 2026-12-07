@@ -43,8 +43,11 @@ const (
 // (HunkContext lines of context) and the test methods those hunks add or
 // modify. A deleted or binary file has no File.
 type File struct {
-	Path     string
-	Hunks    []candidate.Hunk
+	Path  string
+	Hunks []candidate.Hunk
+	// Units is the candidate file's length in UTF-16 code units, the unit
+	// SCC measures a tool result in (compressedLength).
+	Units    int
 	Added    []string
 	Modified []string
 	// Test reports whether the file holds test methods (TestMethods).
@@ -77,11 +80,24 @@ func New(source workspacebundle.Bundle, delta candidate.Delta) Changes {
 		if len(hunks) == 0 {
 			continue
 		}
-		f := File{Path: change.Path, Hunks: hunks}
+		f := File{Path: change.Path, Hunks: hunks, Units: utf16Units(string(updated))}
 		f.Added, f.Modified, f.Test = TestMethods(change.Path, old, updated, hunks)
 		c.Files = append(c.Files, f)
 	}
 	return c
+}
+
+// utf16Units is the length of text in UTF-16 code units, as JavaScript's
+// String length (an invalid byte decodes to one U+FFFD).
+func utf16Units(text string) int {
+	n := 0
+	for _, r := range text {
+		n++
+		if r >= 0x10000 {
+			n++
+		}
+	}
+	return n
 }
 
 func (c Changes) file(name string) (File, bool) {
@@ -196,6 +212,7 @@ var (
 	declaration     = regexp.MustCompile(`([A-Za-z_$][\w$]*)\s*\(`)
 	pytestFunction  = regexp.MustCompile(`^(\s*)(?:async\s+)?def\s+(test\w*)\s*\(`)
 	identifier      = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
+	blockExpression = regexp.MustCompile(`^\s*[A-Za-z_][\w.]*(?:<[^>]*>)?\s*(?:\([^)]*\))?\s*\{`)
 	notMethod       = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "return": true, "new": true, "synchronized": true}
 )
 
@@ -324,7 +341,9 @@ func junitSpans(lines []string) []methodSpan {
 // braceEnd returns the line on which the body opened at or after from
 // closes, ignoring braces in string and character literals and in line
 // comments. A method without an opening brace ends on its declaration: one
-// whose signature reaches a top-level "=" first (a Kotlin expression body),
+// whose signature reaches a top-level "=" first (a Kotlin expression body,
+// except a call with a trailing lambda such as "= runTest {", which is a
+// block),
 // or reaches an annotation line, or has no brace within a few lines (an
 // abstract method), so the next method's brace is never taken as its own.
 func braceEnd(lines []string, from int) int {
@@ -353,7 +372,12 @@ func braceEnd(lines []string, from int) int {
 			case !opened && ch == ')':
 				parens--
 			case !opened && parens == 0 && ch == '=' && (j+1 == len(line) || line[j+1] != '='):
-				return from
+				// An expression body ends on its declaration, unless it is
+				// a call with a trailing lambda (= runTest { ... }), whose
+				// braces are then the body.
+				if !blockExpression.MatchString(line[j+1:]) {
+					return from
+				}
 			case ch == '{':
 				depth++
 				opened = true

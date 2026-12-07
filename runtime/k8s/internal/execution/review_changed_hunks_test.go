@@ -117,7 +117,7 @@ func TestReviewSendsChangedHunksFirstInACompressedRead(t *testing.T) {
 	}
 	view, _ := sent.Messages[3].Content.(string)
 	hunk := strings.Index(view, "+   651|   void findStrongestVillainNotFound() {")
-	if !strings.HasPrefix(view, "[ai-sdlc: "+path+" is larger than the read output limit") || hunk < 0 || hunk > strings.Index(view, "line 001 of the test class") {
+	if !strings.HasPrefix(view, `[ai-sdlc: the file "`+path+`" is larger than the read output limit`) || hunk < 0 || hunk > strings.Index(view, "line 001 of the test class") {
 		t.Fatalf("compressed read not sent with the changed hunk first: %.1500s", view)
 	}
 	evidence, err := db.ReadReviewModelEvidence(context.Background(), c)
