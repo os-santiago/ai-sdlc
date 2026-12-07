@@ -117,6 +117,46 @@ dependencyProxy:
     audit: false
   storageSize: 20Gi
   storageClass: ""
+# Optional in-cluster repository manager (Sonatype Nexus Repository Community
+# Edition): the single controlled egress to Maven Central for trusted
+# dependency stages, caching what it fetches. See
+# docs/operations/repository-manager.md. The installer enables it with
+# --repository-manager nexus and creates the admin Secret
+# repository-manager-admin in ai-sdlc-dependencies before rendering.
+repositoryManager:
+  enabled: false
+  # Nexus Repository 3.99.0 (Docker Hub sonatype/nexus3:3.99.0, index digest).
+  image: docker.io/sonatype/nexus3@sha256:88b503a63083c9b24c56de9f24b4fd991d7de4afe4c7bf6572835157e574e62b
+  # The provisioning sidecar's interpreter (python:3.14.10-alpine3.24, index
+  # digest); it runs files/repository-manager-provision.py, standard library only.
+  provisionerImage: docker.io/library/python@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+  # Namespace of the consumers (the Tekton CI namespace); only its pods
+  # labelled ai-sdlc.io/ci-egress: repository-manager reach the manager.
+  clientNamespace: ai-sdlc-ci
+  # The maven-central proxy's remote: an HTTPS repository root ending in "/".
+  upstreamURL: https://repo.maven.apache.org/maven2/
+  # Optional IPv4 CIDRs the manager may reach on TCP 443 (the upstream's
+  # addresses). Empty allows public addresses only, as the dependency proxy:
+  # NetworkPolicy cannot match host names, so the upstream host is bound by
+  # the manager's configuration.
+  upstreamCIDRs: []
+  # Released artifacts are immutable (-1: never re-fetched); metadata and
+  # "not found" answers are re-checked after these many minutes, so a newly
+  # published release becomes visible.
+  contentMaxAgeMinutes: -1
+  metadataMaxAgeMinutes: 60
+  negativeCacheMinutes: 10
+  # The operator's acceptance of the Community Edition EULA and its mandatory
+  # telemetry notice (--repository-manager-accept-terms); provisioning
+  # refuses to accept them otherwise.
+  acceptTerms: false
+  # JVM heap and direct memory, and the container memory (request and
+  # limit) that must hold both plus at least 512 MiB of JVM overhead.
+  heapMiB: 768
+  directMemoryMiB: 512
+  memoryMiB: 2048
+  storageSize: 20Gi
+  storageClass: ""
 migrator:
   enabled: true
   digest: ""

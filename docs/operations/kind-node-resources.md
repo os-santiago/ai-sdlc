@@ -78,6 +78,7 @@ for 2,048:
   + one verification run (3 pods x 768) when the profile is candidate or verification
   + Tekton CI candidate pods x 768
   + Tekton CI fetch pods x 768
+  + the in-cluster repository manager x 768, with --repository-manager nexus
   ```
 
   Every pod counts at the `podPidsLimit` that actually bounds it, not at a

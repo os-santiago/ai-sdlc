@@ -111,7 +111,7 @@ def max_pods(limit):
     return worker_capacity(limit) + policy()['workers']['podSlots']
 
 
-def pid_budget(limit, sandbox=False, candidate_pods=0, fetch_pods=0, workers=0, shared=False):
+def pid_budget(limit, sandbox=False, candidate_pods=0, fetch_pods=0, workers=0, shared=False, service_pods=0):
     """Refuse a node limit that cannot hold its expected pid load.
 
     Single node: the load is the node baseline (system pods, the runtime and its database,
@@ -130,11 +130,16 @@ def pid_budget(limit, sandbox=False, candidate_pods=0, fetch_pods=0, workers=0, 
     podPidsLimit, and one verification run plus the CI quotas must fit that
     one worker. Other workers run the remaining sandboxed pods (executors,
     reviewers); the control-plane keeps its own baseline.
+
+    service_pods counts optional long-running services outside the measured
+    baseline (the in-cluster repository manager), each at the podPidsLimit,
+    on the single node or, with workers, on the control plane where they run.
     """
     budget = policy()['pidBudget']
     pod = sandbox_pod_pids()
     if (type(candidate_pods) is not int or type(fetch_pods) is not int or type(workers) is not int
-            or candidate_pods < 0 or fetch_pods < 0 or workers < 0):
+            or type(service_pods) is not int or candidate_pods < 0 or fetch_pods < 0 or workers < 0
+            or service_pods < 0):
         raise ValueError('Pod quotas and the worker count must be non-negative integers')
     sandbox_pods = budget['concurrentSandboxPods'] if sandbox else 0
     if workers:
@@ -144,6 +149,13 @@ def pid_budget(limit, sandbox=False, candidate_pods=0, fetch_pods=0, workers=0, 
                   'workerBaseline': budget['workerBaseline'], 'podPidsLimit': pod, 'workers': workers,
                   'workerPodCapacity': capacity, 'workerMaxPods': max_pods(limit), 'sandboxPods': sandbox_pods,
                   'candidatePods': candidate_pods, 'fetchPods': fetch_pods, 'requiredPods': required}
+        if service_pods:
+            report['servicePods'] = service_pods
+            control_plane = budget['nodeBaseline'] + service_pods * pod
+            if control_plane > limit:
+                raise ValueError('The control plane with a pid limit of %d cannot hold its baseline of %d pids plus %d '
+                                 'service pod(s) at their %d-pid bound; raise --node-pids-limit'
+                                 % (limit, budget['nodeBaseline'], service_pods, pod))
         if shared:
             report['sharedStorage'] = True
             # ReadWriteMany caches: CI and verification pods spread over every
@@ -163,16 +175,19 @@ def pid_budget(limit, sandbox=False, candidate_pods=0, fetch_pods=0, workers=0, 
                              'are node-local; raise --node-pids-limit or lower the quotas, quotas first when lowering '
                              'both' % (limit, max(capacity, 0), required))
         return report
-    required = budget['nodeBaseline'] + (sandbox_pods + candidate_pods + fetch_pods) * pod
+    required = budget['nodeBaseline'] + (sandbox_pods + candidate_pods + fetch_pods + service_pods) * pod
     report = {'nodePidsLimit': limit, 'nodeBaseline': budget['nodeBaseline'], 'podPidsLimit': pod,
               'sandboxPods': sandbox_pods, 'candidatePods': candidate_pods, 'fetchPods': fetch_pods,
               'required': required}
+    if service_pods:
+        report['servicePods'] = service_pods
     if limit is not None and required > limit:
         raise ValueError('The node pid limit %d cannot hold its expected load of %d pids (baseline %d, plus %d sandboxed, '
-                         '%d candidate and %d fetch pods at their %d-pid bound); raise --node-pids-limit or lower the '
+                         '%d candidate and %d fetch pods%s at their %d-pid bound); raise --node-pids-limit or lower the '
                          'Tekton CI pod quotas. The budget also covers the quotas already installed, so lowering both '
                          'the quotas and the limit takes two runs: first the quotas, then the limit'
-                         % (limit, required, budget['nodeBaseline'], sandbox_pods, candidate_pods, fetch_pods, pod))
+                         % (limit, required, budget['nodeBaseline'], sandbox_pods, candidate_pods, fetch_pods,
+                            ' and %d service pod(s)' % service_pods if service_pods else '', pod))
     return report
 
 

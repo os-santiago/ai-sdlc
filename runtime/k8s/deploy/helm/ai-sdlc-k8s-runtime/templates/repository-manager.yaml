@@ -1,0 +1,199 @@
+{{- with .Values.repositoryManager }}
+{{- if .enabled }}
+{{- /* The schema bounds every value; these checks repeat the ones the
+       rendered workload depends on. */}}
+{{- $pinned := "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$" }}
+{{- if not (and (regexMatch $pinned .image) (regexMatch $pinned .provisionerImage)) }}
+{{- fail "repositoryManager images must be pinned by digest" }}
+{{- end }}
+{{- if not (regexMatch "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*/$" .upstreamURL) }}
+{{- fail "repositoryManager.upstreamURL must be an HTTPS repository root ending in /" }}
+{{- end }}
+{{- if lt (int .memoryMiB) (add (int .heapMiB) (int .directMemoryMiB) 512 | int) }}
+{{- fail "repositoryManager.memoryMiB must hold heapMiB, directMemoryMiB and 512 MiB of JVM overhead" }}
+{{- end }}
+{{- range .upstreamCIDRs }}
+{{- if not (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$" (toString .)) }}
+{{- fail "repositoryManager.upstreamCIDRs entries are IPv4 CIDRs" }}
+{{- end }}
+{{- end }}
+{{- $provision := dict "upstreamURL" .upstreamURL "contentMaxAgeMinutes" (int .contentMaxAgeMinutes) "metadataMaxAgeMinutes" (int .metadataMaxAgeMinutes) "negativeCacheMinutes" (int .negativeCacheMinutes) "acceptTerms" .acceptTerms }}
+# The repository manager accepts only consumer pods of clientNamespace
+# labelled ai-sdlc.io/ci-egress: repository-manager (the CI catalog's
+# ai-sdlc-ci-repository-manager policy gives them this as their only egress),
+# on the HTTP port. It is the single egress point to the upstream: DNS, and
+# HTTPS to upstreamCIDRs or, by default, public addresses. Nexus proxies only
+# to its configured remote, so a request cannot choose another host.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: repository-manager, namespace: ai-sdlc-dependencies}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: repository-manager}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .clientNamespace }}}
+          podSelector:
+            matchLabels: {ai-sdlc.io/ci-egress: repository-manager}
+      ports: [{protocol: TCP, port: 8081}]
+  egress:
+{{- if $.Values.openshift.enabled }}
+    {{- include "ai-sdlc-k8s-runtime.openshiftDNSEgress" $ | nindent 4 }}
+{{- else }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+{{- end }}
+    - to:
+        {{- if .upstreamCIDRs }}
+        {{- range .upstreamCIDRs }}
+        - ipBlock: {cidr: {{ . }}}
+        {{- end }}
+        {{- else }}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4]
+        {{- end }}
+      ports: [{protocol: TCP, port: 443}]
+---
+# The provisioning sidecar's script and desired configuration. No credential:
+# the admin password comes from the installer-owned Secret
+# repository-manager-admin, mounted only into the sidecar.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repository-manager-provision
+  namespace: ai-sdlc-dependencies
+  labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: repository-manager}
+data:
+  provision.py: |
+    {{- $.Files.Get "files/repository-manager-provision.py" | nindent 4 }}
+  config.json: {{ toJson $provision | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: repository-manager-data
+  namespace: ai-sdlc-dependencies
+  labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: repository-manager}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources: {requests: {storage: {{ .storageSize }}}}
+---
+# Consumers use the cluster IP (no DNS egress):
+# http://<cluster IP>:8081/repository/maven-public/. The installer publishes
+# it in the ai-sdlc-maven-settings ConfigMap of the consumer namespace.
+apiVersion: v1
+kind: Service
+metadata:
+  name: repository-manager
+  namespace: ai-sdlc-dependencies
+  labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: repository-manager}
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/component: repository-manager}
+  ports:
+    - {name: http, port: 8081, targetPort: 8081, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: repository-manager
+  namespace: ai-sdlc-dependencies
+  labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: repository-manager}
+spec:
+  replicas: 1
+  # One writer of the data claim at a time.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/component: repository-manager}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: repository-manager}
+      annotations:
+        checksum/config: {{ toJson . | sha256sum }}
+        checksum/provision: {{ $.Files.Get "files/repository-manager-provision.py" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Nexus flushes its embedded database on SIGTERM.
+      terminationGracePeriodSeconds: 120
+      {{- if $.Values.openshift.enabled }}
+      # restricted-v2 assigns the UID and fsGroup from the namespace range.
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      {{- else }}
+      # The image's nexus user.
+      securityContext: {runAsNonRoot: true, runAsUser: 200, runAsGroup: 200, fsGroup: 200, seccompProfile: {type: RuntimeDefault}}
+      {{- end }}
+      containers:
+        - name: nexus
+          image: {{ .image }}
+          imagePullPolicy: IfNotPresent
+          env:
+            # Bounded JVM: heap, direct memory and the processors it sizes
+            # its pools for. No default repositories: provisioning creates
+            # exactly maven-central and maven-public.
+            - name: INSTALL4J_ADD_VM_PARAMS
+              value: "-Xms{{ .heapMiB }}m -Xmx{{ .heapMiB }}m -XX:MaxDirectMemorySize={{ .directMemoryMiB }}m -XX:ActiveProcessorCount=2 -Djava.util.prefs.userRoot=/nexus-data/javaprefs -Djava.io.tmpdir=/tmp -Dnexus.skipDefaultRepositories=true"
+          ports:
+            - {name: http, containerPort: 8081}
+          # The first boot creates the database; allow it ten minutes.
+          startupProbe: {httpGet: {path: /service/rest/v1/status/writable, port: 8081}, periodSeconds: 10, failureThreshold: 60, timeoutSeconds: 5}
+          readinessProbe: {httpGet: {path: /service/rest/v1/status/writable, port: 8081}, periodSeconds: 10, failureThreshold: 3, timeoutSeconds: 5}
+          livenessProbe: {httpGet: {path: /service/rest/v1/status, port: 8081}, periodSeconds: 30, failureThreshold: 6, timeoutSeconds: 10}
+          resources:
+            requests: {cpu: 250m, memory: {{ .memoryMiB }}Mi}
+            limits: {cpu: "2", memory: {{ .memoryMiB }}Mi, ephemeral-storage: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+          volumeMounts:
+            - {name: data, mountPath: /nexus-data}
+            - {name: tmp, mountPath: /tmp}
+        # Reconciles the configuration over loopback and is ready only after
+        # its first complete pass, so the Service never routes consumers to
+        # an unconfigured manager.
+        - name: provisioner
+          image: {{ .provisionerImage }}
+          imagePullPolicy: IfNotPresent
+          command: [python3, -I, /etc/ai-sdlc/repository-manager/provision.py]
+          env:
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+            - {name: NEXUS_URL, value: "http://127.0.0.1:8081"}
+            - {name: PROVISION_CONFIG, value: /etc/ai-sdlc/repository-manager/config.json}
+            - {name: ADMIN_PASSWORD_FILE, value: /var/run/ai-sdlc/repository-manager-admin/password}
+            - {name: INITIAL_PASSWORD_FILE, value: /nexus-data/admin.password}
+            - {name: READY_FILE, value: /tmp/ready/provisioned}
+            - {name: RECONCILE_SECONDS, value: "600"}
+          readinessProbe: {exec: {command: [test, -f, /tmp/ready/provisioned]}, periodSeconds: 5}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi, ephemeral-storage: 16Mi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+          volumeMounts:
+            - {name: provision, mountPath: /etc/ai-sdlc/repository-manager, readOnly: true}
+            - {name: admin, mountPath: /var/run/ai-sdlc/repository-manager-admin, readOnly: true}
+            # Read-only: only the first boot's admin.password is read.
+            - {name: data, mountPath: /nexus-data, readOnly: true}
+            - {name: ready, mountPath: /tmp/ready}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: repository-manager-data}
+        - name: tmp
+          emptyDir: {sizeLimit: 1Gi}
+        - name: ready
+          emptyDir: {sizeLimit: 1Mi}
+        - name: provision
+          configMap: {name: repository-manager-provision}
+        - name: admin
+          secret:
+            secretName: repository-manager-admin
+            defaultMode: 0440
+            items:
+              - {key: password, path: password}
+{{- end }}
+{{- end }}

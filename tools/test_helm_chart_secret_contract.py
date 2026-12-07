@@ -174,6 +174,7 @@ class SecretContractTests(unittest.TestCase):
         for name, values in [('maintenance', {}), ('shadow', {'runtime': {'mode': 'shadow'}}),
                              ('maximal', maximal), ('upstream', upstream), ('source-credential', source),
                              ('backup', backup), ('console', console),
+                             ('repository-manager', dict(copy.deepcopy(maximal), repositoryManager={'enabled': True})),
                              # The delivery controller with a bound manifest delivery section.
                              ('delivery', test_helm.ProjectManifestChartTests().delivery_values({'enabled': True}))]:
             result = chart.render_build(values)
