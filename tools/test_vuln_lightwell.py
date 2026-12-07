@@ -179,6 +179,65 @@ class ParserTests(unittest.TestCase):
         document_findings = findings(document)['findings']
         self.assertEqual(sorted(f['module'] for f in document_findings), ['rest-heroes', 'rest-villains'])
 
+    def test_only_released_versions_are_fixed_versions(self):
+        for version, released in (('1.10.0', True), ('2.13.4.Final', True), ('1.0-ga', True), ('1.0.RELEASE', True),
+                                  ('1.0-sp1', True), ('1.0-SNAPSHOT', False), ('1.0-20260101.120000-3', False),
+                                  ('1.0-alpha1', False), ('1.0-beta-2', False), ('1.0-M1', False),
+                                  ('1.0.0.RC1', False), ('1.0-CR2', False), ('32.0.0-jre', False)):
+            self.assertIs(schema.maven_release(version), released, version)
+        document = sample()
+        vulnerability = document['vulnerabilities'][0]
+        tree = document['product_tree']
+        tree['full_product_names'] = [
+            {'name': n, 'product_id': n, 'product_identification_helper': {'purl': f'pkg:maven/org.apache.commons/commons-text@{v}'}}
+            for n, v in (('snap', '1.10.0-SNAPSHOT'), ('ts', '1.10.0-20221013.101010-1'), ('rc', '1.10.0-RC1'))]
+        vulnerability['product_status']['fixed'] = ['snap', 'ts', 'rc']
+        vulnerability['remediations'][0]['details'] = 'Upgrade to 1.0-SNAPSHOT or update to 2.0-RC1.'
+        [obs] = observations(document)
+        self.assertIsNone(obs['package']['fixedVersion'], 'no released fix is stated')
+        vulnerability['remediations'][0]['details'] = 'Upgrade to 2.0-RC1.'
+        self.assertIsNone(observations(document)[0]['package']['fixedVersion'])
+        vulnerability['product_status']['fixed'].append('quarkus-super-heroes-rest-villains:commons-text-1.10.0')
+        self.assertEqual(observations(document)[0]['package']['fixedVersion'], '1.10.0')
+
+    def test_purl_type_is_case_insensitive(self):
+        document = sample()
+        product = document['product_tree']['branches'][1]['branches'][0]['branches'][0]['product']
+        product['product_identification_helper']['purl'] = 'PKG:Maven/org.apache.commons/commons-text@1.9'
+        self.assertEqual(observations(document)[0]['package']['name'], 'org.apache.commons:commons-text')
+
+    def test_many_entries_parse_in_bounded_time(self):
+        import time
+        document = sample()
+        tree = document['product_tree']
+        vulnerability = document['vulnerabilities'][0]
+        count = 4000
+        tree['full_product_names'] = [
+            {'name': f'p{i}', 'product_id': f'p{i}',
+             'product_identification_helper': {'purl': f'pkg:maven/org.example/lib{i % 50}@1.{i % 7}'}}
+            for i in range(count)] + [
+            {'name': f'f{i}', 'product_id': f'f{i}',
+             'product_identification_helper': {'purl': f'pkg:maven/org.example/lib{i % 50}@2.{i}'}}
+            for i in range(count)]
+        vulnerability['product_status'] = {'known_affected': [f'p{i}' for i in range(count)],
+                                           'fixed': [f'f{i}' for i in range(count)]}
+        vulnerability['scores'] = [{'cvss_v3': {'baseSeverity': 'HIGH'}, 'products': [f'p{i}']} for i in range(count)]
+        vulnerability['remediations'] = [{'category': 'vendor_fix', 'details': 'Upgrade to 9.0.', 'product_ids': [f'p{i}']}
+                                         for i in range(count)]
+        vulnerability['threats'] = [{'category': 'impact', 'details': 'Important', 'product_ids': [f'p{i}']}
+                                    for i in range(count)]
+        started = time.monotonic()
+        obs = observations(document, with_index=False)
+        self.assertLess(time.monotonic() - started, 10, 'linear-ish, not products x entries')
+        self.assertEqual(len(obs), count)
+        self.assertEqual({o['severity'] for o in obs}, {'high'})
+        self.assertTrue(all(o['package']['fixedVersion'].startswith('2.') for o in obs))
+        flood = sample()
+        flood['product_tree']['product_groups'] = [{'group_id': 'all', 'product_ids': [f'x{i}' for i in range(1000)]}]
+        flood['vulnerabilities'][0]['remediations'] = [{'category': 'vendor_fix', 'details': 'x', 'group_ids': ['all']}] * 300
+        with self.assertRaisesRegex(parsers.ReportError, 'references exceed'):
+            observations(flood)
+
     def test_plain_products_and_other_purls(self):
         document = sample()
         document['product_tree']['full_product_names'] = [
@@ -481,13 +540,15 @@ class PolicyTests(unittest.TestCase):
         [issue] = guarded['issues']
         self.assertFalse(issue['armed'], 'the example contract protects pom.xml as a harness file')
         self.assertTrue(any('protects the manifest' in w for w in guarded['warnings']))
-        harness_only = copy.deepcopy(project)
-        harness_only['verification']['harnessGlobs'] = ['.mvn/**', 'mvnw']
-        harness_only['publication']['allow'].append('rest-villains/pom.xml')
-        self.assertFalse(plan(policy=ENABLED, project=harness_only)['issues'][0]['armed'],
-                         'dependency-cache key files are harness files too')
-        harness_only['verification']['dependencies']['keyGlobs'] = ['.mvn/**']
-        self.assertTrue(plan(policy=ENABLED, project=harness_only)['issues'][0]['armed'])
+        key_only = copy.deepcopy(project)
+        key_only['verification']['harnessGlobs'] = ['.mvn/**', 'mvnw']
+        key_only['publication']['allow'].append('rest-villains/pom.xml')
+        self.assertIn('**/pom.xml', key_only['verification']['dependencies']['keyGlobs'])
+        self.assertTrue(plan(policy=ENABLED, project=key_only)['issues'][0]['armed'],
+                        'a pom matched only by keyGlobs may carry a version-only change')
+        denied = copy.deepcopy(key_only)
+        denied['publication']['deny'] = ['**/pom.xml']
+        self.assertFalse(plan(policy=ENABLED, project=denied)['issues'][0]['armed'], 'deny wins over allow')
         unchecked = plan(policy=ENABLED, project=None)
         self.assertFalse(unchecked['issues'][0]['armed'], 'no contract: fail closed')
         self.assertTrue(any('no project contract' in w for w in unchecked['warnings']))
@@ -496,6 +557,24 @@ class PolicyTests(unittest.TestCase):
             plan(policy=ENABLED, project={'version': 'x'})
         self.assertIs(issues.manifest_deliverable({'verification': {'harnessGlobs': ['**/pom.xml']},
                                                    'publication': {'allow': ['**']}}, 'pom.xml'), False)
+
+    def test_contract_globs_mirror_the_runtime(self):
+        cases = (('**/pom.xml', 'pom.xml', True), ('**/pom.xml', 'a/b/pom.xml', True), ('*/pom.xml', 'a/b/pom.xml', False),
+                 ('rest-villains/src/**', 'rest-villains/src/main/A.java', True), ('a/*.xml', 'a/pom.xml', True),
+                 ('a/p?m.xml', 'a/pom.xml', True), ('.github/**', '.github/workflows/x.yml', True), ('**', 'x', True))
+        for pattern, path, expected in cases:
+            self.assertIs(issues.match_glob(pattern, path), expected, (pattern, path))
+        contract = {'verification': {}, 'publication': {'allow': ['**']}}
+        for path in ('.github/dependabot.yml', 'rest-villains/CODEOWNERS', '.gitattributes', 'a/.gitmodules'):
+            self.assertIs(issues.manifest_deliverable(contract, path), False, path)
+        self.assertIs(issues.manifest_deliverable(contract, 'rest-villains/pom.xml'), True)
+
+    def test_prerelease_fixed_versions_are_never_armed(self):
+        policy = issues.load_policy(ENABLED)
+        [finding] = findings()['findings']
+        for fixed in ('1.10.0-SNAPSHOT', '1.10.0-RC1', '1.10.0-20221013.101010-1', '1.10.0-beta1'):
+            changed = dict(finding, component=dict(finding['component'], fixedVersion=fixed))
+            self.assertFalse(issues.dependency_triggers(changed, policy), fixed)
 
     def test_maven_downgrades_are_never_armed(self):
         policy = issues.load_policy(ENABLED)
@@ -641,6 +720,15 @@ class FetchTests(unittest.TestCase):
         with self.assertRaisesRegex(fetch.FetchError, 'could not be read'):
             fetch.fetch_lightwell(REPO, url=self.URL, opener=Opener(lambda r: Truncated(b'{}')))
 
+    def test_deep_json_is_a_controlled_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deep = Path(tmp) / 'deep.json'
+            deep.write_text('[' * 200_000 + ']' * 200_000)
+            with self.assertRaisesRegex(fetch.FetchError, 'too deeply'):
+                fetch.fetch_lightwell(REPO, report=deep)
+            with self.assertRaisesRegex(fetch.FetchError, 'too deeply'):
+                fetch.fetch_file(deep, REPO)
+
     def test_response_bounds(self):
         too_long = Opener(lambda r: FakeResponse(sample(), headers={'Content-Length': str(fetch.MAX_REPORT_BYTES + 1)}))
         with self.assertRaisesRegex(fetch.FetchError, 'size bound'):
@@ -782,6 +870,13 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn('HTTP 401', err.getvalue())
             self.assertNotIn(TOKEN, out.getvalue() + err.getvalue())
             self.assertFalse((Path(tmp) / 'o.json').exists())
+
+    def test_fetch_honours_the_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(['fetch', '--provider', 'lightwell', '--repository', REPO, '--report', str(SAMPLE),
+                                           '--name', 'nightly export', '--output', str(Path(tmp) / 'o.json')]), 0)
+            self.assertEqual(json.loads((Path(tmp) / 'o.json').read_text())['name'], 'nightly-export')
 
     def test_stages_compose_with_the_index(self):
         with tempfile.TemporaryDirectory() as tmp:

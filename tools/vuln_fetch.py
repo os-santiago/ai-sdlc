@@ -274,6 +274,8 @@ def fetch_file(path, repository, name=None):
         label = label[:79] + '-' + hashlib.sha256(original.encode()).hexdigest()[:16]
     try:
         return envelope('file', repository, label, 'json', json.loads(text))
+    except RecursionError:
+        raise FetchError('Report file nests JSON too deeply') from None
     except ValueError:
         return envelope('file', repository, label, 'text', text)
 
@@ -330,6 +332,8 @@ def fetch_lightwell(repository, report=None, url=None, token_file=None, opener=N
         raw = download_report(url, token, opener, what='Lightwell report')
     try:
         data = json.loads(raw.decode('utf-8'))
+    except RecursionError:
+        raise FetchError('The Lightwell report nests JSON too deeply') from None
     except ValueError:
         raise FetchError('The Lightwell report is not JSON') from None
     if parsers.detect_format(data) != 'csaf-vex':

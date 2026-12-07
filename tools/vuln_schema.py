@@ -111,6 +111,19 @@ def _maven_items(version):
     return items
 
 
+_TIMESTAMPED_SNAPSHOT = re.compile(r'-[0-9]{8}\.[0-9]{6}-[0-9]+$')
+_RELEASE_QUALIFIERS = {'final', 'ga', 'release', 'sp'}
+
+
+def maven_release(version):
+    """Whether a Maven version is a release: no qualifier, or only final, ga, release or sp. Snapshots
+    (including timestamped ones, 1.0-20260101.120000-3) and alpha, beta, milestone, RC and CR
+    pre-releases, like any other qualifier, are not."""
+    if not isinstance(version, str) or not VERSION.fullmatch(version) or _TIMESTAMPED_SNAPSHOT.search(version):
+        return False
+    return all(token in _RELEASE_QUALIFIERS for token in re.findall(r'[a-z]+', version.lower()))
+
+
 def maven_compare(left, right):
     """Compare Maven versions like Maven's ComparableVersion for common forms: 1.10 == 1.10.0,
     1.0.0.Final == 1.0.0, 1.0-RC1 < 1.0, rc9 < rc10 (numbers compare as integers), 1.0 < 1.0-sp1."""

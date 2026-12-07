@@ -22,6 +22,7 @@ fixed version can be armed for generation when the policy's
 dependencyTrigger enables it; it is off by default.
 """
 import copy
+import fnmatch
 import json
 import re
 
@@ -173,7 +174,7 @@ def dependency_triggers(finding, policy):
             and finding['disposition'] in base['dispositions']
             and finding['confidence'] >= base['minConfidence']
             and component['ecosystem'] in rule['ecosystems']
-            and fixed is not None and len(versions) == 1
+            and fixed is not None and len(versions) == 1 and schema.maven_release(fixed)
             and schema.maven_compare(fixed, versions[0]) > 0
             and manifest is not None and finding['correlation']['pathExists'] is True
             and manifest.rsplit('/', 1)[-1] == MANIFEST_UPGRADE[component['ecosystem']]
@@ -184,47 +185,52 @@ def dependency_triggers(finding, policy):
 PROJECT_SCHEMA = 'ai-sdlc.project/v1'
 
 
-def _glob(pattern):
-    """A project contract glob (`**/` any directories, `*` within one) as a regular expression."""
-    out, i = '', 0
-    while i < len(pattern):
-        if pattern.startswith('**/', i):
-            out, i = out + '(?:.*/)?', i + 3
-        elif pattern.startswith('**', i):
-            out, i = out + '.*', i + 2
-        elif pattern[i] == '*':
-            out, i = out + '[^/]*', i + 1
-        elif pattern[i] == '?':
-            out, i = out + '[^/]', i + 1
+# Mirrors runtime/k8s/internal/project: always-denied repository automation and Git metadata.
+ALWAYS_DENIED = ('.github/**', '**/.gitmodules', '**/.gitattributes', '**/CODEOWNERS')
+
+
+def match_glob(pattern, path):
+    """The project contract's glob match (project.matchGlob): segment by segment, `**` matches zero or
+    more segments, any other segment matches one path segment like Go's path.Match."""
+    parts = path.split('/')
+    reach = [True] + [False] * len(parts)
+    for segment in pattern.split('/'):
+        if segment == '**':
+            seen, following = False, []
+            for value in reach:
+                seen = seen or value
+                following.append(seen)
         else:
-            out, i = out + re.escape(pattern[i]), i + 1
-    return re.compile(out)
+            following = [False] + [reach[j - 1] and fnmatch.fnmatchcase(parts[j - 1], segment)
+                                   for j in range(1, len(parts) + 1)]
+        reach = following
+    return reach[len(parts)]
 
 
 def validate_project(project):
     if (not isinstance(project, dict) or project.get('version') != PROJECT_SCHEMA
             or not isinstance(project.get('verification'), dict) or not isinstance(project.get('publication'), dict)):
         raise PolicyError(f'Project contract must be an {PROJECT_SCHEMA} document')
-    dependencies = project['verification'].get('dependencies')
-    keys = (dependencies.get('keyGlobs') or []) if isinstance(dependencies, dict) else []
-    for globs in (project['verification'].get('harnessGlobs') or [], project['publication'].get('allow') or [], keys):
+    for globs in (project['verification'].get('harnessGlobs') or [], project['publication'].get('allow') or [],
+                  project['publication'].get('deny') or []):
         if not isinstance(globs, list) or not all(isinstance(g, str) and 0 < len(g) <= 256 for g in globs):
             raise PolicyError('Project contract globs are malformed')
     return project
 
 
 def manifest_deliverable(project, manifest):
-    """Whether the factory can deliver a change to the manifest under the project contract: it is not a
-    protected harness file (harnessGlobs, or a dependency-cache key file, which verification also
-    refuses as a harness change) and publication allows it. Without a contract, None (not checked)."""
+    """Whether the factory can deliver a version-only change to the manifest under the project contract:
+    it is not a test harness file (verification.harnessGlobs) and publication allows it, with deny
+    patterns and the always-denied paths winning over allow (project.Publication.Allows). A file
+    matched only by dependencies.keyGlobs may carry a version-only change. Without a contract, None."""
     if project is None:
         return None
-    dependencies = project['verification'].get('dependencies')
-    keys = (dependencies.get('keyGlobs') or []) if isinstance(dependencies, dict) else []
-    harness = list(project['verification'].get('harnessGlobs') or []) + list(keys)
-    allowed = project['publication'].get('allow') or []
-    return (not any(_glob(g).fullmatch(manifest) for g in harness)
-            and any(_glob(g).fullmatch(manifest) for g in allowed))
+    if any(match_glob(g, manifest) for g in project['verification'].get('harnessGlobs') or []):
+        return False
+    publication = project['publication']
+    if any(match_glob(g, manifest) for g in list(ALWAYS_DENIED) + list(publication.get('deny') or [])):
+        return False
+    return any(match_glob(g, manifest) for g in publication.get('allow') or [])
 
 
 # ---------------------------------------------------------------- templates
@@ -573,8 +579,8 @@ def plan(document, existing_issues, policy, project=None):
             # Fail closed: arm only when the contract was checked and allows changing the manifest.
             warnings.append(f'{finding["component"]["manifest"]}: dependency upgrade not armed, ' + (
                 'no project contract was given (--project-manifest)' if project is None else
-                'the project contract protects the manifest (harnessGlobs or dependencies.keyGlobs) or does not '
-                'publish it (publication.allow)'))
+                'the project contract protects the manifest (harnessGlobs) or does not publish it '
+                '(publication allow/deny)'))
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'], True), []).append(finding)
         elif dependency_triggers(finding, policy):

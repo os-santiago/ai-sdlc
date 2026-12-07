@@ -16,6 +16,7 @@ generative triage stage can interpret. Every text field from a report is
 untrusted: it is cleaned (vuln_schema.clean_text) and bounded here, and it is
 fenced again before any prompt.
 """
+import bisect
 import functools
 import hashlib
 import json
@@ -329,7 +330,7 @@ CSAF_IMPACT = {'critical': 'critical', 'important': 'high', 'moderate': 'medium'
 MAX_CSAF_PRODUCTS = 20_000
 MAX_CSAF_DEPTH = 30
 MAX_CSAF_LIST = 20_000
-MAVEN_PURL = re.compile(r'pkg:maven/([^/@?#]{1,200})/([^/@?#]{1,200})@([^/?#]{1,128})(?:\?[^#]{0,512})?(?:#.{0,256})?')
+MAVEN_PURL = re.compile(r'(?i:pkg:maven)/([^/@?#]{1,200})/([^/@?#]{1,200})@([^/?#]{1,128})(?:\?[^#]{0,512})?(?:#.{0,256})?')
 MAVEN_COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 # The only free-text fix statement accepted, and only when it names exactly one version.
 FIX_STATEMENT = re.compile(r'(?i)\b(?:fixed in|upgrade to|update to)\s+(?:version\s+)?v?([0-9][0-9A-Za-z.+_~-]{0,63})')
@@ -426,63 +427,122 @@ def _csaf_manifest(parent, products, index):
     return f'{matches[0]}/pom.xml' if len(matches) == 1 else None
 
 
-def _applies(entry, product_id, groups):
-    ids = {p for p in _csaf_list(entry.get('product_ids'), 'product_ids') if _csaf_id(p)}
-    for group in _csaf_list(entry.get('group_ids'), 'group_ids'):
-        if _csaf_id(group):
-            ids |= groups.get(group, set())
-    return product_id in ids
+MAX_CSAF_REFERENCES = 200_000
 
 
-def _csaf_severity(vulnerability, product_id, groups, document):
-    """The highest CVSS v3 (else v2) severity scored for the product; else its impact threat; else
-    the document's aggregate severity."""
-    found = []
+def _csaf_vulnerability_index(vulnerability, status, products, relations, groups):
+    """Everything per product that one vulnerability states, built once: product-id sets are
+    expanded a single time per entry (bounded in total), so the per-product lookups that follow are
+    dictionary reads, never a scan of every score or remediation."""
+    budget = [MAX_CSAF_REFERENCES]
+
+    def ids(entry, key):
+        found = {p for p in _csaf_list(entry.get(key), key) if _csaf_id(p)}
+        if key == 'product_ids':
+            for group in _csaf_list(entry.get('group_ids'), 'group_ids'):
+                if _csaf_id(group):
+                    found |= groups.get(group, set())
+        budget[0] -= len(found)
+        if budget[0] < 0:
+            raise ReportError('CSAF vulnerability references exceed the bound')
+        return found
+
+    scores, impacts, impacts_all, fixes = {}, {}, [], {}
     for score in _csaf_list(vulnerability.get('scores'), 'scores'):
-        if (not isinstance(score, dict)
-                or product_id not in {p for p in _csaf_list(score.get('products'), 'products') if _csaf_id(p)}):
+        if not isinstance(score, dict):
             continue
         v3 = score.get('cvss_v3') if isinstance(score.get('cvss_v3'), dict) else {}
         v2 = score.get('cvss_v2') if isinstance(score.get('cvss_v2'), dict) else {}
         base = v3.get('baseSeverity') if isinstance(v3.get('baseSeverity'), str) else None
         level = (CSAF_SEVERITY.get(base) or severity_from_score(v3.get('baseScore'))
                  or severity_from_score(v2.get('baseScore')))
-        if level:
-            found.append(level)
-    if found:
-        return schema.severity_max(found)
+        for product in ids(score, 'products'):
+            if level:
+                scores.setdefault(product, []).append(level)
     for threat in _csaf_list(vulnerability.get('threats'), 'threats'):
-        if (isinstance(threat, dict) and threat.get('category') == 'impact' and isinstance(threat.get('details'), str)
-                and (not threat.get('product_ids') and not threat.get('group_ids') or _applies(threat, product_id, groups))):
-            impact = CSAF_IMPACT.get(threat['details'].strip().lower())
+        if not (isinstance(threat, dict) and threat.get('category') == 'impact' and isinstance(threat.get('details'), str)):
+            continue
+        impact = CSAF_IMPACT.get(threat['details'].strip().lower())
+        if not threat.get('product_ids') and not threat.get('group_ids'):
             if impact:
-                found.append(impact)
-    if found:
-        return schema.severity_max(found)
+                impacts_all.append(impact)
+            continue
+        for product in ids(threat, 'product_ids'):
+            if impact:
+                impacts.setdefault(product, []).append(impact)
+    for remediation in _csaf_list(vulnerability.get('remediations'), 'remediations'):
+        if (isinstance(remediation, dict) and remediation.get('category') == 'vendor_fix'
+                and isinstance(remediation.get('details'), str)):
+            for product in ids(remediation, 'product_ids'):
+                fixes.setdefault(product, []).append(remediation['details'][:2000])
+    # Released fixed versions per package: sorted Maven keys, by parent and for products without one.
+    key = functools.cmp_to_key(schema.maven_compare)
+    by_parent, without_parent, by_name = {}, {}, {}
+    for status_key in CSAF_FIXED:
+        for other in status.get(status_key, ()):
+            fixed = _csaf_package(other, products, relations)
+            if not fixed or not schema.maven_release(fixed[1]):
+                continue
+            name, version, parent = fixed
+            by_name.setdefault(name, set()).add(version)
+            (by_parent.setdefault((name, parent), set()) if parent else without_parent.setdefault(name, set())).add(version)
+    ordered = lambda versions: sorted(((key(v), v) for v in versions), key=lambda pair: pair[0])
+    return {'scores': scores, 'impacts': impacts, 'impactsAll': impacts_all, 'fixes': fixes,
+            'byParent': {k: ordered(v) for k, v in by_parent.items()},
+            'withoutParent': {k: ordered(v) for k, v in without_parent.items()},
+            'byName': {k: ordered(v) for k, v in by_name.items()}}
+
+
+def _csaf_severity(facts, product_id, document):
+    """The highest CVSS v3 (else v2) severity scored for the product; else its impact threat; else
+    the document's aggregate severity."""
+    if facts['scores'].get(product_id):
+        return schema.severity_max(facts['scores'][product_id])
+    impacts = facts['impacts'].get(product_id, []) + facts['impactsAll']
+    if impacts:
+        return schema.severity_max(impacts)
     aggregate = (document.get('aggregate_severity') or {}).get('text') if isinstance(document.get('aggregate_severity'), dict) else None
     return CSAF_IMPACT.get(aggregate.strip().lower(), 'unknown') if isinstance(aggregate, str) else 'unknown'
 
 
-def _csaf_fixed_version(vulnerability, product_id, package, status, products, relations, groups):
-    """The lowest fixed version above the installed one: from fixed, first_fixed and recommended
-    products of the same package (and parent, when both state one), else from a vendor_fix
-    remediation for the product that names exactly one such version."""
+def _first_above(ordered, installed):
+    """The lowest version above the installed one in a sorted list of (Maven key, version)."""
+    position = bisect.bisect_right(_Keys(ordered), functools.cmp_to_key(schema.maven_compare)(installed))
+    return ordered[position][1] if position < len(ordered) else None
+
+
+class _Keys:
+    """A read-only key view of a sorted (key, version) list, so bisect needs no copy."""
+
+    def __init__(self, ordered):
+        self.ordered = ordered
+
+    def __len__(self):
+        return len(self.ordered)
+
+    def __getitem__(self, position):
+        return self.ordered[position][0]
+
+
+def _csaf_fixed_version(facts, product_id, package):
+    """The lowest released fixed version above the installed one: from fixed, first_fixed and
+    recommended products of the same package (and parent, when both state one), else from a
+    vendor_fix remediation for the product that names exactly one such version. Snapshots and
+    pre-releases (alpha, beta, milestone, RC, CR) are never chosen."""
     name, installed, parent = package
-    above = lambda v: schema.maven_compare(v, installed) > 0
-    candidates = set()
-    for key in CSAF_FIXED:
-        for other in status.get(key, ()):
-            fixed = _csaf_package(other, products, relations)
-            if fixed and fixed[0] == name and (not parent or not fixed[2] or fixed[2] == parent) and above(fixed[1]):
-                candidates.add(fixed[1])
+    if parent:
+        options = [_first_above(facts['byParent'].get((name, parent), []), installed),
+                   _first_above(facts['withoutParent'].get(name, []), installed)]
+    else:
+        options = [_first_above(facts['byName'].get(name, []), installed)]
+    candidates = {v for v in options if v}
     if not candidates:
-        for remediation in _csaf_list(vulnerability.get('remediations'), 'remediations'):
-            if (isinstance(remediation, dict) and remediation.get('category') == 'vendor_fix'
-                    and isinstance(remediation.get('details'), str) and _applies(remediation, product_id, groups)):
-                stated = {v.rstrip('.') for v in FIX_STATEMENT.findall(remediation['details'][:2000])}
-                stated = {v for v in stated if schema.VERSION.fullmatch(v) and above(v)}
-                if len(stated) == 1:
-                    candidates |= stated
+        for details in facts['fixes'].get(product_id, []):
+            stated = {v.rstrip('.') for v in FIX_STATEMENT.findall(details)}
+            stated = {v for v in stated if schema.VERSION.fullmatch(v) and schema.maven_compare(v, installed) > 0}
+            released = {v for v in stated if schema.maven_release(v)}
+            if len(stated) == 1 and released:
+                candidates |= released
     return min(candidates, key=functools.cmp_to_key(schema.maven_compare)) if candidates else None
 
 
@@ -527,6 +587,7 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
         message = next((n.get('text') for n in notes if n.get('category') in ('description', 'summary')
                         and isinstance(n.get('text'), str)), '')
         title = vulnerability.get('title') if isinstance(vulnerability.get('title'), str) else (cve or '')
+        facts = _csaf_vulnerability_index(vulnerability, status, products, relations, groups)
         for product_id in sorted(affected):
             package = _csaf_package(product_id, products, relations)
             if package is None:
@@ -539,12 +600,11 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
                 provider_id = provider_id[:110] + ':' + hashlib.sha256(raw_id.encode()).hexdigest()[:16]
             out.append(observation(
                 provider=provider, providerId=provider_id, tool='csaf-vex', ruleId=cve, title=title, message=message,
-                severity=_csaf_severity(vulnerability, product_id, groups, meta),
+                severity=_csaf_severity(facts, product_id, meta),
                 cwe=cwes, cve=[cve] if cve else [], ghsa=_ghsa(id_texts),
                 package={'ecosystem': 'maven', 'name': name, 'versions': [version],
                          'manifest': _csaf_manifest(parent, products, index),
-                         'fixedVersion': _csaf_fixed_version(vulnerability, product_id, package, status,
-                                                             products, relations, groups),
+                         'fixedVersion': _csaf_fixed_version(facts, product_id, package),
                          'vulnerableRange': None, 'scope': 'unknown', 'relationship': 'unknown'}))
             if len(out) > MAX_OBSERVATIONS:
                 raise ReportError('Too many CSAF product statuses')
