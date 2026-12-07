@@ -67,13 +67,7 @@ def prepare_index(index):
 
 # ------------------------------------------------------------- version order
 
-def version_key(version):
-    """Order dotted versions numerically; a pre-release sorts before its release."""
-    main, _, pre = version.partition('-')
-    parts = []
-    for piece in re.split(r'[.+_]', main):
-        parts.append((0, int(piece), '') if piece.isdigit() else (1, 0, piece))
-    return (parts, 0 if pre else 1, pre)
+version_key = schema.version_key
 
 
 def max_version(versions):

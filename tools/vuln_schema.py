@@ -23,7 +23,7 @@ TRIAGE_METHODS = ('deterministic', 'model')
 REACHABILITY = ('yes', 'no', 'unknown')
 SCOPES = ('runtime', 'development', 'unknown')
 RELATIONSHIPS = ('direct', 'transitive', 'unknown')
-PROVIDERS = ('github-code-scanning', 'dependabot', 'sarif', 'file')
+PROVIDERS = ('github-code-scanning', 'dependabot', 'sarif', 'file', 'lightwell')
 
 CWE = re.compile(r'CWE-[1-9][0-9]{0,5}')
 CVE = re.compile(r'CVE-[0-9]{4}-[0-9]{4,7}')
@@ -86,6 +86,63 @@ def severity_max(values):
 
 def severity_at_least(value, threshold):
     return SEVERITY_RANK.get(value, 0) >= SEVERITY_RANK[threshold]
+
+
+def version_key(version):
+    """Order dotted versions numerically; a pre-release sorts before its release."""
+    main, _, pre = version.partition('-')
+    parts = []
+    for piece in re.split(r'[.+_]', main):
+        parts.append((0, int(piece), '') if piece.isdigit() else (1, 0, piece))
+    return (parts, 0 if pre else 1, pre)
+
+
+# Maven qualifier order (ComparableVersion): pre-releases < release (and its aliases) < sp < unknown.
+_MAVEN_QUALIFIERS = {'alpha': 0, 'a': 0, 'beta': 1, 'b': 1, 'milestone': 2, 'm': 2, 'rc': 3, 'cr': 3,
+                     'snapshot': 4, '': 5, 'ga': 5, 'final': 5, 'release': 5, 'sp': 6}
+
+
+def _maven_items(version):
+    """Maven items, normalized per hyphen-separated part as ComparableVersion does: trailing zeros
+    and release qualifiers of each part are dropped, so 1.0.0-sp1 equals 1.0-sp1 and 1.10 1.10.0."""
+    items = []
+    for part in version.lower().split('-'):
+        sub = [(2, int(t), '') if t.isdigit() else (1, _MAVEN_QUALIFIERS.get(t, 7), t)
+               for t in re.findall(r'[0-9]+|[a-z]+', part)]
+        while sub and (sub[-1] == (2, 0, '') or sub[-1][:2] == (1, 5)):
+            sub.pop()
+        items.extend(sub)
+    while items and (items[-1] == (2, 0, '') or items[-1][:2] == (1, 5)):
+        items.pop()
+    return items
+
+
+_TIMESTAMPED_SNAPSHOT = re.compile(r'-[0-9]{8}\.[0-9]{6}-[0-9]+$')
+_RELEASE_QUALIFIERS = {'final', 'ga', 'release', 'sp'}
+
+
+def maven_release(version):
+    """Whether a Maven version is a release: no qualifier, or only final, ga, release or sp. Snapshots
+    (including timestamped ones, 1.0-20260101.120000-3) and alpha, beta, milestone, RC and CR
+    pre-releases, like any other qualifier, are not."""
+    if not isinstance(version, str) or not VERSION.fullmatch(version) or _TIMESTAMPED_SNAPSHOT.search(version):
+        return False
+    return all(token in _RELEASE_QUALIFIERS for token in re.findall(r'[a-z]+', version.lower()))
+
+
+def maven_compare(left, right):
+    """Compare Maven versions like Maven's ComparableVersion for common forms: 1.10 == 1.10.0,
+    1.0.0.Final == 1.0.0, 1.0-RC1 < 1.0, rc9 < rc10 (numbers compare as integers), 1.0 < 1.0-sp1."""
+    a, b = _maven_items(left), _maven_items(right)
+    padding = (1, 5, '')  # a missing item compares like a release qualifier, or like 0 against a number
+    for x, y in zip(a + [None] * (len(b) - len(a)), b + [None] * (len(a) - len(b))):
+        if x is None:
+            x = (2, 0, '') if y[0] == 2 else padding
+        if y is None:
+            y = (2, 0, '') if x[0] == 2 else padding
+        if x != y:
+            return -1 if x < y else 1
+    return 0
 
 
 def primary_cwe(cwes):

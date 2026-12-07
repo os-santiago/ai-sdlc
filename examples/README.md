@@ -6,3 +6,7 @@ This directory contains contract archetypes that consumers can use as starting p
 - [internal-app.ai-sdlc.yaml](internal-app.ai-sdlc.yaml) — internal app — aggressive ceiling. Full autonomy up to auto-merge-all.
 - [library.ai-sdlc.yaml](library.ai-sdlc.yaml) — public library — conservative ceiling. Trust never exceeds auto-merge-low.
 - [org-baseline.ai-sdlc.yaml](org-baseline.ai-sdlc.yaml) — org-wide floor template. Sets the autonomy ceiling at auto-merge-low for repositories.
+
+Other examples:
+
+- [vulnerability-intake/lightwell-sample-csaf-vex.json](vulnerability-intake/lightwell-sample-csaf-vex.json) — a SIMULATED Lightwell export in the standard CSAF 2.0 VEX format for the [vulnerability intake](../docs/architecture/vulnerability-intake.md#lightwell-provider-simulated). Not a real advisory and not a real Lightwell format.
