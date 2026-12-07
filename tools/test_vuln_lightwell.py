@@ -516,6 +516,8 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('new regression test, succeeds', bullets[2])
         self.assertIn('no other behavior change', bullets[3])
         self.assertIn('remove the explicit version so the BOM-managed version applies', body, 'Maven handoff')
+        self.assertIn('Verification accepts only these version-only changes', body)
+        self.assertIn('no dependency, `<dependencyManagement>` entry or property added or changed', bullets[0])
         self.assertNotRegex(section, r'(?i)\b(TBD|TODO|should work|as appropriate)\b')
         for bullet in bullets:
             self.assertIsNone(DELIVERY_OBLIGATION.search(bullet), bullet)

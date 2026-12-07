@@ -77,10 +77,12 @@ def maven_handoff(manifest, module):
     return [
         f'This is a Maven dependency upgrade in {_code(manifest)}. If the module pins an explicit version below the '
         'fixed version and an imported platform BOM (for example the Quarkus BOM) already manages the fixed version '
-        'or later, remove the explicit version so the BOM-managed version applies; otherwise set the explicit '
-        'version (in `<dependencies>`, or in `<dependencyManagement>` when the package is only transitive) to the '
-        f'fixed version or later. Add a regression test in {_code(module + "/src/test/")} that fails with the '
-        'vulnerable version and passes with the fixed one. No other behavior change.',
+        'or later, remove the explicit version so the BOM-managed version applies; otherwise change the literal '
+        '`<version>` of the existing dependency declaration to the fixed version or later. Verification accepts '
+        'only these version-only changes: adding a dependency or `<dependencyManagement>` entry, or changing a '
+        'property, plugin or parent, is refused as a harness change. Add a regression test in '
+        f'{_code(module + "/src/test/")} that fails with the vulnerable version and passes with the fixed one. '
+        'No other behavior change.',
     ]
 
 
@@ -503,8 +505,9 @@ def render_dependency_upgrade(finding, policy):
         '',
         f'- The {_code(module)} module resolves {_code(name)} to {fixed} or later through {_code(manifest)}: when '
         f'the pom pins an explicit version below {fixed} and an imported platform BOM (for example the Quarkus BOM) '
-        f'manages {fixed} or later, the explicit version is removed; otherwise the explicit version (in '
-        f'`<dependencies>`, or in `<dependencyManagement>` when the package is only transitive) is {fixed} or later.',
+        f'manages {fixed} or later, the explicit version is removed; otherwise the literal `<version>` of the '
+        f'existing {_code(name)} declaration is {fixed} or later, with no dependency, `<dependencyManagement>` '
+        'entry or property added or changed.',
         f'- {regression_criterion(finding, module)}',
         f"- The {_code(module)} module's Maven build, including its existing tests and the new regression test, "
         'succeeds with the upgraded version.',
