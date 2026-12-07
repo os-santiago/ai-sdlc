@@ -28,12 +28,14 @@ CI_FILES = ('namespace.yaml', 'serviceaccount.yaml', 'admission-policy.yaml', 'n
             'task-source-checkout.yaml', 'task-apply-candidate.yaml', 'task-maven-build-test.yaml', 'task-maven-dependencies.yaml',
             'task-npm-lock-update.yaml', 'task-dependency-audit.yaml', 'task-oci-image-append.yaml', 'pipeline-maven-build-test.yaml',
             'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml',
-            'pipeline-maven-image.yaml', 'pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml')
+            'pipeline-maven-image.yaml', 'pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml',
+            'task-maven-dependency-overlay.yaml', 'task-dependency-overlay-claim.yaml', 'pipeline-maven-dependency-overlay.yaml')
 TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit',
-         'oci-image-append')
+         'oci-image-append', 'maven-dependency-overlay', 'dependency-overlay-claim')
 # The reviewed catalog pipelines.
 PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
-             'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser')
+             'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
+             'ai-sdlc-maven-dependency-overlay')
 # The maven step of maven-build-test and maven-dependencies runs in the Task's
 # step-image parameter: the Maven image by default, or the factory's
 # playwright-java toolchain image (JDK 25, Maven and Chromium in

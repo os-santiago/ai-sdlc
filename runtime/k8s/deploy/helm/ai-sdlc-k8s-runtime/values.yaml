@@ -117,6 +117,25 @@ dependencyProxy:
     audit: false
   storageSize: 20Gi
   storageClass: ""
+# Trusted resolution of candidate dependency overlays (epic #1035 step 2,
+# docs/operations/dependency-cache.md#candidate-overlays). The installer
+# enables it with --dependency-overlay (verification mode, a project manifest
+# with verification.dependencies.overlayPath, Tekton CI and a repository
+# manager). Enabled, the verifier may create only the catalog's
+# ai-sdlc-maven-dependency-overlay runs, and the ai-sdlc-ci-overlay-sealer
+# account seals their deps-overlay-* claims; both are bounded by RBAC and the
+# admission policies in files/dependency-overlay-policies.yaml.
+dependencyOverlay:
+  enabled: false
+  # The work claim each resolution fills and seals.
+  storageSize: 2Gi
+  # Empty: the default class. ai-sdlc-shared with ReadWriteMany on a kind
+  # cluster created with --workers --shared-storage.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  # How long a verification waits for the sealed overlay (60-1800): one
+  # resolution run (at most 900 s) and its wait for the CI fetch pod.
+  waitSeconds: 1200
 # Optional in-cluster repository manager (Sonatype Nexus Repository Community
 # Edition): the single controlled egress to Maven Central for trusted
 # dependency stages, caching what it fetches. See

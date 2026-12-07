@@ -177,6 +177,16 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: {{ printf "%s-verifier" .Values.authority.databaseSecretPrefix }}, key: uri}
+            {{- if .Values.dependencyOverlay.enabled }}
+            {{- /* Trusted resolution of candidate dependency overlays
+                   (templates/dependency-overlay.yaml); the claim settings
+                   equal the admission policy's. */}}
+            - {name: AI_SDLC_DEPENDENCY_OVERLAY, value: resolve}
+            - {name: AI_SDLC_DEPENDENCY_OVERLAY_SIZE, value: {{ .Values.dependencyOverlay.storageSize | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS, value: {{ .Values.dependencyOverlay.storageClass | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE, value: {{ .Values.dependencyOverlay.accessMode | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS, value: {{ .Values.dependencyOverlay.waitSeconds | quote }}}
+            {{- end }}
             {{- if .Values.verifier.sourceCredential }}
             {{- /* The repository-scoped read credential reaches only this
                    container: never the model gateway sidecar, and never a

@@ -676,6 +676,9 @@ def _main(argv, stack):
     parser.add_argument('--repository-manager-url', help='Use an existing Nexus or Artifactory Maven group instead of the in-cluster manager (https:// URL ending in /, for example https://nexus.example.com/repository/maven-public/); published to consumers in ai-sdlc-ci/ai-sdlc-maven-settings')
     parser.add_argument('--repository-manager-credential-file', type=Path, help='File with one username:password line for --repository-manager-url; stored in the installer-owned Secret ai-sdlc-repository-manager-credential in ai-sdlc-ci and never printed')
     parser.add_argument('--repository-manager-accept-terms', action='store_true', default=None, help='Accept, on the operator\'s behalf, the Sonatype Nexus Repository Community Edition EULA and acknowledge its mandatory usage telemetry; required by --repository-manager nexus')
+    parser.add_argument('--dependency-overlay', action='store_true', default=None, help='Let the verifier request the trusted resolution of a candidate\'s dependency overlay (the releases an accepted dependency version update needs, resolved through the repository manager and sealed read-only; docs/operations/dependency-cache.md#candidate-overlays); requires the verification profile, --project-manifest with verification.dependencies.overlayPath, --tekton-ci and a repository manager option; off by default, and omitting it on a later install disables it')
+    parser.add_argument('--dependency-overlay-size', help='Size of each overlay claim (1Gi to 999Gi); default 2Gi')
+    parser.add_argument('--dependency-overlay-wait', type=int, help='Seconds a verification waits for its sealed overlay (60-1800); default 1200')
     parser.add_argument('--repository-manager-egress-cidr', action='append', help='IPv4 network the repository manager path may reach: with nexus, the upstream\'s public addresses on TCP 443; with --repository-manager-url, the external manager\'s addresses on its port (private networks allowed); repeatable, at most 32; default: any public address')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
@@ -734,6 +737,8 @@ def _main(argv, stack):
     import repository_manager_install
     repository_manager = repository_manager_install.parse(args)
     in_cluster_manager = bool(repository_manager and repository_manager['mode'] == 'nexus')
+    import dependency_overlay_install
+    dependency_overlay = dependency_overlay_install.parse(args, project_manifest, repository_manager)
     repository_manager_memory = None
     if in_cluster_manager and args.platform == 'kind':
         # Before any effect: the host, and a capped single node, must hold it.
@@ -986,6 +991,17 @@ def _main(argv, stack):
                 preview_values['dependencyProxy'] = dependency_proxy
             if in_cluster_manager:
                 preview_values['repositoryManager'] = repository_manager_install.values(repository_manager)
+            if dependency_overlay:
+                preview_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))
+                # The chart reads overlayPath from the manifest, which the
+                # preview binds above only with publication.
+                if 'project' not in preview_values:
+                    preview_values['project'] = {'manifestJSON': json.dumps(project_manifest, sort_keys=True, separators=(',', ':'))}
+                # Local reads the API server addresses from the cluster; the
+                # preview needs a placeholder (TEST-NET-1) for the sealer's
+                # egress rule only.
+                if not preview_values.get('candidate', {}).get('apiServerCIDRs'):
+                    preview_values.setdefault('candidate', {})['apiServerCIDRs'] = ['192.0.2.1/32']
             if args.flow_console:
                 preview_values['console'] = {'enabled': True}
                 preview_values['console'].update(console_options(args, delivery))
@@ -1025,6 +1041,8 @@ def _main(argv, stack):
                                                         **({'memoryBudget': repository_manager_memory}
                                                            if repository_manager_memory else {}))}
                              if repository_manager else {}),
+                          **({'dependencyOverlay': dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))}
+                             if dependency_overlay else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
@@ -1285,6 +1303,9 @@ def _main(argv, stack):
         public_values['dependencyProxy'] = dependency_proxy
     if in_cluster_manager:
         public_values['repositoryManager'] = repository_manager_install.values(repository_manager)
+    if dependency_overlay:
+        # Only with the option: default values, and so renders, are unchanged.
+        public_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(nodes and nodes.get('shared')))
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
@@ -1325,9 +1346,10 @@ def _main(argv, stack):
                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None)
     tekton_ci = None
-    if generation_tools is not None or delivery:
-        # The chart grants the execution controller (generator tools) or the
-        # delivery controller its Role in ai-sdlc-ci.
+    if generation_tools is not None or delivery or dependency_overlay:
+        # The chart grants the execution controller (generator tools), the
+        # delivery controller or the verifier and the overlay sealer (the
+        # dependency overlay) their Roles in ai-sdlc-ci.
         # Tekton CI, with the namespace, quotas and the admission policies
         # that limit what that Role can create, update or delete, is installed
         # first, so the grant never exists without them; a Tekton failure then
@@ -1421,6 +1443,7 @@ def _main(argv, stack):
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
+              **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),

@@ -183,3 +183,59 @@ func TestCandidateFailureFromCompareRunsRecordsItsSummaryOnlyWithTheOption(t *te
 		t.Fatal(got, err)
 	}
 }
+
+// The overlay resolution is wired before the runs are planned: its result is
+// the overlay testsPod receives, it is bounded by overlayBudget with the
+// installation's settings, and it is fenced and renews the claim (#1042).
+func TestRunWithMailboxResolvesTheOverlayBeforeThePlan(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "controller.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "runWithMailbox" {
+			run = fn
+		}
+	}
+	if run == nil {
+		t.Fatal("runWithMailbox not found")
+	}
+	isIdent := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	resolved, planned := token.NoPos, token.NoPos
+	ast.Inspect(run.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if len(n.Rhs) != 1 || len(n.Lhs) != 1 {
+				return true
+			}
+			call, ok := n.Rhs[0].(*ast.CallExpr)
+			if !ok || !isIdent(call.Fun, "resolveDependencyOverlay") {
+				return true
+			}
+			budget, ok := call.Args[3].(*ast.CallExpr)
+			if n.Tok != token.ASSIGN || !isIdent(n.Lhs[0], "overlay") || len(call.Args) != 6 || !isIdent(call.Args[1], "client") || !isIdent(call.Args[2], "request") ||
+				!ok || !isIdent(budget.Fun, "overlayBudget") || !isIdent(budget.Args[0], "overlays") || !isIdent(call.Args[4], "fence") || !isIdent(call.Args[5], "renew") {
+				t.Error("resolveDependencyOverlay must assign overlay, bounded by overlayBudget(overlays, ...), fenced and renewing")
+			}
+			if resolved != token.NoPos {
+				t.Error("resolveDependencyOverlay called twice")
+			}
+			resolved = n.Pos()
+		case *ast.CallExpr:
+			if isIdent(n.Fun, "overlayRequest") && (len(n.Args) != 3 || !isIdent(n.Args[0], "overlays")) {
+				t.Error("overlayRequest must receive the installation's overlays option")
+			}
+			if isIdent(n.Fun, "testsPod") {
+				planned = n.Pos()
+			}
+		}
+		return true
+	})
+	if resolved == token.NoPos || planned == token.NoPos || resolved > planned {
+		t.Fatal("the overlay must be resolved before the runs are planned", resolved, planned)
+	}
+}

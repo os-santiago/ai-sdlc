@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/ext"
 	"gopkg.in/yaml.v3"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -66,9 +67,9 @@ func loadPolicies(t *testing.T) map[string]policySpec {
 }
 
 type admission struct {
-	operation, resource, username string
-	groups                        []string
-	object, oldObject             map[string]any
+	operation, resource, username, namespace string
+	groups                                   []string
+	object, oldObject                        map[string]any
 }
 
 // verdict is "skip" when the policy does not apply, else "admit" or "deny".
@@ -83,7 +84,9 @@ func verdict(t *testing.T, p policySpec, a admission) string {
 	if !matched {
 		return "skip"
 	}
-	env, err := cel.NewEnv(cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
+	// The API server's CEL environment includes the extended strings
+	// library (split, substring, upperAscii).
+	env, err := cel.NewEnv(ext.Strings(ext.StringsVersion(2)), cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
 		cel.Variable("request", cel.DynType), cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)))
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +97,7 @@ func verdict(t *testing.T, p policySpec, a admission) string {
 	}
 	vars := map[string]any{}
 	input := map[string]any{"object": a.object, "oldObject": a.oldObject, "variables": vars,
-		"request": map[string]any{"operation": a.operation, "userInfo": map[string]any{"username": a.username, "groups": groups}}}
+		"request": map[string]any{"operation": a.operation, "namespace": a.namespace, "userInfo": map[string]any{"username": a.username, "groups": groups}}}
 	if a.object == nil {
 		input["object"] = nil
 	}

@@ -1,0 +1,191 @@
+# Resolve a candidate's dependency overlay (epic #1035 step 2,
+# docs/operations/dependency-cache.md#candidate-overlays): the releases a
+# dependency version update moves to, with their transitive dependencies,
+# fetched through the repository manager into the overlay's work claim.
+#
+# The inputs are only coordinates: the verifier derives them from the
+# version changes it accepted between the base and the candidate POMs, the
+# admission policy and this script check the same grammar, and Maven runs in
+# an empty directory, so no project, POM, extension or plugin from any
+# repository is read or executed. The only plugin is the pinned
+# maven-dependency-plugin; dependency:get downloads artifacts and never runs
+# them. The claim's root becomes the local repository, so the candidate run
+# reads it as a second read-only tail
+# (-Dmaven.repo.local.tail=<cachePath>,<overlayPath>). It holds the resolved
+# closure of the coordinates and the plugin's own artifacts, not a difference
+# with the base cache: the base cache is a sealed volume in another namespace
+# that this task cannot read, and a duplicate release is harmless.
+#
+# Egress: the ai-sdlc.io/ci-egress: repository-manager label reaches only the
+# repository manager (network-policy.yaml, or the installer's policy for an
+# external manager), through the ai-sdlc-maven-settings ConfigMap's mirrorOf *
+# settings. No Kubernetes API token is mounted (the runner account).
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: maven-dependency-overlay
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+    # Tekton copies Task labels to pods; network-policy.yaml selects on it.
+    ai-sdlc.io/ci-egress: repository-manager
+spec:
+  description: Resolve release coordinates through the repository manager into a dependency overlay.
+  params:
+    - name: overlay-key
+      type: string
+      description: The overlay key (64 lowercase hexadecimal digits).
+    - name: artifacts
+      type: string
+      description: >-
+        One groupId:artifactId:version:packaging per line (packaging jar or
+        pom), at most 32 distinct lines joined by a newline, release versions
+        only.
+  workspaces:
+    - name: overlay
+      description: The overlay's work claim; its root becomes the local repository.
+    - name: maven-settings
+      description: The ai-sdlc-maven-settings ConfigMap (settings.xml with the repository manager mirror).
+      readOnly: true
+  results:
+    - name: summary
+      description: JSON with the overlay key and the counts of coordinates, files and KiB resolved.
+  volumes:
+    - name: home
+      emptyDir:
+        sizeLimit: 256Mi
+    - name: tmp
+      emptyDir:
+        sizeLimit: 256Mi
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+      - name: home
+        mountPath: /home/ci
+      - name: tmp
+        mountPath: /tmp
+    env:
+      - name: HOME
+        value: /home/ci
+  steps:
+    # The pinned kind network-policy agent was observed to leave a new pod
+    # unrestricted for its first seconds. Nothing reaches the network before
+    # the namespace policy is enforced, so this step requires repeated denial
+    # of the Kubernetes API Service first. Only a connect timeout or refusal
+    # counts as denial; any other outcome resets the count.
+    - name: egress-gate
+      image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      computeResources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 200m
+          memory: 64Mi
+      script: |
+        #!/bin/sh
+        set -u
+        [ -n "${KUBERNETES_SERVICE_HOST:-}" ] && [ -n "${KUBERNETES_SERVICE_PORT:-}" ] \
+          || { echo 'no Kubernetes Service address to probe' >&2; exit 1; }
+        denied=0
+        attempt=0
+        while [ "$attempt" -lt 90 ]; do
+          attempt=$((attempt + 1))
+          # TCP connect only: a timeout before the connection (exit 124), a
+          # refusal or no route (the sandbox has no network at all) is a
+          # denial; an established connection, slow or not, is not.
+          code=0
+          out="$(timeout 2 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT" 2>&1)" || code=$?
+          case "$code:$out" in
+            124:*|*"Connection refused"*|*"Network is unreachable"*|*"No route to host"*) denied=$((denied + 1));;
+            *) denied=0;;
+          esac
+          if [ "$denied" -ge 3 ]; then
+            echo "Network policy enforced after $attempt probes"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo 'network policy is not enforced: the Kubernetes API stays reachable' >&2
+        exit 1
+    - name: resolve
+      image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      computeResources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: "2"
+          memory: 1536Mi
+      env:
+        - name: MAVEN_CONFIG
+          value: ""
+        - name: MAVEN_OPTS
+          value: -Xmx768m
+        - name: OVERLAY_KEY
+          value: $(params.overlay-key)
+        - name: ARTIFACTS
+          value: $(params.artifacts)
+        - name: OVERLAY
+          value: $(workspaces.overlay.path)
+        - name: SETTINGS
+          value: $(workspaces.maven-settings.path)/settings.xml
+        - name: RESULT
+          value: $(results.summary.path)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        # Whole-value match: grep -x matches lines, so refuse a newline first.
+        matches() { case "$1" in *"
+        "*) return 1;; esac; printf '%s' "$1" | grep -Eqx "$2"; }
+        # The pinned plugin: the only Maven code that runs here.
+        plugin=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get
+        matches "$OVERLAY_KEY" '[a-f0-9]{64}' || { echo 'invalid overlay key' >&2; exit 2; }
+        # The artifacts grammar is project.ValidOverlayArtifactsParam's:
+        # 1-32 distinct lines, no empty or trailing line, release versions
+        # only (no SNAPSHOT, timestamped snapshot, range, property or meta
+        # version; a version starts with a digit).
+        case "$ARTIFACTS" in
+          ''|*"
+        ") echo 'invalid artifacts' >&2; exit 2;;
+        esac
+        count=0
+        seen=$'\n'
+        while IFS= read -r line; do
+          count=$((count + 1))
+          [ "$count" -le 32 ] || { echo 'too many artifacts' >&2; exit 2; }
+          matches "$line" '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)' \
+            || { echo 'invalid artifact coordinate' >&2; exit 2; }
+          version="${line#*:*:}"
+          version="${version%:*}"
+          case "${version^^}" in *SNAPSHOT*) echo 'snapshot versions are refused' >&2; exit 2;; esac
+          if printf '%s' "$version" | grep -Eq -- '-[0-9]{8}\.[0-9]{6}-[0-9]+$'; then
+            echo 'snapshot versions are refused' >&2; exit 2
+          fi
+          case "$seen" in *$'\n'"$line"$'\n'*) echo 'duplicate artifact' >&2; exit 2;; esac
+          seen="$seen$line"$'\n'
+        done <<< "$ARTIFACTS"
+        [ -f "$SETTINGS" ] || { echo 'no repository manager settings' >&2; exit 2; }
+        [ -d "$OVERLAY" ] && [ -w "$OVERLAY" ] || { echo 'overlay workspace is not writable' >&2; exit 2; }
+        # No project: an empty working directory, so Maven reads no POM,
+        # .mvn directory or extension.
+        empty="$(mktemp -d /tmp/overlay.XXXXXX)"
+        cd "$empty"
+        while IFS= read -r line; do
+          echo "Resolving $line"
+          mvn -B -ntp -C -s "$SETTINGS" "-Dmaven.repo.local=$OVERLAY" "$plugin" "-Dartifact=$line" -Dtransitive=true
+        done <<< "$ARTIFACTS"
+        printf '%s\n%s\n' "ai-sdlc.dependency-overlay/v1 $OVERLAY_KEY" "$ARTIFACTS" > "$OVERLAY/.ai-sdlc-overlay"
+        files="$(find "$OVERLAY" -type f | wc -l | tr -d ' ')"
+        kib="$(du -sk "$OVERLAY" | cut -f1)"
+        printf '{"overlayKey":"%s","artifacts":%d,"files":%d,"kib":%d}' "$OVERLAY_KEY" "$count" "$files" "$kib" > "$RESULT"
+        echo "Resolved $count coordinates: $files files, $kib KiB"

@@ -376,7 +376,13 @@ A new release that is not in it has to come from a **candidate overlay**:
 - **Interface (for the trusted resolution stage, epic #1035 step 2).** Set
   `dependencies.overlayPath`, for example `/deps-overlay`, and name it as a
   second tail in the command:
-  `-Dmaven.repo.local.tail=/deps,/deps-overlay`. The overlay for a candidate
+  `-Dmaven.repo.local.tail=/deps,/deps-overlay`. Each tail entry must be a
+  local repository root. The overlay is written at its claim's root, so
+  `/deps-overlay` is right as it is. A base cache filled by
+  `maven-dependencies` holds its repository under `repository/`
+  (`-Dmaven.repo.local=$CACHE/repository`): either seal a cache whose root is
+  the repository, or name `/deps/repository` in the tail
+  (`-Dmaven.repo.local.tail=/deps/repository,/deps-overlay`). The overlay for a candidate
   is the claim `deps-overlay-<overlay key>` in `ai-sdlc-verifiers`, where
   `overlay key` is the sha256 of:
 
@@ -387,12 +393,13 @@ A new release that is not in it has to come from a **candidate overlay**:
   ```
 
   `tools/dependency_cache_install.py` provides `overlay_key` and
-  `overlay_claim_name`. The claim is handed over like a cache. It must be
-  bound, carry `ai-sdlc.io/dependency-key: <overlay key>` and the label
-  `ai-sdlc.io/dependency-state: sealed`, and use the same access modes. It
-  holds only what the update needs on top of the base cache: the stage
-  resolves the candidate's POMs through the repository manager without
-  running candidate code, and accepts only releases.
+  `overlay_claim_name`. The claim must be bound, carry
+  `ai-sdlc.io/dependency-key: <overlay key>` and the label
+  `ai-sdlc.io/dependency-state: sealed`, and use the same access modes. Its
+  root is a Maven local repository with the releases the update needs. The
+  [trusted resolution stage](#candidate-overlays) (`--dependency-overlay`)
+  fills and seals it from the version changes' coordinates, never from the
+  candidate's POM or code, and accepts only releases.
 - **With an overlay,** the candidate run attaches the claim read-only and
   mounts it read-only at `overlayPath` in the `tests` container. The
   baseline and cross runs build the base POMs and never see it.
@@ -405,6 +412,250 @@ A new release that is not in it has to come from a **candidate overlay**:
 The verifier only reads (`get`) the overlay claim with the permission it
 already has for caches. It never creates, writes or deletes one. Candidate
 code never gets network access.
+
+## Candidate overlays
+
+The trusted resolution stage (epic #1035 step 2, issue #1042) fills a
+candidate's overlay when its accepted dependency version update needs
+releases. Enable it with:
+
+```bash
+./install.sh local ... --profile verification --project-manifest manifest.json \
+  --tekton-ci --repository-manager nexus --repository-manager-accept-terms \
+  --dependency-overlay [--dependency-overlay-size 2Gi] [--dependency-overlay-wait 1200]
+```
+
+It requires the verification profile, a manifest with
+`verification.dependencies.overlayPath`, the Tekton CI catalog and a
+repository manager (in-cluster, or `--repository-manager-url` read
+anonymously; a `--repository-manager-credential-file` is refused for now).
+`--dependency-overlay-size` takes 1Gi to 999Gi (the canonical quantity form
+the admission policy compares). Off, the chart renders exactly as before.
+
+**Turning it off.** Omitting `--dependency-overlay` on a later install
+removes what the chart added (the sealer account, its RBAC, the admission
+policies, the API egress policy and the verifier's settings), so no new
+overlay is resolved and none is collected. Claims the tasks created stay:
+sealed `deps-overlay-*` claims in `ai-sdlc-verifiers` (the verifier still
+mounts a sealed one while the manifest keeps `overlayPath`), `resolving` work
+claims in `ai-sdlc-ci`, and finished overlay runs. Remove them with your own
+authority when they are no longer needed:
+
+```bash
+kubectl -n ai-sdlc-verifiers get pvc -o name | grep '/deps-overlay-' | xargs -r kubectl -n ai-sdlc-verifiers delete
+kubectl -n ai-sdlc-ci get pvc -o name | grep '/deps-overlay-' | xargs -r kubectl -n ai-sdlc-ci delete
+kubectl -n ai-sdlc-ci delete pipelinerun -l tekton.dev/pipeline=ai-sdlc-maven-dependency-overlay
+```
+
+Their volumes follow their storage class's reclaim policy (local-path:
+deleted). Never delete `deps-<key>` caches this way: they are not overlays.
+
+### Flow
+
+```text
+verifier (ai-sdlc-runtime)            ai-sdlc-ci                                   ai-sdlc-verifiers
+  decision: version changes  --create PipelineRun--> prepare (sealer)  creates deps-overlay-<key> (resolving)
+  coordinates only                                   resolve (runner)  dependency:get per coordinate --> repository manager
+  waits (bounded) for the claim                      seal (sealer)     moves the volume -------------> deps-overlay-<key> (sealed)
+  mounts it read-only in the candidate run <-------------------------------------------- the sealed claim
+```
+
+1. **Coordinates.** After building the trees, the verifier takes the
+   dependency version changes of every `pom.xml` whose change is only a
+   version update (the same computation the decision summary uses). Each
+   change to a new release of a literal `groupId` and `artifactId` becomes
+   `groupId:artifactId:version:jar`, or `:pom` for a managed BOM import
+   (`project.DependencyOverlayArtifacts`). A removed version needs nothing:
+   the managed version applies, and the base cache resolved it. A coordinate
+   that is a property reference cannot be resolved without the POM, so it is
+   left out (its release, missing offline, fails the candidate run). At most
+   32 distinct coordinates, sorted, joined by newlines. With more than 32,
+   no overlay is requested at all (not the first 32): the candidate runs with
+   the base cache only, and a missing release fails it offline
+   (`candidate-failed`). An update that large is not a version update anyway
+   (the verifier bounds those to 32 changes).
+2. **Request.** When the overlay claim for the candidate's key is not sealed
+   yet, the verifier, under current authority (the verification fence),
+   creates one PipelineRun `deps-overlay-<first 32 digits of the key>-<6 random
+   hexadecimal digits>` of `ai-sdlc-maven-dependency-overlay`, with the key,
+   the coordinates and the installation's claim settings. The run is not a
+   verification effect: it writes nothing the verification owns, and its
+   overlay serves every later verification of the same base and candidate
+   key files.
+3. **prepare** (`dependency-overlay-claim`, as `ai-sdlc-ci-overlay-sealer`)
+   creates the work claim `deps-overlay-<key>` in `ai-sdlc-ci`, labelled
+   `resolving` and annotated with the key, or reuses it after a failed
+   attempt of the same key.
+   When the sealed overlay exists already it ends as `sealed`. While an older
+   unfinished overlay run of the same key exists (by creation time, then
+   name, so of overlapping runs the oldest always proceeds) it ends as `busy`
+   (one writer per key) without creating anything. That prepare is a short
+   fetch pod that ends at once: it never holds the slot the older run's
+   resolve pod needs (the CI fetch quota admits one pod at a time). In both
+   cases resolve and seal are skipped (`when` on prepare's `state` result)
+   and the run succeeds, so the verifier keeps waiting for the claim the
+   older run seals. The verifier can only read its own run (no list
+   permission in `ai-sdlc-ci`), so if the older run fails, it notices only
+   when its wait ends and the candidate runs without an overlay (the safe
+   side); a later verification requests a new run. It refuses to reuse a work claim whose size, access
+   mode or class differ from the installation's (it names the claim to
+   delete). A run's name must be `deps-overlay-<first 32 digits of the
+   key>-<suffix>`, also for a run an administrator starts by hand.
+4. **resolve** (`maven-dependency-overlay`, as the token-free runner,
+   egress label `ai-sdlc.io/ci-egress: repository-manager`) waits for the
+   network policy, checks the coordinates again, and runs, in an empty
+   directory, for each one:
+
+   ```bash
+   mvn -B -ntp -C -s <ai-sdlc-maven-settings>/settings.xml -Dmaven.repo.local=<work claim> \
+     org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get -Dartifact=<g:a:v:packaging> -Dtransitive=true
+   ```
+
+   The image is the catalog's pinned Maven image. Maven reads no project, so
+   no POM, `.mvn` directory, extension or repository plugin is involved;
+   `dependency:get` downloads and never runs what it downloads. The claim's
+   root becomes the local repository: the closure of the coordinates, their
+   parent POMs and the pinned plugin's own artifacts (a few MB), plus the
+   marker `.ai-sdlc-overlay` (key and coordinates). It is not a difference
+   with the base cache: that cache is a sealed volume in another namespace
+   that the task cannot read, and a duplicate release is harmless. Any
+   failure fails the task, so seal never runs.
+5. **seal** (as the sealer) checks the work claim (bound, its key,
+   `resolving`) and its volume (bound to that claim's UID, no
+   `ReadWriteOncePod`). It moves the volume's claim reference to
+   `ai-sdlc-verifiers/deps-overlay-<key>` with a JSON patch whose first
+   operation tests the work claim's UID, creates that claim already labelled
+   `sealed` and bound to the volume (class, modes and size copied from it),
+   waits for it to bind, then deletes the work claim (it goes once the
+   finished resolve pod is collected). A rerun resumes after the move (the
+   work claim may then read `Lost`; the volume's claim reference identifies
+   the move) or after the claim was created, and is idempotent once sealed. It then collects old objects (below).
+6. **Wait.** The verifier polls every 5 seconds for the sealed claim,
+   renewing its verification claim. It stops when the claim is sealed, when
+   the run failed or no longer exists, or when the wait ends. A run that
+   succeeded without sealing (it yielded as `busy`) does not end the wait.
+   The wait is the configured `--dependency-overlay-wait` (default 1200
+   seconds, at most 1800: one run is bounded to 900 seconds, plus its wait
+   for the CI fetch pod), and never
+   so long that the runs' own deadline plus two minutes would outlive the
+   command. Without a sealed overlay the candidate runs without one: a
+   release missing from the base cache fails offline and the candidate is
+   refused as `candidate-failed`. That is the safe side; no stop is added.
+
+### Trust and least privilege
+
+- **Only the resolver writes overlays.** `ai-sdlc-ci-overlay-sealer`
+  (ServiceAccount in `ai-sdlc-ci`, no token by default) is the only identity
+  that can create overlay claims, and only the overlay pipeline's prepare and
+  seal tasks may run as it, with a token (catalog admission). Those tasks
+  mount no workspace and run no Maven or repository code: their inputs are
+  the key and the claim settings.
+- **RBAC (chart, `templates/dependency-overlay.yaml`):**
+
+  | Identity | Where | Verbs |
+  |---|---|---|
+  | `ai-sdlc-ci-overlay-sealer` | cluster | `persistentvolumes`: `get`, `patch` |
+  | `ai-sdlc-ci-overlay-sealer` | `ai-sdlc-ci` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete`; `pipelineruns`: `list`, `delete` |
+  | `ai-sdlc-ci-overlay-sealer` | `ai-sdlc-verifiers` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete` |
+  | `ai-sdlc-verification-controller` | `ai-sdlc-ci` | `pipelineruns`: `create`, `get` |
+
+  No identity gains `update`, pods, ConfigMaps, Secrets or network policies.
+  The verifier's Role in `ai-sdlc-verifiers` is unchanged (it still only
+  reads claims).
+- **Admission (`files/dependency-overlay-policies.yaml`).** RBAC cannot bound
+  names or contents, so ValidatingAdmissionPolicies do:
+  - `ai-sdlc-verifier-dependency-overlay-runs`: the verifier creates only
+    overlay runs, named from their key, with exactly the key, the
+    coordinates and the installation's size, class and access mode, its own
+    key's work claim and the `ai-sdlc-maven-settings` ConfigMap, and the
+    sealer account on prepare and seal only, with nothing else overridden.
+  - `ai-sdlc-ci-overlay-sealer-claims`: the sealer creates only
+    `deps-overlay-<key>` claims annotated with their key, without a data
+    source or selector, always with the installation's size and access mode
+    and a non-empty class (the configured one; with none configured, the
+    default class the API server assigns, which admission cannot tell from
+    an explicit one). In `ai-sdlc-ci` the claim is labelled `resolving` and
+    dynamically provisioned (no volume name). In `ai-sdlc-verifiers` it is
+    labelled `sealed` and names a dynamically provisioned volume
+    (`pvc-<UID>`), never an arbitrary one. It never updates a claim,
+    and deletes only `deps-overlay-*` claims (never a `deps-<key>` cache).
+  - `ai-sdlc-ci-overlay-sealer-volumes`: a volume update applies only to a
+    dynamically provisioned volume (`pvc-<UID>` with the
+    `pv.kubernetes.io/provisioned-by` annotation) and only moves the claim
+    reference from `ai-sdlc-ci/deps-overlay-<key>` to the same name in
+    `ai-sdlc-verifiers`, without a UID; every other spec field and the
+    metadata stay unchanged. So the sealer cannot capture a cache, a source
+    checkout or any other volume.
+  - `ai-sdlc-ci-overlay-sealer-runs`: it deletes only finished overlay runs.
+  - The catalog's `ai-sdlc-ci-pipelineruns` checks, for everyone: only
+    cluster administrators and the verifier may run the overlay pipeline; the
+    key, its own work claim and 1-32 release coordinates (the grammar of
+    `project.ValidOverlayArtifactsParam`); the sealer account only on its
+    prepare and seal tasks.
+- **Network.** With the in-cluster manager, resolve reaches only the manager
+  pods on TCP 8081 (the catalog's `ai-sdlc-ci-repository-manager` policy),
+  with no DNS. With `--repository-manager-url`, the installer's
+  `ai-sdlc-ci-repository-manager-external` policy applies instead: cluster DNS
+  and the manager URL's port on the `--repository-manager-egress-cidr`
+  networks (by default any public address). NetworkPolicy cannot match a host
+  name, so narrow those networks to the manager's addresses; the settings
+  file only names the manager, and the task passes no other repository. prepare and seal (label
+  `ai-sdlc.io/ci-egress: kube-api`) reach only the API server addresses
+  (`ai-sdlc-ci-kube-api`, rendered from `candidate.apiServerCIDRs`). The
+  verifier namespace keeps its single deny-all policy.
+- **Validated inputs only.** The coordinates come from the dependency
+  version changes the verifier itself computed between the base and the
+  candidate POMs, each of which is only a version update, and are checked
+  three times (verifier, admission, task). A candidate cannot name a
+  repository, a plugin, a file or an option.
+- **Read-only use.** The candidate run attaches the sealed claim read-only
+  and mounts it read-only; baseline and cross runs never see it. Nothing in
+  `ai-sdlc-verifiers` can write a sealed volume.
+- **Limits.** A BOM update resolves the BOM's POM, not every version it
+  manages; a managed version that moved and is missing from the base cache
+  fails the candidate offline. A `dependencyManagement` version in the
+  candidate project can select a transitive version other than the one
+  `dependency:get` resolved from the artifact's own POM; if that version is
+  not in the base cache either, the candidate fails offline. Both fail on
+  the safe side.
+
+### Collection
+
+After each seal, the sealer deletes, at most 32 objects per run, each with
+its listed UID as a precondition (a newer object of the same name is left
+alone):
+
+- sealed overlays in `ai-sdlc-verifiers` beyond the 16 newest (the one just
+  sealed always counts and is kept) or older than 7 days;
+- work claims in `ai-sdlc-ci` labelled `resolving` older than 7 days (failed
+  attempts nobody retried);
+- finished overlay runs completed more than an hour ago (with their pods,
+  which releases the moved work claims).
+
+An overlay in use by a running candidate pod stays until the pod ends
+(Kubernetes claim protection). A collected overlay is resolved again by the
+next verification that needs it.
+
+### Storage
+
+The work claim is `ReadWriteOnce` on the default class, or the shared
+`ReadWriteMany` class `ai-sdlc-shared` on a kind cluster created with
+`--workers --shared-storage`, with `--dependency-overlay-size` (default
+2Gi). The node placement rules of [caches](#3-ai-sdlc-verification-with-a-sealed-cache)
+apply: with node-local ReadWriteOnce storage, the resolve pod's node binds the
+volume, and Tekton's default pod template places CI pods on the CI worker
+with the base cache.
+
+### Deployment impact
+
+In place: re-run the same `./install.sh local` command with
+`--dependency-overlay` added. The installer applies the Tekton catalog (with
+the two new Tasks, the pipeline and the admission rules) before the chart,
+and the chart adds the sealer account, its RBAC, the admission policies and
+the verifier's settings, which restarts the verifier pod (its environment
+changes). No cluster recreation and no data migration. A verifier image that
+predates this change ignores the setting and keeps the read-only overlay
+check.
 
 ## Measurements (os-santiago/quarkus-super-heroes, rest-villains)
 
@@ -486,7 +737,7 @@ review and easy to get wrong. The flow is:
    described in [dependency version updates](#dependency-version-updates): a
    `pom.xml` change limited to `<version>` updates of declared dependencies
    is accepted, and the new releases come from a sealed, per-candidate
-   overlay (epic #1035 step 2 fills it). Any other change to a key file stays
+   overlay ([candidate overlays](#candidate-overlays) fills it). Any other change to a key file stays
    `harness-changed`. npm key files (`package.json`, `package-lock.json`) are
    still refused as `harness-changed`. They are verified by the Tekton test
    tasks instead. A safe npm design would accept a lockfile only when it is
@@ -527,7 +778,12 @@ review and easy to get wrong. The flow is:
 - Automatic cache fill and seal per base revision (Tekton trigger on
   base-branch pushes that change key files), and pruning of old `deps-*`
   claims.
-- The trusted resolution stage that fills a candidate's dependency overlay
-  (epic #1035 step 2), and verification of npm dependency-update candidates.
+- Verification of npm dependency-update candidates.
+- The generator's `build_test` tool and delivery (`maven-image`) still read
+  only the base cache: a dependency update's new releases reach them only
+  after the base-head refresh (epic #1035 step 4). Mounting the candidate's
+  overlay as an extra read-only tail in `build_test` is a follow-up.
+- The overlay stage reads an external repository manager anonymously; an
+  authenticated external manager is a follow-up.
 - An npm shared cache claim for Tekton test tasks, filled by
   `npm ci --ignore-scripts` on the base revision.

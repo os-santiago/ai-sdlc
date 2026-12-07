@@ -171,6 +171,13 @@ func main() {
 	// independent review and failure summaries; the chart refuses other
 	// combinations.
 	verificationRepair := reviewEnabled && os.Getenv("AI_SDLC_VERIFICATION_REPAIR") == "true" && os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true"
+	// Trusted resolution of candidate dependency overlays
+	// (docs/operations/dependency-cache.md#candidate-overlays); off unless
+	// the chart enables it.
+	overlays, err := verificationflow.ParseOverlayResolution(os.Getenv)
+	if err != nil {
+		log.Fatal("invalid dependency overlay configuration")
+	}
 	stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 		config, _, err := execution.LoadRuntime(os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"))
 		if err != nil {
@@ -184,7 +191,7 @@ func main() {
 		// Recheck the complete installation config, including pinned images, before every effect.
 		sealed, _ := json.Marshal(config)
 		r := verificationflow.Runtime{DB: c.DB, Load: newLoader(workspacebundle.Digest(sealed)), Client: client, Image: config.Placement.WorkerImage, MailboxImage: config.Placement.MailboxImage, RuntimeClass: config.Placement.SandboxRuntimeClass(), Source: source,
-			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair}
+			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair, DependencyOverlay: overlays}
 		var reviewPoll queuePoll
 		if reviewEnabled {
 			review := reviewflow.Runtime{DB: c.DB, Policy: r.Load, Load: loadReview, Client: client, Source: source}
