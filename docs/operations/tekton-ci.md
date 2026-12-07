@@ -93,9 +93,11 @@ its history, so removal is a deliberate operator action
 
 ## The catalog
 
-Tasks and Pipelines in namespace `ai-sdlc-ci`. Each pipeline starts with
-`source-checkout` and publishes `commit` and `summary`; `ai-sdlc-maven-image`
-also publishes `image`.
+Tasks and Pipelines in namespace `ai-sdlc-ci`. Each pipeline but the
+dependency overlay one starts with `source-checkout` and publishes `commit`
+and `summary`; `ai-sdlc-maven-image` also publishes `image`.
+`ai-sdlc-maven-dependency-overlay` checks out nothing: its inputs are release
+coordinates, and it publishes `summary` and `claim`.
 
 | Pipeline | Task | Network | Candidate code |
 | --- | --- | --- | --- |
@@ -106,6 +108,7 @@ also publishes `image`.
 | `ai-sdlc-maven-image` | `maven-build-test` (`-DskipTests -DskipITs`), then `oci-image-append` | none, then the delivery registry only (TCP 5000, no DNS) | yes in the build (offline, sandboxed); the append task runs none |
 | `ai-sdlc-maven-build-test-browser` | `maven-build-test`, maven step in the pinned Playwright Java toolchain image | none | yes (offline) |
 | `ai-sdlc-maven-dependencies-browser` | `maven-dependencies`, maven step in the pinned Playwright Java toolchain image | DNS + public HTTPS | trusted base-branch head only |
+| `ai-sdlc-maven-dependency-overlay` | `dependency-overlay-claim` (prepare), `maven-dependency-overlay`, `dependency-overlay-claim` (seal) | the API server only (prepare, seal); the repository manager only (resolve) | no: release coordinates only ([candidate overlays](dependency-cache.md#candidate-overlays)) |
 
 **Browser variants (`-browser`).** A module whose tests drive a browser (the
 Playwright `UIResourceTests` of quarkus-super-heroes) runs in the `-browser`
@@ -511,12 +514,13 @@ public HTTPS.
 The catalog also ships `ai-sdlc-ci-repository-manager`: pods labelled
 `ai-sdlc.io/ci-egress: repository-manager` reach only the in-cluster
 [repository manager](repository-manager.md) pods on TCP 8081, with no DNS.
-Only trusted dependency stages may carry it, never a task that runs candidate
-code. With a repository manager selected, the installer applies
-`maven-dependencies` with that label instead of `fetch`, and with the
-manager's consumer settings mounted
+Only trusted dependency stages carry it, never a task that runs candidate
+code: `maven-dependency-overlay`, whose only inputs are release coordinates,
+and, with a repository manager selected, `maven-dependencies`, which the
+installer applies with that label instead of `fetch` and with the manager's
+consumer settings mounted
 ([dependency cache](dependency-cache.md#the-ci-side-of-the-contract) describes the
-mode); the committed Task bytes stay the public-HTTPS mode.
+mode); the committed `maven-dependencies` bytes stay the public-HTTPS mode.
 
 ### Security boundaries and network exposure
 
@@ -526,7 +530,12 @@ code, so the build and test phases are equally untrusted; they run only in
 
 - **No credentials.** The `ai-sdlc-ci-runner` ServiceAccount has no Role and
   `automountServiceAccountToken: false`, as does the namespace's `default`
-  account; the run's pod template repeats it. No `valueFrom` or `envFrom`
+  account; the run's pod template repeats it. The one exception is the
+  dependency overlay pipeline's prepare and seal tasks, which run as
+  `ai-sdlc-ci-overlay-sealer` with a token, mount no workspace, run no
+  repository code, and reach only the API server; the chart grants and
+  bounds that account only with `--dependency-overlay`
+  ([candidate overlays](dependency-cache.md#candidate-overlays)). No `valueFrom` or `envFrom`
   appears in any committed Task, and the only Secret volume is the registry
   push credential, in the push step of `oci-image-append` (tests enforce
   this). The one installer-applied exception: with an external repository

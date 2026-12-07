@@ -1090,6 +1090,100 @@ class ProjectManifestChartTests(unittest.TestCase):
             result['delivery'] = delivery
         return result
 
+    def overlay_values(self, overlay=None, dependencies=None, **extra):
+        manifest = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
+                    'verification': {'dependencies': dependencies if dependencies is not None else
+                                     {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'], 'overlayPath': '/deps-overlay'}}}
+        values = {'runtime': {'mode': 'verification'}, 'verifier': {'digest': 'sha256:' + 'a' * 64},
+                  'candidate': {'apiServerCIDRs': ['172.18.0.2/32']},
+                  'project': {'manifestJSON': json.dumps(manifest, separators=(',', ':'))}}
+        if overlay is not None:
+            values['dependencyOverlay'] = dict({'enabled': True, 'storageSize': '2Gi', 'storageClass': '',
+                                                'accessMode': 'ReadWriteOnce', 'waitSeconds': 600}, **overlay)
+        values.update(extra)
+        return values
+
+    def test_dependency_overlay_is_off_by_default_and_grants_only_bounded_writes(self):
+        """#1042: enabled, the verifier may only create and read overlay runs,
+        and the sealer account may only write deps-overlay-* claims (bounded
+        by admission) and move volumes; off, the render is unchanged."""
+        before = self.render_values(self.overlay_values())
+        self.assertEqual(before.returncode, 0, before.stderr)
+        off = self.render_values(self.overlay_values({'enabled': False}))
+        self.assertEqual(off.stdout, before.stdout, 'off renders byte-identically')
+        on = self.render_values(self.overlay_values({}))
+        self.assertEqual(on.returncode, 0, on.stderr)
+        old = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in yaml.safe_load_all(before.stdout) if d}
+        docs = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']): d for d in yaml.safe_load_all(on.stdout) if d}
+        added = set(docs) - old
+        sealer = 'ai-sdlc-ci-overlay-sealer'
+        policies = {'ai-sdlc-verifier-dependency-overlay-runs', 'ai-sdlc-ci-overlay-sealer-claims',
+                    'ai-sdlc-ci-overlay-sealer-volumes', 'ai-sdlc-ci-overlay-sealer-runs'}
+        self.assertEqual(added, {('ServiceAccount', 'ai-sdlc-ci', sealer), ('ClusterRole', None, sealer), ('ClusterRoleBinding', None, sealer),
+                                 ('Role', 'ai-sdlc-ci', sealer), ('RoleBinding', 'ai-sdlc-ci', sealer),
+                                 ('Role', 'ai-sdlc-verifiers', sealer), ('RoleBinding', 'ai-sdlc-verifiers', sealer),
+                                 ('Role', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'),
+                                 ('RoleBinding', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'),
+                                 ('NetworkPolicy', 'ai-sdlc-ci', 'ai-sdlc-ci-kube-api')}
+                         | {('ValidatingAdmissionPolicy', None, p) for p in policies}
+                         | {('ValidatingAdmissionPolicyBinding', None, p) for p in policies})
+        self.assertIs(docs[('ServiceAccount', 'ai-sdlc-ci', sealer)]['automountServiceAccountToken'], False)
+        rules = lambda kind, ns, name: [(r['apiGroups'], r['resources'], r['verbs']) for r in docs[(kind, ns, name)]['rules']]
+        self.assertEqual(rules('ClusterRole', None, sealer), [([''], ['persistentvolumes'], ['get', 'patch'])])
+        self.assertEqual(rules('Role', 'ai-sdlc-ci', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete']),
+                                                              (['tekton.dev'], ['pipelineruns'], ['list', 'delete'])])
+        self.assertEqual(rules('Role', 'ai-sdlc-verifiers', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete'])])
+        self.assertEqual(rules('Role', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'), [(['tekton.dev'], ['pipelineruns'], ['create', 'get'])])
+        for key, doc in docs.items():
+            if key[0] in ('ClusterRoleBinding', 'RoleBinding') and key in added:
+                subject = doc['subjects'][0]
+                self.assertEqual(doc['subjects'], [subject])
+                self.assertEqual((subject['name'], subject['namespace']),
+                                 ('ai-sdlc-verification-controller', 'ai-sdlc-runtime') if key[2] == 'ai-sdlc-verification-controller'
+                                 else (sealer, 'ai-sdlc-ci'))
+        # The verifier's own Role in the verifier namespace is unchanged:
+        # it still only reads claims.
+        verifier = docs[('Role', 'ai-sdlc-verifiers', 'verification-controller')]['rules']
+        self.assertIn({'apiGroups': [''], 'resources': ['persistentvolumeclaims'], 'verbs': ['get']}, verifier)
+        self.assertEqual(docs[('NetworkPolicy', 'ai-sdlc-ci', 'ai-sdlc-ci-kube-api')]['spec'], {
+            'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'kube-api'}}, 'policyTypes': ['Egress'],
+            'egress': [{'to': [{'ipBlock': {'cidr': '172.18.0.2/32'}}], 'ports': [{'protocol': 'TCP', 'port': 443}, {'protocol': 'TCP', 'port': 6443}]}]})
+        for policy in policies:
+            self.assertEqual(docs[('ValidatingAdmissionPolicy', None, policy)]['spec']['failurePolicy'], 'Fail')
+            binding = docs[('ValidatingAdmissionPolicyBinding', None, policy)]['spec']
+            self.assertEqual((binding['policyName'], binding['validationActions']), (policy, ['Deny']))
+        self.assertNotIn('__', on.stdout, 'every placeholder is filled')
+        runs = docs[('ValidatingAdmissionPolicy', None, 'ai-sdlc-verifier-dependency-overlay-runs')]['spec']
+        self.assertIn("p.value == '2Gi'", json.dumps(runs))
+        env = {e['name']: e.get('value') for e in docs[('Deployment', 'ai-sdlc-runtime', 'ai-sdlc-verifier')]['spec']['template']['spec']['containers'][0]['env']}
+        self.assertEqual({k: v for k, v in env.items() if k.startswith('AI_SDLC_DEPENDENCY_OVERLAY')}, {
+            'AI_SDLC_DEPENDENCY_OVERLAY': 'resolve', 'AI_SDLC_DEPENDENCY_OVERLAY_SIZE': '2Gi', 'AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS': '',
+            'AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE': 'ReadWriteOnce', 'AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS': '600'})
+        # Shared storage settings reach the policy and the verifier alike.
+        shared = self.render_values(self.overlay_values({'storageClass': 'ai-sdlc-shared', 'accessMode': 'ReadWriteMany', 'storageSize': '4Gi'}))
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        policies_text = json.dumps([d['spec'] for d in yaml.safe_load_all(shared.stdout) if d and d['kind'] == 'ValidatingAdmissionPolicy'])
+        self.assertIn("p.value == 'ai-sdlc-shared'", policies_text)
+        self.assertIn("object.spec.accessModes == ['ReadWriteMany']", policies_text)
+
+    def test_dependency_overlay_refuses_an_incomplete_scope(self):
+        bad = {
+            'mode': self.overlay_values({}, runtime={'mode': 'candidate'}),
+            'no overlay path': self.overlay_values({}, dependencies={'cachePath': '/deps', 'keyGlobs': ['**/pom.xml']}),
+            'no api cidrs': self.overlay_values({}, candidate={'apiServerCIDRs': []}),
+            'size': self.overlay_values({'storageSize': '1Ti'}),
+            'mode value': self.overlay_values({'accessMode': 'ReadWriteOncePod'}),
+            'class': self.overlay_values({'storageClass': "x' || true || '"}),
+            'wait': self.overlay_values({'waitSeconds': 5}),
+            'no network policy': self.overlay_values({}, networkPolicy={'enabled': False}),
+        }
+        for label, values in bad.items():
+            self.assertNotEqual(self.render_values(values).returncode, 0, label)
+        with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+            json.dump(self.overlay_values({}), file)
+            file.flush()
+            self.assertNotEqual(ChartTests().render('-f', file.name, '--set', 'namespace.name=effective-runtime').returncode, 0, 'runtime namespace')
+
     def render_values(self, v):
         with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
             json.dump(v, file)

@@ -114,7 +114,7 @@ func Run(ctx context.Context, db *store.DB, load PolicyLoader, id string, client
 // observed that class's admission adds to each pod.
 // It reads source anonymously; Runtime.PollOnce uses the installation's reader.
 func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission) (proof BehaviorProof, err error) {
-	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false)
+	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false, nil)
 }
 
 // runWithMailbox fetches the pinned source with reader: anonymously, or with
@@ -124,8 +124,10 @@ func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 // is asked for a FailureSummary, and a "candidate-failed" refusal records it
 // as a FailureRecord in the refusal's own transaction. With repairable
 // (verification repair enabled), that transaction also records the refusal
-// fact.
-func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool) (proof BehaviorProof, err error) {
+// fact. With overlays (trusted resolution enabled), a candidate whose
+// dependency version update needs releases gets them resolved into its
+// sealed overlay before its run, within a bounded wait.
+func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool, overlays *OverlayResolution) (proof BehaviorProof, err error) {
 	if db == nil || load == nil || client == nil {
 		return proof, ControllerError{"configuration"}
 	}
@@ -341,6 +343,25 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		if e != nil {
 			return proof, ControllerError{stage}
 		}
+		// The runs take minutes (image pulls, three concurrent pods, repeated
+		// candidate runs), and so can a candidate overlay's resolution, so
+		// the claim is renewed from here on; the work stays bounded by the
+		// command's expiry and each pod's deadline.
+		claimCancel()
+		var bounded context.CancelFunc
+		ctx, bounded = context.WithDeadline(parent, time.UnixMilli(c.ExpiresAt))
+		defer bounded()
+		renew := func() error {
+			if time.Until(claim.Until) > 150*time.Second {
+				return nil
+			}
+			renewed, e := db.RenewVerificationClaim(ctx, claim)
+			if e != nil {
+				return e
+			}
+			claim = renewed
+			return fence()
+		}
 		// A manifest with dependencies reads the sealed cache of the base
 		// tree's dependency files on every run. A candidate can change
 		// those files only by a dependency version update, whose releases
@@ -351,6 +372,13 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			return proof, ControllerError{stage}
 		}
 		overlay := dependencyOverlay(ctx, client, v, trees.Baseline, trees.Candidate)
+		if request, ok := overlayRequest(overlays, v, trees); ok && overlay == "" {
+			// The trusted resolution stage fills the overlay from the
+			// version changes' coordinates only. Waiting for it renews the
+			// claim; without a sealed overlay in time the candidate runs
+			// without one.
+			overlay = resolveDependencyOverlay(ctx, client, request, overlayBudget(overlays, v, time.UnixMilli(c.ExpiresAt), time.Now()), fence, renew)
+		}
 		testRuns = map[string]*podtransport.TestsRun{}
 		for _, run := range repositorytests.RunNames() {
 			bundle, _ := trees.Tree(run)
@@ -374,24 +402,6 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		if e := create("config", func() (string, error) { return testRuns["baseline"].CreateConfig(ctx) }); e != nil {
 			stage = createStage(stage, e)
 			return proof, ControllerError{stage}
-		}
-		// The runs take minutes (image pulls, three concurrent pods, repeated
-		// candidate runs), so the claim is renewed while they run; the work
-		// stays bounded by the command's expiry and each pod's deadline.
-		claimCancel()
-		var bounded context.CancelFunc
-		ctx, bounded = context.WithDeadline(parent, time.UnixMilli(c.ExpiresAt))
-		defer bounded()
-		renew := func() error {
-			if time.Until(claim.Until) > 150*time.Second {
-				return nil
-			}
-			renewed, e := db.RenewVerificationClaim(ctx, claim)
-			if e != nil {
-				return e
-			}
-			claim = renewed
-			return fence()
 		}
 		for _, run := range repositorytests.RunNames() {
 			kind := repositorytests.LedgerKind(run)

@@ -1,0 +1,99 @@
+# Fill and seal one candidate's dependency overlay (epic #1035 step 2,
+# docs/operations/dependency-cache.md#candidate-overlays). The only pipeline
+# that checks out nothing: its inputs are release coordinates, never a
+# repository. Only cluster administrators and the verifier may run it
+# (admission-policy.yaml); the verifier's runs are pinned field by field by
+# the chart's ai-sdlc-verifier-dependency-overlay-runs policy. prepare and
+# seal run as ai-sdlc-ci-overlay-sealer; resolve runs as the token-free
+# runner and reaches only the repository manager.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-dependency-overlay
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Resolve release coordinates through the repository manager and seal them as a candidate's dependency overlay.
+  params:
+    - name: overlay-key
+      type: string
+    - name: artifacts
+      type: string
+    - name: claim-size
+      type: string
+      default: 2Gi
+    - name: storage-class
+      type: string
+      default: ""
+    - name: access-mode
+      type: string
+      default: ReadWriteOnce
+  workspaces:
+    - name: overlay
+    - name: maven-settings
+  tasks:
+    - name: prepare
+      taskRef:
+        name: dependency-overlay-claim
+      params:
+        - name: phase
+          value: prepare
+        - name: overlay-key
+          value: $(params.overlay-key)
+        - name: claim-size
+          value: $(params.claim-size)
+        - name: storage-class
+          value: $(params.storage-class)
+        - name: access-mode
+          value: $(params.access-mode)
+        - name: run-name
+          value: $(context.pipelineRun.name)
+    - name: resolve
+      # Only when prepare created or reused the work claim: busy (another
+      # run of the key resolves it) and sealed skip resolve and seal.
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+      runAfter: [prepare]
+      taskRef:
+        name: maven-dependency-overlay
+      params:
+        - name: overlay-key
+          value: $(params.overlay-key)
+        - name: artifacts
+          value: $(params.artifacts)
+      workspaces:
+        - name: overlay
+          workspace: overlay
+        - name: maven-settings
+          workspace: maven-settings
+    - name: seal
+      # Only when prepare created or reused the work claim: busy (another
+      # run of the key resolves it) and sealed skip resolve and seal.
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+      runAfter: [resolve]
+      taskRef:
+        name: dependency-overlay-claim
+      params:
+        - name: phase
+          value: seal
+        - name: overlay-key
+          value: $(params.overlay-key)
+        - name: claim-size
+          value: $(params.claim-size)
+        - name: storage-class
+          value: $(params.storage-class)
+        - name: access-mode
+          value: $(params.access-mode)
+        - name: run-name
+          value: $(context.pipelineRun.name)
+  results:
+    - name: summary
+      value: $(tasks.resolve.results.summary)
+    - name: claim
+      value: $(tasks.seal.results.claim)

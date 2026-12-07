@@ -54,9 +54,11 @@ and the consumer contract below.
   path to `maven-build-test`, verification pods or any task that runs
   candidate code. Only a pod labelled `ai-sdlc.io/ci-egress:
   repository-manager` in `ai-sdlc-ci` reaches the manager, and only trusted
-  dependency stages may carry that label: the base-revision cache fill
-  `maven-dependencies` (and its `-browser` variant), which the installer
-  applies with it when a manager is selected.
+  dependency stages may carry that label: the
+  [candidate overlay](dependency-cache.md#candidate-overlays) resolution
+  task, whose only inputs are release coordinates, and the base-revision
+  cache fill `maven-dependencies` (and its `-browser` variant), which the
+  installer applies with it when a manager is selected.
 
 ## The in-cluster manager
 

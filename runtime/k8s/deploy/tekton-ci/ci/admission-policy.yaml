@@ -55,7 +55,7 @@ spec:
            object.spec.taskRunTemplate.podTemplate.runtimeClassName in ['ai-sdlc-offline']) &&
           !has(object.spec.taskRunTemplate.podTemplate.priorityClassName))) &&
         (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
-          s.all(k, k in ['pipelineTaskName', 'podTemplate', 'stepSpecs', 'sidecarSpecs', 'computeResources', 'metadata']) &&
+          s.all(k, k in ['pipelineTaskName', 'serviceAccountName', 'podTemplate', 'stepSpecs', 'sidecarSpecs', 'computeResources', 'metadata']) &&
           (!has(s.podTemplate) ||
            (s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName']) &&
             (!has(s.podTemplate.runtimeClassName) || s.podTemplate.runtimeClassName in ['ai-sdlc-offline']) &&
@@ -69,7 +69,8 @@ spec:
     - expression: >-
         has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
         object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
-                                         'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser']
+                                         'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
+                                         'ai-sdlc-maven-dependency-overlay']
       message: only the reviewed catalog pipelines may run
     # The maven step's image is a Task parameter that only the reviewed
     # Pipelines set (the -browser pipelines pin the Playwright image); a run
@@ -85,12 +86,19 @@ spec:
          !has(object.spec.taskRunTemplate.podTemplate.automountServiceAccountToken) ||
          object.spec.taskRunTemplate.podTemplate.automountServiceAccountToken == false)
       message: runs use the token-free ai-sdlc-ci-runner account
+    # One exception: the dependency overlay pipeline's prepare and seal
+    # tasks (Task dependency-overlay-claim, which mounts no workspace and
+    # runs no repository or Maven code) hand the overlay over as
+    # ai-sdlc-ci-overlay-sealer, with its token; the chart grants that
+    # account its verbs and bounds them (templates/dependency-overlay.yaml).
     - expression: >-
         !has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
-          (!has(s.serviceAccountName) || s.serviceAccountName == 'ai-sdlc-ci-runner') &&
-          (!has(s.podTemplate) || !has(s.podTemplate.automountServiceAccountToken) ||
-           s.podTemplate.automountServiceAccountToken == false))
-      message: per-task overrides keep the token-free runner account
+          (object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay' && s.pipelineTaskName in ['prepare', 'seal'] &&
+           has(s.serviceAccountName) && s.serviceAccountName == 'ai-sdlc-ci-overlay-sealer') ||
+          ((!has(s.serviceAccountName) || s.serviceAccountName == 'ai-sdlc-ci-runner') &&
+           (!has(s.podTemplate) || !has(s.podTemplate.automountServiceAccountToken) ||
+            s.podTemplate.automountServiceAccountToken == false)))
+      message: per-task overrides keep the token-free runner account, except the overlay pipeline's prepare and seal tasks, which run as ai-sdlc-ci-overlay-sealer
     - expression: >-
         (!has(object.metadata.labels) || !('ai-sdlc.io/ci-egress' in object.metadata.labels)) &&
         (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
@@ -109,6 +117,31 @@ spec:
         request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins') ||
         request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
       message: only cluster administrators and the delivery controller may run maven-dependencies (and its browser variant), which writes a shared cache
+    # The dependency overlay pipeline (epic #1035 step 2) seals what it
+    # resolves into the verifier namespace. Besides cluster administrators,
+    # only the verifier may run it; the chart's
+    # ai-sdlc-verifier-dependency-overlay-runs policy pins the verifier's
+    # runs field by field. Its inputs are release coordinates, checked here
+    # for everyone with the grammar of project.ValidOverlayArtifactsParam,
+    # and its work claim is its own key's.
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-overlay' ||
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
+      message: only cluster administrators and the verifier may run the dependency overlay pipeline
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-overlay' ||
+        (has(object.spec.params) &&
+         object.spec.params.exists_one(p, has(p.name) && p.name == 'overlay-key' && has(p.value) && type(p.value) == string &&
+           p.value.matches('^[0-9a-f]{64}$') &&
+           has(object.spec.workspaces) && object.spec.workspaces.exists_one(w, w.name == 'overlay') &&
+           object.spec.workspaces.exists(w, w.name == 'overlay' && has(w.persistentVolumeClaim) &&
+             w.persistentVolumeClaim.claimName == 'deps-overlay-' + p.value)) &&
+         object.spec.params.exists_one(p, has(p.name) && p.name == 'artifacts' && has(p.value) && type(p.value) == string &&
+           p.value.split('\n').size() <= 32 &&
+           p.value.split('\n').all(l, l.matches('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)$') &&
+             !l.split(':')[2].upperAscii().contains('SNAPSHOT') && !l.matches('-[0-9]{8}[.][0-9]{6}-[0-9]+:(jar|pom)$'))))
+      message: a dependency overlay run takes its key, its own key's work claim and 1-32 release coordinates
     # Its image task mounts the registry push credential. Besides cluster
     # administrators, only the delivery controller's service account may run
     # it (docs/operations/delivery-controller.md); that account may run
@@ -141,10 +174,17 @@ spec:
               (has(w.persistentVolumeClaim.readOnly) && w.persistentVolumeClaim.readOnly == true))) ||
             (w.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$') &&
              object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] &&
-             request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')))))
+             request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')))) ||
+          (w.name == 'overlay' && w.all(k, k in ['name', 'persistentVolumeClaim']) && has(w.persistentVolumeClaim) &&
+           w.persistentVolumeClaim.all(k, k in ['claimName']) &&
+           w.persistentVolumeClaim.claimName.matches('^deps-overlay-[0-9a-f]{64}$') &&
+           object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay') ||
+          (w.name == 'maven-settings' && w.all(k, k in ['name', 'configMap']) && w.configMap.all(k, k in ['name']) &&
+           w.configMap.name == 'ai-sdlc-maven-settings' && object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay'))
       message: >-
-        workspaces are a fresh source claim, a candidate ConfigMap and a repository cache, read-only except for
-        maven-dependencies, which an administrator may also point at a deps-<key> verifier cache work claim
+        workspaces are a fresh source claim, a candidate ConfigMap, a repository cache (read-only except for
+        maven-dependencies, which an administrator may also point at a deps-<key> verifier cache work claim), and for
+        the dependency overlay pipeline its work claim and the repository manager settings
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
