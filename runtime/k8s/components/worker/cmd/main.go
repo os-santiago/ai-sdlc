@@ -65,6 +65,9 @@ func main() {
 			state, e := runtime.PollOnce(ctx)
 			if e != nil {
 				log.Print(candidateStopped(e))
+				if diagnostic := sccDiagnostic(e); diagnostic != "" {
+					log.Print(diagnostic)
+				}
 			} else if state != "" {
 				log.Print("candidate reconciliation: " + state)
 			}
@@ -99,5 +102,24 @@ func candidateStopped(e error) string {
 	if trace := execution.GenerationTraceDiagnostic(e); trace != "" {
 		line += " trace=" + trace
 	}
+	// A worker exit names SCC's original termination, which the launcher's
+	// code can collapse to 1 or 124 (#1030): a bounded label and a flag.
+	if scc, ok := execution.SCCTerminationDiagnostic(e); ok {
+		line += " scc=" + scc.Label + " sccRunEnded=" + strconv.FormatBool(scc.RunEnded)
+	}
 	return line
+}
+
+// sccDiagnostic is the operator-only line with the sanitized tail of SCC's
+// stderr from a worker-exit stop, or "" when the stop carries none. The tail
+// is untrusted SCC output (it can quote repository or model text): it was
+// redacted and bounded by the launcher and again by the controller, it is
+// Go-quoted onto one line, and it goes to this log only, never to a model,
+// the reviewer, a metric or the database.
+func sccDiagnostic(e error) string {
+	scc, ok := execution.SCCTerminationDiagnostic(e)
+	if !ok || scc.Tail == "" {
+		return ""
+	}
+	return "worker diagnostic (operator only, untrusted SCC output): scc=" + scc.Label + " stderr=" + strconv.Quote(scc.Tail)
 }

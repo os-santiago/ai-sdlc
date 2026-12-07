@@ -153,6 +153,9 @@ type observation struct {
 	instances        map[string]instance
 	workerExitCode   *int32
 	workerTerminalID string
+	// workerMessage is the terminated worker's termination message,
+	// untrusted (executor.ParseSCCTermination).
+	workerMessage string
 }
 
 func (s *Session) observe(ctx context.Context, allowWorkerExit bool) (map[string]instance, error) {
@@ -233,7 +236,7 @@ func (s *Session) inspect(ctx context.Context, allowWorkerExit bool) (observatio
 	}
 	instances := initialized.instances
 	var workerExitCode *int32
-	var workerTerminalID string
+	var workerTerminalID, workerMessage string
 	expectedImages := map[string]string{}
 	for _, container := range s.expected.Spec.Containers {
 		expectedImages[container.Name] = container.Image
@@ -247,6 +250,7 @@ func (s *Session) inspect(ctx context.Context, allowWorkerExit bool) (observatio
 			code := status.State.Terminated.ExitCode
 			workerExitCode = &code
 			workerTerminalID = status.State.Terminated.ContainerID
+			workerMessage = status.State.Terminated.Message
 		}
 		if (status.Name != "worker" && status.Name != "mailbox") || status.RestartCount != 0 || !stateOK || !containerIDPattern.MatchString(status.ContainerID) || len(status.ImageID) > 1024 || !imageIDPattern.MatchString(status.ImageID) || len(status.Image) == 0 || len(status.Image) > 1024 {
 			return observation{}, ErrTransport
@@ -270,7 +274,7 @@ func (s *Session) inspect(ctx context.Context, allowWorkerExit bool) (observatio
 	if ctx.Err() != nil || !time.Now().Before(s.expires) {
 		return observation{}, ErrTransport
 	}
-	return observation{instances: instances, workerExitCode: workerExitCode, workerTerminalID: workerTerminalID}, nil
+	return observation{instances: instances, workerExitCode: workerExitCode, workerTerminalID: workerTerminalID, workerMessage: workerMessage}, nil
 }
 
 // initInstances are the session's baseline init container instances.

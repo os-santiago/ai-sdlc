@@ -79,3 +79,58 @@ func TestProcessKillsDescendantAfterDirectChildExit(t *testing.T) {
 }
 
 func fmtProcStat(pid int) string { return "/proc/" + strconv.Itoa(pid) + "/stat" }
+
+// runObserved names how the child ended with its original value, which the
+// launcher's own exit code can collapse (issue #1030), and copies only its
+// stderr to the observer.
+func TestProcessReportsOriginalTermination(t *testing.T) {
+	for _, tc := range []struct{ name, script, label string }{
+		{"success", "printf ok", "exit:0"},
+		{"unknown-code", "echo boom >&2; exit 7", "exit:7"},
+		{"signal", "kill -SEGV $$", "signal:SIGSEGV"},
+		{"killed", "kill -KILL $$", "signal:SIGKILL"},
+		{"output", "while :; do printf '%01000d' 0; done", SCCOutputLimit},
+		{"deadline", "sleep 10", "signal:SIGKILL"},
+		{"inherited-pipe", "sleep 10 & exit 0", SCCIOHeld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			tail := &stderrTail{}
+			label, _ := runObserved(ctx, "/bin/sh", t.TempDir(), []string{"PATH=/usr/bin:/bin"}, []string{"-c", tc.script}, tail)
+			if label != tc.label {
+				t.Fatalf("label %q, want %q", label, tc.label)
+			}
+			if tc.name == "unknown-code" && tail.Text() != "boom" {
+				t.Fatalf("stderr not observed: %q", tail.Text())
+			}
+			if tc.name == "success" && tail.Text() != "" {
+				t.Fatal("stdout reached the stderr observer")
+			}
+		})
+	}
+	if label, err := runObserved(context.Background(), "/nonexistent/scc", t.TempDir(), nil, nil, nil); label != SCCStartFailed || err == nil {
+		t.Fatal("start failure not named", label, err)
+	}
+}
+
+// The launcher writes the record only into an existing termination message
+// file (the kubelet creates it), replacing what was there.
+func TestWriteSCCTerminationReplacesTheMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "termination-log")
+	saved := terminationMessagePath
+	terminationMessagePath = path
+	t.Cleanup(func() { terminationMessagePath = saved })
+	writeSCCTermination(SCCTermination{Label: "exit:7"})
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("record created a missing termination message file")
+	}
+	if err := os.WriteFile(path, []byte(strings.Repeat("forged by a tool ", 100)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSCCTermination(SCCTermination{Label: "signal:SIGSEGV", Tail: "Error: \x1b[1mcrash\x1b[0m"})
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "ai-sdlc.scc-termination/v1 scc=signal:SIGSEGV runEnded=false\nError: crash" {
+		t.Fatalf("unexpected record %q %v", raw, err)
+	}
+}

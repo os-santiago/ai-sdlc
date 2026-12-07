@@ -50,7 +50,12 @@ attempt, not an automatic replay.
    prompt/profile and a Pod-loopback model endpoint. Its wall-clock execution is
    bounded by both assignment expiry and profile duration. Combined subprocess
    stdout/stderr is capped at 256 KiB; exceeding it fails the attempt. Subprocess
-   groups are killed on cancellation and after the direct child exits.
+   groups are killed on cancellation and after the direct child exits. Output is
+   discarded after counting, except the last lines of SCC's stderr: the launcher
+   writes them, sanitized and bounded (20 lines, 2 KiB), with SCC's original exit
+   code or signal to the worker's termination message for the controller's
+   operator log only, as untrusted text
+   ([SCC termination record](../operations/executor-failure-diagnostics.md#scc-termination-record)).
 6. The launcher exits immediately after SCC. **An external observer must verify
    that the worker container with the assigned Pod UID terminated before export.**
    Child exit, summary files and start markers cannot prove this. A detached child

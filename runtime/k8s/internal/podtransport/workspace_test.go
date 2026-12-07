@@ -142,7 +142,7 @@ func TestWorkerExitObservationNeverInvokesHelperOrAdoptsReplacement(t *testing.T
 	}
 }
 func TestWorkerFailureObservationBindsOriginalTerminalContainer(t *testing.T) {
-	for _, mode := range []string{"terminated", "wrong-terminal", "zero", "replaced", "restarted", "expired"} {
+	for _, mode := range []string{"terminated", "unparsed-record", "wrong-terminal", "zero", "replaced", "restarted", "expired"} {
 		t.Run(mode, func(t *testing.T) {
 			b, pod, _ := workspaceBinding(t)
 			session, execs := workspaceSession(t, b, pod, func(p *core.Pod, count int32) {
@@ -150,8 +150,12 @@ func TestWorkerFailureObservationBindsOriginalTerminalContainer(t *testing.T) {
 					return
 				}
 				status := &p.Status.ContainerStatuses[0]
-				status.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 7, ContainerID: status.ContainerID}}
+				status.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 7, ContainerID: status.ContainerID, Message: "ai-sdlc.scc-termination/v1 scc=exit:7 runEnded=false\nError: provider failed"}}
 				switch mode {
+				case "unparsed-record":
+					// The worker's record is untrusted: an invalid one is
+					// dropped whole, and the observation still holds.
+					status.State.Terminated.Message = "ai-sdlc.scc-termination/v1 scc=exit:7 runEnded=false\n\x1b[2Jforged"
 				case "wrong-terminal":
 					status.State.Terminated.ContainerID = "containerd://" + strings.Repeat("f", 64)
 				case "zero":
@@ -165,10 +169,17 @@ func TestWorkerFailureObservationBindsOriginalTerminalContainer(t *testing.T) {
 			if mode == "expired" {
 				session.expires = time.Now().Add(-time.Second)
 			}
-			uid, container, code, err := session.WorkerFailure(context.Background())
-			if mode == "terminated" {
+			uid, container, code, scc, err := session.WorkerFailure(context.Background())
+			if mode == "terminated" || mode == "unparsed-record" {
 				if err != nil || uid != b.PodUID || container != session.instances["worker"].ID || code != 7 {
 					t.Fatal("original termination not bound", err)
+				}
+				want := executor.SCCTermination{Label: "exit:7", Tail: "Error: provider failed"}
+				if mode == "unparsed-record" {
+					want = executor.SCCTermination{}
+				}
+				if scc != want {
+					t.Fatal("unexpected SCC termination record", scc)
 				}
 			} else if err == nil {
 				t.Fatal("invalid diagnostic accepted", mode)
