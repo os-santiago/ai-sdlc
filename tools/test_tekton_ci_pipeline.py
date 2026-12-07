@@ -59,6 +59,13 @@ def execute(text, env, path_prefix=''):
                           capture_output=True, text=True, timeout=60)
 
 
+def isolated(text, directory):
+    """The script with its /tmp files moved into a test's own directory, so
+    concurrent test runs never share a listing or log."""
+    Path(directory, 'tmp').mkdir(exist_ok=True)
+    return text.replace('/tmp/', str(directory) + '/tmp/')
+
+
 def go_marshal_string(value):
     """Encode a string exactly as Go's encoding/json does (HTML escaping on)."""
     out = ['"']
@@ -612,6 +619,7 @@ class ScriptTests(unittest.TestCase):
         text = step('maven-dependencies', 'maven')['script']
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'source/app').mkdir(parents=True)
+            script = isolated(text, directory)
             Path(directory, 'source/app/pom.xml').write_text('<project/>')
             Path(directory, 'bin').mkdir()
             Path(directory, 'bin/mvn').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/mvn-args"\n')
@@ -620,20 +628,20 @@ class ScriptTests(unittest.TestCase):
             base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
                     'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'MAVEN_SETTINGS_FILE': str(settings)}
             # The settings are missing (the contract was not published yet).
-            result = execute(text, base, directory + '/bin:')
+            result = execute(script, base, directory + '/bin:')
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn('ai-sdlc-maven-settings', result.stderr)
             settings.write_text('<settings/>')
             # A run-chosen mirror is refused next to the manager.
-            result = execute(text, dict(base, MAVEN_MIRROR_URL='http://10.0.0.1:8080/maven2'), directory + '/bin:')
+            result = execute(script, dict(base, MAVEN_MIRROR_URL='http://10.0.0.1:8080/maven2'), directory + '/bin:')
             self.assertEqual(result.returncode, 2, result.stderr)
-            result = execute(text, base, directory + '/bin:')
+            result = execute(script, base, directory + '/bin:')
             self.assertEqual(result.returncode, 0, result.stderr)
             args = Path(directory, 'home/mvn-args').read_text().split('\n')
             self.assertEqual(args[args.index('-s') + 1], str(settings))
             # Without the variable the committed behavior stays: a written
             # settings file (empty, or the proxy mirror).
-            result = execute(text, dict(base, MAVEN_SETTINGS_FILE=''), directory + '/bin:')
+            result = execute(script, dict(base, MAVEN_SETTINGS_FILE=''), directory + '/bin:')
             self.assertEqual(result.returncode, 0, result.stderr)
             args = Path(directory, 'home/mvn-args').read_text().split('\n')
             self.assertEqual(args[args.index('-s') + 1], directory + '/home/.m2/settings.xml')
@@ -670,20 +678,21 @@ class ScriptTests(unittest.TestCase):
                     '# The empty second project of the reactor.\n'
                     'if [ -n "$append" ]; then : >> "$out"; else : > "$out"; fi\n' % directory)
                 Path(directory, 'bin/mvn').chmod(0o755)
+                script = isolated(text, directory)
                 # A stale listing from an earlier run must not count.
-                Path('/tmp/frameworks.txt').write_text('   org.testng:testng:jar:7.0.0:test\n')
+                Path(directory, 'tmp/frameworks.txt').write_text('   org.testng:testng:jar:7.0.0:test\n')
                 base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
                         'MODULE': '.' if not quarkus else 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'RESOLUTION': 'no-tests'}
                 if base['MODULE'] == '.':
                     Path(directory, 'source/pom.xml').write_text(pom)
-                result = execute(text, base, directory + '/bin:')
+                result = execute(script, base, directory + '/bin:')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = Path(directory, 'home/calls').read_text().splitlines()
                 # A failing step fails the step with its exit code.
                 Path(directory, 'bin/mvn').write_text('#!/bin/sh\nexit 3\n')
-                self.assertEqual(execute(text, base, directory + '/bin:').returncode, 3)
-                self.assertEqual(execute(text, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
-                self.assertEqual(execute(text, dict(base, CACHE_LAYOUT='other'), directory + '/bin:').returncode, 2)
+                self.assertEqual(execute(script, base, directory + '/bin:').returncode, 3)
+                self.assertEqual(execute(script, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
+                self.assertEqual(execute(script, dict(base, CACHE_LAYOUT='other'), directory + '/bin:').returncode, 2)
                 return calls, sorted(c.rsplit('-Dartifact=', 1)[1] for c in calls if dep + ':get' in c)
 
         calls, gets = fill(['org.junit.platform:junit-platform-engine:jar:6.1.3:test', 'junit:junit:jar:4.13.2:test'])
@@ -719,6 +728,7 @@ class ScriptTests(unittest.TestCase):
             self.assertIn({'name': 'cache-layout', 'type': 'string', 'default': 'nested'}, spec['params'])
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'source/app').mkdir(parents=True)
+            script = isolated(text, directory)
             Path(directory, 'source/app/pom.xml').write_text('<project/>')
             Path(directory, 'bin').mkdir()
             # A stub Maven that resolves two artifacts into its local repository.
@@ -732,12 +742,12 @@ class ScriptTests(unittest.TestCase):
             # The sealed verifier cache is flat: org/ and io/ at the claim root.
             claim = Path(directory, 'claim')
             claim.mkdir()
-            self.assertEqual(execute(text, dict(base, CACHE=str(claim), CACHE_LAYOUT='flat'), directory + '/bin:').returncode, 0)
+            self.assertEqual(execute(script, dict(base, CACHE=str(claim), CACHE_LAYOUT='flat'), directory + '/bin:').returncode, 0)
             self.assertEqual(sorted(p.name for p in claim.iterdir()), ['io', 'org'])
             for layout, expected in ((None, directory + '/cache/repository'), ('nested', directory + '/cache/repository'),
                                      ('flat', directory + '/cache')):
                 env = dict(base, **({'CACHE_LAYOUT': layout} if layout else {}))
-                self.assertEqual(execute(text, env, directory + '/bin:').returncode, 0)
+                self.assertEqual(execute(script, env, directory + '/bin:').returncode, 0)
                 args = Path(directory, 'home/mvn-args').read_text().split('\n')
                 self.assertIn('-Dmaven.repo.local=' + expected, args, layout)
 

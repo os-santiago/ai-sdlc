@@ -354,6 +354,52 @@ func TestDeliveryJournalRecordsTheDependencyRefresh(t *testing.T) {
 	}
 }
 
+// A merge whose run never built (superseded) leaves a refresh pending for the
+// newer run that carries it, until a later build or refresh succeeds.
+func TestDeliveryRefreshPendingFollowsUnbuiltOlderRuns(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	newer := d.fakeMerge(t, "merge-"+strings.Repeat("7", 64), d.source.MergedAt.Add(time.Minute))
+	if err := d.delivery.EnqueueDelivery(ctx, newer, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil || !ok || run.MergeID != newer.MergeID {
+		t.Fatal("claim", run, ok, err)
+	}
+	if pending, err := d.delivery.DeliveryRefreshPending(ctx, &run); err != nil || !pending {
+		t.Fatal("a superseded older run left no pending refresh", pending, err)
+	}
+	// This run's image builds: a later merge has no obligation left.
+	if err := d.delivery.BeginDeliveryEffect(ctx, &run, store.EffectPipelineRun, store.DeliveryIntent{ResourceName: "delivery-x"}); err != nil {
+		t.Fatal(err)
+	}
+	image := "registry.ai-sdlc-delivery.svc.cluster.local:5000/rest-villains@sha256:" + strings.Repeat("a", 64)
+	if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectPipelineRun, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, Image: image}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.FinishDelivery(ctx, &run, store.DeliveryFailed, "digest-mismatch", ""); err != nil {
+		t.Fatal(err)
+	}
+	latest := d.fakeMerge(t, "merge-"+strings.Repeat("8", 64), d.source.MergedAt.Add(2*time.Minute))
+	if err := d.delivery.EnqueueDelivery(ctx, latest, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	next, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil || !ok || next.MergeID != latest.MergeID {
+		t.Fatal("claim", next, ok, err)
+	}
+	if pending, err := d.delivery.DeliveryRefreshPending(ctx, &next); err != nil || pending {
+		t.Fatal("a proven build left a pending refresh", pending, err)
+	}
+	if _, err := d.delivery.DeliveryRefreshPending(ctx, &store.DeliveryRun{ID: "x"}); err == nil {
+		t.Fatal("an invalid run was read")
+	}
+}
+
 // A newer merge stops the queued runs of older merges of the same module; an
 // older merge found after a newer one is recorded stopped.
 func TestDeliveryNewerMergeSupersedesQueuedRuns(t *testing.T) {

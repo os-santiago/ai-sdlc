@@ -31,6 +31,10 @@ type Journal interface {
 	CompleteDeliveryEffect(ctx context.Context, run *store.DeliveryRun, kind string, outcome store.DeliveryOutcome) error
 	FinishDelivery(ctx context.Context, run *store.DeliveryRun, state, reason, cause string) error
 	RecoverDeliveries(ctx context.Context) (int, error)
+	// DeliveryRefreshPending reports an earlier run of the module that may
+	// have left a dependency refresh undone (superseded or failed before its
+	// image was built).
+	DeliveryRefreshPending(ctx context.Context, run *store.DeliveryRun) (bool, error)
 }
 
 // Pipelines creates and reads PipelineRuns in the CI namespace; the

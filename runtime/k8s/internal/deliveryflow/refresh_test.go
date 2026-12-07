@@ -349,3 +349,48 @@ func TestASharedKeyChangeNextToModuleCodeRefreshesEveryModule(t *testing.T) {
 		t.Fatal("a guard stop was lost", got)
 	}
 }
+
+func TestATransientReadinessFailureAfterTheClaimIsRetried(t *testing.T) {
+	h := refreshHarness(t)
+	calls := 0
+	h.c.TaskEgress = func(context.Context) (string, error) {
+		calls++
+		if calls == 2 {
+			// The first read after the claim fails once.
+			return "", errors.New("timeout")
+		}
+		return RepositoryManagerEgress, nil
+	}
+	if state, _ := h.deliverMerge(t, "rest-villains", "rest-villains/pom.xml"); state != "delivery-succeeded" || !strings.HasPrefix(h.order(), "dependency-refresh,") {
+		t.Fatal("a transient readiness failure ended the run", state, h.order())
+	}
+}
+
+func TestAnUnbuiltOlderKeyChangeIsRefreshedByTheRunThatCarriesIt(t *testing.T) {
+	// A changed rest-villains/pom.xml, its run superseded by B, which only
+	// changed code: B's tree carries A's dependencies.
+	h := refreshHarness(t)
+	h.journal.pending = true
+	if state, _ := h.deliverMerge(t, "rest-villains", "rest-villains/src/main/java/Villain.java"); state != "delivery-succeeded" ||
+		!strings.HasPrefix(h.order(), "dependency-refresh,dependency-refresh=succeeded,pipeline-run") {
+		t.Fatal("the pending refresh was skipped", state, h.order())
+	}
+	// No obligation: the code-only merge builds at once.
+	none := refreshHarness(t)
+	if state, _ := none.deliverMerge(t, "rest-villains", "rest-villains/src/main/java/Villain.java"); state != "delivery-succeeded" || strings.Contains(none.order(), "dependency-refresh") {
+		t.Fatal(state, none.order())
+	}
+	// A failed read sends nothing; the claim lapses.
+	broken := refreshHarness(t)
+	broken.journal.pendingErr = errors.New("db")
+	if state, _ := broken.deliverMerge(t, "rest-villains", "rest-villains/src/main/java/Villain.java"); state != "delivery-claim-lost" || broken.order() != "" {
+		t.Fatal(state, broken.order())
+	}
+	// Without the refresh setting the journal is not asked.
+	off := refreshHarness(t)
+	off.c.Settings.DependencyRefresh = false
+	off.journal.pendingErr = errors.New("must not be read")
+	if state, _ := off.deliverMerge(t, "rest-villains", "rest-villains/src/main/java/Villain.java"); state != "delivery-succeeded" {
+		t.Fatal(state)
+	}
+}

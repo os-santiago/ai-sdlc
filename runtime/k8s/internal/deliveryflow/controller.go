@@ -347,7 +347,19 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 	}
 	// A merge that changed dependency key files first refreshes the shared
 	// Maven cache the offline image build reads (refresh.go).
-	if NeedsRefresh(c.Settings.DependencyRefresh, inst.DependencyGlobs, paths) {
+	refresh := NeedsRefresh(c.Settings.DependencyRefresh, inst.DependencyGlobs, paths)
+	if c.Settings.DependencyRefresh && !refresh {
+		// An older merge of the module whose run never built (superseded by
+		// this one, or failed before its image) may have changed the key
+		// files: this tree carries its dependencies, these paths do not.
+		pending, err := c.Journal.DeliveryRefreshPending(ctx, run)
+		if err != nil {
+			// A failed read: nothing was sent; the claim lapses.
+			return "claim-lost", ErrDeliveryFlow
+		}
+		refresh = pending
+	}
+	if refresh {
 		if state, err := c.refresh(ctx, inst, module, run); state != "" {
 			return state, err
 		}

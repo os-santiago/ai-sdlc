@@ -374,9 +374,27 @@ any image is built or production is touched. A lost create response is
 reconciled by the deterministic name (an owned run continues, a confirmed
 absence fails, an unknown answer quarantines as `uncertain` with the intent
 open), as for the image build. The effects are at most once per run; a later
-merge's run refreshes again. Filling is additive (Maven only adds artifacts
-to its local repository), so repeating a fill, or filling at an older merge
-after a newer one, cannot remove what another build needs.
+merge's run refreshes again. Filling is additive for released artifacts:
+a release path never changes content, so repeating a fill, or filling at an
+older merge after a newer one, cannot remove or alter what another build
+needs. That holds because the manager serves releases only: the in-cluster
+manager refuses snapshots, and an external manager must be configured as a
+release-only group (as [its guide](repository-manager.md#an-existing-nexus-or-artifactory)
+requires); the consumer settings cannot enforce that for an external one,
+and a `-SNAPSHOT` path refilled from it could change under a later offline
+build.
+
+**Carried obligations.** A run also refreshes, even when its own changed
+paths touch no key file, while an older merge of the module never built:
+its run was superseded by this one, or stopped, failed or quarantined before
+its image, after the newest run of the module whose build or refresh
+succeeded (`store.DeliveryRefreshPending`, a read of the journal). This run's
+tree carries that merge's dependency change, its changed paths do not.
+
+**Readiness after the claim** is read up to three times, with the poll
+interval and a claim renewal between attempts, so a transient API error does
+not end the merge's only run; a Task really out of repository-manager mode
+still fails it.
 
 **Why the merge commit and not the base head.** The task's rule is "trusted
 base revisions only": `tools/tekton_ci_run.py` reads the current base-branch

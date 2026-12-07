@@ -170,7 +170,17 @@ func (c *Controller) refresh(ctx context.Context, inst Installed, module project
 	// Task left in the public-HTTPS mode, or an unreadable one, never runs.
 	// PollOnce checked the same before the claim; this re-check covers a
 	// change since.
-	if !c.refreshReady(ctx) {
+	// A failed read is tried again within a bound while the claim is live,
+	// so one API blip does not end the merge's only run; a Task really out
+	// of repository-manager mode still fails after the attempts.
+	ready := false
+	for attempt := 0; attempt < readinessAttempts && !ready; attempt++ {
+		if attempt > 0 && (c.sleep(ctx, c.settings().Poll) != nil || c.renew(ctx, run) != nil) {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		ready = c.refreshReady(ctx)
+	}
+	if !ready {
 		c.log("delivery-dependency-refresh-refused not-ready")
 		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
 	}
@@ -262,6 +272,9 @@ func (c *Controller) refreshOnce(ctx context.Context, run *store.DeliveryRun, ki
 		}
 	}
 }
+
+// readinessAttempts bounds the readiness reads after the claim.
+const readinessAttempts = 3
 
 // defaultRefreshTimeout bounds one fill (its pipeline has a 1h timeout).
 const defaultRefreshTimeout = 70 * time.Minute

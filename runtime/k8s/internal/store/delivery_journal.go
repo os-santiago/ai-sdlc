@@ -361,6 +361,35 @@ func (db *DB) EnqueueDelivery(ctx context.Context, source MergedBuildSource, pla
 	}))
 }
 
+// DeliveryRefreshPending reports whether an earlier run of the claimed
+// run's module may have left a dependency refresh undone: a run of an older
+// merge, merged after the newest run of the module whose image build or
+// dependency refresh succeeded, that itself never built (superseded, stopped,
+// failed, quarantined or expired). Its merge's dependency change is part of
+// this run's tree, but not of its changed paths. A cache that a later build
+// or refresh proved sufficient ends the obligation. Read-only.
+func (db *DB) DeliveryRefreshPending(ctx context.Context, run *DeliveryRun) (bool, error) {
+	if run == nil || !deliveryRunID.MatchString(run.ID) || !deliveryRepo.MatchString(run.Repository) || !deliveryModule.MatchString(run.Module) {
+		return false, ErrDelivery
+	}
+	var pending bool
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `WITH proven AS (
+   SELECT max(r.merged_at) AS at FROM delivery_runs r JOIN delivery_effects e ON e.run_id=r.id
+   WHERE r.repository=$1 AND r.module=$2 AND r.merged_at<$3 AND e.outcome='succeeded'
+     AND e.kind IN ('pipeline-run','dependency-refresh','dependency-refresh-browser'))
+ SELECT EXISTS(SELECT 1 FROM delivery_runs o, proven
+   WHERE o.repository=$1 AND o.module=$2 AND o.merged_at<$3 AND o.id<>$4
+     AND o.merged_at>COALESCE(proven.at,'-infinity'::timestamptz) AND o.state IN ('stopped','failed','quarantined')
+     AND NOT EXISTS(SELECT 1 FROM delivery_effects x WHERE x.run_id=o.id AND x.kind='pipeline-run' AND x.outcome='succeeded'))`,
+			run.Repository, run.Module, run.MergedAt, run.ID).Scan(&pending)
+	})
+	if err != nil {
+		return false, ErrDelivery
+	}
+	return pending, nil
+}
+
 // DeliveryRun is one claimed run.
 type DeliveryRun struct {
 	ID, MergeID, Module, Repository string
