@@ -19,6 +19,8 @@ FILES = {'rest-villains/pom.xml': b'<project>villains</project>\n', 'pom.xml': b
          '.mvn/wrapper/maven-wrapper.properties': b'distributionType=only-script\n',
          'rest-villains/src/main/java/A.java': b'class A {}\n'}
 GO_VECTOR = 'dc42c7e381a6295819ee1e442d42f621130901df35f6b4930b5598a5d28accea'
+# The vector of project.TestDependencyOverlayKey.
+GO_OVERLAY_VECTOR = 'e77f88404d848baa489e3c7d4e5fd460bd753434c762d24599736228f4857ad4'
 
 
 def repository(directory):
@@ -69,7 +71,7 @@ class DependencyKeyTests(unittest.TestCase):
     def test_overlay_key_matches_the_runtime(self):
         """The vector of project.TestDependencyOverlayKey."""
         key = deps.overlay_key('a' * 64, 'b' * 64)
-        self.assertEqual(key, 'e77f88404d848baa489e3c7d4e5fd460bd753434c762d24599736228f4857ad4')
+        self.assertEqual(key, GO_OVERLAY_VECTOR)
         self.assertEqual(deps.overlay_claim_name(key), 'deps-overlay-' + key)
         for base, candidate in (('a' * 64, 'a' * 64), ('', 'b' * 64), ('A' * 64, 'b' * 64)):
             with self.assertRaises(ValueError):
