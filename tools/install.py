@@ -672,6 +672,11 @@ def _main(argv, stack):
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
     parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console')
     parser.add_argument('--dependency-proxy', help='Deploy the in-cluster dependency proxy for maven, npm or maven,npm (docs/operations/dependency-cache.md); omitting it on a later install removes it')
+    parser.add_argument('--repository-manager', help='Deploy the in-cluster repository manager: nexus (Sonatype Nexus Repository Community Edition in ai-sdlc-dependencies, the single controlled egress to Maven Central; docs/operations/repository-manager.md); requires --repository-manager-accept-terms; omitting it on a later install removes it and its cache')
+    parser.add_argument('--repository-manager-url', help='Use an existing Nexus or Artifactory Maven group instead of the in-cluster manager (https:// URL ending in /, for example https://nexus.example.com/repository/maven-public/); published to consumers in ai-sdlc-ci/ai-sdlc-maven-settings')
+    parser.add_argument('--repository-manager-credential-file', type=Path, help='File with one username:password line for --repository-manager-url; stored in the installer-owned Secret ai-sdlc-repository-manager-credential in ai-sdlc-ci and never printed')
+    parser.add_argument('--repository-manager-accept-terms', action='store_true', default=None, help='Accept, on the operator\'s behalf, the Sonatype Nexus Repository Community Edition EULA and acknowledge its mandatory usage telemetry; required by --repository-manager nexus')
+    parser.add_argument('--repository-manager-egress-cidr', action='append', help='IPv4 network the repository manager path may reach: with nexus, the upstream\'s public addresses on TCP 443; with --repository-manager-url, the external manager\'s addresses on its port (private networks allowed); repeatable, at most 32; default: any public address')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
     parser.add_argument('--tekton-ci-candidate-pods', type=int, help='Tekton CI candidate-code (build-test) pods that may run at once (1-32, default 1); checked against the node pid budget')
@@ -726,6 +731,14 @@ def _main(argv, stack):
         raise ValueError('--shared-storage requires plan or local on the kind platform')
     if args.shared_storage and (args.workers == 0 or (args.command == 'plan' and not args.workers)):
         raise ValueError('--shared-storage needs workers')
+    import repository_manager_install
+    repository_manager = repository_manager_install.parse(args)
+    in_cluster_manager = bool(repository_manager and repository_manager['mode'] == 'nexus')
+    repository_manager_memory = None
+    if in_cluster_manager and args.platform == 'kind':
+        # Before any effect: the host, and a capped single node, must hold it.
+        repository_manager_memory = repository_manager_install.memory_budget(
+            (node_resources or {}).get('memory'), args.workers or 0)
 
     def capacity(workers, installed=None, sandboxed=None, limit=None, lowering=False, running=None, shared=None):
         # The nodes must hold their baseline, one verification run when
@@ -747,7 +760,7 @@ def _main(argv, stack):
         budget = kind_nodes.pid_budget(limit or node_resources['pidsLimit'],
                                        sandbox=args.profile in ('candidate', 'verification') if sandboxed is None else sandboxed,
                                        candidate_pods=counted['candidate'], fetch_pods=counted['fetch'], workers=workers,
-                                       shared=shared)
+                                       shared=shared, service_pods=1 if in_cluster_manager else 0)
         return quotas, budget
     tekton_quotas = tekton_ci_install.pod_quotas(args.tekton_ci_candidate_pods, args.tekton_ci_fetch_pods,
                                                  args.workers or 0, bool(args.shared_storage)) if args.tekton_ci else None
@@ -971,6 +984,8 @@ def _main(argv, stack):
                     preview_values['delivery']['apiServerCIDRs'] = ['192.0.2.1/32']
             if dependency_proxy is not None:
                 preview_values['dependencyProxy'] = dependency_proxy
+            if in_cluster_manager:
+                preview_values['repositoryManager'] = repository_manager_install.values(repository_manager)
             if args.flow_console:
                 preview_values['console'] = {'enabled': True}
                 preview_values['console'].update(console_options(args, delivery))
@@ -1006,6 +1021,10 @@ def _main(argv, stack):
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
+                          **({'repositoryManager': dict(repository_manager_install.plan(repository_manager),
+                                                        **({'memoryBudget': repository_manager_memory}
+                                                           if repository_manager_memory else {}))}
+                             if repository_manager else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
@@ -1223,6 +1242,15 @@ def _main(argv, stack):
             node_report = reconcile_nodes()
     if args.platform != 'konflux':
         run(kubectl + ['apply', '-f', LOCAL / 'namespace.yaml'])
+    repository_manager_report = None
+    if in_cluster_manager:
+        # The pod mounts its admin Secret, so the namespace (adopted by the
+        # chart) and the Secret precede the chart; the scheduler check
+        # refuses before either when no node can hold the pod.
+        repository_manager_report = {
+            'schedule': repository_manager_install.require_schedulable(run, kubectl),
+            'namespace': repository_manager_install.ensure_namespace(run, kubectl),
+            'adminSecret': repository_manager_install.ensure_admin_secret(run, kubectl, cluster_uid)}
     if build_bundle is not None:
         build_runtime_install.preflight(run, kubectl, provider, args.cluster, image_lock(args.images), build_bundle)
     if args.github_auth == 'gh-cli':
@@ -1255,6 +1283,8 @@ def _main(argv, stack):
                                          delivery_namespace=delivery['namespace'] if delivery else None)
     if dependency_proxy is not None:
         public_values['dependencyProxy'] = dependency_proxy
+    if in_cluster_manager:
+        public_values['repositoryManager'] = repository_manager_install.values(repository_manager)
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
@@ -1352,6 +1382,20 @@ def _main(argv, stack):
     # reapplication.
     if args.tekton_ci and tekton_ci is None:
         tekton_ci = install_tekton_ci()
+    if repository_manager:
+        # After the chart (the Service's cluster IP) and Tekton CI (the
+        # consumer namespace).
+        url = (repository_manager_install.service_url(run, kubectl) if in_cluster_manager
+               else repository_manager['url'])
+        repository_manager_report = dict(repository_manager_report or {}, mode=repository_manager['mode'],
+                                         consumerContract=repository_manager_install.publish_consumer_contract(
+                                             run, kubectl, cluster_uid, repository_manager, url))
+        if not in_cluster_manager and previous_repository_manager(state):
+            # A switch from the in-cluster manager drops its admin Secret.
+            repository_manager_report['removed'] = repository_manager_install.remove(run, kubectl, cluster_uid,
+                                                                                     contract=False)
+    elif previous_repository_manager(state):
+        repository_manager_report = {'removed': repository_manager_install.remove(run, kubectl, cluster_uid)}
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -1376,6 +1420,7 @@ def _main(argv, stack):
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
+              **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
@@ -1389,6 +1434,17 @@ def _main(argv, stack):
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
     return 0
+
+
+def previous_repository_manager(state):
+    """Whether this cluster's last installation report records a repository
+    manager selection, so omitting the option now removes what it created."""
+    try:
+        report = json.loads((state / 'installation.json').read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(report, dict) and isinstance(report.get('repositoryManager'), dict) \
+        and 'mode' in report['repositoryManager']
 
 
 def main(argv=None):

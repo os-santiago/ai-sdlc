@@ -110,6 +110,40 @@ spec:
         - protocol: TCP
           port: 8081
 ---
+# The CI side of the repository manager contract
+# (docs/operations/repository-manager.md): pods labelled
+# ai-sdlc.io/ci-egress: repository-manager reach only the in-cluster
+# repository manager pods on TCP 8081, and nothing else, not even DNS:
+# callers use the cluster IP published in the ai-sdlc-maven-settings
+# ConfigMap. The manager's own policy admits only this label from ai-sdlc-ci.
+# No task carries the label yet; only trusted dependency stages, never a task
+# that runs candidate code, may carry it. An external manager
+# (--repository-manager-url) gets its egress from the installer-owned policy
+# ai-sdlc-ci-repository-manager-external instead.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-sdlc-ci-repository-manager
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  podSelector:
+    matchLabels:
+      ai-sdlc.io/ci-egress: repository-manager
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-sdlc-dependencies
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: repository-manager
+      ports:
+        - protocol: TCP
+          port: 8081
+---
 # The image push of ai-sdlc-maven-image: pods labelled ai-sdlc.io/ci-egress:
 # registry (only the oci-image-append task) reach the delivery registry pods
 # on TCP 5000, and nothing else, not even DNS: the caller passes the registry

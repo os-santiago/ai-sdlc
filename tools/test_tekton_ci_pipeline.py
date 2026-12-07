@@ -113,6 +113,7 @@ class ManifestTests(unittest.TestCase):
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-taskrun-step-images'),
             ('NetworkPolicy', 'ai-sdlc-ci-fetch-dns'), ('NetworkPolicy', 'ai-sdlc-ci-fetch-https'),
             ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'), ('NetworkPolicy', 'ai-sdlc-ci-registry'),
+            ('NetworkPolicy', 'ai-sdlc-ci-repository-manager'),
             ('Task', 'oci-image-append'), ('Task', 'source-checkout'), ('Task', 'apply-candidate'), ('Task', 'maven-build-test'), ('Task', 'maven-dependencies'),
             ('Task', 'npm-lock-update'), ('Task', 'dependency-audit')] + [('Pipeline', p) for p in tekton.PIPELINES]))
         for doc in documents():
@@ -406,6 +407,14 @@ class ManifestTests(unittest.TestCase):
                                                      'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'dependency-proxy'}}}])
         self.assertEqual({p['port'] for p in proxy['egress'][0]['ports']}, {8080, 8081})
         self.assertEqual(len(proxy['egress']), 1, 'no DNS: callers pass the proxy cluster IP')
+        # The repository manager contract: only the in-cluster manager pods on
+        # 8081, no DNS (callers use the published cluster IP), and no catalog
+        # task carries the label yet.
+        self.assertEqual(policies['ai-sdlc-ci-repository-manager']['spec'], {
+            'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'repository-manager'}}, 'policyTypes': ['Egress'],
+            'egress': [{'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-dependencies'}},
+                                'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'repository-manager'}}}],
+                        'ports': [{'protocol': 'TCP', 'port': 8081}]}]})
         # The image push: the delivery registry pods on TCP 5000 only, no DNS.
         self.assertEqual(policies['ai-sdlc-ci-registry']['spec'], {
             'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'registry'}}, 'policyTypes': ['Egress'],

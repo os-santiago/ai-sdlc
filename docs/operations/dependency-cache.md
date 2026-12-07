@@ -11,6 +11,12 @@ cache.
 | Dependency tasks (`maven-dependencies`, `npm-lock-update`) | `ai-sdlc-ci`, from the [Tekton CI](tekton-ci.md) catalog (`--tekton-ci`) | The proxy only |
 | Test tasks and ai-sdlc verification pods | `ai-sdlc-ci` (tests), `ai-sdlc-verifiers` (verification) | None (deny-all; verification also `network=none` in the sandbox) |
 
+For dependency upgrades, a [repository manager](repository-manager.md)
+(`--repository-manager nexus`, or `--repository-manager-url` for an existing
+Nexus or Artifactory) can sit next to the proxy in `ai-sdlc-dependencies`. It
+is the single controlled egress for the trusted stages of
+[epic #1035](https://github.com/os-santiago/ai-sdlc/issues/1035).
+
 ## 1. The proxy
 
 ```bash
@@ -441,8 +447,10 @@ review and easy to get wrong. The flow is:
    proxy repository needs the administrator password through its REST API.
    Recent Nexus Community Edition releases also have usage limits. Nexus
    adds a UI, component search, repository health checks and per-repository
-   policies. If those are wanted, replace the Deployment behind the same
-   Service, ports and labels.
+   policies. The proxy stays the minimal cache. Nexus is now available as a
+   separate, optional [repository manager](repository-manager.md) for the
+   dependency-upgrade stages (2 GiB, release-only policy, read-only
+   consumers), and it does not replace the proxy.
 2. **The hand-over needs a cluster-scoped privilege** (patching a
    PersistentVolume), so `seal` is an operator step today. Automating it as a
    Tekton Task means giving a CI ServiceAccount `persistentvolumes: patch`,
