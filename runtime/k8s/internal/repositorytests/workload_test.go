@@ -495,3 +495,77 @@ func TestBrowserExampleRendersInTheOfflineSandbox(t *testing.T) {
 		}
 	}
 }
+
+// With dependencies.overlayPath every run mounts the overlay path read-only:
+// the candidate run with a sealed overlay mounts its claim, attached
+// read-only; every other run (and a candidate without an overlay) mounts an
+// empty directory, so a command naming the path as a second tail runs alike.
+func TestDependencyOverlayIsMountedReadOnlyOnTheCandidateOnly(t *testing.T) {
+	overlayClaim := project.DependencyOverlayClaimName(strings.Repeat("e", 64))
+	volumeOf := func(t *testing.T, p Pod) (map[string]any, map[string]any) {
+		t.Helper()
+		w, err := CompilePod(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := w.Pod["spec"].(map[string]any)
+		var volume, mount map[string]any
+		for _, v := range spec["volumes"].([]any) {
+			if v.(map[string]any)["name"] == DependencyOverlayVolume {
+				volume = v.(map[string]any)
+			}
+		}
+		for _, c := range append(spec["containers"].([]any), spec["initContainers"].([]any)...) {
+			for _, m := range c.(map[string]any)["volumeMounts"].([]any) {
+				if m.(map[string]any)["name"] == DependencyOverlayVolume {
+					if c.(map[string]any)["name"] != TestsContainer || mount != nil {
+						t.Fatal("only the tests container mounts the overlay, once")
+					}
+					mount = m.(map[string]any)
+				}
+			}
+		}
+		return volume, mount
+	}
+	for _, run := range RunNames() {
+		p := dependencyPod(run)
+		p.Verification.Dependencies.OverlayPath = "/deps-overlay"
+		if run == RunCandidate {
+			p.DependencyOverlay = overlayClaim
+		}
+		volume, mount := volumeOf(t, p)
+		if mount == nil || mount["mountPath"] != "/deps-overlay" || mount["readOnly"] != true {
+			t.Fatal(run, "overlay mount", mount)
+		}
+		if run == RunCandidate {
+			pvc, _ := volume["persistentVolumeClaim"].(map[string]any)
+			if pvc == nil || pvc["claimName"] != overlayClaim || pvc["readOnly"] != true {
+				t.Fatal("the candidate's overlay must be attached read-only", volume)
+			}
+			p.DependencyOverlay = ""
+			volume, _ = volumeOf(t, p)
+		}
+		if empty, _ := volume["emptyDir"].(map[string]any); empty == nil || empty["sizeLimit"] != "1Mi" || volume["persistentVolumeClaim"] != nil {
+			t.Fatal(run, "without an overlay an empty directory is mounted", volume)
+		}
+	}
+	// Without overlayPath nothing changes.
+	if volume, mount := volumeOf(t, dependencyPod(RunCandidate)); volume != nil || mount != nil {
+		t.Fatal("rendered an overlay without overlayPath")
+	}
+	for name, change := range map[string]func(*Pod){
+		"no overlay path":  func(p *Pod) {},
+		"baseline overlay": func(p *Pod) { p.Run = RunBaseline; p.Verification.Dependencies.OverlayPath = "/deps-overlay" },
+		"cache claim name": func(p *Pod) {
+			p.Verification.Dependencies.OverlayPath = "/deps-overlay"
+			p.DependencyOverlay = project.DependencyClaimName(strings.Repeat("e", 64))
+		},
+	} {
+		p := dependencyPod(RunCandidate)
+		p.DependencyOverlay = overlayClaim
+		change(&p)
+		if _, err := CompilePod(p); err == nil {
+			t.Fatal("accepted", name)
+		}
+	}
+}

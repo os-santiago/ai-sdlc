@@ -109,9 +109,13 @@ func (r FailureRecord) valid() bool {
 // testsPod is one repository-tests run's pod plan. Summarize reaches it only
 // from the installation option; the pod plan keeps the argument to the
 // candidate run (repositorytests.Summarizes).
-func testsPod(c verification.Command, run, tree string, v project.Verification, cache, mailboxImage, runtimeClass string, summarize bool) repositorytests.Pod {
+func testsPod(c verification.Command, run, tree string, v project.Verification, cache, overlay, mailboxImage, runtimeClass string, summarize bool) repositorytests.Pod {
+	if run != repositorytests.RunCandidate {
+		// Only the candidate tree carries the updated versions.
+		overlay = ""
+	}
 	return repositorytests.Pod{Namespace: podtransport.VerifierNamespace, MailboxImage: mailboxImage, RuntimeClass: runtimeClass, VerificationID: c.ID(), WorkItemID: c.WorkItemID,
-		Run: run, SourceSHA: c.SourceSHA, TreeSHA256: tree, Verification: v, DependencyCache: cache, Summarize: summarize}
+		Run: run, SourceSHA: c.SourceSHA, TreeSHA256: tree, Verification: v, DependencyCache: cache, DependencyOverlay: overlay, Summarize: summarize}
 }
 
 // failureToRecord is the record a stopping verification writes with its

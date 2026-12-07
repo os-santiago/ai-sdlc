@@ -38,6 +38,12 @@ const (
 	TransferMemory = "64Mi"
 	// DependencyVolume is the read-only dependency cache volume.
 	DependencyVolume = "dependencies"
+	// DependencyOverlayVolume is the read-only per-candidate dependency
+	// overlay volume, rendered only with dependencies.overlayPath.
+	DependencyOverlayVolume = "dependency-overlay"
+	// emptyOverlayVolume bounds the empty directory mounted at the overlay
+	// path when no overlay applies; it is mounted read-only.
+	emptyOverlayVolume = "1Mi"
 	// MarginSeconds covers tree verification, the report and termination.
 	MarginSeconds = 60
 )
@@ -99,6 +105,11 @@ type Pod struct {
 	// (project.DependencyClaimName of the base tree's key) when the manifest
 	// declares verification.dependencies, and empty otherwise.
 	DependencyCache string
+	// DependencyOverlay is the sealed overlay claim
+	// (project.DependencyOverlayClaimName) the candidate run mounts at
+	// verification.dependencies.overlayPath, or empty: then, and on every
+	// other run, an empty read-only directory is mounted there.
+	DependencyOverlay string
 	// Summarize passes SummarizeArgument to the candidate run, for
 	// installations that enable verification failure summaries. Off keeps
 	// every pod byte-identical.
@@ -129,7 +140,9 @@ func (p Pod) validate() error {
 		!workspacebundle.ValidSourceSHA(p.SourceSHA) || !workspacebundle.ValidDigest(p.TreeSHA256) ||
 		p.Verification.Validate() != nil ||
 		(p.Verification.Dependencies == nil) != (p.DependencyCache == "") ||
-		(p.DependencyCache != "" && !project.ValidDependencyClaimName(p.DependencyCache)) {
+		(p.DependencyCache != "" && !project.ValidDependencyClaimName(p.DependencyCache)) ||
+		(p.DependencyOverlay != "" && (p.Run != RunCandidate || p.Verification.Dependencies == nil || p.Verification.Dependencies.OverlayPath == "" ||
+			!project.ValidDependencyOverlayClaimName(p.DependencyOverlay))) {
 		return ErrWorkload
 	}
 	return nil
@@ -269,6 +282,18 @@ func CompilePod(p Pod) (Workload, error) {
 		// other pod renders exactly as before.
 		mounts = append(mounts, map[string]any{"name": DependencyVolume, "mountPath": p.Verification.Dependencies.CachePath, "readOnly": true})
 		volumes = append(volumes, map[string]any{"name": DependencyVolume, "persistentVolumeClaim": map[string]any{"claimName": p.DependencyCache, "readOnly": true}})
+		if overlay := p.Verification.Dependencies.OverlayPath; overlay != "" {
+			// The overlay path always exists, so a command naming it as a
+			// second tail runs the same way on every run. Only the
+			// candidate run with a sealed overlay mounts the claim, again
+			// read-only twice; otherwise the directory is empty.
+			mounts = append(mounts, map[string]any{"name": DependencyOverlayVolume, "mountPath": overlay, "readOnly": true})
+			if p.DependencyOverlay != "" {
+				volumes = append(volumes, map[string]any{"name": DependencyOverlayVolume, "persistentVolumeClaim": map[string]any{"claimName": p.DependencyOverlay, "readOnly": true}})
+			} else {
+				volumes = append(volumes, map[string]any{"name": DependencyOverlayVolume, "emptyDir": map[string]any{"sizeLimit": emptyOverlayVolume}})
+			}
+		}
 	}
 	tests := map[string]any{"name": TestsContainer, "image": p.Verification.Image, "imagePullPolicy": "IfNotPresent",
 		"command":         command,

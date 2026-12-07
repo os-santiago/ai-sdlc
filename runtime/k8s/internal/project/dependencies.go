@@ -35,6 +35,16 @@ type Dependencies struct {
 	// package-lock.json and .npmrc). They are part of the test harness: a
 	// candidate that changes one is refused.
 	KeyGlobs []string `json:"keyGlobs"`
+	// OverlayPath, optional, is where the candidate run mounts a sealed
+	// per-candidate dependency overlay read-only (for Maven 3.9 the tests
+	// use -Dmaven.repo.local.tail=CachePath,OverlayPath). A trusted
+	// resolution stage, which never runs candidate code, fills it with the
+	// releases a dependency version update needs (DependencyOverlayKey).
+	// Without a sealed overlay for the candidate, and on the baseline and
+	// cross runs, an empty read-only directory is mounted there, so a
+	// version missing from the base cache fails offline. Omitted when
+	// empty, so manifests without it keep their canonical form and digest.
+	OverlayPath string `json:"overlayPath,omitempty"`
 }
 
 // Bounds of Dependencies.
@@ -556,6 +566,10 @@ func (d Dependencies) validate() error {
 	if validCachePath(d.CachePath) != nil || len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {
 		return ErrManifest
 	}
+	if d.OverlayPath != "" && (validCachePath(d.OverlayPath) != nil || d.OverlayPath == d.CachePath ||
+		strings.HasPrefix(d.OverlayPath, d.CachePath+"/") || strings.HasPrefix(d.CachePath, d.OverlayPath+"/")) {
+		return ErrManifest
+	}
 	seen := map[string]bool{}
 	for _, g := range d.KeyGlobs {
 		if validGlob(g) != nil || seen[g] {
@@ -651,6 +665,44 @@ func DependencyClaimName(key string) string {
 
 // ValidDependencyClaimName reports whether name is a DependencyClaimName.
 func ValidDependencyClaimName(name string) bool { return dependencyClaim.MatchString(name) }
+
+// DependencyOverlayVersion names the overlay key document.
+const DependencyOverlayVersion = "ai-sdlc.dependency-overlay/v1"
+
+var dependencyOverlayClaim = regexp.MustCompile(`^deps-overlay-[a-f0-9]{64}$`)
+
+// DependencyOverlayKey identifies a candidate's dependency overlay: the
+// releases its dependency version update needs on top of the base cache. It
+// is the sha256 of
+//
+//	ai-sdlc.dependency-overlay/v1\n
+//	base <DependencyKey of the base tree>\n
+//	candidate <DependencyKey of the candidate tree>\n
+//
+// so an overlay serves exactly one base cache and one candidate key-file
+// set. ok is false for an invalid key or equal keys (a candidate that
+// changes no key file needs no overlay).
+func DependencyOverlayKey(base, candidate string) (string, bool) {
+	if !digestHex.MatchString(base) || !digestHex.MatchString(candidate) || base == candidate {
+		return "", false
+	}
+	return hexDigest([]byte(DependencyOverlayVersion + "\nbase " + base + "\ncandidate " + candidate + "\n")), true
+}
+
+// DependencyOverlayClaimName is the name of the sealed overlay claim for an
+// overlay key in the verifier namespace, or "" for an invalid key.
+func DependencyOverlayClaimName(key string) string {
+	if !digestHex.MatchString(key) {
+		return ""
+	}
+	return "deps-overlay-" + key
+}
+
+// ValidDependencyOverlayClaimName reports whether name is a
+// DependencyOverlayClaimName.
+func ValidDependencyOverlayClaimName(name string) bool {
+	return dependencyOverlayClaim.MatchString(name)
+}
 
 func hexDigest(raw []byte) string {
 	sum := sha256.Sum256(raw)

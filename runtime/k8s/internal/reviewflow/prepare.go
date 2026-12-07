@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -239,7 +240,8 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if e != nil {
 		return prepared{}, e
 	}
-	note := excludedFilesNote(reviewBody, excluded)
+	note := dependencyVersionsNote(reviewBody, behavior)
+	note += excludedFilesNote(reviewBody+note, excluded)
 	changes := reviewview.New(source, delta)
 	note += changesNote(reviewBody+note, changes)
 	items, e := reviewItems(record)
@@ -379,4 +381,59 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += " This is a weak result (no per-test report): it shows only that the changed tests fail on the base code. Judge whether they test the requested behaviour, rather than failing for another reason."
 	}
 	return text
+}
+
+// dependencyVersionsNote tells the reviewer which dependency versions the
+// candidate's pom.xml files change (issue #1036), or "" when there are none
+// or the note does not fit the body bound after body. Like the other notes it
+// is optional context: a review that fits without it is prepared without it,
+// and the reviewer can still read the changed POMs, which are in scope.
+func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) string {
+	if b.Version != verificationflow.BehaviorProofV2 {
+		return ""
+	}
+	var d repositorytests.Decision
+	if authority.DecodeStrict(b.Decision, &d) != nil || len(d.Summary.DependencyVersionChanges) == 0 {
+		return ""
+	}
+	note := "\n\nThe candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(d.Summary.DependencyVersionChanges) +
+		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	if len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
+}
+
+// maxDependencyVersionText bounds the rendered dependency version changes.
+const maxDependencyVersionText = 4096
+
+// dependencyVersionList renders a summary's dependency version changes as
+// "path group:artifact old -> new" (or "-> removed, managed version applies"),
+// in summary order. The fields are bounded to a conservative character set
+// by the verifier; the text is bounded by maxDependencyVersionText, so the
+// review body keeps its room (the decision the proof binds keeps the whole
+// list).
+func dependencyVersionList(changes []project.DependencyVersionChange) string {
+	parts := make([]string, 0, len(changes))
+	size := 0
+	for i, c := range changes {
+		if size > maxDependencyVersionText {
+			parts = append(parts, fmt.Sprintf("and %d more", len(changes)-i))
+			break
+		}
+		section := ""
+		switch {
+		case c.BOM:
+			section = " (BOM import in dependencyManagement: moves all versions it manages)"
+		case c.Managed:
+			section = " (dependencyManagement)"
+		}
+		to := c.To
+		if to == "" {
+			to = "removed, managed version applies"
+		}
+		part := fmt.Sprintf("%s %s:%s%s %s -> %s", c.Path, c.GroupID, c.ArtifactID, section, c.From, to)
+		parts, size = append(parts, part), size+len(part)
+	}
+	return strings.Join(parts, "; ")
 }

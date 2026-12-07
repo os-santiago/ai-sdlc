@@ -130,7 +130,7 @@ func TestSummarizeWiringFollowsTheOption(t *testing.T) {
 	c := verification.Command{Repository: "fixture/product", SourceSHA: strings.Repeat("c", 40), WorkItemID: "11111111-1111-4111-8111-111111111111"}
 	for _, option := range []bool{false, true} {
 		for _, run := range repositorytests.RunNames() {
-			if p := testsPod(c, run, strings.Repeat("d", 64), project.Verification{}, "", "m", "r", option); p.Summarize != option || p.Run != run {
+			if p := testsPod(c, run, strings.Repeat("d", 64), project.Verification{}, "", "", "m", "r", option); p.Summarize != option || p.Run != run {
 				t.Fatal("pod plan", option, run, p.Summarize)
 			}
 		}

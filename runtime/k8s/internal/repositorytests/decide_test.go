@@ -285,3 +285,93 @@ func TestChangingADependencyFileIsAHarnessChange(t *testing.T) {
 		t.Fatal("a source change was refused", d)
 	}
 }
+
+func dependencyDecision() project.Verification {
+	v := verification(true, 2)
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml", ".mvn/**"}}
+	return v
+}
+
+func versionChange(path, from, to string) project.DependencyVersionChange {
+	return project.DependencyVersionChange{Path: path, GroupID: "org.apache.commons", ArtifactID: "commons-text", From: from, To: to}
+}
+
+func TestDependencyVersionUpdatesAreNotHarnessChanges(t *testing.T) {
+	v := dependencyDecision()
+	update := Change{Path: "rest-villains/pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("rest-villains/pom.xml", "1.9", "1.10.0")}}
+	root := Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "")}}
+	whitespace := Change{Path: "rest-heroes/pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{}}
+	d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), update, root, whitespace)})
+	if !d.Passed || len(d.Summary.DependencyVersionChanges) != 2 || d.Summary.DependencyVersionChanges[0] != update.DependencyVersions[0] ||
+		d.Summary.DependencyVersionChanges[1] != root.DependencyVersions[0] {
+		t.Fatal("version update refused", d)
+	}
+	raw, _ := json.Marshal(d.Summary)
+	if !strings.Contains(string(raw), `"dependencyVersionChanges":[{"path":"rest-villains/pom.xml","groupId":"org.apache.commons","artifactId":"commons-text","from":"1.9","to":"1.10.0"}`) {
+		t.Fatal("summary", string(raw))
+	}
+	// Without a version update the summary is unchanged.
+	plain := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: changes})
+	if raw, _ := json.Marshal(plain.Summary); strings.Contains(string(raw), "dependencyVersion") {
+		t.Fatal("a summary without an update changed", string(raw))
+	}
+	// A version update alone still needs a changed test, and a missing
+	// release fails the offline candidate run.
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: []Change{{Path: "Fix.java"}, update}}); d.Reason != "no-test-change" {
+		t.Fatal("update without a test", d.Reason)
+	}
+	failed := Run{ExitCode: 1, Tests: map[string]string{}}
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, failed), Changes: append(append([]Change{}, changes...), update)}); d.Reason != "candidate-failed" {
+		t.Fatal("offline failure", d.Reason)
+	}
+}
+
+func TestOtherDependencyKeyFileChangesStayHarness(t *testing.T) {
+	v := dependencyDecision()
+	ok := []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "1.10.0")}
+	many := make([]project.DependencyVersionChange, 0, project.MaxDependencyVersionChanges+1)
+	for i := 0; i <= project.MaxDependencyVersionChanges; i++ {
+		c := versionChange("pom.xml", "1.9", "1.10.0")
+		c.ArtifactID += strings.Repeat("x", i)
+		many = append(many, c)
+	}
+	split := func(n int) []project.DependencyVersionChange { return many[:n] }
+	for name, extra := range map[string][]Change{
+		"not version only":     {{Path: "pom.xml", DependencyVersions: ok}},
+		"added pom":            {{Path: "pom.xml", Added: true, VersionOnly: true, DependencyVersions: ok}},
+		"deleted pom":          {{Path: "pom.xml", Deleted: true, VersionOnly: true, DependencyVersions: ok}},
+		"maven config":         {{Path: ".mvn/maven.config", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{}}},
+		"snapshot recorded":    {{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "2.0-SNAPSHOT")}}},
+		"other path recorded":  {{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("a/pom.xml", "1.9", "2.0")}}},
+		"unchanged recorded":   {{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "1.9")}}},
+		"too many in one file": {{Path: "pom.xml", VersionOnly: true, DependencyVersions: many}},
+		"too many in total": {
+			{Path: "pom.xml", VersionOnly: true, DependencyVersions: split(project.MaxDependencyVersionChanges)},
+			{Path: "a/pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("a/pom.xml", "1.9", "2.0")}},
+		},
+		"update next to a harness change": {{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok}, {Path: "Makefile"}},
+	} {
+		d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), extra...)})
+		if d.Passed || d.Reason != "harness-changed" || d.Summary.DependencyVersionChanges != nil {
+			t.Fatal(name, d.Reason, d.Summary.DependencyVersionChanges)
+		}
+	}
+	// A pom.xml the manifest's own harness globs name stays harness.
+	v.HarnessGlobs = append(v.HarnessGlobs, "pom.xml")
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok})}); d.Reason != "harness-changed" {
+		t.Fatal("harness glob", d.Reason)
+	}
+	// A POM the test globs match is still not a changed test.
+	tested := dependencyDecision()
+	tested.TestGlobs = append(tested.TestGlobs, "**/pom.xml")
+	update := Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok}
+	if d := Decide(tested, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: []Change{{Path: "Fix.java"}, update}}); d.Reason != "no-test-change" || len(d.Summary.ChangedTestFiles) != 0 {
+		t.Fatal("a version update counted as a test", d.Reason, d.Summary.ChangedTestFiles)
+	}
+	// Without a dependencies section the exception does not exist.
+	plain := verification(true, 2)
+	plain.HarnessGlobs = []string{"**/pom.xml"}
+	if d := Decide(plain, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok})}); d.Reason != "harness-changed" {
+		t.Fatal("no dependencies", d.Reason)
+	}
+}
