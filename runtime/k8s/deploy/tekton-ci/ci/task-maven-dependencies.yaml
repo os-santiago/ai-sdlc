@@ -17,9 +17,10 @@
 #   then the pinned maven-dependency-plugin resolves every
 #   declared dependency (all scopes) and plugin, Quarkus' go-offline goal
 #   when the POM declares the Quarkus plugin (test-mode and codegen
-#   dependencies), and the surefire JUnit Platform provider and launcher
-#   that surefire would otherwise fetch lazily at test time, for the
-#   versions the module resolves.
+#   dependencies), and the surefire provider surefire would otherwise fetch
+#   lazily at test time (JUnit Platform with its launcher, JUnit 4 or TestNG,
+#   by the frameworks on the test classpath), for the versions the module,
+#   or every project of a reactor, resolves.
 #
 # The maven step runs in the step-image parameter's image. A module whose
 # build-test runs in the browser image (ai-sdlc-maven-build-test-browser) is
@@ -392,16 +393,35 @@ spec:
         step() { mvn -B -ntp -s "$settings" "$@" 2>&1 | tee -a /tmp/maven.log; }
         : > /tmp/maven.log
         step "$@" -DskipTests -DskipITs verify
-        step "$@" -DoutputFile=/tmp/plugins.txt "$dep:resolve" "$dep:resolve-plugins"
-        step "$@" -DoutputFile=/tmp/engines.txt -DincludeGroupIds=org.junit.platform \
-          -DincludeArtifactIds=junit-platform-engine "$dep:list"
+        # Listings accumulate over every project of a reactor (module "."):
+        # appendOutput, files truncated once here.
+        : > /tmp/plugins.txt
+        : > /tmp/frameworks.txt
+        step "$@" "$dep:resolve"
+        step "$@" -DoutputFile=/tmp/plugins.txt -DappendOutput=true "$dep:resolve-plugins"
+        step "$@" -DoutputFile=/tmp/frameworks.txt -DappendOutput=true \
+          -DincludeArtifactIds=junit-platform-engine,junit,testng "$dep:list"
         if grep -q '<artifactId>quarkus-maven-plugin</artifactId>' pom.xml; then
           step "$@" quarkus:go-offline
         fi
+        # The test provider surefire selects at test time, which it would
+        # fetch lazily: JUnit Platform when an engine is on a test classpath,
+        # otherwise JUnit 4 (junit4, and junit47 for parallel runs) when
+        # junit:junit is, and TestNG when org.testng:testng is.
+        framework() { sed -n "s/^ *$1:jar:\([0-9A-Za-z.-]\{1,40\}\):.*/\1/p" /tmp/frameworks.txt | sort -u; }
+        engines="$(framework 'org\.junit\.platform:junit-platform-engine')"
+        junit4="$(framework 'junit:junit')"
+        testng="$(framework 'org\.testng:testng')"
+        providers=""
+        if [ -n "$engines" ]; then providers="surefire-junit-platform"
+        elif [ -n "$junit4" ]; then providers="surefire-junit4 surefire-junit47"; fi
+        [ -z "$testng" ] || providers="$providers surefire-testng"
         for version in $(sed -n 's/^ *org\.apache\.maven\.plugins:maven-\(surefire\|failsafe\)-plugin:maven-plugin:\([0-9A-Za-z.-]\{1,40\}\)\(:.*\)\{0,1\}$/\2/p' /tmp/plugins.txt | sort -u); do
-          step "$@" "$dep:get" -Dartifact=org.apache.maven.surefire:surefire-junit-platform:"$version"
+          for provider in $providers; do
+            step "$@" "$dep:get" -Dartifact=org.apache.maven.surefire:"$provider":"$version"
+          done
         done
-        for version in $(sed -n 's/^ *org\.junit\.platform:junit-platform-engine:jar:\([0-9A-Za-z.-]\{1,40\}\):.*/\1/p' /tmp/engines.txt | sort -u); do
+        for version in $engines; do
           step "$@" "$dep:get" -Dartifact=org.junit.platform:junit-platform-launcher:"$version"
         done
     - name: summarize

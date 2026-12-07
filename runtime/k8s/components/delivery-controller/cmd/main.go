@@ -21,6 +21,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -151,6 +152,21 @@ func taskEgress(ctx context.Context, client dynamic.Interface) (string, error) {
 	return task.GetLabels()["ai-sdlc.io/ci-egress"], nil
 }
 
+var configMaps = schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+// refreshSettings reports whether the repository manager's consumer settings
+// are published (a get limited by the chart Role to this ConfigMap).
+func refreshSettings(ctx context.Context, client dynamic.Interface) error {
+	settings, err := client.Resource(configMaps).Namespace(tektontasks.Namespace).Get(ctx, "ai-sdlc-maven-settings", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if value, _, _ := unstructured.NestedString(settings.Object, "data", "settings.xml"); value == "" {
+		return errors.New("repository manager settings are empty")
+	}
+	return nil
+}
+
 func run() error {
 	if bootstrap.ValidateMode() != nil || !bootstrap.MergeEnabled() {
 		return errors.New("delivery requires verified merge capability")
@@ -197,8 +213,9 @@ func run() error {
 		Journal: db, Load: load, Pipelines: tektontasks.DynamicCluster{Client: client},
 		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
 		Prober: deliveryflow.HTTPProber{}, Lookup: net.DefaultResolver.LookupHost, Settings: s,
-		TaskEgress: func(ctx context.Context) (string, error) { return taskEgress(ctx, client) },
-		Log:        func(line string) { log.Print(line) },
+		TaskEgress:      func(ctx context.Context) (string, error) { return taskEgress(ctx, client) },
+		RefreshSettings: func(ctx context.Context) error { return refreshSettings(ctx, client) },
+		Log:             func(line string) { log.Print(line) },
 	}
 	stop := bootstrap.Periodic(s.Poll, func(ctx context.Context) {
 		state, err := controller.PollOnce(ctx)

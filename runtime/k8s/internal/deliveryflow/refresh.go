@@ -166,16 +166,12 @@ func (c *Controller) refresh(ctx context.Context, inst Installed, module project
 		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
 	}
 	// Fail closed unless the installed fill Task resolves through the
-	// repository manager (a read-only get of its egress label): a Task left
-	// in the public-HTTPS mode, or an unreadable one, never runs.
-	if c.TaskEgress == nil {
-		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
-	}
-	call, cancel := bounded(ctx)
-	egress, err := c.TaskEgress(call)
-	cancel()
-	if err != nil || egress != RepositoryManagerEgress {
-		c.log("delivery-dependency-refresh-refused task-egress")
+	// repository manager and its settings are published (read-only gets): a
+	// Task left in the public-HTTPS mode, or an unreadable one, never runs.
+	// PollOnce checked the same before the claim; this re-check covers a
+	// change since.
+	if !c.refreshReady(ctx) {
+		c.log("delivery-dependency-refresh-refused not-ready")
 		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
 	}
 	variants := []bool{false}
@@ -269,3 +265,56 @@ func (c *Controller) refreshOnce(ctx context.Context, run *store.DeliveryRun, ki
 
 // defaultRefreshTimeout bounds one fill (its pipeline has a 1h timeout).
 const defaultRefreshTimeout = 70 * time.Minute
+
+// refreshReady reports that a refresh can run: the installed fill Task in
+// repository-manager mode and the manager's consumer settings published.
+func (c *Controller) refreshReady(ctx context.Context) bool {
+	if c.TaskEgress == nil || c.RefreshSettings == nil {
+		return false
+	}
+	call, cancel := bounded(ctx)
+	egress, err := c.TaskEgress(call)
+	cancel()
+	if err != nil || egress != RepositoryManagerEgress {
+		return false
+	}
+	call, cancel = bounded(ctx)
+	err = c.RefreshSettings(call)
+	cancel()
+	return err == nil
+}
+
+// plan is Plan, widened for the dependency refresh: a merge that changes a
+// dependency key file outside every module's paths (the root pom.xml next
+// to one module's code, for example) can change every module's dependency
+// set, so it selects every module, and each module's run refreshes its
+// cache before its image. Without the refresh, Plan alone decides.
+func (c *Controller) plan(inst Installed, changed []string, guard string, noPaths bool) []store.DeliveryPlan {
+	if c.Settings.DependencyRefresh && guard == "" && !noPaths && sharedKeyChange(inst, changed) {
+		return Plan(inst.Delivery, []string{sharedKeyPlaceholder}, guard, noPaths)
+	}
+	return Plan(inst.Delivery, changed, guard, noPaths)
+}
+
+// sharedKeyPlaceholder stands for a shared change: a clean path that no
+// module glob matches, so Plan's "a change no module path matches selects
+// every module" rule selects them all (module plan length checks included).
+const sharedKeyPlaceholder = ".ai-sdlc-shared-dependency-change"
+
+// sharedKeyChange reports a changed dependency key file that no delivery
+// module's paths match.
+func sharedKeyChange(inst Installed, changed []string) bool {
+	for _, file := range changed {
+		if !project.MatchesAnyGlob(inst.DependencyGlobs, []string{file}) {
+			continue
+		}
+		owned := false
+		for _, module := range inst.Delivery.Modules {
+			owned = owned || project.MatchesAnyGlob(module.Paths, []string{file})
+		}
+		if !owned {
+			return true
+		}
+	}
+	return false
+}

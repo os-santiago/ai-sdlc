@@ -135,6 +135,12 @@ rules:
     resources: [tasks]
     resourceNames: [maven-dependencies]
     verbs: [get]
+  # ... and that the repository manager's consumer settings are published
+  # before it claims a run.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [ai-sdlc-maven-settings]
+    verbs: [get]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

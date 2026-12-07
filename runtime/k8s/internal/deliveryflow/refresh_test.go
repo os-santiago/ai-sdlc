@@ -28,6 +28,7 @@ func refreshHarness(t *testing.T) *harness {
 	}
 	h.installed.DependencyGlobs = project.DefaultDependencyKeyGlobs
 	h.c.TaskEgress = func(context.Context) (string, error) { return RepositoryManagerEgress, nil }
+	h.c.RefreshSettings = func(context.Context) error { return nil }
 	// A fill publishes a commit and a Maven summary, never an image.
 	h.pipelines.status = func(name string) map[string]any {
 		if strings.HasPrefix(name, "delivery-deps") {
@@ -273,19 +274,78 @@ func (s *scriptedPipelines) Get(ctx context.Context, name string) (map[string]an
 	return s.existing(name)
 }
 
-func TestRefreshRefusesATaskOutsideRepositoryManagerMode(t *testing.T) {
-	for name, egress := range map[string]func(context.Context) (string, error){
-		"fetch":      func(context.Context) (string, error) { return "fetch", nil },
-		"unreadable": func(context.Context) (string, error) { return "", errors.New("forbidden") },
-		"no reader":  nil,
+func TestNothingIsClaimedUntilTheRefreshCanRun(t *testing.T) {
+	for name, change := range map[string]func(*harness){
+		"fetch task": func(h *harness) { h.c.TaskEgress = func(context.Context) (string, error) { return "fetch", nil } },
+		"unreadable task": func(h *harness) {
+			h.c.TaskEgress = func(context.Context) (string, error) { return "", errors.New("forbidden") }
+		},
+		"no task reader":     func(h *harness) { h.c.TaskEgress = nil },
+		"no settings":        func(h *harness) { h.c.RefreshSettings = func(context.Context) error { return errors.New("not found") } },
+		"no settings reader": func(h *harness) { h.c.RefreshSettings = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := refreshHarness(t)
-			h.c.TaskEgress = egress
+			change(h)
 			state, run := h.deliverMerge(t, "rest-villains", "rest-villains/pom.xml")
-			if state != "delivery-failed-dependency-refresh-failed" || run.Reason != "dependency-refresh-failed" || h.order() != "" || len(h.pipelines.created) != 0 {
-				t.Fatal(state, h.order(), len(h.pipelines.created))
+			// The merge is recorded and its run stays queued: an install that
+			// publishes the settings after the chart loses no merge.
+			if state != "delivery-refresh-not-ready" || run == nil || run.State != store.DeliveryQueued || h.order() != "" || len(h.pipelines.created) != 0 {
+				t.Fatal(state, run, h.order())
+			}
+			fixed := refreshHarness(t)
+			h.c.TaskEgress, h.c.RefreshSettings = fixed.c.TaskEgress, fixed.c.RefreshSettings
+			if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-succeeded" {
+				t.Fatal("the queued run is not delivered once ready", state, err)
 			}
 		})
+	}
+	// Without the refresh setting nothing is checked.
+	off := refreshHarness(t)
+	off.c.Settings.DependencyRefresh = false
+	off.c.TaskEgress = nil
+	if state, _ := off.deliverMerge(t, "rest-villains", "rest-villains/pom.xml"); state != "delivery-succeeded" {
+		t.Fatal(state)
+	}
+}
+
+func TestRefreshReadinessIsCheckedAgainAfterTheClaim(t *testing.T) {
+	h := refreshHarness(t)
+	calls := 0
+	h.c.TaskEgress = func(context.Context) (string, error) {
+		calls++
+		if calls > 1 {
+			return "fetch", nil
+		}
+		return RepositoryManagerEgress, nil
+	}
+	state, run := h.deliverMerge(t, "rest-villains", "rest-villains/pom.xml")
+	if state != "delivery-failed-dependency-refresh-failed" || run.Reason != "dependency-refresh-failed" || h.order() != "" {
+		t.Fatal(state, h.order())
+	}
+}
+
+func TestASharedKeyChangeNextToModuleCodeRefreshesEveryModule(t *testing.T) {
+	h := refreshHarness(t)
+	h.journal.addMerge("merge-"+strings.Repeat("a", 64), []string{"pom.xml", "rest-villains/src/main/java/Villain.java"}, nil)
+	if _, err := h.c.PollOnce(context.Background()); err != nil && !errors.Is(err, ErrDeliveryFlow) {
+		t.Fatal(err)
+	}
+	if h.journal.run("rest-villains") == nil || h.journal.run("rest-heroes") == nil {
+		t.Fatal("the root pom change did not select every module")
+	}
+	// Without the refresh, or when the key change is inside a module path,
+	// the selection is Plan's.
+	inst := h.installed
+	if got := h.c.plan(inst, []string{"rest-villains/pom.xml", "rest-villains/src/A.java"}, "", false); len(got) != 1 {
+		t.Fatal("a module's own pom selected other modules", got)
+	}
+	h.c.Settings.DependencyRefresh = false
+	if got := h.c.plan(inst, []string{"pom.xml", "rest-villains/src/A.java"}, "", false); len(got) != 1 {
+		t.Fatal("the widening applied without the refresh", got)
+	}
+	h.c.Settings.DependencyRefresh = true
+	if got := h.c.plan(inst, []string{"pom.xml", "rest-villains/src/A.java"}, "environment-mismatch", false); got[0].Reason != "environment-mismatch" {
+		t.Fatal("a guard stop was lost", got)
 	}
 }

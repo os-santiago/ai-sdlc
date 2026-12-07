@@ -88,7 +88,11 @@ type Controller struct {
 	// TaskEgress reads the egress label of the installed maven-dependencies
 	// Task (dependency refresh only; nil refuses every refresh).
 	TaskEgress func(context.Context) (string, error)
-	Settings   Settings
+	// RefreshSettings reports whether the repository manager's consumer
+	// settings (ConfigMap ai-sdlc-maven-settings in ai-sdlc-ci) are
+	// published (dependency refresh only; nil refuses every refresh).
+	RefreshSettings func(context.Context) error
+	Settings        Settings
 	// Now and Sleep are the clock (tests replace them).
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -181,6 +185,14 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 	if err := c.enqueue(ctx, inst); err != nil {
 		return "", ErrDeliveryFlow
 	}
+	// With the dependency refresh, nothing is claimed until the refresh can
+	// run: the fill Task in repository-manager mode and the manager's
+	// settings published (the installer publishes them after the chart, so a
+	// merge waiting during an install is not failed for want of them). The
+	// runs stay queued; recording new merges goes on.
+	if c.Settings.DependencyRefresh && !c.refreshReady(ctx) {
+		return "delivery-refresh-not-ready", nil
+	}
 	run, ok, err := c.Journal.ClaimDelivery(ctx, c.settings().Lease)
 	if err != nil {
 		return "", ErrDeliveryFlow
@@ -230,7 +242,7 @@ func (c *Controller) enqueue(ctx context.Context, inst Installed) error {
 		if source.Repository != inst.Repository {
 			continue
 		}
-		plans := Plan(inst.Delivery, paths, c.guard(inst), err != nil)
+		plans := c.plan(inst, paths, c.guard(inst), err != nil)
 		if err := c.Journal.EnqueueDelivery(ctx, source, plans); err != nil {
 			return err
 		}
@@ -381,7 +393,7 @@ func (c *Controller) verifySource(ctx context.Context, inst Installed, run *stor
 	// The record verifies; the current manifest must still select the
 	// module for its changed paths (a manifest change since the run was
 	// queued may have dropped it).
-	for _, plan := range Plan(inst.Delivery, paths, "", false) {
+	for _, plan := range c.plan(inst, paths, "", false) {
 		if plan.Module == run.Module && plan.Reason == "" {
 			return "", paths, nil
 		}

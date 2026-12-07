@@ -1264,7 +1264,9 @@ class ProjectManifestChartTests(unittest.TestCase):
         pipelineruns = {'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get']}
         roles = [d for d in on_docs if d['kind'] == 'Role' and d['metadata']['namespace'] == 'ai-sdlc-ci']
         self.assertEqual([r['rules'] for r in roles], [[pipelineruns, {'apiGroups': ['tekton.dev'], 'resources': ['tasks'],
-                                                                     'resourceNames': ['maven-dependencies'], 'verbs': ['get']}]])
+                                                                     'resourceNames': ['maven-dependencies'], 'verbs': ['get']},
+                                                        {'apiGroups': [''], 'resources': ['configmaps'],
+                                                         'resourceNames': ['ai-sdlc-maven-settings'], 'verbs': ['get']}]])
         off_roles = [d for d in off_docs if d['kind'] == 'Role' and d['metadata']['namespace'] == 'ai-sdlc-ci']
         self.assertEqual([r['rules'] for r in off_roles], [[pipelineruns]])
         self.assertFalse([d for d in on_docs if d['kind'] in ('ClusterRole', 'ClusterRoleBinding') and 'delivery' in d['metadata']['name']])

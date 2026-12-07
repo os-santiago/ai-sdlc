@@ -629,43 +629,72 @@ class ScriptTests(unittest.TestCase):
             self.assertIn({'name': 'resolution', 'type': 'string', 'default': 'verify'}, spec['params'])
             task = next(t for t in spec['tasks'] if t['name'] == 'dependencies')
             self.assertIn({'name': 'resolution', 'value': '$(params.resolution)'}, task['params'])
-        with tempfile.TemporaryDirectory() as directory:
-            Path(directory, 'source/app').mkdir(parents=True)
-            Path(directory, 'source/app/pom.xml').write_text('<project><artifactId>quarkus-maven-plugin</artifactId></project>')
-            Path(directory, 'bin').mkdir()
-            # A stub Maven that logs each invocation and writes the listing
-            # files the way maven-dependency-plugin 3.8.1 formats them.
-            Path(directory, 'bin/mvn').write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n'
-                'for a in "$@"; do case "$a" in -DoutputFile=/tmp/plugins.txt) out=plugins;; -DoutputFile=/tmp/engines.txt) out=engines;; esac; done\n'
-                'case "$out" in plugins) printf "%s\\n" "The following plugins have been resolved:" '
-                '"   org.apache.maven.plugins:maven-surefire-plugin:maven-plugin:3.6.0" '
-                '"      org.apache.maven.surefire:surefire-api:jar:3.6.0" '
-                '"   org.apache.maven.plugins:maven-failsafe-plugin:maven-plugin:3.5.4:runtime" > /tmp/plugins.txt;;\n'
-                ' engines) printf "%s\\n" "   org.junit.platform:junit-platform-engine:jar:6.1.3:test -- module x" > /tmp/engines.txt;; esac\n')
-            Path(directory, 'bin/mvn').chmod(0o755)
-            base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
-                    'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'RESOLUTION': 'no-tests'}
-            result = execute(text, base, directory + '/bin:')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            calls = Path(directory, 'home/calls').read_text().splitlines()
-            dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
-            self.assertTrue(calls[0].endswith('-DskipTests -DskipITs verify'), calls[0])
-            self.assertIn(dep + ':resolve ' + dep + ':resolve-plugins', calls[1])
-            self.assertIn(dep + ':list', calls[2])
-            self.assertTrue(calls[3].endswith('quarkus:go-offline'), calls[3])
-            gets = sorted(c.rsplit('-Dartifact=', 1)[1] for c in calls if dep + ':get' in c)
-            self.assertEqual(gets, ['org.apache.maven.surefire:surefire-junit-platform:3.5.4',
-                                    'org.apache.maven.surefire:surefire-junit-platform:3.6.0',
-                                    'org.junit.platform:junit-platform-launcher:6.1.3'])
-            # Every invocation skips tests or runs only resolution goals.
-            for call in calls:
-                self.assertTrue('-DskipTests' in call or dep in call or call.endswith('quarkus:go-offline'), call)
-            # A failing step fails the step with its exit code.
-            Path(directory, 'bin/mvn').write_text('#!/bin/sh\nexit 3\n')
-            self.assertEqual(execute(text, base, directory + '/bin:').returncode, 3)
-            self.assertEqual(execute(text, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
-            self.assertEqual(execute(text, dict(base, CACHE_LAYOUT='other'), directory + '/bin:').returncode, 2)
+        dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
+
+        def fill(frameworks, quarkus=True):
+            """Run the no-tests script with a stub Maven of a two-project
+            reactor: each listing goal writes one block per project, the
+            second project (a pom module) empty, appending only with
+            -DappendOutput=true as maven-dependency-plugin 3.8.1 does."""
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, 'source/app').mkdir(parents=True)
+                pom = '<project><artifactId>quarkus-maven-plugin</artifactId></project>' if quarkus else '<project/>'
+                Path(directory, 'source/app/pom.xml').write_text(pom)
+                Path(directory, 'bin').mkdir()
+                Path(directory, 'plugins').write_text('The following plugins have been resolved:\n'
+                                                      '   org.apache.maven.plugins:maven-surefire-plugin:maven-plugin:3.6.0\n'
+                                                      '      org.apache.maven.surefire:surefire-api:jar:3.6.0\n'
+                                                      '   org.apache.maven.plugins:maven-failsafe-plugin:maven-plugin:3.5.4:runtime\n')
+                Path(directory, 'frameworks').write_text(''.join('   %s -- module x\n' % f for f in frameworks))
+                Path(directory, 'bin/mvn').write_text(
+                    '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$HOME/calls"\nout=; append=\n'
+                    'for a in "$@"; do case "$a" in -DoutputFile=*) out="${a#-DoutputFile=}";; -DappendOutput=true) append=1;; esac; done\n'
+                    '[ -n "$out" ] || exit 0\nsrc=%s/$(basename "$out" .txt)\n'
+                    'if [ -n "$append" ]; then cat "$src" >> "$out"; else cat "$src" > "$out"; fi\n'
+                    '# The empty second project of the reactor.\n'
+                    'if [ -n "$append" ]; then : >> "$out"; else : > "$out"; fi\n' % directory)
+                Path(directory, 'bin/mvn').chmod(0o755)
+                # A stale listing from an earlier run must not count.
+                Path('/tmp/frameworks.txt').write_text('   org.testng:testng:jar:7.0.0:test\n')
+                base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                        'MODULE': '.' if not quarkus else 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'RESOLUTION': 'no-tests'}
+                if base['MODULE'] == '.':
+                    Path(directory, 'source/pom.xml').write_text(pom)
+                result = execute(text, base, directory + '/bin:')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = Path(directory, 'home/calls').read_text().splitlines()
+                # A failing step fails the step with its exit code.
+                Path(directory, 'bin/mvn').write_text('#!/bin/sh\nexit 3\n')
+                self.assertEqual(execute(text, base, directory + '/bin:').returncode, 3)
+                self.assertEqual(execute(text, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
+                self.assertEqual(execute(text, dict(base, CACHE_LAYOUT='other'), directory + '/bin:').returncode, 2)
+                return calls, sorted(c.rsplit('-Dartifact=', 1)[1] for c in calls if dep + ':get' in c)
+
+        calls, gets = fill(['org.junit.platform:junit-platform-engine:jar:6.1.3:test', 'junit:junit:jar:4.13.2:test'])
+        self.assertTrue(calls[0].endswith('-DskipTests -DskipITs verify'), calls[0])
+        self.assertTrue(calls[1].endswith(dep + ':resolve'), calls[1])
+        self.assertIn('-DappendOutput=true ' + dep + ':resolve-plugins', calls[2])
+        self.assertIn('-DappendOutput=true -DincludeArtifactIds=junit-platform-engine,junit,testng ' + dep + ':list', calls[3])
+        self.assertTrue(calls[4].endswith('quarkus:go-offline'), calls[4])
+        # JUnit Platform wins over JUnit 4, as surefire selects it.
+        self.assertEqual(gets, ['org.apache.maven.surefire:surefire-junit-platform:3.5.4',
+                                'org.apache.maven.surefire:surefire-junit-platform:3.6.0',
+                                'org.junit.platform:junit-platform-launcher:6.1.3'])
+        # Every invocation skips tests or runs only resolution goals.
+        for call in calls:
+            self.assertTrue('-DskipTests' in call or dep in call or call.endswith('quarkus:go-offline'), call)
+        # JUnit 4 only (a reactor, module "."): its providers, no launcher.
+        calls, gets = fill(['junit:junit:jar:4.13.2:test'], quarkus=False)
+        self.assertFalse([c for c in calls if 'go-offline' in c])
+        self.assertEqual(gets, sorted(['org.apache.maven.surefire:surefire-junit4:3.5.4', 'org.apache.maven.surefire:surefire-junit4:3.6.0',
+                                       'org.apache.maven.surefire:surefire-junit47:3.5.4', 'org.apache.maven.surefire:surefire-junit47:3.6.0']))
+        # TestNG next to JUnit Platform.
+        _, gets = fill(['org.junit.platform:junit-platform-engine:jar:6.1.3:test', 'org.testng:testng:jar:7.10.2:test'])
+        self.assertIn('org.apache.maven.surefire:surefire-testng:3.6.0', gets)
+        # No test framework (an old default surefire, no tests): no provider
+        # is requested, so a missing one never blocks the fill.
+        _, gets = fill([])
+        self.assertEqual(gets, [])
 
     def test_cache_layout_puts_a_verifier_cache_at_the_claim_root(self):
         text = step('maven-dependencies', 'maven')['script']

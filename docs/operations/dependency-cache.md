@@ -274,6 +274,20 @@ verifier settings and rendered pods.
   that never interprets the manifest's command, and the mismatch is reported
   before any cache is filled instead of as a failed verification.
 
+**Repository ids.** A fill through the repository manager records the
+mirror id `ai-sdlc-repository-manager` as the origin of every artifact
+(`_remote.repositories`). Maven 3.9 checks that origin against the build's
+repositories only for the local repository itself; the tail is read with
+availability checks ignored (Maven's default, and `maven-build-test` passes
+`-Dmaven.repo.local.tail.ignoreAvailability=true` explicitly). Checked on
+2026-12-07 with the pinned image: an artifact recorded under that id built
+offline when read as the tail, and was refused as "cached from a remote
+repository ID that is unavailable" when the same directory was used as
+`maven.repo.local`. So consumers must read caches as a tail, as every
+catalog task and the example manifest do; adding
+`-Dmaven.repo.local.tail.ignoreAvailability=true` to a manifest command
+makes that independent of the Maven default.
+
 **Layout.** The sealed claim's root is the Maven repository itself
 (`<cachePath>/org/...`), because commands read it as
 `-Dmaven.repo.local.tail=<cachePath>`. The shared Tekton CI cache keeps its
@@ -330,9 +344,11 @@ python3 tools/dependency_cache_install.py prepare --context kind-ai-sdlc \
 #    claim for maven-dependencies, for administrators only), the parameter
 #    cache-layout=flat (the claim root IS the Maven repository, as the
 #    manifest's -Dmaven.repo.local.tail=<cachePath> reads it; the default
-#    nested layout writes repository/ for the shared CI cache) and the proxy
-#    as maven-mirror-url, once for each module the verification command
-#    builds (-f <module>/pom.xml).
+#    nested layout writes repository/ for the shared CI cache), once for
+#    each module the verification command builds (-f <module>/pom.xml).
+#    Without a repository manager, pass the proxy as maven-mirror-url. With
+#    one installed, omit maven-mirror-url: the Task resolves through the
+#    manager's settings and refuses a mirror URL.
 # 3. Hand the filled volume over to the verifier namespace.
 python3 tools/dependency_cache_install.py seal --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA>
@@ -455,8 +471,14 @@ It:
 
 It is idempotent and resumable: a sealed key ends at once (the seal only
 checks the claim), a volume an interrupted seal already retained goes
-straight to `seal`, and modules recorded as filled are skipped. A failed
-fill seals nothing.
+straight to `seal`, and modules recorded as filled are skipped. Each fill has
+a deterministic name (`deps-fill-<key prefix>-<module digest>-<p|b>`), so a
+rerun after the command died adopts the fill it left (same pipeline,
+revision and claim) instead of starting a second writer, and deletes a
+leftover of another revision first. A fill that exceeds `--wait` is
+cancelled and deleted with its pods; the command reports a refused
+cancellation, and a deletion it cannot confirm, by name instead of claiming
+success. A failed fill seals nothing.
 
 ### Why the seal is not automated
 

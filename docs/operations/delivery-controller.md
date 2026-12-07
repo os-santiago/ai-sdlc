@@ -246,18 +246,30 @@ networks. Its settings come from the `ai-sdlc-maven-settings` ConfigMap.
 Without a repository manager the controller never writes the cache, as
 before.
 
-**Fail closed on the Task.** Before each refresh the controller reads the
-installed `maven-dependencies` Task (a `get` limited by `resourceNames`,
-granted only with `delivery.dependencyRefresh`) and refuses with
-`dependency-refresh-failed`, before any effect, unless its egress label is
-`repository-manager`. A Task left in, or re-applied to, the public-HTTPS mode
-never runs a refresh.
+**Readiness, before any claim.** With `delivery.dependencyRefresh`, every
+poll first reads the installed `maven-dependencies` Task and the
+`ai-sdlc-maven-settings` ConfigMap (`get`s limited by `resourceNames`, granted
+only with the setting). Until the Task's egress label is `repository-manager`
+and the settings hold a `settings.xml`, the controller claims nothing
+(`delivery-refresh-not-ready`): new merges are still recorded and their runs
+stay queued. The installer publishes the settings after the chart (the
+in-cluster manager's URL is its Service's cluster IP), so a merge waiting
+during an install is delivered once they exist instead of failing. This
+also holds deliveries that would not refresh; a Task re-applied in the
+public-HTTPS mode, or removed settings, stops all deliveries until fixed.
+The same check runs again after the claim, before the first fill, and a
+change in between fails the run with `dependency-refresh-failed` before any
+effect.
 
 **Trigger.** After the source is re-verified, and before `pipeline-run`, when
 a verified changed path of the merge matches a dependency key glob: the
 manifest's `verification.dependencies.keyGlobs`, or `**/pom.xml`, `.mvn/**`,
 `mvnw`, `mvnw.cmd` when the manifest declares none
 (`project.Manifest.DependencyKeyGlobs`). A code-only merge builds at once.
+A changed key file that no delivery module's `paths` match (the root
+`pom.xml`, for example) can change every module's dependency set, so such a
+merge selects every module even when it also changes one module's code, and
+each module's run refreshes before its image.
 
 **What.** For the claimed module, with its reviewed `tekton.modules` entry
 (services, Maven arguments, browser variant):
@@ -278,10 +290,14 @@ restricted pods, a fresh source claim and the **no-tests** resolution:
   (every declared dependency in every scope, and every plugin);
 - `quarkus:go-offline` when the POM declares the Quarkus plugin (the
   dependencies Quarkus resolves itself for code generation and test mode);
-- `dependency:get` of `surefire-junit-platform` for each surefire and
-  failsafe plugin version, and of `junit-platform-launcher` for each JUnit
-  Platform engine version the module resolves: surefire fetches these lazily
-  at test time, so a run with tests skipped would not.
+- `dependency:get` of the test provider surefire would select for each
+  surefire and failsafe plugin version: `surefire-junit-platform` (and
+  `junit-platform-launcher` for each JUnit Platform engine version) when an
+  engine is on a test classpath, otherwise `surefire-junit4` and
+  `surefire-junit47` when `junit:junit` is, plus `surefire-testng` when
+  TestNG is; nothing when no framework is found. Surefire fetches these
+  lazily at test time, so a run with tests skipped would not. The listings
+  accumulate over every project of a reactor (`appendOutput`).
 
 **Trust decision.** The test phase is skipped by default
 (`-DskipTests -DskipITs`; a POM can still override that, for example with
@@ -293,10 +309,16 @@ loads application classes), and annotation processors built in the reactor.
 It runs outside the sandbox (the sandbox runtime class has no network), with
 egress to the manager only, write access to the shared cache, and, for an
 external manager with a reader credential, that credential in its
-environment. The trust boundary is the POM itself: POMs are dependency key
-files, so the only change a candidate can make to one is a release version
-bump of a dependency the base already declares, after verification and
-review; any other build change is refused as `harness-changed`. The
+environment. The trust boundary is the POM itself, **when the manifest
+protects it**: with `verification.dependencies` (whose `keyGlobs` cover the
+POMs) or POMs in `harnessGlobs`, the only change a candidate can make to a
+POM is a release version bump of a dependency the base already declares,
+after verification and review; any other build change is refused as
+`harness-changed`. A manifest that declares neither gives the verifier no
+such guard: a candidate could then change plugins in a POM, and the refresh
+would run them. The refresh's own default globs (below) only decide when to
+refresh; they add no protection to verification. Enable the refresh only for
+manifests that protect their POMs. The
 revision is a verified merge, and the admission policy pins the module's
 reviewed services and Maven arguments and the no-tests mode. This narrows,
 but does not change, the trust of an operator fill of the base head, which
@@ -365,8 +387,9 @@ entered the base branch through the merge gate. The controller has no forge
 access to read the head, and filling the merged revision is what its own
 image build needs.
 
-**Authority.** RBAC adds only the `get` of the `maven-dependencies` Task
-(above) to `create/get` on PipelineRuns. The catalog
+**Authority.** RBAC adds only the `get` of the `maven-dependencies` Task and
+of the `ai-sdlc-maven-settings` ConfigMap (above) to `create/get` on
+PipelineRuns. The catalog
 policy `ai-sdlc-ci-pipelineruns` admits `maven-dependencies` (plain and
 `-browser`) for cluster administrators and this service account. The chart
 renders the dependency pipelines into this account's
@@ -556,7 +579,8 @@ The chart's `templates/delivery.yaml` renders only with `delivery.enabled`.
   (`resourceNames`).
 
 **`ai-sdlc-ci`.** A Role grants only `create/get` on `pipelineruns` (and,
-with `delivery.dependencyRefresh`, `get` on the Task `maven-dependencies`):
+with `delivery.dependencyRefresh`, `get` on the Task `maven-dependencies` and
+the ConfigMap `ai-sdlc-maven-settings`):
 no list, watch, update, cancel, TaskRuns or Pods. Two admission policies limit what it
 creates:
 

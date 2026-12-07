@@ -768,6 +768,13 @@ def record_filled(cluster, key, modules):
                     '-p', json.dumps(patch))
 
 
+def fill_name(key, module, browser):
+    """The deterministic name of one fill of a work claim: a rerun after an
+    interruption finds the run it may have left instead of starting another
+    writer of the same claim."""
+    return 'deps-fill-%s-%s-%s' % (key[:16], hashlib.sha256(module.encode()).hexdigest()[:8], 'b' if browser else 'p')
+
+
 def fill_runs(catalog, revision, module, key, allow_unverified=False):
     """The PipelineRuns that fill one module into the work claim: the plain
     pipeline, then the -browser variant for a browser module, as
@@ -775,23 +782,58 @@ def fill_runs(catalog, revision, module, key, allow_unverified=False):
     import tekton_ci_run
     entry = tekton_ci_run.module_entry(catalog, module, allow_unverified)
     variants = [False, True] if entry.get('browser', False) else [False]
-    # no-tests: the build with the test phase skipped by default, then
-    # explicit resolution of the test-time artifacts; what the POM binds to
-    # compile and package still runs (task-maven-dependencies.yaml).
-    return [tekton_ci_run.maven_dependencies(catalog['repository'], revision, module, entry['services'], entry['mavenArgs'],
-                                             browser=browser, claim=claim_name(key), resolution='no-tests')
-            for browser in variants]
+    runs = []
+    for browser in variants:
+        # no-tests: the build with the test phase skipped by default, then
+        # explicit resolution of the test-time artifacts; what the POM binds
+        # to compile and package still runs (task-maven-dependencies.yaml).
+        rendered = tekton_ci_run.maven_dependencies(catalog['repository'], revision, module, entry['services'],
+                                                    entry['mavenArgs'], browser=browser, claim=claim_name(key),
+                                                    resolution='no-tests')
+        metadata = rendered['metadata']
+        metadata.pop('generateName', None)
+        metadata['name'] = fill_name(key, module, browser)
+        runs.append(rendered)
+    return runs
+
+
+def delete_fill(cluster, name):
+    """Delete a fill and wait for its pods (foreground cascade), confirmed by
+    a read; a fill that cannot be confirmed gone is reported, never assumed."""
+    result = cluster.kubectl('delete', 'pipelinerun.tekton.dev', name, '-n', CI_NAMESPACE, '--cascade=foreground',
+                             '--wait=true', '--timeout=300s', '--ignore-not-found', check=False)
+    if result.returncode != 0 or cluster.get('pipelinerun.tekton.dev', name, CI_NAMESPACE) is not None:
+        raise RuntimeError('Could not confirm that the fill %s/%s and its pods are deleted; delete it before rerunning '
+                           'refresh' % (CI_NAMESPACE, name))
+
+
+def owned_fill(current, rendered, revision):
+    """A found run is this fill when it runs the same pipeline at the same
+    revision into the same claim."""
+    spec = current.get('spec') or {}
+    params = {p.get('name'): p.get('value') for p in spec.get('params') or []}
+    claims = [w.get('persistentVolumeClaim', {}).get('claimName') for w in spec.get('workspaces') or []]
+    return ((spec.get('pipelineRef') or {}).get('name') == rendered['spec']['pipelineRef']['name']
+            and params.get('revision') == revision
+            and rendered['spec']['workspaces'][1]['persistentVolumeClaim']['claimName'] in claims)
 
 
 def run_fill(cluster, rendered, revision, seconds, sleep=time.sleep):
-    """Create one fill, wait for it, delete it (and so its pods, which would
-    otherwise keep the work claim from being handed over), and return its
-    bounded observation."""
+    """Create one fill under its deterministic name (or adopt the one an
+    interrupted refresh left; a leftover of another revision is deleted
+    first), wait for it, delete it with its pods (which would otherwise keep
+    the work claim from being handed over), and return its bounded
+    observation."""
     import tekton_ci_run
-    created = json.loads(cluster.kubectl('create', '-o', 'json', '-f', '-', input=json.dumps(rendered).encode()).stdout)
-    name = created['metadata']['name']
+    name = rendered['metadata']['name']
     if not re.fullmatch(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?', name):
         raise RuntimeError('Unexpected PipelineRun name')
+    current = cluster.get('pipelinerun.tekton.dev', name, CI_NAMESPACE)
+    if current is not None and not owned_fill(current, rendered, revision):
+        delete_fill(cluster, name)
+        current = None
+    if current is None:
+        cluster.kubectl('create', '-f', '-', input=json.dumps(rendered).encode())
     observed = None
     for _ in range(max(1, seconds // 10)):
         current = cluster.get('pipelinerun.tekton.dev', name, CI_NAMESPACE)
@@ -801,12 +843,19 @@ def run_fill(cluster, rendered, revision, seconds, sleep=time.sleep):
                 break
         sleep(10)
     else:
-        # Leave nothing running unobserved with network access.
-        cluster.kubectl('patch', 'pipelinerun.tekton.dev', name, '-n', CI_NAMESPACE, '--type', 'merge',
-                        '-p', '{"spec":{"status":"Cancelled"}}', check=False)
-        raise RuntimeError('The fill %s did not finish within %d seconds and was cancelled' % (name, seconds))
+        # Leave nothing running unobserved with network access: cancel, then
+        # delete, and say exactly what could not be confirmed.
+        cancelled = cluster.kubectl('patch', 'pipelinerun.tekton.dev', name, '-n', CI_NAMESPACE, '--type', 'merge',
+                                    '-p', '{"spec":{"status":"Cancelled"}}', check=False).returncode == 0
+        try:
+            delete_fill(cluster, name)
+        except RuntimeError as error:
+            raise RuntimeError('The fill %s did not finish within %d seconds; cancellation %s; %s'
+                               % (name, seconds, 'requested' if cancelled else 'was REFUSED', error)) from None
+        raise RuntimeError('The fill %s did not finish within %d seconds; it was %s and deleted with its pods'
+                           % (name, seconds, 'cancelled' if cancelled else 'deleted (cancellation refused)'))
     observed['passed'] = tekton_ci_run.passed(observed, revision)
-    cluster.kubectl('delete', 'pipelinerun.tekton.dev', name, '-n', CI_NAMESPACE, '--cascade=foreground', '--wait=true')
+    delete_fill(cluster, name)
     return observed
 
 
