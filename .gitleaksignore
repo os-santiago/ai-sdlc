@@ -40,3 +40,6 @@ e230101d596e7639432a8198639f74cc6dd656f0:tools/verify_build_admission.py:generic
 # Dependency-key test vector (a sha256 of synthetic files) in a constant once
 # named GO_KEY (PR #847); current sources name it GO_VECTOR.
 61e3fef0c5ca4fce603b390611492de124fa7a4a:tools/test_dependency_cache_install.py:generic-api-key:19
+# Dependency-overlay-key test vector (a sha256 of two synthetic keys) inline in
+# an assertion on `key` (PR #1039); current sources name it GO_OVERLAY_VECTOR.
+67558915e74494ca0c043b9701b86fb91f77dffc:tools/test_dependency_cache_install.py:generic-api-key:72
