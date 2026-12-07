@@ -6,7 +6,9 @@ delivery without merge, without a manifest delivery section, or with a
 delivery.namespace other than the authority policy environment. The
 controller reads the journal as the dedicated aisdlc_delivery_controller role
 (URL from delivery.databaseSecret), creates only ai-sdlc-maven-image
-PipelineRuns in ai-sdlc-ci (RBAC plus the admission policy below), reads only
+PipelineRuns in ai-sdlc-ci (and, with delivery.dependencyRefresh, the
+maven-dependencies refresh of a merged revision; RBAC plus the admission
+policy below), reads only
 the pinned delivery registry, and patches only the manifest's Deployments in
 the production namespace. It holds no signing identity, no push credential
 and no forge credential. */}}
@@ -50,6 +52,24 @@ identity in ai-sdlc-runtime only. */}}
 {{- end }}
 {{- if not $deployments }}
 {{- fail "delivery requires at least one manifest delivery module" }}
+{{- end }}
+{{- /* The dependency refresh fills these modules with their reviewed
+tekton.modules entries (services, Maven arguments, browser variant). */}}
+{{- $refreshServices := list }}
+{{- $refreshArgs := list }}
+{{- $browserModules := list }}
+{{- $tektonModules := dict }}
+{{- if kindIs "map" $manifest.tekton }}{{- if kindIs "map" $manifest.tekton.modules }}{{- $tektonModules = $manifest.tekton.modules }}{{- end }}{{- end }}
+{{- range $delivery.modules }}
+{{- $entry := get $tektonModules (toString .name) | default dict }}
+{{- $refreshServices = append $refreshServices (printf "'%s': '%s'" (toString .name) (join "," ($entry.services | default list))) }}
+{{- $refreshArgs = append $refreshArgs (printf "'%s': %s" (toString .name) (toJson ($entry.mavenArgs | default list))) }}
+{{- if eq (toString $entry.browser) "true" }}{{- $browserModules = append $browserModules (toString .name) }}{{- end }}
+{{- end }}
+{{- $cacheClaim := printf "ai-sdlc-ci-maven-cache-%s" (trunc 16 (sha256sum (lower (toString $policy.repository)))) }}
+{{- $pipelines := list "ai-sdlc-maven-image" }}
+{{- if .Values.delivery.dependencyRefresh }}
+{{- $pipelines = list "ai-sdlc-maven-image" "ai-sdlc-maven-dependencies" "ai-sdlc-maven-dependencies-browser" }}
 {{- end }}
 {{- $sa := "ai-sdlc-delivery-controller" }}
 {{- $runtimeNamespace := include "ai-sdlc-k8s-runtime.namespace" . }}
@@ -121,8 +141,13 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
 ---
 # The controller's PipelineRuns: only the reviewed image pipeline, for the
 # policy's repository, a manifest module, the manifest's base image and the
-# pinned registry. The catalog policy (ai-sdlc-ci-pipelineruns) still applies
-# every other rule (fields, runner account, sandbox, workspaces).
+# pinned registry, on the repository's own Maven cache. With
+# delivery.dependencyRefresh, also the reviewed maven-dependencies pipelines
+# (plain, and -browser for a browser module) with the module's reviewed
+# tekton.modules services and Maven arguments and no mirror URL: the only
+# writer of that cache besides cluster administrators. The catalog policy
+# (ai-sdlc-ci-pipelineruns) still applies every other rule (fields, runner
+# account, sandbox, workspaces).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -143,19 +168,31 @@ spec:
   variables:
     - name: params
       expression: "has(object.spec.params) ? object.spec.params : []"
+    - name: pipeline
+      expression: "has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) ? object.spec.pipelineRef.name : ''"
   validations:
-    - expression: has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) && object.spec.pipelineRef.name == 'ai-sdlc-maven-image'
-      message: the delivery controller runs only the ai-sdlc-maven-image pipeline
+    - expression: variables.pipeline in {{ toJson $pipelines | replace "\"" "'" }}
+      message: {{ if .Values.delivery.dependencyRefresh }}the delivery controller runs only the ai-sdlc-maven-image and ai-sdlc-maven-dependencies pipelines{{ else }}the delivery controller runs only the ai-sdlc-maven-image pipeline{{ end }}
     - expression: >-
         variables.params.exists(p, p.name == 'repository' && p.value == {{ toString $policy.repository | quote }}) &&
         variables.params.exists(p, p.name == 'module' && p.value in {{ toJson $modules }}) &&
-        variables.params.exists(p, p.name == 'base-image' && p.value == {{ toString $delivery.baseImage | quote }}) &&
         variables.params.exists(p, p.name == 'revision' && string(p.value).matches('^[0-9a-f]{40}$'))
-      message: the delivery controller builds only a full commit of the policy repository's manifest modules on the manifest base image
+      message: the delivery controller runs only a full commit of the policy repository's manifest modules
+    # Its own repository's cache, never another repository's (or a deps-*
+    # verifier work claim): writable for a refresh, read-only for the image.
+    - expression: >-
+        has(object.spec.workspaces) && object.spec.workspaces.exists(w, w.name == 'maven-cache' &&
+        has(w.persistentVolumeClaim) && w.persistentVolumeClaim.claimName == {{ $cacheClaim | quote }})
+      message: the delivery controller uses only the policy repository's Maven cache
+    - expression: >-
+        variables.pipeline != 'ai-sdlc-maven-image' ||
+        variables.params.exists(p, p.name == 'base-image' && p.value == {{ toString $delivery.baseImage | quote }})
+      message: the delivery controller builds only on the manifest base image
     # The push task dials this address with the registry credential: only the
     # pinned registry's Service address (the chart value, or an IPv4 address
     # on the pinned registry's port when the controller resolves it).
     - expression: >-
+        variables.pipeline != 'ai-sdlc-maven-image' ||
         variables.params.exists(p, p.name == 'registry-address' &&
         {{- if .Values.delivery.registryAddress }}
           p.value == {{ .Values.delivery.registryAddress | quote }})
@@ -163,6 +200,9 @@ spec:
           string(p.value).matches({{ printf "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}:%s$" ((splitList ":" .Values.delivery.registry) | last) | squote }}))
         {{- end }}
       message: the delivery controller pushes only to the pinned registry's address
+    {{- if .Values.delivery.dependencyRefresh }}
+    {{- .Files.Get "files/delivery-dependency-validations.yaml" | replace "__SERVICES__" (printf "{%s}" (join ", " $refreshServices)) | replace "__MAVEN_ARGS__" (printf "{%s}" (join ", " $refreshArgs)) | replace "__BROWSER_MODULES__" (toJson $browserModules) | nindent 4 }}
+    {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -270,6 +310,9 @@ spec:
             {{- end }}
             - {name: AI_SDLC_DELIVERY_RUNTIME_CLASS, value: {{ .Values.delivery.runtimeClass | quote }}}
             - {name: AI_SDLC_DELIVERY_WINDOW, value: {{ printf "%dh" (int .Values.delivery.windowHours) | quote }}}
+            {{- if .Values.delivery.dependencyRefresh }}
+            - {name: AI_SDLC_DELIVERY_DEPENDENCY_REFRESH, value: "true"}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: {{ .Values.delivery.databaseSecret }}, key: uri}

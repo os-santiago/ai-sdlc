@@ -15,6 +15,16 @@
 # Egress: the ai-sdlc.io/ci-egress: fetch label allows DNS and public HTTPS.
 # With the in-cluster dependency proxy, pass maven-mirror-url and narrow the
 # policy to the proxy (docs/operations/tekton-ci.md).
+#
+# With a repository manager (./install.sh local --repository-manager nexus or
+# --repository-manager-url, docs/operations/repository-manager.md), the
+# installer applies this Task rewritten by
+# tools/tekton_ci_install.py repository_manager_task: the label becomes
+# ai-sdlc.io/ci-egress: repository-manager (the manager is the only reachable
+# host, no public HTTPS), the maven step mounts the ai-sdlc-maven-settings
+# ConfigMap and MAVEN_SETTINGS_FILE names its settings.xml (mirrorOf * to the
+# manager's group). The script then refuses maven-mirror-url and a missing
+# settings file. These committed bytes are the mode without one.
 apiVersion: tekton.dev/v1
 kind: Task
 metadata:
@@ -257,6 +267,10 @@ spec:
           value: $(workspaces.maven-cache.path)
         - name: MAVEN_MIRROR_URL
           value: $(params.maven-mirror-url)
+        # Empty here; the repository-manager rewrite sets it to the mounted
+        # ai-sdlc-maven-settings settings.xml.
+        - name: MAVEN_SETTINGS_FILE
+          value: ""
         # Tests run without a container engine: Dev Services and
         # Testcontainers cannot start containers, so services come from
         # the sidecars above.
@@ -289,7 +303,16 @@ spec:
         [ -f "$SOURCE/$MODULE/pom.xml" ] || { echo "no pom.xml in $MODULE" >&2; exit 2; }
         mkdir -p "$HOME/.m2"
         settings="$HOME/.m2/settings.xml"
-        if [ -n "$MAVEN_MIRROR_URL" ]; then
+        if [ -n "${MAVEN_SETTINGS_FILE:-}" ]; then
+          # Repository manager mode: its consumer settings are the only
+          # source; the egress label reaches nothing else.
+          [ -z "$MAVEN_MIRROR_URL" ] \
+            || { echo 'maven-mirror-url is not accepted with the repository manager' >&2; exit 2; }
+          [ -s "$MAVEN_SETTINGS_FILE" ] \
+            || { echo 'the repository manager settings (ConfigMap ai-sdlc-maven-settings) are missing' >&2; exit 2; }
+          settings="$MAVEN_SETTINGS_FILE"
+          echo "Resolving through the repository manager"
+        elif [ -n "$MAVEN_MIRROR_URL" ]; then
           matches "$MAVEN_MIRROR_URL" 'https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?' \
             || { echo 'invalid Maven mirror URL' >&2; exit 2; }
           printf '%s\n' '<settings><mirrors><mirror><id>ai-sdlc-proxy</id><mirrorOf>*</mirrorOf>' \

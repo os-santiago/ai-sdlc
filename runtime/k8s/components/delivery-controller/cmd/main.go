@@ -2,7 +2,9 @@
 // production each merged change of the installed project manifest's delivery
 // section (docs/operations/delivery-controller.md). It is deterministic: no
 // model, no issue content, no inbox. It reads verified merged records from
-// the journal, creates only ai-sdlc-maven-image PipelineRuns in ai-sdlc-ci,
+// the journal, creates only ai-sdlc-maven-image PipelineRuns in ai-sdlc-ci
+// (and, with a repository manager, the maven-dependencies refresh of a merge
+// that changed dependency key files),
 // reads only the pinned delivery registry, and patches only the manifest's
 // Deployments in the authority policy's environment.
 package main
@@ -15,6 +17,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
 	"k8s.io/client-go/dynamic"
@@ -77,7 +80,16 @@ func loadScope(policyFile, manifestFile string) (deliveryflow.Installed, error) 
 		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
 	}
 	installed = &manifest
-	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section}, nil
+	modules := map[string]project.TektonModule{}
+	if manifest.Tekton != nil {
+		for name, module := range manifest.Tekton.Modules {
+			module.Services = slices.Clone(module.Services)
+			module.MavenArgs = slices.Clone(module.MavenArgs)
+			modules[name] = module
+		}
+	}
+	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section,
+		Tekton: modules, DependencyGlobs: manifest.DependencyKeyGlobs()}, nil
 }
 
 func duration(name string, fallback, low, high time.Duration) (time.Duration, error) {
@@ -112,6 +124,14 @@ func settings() (deliveryflow.Settings, error) {
 	}
 	if s.Poll, err = duration("AI_SDLC_DELIVERY_POLL", 5*time.Second, time.Second, time.Minute); err != nil {
 		return s, err
+	}
+	// The chart sets it only with a repository manager (delivery.dependencyRefresh).
+	switch os.Getenv("AI_SDLC_DELIVERY_DEPENDENCY_REFRESH") {
+	case "", "false":
+	case "true":
+		s.DependencyRefresh = true
+	default:
+		return s, errors.New("invalid AI_SDLC_DELIVERY_DEPENDENCY_REFRESH")
 	}
 	return s, nil
 }

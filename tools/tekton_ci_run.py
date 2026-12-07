@@ -216,15 +216,25 @@ def maven_image(repository, revision, module, base_image, registry_address, runt
                         module, runtime_class)
 
 
-def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False):
+# A verifier cache work claim (tools/dependency_cache_install.py refresh):
+# the catalog admission admits it for maven-dependencies, for administrators.
+WORK_CLAIM = re.compile(r'deps-[0-9a-f]{64}')
+
+
+def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False, claim=None):
+    """The cache fill; claim, when set, is a deps-<key> verifier cache work
+    claim instead of the repository's shared cache."""
     if mirror_url and not MIRROR.fullmatch(mirror_url):
         raise ValueError('Invalid Maven mirror URL')
+    if claim is not None and not WORK_CLAIM.fullmatch(claim):
+        raise ValueError('The cache claim must be a deps-<key> work claim')
     return pipeline_run(browser_pipeline('ai-sdlc-maven-dependencies', browser), repository, revision,
                         [{'name': 'module', 'value': validate_path(module)},
                          {'name': 'services', 'value': validate_services(services)},
                          {'name': 'maven-args', 'value': validate_maven_args(maven_args)},
                          {'name': 'maven-mirror-url', 'value': mirror_url}],
-                        [{'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton_ci_install.cache_claim(repository.lower())}}],
+                        [{'name': 'maven-cache', 'persistentVolumeClaim': {
+                            'claimName': claim or tekton_ci_install.cache_claim(repository.lower())}}],
                         module)
 
 

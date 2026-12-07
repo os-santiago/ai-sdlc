@@ -23,7 +23,19 @@ reachable host. This operator tool brackets that run:
     ``deps-<key>``, labelled sealed from creation. Nothing that ran with
     network access can write to it afterwards.
 
-``seal`` patches a PersistentVolume, so it needs a cluster-admin kubeconfig.
+``refresh``
+    the three steps in one idempotent command, resolving only through the
+    repository manager (docs/operations/repository-manager.md): name the key
+    of the current base-branch head, prepare the work claim, run the
+    maven-dependencies fills (plain, then -browser for a browser module) of
+    each module with the work claim as the cache, delete each finished run,
+    and seal. A rerun skips what is already done: a sealed key, a handed-over
+    volume, modules recorded as filled on the work claim. It refuses unless
+    the installed maven-dependencies Task carries the repository-manager
+    egress label.
+
+``seal`` (and so ``refresh``) patches a PersistentVolume, so it needs a
+cluster-admin kubeconfig.
 """
 import argparse
 import fnmatch
@@ -726,12 +738,116 @@ def seal(cluster, key, namespace=CI_NAMESPACE, sleep=time.sleep):
     return finish(cluster, key, volume_name, sleep)
 
 
+FILLED_ANNOTATION = 'ai-sdlc.io/dependency-filled'
+REPOSITORY_MANAGER_EGRESS = 'repository-manager'
+
+
+def require_repository_manager_task(cluster):
+    """refresh resolves only through the repository manager: the installed
+    maven-dependencies Task must carry its egress label (the installer
+    applies it so with --repository-manager*)."""
+    task = cluster.get('task.tekton.dev', 'maven-dependencies', CI_NAMESPACE)
+    label = ((task or {}).get('metadata', {}).get('labels') or {}).get('ai-sdlc.io/ci-egress')
+    if label != REPOSITORY_MANAGER_EGRESS:
+        raise ValueError('The installed maven-dependencies Task does not resolve through a repository manager '
+                         '(egress label %r); install with --repository-manager nexus or --repository-manager-url and '
+                         '--tekton-ci, or fill the work claim by hand (docs/operations/dependency-cache.md)' % label)
+
+
+def filled_modules(cluster, key):
+    claim = cluster.get('pvc', claim_name(key), CI_NAMESPACE) or {}
+    value = (claim.get('metadata', {}).get('annotations') or {}).get(FILLED_ANNOTATION, '')
+    return [m for m in value.split(',') if m]
+
+
+def record_filled(cluster, key, modules):
+    patch = {'metadata': {'annotations': {FILLED_ANNOTATION: ','.join(modules)}}}
+    cluster.kubectl('patch', 'pvc', claim_name(key), '-n', CI_NAMESPACE, '--type', 'merge',
+                    '-p', json.dumps(patch))
+
+
+def fill_runs(catalog, revision, module, key, allow_unverified=False):
+    """The PipelineRuns that fill one module into the work claim: the plain
+    pipeline, then the -browser variant for a browser module, as
+    tools/tekton_ci_run.py render_runs orders them."""
+    import tekton_ci_run
+    entry = tekton_ci_run.module_entry(catalog, module, allow_unverified)
+    variants = [False, True] if entry.get('browser', False) else [False]
+    return [tekton_ci_run.maven_dependencies(catalog['repository'], revision, module, entry['services'], entry['mavenArgs'],
+                                             browser=browser, claim=claim_name(key)) for browser in variants]
+
+
+def run_fill(cluster, rendered, revision, seconds, sleep=time.sleep):
+    """Create one fill, wait for it, delete it (and so its pods, which would
+    otherwise keep the work claim from being handed over), and return its
+    bounded observation."""
+    import tekton_ci_run
+    created = json.loads(cluster.kubectl('create', '-o', 'json', '-f', '-', input=json.dumps(rendered).encode()).stdout)
+    name = created['metadata']['name']
+    if not re.fullmatch(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?', name):
+        raise RuntimeError('Unexpected PipelineRun name')
+    observed = None
+    for _ in range(max(1, seconds // 10)):
+        current = cluster.get('pipelinerun.tekton.dev', name, CI_NAMESPACE)
+        if current is not None:
+            observed = tekton_ci_run.summarize(current)
+            if observed['succeeded'] is not None:
+                break
+        sleep(10)
+    else:
+        # Leave nothing running unobserved with network access.
+        cluster.kubectl('patch', 'pipelinerun.tekton.dev', name, '-n', CI_NAMESPACE, '--type', 'merge',
+                        '-p', '{"spec":{"status":"Cancelled"}}', check=False)
+        raise RuntimeError('The fill %s did not finish within %d seconds and was cancelled' % (name, seconds))
+    observed['passed'] = tekton_ci_run.passed(observed, revision)
+    cluster.kubectl('delete', 'pipelinerun.tekton.dev', name, '-n', CI_NAMESPACE, '--cascade=foreground', '--wait=true')
+    return observed
+
+
+def refresh(cluster, key, catalog, revision, modules, size='8Gi', storage_class=None, access_mode='ReadWriteOnce',
+            seconds=3600, allow_unverified=False, sleep=time.sleep):
+    """prepare, fill every module through the repository manager, seal; each
+    step is skipped when a previous run already did it."""
+    name = claim_name(key)
+    report = {'claim': VERIFIER_NAMESPACE + '/' + name, 'revision': revision, 'fills': []}
+    sealed = cluster.get('pvc', name, VERIFIER_NAMESPACE)
+    if sealed is None and handed_volume(cluster, key) is None:
+        require_repository_manager_task(cluster)
+        # Render every run before any effect: an unknown module stops here.
+        runs = {module: fill_runs(catalog, revision, module, key, allow_unverified) for module in modules}
+        prepare(cluster, key, CI_NAMESPACE, size, storage_class, access_mode)
+        cluster.wait(lambda: (lambda c: c if c and c['metadata'].get('annotations', {}).get(KEY_ANNOTATION) == key else None)(
+            cluster.get('pvc', name, CI_NAMESPACE)), 'the work claim', 60, sleep)
+        done = filled_modules(cluster, key)
+        for module in modules:
+            if module in done:
+                report['fills'].append({'module': module, 'skipped': 'already filled'})
+                continue
+            for rendered in runs[module]:
+                observed = run_fill(cluster, rendered, revision, seconds, sleep)
+                report['fills'].append(dict(observed, module=module))
+                if not observed['passed']:
+                    raise RuntimeError('The fill of %s did not pass (%s); nothing was sealed, rerun refresh after fixing it'
+                                       % (module, observed.get('reason')))
+            done.append(module)
+            record_filled(cluster, key, done)
+    report['sealed'] = seal(cluster, key, CI_NAMESPACE, sleep)
+    return report
+
+
 def main(argv=None, run=subprocess.run):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('action', choices=('key', 'prepare', 'seal'))
+    parser.add_argument('action', choices=('key', 'prepare', 'seal', 'refresh'))
     parser.add_argument('--project-manifest', type=Path, required=True)
     parser.add_argument('--source', type=Path, required=True, help='a local clone that contains the base revision')
-    parser.add_argument('--revision', required=True, help='the base revision (full commit SHA)')
+    parser.add_argument('--revision', help='the base revision (full commit SHA); refresh defaults to, and requires, '
+                                           'the current base-branch head')
+    parser.add_argument('--project', type=Path, help='refresh: the Tekton CI project catalog (base branch, module '
+                                                     'services, Maven arguments and browser variant)')
+    parser.add_argument('--module', action='append', help='refresh: a catalog module the verification command builds '
+                                                          '(repeatable; default: the manifest tekton.modules)')
+    parser.add_argument('--allow-unverified', action='store_true', help='refresh: fill a catalog module whose status is unverified')
+    parser.add_argument('--wait', type=int, default=3600, metavar='SECONDS', help='refresh: bound of each fill (default %(default)s)')
     parser.add_argument('--context', help='kubectl context of the installation cluster (prepare, seal)')
     parser.add_argument('--namespace', default=CI_NAMESPACE, help='namespace of the work claim (default %(default)s)')
     parser.add_argument('--size', default='8Gi', help='work claim size (prepare; default %(default)s)')
@@ -746,13 +862,36 @@ def main(argv=None, run=subprocess.run):
     raw = args.project_manifest.read_bytes()
     if len(raw) > 16384:
         raise ValueError('Project manifest exceeds 16 KiB')
-    key = revision_key(run, json.loads(raw), args.source, args.revision)
+    manifest = json.loads(raw)
+    catalog = None
+    if args.action == 'refresh':
+        import tekton_ci_run
+        if args.project is None or not 60 <= args.wait <= 7200 or args.namespace != CI_NAMESPACE:
+            raise ValueError('refresh needs --project, a --wait of 60 to 7200 seconds and the %s namespace' % CI_NAMESPACE)
+        catalog = tekton_ci_run.load_project(args.project)
+        if catalog['repository'].lower() != str(manifest.get('repository', '')).lower():
+            raise ValueError('The project catalog names another repository than the manifest')
+        # The fill runs the base code with network access (to the manager
+        # only): the current base-branch head, as tekton_ci_run requires.
+        head = tekton_ci_run.base_head(catalog['repository'], catalog['baseBranch'])
+        if args.revision not in (None, head):
+            raise ValueError('refresh fills the current base-branch head only')
+        args.revision = head
+        args.module = args.module or sorted(((manifest.get('tekton') or {}).get('modules') or {}))
+        if not args.module or len(args.module) != len(set(args.module)):
+            raise ValueError('refresh needs one or more distinct --module (or manifest tekton.modules)')
+    if not args.revision:
+        raise ValueError('--revision is required')
+    key = revision_key(run, manifest, args.source, args.revision)
     if args.action == 'key':
         print(claim_name(key))
         return 0
     cluster = Cluster(run, args.context or '')
     if args.action == 'prepare':
         print(prepare(cluster, key, args.namespace, args.size, args.storage_class, args.access_mode))
+    elif args.action == 'refresh':
+        print(json.dumps(refresh(cluster, key, catalog, args.revision, args.module, args.size, args.storage_class,
+                                 args.access_mode, args.wait, args.allow_unverified), indent=2))
     else:
         print(seal(cluster, key, args.namespace))
     return 0

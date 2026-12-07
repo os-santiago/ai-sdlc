@@ -15,7 +15,9 @@ For dependency upgrades, a [repository manager](repository-manager.md)
 (`--repository-manager nexus`, or `--repository-manager-url` for an existing
 Nexus or Artifactory) can sit next to the proxy in `ai-sdlc-dependencies`. It
 is the single controlled egress for the trusted stages of
-[epic #1035](https://github.com/os-santiago/ai-sdlc/issues/1035).
+[epic #1035](https://github.com/os-santiago/ai-sdlc/issues/1035). With it,
+`maven-dependencies` resolves through the manager only (see
+[refreshing after a merge](#refreshing-after-a-merge)).
 
 ## 1. The proxy
 
@@ -111,6 +113,18 @@ The dependency tasks pass the proxy as `maven-mirror-url`
 (`npm-lock-update`, `--ignore-scripts`). With the proxy they carry
 `ai-sdlc.io/ci-egress: dependency-proxy` instead of the public-HTTPS label.
 Test tasks carry no egress label, so only the default deny applies to them.
+
+With a repository manager installed, the installer applies
+`maven-dependencies` in a third mode instead
+(`tools/tekton_ci_install.py repository_manager_task`): the label
+`ai-sdlc.io/ci-egress: repository-manager` (only the manager is reachable,
+no DNS for the in-cluster one, no public HTTPS), the `ai-sdlc-maven-settings`
+ConfigMap mounted read-only into the maven step, and `MAVEN_SETTINGS_FILE`
+naming its `settings.xml` (`mirrorOf *` to the manager's group). In that mode
+the step refuses a `maven-mirror-url` and stops with a named error when the
+settings are missing. The `-browser` pipelines use the same Task. The
+committed Task bytes stay the mode without a manager, and an install without
+one re-applies them (server-side apply removes the rewrite).
 
 ## 2. Offline test phase
 
@@ -284,13 +298,18 @@ chart grants the verifier `persistentvolumeclaims: get` in
 **Filling and sealing a cache.** For each new base revision whose key files
 changed:
 
+With a repository manager, `refresh` does all three steps in one command
+(see [refreshing after a merge](#refreshing-after-a-merge)). By hand:
+
 ```bash
 # 1. Name the cache and create the empty work claim in ai-sdlc-ci.
 python3 tools/dependency_cache_install.py prepare --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA> --size 8Gi
 # 2. Run maven-dependencies on <base SHA> with the work claim as its
-#    writable maven-cache workspace and the proxy as maven-mirror-url, once
-#    for each module the verification command builds (-f <module>/pom.xml).
+#    writable maven-cache workspace (catalog admission admits a deps-<key>
+#    claim for maven-dependencies, for administrators only) and the proxy as
+#    maven-mirror-url, once for each module the verification command builds
+#    (-f <module>/pom.xml).
 # 3. Hand the filled volume over to the verifier namespace.
 python3 tools/dependency_cache_install.py seal --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA>
@@ -355,6 +374,98 @@ pending.
 
 Nothing in `ai-sdlc-verifiers` can write to a sealed volume. Delete old
 `deps-*` claims there when their base revision is gone.
+
+## Refreshing after a merge
+
+Epic #1035 step 4 ([#1041](https://github.com/os-santiago/ai-sdlc/issues/1041)).
+A merge that changes dependency key files (a dependency version update, for
+example) leaves two caches behind: the shared Tekton CI cache that
+`maven-image` and `build_test` read offline, and the verifier's sealed
+`deps-<key>` cache, whose key changes with the key files, so verification
+stops with `dependencies-unavailable`. Both are refreshed through the
+repository manager only.
+
+### The Tekton CI cache: automated
+
+With a repository manager and `--delivery`, the delivery controller refills
+the repository's CI cache at the merge commit before it builds the image of
+a merge whose verified changed paths touch the key files, waits for it, and
+journals it. See
+[dependency refresh](delivery-controller.md#dependency-refresh). Without the
+delivery controller, run
+`python3 tools/tekton_ci_run.py maven-dependencies --project <catalog> --module <m> --wait 3600`
+on the new base head; with a repository manager installed it resolves
+through the manager (pass no `--maven-mirror-url`).
+
+### The verifier cache: one operator command
+
+```bash
+python3 tools/dependency_cache_install.py refresh --context kind-ai-sdlc \
+  --project-manifest manifest.json --source ./clone \
+  --project runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json \
+  [--module rest-villains ...] [--size 8Gi] [--storage-class ...] [--access-mode ...] [--wait 3600]
+```
+
+It:
+
+1. reads the current base-branch head from the catalog (anonymous
+   `git ls-remote`) and refuses any other `--revision`, because the fill runs
+   that revision's build with network access to the manager;
+2. computes the key from `git archive` of that revision in the clone, and
+   refuses before any effect unless the installed `maven-dependencies` Task
+   carries the `repository-manager` egress label;
+3. renders every fill before any effect (an unknown or pending catalog
+   module stops it), then creates the work claim `deps-<key>` in
+   `ai-sdlc-ci` (`prepare`);
+4. runs, per module (default: the manifest's `tekton.modules`), the
+   `maven-dependencies` fill with the work claim as its cache, and the
+   `-browser` fill too for a browser module; each fill is waited for
+   (`--wait`, cancelled when exceeded), must pass (Maven exit 0 at the
+   requested commit), and is deleted with its pods (foreground cascade) so
+   the hand-over is not blocked; a passed module is recorded on the work
+   claim (`ai-sdlc.io/dependency-filled`);
+5. seals (`seal`).
+
+It is idempotent and resumable: a sealed key ends at once (the seal only
+checks the claim), a volume an interrupted seal already retained goes
+straight to `seal`, and modules recorded as filled are skipped. A failed
+fill seals nothing.
+
+### Why the seal is not automated
+
+`seal` rebinds a PersistentVolume from the work claim in `ai-sdlc-ci` to
+`ai-sdlc-verifiers` (reclaim policy, annotations, `claimRef`). PersistentVolumes
+are cluster-scoped and RBAC cannot narrow `persistentvolumes: patch` by name
+(volume names are generated). An automated seal therefore needs:
+
+- a dedicated, installer-created ServiceAccount (never the delivery or
+  execution controller, and never a CI runner pod, which runs base code with
+  network access) with a ClusterRole for `persistentvolumes: get, list,
+  patch`, and Roles for `persistentvolumeclaims: get, create, delete` in
+  `ai-sdlc-ci` and `get, create` in `ai-sdlc-verifiers`, plus `pods: list`
+  in `ai-sdlc-ci`;
+- ValidatingAdmissionPolicies matched to that account that admit only:
+  - a PersistentVolume UPDATE whose old `claimRef` is a `deps-<64 hex>`
+    claim in `ai-sdlc-ci` (or already the same name in
+    `ai-sdlc-verifiers`), that changes nothing but the reclaim policy, the
+    two seal annotations and `claimRef` to
+    `ai-sdlc-verifiers/deps-<same key>`, and never the other way;
+  - claim creation and deletion only for `deps-<64 hex>` names, the
+    verifier claim only labelled `sealed` with the key annotation;
+- the key of the new base revision, which needs the base tree (a forge
+  read) and the manifest.
+
+That is a new privileged component with cluster-scoped write authority over
+storage, and its policies could not be checked on a live API server in this
+change. Getting one rule wrong (for example admitting a `claimRef` change on
+an unrelated volume) would let that identity attach any released volume to a
+verifier claim. This change therefore automates the CI cache (no new
+privilege beyond PipelineRun creation the controller already had) and gives
+the verifier cache one resumable command, run with an administrator's
+kubeconfig, which is what `seal` needed already. The design above is the
+path for a later change; ReadWriteMany storage with a copy-based hand-over,
+or moving verification into Tekton test tasks, would remove the PV rebind
+altogether.
 
 ## Dependency version updates
 
@@ -431,7 +542,11 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
   path allowlist when one is set. Bodies, query strings and client headers
   are not forwarded. This is why only reviewed base code runs there.
   - A cache fill runs the base revision's build. The Tekton run tool accepts a
-    warm run only on the current base-branch head.
+    warm run only on the current base-branch head. The delivery controller's
+    refresh fills only the merge commit of a merged record it verified again
+    at claim time, with the module's reviewed services and Maven arguments
+    (its admission policy pins them), and only through the repository
+    manager.
   - Key files are harness, so a candidate that changes the build or
     dependency definition is refused before its cache could matter. The one
     exception, a dependency version update, changes no code that runs with
@@ -459,8 +574,13 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
   - The proxy does not verify checksums or PGP signatures itself; neither do
     Maven or npm verify signatures by default.
 - **No credentials anywhere.** The proxy uses anonymous upstream access.
-  The dependency tasks and the seal tool use no tokens. `seal` needs an
-  administrator's kubeconfig, used locally.
+  The dependency tasks and the seal tool use no tokens. `seal` (and
+  `refresh`) needs an administrator's kubeconfig, used locally. One
+  exception: with an external repository manager and a reader credential,
+  the repository-manager mode of `maven-dependencies` sets that read-only
+  credential in the maven step's environment from its Secret, so the base
+  revision's build and tests can read it; the step's egress reaches only the
+  manager, which the credential can only read.
 - **Disclosure.** Upstream registries see which artifacts the installation
   downloads. With `npm.audit`, the npm registry also receives the audited
   lockfile's package names and versions.
@@ -506,11 +626,13 @@ review and easy to get wrong. The flow is:
    dependency-upgrade stages (2 GiB, release-only policy, read-only
    consumers), and it does not replace the proxy.
 2. **The hand-over needs a cluster-scoped privilege** (patching a
-   PersistentVolume), so `seal` is an operator step today. Automating it as a
-   Tekton Task means giving a CI ServiceAccount `persistentvolumes: patch`,
-   restricted by a ValidatingAdmissionPolicy to volumes whose `claimRef` is a
-   `deps-*` claim in `ai-sdlc-ci`. ReadWriteMany storage, or verification
-   moving into Tekton test tasks, would remove the hand-over altogether.
+   PersistentVolume), so `seal` is an operator step today, wrapped by
+   `refresh`. Automating it needs a dedicated sealer identity with
+   `persistentvolumes: patch` restricted by admission policies, not a CI
+   runner account (see
+   [why the seal is not automated](#why-the-seal-is-not-automated)).
+   ReadWriteMany storage, or verification moving into Tekton test tasks,
+   would remove the hand-over altogether.
 3. **DNS-free tasks.** Dependency tasks get the proxy's cluster IP, so they
    need no DNS egress (DNS is a covert channel). The adapter must resolve the
    Service before creating the run.
@@ -524,9 +646,11 @@ review and easy to get wrong. The flow is:
 - Switching `maven-dependencies`, `npm-lock-update` and `dependency-audit`
   from the `fetch` label to `ai-sdlc.io/ci-egress: dependency-proxy` when the
   proxy is installed (the catalog already ships the policy above).
-- Automatic cache fill and seal per base revision (Tekton trigger on
-  base-branch pushes that change key files), and pruning of old `deps-*`
-  claims.
+- An automated seal of the verifier cache (the sealer identity designed in
+  [why the seal is not automated](#why-the-seal-is-not-automated)), a CI cache
+  refresh for merges made outside ai-sdlc, and pruning of old `deps-*`
+  claims. The CI cache refresh of ai-sdlc merges is automated (delivery
+  controller), and the verifier cache has the one-command `refresh`.
 - The trusted resolution stage that fills a candidate's dependency overlay
   (epic #1035 step 2), and verification of npm dependency-update candidates.
 - An npm shared cache claim for Tekton test tasks, filled by

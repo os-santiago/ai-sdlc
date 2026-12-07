@@ -315,6 +315,45 @@ func TestDeliveryJournalClaimsAndEffectsAreExactlyOnce(t *testing.T) {
 	}
 }
 
+// The dependency refresh (0062) journals its plain and browser fills as two
+// effects, at most once each, and ends a run with its own reasons.
+func TestDeliveryJournalRecordsTheDependencyRefresh(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+		t.Fatal(err)
+	}
+	run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil || !ok {
+		t.Fatal("claim", ok, err)
+	}
+	for _, kind := range []string{store.EffectDependencyRefresh, store.EffectDependencyRefreshBrowser} {
+		if err := d.delivery.BeginDeliveryEffect(ctx, &run, kind, store.DeliveryIntent{ResourceName: "delivery-deps-abc"}); err != nil {
+			t.Fatal(kind, err)
+		}
+		if err := d.delivery.BeginDeliveryEffect(ctx, &run, kind, store.DeliveryIntent{}); !errors.Is(err, store.ErrDeliveryEffectRecorded) {
+			t.Fatal("a refresh recorded twice", kind, err)
+		}
+	}
+	if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectDependencyRefresh, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded, ResourceUID: store.NewID()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectDependencyRefreshBrowser, store.DeliveryOutcome{Outcome: store.OutcomeFailed, Diagnostic: "dependency-refresh-timeout"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.FinishDelivery(ctx, &run, store.DeliveryFailed, "dependency-refresh-timeout", ""); err != nil {
+		t.Fatal(err)
+	}
+	effects, err := d.delivery.ReadDeliveryEffects(ctx, run.ID)
+	if err != nil || len(effects) != 2 || effects[0].Kind != store.EffectDependencyRefresh || effects[1].Diagnostic != "dependency-refresh-timeout" {
+		t.Fatal(effects, err)
+	}
+	state, err := d.delivery.ReadDeliveryRun(ctx, run.ID)
+	if err != nil || state.State != store.DeliveryFailed || state.Reason != "dependency-refresh-timeout" || state.Stage != store.StageBuild {
+		t.Fatal(state, err)
+	}
+}
+
 // A newer merge stops the queued runs of older merges of the same module; an
 // older merge found after a newer one is recorded stopped.
 func TestDeliveryNewerMergeSupersedesQueuedRuns(t *testing.T) {

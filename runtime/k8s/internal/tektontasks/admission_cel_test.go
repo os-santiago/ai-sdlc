@@ -83,7 +83,10 @@ func verdict(t *testing.T, p policySpec, a admission) string {
 	if !matched {
 		return "skip"
 	}
-	env, err := cel.NewEnv(cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
+	// The API server's base CEL environment requires homogeneous list and
+	// map literals (k8s.io/apiserver/pkg/cel/environment), so a policy
+	// literal mixing value types fails to compile there; so it does here.
+	env, err := cel.NewEnv(cel.HomogeneousAggregateLiterals(), cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
 		cel.Variable("request", cel.DynType), cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)))
 	if err != nil {
 		t.Fatal(err)

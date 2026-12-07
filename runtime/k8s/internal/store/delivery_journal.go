@@ -45,7 +45,7 @@ var (
 	ErrDeliveryChangedPaths = errors.New("merged change has no verified changed paths")
 )
 
-// Delivery run states, stages, effect kinds, outcomes and reasons (0052).
+// Delivery run states, stages, effect kinds, outcomes and reasons (0052, 0062).
 const (
 	DeliveryQueued      = "queued"
 	DeliveryClaimed     = "claimed"
@@ -66,6 +66,11 @@ const (
 	EffectSmoke       = "smoke"
 	EffectRollback    = "rollback"
 	EffectRecovery    = "recovery"
+	// EffectDependencyRefresh and EffectDependencyRefreshBrowser are the
+	// maven-dependencies runs that refresh the shared Maven cache before a
+	// merge that changed dependency key files is packaged (0062).
+	EffectDependencyRefresh        = "dependency-refresh"
+	EffectDependencyRefreshBrowser = "dependency-refresh-browser"
 
 	OutcomeSucceeded = "succeeded"
 	OutcomeFailed    = "failed"
@@ -75,14 +80,14 @@ const (
 // DeliveryReasons is the closed reason vocabulary of a finished run.
 var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown", "module-unselected", "source-unverified", "deployment-unavailable", "expired",
 	"uncertain", "build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch", "patch-precondition",
-	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed"}
+	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed", "dependency-refresh-failed", "dependency-refresh-timeout"}
 
 // DeliveryCauses are the failures a rollback answered.
 var DeliveryCauses = []string{"rollout-timeout", "rollout-failed", "smoke-failed"}
 
 // DeliveryEffectDiagnostics is the closed diagnostic vocabulary of a failed effect.
 var DeliveryEffectDiagnostics = []string{"build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch",
-	"patch-precondition", "patch-failed", "rollout-timeout", "rollout-failed", "smoke-failed"}
+	"patch-precondition", "patch-failed", "rollout-timeout", "rollout-failed", "smoke-failed", "dependency-refresh-failed", "dependency-refresh-timeout"}
 
 // preClaimStops are the reasons a run may be recorded already stopped,
 // before any claim or effect.
@@ -96,7 +101,7 @@ var (
 	deliveryUID       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	deliveryRepo      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 	deliveryStages    = []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify}
-	deliveryKinds     = []string{EffectPipelineRun, EffectRelease, EffectPatch, EffectRollout, EffectSmoke, EffectRollback, EffectRecovery}
+	deliveryKinds     = []string{EffectPipelineRun, EffectRelease, EffectPatch, EffectRollout, EffectSmoke, EffectRollback, EffectRecovery, EffectDependencyRefresh, EffectDependencyRefreshBrowser}
 	deliveryOutcomes  = []string{OutcomeSucceeded, OutcomeFailed, OutcomeNotSent}
 	deliveryTerminals = []string{DeliverySucceeded, DeliveryFailed, DeliveryStopped, DeliveryQuarantined}
 )

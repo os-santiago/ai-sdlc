@@ -351,6 +351,14 @@ delivery:
   databaseSecret: ai-sdlc-delivery-database
   # Merges older than this are not delivered (for example on first enable).
   windowHours: 6
+  # Refresh the shared Tekton Maven cache before packaging a merge that
+  # changed dependency key files: the controller runs the reviewed
+  # maven-dependencies pipelines (plain, and -browser for a browser module)
+  # on the merged revision and waits for them. Only with a repository manager
+  # (the installer sets it with --repository-manager*): the dependency Task
+  # then resolves through the manager only
+  # (docs/operations/delivery-controller.md#dependency-refresh).
+  dependencyRefresh: false
   # Kubernetes API egress of the controller; empty uses
   # candidate.apiServerCIDRs (set by the installer).
   apiServerCIDRs: []

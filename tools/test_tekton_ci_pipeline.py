@@ -553,6 +553,75 @@ class ScriptTests(unittest.TestCase):
                     result = execute(text, dict(base, MODULE=module, SERVICES=services, MAVEN_MIRROR_URL=mirror))
                     self.assertEqual(result.returncode, 2, (task, module, services, mirror, result.stderr))
 
+    def test_dependencies_resolve_through_the_repository_manager_when_installed(self):
+        committed = by_kind('Task')['maven-dependencies']
+        self.assertEqual(committed['metadata']['labels']['ai-sdlc.io/ci-egress'], 'fetch')
+        self.assertEqual(tekton.repository_manager_task(documents(), None), documents())
+        for selection in ({'mode': 'nexus', 'credential': False}, {'mode': 'external', 'credential': False},
+                          {'mode': 'external', 'credential': True}):
+            items = tekton.repository_manager_task(documents(), selection)
+            task = next(i for i in items if i['kind'] == 'Task' and i['metadata']['name'] == 'maven-dependencies')
+            self.assertEqual(task['metadata']['labels']['ai-sdlc.io/ci-egress'], 'repository-manager')
+            volume = next(v for v in task['spec']['volumes'] if v['name'] == 'repository-manager-settings')
+            self.assertEqual(volume['configMap'], {'name': 'ai-sdlc-maven-settings', 'optional': True, 'defaultMode': 0o444,
+                                                   'items': [{'key': 'settings.xml', 'path': 'settings.xml'}]})
+            steps = {s['name']: s for s in task['spec']['steps']}
+            # Only the maven step mounts the settings, read-only.
+            self.assertEqual([m for m in steps['maven']['volumeMounts'] if m['name'] == 'repository-manager-settings'],
+                             [{'name': 'repository-manager-settings', 'mountPath': '/etc/ai-sdlc/repository-manager', 'readOnly': True}])
+            self.assertFalse([n for n, s in steps.items() if n != 'maven'
+                              and any(m['name'] == 'repository-manager-settings' for m in s.get('volumeMounts', []))])
+            env = {e['name']: e for e in steps['maven']['env']}
+            self.assertEqual(env['MAVEN_SETTINGS_FILE']['value'], '/etc/ai-sdlc/repository-manager/settings.xml')
+            credential = {n: e for n, e in env.items() if n.startswith('AI_SDLC_REPOSITORY_MANAGER_')}
+            if selection['credential']:
+                self.assertEqual({n: e['valueFrom']['secretKeyRef'] for n, e in credential.items()}, {
+                    'AI_SDLC_REPOSITORY_MANAGER_USERNAME': {'name': 'ai-sdlc-repository-manager-credential', 'key': 'username', 'optional': True},
+                    'AI_SDLC_REPOSITORY_MANAGER_PASSWORD': {'name': 'ai-sdlc-repository-manager-credential', 'key': 'password', 'optional': True}})
+            else:
+                self.assertEqual(credential, {})
+            # Nothing else changes: other Tasks keep their bytes, the build
+            # Task keeps no network, and the -browser pipelines reuse the Task.
+            self.assertEqual([i for i in items if i is not task], [d for d in documents() if not (
+                d['kind'] == 'Task' and d['metadata']['name'] == 'maven-dependencies')])
+        for bad in ({'mode': 'proxy', 'credential': False}, {'mode': 'nexus', 'credential': True}, {'mode': 'external'}):
+            with self.assertRaises(ValueError):
+                tekton.repository_manager_task(documents(), bad)
+        # A Task that is not the reviewed fetch Task is refused, not rewritten twice.
+        once = tekton.repository_manager_task(documents(), {'mode': 'nexus', 'credential': False})
+        with self.assertRaises(ValueError):
+            tekton.repository_manager_task(once, {'mode': 'nexus', 'credential': False})
+
+    def test_dependencies_script_uses_only_the_repository_manager_settings(self):
+        text = step('maven-dependencies', 'maven')['script']
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'source/app').mkdir(parents=True)
+            Path(directory, 'source/app/pom.xml').write_text('<project/>')
+            Path(directory, 'bin').mkdir()
+            Path(directory, 'bin/mvn').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/mvn-args"\n')
+            Path(directory, 'bin/mvn').chmod(0o755)
+            settings = Path(directory, 'settings.xml')
+            base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                    'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'MAVEN_SETTINGS_FILE': str(settings)}
+            # The settings are missing (the contract was not published yet).
+            result = execute(text, base, directory + '/bin:')
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('ai-sdlc-maven-settings', result.stderr)
+            settings.write_text('<settings/>')
+            # A run-chosen mirror is refused next to the manager.
+            result = execute(text, dict(base, MAVEN_MIRROR_URL='http://10.0.0.1:8080/maven2'), directory + '/bin:')
+            self.assertEqual(result.returncode, 2, result.stderr)
+            result = execute(text, base, directory + '/bin:')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = Path(directory, 'home/mvn-args').read_text().split('\n')
+            self.assertEqual(args[args.index('-s') + 1], str(settings))
+            # Without the variable the committed behavior stays: a written
+            # settings file (empty, or the proxy mirror).
+            result = execute(text, dict(base, MAVEN_SETTINGS_FILE=''), directory + '/bin:')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = Path(directory, 'home/mvn-args').read_text().split('\n')
+            self.assertEqual(args[args.index('-s') + 1], directory + '/home/.m2/settings.xml')
+
     def gate(self, outcomes):
         """Replay connect outcomes: 'timeout' (exit 124), 'refused', 'open' or 'other'."""
         text = step('maven-build-test', 'egress-gate')['script']

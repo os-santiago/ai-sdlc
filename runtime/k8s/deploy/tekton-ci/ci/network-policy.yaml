@@ -116,8 +116,10 @@ spec:
 # repository manager pods on TCP 8081, and nothing else, not even DNS:
 # callers use the cluster IP published in the ai-sdlc-maven-settings
 # ConfigMap. The manager's own policy admits only this label from ai-sdlc-ci.
-# No task carries the label yet; only trusted dependency stages, never a task
-# that runs candidate code, may carry it. An external manager
+# Only trusted dependency stages, never a task that runs candidate code, may
+# carry it: with a repository manager installed, the installer applies the
+# maven-dependencies Task (base-revision cache fills) with this label instead
+# of fetch (tools/tekton_ci_install.py repository_manager_task). An external manager
 # (--repository-manager-url) gets its egress from the installer-owned policy
 # ai-sdlc-ci-repository-manager-external instead.
 apiVersion: networking.k8s.io/v1

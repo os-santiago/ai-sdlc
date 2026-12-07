@@ -37,6 +37,12 @@ type Installed struct {
 	Repository  string
 	Environment string
 	Delivery    project.Delivery
+	// Tekton are the manifest's reviewed tekton.modules entries (services,
+	// Maven arguments, browser variant) that a dependency refresh uses.
+	Tekton map[string]project.TektonModule
+	// DependencyGlobs select the merges that need a dependency refresh
+	// (project.Manifest.DependencyKeyGlobs).
+	DependencyGlobs []string
 }
 
 // Settings are the controller's installation values (chart or installer),
@@ -59,6 +65,14 @@ type Settings struct {
 	Poll time.Duration
 	// BuildTimeout bounds the image pipeline (it has its own 1h timeout).
 	BuildTimeout time.Duration
+	// DependencyRefresh runs the reviewed maven-dependencies pipelines on
+	// the merged revision before packaging a merge whose changed paths
+	// touch dependency key files (refresh.go). The chart sets it only with
+	// a repository manager.
+	DependencyRefresh bool
+	// RefreshTimeout bounds each refresh pipeline (it has its own 1h
+	// timeout).
+	RefreshTimeout time.Duration
 }
 
 // Controller runs one delivery at a time.
@@ -126,6 +140,9 @@ func (c *Controller) settings() Settings {
 	}
 	if s.BuildTimeout <= 0 {
 		s.BuildTimeout = 70 * time.Minute
+	}
+	if s.RefreshTimeout <= 0 {
+		s.RefreshTimeout = defaultRefreshTimeout
 	}
 	return s
 }
@@ -304,13 +321,21 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 	// authority, digests) and must name exactly this revision, repository,
 	// issue and record digest, and the module must be in the plan its
 	// verified changed paths select.
-	switch reason, err := c.verifySource(ctx, inst, run); {
+	reason, paths, err := c.verifySource(ctx, inst, run)
+	switch {
 	case err != nil:
 		// A failed read: nothing was sent; the claim lapses and recovery
 		// stops the run (expired).
 		return "claim-lost", ErrDeliveryFlow
 	case reason != "":
 		return c.finish(ctx, run, store.DeliveryStopped, reason, "")
+	}
+	// A merge that changed dependency key files first refreshes the shared
+	// Maven cache the offline image build reads (refresh.go).
+	if NeedsRefresh(c.Settings.DependencyRefresh, inst.DependencyGlobs, paths) {
+		if state, err := c.refresh(ctx, inst, module, run); state != "" {
+			return state, err
+		}
 	}
 	image, state, err := c.build(ctx, inst, module, run)
 	if image == "" {
@@ -323,8 +348,9 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 }
 
 // verifySource re-verifies the claimed run against its merged record. It
-// returns a stop reason, or an error for a failed read.
-func (c *Controller) verifySource(ctx context.Context, inst Installed, run *store.DeliveryRun) (string, error) {
+// returns a stop reason, or an error for a failed read, and the verified
+// changed paths of the merge.
+func (c *Controller) verifySource(ctx context.Context, inst Installed, run *store.DeliveryRun) (string, []string, error) {
 	// A failed read is retried within a bound while the claim is live, so
 	// one database blip does not end the merge's only run.
 	var source store.MergedBuildSource
@@ -332,7 +358,7 @@ func (c *Controller) verifySource(ctx context.Context, inst Installed, run *stor
 	var err error
 	for attempt := 0; attempt < sourceAttempts; attempt++ {
 		if attempt > 0 && (c.sleep(ctx, c.settings().Poll) != nil || c.renew(ctx, run) != nil) {
-			return "", errClaimLost
+			return "", nil, errClaimLost
 		}
 		source, paths, err = c.Journal.ReadDeliverySource(ctx, run.MergeID)
 		if err == nil || errors.Is(err, store.ErrDeliveryUnverified) || errors.Is(err, store.ErrDeliveryChangedPaths) {
@@ -341,23 +367,23 @@ func (c *Controller) verifySource(ctx context.Context, inst Installed, run *stor
 	}
 	switch {
 	case errors.Is(err, store.ErrDeliveryUnverified), errors.Is(err, store.ErrDeliveryChangedPaths):
-		return "source-unverified", nil
+		return "source-unverified", nil, nil
 	case err != nil:
-		return "", err
+		return "", nil, err
 	}
 	if source.MergeID != run.MergeID || source.SourceSHA != run.SourceSHA || source.Repository != run.Repository || source.IssueNumber != run.IssueNumber ||
 		source.MergeRecordSHA256 != run.MergeRecordSHA256 || !source.MergedAt.Equal(run.MergedAt) {
-		return "source-unverified", nil
+		return "source-unverified", nil, nil
 	}
 	// The record verifies; the current manifest must still select the
 	// module for its changed paths (a manifest change since the run was
 	// queued may have dropped it).
 	for _, plan := range Plan(inst.Delivery, paths, "", false) {
 		if plan.Module == run.Module && plan.Reason == "" {
-			return "", nil
+			return "", paths, nil
 		}
 	}
-	return "module-unselected", nil
+	return "module-unselected", nil, nil
 }
 
 // build runs the image pipeline and returns the image pinned by digest, or

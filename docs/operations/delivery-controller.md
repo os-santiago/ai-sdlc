@@ -134,11 +134,16 @@ changed paths is retried; only rows that were read and do not verify record
 `no-changed-paths`. Every Kubernetes, Tekton and registry call is bounded
 (30 seconds), so an unanswered request never holds the poll loop.
 
+5. **Refresh dependencies** (only with `delivery.dependencyRefresh`; see
+   [dependency refresh](#dependency-refresh)). When the verified changed
+   paths touch a dependency key file, the shared Maven cache is filled at the
+   merge commit before the image is built.
+
 A run moves through four stages:
 
 | Stage | Effect (journaled as intent, then outcome) | Refusals |
 | --- | --- | --- |
-| `build` | `pipeline-run`: a PipelineRun named after the run (see the shape below) | `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
+| `build` | `dependency-refresh` and, for a browser module, `dependency-refresh-browser` (only for a merge that changed dependency key files, [below](#dependency-refresh)); then `pipeline-run`: a PipelineRun named after the run (see the shape below) | `dependency-refresh-failed`, `dependency-refresh-timeout` (the refresh, before any image is built); `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
 | `release` | `release`: checks, then the unsigned release record (below) | `digest-mismatch`, `revision-mismatch`, `registry-unavailable` |
 | `deploy` | `patch`: the conditional JSON Patch (below), then `rollout` | `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
 | `production-verify` | `smoke`: HTTP smoke checks (below) | `smoke-failed` |
@@ -217,7 +222,102 @@ Outcomes:
 The journal's primary key is (run, kind), so a second rollback of a run is
 refused.
 
-## Journal (migration 0052)
+## Dependency refresh
+
+Part of [epic #1035](https://github.com/os-santiago/ai-sdlc/issues/1035)
+step 4 ([#1041](https://github.com/os-santiago/ai-sdlc/issues/1041)).
+`maven-image` and later `build_test` runs are offline against the
+repository's shared Tekton Maven cache (`ai-sdlc-ci-maven-cache-<digest>`). A
+merge that moves a dependency to a release the cache does not hold yet (a
+vulnerability fix, for example) would fail its image build with missing
+dependencies.
+
+**When.** Only with the chart value `delivery.dependencyRefresh`, which the
+installer sets when a [repository manager](repository-manager.md) is
+selected (`--repository-manager nexus` or `--repository-manager-url`)
+together with `--delivery`. The installed `maven-dependencies` Task then
+resolves through the manager only (egress label
+`ai-sdlc.io/ci-egress: repository-manager`, settings from the
+`ai-sdlc-maven-settings` ConfigMap, no public HTTPS). Without a repository
+manager the controller never writes the cache, as before.
+
+**Trigger.** After the source is re-verified, and before `pipeline-run`, when
+a verified changed path of the merge matches a dependency key glob: the
+manifest's `verification.dependencies.keyGlobs`, or `**/pom.xml`, `.mvn/**`,
+`mvnw`, `mvnw.cmd` when the manifest declares none
+(`project.Manifest.DependencyKeyGlobs`). A code-only merge builds at once.
+
+**What.** For the claimed module, with its reviewed `tekton.modules` entry
+(services, Maven arguments, browser variant):
+
+1. `dependency-refresh`: the `ai-sdlc-maven-dependencies` PipelineRun
+   `delivery-deps-<24 hex of the run>`;
+2. for a browser module, `dependency-refresh-browser`: the
+   `ai-sdlc-maven-dependencies-browser` PipelineRun `delivery-depsb-<24 hex>`,
+   so the cache also holds the Playwright image's Maven plugins (the order
+   `tools/tekton_ci_run.py` uses).
+
+Each run fills the module at the merge commit into the repository's own
+cache, writable, with `maven-mirror-url` empty, the token-free runner account,
+restricted pods and a fresh source claim. No task of these pipelines runs
+candidate code, so no sandbox override is set.
+
+**Journal, bounds and idempotency.** Each fill is an effect of the run
+(migration 0062), written as an intent naming the PipelineRun before it is
+created, and completed once:
+
+- succeeded when the pipeline succeeded at the merge commit and Maven exited
+  0 (test failures are ignored by the task; a resolution failure is not);
+- `dependency-refresh-failed` otherwise, or when the create is refused;
+- `dependency-refresh-timeout` after 70 minutes per fill (the pipeline's own
+  timeout is one hour). The controller cannot cancel a PipelineRun (no
+  patch); the run ends and the pipeline stops at its own timeout.
+
+A failed or slow refresh fails the delivery run with the same reason, before
+any image is built or production is touched. A lost create response is
+reconciled by the deterministic name (an owned run continues, a confirmed
+absence fails, an unknown answer quarantines as `uncertain` with the intent
+open), as for the image build. The effects are at most once per run; a later
+merge's run refreshes again. Filling is additive (Maven only adds artifacts
+to its local repository), so repeating a fill, or filling at an older merge
+after a newer one, cannot remove what another build needs.
+
+**Why the merge commit and not the base head.** The task's rule is "trusted
+base revisions only": `tools/tekton_ci_run.py` reads the current base-branch
+head because an operator names the revision by hand. The controller instead
+fills exactly the revision whose merged record it verified again at claim
+time (signed authority, receipt and evidence digests): reviewed code that
+entered the base branch through the merge gate. The controller has no forge
+access to read the head, and filling the merged revision is what its own
+image build needs.
+
+**Authority.** RBAC is unchanged (`create/get` on PipelineRuns). The catalog
+policy `ai-sdlc-ci-pipelineruns` admits `maven-dependencies` (plain and
+`-browser`) for cluster administrators and this service account. The chart
+renders the dependency pipelines into this account's
+`ai-sdlc-delivery-controller-pipelineruns` policy only with
+`delivery.dependencyRefresh`, and then requires:
+
+- the policy repository's own cache claim (for every pipeline, also the
+  image build);
+- only the parameters `repository`, `revision`, `module`, `services`,
+  `maven-args` and `maven-mirror-url`, the last one empty;
+- a manifest delivery module with exactly its reviewed `tekton.modules`
+  services and Maven arguments;
+- the `-browser` variant only for a module with browser tests.
+
+The expressions live in `files/delivery-dependency-validations.yaml` and are
+CEL-tested in `internal/tektontasks/delivery_dependency_cel_test.go`, in an
+environment that requires homogeneous literals as the API server's does.
+
+**Not covered.** A merge made outside ai-sdlc (a person merging a POM change)
+has no merged record, so the controller neither delivers nor refreshes it;
+run `tools/tekton_ci_run.py maven-dependencies` on the new base head. The
+verifier's sealed `deps-<key>` cache is a separate, operator-run step
+(`tools/dependency_cache_install.py refresh`, see
+[dependency cache](dependency-cache.md#refreshing-after-a-merge)).
+
+## Journal (migrations 0052 and 0062)
 
 `delivery_runs`:
 
@@ -244,7 +344,9 @@ refused.
 
 `delivery_effects`:
 
-- one row per (run, kind);
+- one row per (run, kind); 0062 adds the kinds `dependency-refresh` and
+  `dependency-refresh-browser`, and the diagnostics and run reasons
+  `dependency-refresh-failed` and `dependency-refresh-timeout`;
 - written as an intent under the live claim before the effect is sent;
 - completed once with `succeeded`, `failed` (with a closed diagnostic) or
   `not-sent`;
@@ -276,7 +378,8 @@ previous image or the release record.
 
 Upgrade fence: 0052 is admitted as missing by its own reviewed list
 (`DeliveryJournalMigrations`), and a claimed run is in-flight work that the
-configuration fence refuses.
+configuration fence refuses. 0062 only relaxes three checks
+(`RelaxationMigrations`), so a configuration upgrade applies it in place.
 
 ## Flow events
 
@@ -380,13 +483,15 @@ creates:
   only for cluster administrators and this service account;
 - the chart's `ai-sdlc-delivery-controller-pipelineruns` requires, for this
   account:
-  - the pipeline `ai-sdlc-maven-image`;
+  - the pipeline `ai-sdlc-maven-image` (and, with
+    `delivery.dependencyRefresh`, the `maven-dependencies` pipelines under
+    the rules of [dependency refresh](#dependency-refresh));
   - the policy repository;
   - a manifest module;
-  - the manifest base image;
   - a full 40-hex revision;
-  - the pinned registry's address (the chart value, or an IPv4 address on
-    the pinned registry's port).
+  - the policy repository's own Maven cache claim;
+  - for the image: the manifest base image and the pinned registry's address
+    (the chart value, or an IPv4 address on the pinned registry's port).
 
 **Production Deployment updates.** RBAC `patch` alone would allow any
 pod-template change of the named Deployments. The chart's

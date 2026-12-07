@@ -130,6 +130,18 @@ class DeliveryOptionTests(unittest.TestCase):
             added = [d for d in docs if d not in plain_docs and d['metadata']['name'] != 'ai-sdlc-internal']
             self.assertTrue(added and all('delivery-controller' in d['metadata']['name'] for d in added))
 
+    def test_a_repository_manager_turns_on_the_dependency_refresh(self):
+        values, stdout, plan = self.plan('--delivery', '--repository-manager-url', 'https://nexus.example.com/repository/maven-public/')
+        self.assertEqual(values['delivery'], {'enabled': True, 'apiServerCIDRs': ['192.0.2.1/32'], 'dependencyRefresh': True})
+        self.assertIn('repository-manager', plan['repositoryManager']['dependencyTask'])
+        if helm() is not None:
+            self.assertIn('AI_SDLC_DELIVERY_DEPENDENCY_REFRESH', stdout)
+        # Without a repository manager the controller never fills the cache.
+        values, stdout, _ = self.plan('--delivery')
+        self.assertNotIn('dependencyRefresh', values['delivery'])
+        if helm() is not None:
+            self.assertNotIn('AI_SDLC_DELIVERY_DEPENDENCY_REFRESH', stdout)
+
     def test_console_counts_the_outer_loop_only_with_the_station(self):
         values, stdout, _ = self.plan('--flow-console')
         self.assertEqual(values['console'], {'enabled': True})

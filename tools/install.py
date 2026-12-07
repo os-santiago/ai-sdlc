@@ -976,7 +976,8 @@ def _main(argv, stack):
                         # delivery.namespace against it.
                         'environment': args.environment})}
             if delivery:
-                preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {})}
+                preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {}),
+                                              **({'dependencyRefresh': True} if repository_manager else {})}
                 # Local reads the API server addresses from the cluster
                 # (candidate.apiServerCIDRs); the preview needs a placeholder
                 # (TEST-NET-1) for the controller's egress rule only.
@@ -1289,6 +1290,11 @@ def _main(argv, stack):
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
         public_values['delivery'] = {'enabled': True, 'digest': delivery_digest}
+        if repository_manager:
+            # With a repository manager the controller refreshes the shared
+            # Maven cache (maven-dependencies through the manager) before it
+            # packages a merge that changed dependency key files.
+            public_values['delivery']['dependencyRefresh'] = True
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
         public_values['console'] = {'enabled': True, 'digest': console_digest, **console_options(args, delivery)}
@@ -1323,7 +1329,8 @@ def _main(argv, stack):
                                          args.tekton_ci_repository or [args.repository.lower()],
                                          tekton_quotas,
                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
-                                         kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None)
+                                         kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None,
+                                         repository_manager_install.task_selection(repository_manager))
     tekton_ci = None
     if generation_tools is not None or delivery:
         # The chart grants the execution controller (generator tools) or the

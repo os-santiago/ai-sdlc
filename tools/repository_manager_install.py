@@ -186,17 +186,28 @@ def values(selection):
             'memoryMiB': MEMORY_MIB, 'upstreamCIDRs': selection['upstreamCIDRs']}
 
 
+def task_selection(selection):
+    """What the Tekton CI installer needs to apply the maven-dependencies Task
+    in repository manager mode (tekton_ci_install.repository_manager_task):
+    the mode and whether a reader credential exists, never the credential."""
+    if selection is None:
+        return None
+    return {'mode': selection['mode'], 'credential': 'credential' in selection}
+
+
 def plan(selection):
     if selection is None:
         return None
     if selection['mode'] == 'external':
         return {'mode': 'external', 'url': selection['url'], 'credential': 'credential' in selection,
                 'consumerSettings': CI_NAMESPACE + '/' + SETTINGS, 'consumerLabel': CONSUMER_LABEL,
+                'dependencyTask': 'maven-dependencies resolves through the manager (egress label repository-manager)',
                 'consumerEgress': {'port': selection['port'], 'cidrs': selection['egressCIDRs'] or 'public'}}
     return {'mode': 'nexus', 'namespace': NAMESPACE, 'service': SERVICE + ':' + str(PORT),
             'group': GROUP_PATH, 'memoryMiB': MEMORY_MIB + SIDECAR_MIB, 'heapMiB': HEAP_MIB,
             'directMemoryMiB': DIRECT_MIB, 'upstreamCIDRs': selection['upstreamCIDRs'] or 'public',
-            'consumerSettings': CI_NAMESPACE + '/' + SETTINGS, 'consumerLabel': CONSUMER_LABEL}
+            'consumerSettings': CI_NAMESPACE + '/' + SETTINGS, 'consumerLabel': CONSUMER_LABEL,
+            'dependencyTask': 'maven-dependencies resolves through the manager (egress label repository-manager)'}
 
 
 def host_memory(meminfo=Path('/proc/meminfo')):

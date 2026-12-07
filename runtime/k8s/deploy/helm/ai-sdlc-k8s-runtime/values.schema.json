@@ -1284,6 +1284,10 @@
           "minimum": 1,
           "maximum": 168
         },
+        "dependencyRefresh": {
+          "description": "Run the reviewed maven-dependencies pipelines on the merged revision before packaging a merge that changed dependency key files (with a repository manager only).",
+          "type": "boolean"
+        },
         "apiServerCIDRs": {
           "description": "Kubernetes API egress of the controller; empty uses candidate.apiServerCIDRs.",
           "type": "array",

@@ -5,9 +5,12 @@ Maven Central, and the cache of everything it fetched. Trusted dependency
 stages read artifacts only through it; candidate code never reaches it or any
 other network. This is step 1 of
 [epic #1035](https://github.com/os-santiago/ai-sdlc/issues/1035)
-(dependency-upgrade remediation through a repository manager). The stages that
-consume it (controlled resolution, verifier acceptance, base-cache refresh)
-are later steps.
+(dependency-upgrade remediation through a repository manager). Its first
+consumer is the base-cache refresh (step 4): with a manager installed,
+`maven-dependencies` resolves through it only, the delivery controller
+refreshes the CI cache after a merge that changed dependency key files, and
+`tools/dependency_cache_install.py refresh` fills and seals the verifier
+cache ([dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
 Two exclusive installer choices, with `plan` and `local`:
 
@@ -51,7 +54,9 @@ and the consumer contract below.
   path to `maven-build-test`, verification pods or any task that runs
   candidate code. Only a pod labelled `ai-sdlc.io/ci-egress:
   repository-manager` in `ai-sdlc-ci` reaches the manager, and only trusted
-  dependency stages may carry that label (no catalog task carries it yet).
+  dependency stages may carry that label: the base-revision cache fill
+  `maven-dependencies` (and its `-browser` variant), which the installer
+  applies with it when a manager is selected.
 
 ## The in-cluster manager
 
@@ -236,6 +241,17 @@ A trusted stage mounts the ConfigMap and runs
 `--tekton-ci`), the installation report says the contract was not published.
 The next install with Tekton CI publishes it.
 
+**`maven-dependencies`.** The Tekton CI installer applies the Task with the
+consumer label instead of `fetch`, the ConfigMap's `settings.xml` mounted
+read-only at `/etc/ai-sdlc/repository-manager/` in the maven step, and
+`MAVEN_SETTINGS_FILE` pointing at it. With an external credential the maven
+step also reads `AI_SDLC_REPOSITORY_MANAGER_USERNAME` and `_PASSWORD` from
+the credential Secret (`secretKeyRef`, optional). The Tekton report shows
+`mavenDependencies.egress: repository-manager` and the applied Task digest.
+The Task follows the selection of the install that applies Tekton CI
+(`--tekton-ci`, or `--delivery`/generator tools): add or remove the
+repository manager options together with `--tekton-ci`.
+
 ## Relation to the dependency proxy
 
 The [nginx dependency proxy](dependency-cache.md) (`--dependency-proxy`) stays
@@ -250,7 +266,9 @@ for the epic use the repository manager.
 ## Upgrades on an existing cluster
 
 The option is additive and in place: re-run the same `./install.sh local`
-command with the options added. The chart creates the manager next to the
+command with the options added (with `--tekton-ci`, so the dependency Task
+switches to the manager; with `--delivery`, the controller's dependency
+refresh turns on and its Deployment rolls once). The chart creates the manager next to the
 running runtime. No cluster recreation is needed. With `--node-memory` or a
 memory-constrained host, the budget checks above decide whether it fits.
 To remove it, re-run without the options.
@@ -264,6 +282,9 @@ To remove it, re-run without the options.
 - The provisioning script is tested against a fake of the Nexus 3.99 REST
   API: first boot, a second pass with no writes, drift correction, terms
   refusal, a lost Secret, and no password in any output.
+- The dependency Task's repository-manager mode:
+  `test_tekton_ci_pipeline.py` (rewrite and script) and
+  `test_tekton_ci_install.py`.
 - Not verified yet: a live installation in a kind cluster (provisioning
   against the real API with the terms accepted, consumer resolution through
-  the cluster IP).
+  the cluster IP, a live fill through the manager).

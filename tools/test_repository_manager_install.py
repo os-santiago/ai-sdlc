@@ -79,7 +79,19 @@ class OptionTests(unittest.TestCase):
             'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/', 'credential': False,
             'consumerSettings': 'ai-sdlc-ci/ai-sdlc-maven-settings',
             'consumerLabel': {'ai-sdlc.io/ci-egress': 'repository-manager'},
+            'dependencyTask': 'maven-dependencies resolves through the manager (egress label repository-manager)',
             'consumerEgress': {'port': 443, 'cidrs': 'public'}})
+
+    def test_the_dependency_task_selection_never_carries_the_credential(self):
+        self.assertIsNone(rm.task_selection(None))
+        self.assertEqual(rm.task_selection({'mode': 'nexus', 'upstreamCIDRs': []}), {'mode': 'nexus', 'credential': False})
+        external = {'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/', 'port': 443, 'egressCIDRs': [],
+                    'credential': {'username': 'reader', 'password': 'fixture-not-a-secret'}}
+        selection = rm.task_selection(external)
+        self.assertEqual(selection, {'mode': 'external', 'credential': True})
+        self.assertNotIn('fixture-not-a-secret', json.dumps(selection))
+        _, report = self.plan(*NEXUS)
+        self.assertIn('repository-manager', report['repositoryManager']['dependencyTask'])
 
     def test_invalid_selections_fail_before_any_effect(self):
         with tempfile.TemporaryDirectory() as tmp:
