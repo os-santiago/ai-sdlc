@@ -23,7 +23,18 @@ const (
 // creates, changes or deletes a cache, and a missing or unsealed cache stops
 // the verification before any pod exists instead of leaving pods pending.
 func (client *Client) CheckDependencyCache(ctx context.Context, key string) error {
-	claim := project.DependencyClaimName(key)
+	return client.checkSealedClaim(ctx, project.DependencyClaimName(key), key)
+}
+
+// CheckDependencyOverlay reports whether the verifier namespace holds the
+// sealed, bound overlay claim for an overlay key
+// (project.DependencyOverlayKey), with the same checks as a cache: the
+// trusted resolution stage that fills an overlay hands it over the same way.
+func (client *Client) CheckDependencyOverlay(ctx context.Context, key string) error {
+	return client.checkSealedClaim(ctx, project.DependencyOverlayClaimName(key), key)
+}
+
+func (client *Client) checkSealedClaim(ctx context.Context, claim, key string) error {
 	if client == nil || client.http == nil || client.config == nil || claim == "" {
 		return ErrTransport
 	}

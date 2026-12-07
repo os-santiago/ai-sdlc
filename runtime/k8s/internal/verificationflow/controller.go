@@ -342,13 +342,15 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			return proof, ControllerError{stage}
 		}
 		// A manifest with dependencies reads the sealed cache of the base
-		// tree's dependency files. Candidates cannot change those files
-		// (they are harness), so every run reads the same cache.
+		// tree's dependency files on every run. A candidate can change
+		// those files only by a dependency version update, whose releases
+		// the candidate run reads from its sealed overlay when one exists.
 		cache, e := dependencyCache(ctx, client, v, trees.Baseline)
 		if e != nil {
 			stage = e.Error()
 			return proof, ControllerError{stage}
 		}
+		overlay := dependencyOverlay(ctx, client, v, trees.Baseline, trees.Candidate)
 		testRuns = map[string]*podtransport.TestsRun{}
 		for _, run := range repositorytests.RunNames() {
 			bundle, _ := trees.Tree(run)
@@ -359,7 +361,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			if run == repositorytests.RunCandidate {
 				candidateTree = tree
 			}
-			p := testsPod(c, run, tree, v, cache, mailboxImage, runtimeClass, summarize)
+			p := testsPod(c, run, tree, v, cache, overlay, mailboxImage, runtimeClass, summarize)
 			// The run shares the tree's bytes with source and encodes it only
 			// while importing, so three runs do not hold three wire copies.
 			planned, e := podtransport.PlanTestsRunTree(client, p, admission, bundle, time.UnixMilli(c.ExpiresAt))

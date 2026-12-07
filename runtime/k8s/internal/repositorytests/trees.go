@@ -36,8 +36,18 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 	}
 	changes := make([]Change, 0, len(d.Changes))
 	for _, c := range d.Changes {
-		changes = append(changes, Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil})
-		if c.After != nil && v.MatchesTest(c.Path) {
+		change := Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil}
+		if base, ok := files[c.Path]; ok && c.Before != nil && c.After != nil && v.VersionUpdatable(c.Path) {
+			// A pom.xml whose change is only a dependency version update
+			// is not a harness change (Decide); anything else stays one.
+			// delta.Apply checked the base file against c.Before, and files
+			// is read before this path's own cross-tree update below.
+			change.DependencyVersions, change.VersionOnly = project.DependencyVersionChanges(c.Path, base.Data, c.After.Data)
+		}
+		changes = append(changes, change)
+		// A version update is not a test file (Decide), so the cross tree
+		// keeps the base POM even when testGlobs match it.
+		if c.After != nil && v.MatchesTest(c.Path) && !change.VersionOnly {
 			f := *c.After
 			f.Data = append([]byte{}, f.Data...)
 			files[c.Path] = f

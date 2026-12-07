@@ -778,6 +778,16 @@ func (p Publication) Allows(file string) bool {
 
 // MatchesHarness reports whether a path is part of the test harness.
 func (v Verification) MatchesHarness(file string) bool {
+	// The files that define the dependency set are always harness: the
+	// cache was filled, with network access, from the base revision's. The
+	// verifier accepts only a dependency version update of a pom.xml (see
+	// VersionUpdatable and DependencyVersionChanges).
+	return v.matchesHarnessGlobs(file) || v.MatchesDependencies(file)
+}
+
+// matchesHarnessGlobs reports whether one of the manifest's own harness globs
+// matches a path.
+func (v Verification) matchesHarnessGlobs(file string) bool {
 	if cleanPath(file) != nil {
 		return false
 	}
@@ -786,9 +796,7 @@ func (v Verification) MatchesHarness(file string) bool {
 			return true
 		}
 	}
-	// The files that define the dependency set are always harness: the
-	// cache was filled, with network access, from the base revision's.
-	return v.MatchesDependencies(file)
+	return false
 }
 
 // MatchesTest reports whether a path is one of the repository's test files.
