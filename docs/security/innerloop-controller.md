@@ -16,11 +16,13 @@ Issue/model content cannot choose those capabilities. The sequence is:
 4. Acknowledge start, exchange model requests serially and recheck authority on
    every idle cycle and each broker boundary.
 5. Observe the original worker's zero exit, export and capture the unvalidated delta.
-   The launcher's step-budget exit 25 and time-budget exit 26 are exported and
-   captured the same way, once their observation is retained (a time-budget
-   export also keeps the capture's own bound before the claim ends); see
-   [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25)
-   and [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26).
+   The launcher's step-budget exit 25 and time-budget exit 26, and SCC's
+   livelock exit 23, are exported and captured the same way, once their
+   observation is retained (a time-budget export also keeps the capture's own
+   bound before the claim ends); see
+   [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
+   [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
+   and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
 6. Delete acknowledged resources using UID preconditions, including on failure.
 
 Completion is driven by the worker instance, not by a fixed call count, model

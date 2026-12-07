@@ -18,8 +18,9 @@ type CandidateRecord struct {
 	ExportBytes, Changes, ModelCalls                                 int
 	// GenerationEnded is empty for a clean generator exit,
 	// candidate.GenerationEndedStepBudget when the generator ended on its
-	// tool-step budget and candidate.GenerationEndedTimeBudget when it ended
-	// on its time budget. It is derived from the durable export receipt and the
+	// tool-step budget, candidate.GenerationEndedTimeBudget when it ended
+	// on its time budget and candidate.GenerationEndedLivelock when SCC ended
+	// it on its livelock detection. It is derived from the durable export receipt and the
 	// retained worker-exit observation, for evaluation only.
 	GenerationEnded string
 	// Trace is the stored generation step trace (steptrace.Record.Encode),
@@ -97,8 +98,8 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
 		}
 		switch *receipt.ExitCode {
 		case 0:
-		case candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode:
-			// A budget exit (step or time) is captured only with its
+		case candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode:
+			// A budget exit (step or time) or a livelock exit is captured only with its
 			// worker-exit observation already retained for the same Pod and
 			// code, so the durable diagnostic always marks the candidate.
 			var observed bool

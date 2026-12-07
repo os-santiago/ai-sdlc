@@ -32,7 +32,7 @@ type workerFailure struct {
 	code     int32
 	recorded bool
 	// trace is the step trace attribute (steptrace.Counts.Attribute) of a
-	// step-budget run that left no change, for the log line only.
+	// step-budget or livelock run that left no change, for the log line only.
 	trace string
 	// stage names a worker exit with a known meaning; empty is the generic
 	// worker-exit stage.
@@ -84,7 +84,7 @@ func WorkerFailureDiagnostic(err error) (int32, bool) {
 }
 
 // GenerationTraceDiagnostic returns the bounded step trace summary of a
-// step-budget run that stopped without a change, or of a generation whose
+// step-budget or livelock run that stopped without a change, or of a generation whose
 // capture was refused (the attribute form, only enumerated counts), or ""
 // when the stop carries none.
 func GenerationTraceDiagnostic(err error) string {
@@ -384,15 +384,18 @@ func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
 // finishGeneration decides, after the original worker exited, whether its
 // workspace is exported and captured. driven is nil for exit zero or the
 // nonzero exit driveModel observed. A nonzero exit stops before export, with
-// two exceptions: the launcher's budget codes (candidate.BudgetExitCode), the
-// step budget and the time budget. Once such an exit's observation is
-// retained (that row is the candidate's durable marker), the run goes
-// through the same export and capture as exit zero, with every bound, and
-// then the same independent verification and review. The original worker
-// has exited before the export starts: the launcher kills SCC's process group
-// before it exits, and the export requires the worker's terminated state.
+// three exceptions (candidate.ExportedExitCode): the launcher's budget codes,
+// the step budget and the time budget, and SCC's livelock code. Once such an
+// exit's observation is retained (that row is the candidate's durable
+// marker), the run goes through the same export and capture as exit zero,
+// with every bound, and then the same independent verification and review.
+// The original worker has exited before the export starts: the launcher kills
+// SCC's process group before it exits, and the export requires the worker's
+// terminated state.
 //
-// A step-budget run that left no change stops as the worker exit it is. A
+// A step-budget or livelock run that left no change (its tree equals the
+// source, or for a repair the refused candidate) stops as the worker exit it
+// is, as before. A
 // time-budget run that left no change goes to the capture, which refuses it
 // with its named reason (capture-no-change, or repair-no-change for a repair
 // whose net tree is unchanged) and its trace counts. A time-budget run ends
@@ -400,7 +403,7 @@ func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
 // bound (captureBound) before the claim, or the command, ends; when no room
 // is left it stops as capture-claim-lapsed without exporting.
 func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd, driven error, stage *string) (record store.CandidateRecord, err error) {
-	budget := int32(0)
+	ended := int32(0)
 	if driven != nil {
 		var failure nonzeroWorkerExit
 		if !errors.As(driven, &failure) {
@@ -408,10 +411,10 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		uid, container, code, observationErr := end.WorkerFailure(ctx)
 		recorded := observationErr == nil && code == failure.code && db.RecordExecutionFailure(ctx, l.durable, uid, container, code) == nil
-		if !candidate.BudgetExitCode(failure.code) || !recorded {
+		if !candidate.ExportedExitCode(failure.code) || !recorded {
 			return record, workerFailure{code: failure.code, recorded: recorded, stage: workerExitStage(l.prepared.assignment, failure.code)}
 		}
-		budget = failure.code
+		ended = failure.code
 	}
 	// The capture's deadline: the claim, or ctx (the command's lifetime) when
 	// it ends first.
@@ -420,7 +423,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		deadline = effective
 	}
 	reserve := deadline.Add(-captureBound)
-	if budget == candidate.TimeBudgetExitCode && time.Until(reserve) < time.Second {
+	if ended == candidate.TimeBudgetExitCode && time.Until(reserve) < time.Second {
 		failure := captureFailure{reason: candidate.RefusalClaimLapsed}
 		l.stopped = true
 		stopRefusedCapture(db, l.durable.Claim, failure.reason)
@@ -434,7 +437,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	var exportErr error
 	if err = l.RunEffect(ctx, *stage, func(ctx context.Context, in EffectInput) (store.LifecycleResult, error) {
 		exportCtx := ctx
-		if budget == candidate.TimeBudgetExitCode {
+		if ended == candidate.TimeBudgetExitCode {
 			var cancel context.CancelFunc
 			exportCtx, cancel = context.WithDeadline(ctx, reserve)
 			defer cancel()
@@ -460,8 +463,8 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		cancel()
 	}
-	if budget == candidate.StepBudgetExitCode && l.Unchanged(exported) {
-		failure := workerFailure{code: candidate.StepBudgetExitCode, recorded: true}
+	if (ended == candidate.StepBudgetExitCode || ended == candidate.LivelockExitCode) && l.Unchanged(exported) {
+		failure := workerFailure{code: ended, recorded: true}
 		if trace != nil {
 			failure.trace = steptrace.Record{Trace: *trace, TestFiles: 0}.Counts().Attribute()
 		}

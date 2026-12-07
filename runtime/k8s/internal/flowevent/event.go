@@ -152,6 +152,9 @@ var attributeKeys = map[string]bool{
 	// counts only (steptrace attribute form, for example
 	// n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2).
 	"trace": true,
+	// v3: how a captured candidate's generation ended when it was not a
+	// clean exit: step-budget, time-budget or livelock.
+	"generationEnded": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

@@ -125,9 +125,10 @@ func TestStepBudgetExitWithoutAChangeStops(t *testing.T) {
 // Every other nonzero exit stops before export exactly as before: the
 // launcher's kill (124), an unclassified budget (22, which the launcher
 // no longer passes through for a generation), provider and authentication
-// errors, livelock and crashes (1).
+// errors and crashes (1). SCC's livelock exit (23) is exported like a
+// step-budget run since #1023 (livelock_export_test.go).
 func TestOtherNonzeroExitsStopBeforeExport(t *testing.T) {
-	for _, code := range []int32{124, 22, 20, 21, 23, 1, 10} {
+	for _, code := range []int32{124, 22, 20, 21, 1, 10} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			f, l, _, raw, pod := exitedWorkerFixture(t)
 			candidatePrivileges(t, f.preparationFixture.fixture)
@@ -200,11 +201,11 @@ func TestStepBudgetCandidateKeepsTheCaptureBounds(t *testing.T) {
 	}
 }
 
-// The store accepts a nonzero export receipt only for a budget code (step or
-// time) and only with its retained worker-exit observation for the same Pod
+// The store accepts a nonzero export receipt only for an exported code (step
+// budget, time budget or livelock) and only with its retained worker-exit observation for the same Pod
 // and code.
 func TestCaptureAcceptsOnlyAnObservedStepBudgetReceipt(t *testing.T) {
-	for _, scenario := range []string{"unclassified-budget", "kill", "unobserved", "other-observation", "time-budget-unobserved", "time-budget-step-observation"} {
+	for _, scenario := range []string{"unclassified-budget", "kill", "unobserved", "other-observation", "time-budget-unobserved", "time-budget-step-observation", "livelock-unobserved", "livelock-step-observation"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, l, _, raw, pod := exitedWorkerFixture(t)
 			candidatePrivileges(t, f.preparationFixture.fixture)
@@ -216,6 +217,13 @@ func TestCaptureAcceptsOnlyAnObservedStepBudgetReceipt(t *testing.T) {
 				code = candidate.TimeBudgetExitCode
 			case "time-budget-step-observation":
 				code = candidate.TimeBudgetExitCode
+				if err := f.db.RecordExecutionFailure(context.Background(), l.durable, pod, "containerd://"+strings.Repeat("b", 64), candidate.StepBudgetExitCode); err != nil {
+					t.Fatal(err)
+				}
+			case "livelock-unobserved":
+				code = candidate.LivelockExitCode
+			case "livelock-step-observation":
+				code = candidate.LivelockExitCode
 				if err := f.db.RecordExecutionFailure(context.Background(), l.durable, pod, "containerd://"+strings.Repeat("b", 64), candidate.StepBudgetExitCode); err != nil {
 					t.Fatal(err)
 				}

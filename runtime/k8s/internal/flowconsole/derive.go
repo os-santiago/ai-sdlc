@@ -492,7 +492,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				at = *r.CandidateAt
 			}
 			d.emit(l, "execution", "candidate", flowevent.KindCompleted, "", at, ms(at.Sub(start)), 0,
-				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace)), key)
+				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace), "generationEnded", generationEnded(r.ExitCode)), key)
 		case r.State == "stopped":
 			diagnostic, kind := r.StopReason, flowevent.KindStoppedSafely
 			if refusal, ok := candidate.CaptureRefusalOf(r.StopReason); ok {
@@ -523,6 +523,18 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 		}
 		d.cleanup(l, "execution", r.Cleanup, r.CleanupAttempts, r.LifecycleUpdated, key)
 	}
+}
+
+// generationEnded is a captured candidate's generation end marker
+// (candidate.GenerationEnded: step-budget, time-budget or livelock) derived
+// from its retained worker-exit observation, or "" (omitted) for a clean
+// exit. A captured candidate carries an observed exit code only when that
+// code is one the controller exports (candidate.ExportedExitCode).
+func generationEnded(code *int) string {
+	if code == nil || *code < 1 || *code > 255 {
+		return ""
+	}
+	return candidate.GenerationEnded(int32(*code))
 }
 
 // traceAttribute is a stored generation step trace as the event's compact

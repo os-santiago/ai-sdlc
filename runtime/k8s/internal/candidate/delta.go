@@ -38,6 +38,22 @@ func BudgetExitCode(code int32) bool {
 	return code == StepBudgetExitCode || code == TimeBudgetExitCode
 }
 
+// LivelockExitCode is SCC's exit 23 (engine.SCCLivelock): SCC stopped the
+// generation because it repeated identical actions. The launcher passes it
+// through unchanged; it is SCC's own code, distinct from the launcher's budget
+// codes (25, 26), and no other exit maps to it. Like a step-budget run, the
+// workspace holds what its completed tool steps wrote (the launcher kills
+// SCC's process group before it exits), so a livelocked run's workspace is
+// exported, when it holds a change, for independent verification.
+const LivelockExitCode = 23
+
+// ExportedExitCode reports whether a nonzero worker exit code ends a
+// generation whose workspace is still exported for independent verification:
+// the launcher's budget codes (BudgetExitCode) and SCC's livelock code.
+func ExportedExitCode(code int32) bool {
+	return BudgetExitCode(code) || code == LivelockExitCode
+}
+
 // NoChangeExitCode is SCC's exit code for a run that ended cleanly without
 // mutating the workspace (engine.SCCNoChanges). The executor reports it as a
 // nonzero worker exit, so the attempt stops before export.
@@ -53,13 +69,20 @@ const GenerationEndedStepBudget = "step-budget"
 // its time budget (TimeBudgetExitCode).
 const GenerationEndedTimeBudget = "time-budget"
 
-// GenerationEnded is the marker of a budget exit code, or "" for any other.
+// GenerationEndedLivelock is the same marker for a generation SCC ended on
+// its livelock detection (LivelockExitCode).
+const GenerationEndedLivelock = "livelock"
+
+// GenerationEnded is the marker of an exported nonzero exit code
+// (ExportedExitCode), or "" for any other.
 func GenerationEnded(code int32) string {
 	switch code {
 	case StepBudgetExitCode:
 		return GenerationEndedStepBudget
 	case TimeBudgetExitCode:
 		return GenerationEndedTimeBudget
+	case LivelockExitCode:
+		return GenerationEndedLivelock
 	}
 	return ""
 }

@@ -917,6 +917,37 @@ func TestConnectedRepairLegacyAllocationKeepsItsAllowance(t *testing.T) {
 // ends on its step budget, never on a refused reservation, and its
 // candidate is exported and captured with the step-budget marker.
 func TestConnectedRepairChildAtItsClampedStepBudgetIsCaptured(t *testing.T) {
+	record, e := connectedRepairChildEndedOn(t, candidate.StepBudgetExitCode, true)
+	if e != nil || record.GenerationEnded != candidate.GenerationEndedStepBudget {
+		t.Fatal("clamped repair child not captured", e, record.GenerationEnded)
+	}
+}
+
+// A repair child that SCC ended on its livelock detection (exit 23, #1023)
+// with a change to the refused candidate is exported and captured the same
+// way, with the livelock marker, instead of losing the repair's edits.
+func TestConnectedRepairChildEndedOnALivelockIsCaptured(t *testing.T) {
+	record, e := connectedRepairChildEndedOn(t, candidate.LivelockExitCode, true)
+	if e != nil || record.GenerationEnded != candidate.GenerationEndedLivelock {
+		t.Fatal("livelocked repair child not captured", e, record.GenerationEnded)
+	}
+}
+
+// A livelocked repair child that left the refused candidate unchanged stops
+// as before, as the recorded worker exit 23, with no candidate.
+func TestConnectedRepairChildEndedOnALivelockWithoutAChangeStops(t *testing.T) {
+	record, e := connectedRepairChildEndedOn(t, candidate.LivelockExitCode, false)
+	if code, recorded := execution.WorkerFailureDiagnostic(e); code != candidate.LivelockExitCode || !recorded || execution.DiagnosticStage(e) != "worker-exit" || record.RequestID != "" {
+		t.Fatal("unchanged livelocked repair child continued", e, record.RequestID)
+	}
+}
+
+// connectedRepairChildEndedOn runs a repair child that spends its whole
+// clamped allowance and ends with code, its workspace changed from the
+// refused candidate or not, through the controller's finishGeneration. A
+// captured record must have used every call.
+func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.CandidateRecord, error) {
+	t.Helper()
 	f := execution.NewRepairFixtureForTest(t, true)
 	ctx := context.Background()
 	exhaustFirstAttempt(t, f)
@@ -991,13 +1022,16 @@ func TestConnectedRepairChildAtItsClampedStepBudgetIsCaptured(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	bundle.Files = append(bundle.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("repaired\n")})
+	if change {
+		bundle.Files = append(bundle.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("repaired\n")})
+	}
 	exported, e := workspacebundle.Encode(bundle)
 	if e != nil {
 		t.Fatal(e)
 	}
-	record, e := execution.FinishStepBudgetForTest(t, l, pod, exported)
-	if e != nil || record.GenerationEnded != candidate.GenerationEndedStepBudget || record.ModelCalls != steps+1 {
-		t.Fatal("clamped repair child not captured", e, record.GenerationEnded, record.ModelCalls)
+	record, e := execution.FinishExportedExitForTest(t, l, pod, exported, code)
+	if e == nil && record.ModelCalls != steps+1 {
+		t.Fatal("repair child calls", record.ModelCalls, steps+1)
 	}
+	return record, e
 }

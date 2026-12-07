@@ -160,10 +160,12 @@ time budget, ended SCC, it exits 25 and the controller exports the workspace's
 change, if any, through the same capture bounds as a clean exit; independent
 verification and review then decide, exactly as for any candidate. A run that
 SCC ended on its time budget exits 26 and is exported the same way, when the
-claim still has room for the export and capture. The launcher's kill at
+claim still has room for the export and capture, and so is a run that SCC
+ended on its livelock detection (its exit 23). The launcher's kill at
 `maxSeconds` (124) and every other nonzero exit still stop before export. See
-[step-budget exit 25](executor-failure-diagnostics.md#step-budget-exit-25) and
-[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26).
+[step-budget exit 25](executor-failure-diagnostics.md#step-budget-exit-25),
+[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26) and
+[livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23).
 
 The offline regression runs the actual SCC process from an immutable executor
 image against a deterministic loopback provider, with no credentials or external
