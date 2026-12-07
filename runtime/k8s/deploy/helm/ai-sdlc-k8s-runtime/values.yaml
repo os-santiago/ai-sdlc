@@ -133,8 +133,9 @@ dependencyOverlay:
   # cluster created with --workers --shared-storage.
   storageClass: ""
   accessMode: ReadWriteOnce
-  # How long a verification waits for the sealed overlay (60-1200).
-  waitSeconds: 600
+  # How long a verification waits for the sealed overlay (60-1800): one
+  # resolution run (at most 900 s) and its wait for the CI fetch pod.
+  waitSeconds: 1200
 # Optional in-cluster repository manager (Sonatype Nexus Repository Community
 # Edition): the single controlled egress to Maven Central for trusted
 # dependency stages, caching what it fetches. See

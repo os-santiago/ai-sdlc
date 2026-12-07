@@ -101,14 +101,19 @@ ai-sdlc-ci-overlay-sealer-claims:
            object.metadata.labels['ai-sdlc.io/dependency-state'] == 'resolving' &&
            (!has(object.spec.volumeName) || object.spec.volumeName == '') &&
            object.spec.accessModes == [__ACCESS_MODE__] && object.spec.resources.requests.storage == __CLAIM_SIZE__ &&
-           (__STORAGE_CLASS__ == '' || (has(object.spec.storageClassName) && object.spec.storageClassName == __STORAGE_CLASS__)))
-        message: a work claim is resolving, dynamically provisioned, with the installation's size, access mode and class
+           has(object.spec.storageClassName) && object.spec.storageClassName != '' &&
+           (__STORAGE_CLASS__ == '' || object.spec.storageClassName == __STORAGE_CLASS__))
+        message: a work claim is resolving, dynamically provisioned (a class, the default one assigned by the API server when none is configured), with the installation's size, access mode and class
       - expression: >-
           request.operation != 'CREATE' || request.namespace != 'ai-sdlc-verifiers' ||
           (has(object.metadata.labels) && 'ai-sdlc.io/dependency-state' in object.metadata.labels &&
            object.metadata.labels['ai-sdlc.io/dependency-state'] == 'sealed' &&
-           has(object.spec.volumeName) && object.spec.volumeName != '')
-        message: an overlay claim in the verifier namespace is created sealed and bound to a named volume
+           has(object.spec.volumeName) &&
+           object.spec.volumeName.matches('^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+           object.spec.accessModes == [__ACCESS_MODE__] && object.spec.resources.requests.storage == __CLAIM_SIZE__ &&
+           has(object.spec.storageClassName) && object.spec.storageClassName != '' &&
+           (__STORAGE_CLASS__ == '' || object.spec.storageClassName == __STORAGE_CLASS__))
+        message: an overlay claim in the verifier namespace is created sealed, with the installation's size, access mode and class, and bound to a dynamically provisioned volume (pvc-<UID>)
 ai-sdlc-ci-overlay-sealer-volumes:
   # The hand-over: the sealer may only move a volume's claim reference from
   # the work claim ai-sdlc-ci/deps-overlay-<key> to ai-sdlc-verifiers/ of the
@@ -127,12 +132,14 @@ ai-sdlc-ci-overlay-sealer-volumes:
         expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-ci:ai-sdlc-ci-overlay-sealer'
     validations:
       - expression: >-
+          oldObject.metadata.name.matches('^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+          has(oldObject.metadata.annotations) && 'pv.kubernetes.io/provisioned-by' in oldObject.metadata.annotations &&
           has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) && has(oldObject.spec.claimRef.name) &&
           oldObject.spec.claimRef.namespace == 'ai-sdlc-ci' && oldObject.spec.claimRef.name.matches('^deps-overlay-[0-9a-f]{64}$') &&
           has(object.spec.claimRef) && object.spec.claimRef.namespace == 'ai-sdlc-verifiers' &&
           object.spec.claimRef.name == oldObject.spec.claimRef.name && object.spec.claimRef.kind == 'PersistentVolumeClaim' &&
           object.spec.claimRef.all(k, k in ['apiVersion', 'kind', 'namespace', 'name'])
-        message: the sealer only moves a work claim's volume to the overlay claim of the same name in the verifier namespace
+        message: the sealer only moves a dynamically provisioned work claim volume to the overlay claim of the same name in the verifier namespace
       - expression: >-
           (has(object.metadata.labels) == has(oldObject.metadata.labels)) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels) &&
           (has(object.metadata.annotations) == has(oldObject.metadata.annotations)) && (!has(object.metadata.annotations) || object.metadata.annotations == oldObject.metadata.annotations) &&

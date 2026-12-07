@@ -1125,6 +1125,10 @@ class OverlayTaskTests(unittest.TestCase):
         tasks = {t['name']: t for t in pipeline['tasks']}
         self.assertEqual(list(tasks), ['prepare', 'resolve', 'seal'])
         self.assertEqual((tasks['resolve']['runAfter'], tasks['seal']['runAfter']), (['prepare'], ['resolve']))
+        # busy and sealed skip resolve and seal; the run still succeeds.
+        for name in ('resolve', 'seal'):
+            self.assertEqual(tasks[name]['when'], [{'input': '$(tasks.prepare.results.state)', 'operator': 'in', 'values': ['prepared']}])
+        self.assertNotIn('when', tasks['prepare'])
         # The sealer tasks mount nothing; only resolve sees the work claim
         # and the repository manager settings.
         self.assertNotIn('workspaces', tasks['prepare'])
@@ -1220,7 +1224,7 @@ class OverlayClaimScriptTests(unittest.TestCase):
     NAME = 'deps-overlay-' + KEY
     WORK = '/api/v1/namespaces/ai-sdlc-ci/persistentvolumeclaims/' + NAME
     SEALED = '/api/v1/namespaces/ai-sdlc-verifiers/persistentvolumeclaims/' + NAME
-    VOLUME = '/api/v1/persistentvolumes/pvc-123'
+    VOLUME = '/api/v1/persistentvolumes/pvc-0f9e8d7c-1111-4000-8000-00000000abcd'
     RUN = 'deps-overlay-' + KEY[:32] + '-0a1b2c'
     RUNS = '/apis/tekton.dev/v1/namespaces/ai-sdlc-ci/pipelineruns/'
 
@@ -1240,22 +1244,22 @@ class OverlayClaimScriptTests(unittest.TestCase):
             'metadata': {'name': self.NAME, 'namespace': 'ai-sdlc-ci', 'uid': 'work-uid',
                          'labels': {'ai-sdlc.io/dependency-state': 'resolving'},
                          'annotations': {'ai-sdlc.io/dependency-key': self.KEY}, 'creationTimestamp': '2026-12-07T09:00:00Z'},
-            'spec': {'volumeName': 'pvc-123'}, 'status': {'phase': 'Bound'}}
+            'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}, 'status': {'phase': 'Bound'}}
         self.api.objects[self.VOLUME] = {
-            'metadata': {'name': 'pvc-123'},
+            'metadata': {'name': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd', 'annotations': {'pv.kubernetes.io/provisioned-by': 'rancher.io/local-path'}},
             'spec': {'capacity': {'storage': '2Gi'}, 'accessModes': ['ReadWriteOnce'], 'storageClassName': 'standard',
                      'claimRef': {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim', 'namespace': 'ai-sdlc-ci',
                                   'name': self.NAME, 'uid': 'work-uid', 'resourceVersion': '7'}}}
 
     def test_prepare_creates_or_reuses_only_its_own_work_claim(self):
-        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), self.NAME)
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'prepared'))
         created = self.api.objects[self.WORK]
         self.assertEqual(created['metadata']['labels']['ai-sdlc.io/dependency-state'], 'resolving')
         self.assertEqual(created['metadata']['annotations'], {'ai-sdlc.io/dependency-key': self.KEY})
         self.assertEqual(created['spec'], {'accessModes': ['ReadWriteOnce'], 'resources': {'requests': {'storage': '2Gi'}}})
         # A failed earlier attempt left it: reused, not recreated.
         posts = len([c for c in self.api.calls if c[0] == 'POST'])
-        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), self.NAME)
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'prepared'))
         self.assertEqual(len([c for c in self.api.calls if c[0] == 'POST']), posts)
         self.api.objects[self.WORK]['metadata']['annotations']['ai-sdlc.io/dependency-key'] = 'cd' * 32
         with self.assertRaises(self.m['Refused']):
@@ -1275,17 +1279,24 @@ class OverlayClaimScriptTests(unittest.TestCase):
         self.api.objects[self.RUNS + self.RUN] = self.overlay_run(self.RUN, False)
         self.api.objects[self.RUNS + 'deps-overlay-' + self.KEY[:32] + '-000001'] = self.overlay_run('deps-overlay-' + self.KEY[:32] + '-000001', True)
         self.api.objects[self.RUNS + 'deps-overlay-' + 'cd' * 16 + '-000002'] = self.overlay_run('deps-overlay-' + 'cd' * 16 + '-000002', False)
-        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), self.NAME)
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'prepared'))
         self.api.objects.pop(self.WORK)
         other = 'deps-overlay-' + self.KEY[:32] + '-000003'
         self.api.objects[self.RUNS + other] = self.overlay_run(other, False)
-        with self.assertRaises(self.m['Refused']):
-            self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN)
+        # It yields (succeeds as busy, so resolve and seal are skipped and the
+        # verifier keeps waiting for the other run's claim) without creating
+        # anything or holding a pod.
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'busy'))
         self.assertNotIn(self.WORK, self.api.objects, 'nothing created while another run may write')
+        # An overlay sealed already: nothing to do.
+        self.api.objects[self.SEALED] = {'metadata': {'name': self.NAME, 'labels': {'ai-sdlc.io/dependency-state': 'sealed'},
+                                                      'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
+                                         'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}}
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'sealed'))
 
     def test_seal_moves_the_volume_to_a_claim_created_sealed(self):
         self.bound_work_claim()
-        self.assertEqual(self.m['seal'](self.api, self.KEY, sleep=lambda _: None), self.NAME)
+        self.assertEqual(self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
         patch = next(c for c in self.api.calls if c[0] == 'PATCH')
         self.assertEqual((patch[1], patch[3]), (self.VOLUME, 'application/json-patch+json'))
         self.assertEqual(patch[2], [
@@ -1295,7 +1306,8 @@ class OverlayClaimScriptTests(unittest.TestCase):
         sealed = self.api.objects[self.SEALED]
         self.assertEqual(sealed['metadata']['labels'], {'app.kubernetes.io/part-of': 'ai-sdlc', 'ai-sdlc.io/dependency-state': 'sealed'})
         self.assertEqual(sealed['metadata']['annotations'], {'ai-sdlc.io/dependency-key': self.KEY})
-        self.assertEqual(sealed['spec'], {'accessModes': ['ReadWriteOnce'], 'volumeName': 'pvc-123', 'storageClassName': 'standard',
+        # The installation's mode and size, the volume's class.
+        self.assertEqual(sealed['spec'], {'accessModes': ['ReadWriteOnce'], 'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd', 'storageClassName': 'standard',
                                           'volumeMode': 'Filesystem', 'resources': {'requests': {'storage': '2Gi'}}})
         # The patch precedes the claim, and the work claim goes last.
         order = [(c[0], c[1]) for c in self.api.calls if c[0] != 'GET']
@@ -1303,14 +1315,14 @@ class OverlayClaimScriptTests(unittest.TestCase):
                                  ('DELETE', self.WORK)])
         # Idempotent once sealed: nothing is written again.
         self.api.calls.clear()
-        self.assertEqual(self.m['seal'](self.api, self.KEY, sleep=lambda _: None), self.NAME)
+        self.assertEqual(self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
         self.assertEqual([c[0] for c in self.api.calls], ['GET'])
 
     def test_seal_resumes_after_the_volume_moved(self):
         self.bound_work_claim()
         self.api.objects[self.VOLUME]['spec']['claimRef'] = {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim',
                                                              'namespace': 'ai-sdlc-verifiers', 'name': self.NAME}
-        self.assertEqual(self.m['seal'](self.api, self.KEY, sleep=lambda _: None), self.NAME)
+        self.assertEqual(self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
         self.assertNotIn('PATCH', [c[0] for c in self.api.calls])
         self.assertIn(self.SEALED, self.api.objects)
 
@@ -1319,7 +1331,7 @@ class OverlayClaimScriptTests(unittest.TestCase):
         self.api.objects[self.WORK]['status'] = {'phase': 'Lost'}
         self.api.objects[self.VOLUME]['spec']['claimRef'] = {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim',
                                                              'namespace': 'ai-sdlc-verifiers', 'name': self.NAME}
-        self.assertEqual(self.m['seal'](self.api, self.KEY, sleep=lambda _: None), self.NAME)
+        self.assertEqual(self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
         self.assertNotIn('PATCH', [c[0] for c in self.api.calls])
         self.assertIn(self.SEALED, self.api.objects)
         # A Lost work claim whose volume did not move is refused.
@@ -1328,7 +1340,7 @@ class OverlayClaimScriptTests(unittest.TestCase):
         self.bound_work_claim()
         api.objects[self.WORK]['status'] = {'phase': 'Lost'}
         with self.assertRaises(self.m['Refused']):
-            self.m['seal'](api, self.KEY, sleep=lambda _: None)
+            self.m['seal'](api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None)
 
     def test_seal_resumes_after_the_claim_was_created(self):
         self.bound_work_claim()
@@ -1336,8 +1348,8 @@ class OverlayClaimScriptTests(unittest.TestCase):
                                                              'namespace': 'ai-sdlc-verifiers', 'name': self.NAME}
         self.api.objects[self.SEALED] = {'metadata': {'name': self.NAME, 'labels': {'ai-sdlc.io/dependency-state': 'sealed'},
                                                       'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
-                                         'spec': {'volumeName': 'pvc-123'}}
-        self.assertEqual(self.m['seal'](self.api, self.KEY, sleep=lambda _: None), self.NAME)
+                                         'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}}
+        self.assertEqual(self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
         self.assertEqual([c[0] for c in self.api.calls if c[0] != 'GET'], ['DELETE'], 'only the bind and the work claim were left')
         self.assertNotIn(self.WORK, self.api.objects)
 
@@ -1349,6 +1361,9 @@ class OverlayClaimScriptTests(unittest.TestCase):
             'other claim': lambda: self.api.objects[self.VOLUME]['spec']['claimRef'].update(uid='other'),
             'cache volume': lambda: self.api.objects[self.VOLUME]['spec']['claimRef'].update(name='ai-sdlc-ci-maven-cache-0'),
             'pod-exclusive': lambda: self.api.objects[self.VOLUME]['spec'].update(accessModes=['ReadWriteOncePod']),
+            'static volume': lambda: self.api.objects[self.VOLUME]['metadata'].pop('annotations'),
+            'no class': lambda: self.api.objects[self.VOLUME]['spec'].pop('storageClassName'),
+            'other mode': lambda: self.api.objects[self.VOLUME]['spec'].update(accessModes=['ReadWriteMany']),
             'foreign sealed claim': lambda: self.api.objects.update({self.SEALED: {'metadata': {'labels': {}, 'annotations': {}}}}),
             'no work claim': lambda: self.api.objects.pop(self.WORK),
         }
@@ -1357,14 +1372,14 @@ class OverlayClaimScriptTests(unittest.TestCase):
             self.bound_work_claim()
             change()
             with self.assertRaises(self.m['Refused'], msg=label):
-                self.m['seal'](self.api, self.KEY, sleep=lambda _: None)
+                self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None)
             self.assertNotIn('PATCH', [c[0] for c in self.api.calls], label)
 
     def test_seal_refuses_a_claim_that_never_binds(self):
         self.bound_work_claim()
         self.api.bind_after = 10 ** 6
         with self.assertRaises(self.m['Refused']):
-            self.m['seal'](self.api, self.KEY, wait=0, sleep=lambda _: None)
+            self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', wait=0, sleep=lambda _: None)
         self.assertIn(self.WORK, self.api.objects, 'the work claim stays for a rerun')
 
     def test_collect_bounds_overlays_by_count_and_age_and_removes_finished_runs(self):
@@ -1430,10 +1445,11 @@ class OverlayClaimScriptTests(unittest.TestCase):
                 self.assertEqual(self.m['main'](dict(base, **{key: bad}), api=self.api), 2, key)
         self.assertEqual(self.api.calls, [])
         with tempfile.TemporaryDirectory() as directory:
-            env = dict(base, RESULT=directory + '/claim')
+            env = dict(base, RESULT=directory + '/claim', STATE_RESULT=directory + '/state')
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(self.m['main'](env, api=self.api), 0)
             self.assertEqual(Path(directory, 'claim').read_text(), self.NAME)
+            self.assertEqual(Path(directory, 'state').read_text(), 'prepared')
             self.api.fail[('GET', self.WORK)] = 500
             err = io.StringIO()
             with contextlib.redirect_stderr(err):

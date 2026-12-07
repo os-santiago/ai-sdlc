@@ -1608,7 +1608,7 @@
         "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,2}Gi$"},
         "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
         "accessMode": {"enum": ["ReadWriteOnce", "ReadWriteMany"]},
-        "waitSeconds": {"type": "integer", "minimum": 60, "maximum": 1200}
+        "waitSeconds": {"type": "integer", "minimum": 60, "maximum": 1800}
       }
     },
     "repositoryManager": {

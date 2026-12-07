@@ -327,7 +327,7 @@ func overlayClaim(namespace, state string) map[string]any {
 	spec := map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "2Gi"}},
 		"storageClassName": "standard"}
 	if namespace == VerifierNamespace {
-		spec["volumeName"] = "pvc-123"
+		spec["volumeName"] = "pvc-0f9e8d7c-1111-4000-8000-00000000abcd"
 	}
 	return map[string]any{"metadata": map[string]any{"name": "deps-overlay-" + key, "namespace": namespace,
 		"labels":      map[string]any{"ai-sdlc.io/dependency-state": state},
@@ -380,8 +380,16 @@ func TestSealerClaimAdmission(t *testing.T) {
 		"work claim size": {"CREATE", CINamespace, func(c map[string]any) {
 			c["spec"].(map[string]any)["resources"] = map[string]any{"requests": map[string]any{"storage": "100Gi"}}
 		}, false},
-		"work claim mode":     {"CREATE", CINamespace, func(c map[string]any) { c["spec"].(map[string]any)["accessModes"] = []any{"ReadWriteMany"} }, false},
-		"work claim selector": {"CREATE", CINamespace, func(c map[string]any) { c["spec"].(map[string]any)["selector"] = map[string]any{} }, false},
+		"work claim mode":        {"CREATE", CINamespace, func(c map[string]any) { c["spec"].(map[string]any)["accessModes"] = []any{"ReadWriteMany"} }, false},
+		"work claim selector":    {"CREATE", CINamespace, func(c map[string]any) { c["spec"].(map[string]any)["selector"] = map[string]any{} }, false},
+		"work claim no class":    {"CREATE", CINamespace, func(c map[string]any) { delete(c["spec"].(map[string]any), "storageClassName") }, false},
+		"work claim empty class": {"CREATE", CINamespace, func(c map[string]any) { c["spec"].(map[string]any)["storageClassName"] = "" }, false},
+		"static volume":          {"CREATE", VerifierNamespace, func(c map[string]any) { c["spec"].(map[string]any)["volumeName"] = "pv-cache" }, false},
+		"sealed size": {"CREATE", VerifierNamespace, func(c map[string]any) {
+			c["spec"].(map[string]any)["resources"] = map[string]any{"requests": map[string]any{"storage": "100Gi"}}
+		}, false},
+		"sealed mode":     {"CREATE", VerifierNamespace, func(c map[string]any) { c["spec"].(map[string]any)["accessModes"] = []any{"ReadOnlyMany"} }, false},
+		"sealed no class": {"CREATE", VerifierNamespace, func(c map[string]any) { c["spec"].(map[string]any)["storageClassName"] = "" }, false},
 		"work claim data from": {"CREATE", CINamespace, func(c map[string]any) {
 			c["spec"].(map[string]any)["dataSourceRef"] = map[string]any{"kind": "PersistentVolumeClaim", "name": "ai-sdlc-ci-maven-cache-0"}
 		}, false},
@@ -415,7 +423,7 @@ func overlayVolume(namespace, claim string) map[string]any {
 		ref["uid"] = "0f9e8d7c-0000-4000-8000-000000000000"
 		ref["resourceVersion"] = "12"
 	}
-	return map[string]any{"metadata": map[string]any{"name": "pvc-123", "annotations": map[string]any{"pv.kubernetes.io/provisioned-by": "rancher.io/local-path"}},
+	return map[string]any{"metadata": map[string]any{"name": "pvc-0f9e8d7c-1111-4000-8000-00000000abcd", "annotations": map[string]any{"pv.kubernetes.io/provisioned-by": "rancher.io/local-path"}},
 		"spec": map[string]any{"capacity": map[string]any{"storage": "2Gi"}, "accessModes": []any{"ReadWriteOnce"}, "claimRef": ref,
 			"persistentVolumeReclaimPolicy": "Delete", "storageClassName": "standard", "volumeMode": "Filesystem",
 			"hostPath": map[string]any{"path": "/var/local-path-provisioner/pvc-123"},
@@ -461,6 +469,14 @@ func TestSealerVolumeAdmissionMovesOnlyTheClaimReference(t *testing.T) {
 		"capacity":     func(o, _ map[string]any) { o["spec"].(map[string]any)["capacity"] = map[string]any{"storage": "200Gi"} },
 		"label":        func(o, _ map[string]any) { o["metadata"].(map[string]any)["labels"] = map[string]any{"a": "b"} },
 		"no reference": func(o, _ map[string]any) { delete(o["spec"].(map[string]any), "claimRef") },
+		"static volume": func(o, old map[string]any) {
+			delete(old["metadata"].(map[string]any), "annotations")
+			delete(o["metadata"].(map[string]any), "annotations")
+		},
+		"other volume name": func(o, old map[string]any) {
+			old["metadata"].(map[string]any)["name"] = "pv-static"
+			o["metadata"].(map[string]any)["name"] = "pv-static"
+		},
 	} {
 		object, old := overlayVolume(VerifierNamespace, name), overlayVolume(CINamespace, name)
 		change(object, old)

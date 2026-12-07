@@ -52,10 +52,15 @@ spec:
       description: ReadWriteOnce or ReadWriteMany.
     - name: run-name
       type: string
-      description: The PipelineRun this task belongs to (prepare refuses while another run of the key is unfinished).
+      description: The PipelineRun this task belongs to (prepare yields while another run of the key is unfinished).
   results:
     - name: claim
       description: The sealed overlay claim in ai-sdlc-verifiers (seal), or the work claim (prepare).
+    - name: state
+      description: >-
+        prepare: prepared (resolve and seal run), busy (another unfinished run
+        of the key resolves it; this run skips resolve and seal and succeeds)
+        or sealed (the overlay exists already). seal: sealed.
   steps:
     - name: claim
       image: docker.io/library/python@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
@@ -93,6 +98,8 @@ spec:
           value: $(params.run-name)
         - name: RESULT
           value: $(results.claim.path)
+        - name: STATE_RESULT
+          value: $(results.state.path)
       script: |
         #!/usr/bin/env python3
         """Prepare or seal a dependency overlay claim (see the Task comment)."""
@@ -117,6 +124,10 @@ spec:
         CLAIM = re.compile(r'deps-overlay-[a-f0-9]{64}')
         RUN = re.compile(r'deps-overlay-[a-f0-9]{32}-[a-z0-9]{1,20}')
         RUNS = '/apis/tekton.dev/v1/namespaces/' + CI + '/pipelineruns'
+        # A dynamically provisioned volume's name (pvc-<claim UID>), the only
+        # kind of volume an overlay claim binds to.
+        VOLUME = re.compile(r'pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+        PROVISIONED_BY = 'pv.kubernetes.io/provisioned-by'
         SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
         STORAGE_CLASS = re.compile(r'([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)?')
         MODES = ('ReadWriteOnce', 'ReadWriteMany')
@@ -189,15 +200,23 @@ spec:
 
 
         def prepare(api, key, size, storage_class, mode, run_name):
+            """Return (claim, state): state prepared (resolve and seal follow),
+            busy or sealed (both skip them and the run succeeds)."""
             name = 'deps-overlay-' + key
+            status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
+            if status == 200 and keyed(target, key, SEALED) and (target.get('spec') or {}).get('volumeName'):
+                return name, 'sealed'
             # One writer per key: while another unfinished run of this key
-            # may still resolve into the work claim, this run stops (its
-            # verification runs without an overlay; a later one gets it).
+            # may still resolve into the work claim, this run yields without
+            # holding a pod (the CI fetch quota admits one at a time). It
+            # succeeds, so the verifier keeps waiting for the claim the other
+            # run seals.
             for run in overlay_runs(api):
                 other = (run.get('metadata') or {}).get('name', '')
                 if (other != run_name and other.startswith('deps-overlay-' + key[:32] + '-')
                         and not (run.get('status') or {}).get('completionTime')):
-                    raise Refused('another overlay run of this key is unfinished: ' + other)
+                    print('Another overlay run of this key is unfinished: ' + other)
+                    return name, 'busy'
             spec = {'accessModes': [mode], 'resources': {'requests': {'storage': size}}}
             if storage_class:
                 spec['storageClassName'] = storage_class
@@ -210,7 +229,7 @@ spec:
             if status == 404:
                 status, _ = expect(api, 'POST', claim_path(CI), (201, 409), body)
                 if status == 201:
-                    return name
+                    return name, 'prepared'
                 status, claim = expect(api, 'GET', claim_path(CI, name), (200,))
             # A failed attempt of the same key left its claim: reuse it, but
             # only with the installation's current settings.
@@ -222,14 +241,14 @@ spec:
                     or (storage_class and current.get('storageClassName') != storage_class)):
                 raise Refused('the work claim ' + name + ' has other settings than this installation: '
                               'delete it (kubectl -n ai-sdlc-ci delete pvc ' + name + ') and retry')
-            return name
+            return name, 'prepared'
 
 
         def bound(claim):
             return claim.get('status', {}).get('phase') == 'Bound' and claim.get('spec', {}).get('volumeName')
 
 
-        def seal(api, key, wait=120, sleep=time.sleep):
+        def seal(api, key, size, storage_class, mode, wait=120, sleep=time.sleep):
             name = 'deps-overlay-' + key
             status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
             if status == 200:
@@ -249,8 +268,12 @@ spec:
             _, pv = expect(api, 'GET', pv_path, (200,))
             ref = pv.get('spec', {}).get('claimRef') or {}
             modes = pv.get('spec', {}).get('accessModes') or []
-            if not modes or any(m not in SEALED_MODES for m in modes):
+            if not modes or any(m not in SEALED_MODES for m in modes) or mode not in modes:
                 raise Refused('the volume of ' + name + ' has an access mode the verifier cannot share')
+            pv_class = pv['spec'].get('storageClassName', '')
+            if (not VOLUME.fullmatch(volume) or PROVISIONED_BY not in ((pv.get('metadata') or {}).get('annotations') or {})
+                    or not pv_class or (storage_class and pv_class != storage_class)):
+                raise Refused('the volume of ' + name + ' is not a volume provisioned for the work claim')
             moved = ref.get('namespace') == VERIFIERS and ref.get('name') == name
             if not moved:
                 if not bound(work):
@@ -268,10 +291,12 @@ spec:
                     'metadata': {'name': name, 'namespace': VERIFIERS,
                                  'labels': {'app.kubernetes.io/part-of': 'ai-sdlc', STATE_LABEL: SEALED},
                                  'annotations': {KEY_ANNOTATION: key}},
-                    'spec': {'accessModes': modes, 'volumeName': volume,
-                             'storageClassName': pv['spec'].get('storageClassName', ''),
+                    # The installation's mode and size (the volume holds at
+                    # least the size the work claim requested).
+                    'spec': {'accessModes': [mode], 'volumeName': volume,
+                             'storageClassName': pv_class,
                              'volumeMode': pv['spec'].get('volumeMode', 'Filesystem'),
-                             'resources': {'requests': {'storage': pv['spec']['capacity']['storage']}}}}
+                             'resources': {'requests': {'storage': size}}}}
             expect(api, 'POST', claim_path(VERIFIERS), (201, 409), body)
             return wait_bound(api, key, name, volume, wait, sleep)
 
@@ -370,9 +395,9 @@ spec:
                               ssl.create_default_context(cafile=TOKEN_DIR + '/ca.crt'))
             try:
                 if phase == 'prepare':
-                    claim = prepare(api, key, size, storage_class, mode, env.get('RUN_NAME', ''))
+                    claim, state = prepare(api, key, size, storage_class, mode, env.get('RUN_NAME', ''))
                 else:
-                    claim = seal(api, key)
+                    claim, state = seal(api, key, size, storage_class, mode), 'sealed'
                     removed = collect(api, claim, time.time())
                     print('Collected ' + str(len(removed)) + ' old overlay objects')
             except Refused as error:
@@ -380,7 +405,9 @@ spec:
                 return 1
             with open(env['RESULT'], 'w') as result:
                 result.write(claim)
-            print({'prepare': 'Prepared ', 'seal': 'Sealed '}[phase] + claim)
+            with open(env['STATE_RESULT'], 'w') as result:
+                result.write(state)
+            print(state.capitalize() + ' ' + claim)
             return 0
 
 

@@ -376,7 +376,13 @@ A new release that is not in it has to come from a **candidate overlay**:
 - **Interface (for the trusted resolution stage, epic #1035 step 2).** Set
   `dependencies.overlayPath`, for example `/deps-overlay`, and name it as a
   second tail in the command:
-  `-Dmaven.repo.local.tail=/deps,/deps-overlay`. The overlay for a candidate
+  `-Dmaven.repo.local.tail=/deps,/deps-overlay`. Each tail entry must be a
+  local repository root. The overlay is written at its claim's root, so
+  `/deps-overlay` is right as it is. A base cache filled by
+  `maven-dependencies` holds its repository under `repository/`
+  (`-Dmaven.repo.local=$CACHE/repository`): either seal a cache whose root is
+  the repository, or name `/deps/repository` in the tail
+  (`-Dmaven.repo.local.tail=/deps/repository,/deps-overlay`). The overlay for a candidate
   is the claim `deps-overlay-<overlay key>` in `ai-sdlc-verifiers`, where
   `overlay key` is the sha256 of:
 
@@ -416,7 +422,7 @@ releases. Enable it with:
 ```bash
 ./install.sh local ... --profile verification --project-manifest manifest.json \
   --tekton-ci --repository-manager nexus --repository-manager-accept-terms \
-  --dependency-overlay [--dependency-overlay-size 2Gi] [--dependency-overlay-wait 600]
+  --dependency-overlay [--dependency-overlay-size 2Gi] [--dependency-overlay-wait 1200]
 ```
 
 It requires the verification profile, a manifest with
@@ -480,9 +486,13 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    creates the work claim `deps-overlay-<key>` in `ai-sdlc-ci`, labelled
    `resolving` and annotated with the key, or reuses it after a failed
    attempt of the same key.
-   It refuses while another unfinished overlay run of the same key exists
-   (one writer per key: that verification runs without an overlay and a
-   later one gets it), and refuses to reuse a work claim whose size, access
+   When the sealed overlay exists already it ends as `sealed`. While another
+   unfinished overlay run of the same key exists it ends as `busy` (one
+   writer per key) without creating anything or holding a pod, since the CI
+   fetch quota admits one pod at a time and the other run needs it. In both
+   cases resolve and seal are skipped (`when` on prepare's `state` result)
+   and the run succeeds, so the verifier keeps waiting for the claim the
+   other run seals. It refuses to reuse a work claim whose size, access
    mode or class differ from the installation's (it names the claim to
    delete). A run's name must be `deps-overlay-<first 32 digits of the
    key>-<suffix>`, also for a run an administrator starts by hand.
@@ -517,8 +527,11 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    the move) or after the claim was created, and is idempotent once sealed. It then collects old objects (below).
 6. **Wait.** The verifier polls every 5 seconds for the sealed claim,
    renewing its verification claim. It stops when the claim is sealed, when
-   the run failed or no longer exists, or when the wait ends: the configured
-   `--dependency-overlay-wait` (default 600 seconds, at most 1200), and never
+   the run failed or no longer exists, or when the wait ends. A run that
+   succeeded without sealing (it yielded as `busy`) does not end the wait.
+   The wait is the configured `--dependency-overlay-wait` (default 1200
+   seconds, at most 1800: one run is bounded to 900 seconds, plus its wait
+   for the CI fetch pod), and never
    so long that the runs' own deadline plus two minutes would outlive the
    command. Without a sealed overlay the candidate runs without one: a
    release missing from the base cache fails offline and the candidate is
@@ -553,14 +566,17 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
     sealer account on prepare and seal only, with nothing else overridden.
   - `ai-sdlc-ci-overlay-sealer-claims`: the sealer creates only
     `deps-overlay-<key>` claims annotated with their key, without a data
-    source or selector: in `ai-sdlc-ci` labelled `resolving`, dynamically
-    provisioned with the installation's size and access mode (and class when
-    one is configured; with the default class, the class the API server
-    assigned is accepted, since admission cannot tell it from an explicit
-    one); in `ai-sdlc-verifiers`
-    labelled `sealed` and bound to a named volume. It never updates a claim,
+    source or selector, always with the installation's size and access mode
+    and a non-empty class (the configured one; with none configured, the
+    default class the API server assigns, which admission cannot tell from
+    an explicit one). In `ai-sdlc-ci` the claim is labelled `resolving` and
+    dynamically provisioned (no volume name). In `ai-sdlc-verifiers` it is
+    labelled `sealed` and names a dynamically provisioned volume
+    (`pvc-<UID>`), never an arbitrary one. It never updates a claim,
     and deletes only `deps-overlay-*` claims (never a `deps-<key>` cache).
-  - `ai-sdlc-ci-overlay-sealer-volumes`: a volume update only moves the claim
+  - `ai-sdlc-ci-overlay-sealer-volumes`: a volume update applies only to a
+    dynamically provisioned volume (`pvc-<UID>` with the
+    `pv.kubernetes.io/provisioned-by` annotation) and only moves the claim
     reference from `ai-sdlc-ci/deps-overlay-<key>` to the same name in
     `ai-sdlc-verifiers`, without a UID; every other spec field and the
     metadata stay unchanged. So the sealer cannot capture a cache, a source

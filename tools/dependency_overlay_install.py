@@ -18,8 +18,9 @@ import kind_nodes
 # compares as a string (1024Mi would arrive as 1Gi).
 SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
 DEFAULT_SIZE = '2Gi'
-DEFAULT_WAIT = 600
-MIN_WAIT, MAX_WAIT = 60, 1200
+# One resolution run (900 s at most) and its wait for the CI fetch pod.
+DEFAULT_WAIT = 1200
+MIN_WAIT, MAX_WAIT = 60, 1800
 
 
 def parse(args, project_manifest, repository_manager):

@@ -25,15 +25,15 @@ class OptionTests(unittest.TestCase):
 
     def test_defaults_and_values(self):
         options = overlay.parse(args(), MANIFEST, NEXUS)
-        self.assertEqual(options, {'storageSize': '2Gi', 'waitSeconds': 600})
+        self.assertEqual(options, {'storageSize': '2Gi', 'waitSeconds': 1200})
         self.assertEqual(overlay.values(options, False), {'enabled': True, 'storageSize': '2Gi', 'storageClass': '',
-                                                          'accessMode': 'ReadWriteOnce', 'waitSeconds': 600})
+                                                          'accessMode': 'ReadWriteOnce', 'waitSeconds': 1200})
         # Shared storage: the work claim uses the shared ReadWriteMany class.
         self.assertEqual(overlay.values(options, True), {'enabled': True, 'storageSize': '2Gi', 'storageClass': 'ai-sdlc-shared',
-                                                         'accessMode': 'ReadWriteMany', 'waitSeconds': 600})
-        self.assertEqual(overlay.parse(args(dependency_overlay_size='16Gi', dependency_overlay_wait=1200), MANIFEST,
+                                                         'accessMode': 'ReadWriteMany', 'waitSeconds': 1200})
+        self.assertEqual(overlay.parse(args(dependency_overlay_size='16Gi', dependency_overlay_wait=1800), MANIFEST,
                                        {'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/'}),
-                         {'storageSize': '16Gi', 'waitSeconds': 1200})
+                         {'storageSize': '16Gi', 'waitSeconds': 1800})
 
     def test_refusals_before_any_effect(self):
         no_overlay = {'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml']}}}
@@ -52,7 +52,7 @@ class OptionTests(unittest.TestCase):
             'non-canonical': (args(dependency_overlay_size='1024Mi'), MANIFEST, NEXUS),
             'size 1Ti': (args(dependency_overlay_size='1024Gi'), MANIFEST, NEXUS),
             'short wait': (args(dependency_overlay_wait=59), MANIFEST, NEXUS),
-            'long wait': (args(dependency_overlay_wait=1201), MANIFEST, NEXUS),
+            'long wait': (args(dependency_overlay_wait=1801), MANIFEST, NEXUS),
         }
         for label, (a, manifest, manager) in cases.items():
             with self.assertRaises(ValueError, msg=label) as error:

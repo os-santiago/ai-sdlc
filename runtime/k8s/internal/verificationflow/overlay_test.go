@@ -169,7 +169,11 @@ func TestResolveDependencyOverlayWaitsBoundedAndFailsSafe(t *testing.T) {
 		"sealed later": {&fakeOverlayAPI{sealedAfter: 3}, time.Minute, ok, ok, claim, true},
 		"run failed":   {&fakeOverlayAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{pending, podtransport.OverlayRunFailed}}, time.Minute, ok, ok, "", true},
 		// A successful run whose claim does not read sealed gives none.
-		"run succeeded unsealed": {&fakeOverlayAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunSucceeded}}, time.Minute, ok, ok, "", true},
+		// A successful run whose claim never reads sealed gives none, at the
+		// end of the budget; a run that yielded to another run of the key
+		// (busy) succeeds too, and the claim that run seals later is used.
+		"run succeeded unsealed": {&fakeOverlayAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunSucceeded}}, 50 * time.Millisecond, ok, ok, "", true},
+		"busy then sealed":       {&fakeOverlayAPI{sealedAfter: 6, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunSucceeded}}, time.Minute, ok, ok, claim, true},
 		"run succeeded sealed":   {&fakeOverlayAPI{sealedAfter: 2, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunSucceeded}}, time.Minute, ok, ok, claim, true},
 		"timeout":                {&fakeOverlayAPI{sealedAfter: -1}, 50 * time.Millisecond, ok, ok, "", true},
 		"no budget":              {&fakeOverlayAPI{sealedAfter: -1}, 0, ok, ok, "", false},
@@ -186,6 +190,9 @@ func TestResolveDependencyOverlayWaitsBoundedAndFailsSafe(t *testing.T) {
 		}
 		if c.wantRequested && c.api.requestErr == nil && c.api.requests[0] != request {
 			t.Error(label, "request changed", c.api.requests[0])
+		}
+		if label == "busy then sealed" && c.api.polls != 1 {
+			t.Error(label, "the run was read again after it finished", c.api.polls)
 		}
 		if time.Since(started) > 10*time.Second {
 			t.Error(label, "unbounded")
@@ -224,7 +231,7 @@ func TestParseOverlayResolution(t *testing.T) {
 	}
 	for key, bad := range map[string]string{"AI_SDLC_DEPENDENCY_OVERLAY": "true", "AI_SDLC_DEPENDENCY_OVERLAY_SIZE": "1024Mi",
 		"AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE": "ReadWriteOncePod", "AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS": "Bad",
-		"AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS": "1201"} {
+		"AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS": "1801"} {
 		values := map[string]string{}
 		for k, v := range enabled {
 			values[k] = v

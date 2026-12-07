@@ -50,6 +50,12 @@ spec:
         - name: run-name
           value: $(context.pipelineRun.name)
     - name: resolve
+      # Only when prepare created or reused the work claim: busy (another
+      # run of the key resolves it) and sealed skip resolve and seal.
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
       runAfter: [prepare]
       taskRef:
         name: maven-dependency-overlay
@@ -64,6 +70,12 @@ spec:
         - name: maven-settings
           workspace: maven-settings
     - name: seal
+      # Only when prepare created or reused the work claim: busy (another
+      # run of the key resolves it) and sealed skip resolve and seal.
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
       runAfter: [resolve]
       taskRef:
         name: dependency-overlay-claim

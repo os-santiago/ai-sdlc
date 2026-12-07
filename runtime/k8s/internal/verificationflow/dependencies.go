@@ -102,8 +102,10 @@ type OverlayResolution struct {
 
 // Bounds of the overlay wait.
 const (
-	// MaxOverlayWait bounds OverlayResolution.Wait.
-	MaxOverlayWait = 20 * time.Minute
+	// MaxOverlayWait bounds OverlayResolution.Wait. The chart's default
+	// (1200 s) covers one resolution run (DependencyOverlayRunSeconds, 900
+	// s) and its wait for the CI namespace's one fetch pod.
+	MaxOverlayWait = 30 * time.Minute
 	// overlayReserve is kept for the runs after the wait, on top of their
 	// own deadlines.
 	overlayReserve = 2 * time.Minute
@@ -201,6 +203,7 @@ func resolveDependencyOverlay(ctx context.Context, api overlayAPI, request podtr
 	}
 	ticker := time.NewTicker(overlayPoll)
 	defer ticker.Stop()
+	finished := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -213,15 +216,17 @@ func resolveDependencyOverlay(ctx context.Context, api overlayAPI, request podtr
 		if api.CheckDependencyOverlay(ctx, request.Key) == nil {
 			return claim
 		}
+		if finished {
+			continue
+		}
 		switch api.DependencyOverlayRunState(ctx, name) {
 		case podtransport.OverlayRunFailed:
 			return ""
 		case podtransport.OverlayRunSucceeded:
-			// The seal task finished: one last read decides.
-			if api.CheckDependencyOverlay(ctx, request.Key) == nil {
-				return claim
-			}
-			return ""
+			// Sealed by this run, or (prepare found another unfinished run
+			// of the key, which holds the work claim) by that run later:
+			// keep reading the claim until the budget ends.
+			finished = true
 		}
 	}
 }
