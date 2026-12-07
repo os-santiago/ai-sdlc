@@ -218,19 +218,30 @@ def validate_project(project):
     return project
 
 
+REGRESSION_TEST_PATH = '{module}/src/test/java/VulnerabilityRegressionTest.java'
+
+
+def _path_deliverable(project, path):
+    if any(match_glob(g, path) for g in project['verification'].get('harnessGlobs') or []):
+        return False
+    publication = project['publication']
+    if any(match_glob(g, path) for g in list(ALWAYS_DENIED) + list(publication.get('deny') or [])):
+        return False
+    return any(match_glob(g, path) for g in publication.get('allow') or [])
+
+
 def manifest_deliverable(project, manifest):
     """Whether the factory can deliver a version-only change to the manifest under the project contract:
     it is not a test harness file (verification.harnessGlobs) and publication allows it, with deny
     patterns and the always-denied paths winning over allow (project.Publication.Allows). A file
-    matched only by dependencies.keyGlobs may carry a version-only change. Without a contract, None."""
+    matched only by dependencies.keyGlobs may carry a version-only change. Without a contract, None.
+    The armed issue also requires a regression test under the module's src/test/java, so a
+    representative test path must be deliverable too."""
     if project is None:
         return None
-    if any(match_glob(g, manifest) for g in project['verification'].get('harnessGlobs') or []):
-        return False
-    publication = project['publication']
-    if any(match_glob(g, manifest) for g in list(ALWAYS_DENIED) + list(publication.get('deny') or [])):
-        return False
-    return any(match_glob(g, manifest) for g in publication.get('allow') or [])
+    module = manifest.rsplit('/', 1)[0] if '/' in manifest else ''
+    test = REGRESSION_TEST_PATH.format(module=module).lstrip('/')
+    return _path_deliverable(project, manifest) and _path_deliverable(project, test)
 
 
 # ---------------------------------------------------------------- templates

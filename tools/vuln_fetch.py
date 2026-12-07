@@ -61,7 +61,7 @@ def read_token(path):
     """A credential from a file. Its value is validated and never echoed."""
     try:
         token = Path(path).read_text().strip()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: UnicodeDecodeError would echo a byte of the file
         raise FetchError('The credential file is not readable') from None
     if not TOKEN.fullmatch(token):
         raise FetchError('The credential file does not hold a GitHub token')
@@ -72,7 +72,7 @@ def read_bearer_token(path):
     """A bearer token for a report URL from a file. Its value is validated and never echoed."""
     try:
         token = Path(path).read_text().strip()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: UnicodeDecodeError would echo a byte of the file
         raise FetchError('The bearer token file is not readable') from None
     if not BEARER.fullmatch(token):
         raise FetchError('The bearer token file does not hold a bearer token')

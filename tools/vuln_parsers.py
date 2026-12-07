@@ -421,30 +421,48 @@ def _csaf_manifest(parent, products, index):
     coordinates = maven_purl((products.get(parent) or {}).get('purl'))
     if not coordinates:
         return None
-    artifact = coordinates[0].split(':', 1)[1]
-    paths = index.get('_pathset') or set(index['paths'])
-    matches = [m for m in index['modules'] if m.rsplit('/', 1)[-1] == artifact and f'{m}/pom.xml' in paths]
+    matches = index['_pomModules'].get(coordinates[0].split(':', 1)[1], [])
     return f'{matches[0]}/pom.xml' if len(matches) == 1 else None
+
+
+def _prepare_pom_index(index):
+    """Module directories that hold a pom.xml, by directory name: computed once per document."""
+    if not index:
+        return None
+    paths = index.get('_pathset') or set(index['paths'])
+    modules = {}
+    for module in index['modules']:
+        if f'{module}/pom.xml' in paths:
+            modules.setdefault(module.rsplit('/', 1)[-1], []).append(module)
+    return {'_pomModules': modules}
 
 
 MAX_CSAF_REFERENCES = 200_000
 
 
-def _csaf_vulnerability_index(vulnerability, status, products, relations, groups):
+def _csaf_vulnerability_index(vulnerability, status, products, relations, groups, budget):
     """Everything per product that one vulnerability states, built once: product-id sets are
-    expanded a single time per entry (bounded in total), so the per-product lookups that follow are
-    dictionary reads, never a scan of every score or remediation."""
-    budget = [MAX_CSAF_REFERENCES]
+    expanded a single time per entry, so the per-product lookups that follow are dictionary reads,
+    never a scan of every score or remediation. `budget` is one list shared by the whole document:
+    every product reference and every group member is charged before it is visited."""
 
-    def ids(entry, key):
-        found = {p for p in _csaf_list(entry.get(key), key) if _csaf_id(p)}
-        if key == 'product_ids':
-            for group in _csaf_list(entry.get('group_ids'), 'group_ids'):
-                if _csaf_id(group):
-                    found |= groups.get(group, set())
-        budget[0] -= len(found)
+    def charge(count):
+        budget[0] -= count
         if budget[0] < 0:
             raise ReportError('CSAF vulnerability references exceed the bound')
+
+    def ids(entry, key):
+        listed = _csaf_list(entry.get(key), key)
+        charge(len(listed))
+        found = {p for p in listed if _csaf_id(p)}
+        if key == 'product_ids':
+            listed_groups = _csaf_list(entry.get('group_ids'), 'group_ids')
+            charge(len(listed_groups))
+            names = {g for g in listed_groups if _csaf_id(g)}
+            for group in names:
+                members = groups.get(group, set())
+                charge(len(members))
+                found |= members
         return found
 
     scores, impacts, impacts_all, fixes = {}, {}, [], {}
@@ -561,10 +579,13 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
     if meta.get('csaf_version') != '2.0' or meta.get('category') not in CSAF_CATEGORIES:
         raise ReportError('Only CSAF 2.0 VEX and security advisory documents are supported')
     tracking = meta.get('tracking') if isinstance(meta.get('tracking'), dict) else {}
-    tracking_id = re.sub(r'[^A-Za-z0-9_.:-]', '-', str(tracking.get('id') or ''))[:48].strip('-.:') or 'csaf'
+    tracking_raw = str(tracking.get('id') or '')[:1000]
+    tracking_id = re.sub(r'[^A-Za-z0-9_.:-]', '-', tracking_raw)[:48].strip('-.:') or 'csaf'
     if not tracking_id[0].isalnum():
         tracking_id = 'csaf-' + tracking_id
     products, relations, groups = _csaf_product_tree(document.get('product_tree'))
+    index = _prepare_pom_index(index)
+    budget = [MAX_CSAF_REFERENCES]  # product references across the whole document
     out = []
     for position, vulnerability in enumerate(_csaf_list(document.get('vulnerabilities'), 'vulnerabilities')):
         if not isinstance(vulnerability, dict):
@@ -587,14 +608,15 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
         message = next((n.get('text') for n in notes if n.get('category') in ('description', 'summary')
                         and isinstance(n.get('text'), str)), '')
         title = vulnerability.get('title') if isinstance(vulnerability.get('title'), str) else (cve or '')
-        facts = _csaf_vulnerability_index(vulnerability, status, products, relations, groups)
+        facts = _csaf_vulnerability_index(vulnerability, status, products, relations, groups, budget)
         for product_id in sorted(affected):
             package = _csaf_package(product_id, products, relations)
             if package is None:
                 continue  # not a Maven package: other purl types are not mapped yet
             name, version, parent = package
-            raw_id = f'{tracking_id}:{cve or f"vulnerability-{position + 1}"}:{product_id}'
-            provider_id = re.sub(r'[^A-Za-z0-9_.:/#-]', '-', raw_id)
+            label = cve or f'vulnerability-{position + 1}'
+            raw_id = f'{tracking_raw}:{label}:{product_id}'  # the full original identity
+            provider_id = re.sub(r'[^A-Za-z0-9_.:/#-]', '-', f'{tracking_id}:{label}:{product_id}')
             if provider_id != raw_id or len(provider_id) > 128:
                 # Keep distinct product ids distinct after normalization (a+b and a?b) and bounded.
                 provider_id = provider_id[:110] + ':' + hashlib.sha256(raw_id.encode()).hexdigest()[:16]

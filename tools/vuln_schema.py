@@ -103,11 +103,17 @@ _MAVEN_QUALIFIERS = {'alpha': 0, 'a': 0, 'beta': 1, 'b': 1, 'milestone': 2, 'm':
 
 
 def _maven_items(version):
+    """Maven items, normalized per hyphen-separated part as ComparableVersion does: trailing zeros
+    and release qualifiers of each part are dropped, so 1.0.0-sp1 equals 1.0-sp1 and 1.10 1.10.0."""
     items = []
-    for token in re.findall(r'[0-9]+|[a-z]+', version.lower()):
-        items.append((2, int(token), '') if token.isdigit() else (1, _MAVEN_QUALIFIERS.get(token, 7), token))
-    while items and items[-1] in ((2, 0, ''), (1, 5, items[-1][2])):
-        items.pop()  # trailing zeros and release qualifiers do not change the version
+    for part in version.lower().split('-'):
+        sub = [(2, int(t), '') if t.isdigit() else (1, _MAVEN_QUALIFIERS.get(t, 7), t)
+               for t in re.findall(r'[0-9]+|[a-z]+', part)]
+        while sub and (sub[-1] == (2, 0, '') or sub[-1][:2] == (1, 5)):
+            sub.pop()
+        items.extend(sub)
+    while items and (items[-1] == (2, 0, '') or items[-1][:2] == (1, 5)):
+        items.pop()
     return items
 
 

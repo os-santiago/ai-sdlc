@@ -200,6 +200,52 @@ class ParserTests(unittest.TestCase):
         vulnerability['product_status']['fixed'].append('quarkus-super-heroes-rest-villains:commons-text-1.10.0')
         self.assertEqual(observations(document)[0]['package']['fixedVersion'], '1.10.0')
 
+    def test_reference_budget_is_per_document_and_charges_repeated_groups(self):
+        repeated = sample()
+        repeated['product_tree']['product_groups'] = [{'group_id': 'all', 'product_ids': [f'x{i}' for i in range(1000)]}]
+        repeated['vulnerabilities'][0]['remediations'] = [
+            {'category': 'vendor_fix', 'details': 'x', 'group_ids': ['all'] * 5000}]
+        import time
+        started = time.monotonic()
+        observations(repeated)  # repeated group ids are charged as listed and expanded once
+        self.assertLess(time.monotonic() - started, 5)
+        repeated['vulnerabilities'][0]['remediations'] *= 50
+        with self.assertRaisesRegex(parsers.ReportError, 'references exceed'):
+            observations(repeated)
+        spread = sample()
+        spread['product_tree']['product_groups'] = [{'group_id': 'all', 'product_ids': [f'x{i}' for i in range(20_000)]}]
+        template = spread['vulnerabilities'][0]
+        template['remediations'] = [{'category': 'vendor_fix', 'details': 'x', 'group_ids': ['all']}] * 5
+        spread['vulnerabilities'] = [copy.deepcopy(template) for _ in range(3)]
+        with self.assertRaisesRegex(parsers.ReportError, 'references exceed'):
+            observations(spread)  # each vulnerability alone fits; together they exceed the bound
+
+    def test_long_tracking_ids_keep_distinct_identities(self):
+        first, second = sample(), sample()
+        first['document']['tracking']['id'] = 'L' * 60 + '-A'
+        second['document']['tracking']['id'] = 'L' * 60 + '-B'
+        ids = {observations(d)[0]['providerId'] for d in (first, second)}
+        self.assertEqual(len(ids), 2)
+
+    def test_index_is_prepared_once_per_document(self):
+        import time
+        tree = {'tree': [{'type': 'blob', 'path': f'm{i}/src/F{j}.java'} for i in range(200) for j in range(200)]
+                + [{'type': 'blob', 'path': 'rest-villains/pom.xml'}]}
+        big = fetch.build_index(REPO, SHA, tree)
+        document = sample()
+        relation = document['product_tree']['relationships'][0]
+        ids = []
+        for i in range(3000):
+            extra = copy.deepcopy(relation)
+            extra['full_product_name']['product_id'] = f'rv:{i}'
+            document['product_tree']['relationships'].append(extra)
+            ids.append(f'rv:{i}')
+        document['vulnerabilities'][0]['product_status']['known_affected'] = ids
+        started = time.monotonic()
+        obs = parsers.parse_csaf_vex(document, index=big)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual({o['package']['manifest'] for o in obs}, {'rest-villains/pom.xml'})
+
     def test_purl_type_is_case_insensitive(self):
         document = sample()
         product = document['product_tree']['branches'][1]['branches'][0]['branches'][0]['product']
@@ -407,7 +453,8 @@ class ParserTests(unittest.TestCase):
             with self.subTest(low=low, high=high):
                 self.assertEqual(cmp(low, high), -1)
                 self.assertEqual(cmp(high, low), 1)
-        for a, b in (('1.10', '1.10.0'), ('1.0.0.Final', '1.0.0'), ('1.0-ga', '1.0')):
+        self.assertEqual(cmp('1.0-sp2', '1.0.0-sp1'), 1, 'zeros before a hyphenated qualifier are dropped')
+        for a, b in (('1.10', '1.10.0'), ('1.0.0.Final', '1.0.0'), ('1.0-ga', '1.0'), ('1.0.0-sp1', '1.0-sp1')):
             self.assertEqual(cmp(a, b), 0, (a, b))
         document = sample()
         document['product_tree']['full_product_names'] = [
@@ -568,6 +615,15 @@ class PolicyTests(unittest.TestCase):
         for path in ('.github/dependabot.yml', 'rest-villains/CODEOWNERS', '.gitattributes', 'a/.gitmodules'):
             self.assertIs(issues.manifest_deliverable(contract, path), False, path)
         self.assertIs(issues.manifest_deliverable(contract, 'rest-villains/pom.xml'), True)
+
+    def test_regression_test_path_must_be_publishable(self):
+        contract = copy.deepcopy(OPEN_CONTRACT)
+        contract['publication']['allow'] = ['rest-villains/pom.xml']
+        self.assertFalse(plan(policy=ENABLED, project=contract)['issues'][0]['armed'], 'the test could not be published')
+        contract['publication']['allow'].append('rest-villains/src/test/java/**')
+        self.assertTrue(plan(policy=ENABLED, project=contract)['issues'][0]['armed'])
+        contract['verification']['harnessGlobs'] = ['rest-villains/src/test/**']
+        self.assertFalse(plan(policy=ENABLED, project=contract)['issues'][0]['armed'], 'test sources are harness')
 
     def test_prerelease_fixed_versions_are_never_armed(self):
         policy = issues.load_policy(ENABLED)
@@ -743,6 +799,16 @@ class FetchTests(unittest.TestCase):
         with self.assertRaises(fetch.FetchError) as caught:
             fetch.fetch_lightwell(REPO, url=self.URL, opener=Opener(broken))
         self.assertNotIn(TOKEN, str(caught.exception))
+
+    def test_undecodable_token_files_are_controlled_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'token'
+            path.write_bytes(b'\xff\xfe secret')
+            for reader in (fetch.read_bearer_token, fetch.read_token):
+                with self.assertRaises(fetch.FetchError) as caught:
+                    reader(path)
+                self.assertNotIn('secret', str(caught.exception))
+                self.assertNotIn('0xff', str(caught.exception))
 
     def test_token_file_validation_never_echoes(self):
         with tempfile.TemporaryDirectory() as tmp:
