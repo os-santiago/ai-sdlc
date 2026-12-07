@@ -63,7 +63,7 @@ class DependencyKeyTests(unittest.TestCase):
         manifest['verification']['dependencies'] = section
         verification, parsed = deps.dependencies(manifest)
         self.assertNotEqual(deps.dependency_key(verification, parsed, FILES), GO_VECTOR)
-        for bad in ('', 'relative', 7):
+        for bad in ('', 'relative', 7, '/deps', '/deps/overlay'):
             manifest['verification']['dependencies'] = dict(SECTION, overlayPath=bad)
             with self.assertRaises(ValueError, msg=bad):
                 deps.dependencies(manifest)

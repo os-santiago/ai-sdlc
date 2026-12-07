@@ -35,8 +35,8 @@ import (
 //
 // A file either side cannot read this way (not UTF-8, a DOCTYPE, entity or
 // other directive, a processing instruction other than the leading XML
-// declaration, a comment holding "--", more than one root, too deep or too
-// large) is not a version update.
+// declaration, a comment holding "--", an xml:space attribute, more than one
+// root, too deep or too large) is not a version update.
 
 // DependencyVersionChange is one dependency whose version a candidate's
 // pom.xml changes. To is "" when the candidate removes the version. The
@@ -62,6 +62,9 @@ const (
 	maxPOMDepth                 = 64
 	maxPOMNodes                 = 65536
 )
+
+// xmlNamespace is the namespace encoding/xml gives the reserved xml prefix.
+const xmlNamespace = "http://www.w3.org/XML/1998/namespace"
 
 var (
 	errNotVersionUpdate = errors.New("not a dependency version update")
@@ -272,6 +275,9 @@ type pomNode struct {
 	attrs    []xml.Attr
 	children []*pomNode
 	text     string
+	// raw accumulates a text node's fragments until its element ends, so
+	// many fragments are joined once (trimText).
+	raw []string
 }
 
 func (n *pomNode) isText() bool { return n.name.Local == "" }
@@ -380,9 +386,9 @@ func parsePOM(raw []byte) (*pomNode, error) {
 			// value, as Maven reads it.
 			parent := stack[len(stack)-1]
 			if k := len(parent.children); k > 0 && parent.children[k-1].isText() {
-				parent.children[k-1].text += string(t)
+				parent.children[k-1].raw = append(parent.children[k-1].raw, string(t))
 			} else {
-				parent.children = append(parent.children, &pomNode{text: string(t)})
+				parent.children = append(parent.children, &pomNode{raw: []string{string(t)}})
 			}
 		case xml.StartElement:
 			if (len(stack) == 0 && root != nil) || len(stack) >= maxPOMDepth {
@@ -395,8 +401,14 @@ func parsePOM(raw []byte) (*pomNode, error) {
 				}
 				return attrs[i].Name.Local < attrs[j].Name.Local
 			})
-			for i := 1; i < len(attrs); i++ {
-				if attrs[i].Name == attrs[i-1].Name {
+			for i, a := range attrs {
+				if i > 0 && a.Name == attrs[i-1].Name {
+					return nil, errNotVersionUpdate
+				}
+				// Maven keeps the text of an element with
+				// xml:space="preserve" untrimmed, which the comparison
+				// would hide: such a file is never a version update.
+				if a.Name.Local == "space" && (a.Name.Space == xmlNamespace || a.Name.Space == "xml") {
 					return nil, errNotVersionUpdate
 				}
 			}
@@ -428,7 +440,8 @@ func trimText(n *pomNode) {
 	kept := n.children[:0]
 	for _, c := range n.children {
 		if c.isText() {
-			if c.text = strings.TrimSpace(c.text); c.text == "" {
+			c.text, c.raw = strings.TrimSpace(strings.Join(c.raw, "")), nil
+			if c.text == "" {
 				continue
 			}
 		}

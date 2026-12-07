@@ -160,6 +160,7 @@ func TestOtherKeyFileChangesAreNotVersionUpdates(t *testing.T) {
 		"processing instruction":       replaceOnce(t, basePOM, "<modelVersion>", "<?m2e ignore?><modelVersion>"),
 		"other encoding":               replaceOnce(t, basePOM, `encoding="UTF-8"`, `encoding="ISO-8859-1"`),
 		"double hyphen in a comment":   replaceOnce(t, basePOM, "<!-- text processing -->", "<!-- a -- b -->"),
+		"xml:space":                    replaceOnce(t, basePOM, "<artifactId>maven-surefire-plugin</artifactId>", `<artifactId xml:space="preserve">maven-surefire-plugin</artifactId>`),
 		"namespace change":             replaceOnce(t, basePOM, `xmlns="http://maven.apache.org/POM/4.0.0"`, `xmlns="http://maven.apache.org/POM/4.1.0"`),
 		"second root":                  basePOM + "<project/>\n",
 		"truncated":                    basePOM[:len(basePOM)-12],
@@ -214,6 +215,12 @@ func TestVersionUpdatesAreBounded(t *testing.T) {
 	candidate.WriteString("</dependencies></project>")
 	if got, ok := DependencyVersionChanges("pom.xml", []byte(base.String()), []byte(candidate.String())); ok {
 		t.Fatal("accepted more than the bound", len(got))
+	}
+	// Many text fragments around comments are joined once, not copied per
+	// fragment, and still read as one value.
+	fragments := "<project><v>" + strings.Repeat("<!-- -->1", 30000) + "</v></project>"
+	if n, err := parsePOM([]byte(fragments)); err != nil || n.children[0].children[0].text != strings.Repeat("1", 30000) {
+		t.Fatal("fragments", err)
 	}
 	deep := strings.Repeat("<a>", maxPOMDepth+1) + strings.Repeat("</a>", maxPOMDepth+1)
 	if _, err := parsePOM([]byte(deep)); err == nil {

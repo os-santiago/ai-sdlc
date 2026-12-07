@@ -361,6 +361,13 @@ func TestOtherDependencyKeyFileChangesStayHarness(t *testing.T) {
 	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok})}); d.Reason != "harness-changed" {
 		t.Fatal("harness glob", d.Reason)
 	}
+	// A POM the test globs match is still not a changed test.
+	tested := dependencyDecision()
+	tested.TestGlobs = append(tested.TestGlobs, "**/pom.xml")
+	update := Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok}
+	if d := Decide(tested, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: []Change{{Path: "Fix.java"}, update}}); d.Reason != "no-test-change" || len(d.Summary.ChangedTestFiles) != 0 {
+		t.Fatal("a version update counted as a test", d.Reason, d.Summary.ChangedTestFiles)
+	}
 	// Without a dependencies section the exception does not exist.
 	plain := verification(true, 2)
 	plain.HarnessGlobs = []string{"**/pom.xml"}

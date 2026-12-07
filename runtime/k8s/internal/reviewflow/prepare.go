@@ -240,7 +240,8 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	if e != nil {
 		return prepared{}, e
 	}
-	note := excludedFilesNote(reviewBody, excluded)
+	note := dependencyVersionsNote(reviewBody, behavior)
+	note += excludedFilesNote(reviewBody+note, excluded)
 	changes := reviewview.New(source, delta)
 	note += changesNote(reviewBody+note, changes)
 	items, e := reviewItems(record)
@@ -376,14 +377,31 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
-	if len(s.DependencyVersionChanges) > 0 {
-		text += " The candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(s.DependencyVersionChanges) +
-			". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
-	}
 	if s.Weak {
 		text += " This is a weak result (no per-test report): it shows only that the changed tests fail on the base code. Judge whether they test the requested behaviour, rather than failing for another reason."
 	}
 	return text
+}
+
+// dependencyVersionsNote tells the reviewer which dependency versions the
+// candidate's pom.xml files change (issue #1036), or "" when there are none
+// or the note does not fit the body bound after body. Like the other notes it
+// is optional context: a review that fits without it is prepared without it,
+// and the reviewer can still read the changed POMs, which are in scope.
+func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) string {
+	if b.Version != verificationflow.BehaviorProofV2 {
+		return ""
+	}
+	var d repositorytests.Decision
+	if authority.DecodeStrict(b.Decision, &d) != nil || len(d.Summary.DependencyVersionChanges) == 0 {
+		return ""
+	}
+	note := "\n\nThe candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(d.Summary.DependencyVersionChanges) +
+		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	if len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
 }
 
 // maxDependencyVersionText bounds the rendered dependency version changes.

@@ -120,9 +120,14 @@ func TestBuildTreesClassifiesDependencyVersionUpdates(t *testing.T) {
 	if c := got["a/pom.xml"].DependencyVersions; len(c) != 1 || c[0].From != "1.9" || c[0].To != "1.10.0" || c[0].Path != "a/pom.xml" {
 		t.Fatal("changes", c)
 	}
-	// The cross tree keeps the base POMs: only test files are applied.
+	// The cross tree keeps the base POMs: only test files are applied, and
+	// a version update is not one even when testGlobs match it.
+	v.TestGlobs = append(v.TestGlobs, "**/pom.xml")
+	if trees, err = BuildTrees(base, d, v); err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range trees.Cross.Files {
-		if strings.HasSuffix(f.Path, "pom.xml") && !strings.Contains(string(f.Data), "1.9") {
+		if (f.Path == "a/pom.xml" || f.Path == "c/pom.xml") && !strings.Contains(string(f.Data), "1.9") {
 			t.Fatal("cross tree carries the candidate POM", f.Path)
 		}
 	}

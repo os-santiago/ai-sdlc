@@ -45,7 +45,9 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 			change.DependencyVersions, change.VersionOnly = project.DependencyVersionChanges(c.Path, base.Data, c.After.Data)
 		}
 		changes = append(changes, change)
-		if c.After != nil && v.MatchesTest(c.Path) {
+		// A version update is not a test file (Decide), so the cross tree
+		// keeps the base POM even when testGlobs match it.
+		if c.After != nil && v.MatchesTest(c.Path) && !change.VersionOnly {
 			f := *c.After
 			f.Data = append([]byte{}, f.Data...)
 			files[c.Path] = f

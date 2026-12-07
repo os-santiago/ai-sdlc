@@ -389,8 +389,13 @@ def dependencies(manifest):
         raise ValueError('verification.dependencies.keyGlobs must list one to 32 globs')
     if not isinstance(section['cachePath'], str) or not section['cachePath'].startswith('/'):
         raise ValueError('verification.dependencies.cachePath must be absolute')
-    if 'overlayPath' in section and (not isinstance(section['overlayPath'], str) or not section['overlayPath'].startswith('/')):
-        raise ValueError('verification.dependencies.overlayPath must be absolute')
+    if 'overlayPath' in section:
+        overlay, cache = section['overlayPath'], section['cachePath']
+        if not isinstance(overlay, str) or not overlay.startswith('/'):
+            raise ValueError('verification.dependencies.overlayPath must be absolute')
+        # project.Dependencies.validate: neither path is the other or under it.
+        if overlay == cache or overlay.startswith(cache + '/') or cache.startswith(overlay + '/'):
+            raise ValueError('verification.dependencies.overlayPath must not be cachePath or nested with it')
     refuse_reactor_selection(verification)
     return verification, section
 

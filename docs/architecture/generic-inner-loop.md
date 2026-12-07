@@ -211,7 +211,8 @@ ignored, and values are trimmed as Maven reads them. The accepted grammar is:
 A file either side cannot read this way is not a version update: not UTF-8, a
 `DOCTYPE` or any other directive (so no entity can be declared, and strict
 parsing refuses undeclared ones), a processing instruction other than the
-leading XML declaration, a comment holding `--`, more than one root, more than
+leading XML declaration, a comment holding `--`, an `xml:space` attribute
+(Maven keeps that text untrimmed), more than one root, more than
 64 levels, 65,536 tokens or 512 KiB. Pinning a version where the base had
 none, adding or removing a dependency, and any change to `.mvn/**`, the
 wrapper scripts or an npm key file stay `harness-changed`.
@@ -219,9 +220,12 @@ wrapper scripts or an npm key file stay `harness-changed`.
 The decision summary lists every change as `dependencyVersionChanges`
 (`path`, `groupId`, `artifactId`, `managed`, `from`, and `to`, which is empty
 for a removal). The field is omitted otherwise, so other summaries and their
-digests are unchanged. The reviewer's verification note names each change
+digests are unchanged. The reviewer gets an optional note (at most about
+4 KiB, dropped when the review body would not fit) that names each change
 (`pom.xml org.apache.commons:commons-text 1.9 -> 1.10.0`) and asks whether it
-is the update the issue requests. The other rules still apply: the candidate
+is the update the issue requests. A version update never counts as a changed
+test, even when `testGlobs` match the POM, and the cross tree keeps the base
+POM. The other rules still apply: the candidate
 needs a changed test that fails on the base code, and its runs stay offline.
 A release that is missing from the base cache and from the candidate's
 [overlay](../operations/dependency-cache.md#dependency-version-updates) fails

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
@@ -44,9 +45,20 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 		{Path: "pom.xml", GroupID: "org.apache.commons", ArtifactID: "commons-lang3", Managed: true, From: "3.12.0", To: ""},
 	}
 	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}, DependencyVersionChanges: changes}})
-	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	proof := verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d}
+	text := dependencyVersionsNote("issue", proof)
 	if !strings.Contains(text, "rest-villains/pom.xml org.apache.commons:commons-text 1.9 -> 1.10.0; pom.xml org.apache.commons:commons-lang3 (dependencyManagement) 3.12.0 -> removed, managed version applies.") {
 		t.Fatal(text)
+	}
+	if strings.Contains(verificationSummary(proof), "pom.xml") {
+		t.Fatal("the dependency note is optional, never part of the summary")
+	}
+	// A body that fits without the note is never refused because of it.
+	if note := dependencyVersionsNote(strings.Repeat("x", executor.MaxBodyBytes-len(text)+1), proof); note != "" {
+		t.Fatal("note beyond the body bound")
+	}
+	if dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV1}) != "" {
+		t.Fatal("v1 proofs add nothing")
 	}
 	many := make([]project.DependencyVersionChange, project.MaxDependencyVersionChanges)
 	for i := range many {
@@ -57,7 +69,7 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 		t.Fatal("unbounded list", len(text))
 	}
 	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
-	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "pom.xml") {
+	if text := dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); text != "" {
 		t.Fatal(text)
 	}
 }

@@ -362,13 +362,17 @@ func Decide(v project.Verification, e Evidence) Decision {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
 		}
-		if v.MatchesHarness(change.Path) && !versionUpdate(v, change) {
+		update := versionUpdate(v, change)
+		if v.MatchesHarness(change.Path) && !update {
 			harness = true
 		}
-		if !harness && change.VersionOnly {
+		if !harness && update {
 			s.DependencyVersionChanges = append(s.DependencyVersionChanges, change.DependencyVersions...)
 		}
-		if v.MatchesTest(change.Path) {
+		// A version update is never a changed test, even when testGlobs
+		// match the POM: it does not test the requested behaviour, and
+		// BuildTrees keeps it out of the cross tree.
+		if v.MatchesTest(change.Path) && !update {
 			if change.Deleted {
 				deleted = true
 			} else {
