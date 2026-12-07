@@ -7,10 +7,13 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // The review gets the bound manifest's test exclusions and the changed files
@@ -61,6 +64,22 @@ func TestExcludedFilesNoteFitsTheBodyBound(t *testing.T) {
 		t.Fatal("note without excluded files")
 	}
 	if note := excludedFilesNote(strings.Repeat("x", executor.MaxBodyBytes-20), excluded); note != "" {
+		t.Fatal("note beyond the body bound")
+	}
+}
+
+// The candidate-changes note (issue #1026) is optional context like the
+// excluded-files note: it never pushes the review body past its bound.
+func TestChangesNoteFitsTheBodyBound(t *testing.T) {
+	file := workspacebundle.File{Path: "src/test/java/FooTest.java", Mode: 0644, Data: []byte("class FooTest {\n  @Test\n  void addsFoo() {\n  }\n}\n")}
+	changes := reviewview.New(workspacebundle.Bundle{Version: workspacebundle.Version}, candidate.Delta{Changes: []candidate.Change{{Path: file.Path, After: &file}}})
+	if note := changesNote("body", changes); !strings.Contains(note, `"addedTestMethods":["addsFoo"]`) {
+		t.Fatal(note)
+	}
+	if changesNote("body", reviewview.Changes{}) != "" {
+		t.Fatal("note without changes")
+	}
+	if note := changesNote(strings.Repeat("x", executor.MaxBodyBytes-20), changes); note != "" {
 		t.Fatal("note beyond the body bound")
 	}
 }

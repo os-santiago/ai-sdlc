@@ -441,7 +441,7 @@ The candidate is mounted read-only. No Git metadata is available. Use read_file,
 list_dir, search_text or code_query only. Do not run tests, commands, changes,
 commits or network actions. Deterministic validation is recorded separately.
 Check correctness, regressions, scope and security. Missing context or uncertainty
-requires request_changes. `+ReviewExecutedCoverageRule+`End with exactly one standalone line:
+requires request_changes. `+ReviewExecutedCoverageRule+ReviewAbsenceRule+`End with exactly one standalone line:
 VERDICT: approve
 or
 VERDICT: request_changes
@@ -490,6 +490,17 @@ verification executes it: a criterion covered only by tests that
 verification's test selection excludes is not covered (request changes),
 unless the issue explicitly assigns that criterion to such a test; then it
 counts as covered, and your answer says that this coverage is unverified.
+`
+
+// ReviewAbsenceRule is the review prompt's fixed rule that a read output's
+// visibility limit is not evidence that something is absent (issue #1026).
+const ReviewAbsenceRule = `A compressed read_file output of a large file shows only part of it; for a
+file the candidate changed it starts with the candidate's changed hunks.
+Before concluding that a test, method or behaviour is absent, search for its
+name with search_text, or read the changed region with read_file offset and
+limit: "not visible in compressed output" is not evidence of absence while
+reads remain. The task data lists, when it fits, each changed file's changed
+candidate lines and the test methods the candidate added or modified.
 `
 
 // testSelectionStatement is the trusted statement of the verification

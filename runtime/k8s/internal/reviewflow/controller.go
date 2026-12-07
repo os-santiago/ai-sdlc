@@ -240,7 +240,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	if effect("start", func() (string, string, error) { return podUID, "", session.Start(ctx) }) != nil {
 		return proof, ControllerError{Stage: stage}
 	}
-	dispatcher := modelbroker.ReviewDispatcher{DB: db, Provider: provider, Mailbox: session, Authority: auth, ConfigurationDigest: p.run.ConfigurationDigest}
+	dispatcher := modelbroker.ReviewDispatcher{DB: db, Provider: provider, Mailbox: session, Authority: auth, ConfigurationDigest: p.run.ConfigurationDigest, Changes: p.changes}
 	stage = "model"
 	e = drive(ctx, session, fence, func(request modelmailbox.Envelope) error {
 		outcome, e := dispatcher.DeliverReview(ctx, claim, p.binding.Profile, request)

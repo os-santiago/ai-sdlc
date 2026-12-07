@@ -119,3 +119,27 @@ func TestAssignmentTestExclusionsAreDerivedArguments(t *testing.T) {
 		}
 	}
 }
+
+// The review prompt carries, as trusted text before the data, the rule that
+// a compressed read is not evidence of absence: search for the name or read
+// the changed region first (issue #1026).
+func TestReviewPromptSearchesBeforeConcludingAbsence(t *testing.T) {
+	for _, phrase := range []string{
+		"for a file the candidate changed it starts with the candidate's changed hunks.",
+		"Before concluding that a test, method or behaviour is absent, search for its name with search_text, or read the changed region with read_file offset and limit:",
+		`"not visible in compressed output" is not evidence of absence while reads remain.`,
+		"the test methods the candidate added or modified.",
+	} {
+		if !strings.Contains(flatText(ReviewAbsenceRule), phrase) {
+			t.Fatalf("absence rule lacks %q", phrase)
+		}
+	}
+	review := BuildReviewPrompt(assignmentFixture(time.Now()), "reviewed-policy", 8)
+	at := strings.Index(review, ReviewAbsenceRule)
+	if strings.Count(review, ReviewAbsenceRule) != 1 || at > strings.Index(review, "<untrusted-review-data>") || at < strings.Index(review, ReviewExecutedCoverageRule) {
+		t.Fatal("review prompt lacks the absence rule as trusted text after the coverage rule")
+	}
+	if strings.Contains(BuildPrompt(assignmentFixture(time.Now()), "reviewed-policy"), ReviewAbsenceRule) {
+		t.Fatal("a generation prompt carries the review's absence rule")
+	}
+}
