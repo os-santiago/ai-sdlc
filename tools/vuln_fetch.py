@@ -11,8 +11,17 @@ GitHub reads use a read-only credential supplied as a file (a mounted Secret
 in Tekton) or, for a local dry run only, the GitHub CLI's active login. The
 credential is sent only to api.github.com, never logged, and never written to
 an artifact. Redirects are refused, so it cannot follow a response elsewhere.
+
+The Lightwell provider is SIMULATED: AI-SDLC has no access to the Lightwell
+API or its export format. It reads a CSAF 2.0 VEX document, the standard
+format Red Hat publishes advisories and VEX in, from a report file or one
+operator-configured HTTPS URL, with an optional bearer token from a file that
+is sent only to that URL. Replace it with the real API client when access
+exists (docs/architecture/vulnerability-intake.md).
 """
 import datetime
+import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
@@ -20,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import vuln_parsers as parsers
 import vuln_schema as schema
 
 ENVELOPE = 'ai-sdlc.vulnerability-report/v1'
@@ -30,6 +40,10 @@ MAX_PAGES = 30
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_INDEX_PATHS = 50_000
 TOKEN = re.compile(r'[A-Za-z0-9_]{20,512}')
+# A bearer token for a report URL: opaque, JWT or base64 characters only.
+BEARER = re.compile(r'[A-Za-z0-9._~+/=-]{16,4096}')
+REPORT_URL = re.compile(r'https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?/[A-Za-z0-9._~/%+=&?:,-]{0,1000}')
+REPORT_SECONDS = 60
 MODULE_MARKERS = ('pom.xml', 'package.json', 'build.gradle', 'build.gradle.kts', 'go.mod', 'pyproject.toml',
                   'setup.py', 'Cargo.toml', 'Gemfile')
 
@@ -47,10 +61,21 @@ def read_token(path):
     """A credential from a file. Its value is validated and never echoed."""
     try:
         token = Path(path).read_text().strip()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: UnicodeDecodeError would echo a byte of the file
         raise FetchError('The credential file is not readable') from None
     if not TOKEN.fullmatch(token):
         raise FetchError('The credential file does not hold a GitHub token')
+    return token
+
+
+def read_bearer_token(path):
+    """A bearer token for a report URL from a file. Its value is validated and never echoed."""
+    try:
+        token = Path(path).read_text().strip()
+    except (OSError, ValueError):  # ValueError: UnicodeDecodeError would echo a byte of the file
+        raise FetchError('The bearer token file is not readable') from None
+    if not BEARER.fullmatch(token):
+        raise FetchError('The bearer token file does not hold a bearer token')
     return token
 
 
@@ -220,12 +245,7 @@ def fetch_dependabot_alerts(client, repository):
     return envelope('dependabot', repository, 'dependabot-alerts', 'dependabot-alerts', alerts)
 
 
-def fetch_file(path, repository, name=None):
-    """A report produced by a scanner task or uploaded by an operator.
-
-    JSON content is kept as JSON (SARIF and other known formats are parsed
-    deterministically later); anything else is kept as bounded text."""
-    validate_repository(repository)
+def _read_report(path):
     source = Path(path)
     try:
         size = source.stat().st_size
@@ -234,12 +254,92 @@ def fetch_file(path, repository, name=None):
         raw = source.read_bytes()[:MAX_REPORT_BYTES + 1]
     except OSError:
         raise FetchError('Report file is not readable') from None
+    if len(raw) > MAX_REPORT_BYTES:
+        raise FetchError('Report file exceeds the size bound')
+    return raw
+
+
+def fetch_file(path, repository, name=None):
+    """A report produced by a scanner task or uploaded by an operator.
+
+    JSON content is kept as JSON (SARIF and other known formats are parsed
+    deterministically later); anything else is kept as bounded text."""
+    validate_repository(repository)
+    raw = _read_report(path)
     text = raw.decode('utf-8', errors='replace')
-    label = re.sub(r'[^A-Za-z0-9_.-]', '-', name or source.name)[:96] or 'report'
+    original = name or Path(path).name
+    label = re.sub(r'[^A-Za-z0-9_.-]', '-', original)[:96] or 'report'
+    if label != original:
+        # Two names that normalize alike (a+1.json, a 1.json) keep distinct report namespaces.
+        label = label[:79] + '-' + hashlib.sha256(original.encode()).hexdigest()[:16]
     try:
         return envelope('file', repository, label, 'json', json.loads(text))
+    except RecursionError:
+        raise FetchError('Report file nests JSON too deeply') from None
     except ValueError:
         return envelope('file', repository, label, 'text', text)
+
+
+def download_report(url, token=None, opener=None, what='Report'):
+    """One bounded GET of an operator-configured HTTPS URL. Redirects are refused, so the token is
+    only ever sent to that URL. Errors name the host and status only: never the body, the query
+    or the token."""
+    parts = urllib.parse.urlsplit(url if isinstance(url, str) else '')
+    if not REPORT_URL.fullmatch(url or '') or parts.username or parts.password or not parts.hostname:
+        raise FetchError(f'{what} URL must be an https:// URL without credentials or fragment')
+    if token is not None and not BEARER.fullmatch(token):
+        raise FetchError('Invalid bearer token format')
+    host = parts.hostname
+    headers = {'Accept': 'application/json', 'User-Agent': 'ai-sdlc-vulnerability-intake'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    request = urllib.request.Request(url, headers=headers, method='GET')
+    opener = opener or urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(request, timeout=REPORT_SECONDS) as response:
+            status = response.status
+            length = (response.headers.get('Content-Length') if response.headers else None) or ''
+            if status != 200:
+                raise FetchError(f'{what} from {host} returned HTTP {status}')
+            if length.isdigit() and int(length) > MAX_REPORT_BYTES:
+                raise FetchError(f'{what} from {host} exceeds the size bound')
+            raw = response.read(MAX_REPORT_BYTES + 1)
+    except FetchError:
+        raise
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise FetchError(f'{what} from {host} failed with HTTP {error.code}') from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise FetchError(f'{what} from {host} could not be read') from None
+    if len(raw) > MAX_REPORT_BYTES:
+        raise FetchError(f'{what} from {host} exceeds the size bound')
+    return raw
+
+
+def fetch_lightwell(repository, report=None, url=None, token_file=None, opener=None, name='lightwell-csaf-vex'):
+    """A SIMULATED Lightwell export: one CSAF 2.0 VEX or security advisory document read from a
+    report file or an HTTPS URL. The real Lightwell API and format are not known; this reads the
+    standard CSAF format only and claims nothing about Lightwell's own interface."""
+    validate_repository(repository)
+    if (report is None) == (url is None):
+        raise FetchError('The Lightwell provider needs exactly one of a report file or a URL')
+    if report is not None:
+        if token_file:
+            raise FetchError('A bearer token is only used with a Lightwell URL')
+        raw = _read_report(report)
+    else:
+        token = read_bearer_token(token_file) if token_file else None
+        raw = download_report(url, token, opener, what='Lightwell report')
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except RecursionError:
+        raise FetchError('The Lightwell report nests JSON too deeply') from None
+    except ValueError:
+        raise FetchError('The Lightwell report is not JSON') from None
+    if parsers.detect_format(data) != 'csaf-vex':
+        raise FetchError('The Lightwell report is not a CSAF 2.0 VEX or security advisory document')
+    return envelope('lightwell', repository, re.sub(r'[^A-Za-z0-9_.-]', '-', name)[:96] or 'lightwell-csaf-vex',
+                    'csaf-vex', data)
 
 
 def repository_index(client, repository, revision=None):
