@@ -1,0 +1,30 @@
+{
+  "comment": "Artifacts parameter grammar of the dependency overlay pipeline, shared by project.ValidOverlayArtifactsParam (Go) and the maven-dependency-overlay task and admission policy (tools/test_tekton_ci_pipeline.py).",
+  "accepted": [
+    "org.apache.commons:commons-text:1.10.0:jar",
+    "io.quarkus.platform:quarkus-bom:3.15.2:pom",
+    "a:b:1:jar",
+    "com.example_x:art-1.x:2.0.0-beta+build.7:jar",
+    "org.apache.commons:commons-text:1.10.0:jar\norg.apache.commons:commons-lang3:3.17.0:jar"
+  ],
+  "refused": [
+    "",
+    "org.apache.commons:commons-text:1.10.0",
+    "org.apache.commons:commons-text:1.10.0:war",
+    "org.apache.commons:commons-text:1.10.0-SNAPSHOT:jar",
+    "org.apache.commons:commons-text:1.0-20240101.123456-7:jar",
+    "org.apache.commons:commons-text:LATEST:jar",
+    "org.apache.commons:commons-text:[1.0,2.0):jar",
+    "org.apache.commons:commons-text:${v}:jar",
+    "${project.groupId}:commons-text:1.10.0:jar",
+    ".hidden:commons-text:1.10.0:jar",
+    "-Dx=y:commons-text:1.10.0:jar",
+    "org.apache.commons:commons-text:1.10.0:jar\n",
+    "\norg.apache.commons:commons-text:1.10.0:jar",
+    "org.apache.commons:commons-text:1.10.0:jar\norg.apache.commons:commons-text:1.10.0:jar",
+    "org.apache.commons:commons-text:1.10.0:jar org.apache.commons:commons-lang3:3.17.0:jar",
+    "org/apache:commons-text:1.10.0:jar",
+    "org.apache.commons:commons-text:1.10.0:jar:sources",
+    "org.apache.commons:commons-text:v1.10.0:jar"
+  ]
+}

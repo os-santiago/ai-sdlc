@@ -146,7 +146,7 @@ class SharedStorageTests(unittest.TestCase):
 
     # The committed (default-mode) policy. Shared storage must never edit
     # it; a deliberate policy change updates this digest in the same commit.
-    DEFAULT_POLICY_SHA256 = '9b40bd60bd6525333a8fd75c0d92f3c30505c4c92032784857d23bbb062c3647'
+    DEFAULT_POLICY_SHA256 = 'a9a7a41425f13cd959170abe3407287f000e84d71ac7a9cf8406da2f010fe76a'
 
     def test_the_default_policy_admits_only_the_ci_worker(self):
         import hashlib

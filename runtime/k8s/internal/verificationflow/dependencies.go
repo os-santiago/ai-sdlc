@@ -2,9 +2,14 @@ package verificationflow
 
 import (
 	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -81,4 +86,167 @@ func dependencyOverlay(ctx context.Context, client *podtransport.Client, v proje
 		return ""
 	}
 	return project.DependencyOverlayClaimName(key)
+}
+
+// OverlayResolution configures the trusted resolution of candidate overlays
+// (AI_SDLC_DEPENDENCY_OVERLAY, docs/operations/dependency-cache.md#candidate-overlays).
+// Nil keeps the read-only behaviour above: the verifier only mounts an
+// overlay that already exists.
+type OverlayResolution struct {
+	// Size, StorageClass and AccessMode are the work claim settings the
+	// chart pins in the admission policy.
+	Size, StorageClass, AccessMode string
+	// Wait bounds how long a verification waits for the sealed overlay.
+	Wait time.Duration
+}
+
+// Bounds of the overlay wait.
+const (
+	// MaxOverlayWait bounds OverlayResolution.Wait.
+	MaxOverlayWait = 20 * time.Minute
+	// overlayReserve is kept for the runs after the wait, on top of their
+	// own deadlines.
+	overlayReserve = 2 * time.Minute
+)
+
+// overlayPoll is the wait's polling interval (a variable for tests).
+var overlayPoll = 5 * time.Second
+
+// overlayAPI is what the resolution needs of the Kubernetes API.
+type overlayAPI interface {
+	CheckDependencyOverlay(ctx context.Context, key string) error
+	RequestDependencyOverlay(ctx context.Context, r podtransport.DependencyOverlayRequest) (string, error)
+	DependencyOverlayRunState(ctx context.Context, name string) podtransport.DependencyOverlayRunState
+}
+
+// overlayRequest returns the overlay a candidate needs resolved, or ok false
+// when none is: no overlayPath, no key-file change, or no change to a new
+// release of a literal coordinate (project.DependencyOverlayArtifacts). The
+// coordinates come only from the dependency version changes the trees
+// computed between the base POMs and the candidate's (each one a change that
+// is nothing but a version update), never from the candidate's code.
+func overlayRequest(r *OverlayResolution, v project.Verification, trees repositorytests.Trees) (podtransport.DependencyOverlayRequest, bool) {
+	if r == nil || v.Dependencies == nil || v.Dependencies.OverlayPath == "" {
+		return podtransport.DependencyOverlayRequest{}, false
+	}
+	var changes []project.DependencyVersionChange
+	for _, c := range trees.Changes {
+		if c.VersionOnly {
+			changes = append(changes, c.DependencyVersions...)
+		}
+	}
+	artifacts, ok := project.DependencyOverlayArtifacts(changes)
+	if !ok || len(artifacts) == 0 {
+		return podtransport.DependencyOverlayRequest{}, false
+	}
+	baseKey, ok := treeDependencyKey(v, trees.Baseline)
+	if !ok {
+		return podtransport.DependencyOverlayRequest{}, false
+	}
+	candidateKey, ok := treeDependencyKey(v, trees.Candidate)
+	if !ok {
+		return podtransport.DependencyOverlayRequest{}, false
+	}
+	key, ok := project.DependencyOverlayKey(baseKey, candidateKey)
+	if !ok {
+		return podtransport.DependencyOverlayRequest{}, false
+	}
+	request := podtransport.DependencyOverlayRequest{Key: key, Artifacts: project.OverlayArtifactsParam(artifacts),
+		Size: r.Size, StorageClass: r.StorageClass, AccessMode: r.AccessMode}
+	return request, request.Valid()
+}
+
+// overlayBudget is how long the verification may wait for an overlay: the
+// configured wait, but never so long that the runs that follow (their
+// deadline plus a reserve) would outlive the command.
+func overlayBudget(r *OverlayResolution, v project.Verification, expires time.Time, now time.Time) time.Duration {
+	if r == nil {
+		return 0
+	}
+	runs := time.Duration(0)
+	for _, run := range repositorytests.RunNames() {
+		runs = max(runs, time.Duration(repositorytests.DeadlineSeconds(run, v))*time.Second)
+	}
+	return min(r.Wait, MaxOverlayWait, expires.Sub(now)-runs-overlayReserve)
+}
+
+// resolveDependencyOverlay requests the trusted resolution of a candidate's
+// overlay and waits, at most budget, until its claim is sealed. It returns
+// the claim, or "" when the run fails, the wait ends, the request is refused
+// or an effect is no longer authorized: the candidate then runs without an
+// overlay, so a release missing from the base cache fails offline (the safe
+// side). fence is checked before the request; renew keeps the verification
+// claim while waiting and stops the wait when it fails.
+//
+// The run is not a verification effect: it writes nothing the verification
+// owns, its overlay serves every later verification of the same base and
+// candidate key files, and the sealer's collection removes old runs and
+// overlays.
+func resolveDependencyOverlay(ctx context.Context, api overlayAPI, request podtransport.DependencyOverlayRequest, budget time.Duration, fence, renew func() error) string {
+	if budget < overlayPoll || !request.Valid() {
+		return ""
+	}
+	claim := project.DependencyOverlayClaimName(request.Key)
+	if api.CheckDependencyOverlay(ctx, request.Key) == nil {
+		return claim
+	}
+	if fence() != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	name, err := api.RequestDependencyOverlay(ctx, request)
+	if err != nil {
+		return ""
+	}
+	ticker := time.NewTicker(overlayPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-ticker.C:
+		}
+		if renew() != nil {
+			return ""
+		}
+		if api.CheckDependencyOverlay(ctx, request.Key) == nil {
+			return claim
+		}
+		switch api.DependencyOverlayRunState(ctx, name) {
+		case podtransport.OverlayRunFailed:
+			return ""
+		case podtransport.OverlayRunSucceeded:
+			// The seal task finished: one last read decides.
+			if api.CheckDependencyOverlay(ctx, request.Key) == nil {
+				return claim
+			}
+			return ""
+		}
+	}
+}
+
+// ErrOverlayConfiguration refuses an invalid overlay resolution setting.
+var ErrOverlayConfiguration = errors.New("invalid dependency overlay resolution configuration")
+
+// ParseOverlayResolution reads the overlay resolution settings the chart
+// renders: AI_SDLC_DEPENDENCY_OVERLAY is "resolve" (enabled) or unset or
+// "false" (nil, the read-only check), with AI_SDLC_DEPENDENCY_OVERLAY_SIZE,
+// _STORAGE_CLASS (empty: the default class), _ACCESS_MODE and _WAIT_SECONDS.
+func ParseOverlayResolution(getenv func(string) string) (*OverlayResolution, error) {
+	switch getenv("AI_SDLC_DEPENDENCY_OVERLAY") {
+	case "", "false":
+		return nil, nil
+	case "resolve":
+	default:
+		return nil, ErrOverlayConfiguration
+	}
+	seconds, err := strconv.Atoi(getenv("AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS"))
+	r := &OverlayResolution{Size: getenv("AI_SDLC_DEPENDENCY_OVERLAY_SIZE"), StorageClass: getenv("AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS"),
+		AccessMode: getenv("AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE"), Wait: time.Duration(seconds) * time.Second}
+	probe := podtransport.DependencyOverlayRequest{Key: strings.Repeat("0", 64), Artifacts: "a:b:1:jar", Size: r.Size, StorageClass: r.StorageClass, AccessMode: r.AccessMode}
+	if err != nil || seconds < 60 || r.Wait > MaxOverlayWait || !probe.Valid() {
+		return nil, ErrOverlayConfiguration
+	}
+	return r, nil
 }

@@ -36,6 +36,10 @@ type Runtime struct {
 	// FailureSummary), from which the repair handoff queues
 	// (docs/operations/verification-repair.md).
 	VerificationRepair bool
+	// DependencyOverlay enables the trusted resolution of candidate
+	// dependency overlays (AI_SDLC_DEPENDENCY_OVERLAY); nil keeps the
+	// read-only overlay check.
+	DependencyOverlay *OverlayResolution
 }
 
 // SandboxUnavailable reports that a poll stopped only because the sandbox
@@ -137,7 +141,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair); err != nil {
+	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay); err != nil {
 		return "stopped", err
 	}
 	return "behavior-verified", nil

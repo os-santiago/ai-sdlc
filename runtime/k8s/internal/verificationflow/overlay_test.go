@@ -1,0 +1,247 @@
+package verificationflow
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	delta "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
+)
+
+const overlayBasePOM = `<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.example</groupId>
+  <artifactId>villains</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-text</artifactId>
+      <version>1.9</version>
+    </dependency>
+  </dependencies>
+</project>
+`
+
+func overlayResolution() *OverlayResolution {
+	return &OverlayResolution{Size: "2Gi", AccessMode: "ReadWriteOnce", Wait: 10 * time.Minute}
+}
+
+// overlayTrees builds the trees of a candidate that changes the base POM to
+// candidatePOM, the way the controller does.
+func overlayTrees(t *testing.T, v project.Verification, candidatePOM string) repositorytests.Trees {
+	t.Helper()
+	source := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("c", 40),
+		Files: []workspacebundle.File{{Path: "pom.xml", Mode: 0o644, Data: []byte(overlayBasePOM)}}}
+	candidate := source
+	candidate.Files = []workspacebundle.File{{Path: "pom.xml", Mode: 0o644, Data: []byte(candidatePOM)}}
+	d, err := delta.Build(source, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := repositorytests.BuildTrees(source, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trees
+}
+
+func overlayVerification() project.Verification {
+	v := dependencyVerification()
+	v.Dependencies.OverlayPath = "/deps-overlay"
+	return v
+}
+
+func TestOverlayRequestIsBuiltFromTheVersionChangesOnly(t *testing.T) {
+	v := overlayVerification()
+	trees := overlayTrees(t, v, strings.Replace(overlayBasePOM, "<version>1.9</version>", "<version>1.10.0</version>", 1))
+	request, ok := overlayRequest(overlayResolution(), v, trees)
+	if !ok {
+		t.Fatal("no request")
+	}
+	baseKey, _ := treeDependencyKey(v, trees.Baseline)
+	candidateKey, _ := treeDependencyKey(v, trees.Candidate)
+	key, _ := project.DependencyOverlayKey(baseKey, candidateKey)
+	if request != (podtransport.DependencyOverlayRequest{Key: key, Artifacts: "org.apache.commons:commons-text:1.10.0:jar", Size: "2Gi", AccessMode: "ReadWriteOnce"}) {
+		t.Fatal(request)
+	}
+	// No request: resolution off, no overlayPath, a removed version only,
+	// or a change that is not a version update (a harness change, refused
+	// by the decision anyway).
+	removed := strings.Replace(overlayBasePOM, "\n      <version>1.9</version>", "", 1)
+	plugin := strings.Replace(overlayBasePOM, "<version>1.0.0</version>", "<version>1.0.1</version>", 1)
+	for label, c := range map[string]struct {
+		r   *OverlayResolution
+		v   project.Verification
+		pom string
+	}{
+		"off":            {nil, v, strings.Replace(overlayBasePOM, "1.9", "1.10.0", 1)},
+		"no overlayPath": {overlayResolution(), dependencyVerification(), strings.Replace(overlayBasePOM, "1.9", "1.10.0", 1)},
+		"removed":        {overlayResolution(), v, removed},
+		"not a version":  {overlayResolution(), v, plugin},
+	} {
+		if _, ok := overlayRequest(c.r, c.v, overlayTrees(t, c.v, c.pom)); ok {
+			t.Error("requested", label)
+		}
+	}
+}
+
+func TestOverlayBudgetLeavesTheRunsTheirDeadline(t *testing.T) {
+	v := overlayVerification()
+	now := time.Now()
+	runs := time.Duration(0)
+	for _, run := range repositorytests.RunNames() {
+		runs = max(runs, time.Duration(repositorytests.DeadlineSeconds(run, v))*time.Second)
+	}
+	r := overlayResolution()
+	if got := overlayBudget(r, v, now.Add(time.Hour), now); got != r.Wait {
+		t.Fatal("configured wait", got)
+	}
+	expires := now.Add(runs + overlayReserve + 90*time.Second)
+	if got := overlayBudget(r, v, expires, now); got != 90*time.Second {
+		t.Fatal("expiry", got)
+	}
+	if got := overlayBudget(r, v, now.Add(runs), now); got > 0 {
+		t.Fatal("no room", got)
+	}
+	if overlayBudget(nil, v, now.Add(time.Hour), now) != 0 {
+		t.Fatal("off")
+	}
+}
+
+type fakeOverlayAPI struct {
+	sealedAfter int // checks before the claim reads sealed; -1 never
+	checks      int
+	requests    []podtransport.DependencyOverlayRequest
+	requestErr  error
+	states      []podtransport.DependencyOverlayRunState
+	polls       int
+}
+
+func (f *fakeOverlayAPI) CheckDependencyOverlay(context.Context, string) error {
+	f.checks++
+	if f.sealedAfter >= 0 && f.checks > f.sealedAfter {
+		return nil
+	}
+	return podtransport.ErrTransport
+}
+
+func (f *fakeOverlayAPI) RequestDependencyOverlay(_ context.Context, r podtransport.DependencyOverlayRequest) (string, error) {
+	f.requests = append(f.requests, r)
+	return "deps-overlay-" + r.Key[:32] + "-000000", f.requestErr
+}
+
+func (f *fakeOverlayAPI) DependencyOverlayRunState(context.Context, string) podtransport.DependencyOverlayRunState {
+	f.polls++
+	if len(f.states) == 0 {
+		return podtransport.OverlayRunPending
+	}
+	state := f.states[0]
+	if len(f.states) > 1 {
+		f.states = f.states[1:]
+	}
+	return state
+}
+
+func TestResolveDependencyOverlayWaitsBoundedAndFailsSafe(t *testing.T) {
+	defer func(poll time.Duration) { overlayPoll = poll }(overlayPoll)
+	overlayPoll = time.Millisecond
+	request := podtransport.DependencyOverlayRequest{Key: strings.Repeat("ab", 32), Artifacts: "a:b:2:jar", Size: "2Gi", AccessMode: "ReadWriteOnce"}
+	claim := "deps-overlay-" + request.Key
+	ok := func() error { return nil }
+	stopped := func() error { return errors.New("stopped") }
+	pending := podtransport.OverlayRunPending
+	for label, c := range map[string]struct {
+		api           *fakeOverlayAPI
+		budget        time.Duration
+		fence, renew  func() error
+		want          string
+		wantRequested bool
+	}{
+		// Already sealed by an earlier verification: no new run.
+		"sealed":       {&fakeOverlayAPI{sealedAfter: 0}, time.Minute, ok, ok, claim, false},
+		"sealed later": {&fakeOverlayAPI{sealedAfter: 3}, time.Minute, ok, ok, claim, true},
+		"run failed":   {&fakeOverlayAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{pending, podtransport.OverlayRunFailed}}, time.Minute, ok, ok, "", true},
+		// A successful run whose claim does not read sealed gives none.
+		"run succeeded unsealed": {&fakeOverlayAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunSucceeded}}, time.Minute, ok, ok, "", true},
+		"run succeeded sealed":   {&fakeOverlayAPI{sealedAfter: 2, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunSucceeded}}, time.Minute, ok, ok, claim, true},
+		"timeout":                {&fakeOverlayAPI{sealedAfter: -1}, 50 * time.Millisecond, ok, ok, "", true},
+		"no budget":              {&fakeOverlayAPI{sealedAfter: -1}, 0, ok, ok, "", false},
+		"refused":                {&fakeOverlayAPI{sealedAfter: -1, requestErr: podtransport.ErrPermission}, time.Minute, ok, ok, "", true},
+		// No request without current authority, and the wait ends when the
+		// claim cannot be renewed.
+		"fence":   {&fakeOverlayAPI{sealedAfter: -1}, time.Minute, stopped, ok, "", false},
+		"renewal": {&fakeOverlayAPI{sealedAfter: 5}, time.Minute, ok, stopped, "", true},
+	} {
+		started := time.Now()
+		got := resolveDependencyOverlay(context.Background(), c.api, request, c.budget, c.fence, c.renew)
+		if got != c.want || (len(c.api.requests) == 1) != c.wantRequested || len(c.api.requests) > 1 {
+			t.Errorf("%s: claim %q, requests %d", label, got, len(c.api.requests))
+		}
+		if c.wantRequested && c.api.requestErr == nil && c.api.requests[0] != request {
+			t.Error(label, "request changed", c.api.requests[0])
+		}
+		if time.Since(started) > 10*time.Second {
+			t.Error(label, "unbounded")
+		}
+	}
+	// An invalid request is never sent.
+	api := &fakeOverlayAPI{sealedAfter: -1}
+	bad := request
+	bad.Artifacts = "a:b:2-SNAPSHOT:jar"
+	if resolveDependencyOverlay(context.Background(), api, bad, time.Minute, ok, ok) != "" || api.checks+len(api.requests) != 0 {
+		t.Fatal("invalid request used")
+	}
+	// The caller's context bounds the wait too.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	api = &fakeOverlayAPI{sealedAfter: -1}
+	if resolveDependencyOverlay(ctx, api, request, time.Minute, ok, ok) != "" {
+		t.Fatal("cancelled wait returned an overlay")
+	}
+}
+
+func TestParseOverlayResolution(t *testing.T) {
+	env := func(values map[string]string) func(string) string {
+		return func(k string) string { return values[k] }
+	}
+	enabled := map[string]string{"AI_SDLC_DEPENDENCY_OVERLAY": "resolve", "AI_SDLC_DEPENDENCY_OVERLAY_SIZE": "2Gi",
+		"AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE": "ReadWriteOnce", "AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS": "600"}
+	r, err := ParseOverlayResolution(env(enabled))
+	if err != nil || *r != (OverlayResolution{Size: "2Gi", AccessMode: "ReadWriteOnce", Wait: 10 * time.Minute}) {
+		t.Fatal(r, err)
+	}
+	for _, off := range []string{"", "false"} {
+		if r, err := ParseOverlayResolution(env(map[string]string{"AI_SDLC_DEPENDENCY_OVERLAY": off})); r != nil || err != nil {
+			t.Fatal("off", off, r, err)
+		}
+	}
+	for key, bad := range map[string]string{"AI_SDLC_DEPENDENCY_OVERLAY": "true", "AI_SDLC_DEPENDENCY_OVERLAY_SIZE": "1Ti",
+		"AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE": "ReadWriteOncePod", "AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS": "Bad",
+		"AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS": "1201"} {
+		values := map[string]string{}
+		for k, v := range enabled {
+			values[k] = v
+		}
+		values[key] = bad
+		if r, err := ParseOverlayResolution(env(values)); r != nil || err == nil {
+			t.Error("accepted", key, bad)
+		}
+	}
+	for _, seconds := range []string{"", "59", "x"} {
+		values := map[string]string{}
+		for k, v := range enabled {
+			values[k] = v
+		}
+		values["AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS"] = seconds
+		if _, err := ParseOverlayResolution(env(values)); err == nil {
+			t.Error("accepted wait", seconds)
+		}
+	}
+}
