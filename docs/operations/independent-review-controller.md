@@ -116,7 +116,7 @@ by the compressed output with its head shortened so the result is never
 larger than before (`reviewview.Changes.Rewrite`). The hunk section takes at
 most 4000 bytes or half the result; hunks beyond it are named by candidate
 line range. Each hunk line is redacted (`secretscan.Redact`), has every
-other line break character (`\r`, `\v`, `\f`, U+0085, U+2028, U+2029)
+other line break character (`\r`, `\v`, `\f`, FS, GS, RS, U+0085, U+2028, U+2029)
 replaced by a space, and is cut to 240 bytes. Repository text cannot pass
 for controller text, whatever characters it uses, because the view is built
 on an allowlist of line shapes: the copied compressed output has every line
@@ -124,7 +124,7 @@ terminator normalized to `\n` and every line prefixed with `| `, and every
 hunk line starts with its kind and candidate line number (`+   650| `). The
 only lines without such a prefix are the view's own: the header, the
 `@@ candidate lines a-b @@` hunk headers, the end marker, the shortened-head
-note and the more-hunks note. The header quotes the path and says this. The
+note and the more-hunks note. The header quotes the path with ASCII-only escapes (so no control or separator character in a path reaches the view raw) and says this. The
 prefixes count against the size bound: the head is shortened further so the
 view stays no larger than the compressed result. A marker is honoured only
 when the result is also shorter than the candidate file. A request without such a result is sent byte for byte. A rewritten
