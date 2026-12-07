@@ -61,6 +61,39 @@ DEFAULT_POLICY = {
 LOCK_UPDATE = {'npm': {'pipeline': 'ai-sdlc-npm-lock-update', 'lockfiles': ('package-lock.json', 'npm-shrinkwrap.json')}}
 # Ecosystems whose upgrade is an edit of the manifest itself (no lockfile), so generation can make it.
 MANIFEST_UPGRADE = {'maven': 'pom.xml'}
+# Regression tests for well-known advisories: (advisory, package) -> a test-verifiable statement of a
+# behaviour that the vulnerable version has and the fixed version does not. Fixed text, never provider text.
+REGRESSION_TESTS = {
+    ('CVE-2022-42889', 'org.apache.commons:commons-text'):
+        'asserts that `org.apache.commons.text.StringSubstitutor.createInterpolator().replace("${script:javascript:1+1}")` '
+        'returns `${script:javascript:1+1}` unchanged without throwing (with the vulnerable version the `script` '
+        'lookup is enabled by default, so the call evaluates or fails instead of staying literal)',
+}
+
+
+def maven_handoff(manifest, module):
+    """How a Maven upgrade is applied: prefer the platform BOM's managed version over a pin."""
+    return [
+        f'This is a Maven dependency upgrade in {_code(manifest)}. If the module pins an explicit version below the '
+        'fixed version and an imported platform BOM (for example the Quarkus BOM) already manages the fixed version '
+        'or later, remove the explicit version so the BOM-managed version applies; otherwise set the explicit '
+        'version (in `<dependencies>`, or in `<dependencyManagement>` when the package is only transitive) to the '
+        f'fixed version or later. Add a regression test in {_code(module + "/src/test/")} that fails with the '
+        'vulnerable version and passes with the fixed one. No other behavior change.',
+    ]
+
+
+def regression_criterion(finding, module):
+    name, installed, fixed = (finding['component']['name'], finding['component']['versions'][0],
+                              finding['component']['fixedVersion'])
+    for cve in finding['identifiers']['cve']:
+        statement = REGRESSION_TESTS.get((cve, name))
+        if statement:
+            return (f'A regression test in {_code(module + "/src/test/")} {statement}; it fails with {_code(name)} '
+                    f'{installed} and passes with {fixed} or later.')
+    return (f'A regression test in {_code(module + "/src/test/")} asserts that the {_code(name)} version on the '
+            f'module\'s test classpath (from its JAR manifest or Maven metadata) is {fixed} or later; it fails with '
+            f'{installed} and passes with {fixed} or later.')
 SOURCE = re.compile(r'(github-code-scanning|dependabot|sarif|file|lightwell)/[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,63}')
 
 
@@ -334,6 +367,9 @@ def render_dependencies(manifest, ecosystem, findings, policy, part=None):
             f'{", ".join(_code(p) for p in packages)}.',
         ]
         marker = [f'<!-- ai-sdlc-lock-update: {json.dumps({"pipeline": lock["pipeline"], "directory": directory, "mode": "update", "packages": packages}, separators=(",", ":"))} -->']
+    elif ecosystem in MANIFEST_UPGRADE and manifest.rsplit('/', 1)[-1] == MANIFEST_UPGRADE[ecosystem]:
+        handoff = maven_handoff(manifest, directory)
+        marker = []
     else:
         handoff = [f'No deterministic update task exists yet for {ecosystem} manifests such as {_code(manifest)}; '
                    'a maintainer chooses how to apply the update.']
@@ -383,7 +419,9 @@ def render_dependency_upgrade(finding, policy):
         f'Upgrade the {component["ecosystem"]} dependency {_code(name)} from {installed} to {fixed} or later in '
         f'{_code(manifest)}. Version {installed} has a published security advisory '
         f'({", ".join(advisories) or "no identifier"}, severity {finding["severity"]}). The fix is a dependency '
-        "version change in the module's manifest, not a code change.",
+        "version change in the module's manifest plus a regression test, not a functional code change.",
+        '',
+        *maven_handoff(manifest, module),
         '',
         '## Context',
         '',
@@ -400,13 +438,16 @@ def render_dependency_upgrade(finding, policy):
         '',
         '## Acceptance criteria',
         '',
-        f'- {_code(manifest)} declares {_code(name)} with version {fixed} or later: in its `<dependencies>` entry '
-        f'when the package is declared there, otherwise in a `<dependencyManagement>` entry, directly or through a '
-        f'version property, so the {_code(module)} module no longer resolves version {installed}.',
-        f"- The {_code(module)} module's Maven build, including its existing tests, succeeds with the upgraded "
-        'version.',
-        f'- The change is limited to {_code(manifest)}, plus source files under {_code(module + "/")} only where the '
-        'new version requires them to compile; no other dependency version is changed.',
+        f'- The {_code(module)} module resolves {_code(name)} to {fixed} or later through {_code(manifest)}: when '
+        f'the pom pins an explicit version below {fixed} and an imported platform BOM (for example the Quarkus BOM) '
+        f'manages {fixed} or later, the explicit version is removed; otherwise the explicit version (in '
+        f'`<dependencies>`, or in `<dependencyManagement>` when the package is only transitive) is {fixed} or later.',
+        f'- {regression_criterion(finding, module)}',
+        f"- The {_code(module)} module's Maven build, including its existing tests and the new regression test, "
+        'succeeds with the upgraded version.',
+        f'- The change is limited to {_code(manifest)}, the regression test under {_code(module + "/src/test/")}, and '
+        f'source files under {_code(module + "/")} only where the new version requires them to compile; no other '
+        'dependency version changes and there is no other behavior change.',
         '',
         '## References',
         '',

@@ -320,16 +320,40 @@ class PolicyTests(unittest.TestCase):
             self.assertIn(fact, body)
         section = body.split('## Acceptance criteria', 1)[1].split('\n## ', 1)[0]
         bullets = [line for line in section.splitlines() if line.startswith('- ')]
-        self.assertEqual(len(bullets), 3)
-        self.assertIn('version 1.10.0 or later', bullets[0])
-        self.assertIn('existing tests, succeeds', bullets[1])
-        self.assertIn('no other dependency version is changed', bullets[2])
+        self.assertEqual(len(bullets), 4)
+        self.assertIn('resolves `org.apache.commons:commons-text` to 1.10.0 or later', bullets[0])
+        self.assertIn('platform BOM (for example the Quarkus BOM)', bullets[0])
+        self.assertIn('the explicit version is removed', bullets[0], 'a BOM-managed safe version is preferred')
+        self.assertIn('StringSubstitutor.createInterpolator().replace("${script:javascript:1+1}")', bullets[1])
+        self.assertIn('fails with `org.apache.commons:commons-text` 1.9 and passes with 1.10.0 or later', bullets[1])
+        self.assertIn('rest-villains/src/test/', bullets[1])
+        self.assertIn('new regression test, succeeds', bullets[2])
+        self.assertIn('no other behavior change', bullets[3])
+        self.assertIn('remove the explicit version so the BOM-managed version applies', body, 'Maven handoff')
         self.assertNotRegex(section, r'(?i)\b(TBD|TODO|should work|as appropriate)\b')
         for bullet in bullets:
             self.assertIsNone(DELIVERY_OBLIGATION.search(bullet), bullet)
             self.assertIsNone(BASELINE_COMPARISON.search(bullet), bullet)
         self.assertEqual(len(issues.MARKER.findall(body)), 1)
         self.assertNotIn('ai-sdlc-lock-update', body)
+
+    def test_unknown_advisories_get_a_version_regression_test(self):
+        document = sample()
+        document['vulnerabilities'][0]['cve'] = 'CVE-2099-0001'
+        [issue] = plan(document, ENABLED)['issues']
+        section = issue['body'].split('## Acceptance criteria', 1)[1].split('\n## ', 1)[0]
+        self.assertNotIn('StringSubstitutor', section)
+        self.assertIn("version on the module's test classpath", section)
+        self.assertIn('it fails with 1.9 and passes with 1.10.0 or later', section)
+
+    def test_unarmed_maven_issues_carry_the_maven_handoff(self):
+        [issue] = plan()['issues']
+        self.assertFalse(issue['armed'])
+        self.assertIn('Maven dependency upgrade in `rest-villains/pom.xml`', issue['body'])
+        self.assertIn('BOM-managed version applies', issue['body'])
+        self.assertNotIn('No deterministic update task', issue['body'])
+        self.assertNotIn('package.json', issue['body'])
+        self.assertIsNone(issue['lockUpdate'])
 
     def test_armed_upgrade_carries_no_provider_prose(self):
         document = sample()
