@@ -39,6 +39,12 @@ DELIVERY_OBLIGATION = re.compile(
     r'|\bprovenance (verification|components?)\b'
     r'|\b(promot(e|ion)|deploy(ed|ment)?)\b[^.;]{0,60}\b(to|into|through)\b[^.;]{0,40}\b(environment|production|cluster|components?)\b'
     r'|\brecord the deployed\b)')
+# A project contract that lets the factory change and publish the module manifests (the example
+# rest-villains contract does not: it protects every pom.xml).
+OPEN_CONTRACT = {'version': 'ai-sdlc.project/v1',
+                 'verification': {'harnessGlobs': ['.mvn/**', 'mvnw'], 'testGlobs': ['*/src/test/**']},
+                 'publication': {'allow': ['rest-villains/pom.xml', 'rest-heroes/pom.xml', '*/src/**']}}
+EXAMPLE_CONTRACT = ROOT / 'examples' / 'quarkus-super-heroes-rest-villains.project.json'
 BASELINE_COMPARISON = re.compile(r'(?i)(byte-for-byte|every other (line|file)|all other (lines|files)|otherwise unchanged)')
 
 
@@ -58,8 +64,8 @@ def findings(document=None, with_index=True):
     return triage.deterministic(REPO, SHA, observations(document, with_index), index() if with_index else None)
 
 
-def plan(document=None, policy=None, existing=(), with_index=True):
-    return issues.plan(findings(document, with_index), list(existing), issues.load_policy(policy))
+def plan(document=None, policy=None, existing=(), with_index=True, project=OPEN_CONTRACT):
+    return issues.plan(findings(document, with_index), list(existing), issues.load_policy(policy), project)
 
 
 def add_module(document, module, version='1.0'):
@@ -284,6 +290,22 @@ class ParserTests(unittest.TestCase):
             parsers.parse_envelope(fetch.envelope('file', REPO, 'a.json', 'json', sample()), index()),
             parsers.parse_envelope(fetch.envelope('file', REPO, 'b.json', 'json', revised), index())])
         self.assertEqual(len(merged), 2, 'two uploaded revisions of one advisory are both kept')
+        long_doc = sample()
+        relation = long_doc['product_tree']['relationships'][0]
+        long_doc['product_tree']['relationships'].append(copy.deepcopy(relation))
+        ids = ['q' * 200 + '-one', 'q' * 200 + '-two']
+        long_doc['product_tree']['relationships'][0]['full_product_name']['product_id'] = ids[0]
+        long_doc['product_tree']['relationships'][1]['full_product_name']['product_id'] = ids[1]
+        long_doc['vulnerabilities'][0]['product_status']['known_affected'] = ids
+        uploaded = parsers.parse_envelope(fetch.envelope('file', REPO, 'upload.json', 'json', long_doc), index())
+        self.assertEqual(len({o['providerId'] for o in uploaded}), 2, 'truncation keeps a digest of the full id')
+        self.assertTrue(all(len(o['providerId']) <= 128 for o in uploaded))
+        with tempfile.TemporaryDirectory() as tmp:
+            names = set()
+            for name in ('report+1.json', 'report 1.json'):
+                (Path(tmp) / name).write_text(json.dumps(sample()))
+                names.add(fetch.fetch_file(Path(tmp) / name, REPO)['name'])
+            self.assertEqual(len(names), 2, 'report names that normalize alike stay distinct')
 
     def test_malformed_values_raise_report_errors_not_type_errors(self):
         for mutate in (lambda v: v['remediations'][0].update(product_ids=[['x']]),
@@ -454,23 +476,26 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(sorted(i['title'].rsplit(' ', 1)[-1] for i in armed), ['rest-heroes', 'rest-villains'])
 
     def test_project_contract_guards_arming(self):
-        project = json.loads((ROOT / 'examples' / 'quarkus-super-heroes-rest-villains.project.json').read_text())
-        guarded = issues.plan(findings(), [], issues.load_policy(ENABLED), project)
+        project = json.loads(EXAMPLE_CONTRACT.read_text())
+        guarded = plan(policy=ENABLED, project=project)
         [issue] = guarded['issues']
-        self.assertFalse(issue['armed'], 'the contract protects pom.xml as a harness file')
-        self.assertTrue(any('not armed' in w for w in guarded['warnings']))
-        open_contract = copy.deepcopy(project)
-        open_contract['verification']['harnessGlobs'] = ['.mvn/**', 'mvnw']
-        open_contract['publication']['allow'].append('rest-villains/pom.xml')
-        allowed = issues.plan(findings(), [], issues.load_policy(ENABLED), open_contract)
-        self.assertTrue(allowed['issues'][0]['armed'])
-        self.assertFalse(any('contract' in w for w in allowed['warnings']))
-        unchecked = issues.plan(findings(), [], issues.load_policy(ENABLED))
-        self.assertTrue(any('without checking the project contract' in w for w in unchecked['warnings']))
+        self.assertFalse(issue['armed'], 'the example contract protects pom.xml as a harness file')
+        self.assertTrue(any('protects the manifest' in w for w in guarded['warnings']))
+        harness_only = copy.deepcopy(project)
+        harness_only['verification']['harnessGlobs'] = ['.mvn/**', 'mvnw']
+        harness_only['publication']['allow'].append('rest-villains/pom.xml')
+        self.assertFalse(plan(policy=ENABLED, project=harness_only)['issues'][0]['armed'],
+                         'dependency-cache key files are harness files too')
+        harness_only['verification']['dependencies']['keyGlobs'] = ['.mvn/**']
+        self.assertTrue(plan(policy=ENABLED, project=harness_only)['issues'][0]['armed'])
+        unchecked = plan(policy=ENABLED, project=None)
+        self.assertFalse(unchecked['issues'][0]['armed'], 'no contract: fail closed')
+        self.assertTrue(any('no project contract' in w for w in unchecked['warnings']))
+        self.assertTrue(plan(policy=ENABLED)['issues'][0]['armed'])
         with self.assertRaises(issues.PolicyError):
-            issues.plan(findings(), [], issues.load_policy(ENABLED), {'version': 'x'})
-        self.assertTrue(issues.manifest_deliverable({'verification': {'harnessGlobs': ['**/pom.xml']},
-                                                     'publication': {'allow': ['**']}}, 'pom.xml') is False)
+            plan(policy=ENABLED, project={'version': 'x'})
+        self.assertIs(issues.manifest_deliverable({'verification': {'harnessGlobs': ['**/pom.xml']},
+                                                   'publication': {'allow': ['**']}}, 'pom.xml'), False)
 
     def test_maven_downgrades_are_never_armed(self):
         policy = issues.load_policy(ENABLED)
@@ -491,7 +516,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_demo_policy_arms_the_sample(self):
         policy = json.loads((SAMPLE.parent / 'lightwell-demo-policy.json').read_text())
-        [issue] = plan(policy=policy)['issues']
+        [issue] = plan(policy=policy)['issues']  # with a contract that allows the manifest
         self.assertTrue(issue['armed'])
         self.assertIsNone(issues.load_policy(policy)['intakeLogin'], 'the operator passes --intake-login')
 
@@ -675,11 +700,16 @@ class CommandLineTests(unittest.TestCase):
         path.write_text(json.dumps(dict(ENABLED, **extra)))
         return str(path)
 
+    def contract_file(self, tmp):
+        path = Path(tmp) / 'project.json'
+        path.write_text(json.dumps(OPEN_CONTRACT))
+        return str(path)
+
     def test_dry_run_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             code, out, err, opener = self.run_cli([
                 'run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE), '--dry-run',
-                '--policy', self.policy_file(tmp), '--output-dir', tmp])
+                '--policy', self.policy_file(tmp), '--project-manifest', self.contract_file(tmp), '--output-dir', tmp])
             self.assertEqual(code, 0, err)
             plan_document = json.loads((Path(tmp) / 'plan.json').read_text())
             report = json.loads((Path(tmp) / 'reports' / 'lightwell-csaf-vex.json').read_text())
@@ -699,7 +729,8 @@ class CommandLineTests(unittest.TestCase):
             token.write_text('c' * 40)
             code, out, err, opener = self.run_cli([
                 'run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE), '--create',
-                '--issues-token-file', str(token), '--policy', self.policy_file(tmp, intakeLogin='intake-bot')], created)
+                '--issues-token-file', str(token), '--policy', self.policy_file(tmp, intakeLogin='intake-bot'),
+                '--project-manifest', self.contract_file(tmp)], created)
         self.assertEqual(code, 0, err)
         [issue] = created
         self.assertEqual(issue['labels'], ['security', 'vulnerability-intake', 'ai-sdlc:shadow'])
@@ -731,8 +762,7 @@ class CommandLineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, out, err, _ = self.run_cli([
                 'run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE), '--dry-run', '--offline',
-                '--policy', self.policy_file(tmp), '--project-manifest',
-                str(ROOT / 'examples' / 'quarkus-super-heroes-rest-villains.project.json')])
+                '--policy', self.policy_file(tmp), '--project-manifest', str(EXAMPLE_CONTRACT)])
         self.assertEqual(code, 0, err)
         self.assertIn('dependency upgrade not armed', err)
         self.assertEqual(json.loads(out[out.rindex('\n{'):])['armed'], 0)
@@ -766,8 +796,10 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(cli.main(['triage', '--repository', REPO, '--observations', str(tmp / 'obs.json'),
                                            '--index', str(tmp / 'index.json'), '--output', str(tmp / 'f.json')]), 0)
                 (tmp / 'policy.json').write_text(json.dumps(ENABLED))
+                (tmp / 'project.json').write_text(json.dumps(OPEN_CONTRACT))
                 self.assertEqual(cli.main(['issues', '--findings', str(tmp / 'f.json'), '--offline', '--policy',
-                                           str(tmp / 'policy.json'), '--output', str(tmp / 'plan.json')]), 0)
+                                           str(tmp / 'policy.json'), '--project-manifest', str(tmp / 'project.json'),
+                                           '--output', str(tmp / 'plan.json')]), 0)
             [obs] = json.loads((tmp / 'obs.json').read_text())['observations']
             self.assertEqual(obs['package']['manifest'], 'rest-villains/pom.xml')
             self.assertTrue(json.loads((tmp / 'plan.json').read_text())['issues'][0]['armed'])

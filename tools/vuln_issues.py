@@ -205,7 +205,9 @@ def validate_project(project):
     if (not isinstance(project, dict) or project.get('version') != PROJECT_SCHEMA
             or not isinstance(project.get('verification'), dict) or not isinstance(project.get('publication'), dict)):
         raise PolicyError(f'Project contract must be an {PROJECT_SCHEMA} document')
-    for globs in (project['verification'].get('harnessGlobs') or [], project['publication'].get('allow') or []):
+    dependencies = project['verification'].get('dependencies')
+    keys = (dependencies.get('keyGlobs') or []) if isinstance(dependencies, dict) else []
+    for globs in (project['verification'].get('harnessGlobs') or [], project['publication'].get('allow') or [], keys):
         if not isinstance(globs, list) or not all(isinstance(g, str) and 0 < len(g) <= 256 for g in globs):
             raise PolicyError('Project contract globs are malformed')
     return project
@@ -213,10 +215,13 @@ def validate_project(project):
 
 def manifest_deliverable(project, manifest):
     """Whether the factory can deliver a change to the manifest under the project contract: it is not a
-    protected harness file and publication allows it. Without a contract, None (not checked)."""
+    protected harness file (harnessGlobs, or a dependency-cache key file, which verification also
+    refuses as a harness change) and publication allows it. Without a contract, None (not checked)."""
     if project is None:
         return None
-    harness = project['verification'].get('harnessGlobs') or []
+    dependencies = project['verification'].get('dependencies')
+    keys = (dependencies.get('keyGlobs') or []) if isinstance(dependencies, dict) else []
+    harness = list(project['verification'].get('harnessGlobs') or []) + list(keys)
     allowed = project['publication'].get('allow') or []
     return (not any(_glob(g).fullmatch(manifest) for g in harness)
             and any(_glob(g).fullmatch(manifest) for g in allowed))
@@ -564,21 +569,21 @@ def plan(document, existing_issues, policy, project=None):
             skipped.append({'finding': finding['id'], 'reason': f'severity {finding["severity"]} below policy minimum'})
         elif finding['category'] == 'code':
             code.append(finding)
-        elif dependency_triggers(finding, policy) and manifest_deliverable(project, finding['component']['manifest']) is False:
-            warnings.append(f'{finding["component"]["manifest"]}: dependency upgrade not armed, the project contract '
-                            'protects the manifest (harnessGlobs) or does not publish it (publication.allow)')
+        elif dependency_triggers(finding, policy) and not manifest_deliverable(project, finding['component']['manifest']):
+            # Fail closed: arm only when the contract was checked and allows changing the manifest.
+            warnings.append(f'{finding["component"]["manifest"]}: dependency upgrade not armed, ' + (
+                'no project contract was given (--project-manifest)' if project is None else
+                'the project contract protects the manifest (harnessGlobs or dependencies.keyGlobs) or does not '
+                'publish it (publication.allow)'))
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'], True), []).append(finding)
-        elif dependency_triggers(finding, policy) and manifest_deliverable(project, finding['component']['manifest']) is not False:
+        elif dependency_triggers(finding, policy):
             upgrades.append(finding)
         else:
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'] or 'unknown-manifest', c['fixedVersion'] is not None),
                             []).append(finding)
     issues = [render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
-    if upgrades and project is None:
-        warnings.append('dependency upgrades armed without checking the project contract: pass --project-manifest '
-                        'to confirm the factory may change and publish the manifest')
     for (ecosystem, manifest, fixable), members in sorted(deps.items()):
         members.sort(key=lambda f: (-schema.SEVERITY_RANK[f['severity']], f['component']['name']))
         if not fixable:

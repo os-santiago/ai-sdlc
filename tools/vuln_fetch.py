@@ -20,6 +20,7 @@ is sent only to that URL. Replace it with the real API client when access
 exists (docs/architecture/vulnerability-intake.md).
 """
 import datetime
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -266,7 +267,11 @@ def fetch_file(path, repository, name=None):
     validate_repository(repository)
     raw = _read_report(path)
     text = raw.decode('utf-8', errors='replace')
-    label = re.sub(r'[^A-Za-z0-9_.-]', '-', name or Path(path).name)[:96] or 'report'
+    original = name or Path(path).name
+    label = re.sub(r'[^A-Za-z0-9_.-]', '-', original)[:96] or 'report'
+    if label != original:
+        # Two names that normalize alike (a+1.json, a 1.json) keep distinct report namespaces.
+        label = label[:79] + '-' + hashlib.sha256(original.encode()).hexdigest()[:16]
     try:
         return envelope('file', repository, label, 'json', json.loads(text))
     except ValueError:

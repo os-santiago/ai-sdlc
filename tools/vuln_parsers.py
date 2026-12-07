@@ -616,7 +616,11 @@ def _as_file(obs, name):
     if obs['provider'] == 'file':
         return obs
     obs = dict(obs, provider='file', url=None)
-    obs['providerId'] = re.sub(r'[^A-Za-z0-9_.:/#-]', '-', f'{name}#{obs["providerId"]}')[:128]
+    combined = re.sub(r'[^A-Za-z0-9_.:/#-]', '-', f'{name}#{obs["providerId"]}')
+    if len(combined) > 128:
+        # Keep a digest of the full identity so long ids that differ only at the end stay distinct.
+        combined = combined[:110] + ':' + hashlib.sha256(combined.encode()).hexdigest()[:16]
+    obs['providerId'] = combined
     obs['id'] = f'file:{obs["providerId"]}'
     return obs
 
