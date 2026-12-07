@@ -936,6 +936,105 @@ class ProjectManifestChartTests(unittest.TestCase):
                     ['--set', 'dependencyProxy.npm.allowedPackages={a|b}'], ['--set', 'dependencyProxy.storageSize=1Ti']):
             self.assertNotEqual(tests.render('--set', 'dependencyProxy.enabled=true', *bad).returncode, 0, bad)
 
+    def test_repository_manager_is_isolated_bounded_and_renders_only_when_enabled(self):
+        tests = ChartTests()
+        def docs(*args):
+            rendered = tests.render(*args)
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            return {d['kind'] + '/' + d['metadata']['name']: d for d in yaml.safe_load_all(rendered.stdout)
+                    if d and d['metadata'].get('namespace', d['metadata']['name']) == 'ai-sdlc-dependencies'}
+        self.assertEqual(docs(), {})
+        objects = docs('--set', 'repositoryManager.enabled=true', '--set', 'repositoryManager.acceptTerms=true')
+        self.assertEqual(set(objects), {'Namespace/ai-sdlc-dependencies', 'NetworkPolicy/deny-all',
+                                        'NetworkPolicy/repository-manager', 'ConfigMap/repository-manager-provision',
+                                        'PersistentVolumeClaim/repository-manager-data', 'Service/repository-manager',
+                                        'Deployment/repository-manager'})
+        self.assertEqual(objects['NetworkPolicy/deny-all']['spec'], {'podSelector': {}, 'policyTypes': ['Ingress', 'Egress']})
+        policy = objects['NetworkPolicy/repository-manager']['spec']
+        self.assertEqual(policy['podSelector'], {'matchLabels': {'app.kubernetes.io/component': 'repository-manager'}})
+        self.assertEqual(policy['ingress'], [{'from': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-ci'}},
+                                                        'podSelector': {'matchLabels': {'ai-sdlc.io/ci-egress': 'repository-manager'}}}],
+                                              'ports': [{'protocol': 'TCP', 'port': 8081}]}])
+        self.assertEqual(len(policy['egress']), 2)
+        self.assertEqual(policy['egress'][0]['ports'], [{'protocol': 'UDP', 'port': 53}, {'protocol': 'TCP', 'port': 53}])
+        self.assertEqual(policy['egress'][1]['ports'], [{'protocol': 'TCP', 'port': 443}])
+        public = policy['egress'][1]['to'][0]['ipBlock']
+        self.assertEqual(public['cidr'], '0.0.0.0/0')
+        for private in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10'):
+            self.assertIn(private, public['except'])
+        narrowed = docs('--set', 'repositoryManager.enabled=true', '--set', 'repositoryManager.upstreamCIDRs={151.101.0.0/16,199.232.0.0/16}')
+        self.assertEqual(narrowed['NetworkPolicy/repository-manager']['spec']['egress'][1]['to'],
+                         [{'ipBlock': {'cidr': '151.101.0.0/16'}}, {'ipBlock': {'cidr': '199.232.0.0/16'}}])
+        self.assertEqual(objects['Service/repository-manager']['spec']['ports'],
+                         [{'name': 'http', 'port': 8081, 'targetPort': 8081, 'protocol': 'TCP'}])
+        self.assertEqual(objects['PersistentVolumeClaim/repository-manager-data']['spec']['resources'], {'requests': {'storage': '20Gi'}})
+        pod = objects['Deployment/repository-manager']['spec']['template']['spec']
+        self.assertEqual(objects['Deployment/repository-manager']['spec']['strategy'], {'type': 'Recreate'})
+        self.assertIs(pod['automountServiceAccountToken'], False)
+        self.assertEqual(pod['securityContext'], {'runAsNonRoot': True, 'runAsUser': 200, 'runAsGroup': 200, 'fsGroup': 200,
+                                                  'seccompProfile': {'type': 'RuntimeDefault'}})
+        containers = {c['name']: c for c in pod['containers']}
+        self.assertEqual(set(containers), {'nexus', 'provisioner'})
+        for container in containers.values():
+            self.assertRegex(container['image'], r'^docker\.io/[a-z0-9/._-]+@sha256:[a-f0-9]{64}$')
+            self.assertEqual(container['securityContext'], {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']},
+                                                            'readOnlyRootFilesystem': True})
+        nexus = containers['nexus']
+        self.assertEqual(nexus['resources'], {'requests': {'cpu': '250m', 'memory': '2048Mi'},
+                                              'limits': {'cpu': '2', 'memory': '2048Mi', 'ephemeral-storage': '1Gi'}})
+        jvm = next(e['value'] for e in nexus['env'] if e['name'] == 'INSTALL4J_ADD_VM_PARAMS').split()
+        for flag in ('-Xms768m', '-Xmx768m', '-XX:MaxDirectMemorySize=512m', '-Dnexus.skipDefaultRepositories=true',
+                     '-Djava.io.tmpdir=/tmp'):
+            self.assertIn(flag, jvm)
+        self.assertEqual(nexus['readinessProbe']['httpGet'], {'path': '/service/rest/v1/status/writable', 'port': 8081})
+        self.assertIn('startupProbe', nexus)
+        self.assertEqual({m['mountPath'] for m in nexus['volumeMounts']}, {'/nexus-data', '/tmp'})
+        provisioner = containers['provisioner']
+        self.assertEqual(provisioner['resources']['limits']['memory'], '64Mi')
+        self.assertEqual(provisioner['command'], ['python3', '-I', '/etc/ai-sdlc/repository-manager/provision.py'])
+        self.assertEqual(provisioner['readinessProbe']['exec']['command'], ['test', '-f', '/tmp/ready/provisioned'])
+        mounts = {m['name']: m for m in provisioner['volumeMounts']}
+        self.assertIs(mounts['data']['readOnly'], True)
+        self.assertIs(mounts['admin']['readOnly'], True)
+        # The admin Secret is the only Secret, mounted only into the sidecar,
+        # and the chart never carries its value.
+        secrets = [v for v in pod['volumes'] if 'secret' in v]
+        self.assertEqual(secrets, [{'name': 'admin', 'secret': {'secretName': 'repository-manager-admin', 'defaultMode': 0o440,
+                                                                 'items': [{'key': 'password', 'path': 'password'}]}}])
+        self.assertNotIn('admin', {m['name'] for m in nexus['volumeMounts']})
+        self.assertFalse([d for d in docs('--set', 'repositoryManager.enabled=true').values() if d['kind'] == 'Secret'])
+        for container in containers.values():
+            self.assertFalse([e for e in container.get('env', []) if 'valueFrom' in e])
+        data = objects['ConfigMap/repository-manager-provision']['data']
+        self.assertEqual(data['provision.py'].rstrip('\n'), (CHART / 'files/repository-manager-provision.py').read_text().rstrip('\n'))
+        self.assertEqual(json.loads(data['config.json']), {'upstreamURL': 'https://repo.maven.apache.org/maven2/',
+                                                           'contentMaxAgeMinutes': -1, 'metadataMaxAgeMinutes': 60,
+                                                           'negativeCacheMinutes': 10, 'acceptTerms': True})
+        self.assertIs(json.loads(docs('--set', 'repositoryManager.enabled=true')['ConfigMap/repository-manager-provision']
+                                 ['data']['config.json'])['acceptTerms'], False)
+        openshift = docs('--set', 'repositoryManager.enabled=true', '--set', 'openshift.enabled=true')
+        self.assertEqual(openshift['Deployment/repository-manager']['spec']['template']['spec']['securityContext'],
+                         {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})
+        self.assertEqual(openshift['NetworkPolicy/repository-manager']['spec']['egress'][0]['ports'],
+                         [{'protocol': 'UDP', 'port': 5353}, {'protocol': 'TCP', 'port': 5353}])
+        # With the dependency proxy too, one namespace and one deny-all.
+        both = tests.render('--set', 'repositoryManager.enabled=true', '--set', 'dependencyProxy.enabled=true')
+        self.assertEqual(both.returncode, 0, both.stderr)
+        kinds = [(d['kind'], d['metadata']['name']) for d in yaml.safe_load_all(both.stdout) if d]
+        self.assertEqual(kinds.count(('Namespace', 'ai-sdlc-dependencies')), 1)
+        self.assertEqual(kinds.count(('NetworkPolicy', 'deny-all')), 1)
+        self.assertIn(('Deployment', 'dependency-proxy'), kinds)
+        for bad in (['--set', 'repositoryManager.image=sonatype/nexus3:latest'],
+                    ['--set', 'repositoryManager.provisionerImage=python:3'],
+                    ['--set', 'repositoryManager.upstreamURL=http://repo.maven.apache.org/maven2/'],
+                    ['--set', 'repositoryManager.upstreamURL=https://repo.maven.apache.org/maven2'],
+                    ['--set', 'repositoryManager.upstreamCIDRs={10.0.0.0/33}'],
+                    ['--set', 'repositoryManager.memoryMiB=1500'],
+                    ['--set', 'repositoryManager.heapMiB=256'],
+                    ['--set', 'repositoryManager.storageSize=1Ti'],
+                    ['--set', 'repositoryManager.metadataMaxAgeMinutes=0']):
+            self.assertNotEqual(tests.render('--set', 'repositoryManager.enabled=true', *bad).returncode, 0, bad)
+
     def test_publication_accepts_only_the_policy_bound_manifest_repository(self):
         tests = ChartTests()
         manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service'}, separators=(',', ':'))

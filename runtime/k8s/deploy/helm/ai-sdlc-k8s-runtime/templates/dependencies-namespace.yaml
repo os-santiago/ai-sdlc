@@ -1,0 +1,25 @@
+{{- /* The ai-sdlc-dependencies namespace holds the dependency proxy
+       (dependencies.yaml) and the repository manager
+       (repository-manager.yaml); it exists while either is enabled. The
+       installer creates it with this release's ownership metadata before
+       the chart when it must place the repository manager's admin Secret
+       first (tools/repository_manager_install.py), so the labels here and
+       there stay equal. */}}
+{{- if or .Values.dependencyProxy.enabled .Values.repositoryManager.enabled }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-sdlc-dependencies
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+    pod-security.kubernetes.io/enforce: restricted
+---
+# Everything in the namespace is isolated; the dependency-proxy and
+# repository-manager policies are the only allowed traffic.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: deny-all, namespace: ai-sdlc-dependencies}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+{{- end }}

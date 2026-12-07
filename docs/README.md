@@ -24,6 +24,9 @@ Start here:
 - [Dependency proxy and cache](operations/dependency-cache.md): the in-cluster
   Maven and npm proxy, proxy-only dependency tasks and the read-only cache
   offline verification mounts.
+- [Repository manager](operations/repository-manager.md): optional in-cluster
+  Nexus Repository CE, or an existing Nexus or Artifactory, as the single
+  controlled Maven egress, and its consumer contract.
 - [Generation step trace](operations/generation-step-trace.md): a bounded,
   content-free record of what each generation did with its tool steps.
 - [Flow console](operations/flow-console.md): a read-only web timeline of the

@@ -26,23 +26,7 @@
 {{- end }}
 {{- $npmPackages = append $npmPackages (regexReplaceAll "\\*" (regexReplaceAll "\\." (toString .) "\\.") "[^/]+") }}
 {{- end }}
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: ai-sdlc-dependencies
-  labels:
-    app.kubernetes.io/part-of: ai-sdlc
-    pod-security.kubernetes.io/enforce: restricted
----
-# Everything in the namespace is isolated; the proxy policy below is the only
-# allowed traffic.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: deny-all, namespace: ai-sdlc-dependencies}
-spec:
-  podSelector: {}
-  policyTypes: [Ingress, Egress]
----
+{{- /* The namespace and its deny-all policy: dependencies-namespace.yaml. */}}
 # The proxy accepts only dependency task pods (the CI catalog's
 # ai-sdlc-ci-dependency-proxy policy gives them this as their only egress)
 # and is the single egress point: DNS, and HTTPS to public addresses. nginx

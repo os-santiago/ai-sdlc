@@ -508,6 +508,12 @@ pass the proxy Service's cluster IP; the proxy admits that label from
 Until then dependencies come from Maven Central and the npm registry over
 public HTTPS.
 
+The catalog also ships `ai-sdlc-ci-repository-manager`: pods labelled
+`ai-sdlc.io/ci-egress: repository-manager` reach only the in-cluster
+[repository manager](repository-manager.md) pods on TCP 8081, with no DNS.
+No catalog task carries that label yet. Only trusted dependency stages may
+carry it, never a task that runs candidate code.
+
 ### Security boundaries and network exposure
 
 Tests run candidate code. Maven plugins declared by the candidate POM also run
