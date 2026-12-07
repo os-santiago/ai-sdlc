@@ -47,9 +47,12 @@ type DependencyVersionChange struct {
 	GroupID    string `json:"groupId"`
 	ArtifactID string `json:"artifactId"`
 	// Managed marks a dependency of dependencyManagement.
-	Managed bool   `json:"managed,omitempty"`
-	From    string `json:"from"`
-	To      string `json:"to"`
+	Managed bool `json:"managed,omitempty"`
+	// BOM marks a managed import of a bill of materials (type pom, scope
+	// import): its version moves every version the BOM manages.
+	BOM  bool   `json:"bom,omitempty"`
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // Bounds of a version update.
@@ -63,8 +66,11 @@ const (
 	maxPOMNodes                 = 65536
 )
 
-// xmlNamespace is the namespace encoding/xml gives the reserved xml prefix.
-const xmlNamespace = "http://www.w3.org/XML/1998/namespace"
+// xmlTrim trims what Java's String.trim, which Maven applies to values,
+// removes from XML text: the characters up to U+0020, of which XML allows
+// only these four. Other Unicode spaces (U+00A0, U+0085, U+2028, U+3000)
+// are content, so a change to them is a real difference.
+func xmlTrim(s string) string { return strings.Trim(s, " \t\r\n") }
 
 var (
 	errNotVersionUpdate = errors.New("not a dependency version update")
@@ -72,6 +78,9 @@ var (
 	// only letters, digits, '.', '_', '+' and '-' (no property, range or
 	// list).
 	releaseVersion = regexp.MustCompile(`^[0-9][0-9A-Za-z._+-]{0,63}$`)
+	// timestampedSnapshot is a deployed snapshot's unique version
+	// (1.0-20240101.123456-7), which names a snapshot without the word.
+	timestampedSnapshot = regexp.MustCompile(`-[0-9]{8}\.[0-9]{6}-[0-9]+$`)
 	// coordinateText is how a reported groupId or artifactId (or a base
 	// version, which may be a property reference) may look.
 	coordinateText = regexp.MustCompile(`^[0-9A-Za-z._${}-]{1,128}$`)
@@ -82,14 +91,14 @@ var (
 // meta versions.
 func ReleaseVersion(v string) bool {
 	upper := strings.ToUpper(v)
-	return releaseVersion.MatchString(v) && !strings.Contains(upper, "SNAPSHOT") && upper != "LATEST" && upper != "RELEASE"
+	return releaseVersion.MatchString(v) && !timestampedSnapshot.MatchString(v) && !strings.Contains(upper, "SNAPSHOT") && upper != "LATEST" && upper != "RELEASE"
 }
 
 // ValidDependencyVersionChange reports whether a recorded change has the
 // shape DependencyVersionChanges produces.
 func ValidDependencyVersionChange(d DependencyVersionChange) bool {
 	return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && coordinateText.MatchString(d.GroupID) &&
-		coordinateText.MatchString(d.ArtifactID) && coordinateText.MatchString(d.From) && d.From != d.To &&
+		coordinateText.MatchString(d.ArtifactID) && coordinateText.MatchString(d.From) && d.From != d.To && (!d.BOM || d.Managed) &&
 		(d.To == "" || ReleaseVersion(d.To))
 }
 
@@ -226,7 +235,22 @@ func compareDependency(file, space string, managed bool, a, b *pomNode, changes 
 	if !ok {
 		return false
 	}
-	*changes = append(*changes, DependencyVersionChange{Path: file, GroupID: group, ArtifactID: artifact, Managed: managed, From: from, To: to})
+	bom := false
+	if managed {
+		// An import (Maven requires type pom with it) moves every version
+		// the BOM manages, so the reviewer is told. A scope that cannot be
+		// read in one piece is not a version update.
+		for _, c := range restA {
+			if c.element(space, "scope") {
+				scope, ok := leafText(c)
+				if !ok {
+					return false
+				}
+				bom = bom || scope == "import"
+			}
+		}
+	}
+	*changes = append(*changes, DependencyVersionChange{Path: file, GroupID: group, ArtifactID: artifact, Managed: managed, BOM: bom, From: from, To: to})
 	return len(*changes) <= MaxDependencyVersionChanges
 }
 
@@ -278,6 +302,9 @@ type pomNode struct {
 	// raw accumulates a text node's fragments until its element ends, so
 	// many fragments are joined once (trimText).
 	raw []string
+	// fragments is how many text tokens (split by comments or CDATA)
+	// made the text.
+	fragments int
 }
 
 func (n *pomNode) isText() bool { return n.name.Local == "" }
@@ -286,7 +313,7 @@ func (n *pomNode) element(space, local string) bool {
 	return !n.isText() && n.name.Space == space && n.name.Local == local
 }
 
-func (n *pomNode) isProject() bool { return n.name.Local == "project" }
+func (n *pomNode) isProject() bool { return n.element("", "project") }
 
 // leafText is the trimmed text of an element without attributes or child
 // elements.
@@ -297,7 +324,9 @@ func leafText(n *pomNode) (string, bool) {
 	if len(n.children) == 0 {
 		return "", true
 	}
-	if !n.children[0].isText() {
+	// A value split by a comment or CDATA section is refused: the reported
+	// value must be exactly what a reader sees in one piece.
+	if !n.children[0].isText() || n.children[0].fragments != 1 {
 		return "", false
 	}
 	return n.children[0].text, true
@@ -340,9 +369,11 @@ func sameAttrs(a, b []xml.Attr) bool {
 // and no entity can be declared; strict mode refuses undeclared entities
 // beyond the five predefined ones), no processing instruction other than a
 // leading XML declaration, comments without "--", matching end elements, one
-// root element, bounded depth and node count. Element and attribute names
-// carry their namespace URI (Token translates prefixes), and the xmlns
-// attributes themselves stay compared.
+// root element, bounded depth and node count. Names are kept raw, prefix
+// and local name as written (RawToken), because Maven reads POMs without
+// namespace processing: <p:plugin> is not <plugin> to Maven, whatever p is
+// bound to, so it is not to the comparison either. The project and its
+// sections must be unprefixed.
 func parsePOM(raw []byte) (*pomNode, error) {
 	if len(raw) == 0 || len(raw) > maxPOMBytes || bytes.IndexByte(raw, 0) >= 0 {
 		return nil, errNotVersionUpdate
@@ -353,7 +384,7 @@ func parsePOM(raw []byte) (*pomNode, error) {
 	stack := []*pomNode{}
 	nodes := 0
 	for first := true; ; first = false {
-		token, err := d.Token()
+		token, err := d.RawToken()
 		if err == io.EOF {
 			break
 		}
@@ -376,7 +407,7 @@ func parsePOM(raw []byte) (*pomNode, error) {
 			}
 		case xml.CharData:
 			if len(stack) == 0 {
-				if strings.TrimSpace(string(t)) != "" {
+				if xmlTrim(string(t)) != "" {
 					return nil, errNotVersionUpdate
 				}
 				continue
@@ -408,7 +439,7 @@ func parsePOM(raw []byte) (*pomNode, error) {
 				// Maven keeps the text of an element with
 				// xml:space="preserve" untrimmed, which the comparison
 				// would hide: such a file is never a version update.
-				if a.Name.Local == "space" && (a.Name.Space == xmlNamespace || a.Name.Space == "xml") {
+				if a.Name.Local == "space" && a.Name.Space == "xml" {
 					return nil, errNotVersionUpdate
 				}
 			}
@@ -421,7 +452,8 @@ func parsePOM(raw []byte) (*pomNode, error) {
 			}
 			stack = append(stack, n)
 		case xml.EndElement:
-			if len(stack) == 0 {
+			// RawToken does not match end elements itself.
+			if len(stack) == 0 || stack[len(stack)-1].name != t.Name {
 				return nil, errNotVersionUpdate
 			}
 			trimText(stack[len(stack)-1])
@@ -440,7 +472,7 @@ func trimText(n *pomNode) {
 	kept := n.children[:0]
 	for _, c := range n.children {
 		if c.isText() {
-			c.text, c.raw = strings.TrimSpace(strings.Join(c.raw, "")), nil
+			c.text, c.fragments, c.raw = xmlTrim(strings.Join(c.raw, "")), len(c.raw), nil
 			if c.text == "" {
 				continue
 			}

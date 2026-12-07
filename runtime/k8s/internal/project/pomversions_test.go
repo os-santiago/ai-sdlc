@@ -90,7 +90,7 @@ func TestDependencyVersionUpdatesAreAccepted(t *testing.T) {
 		},
 		"managed property to literal": {
 			replaceOnce(t, basePOM, "<version>${quarkus.version}</version>", "<version>3.15.2</version>"),
-			[]DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "io.quarkus.platform", ArtifactID: "quarkus-bom", Managed: true, From: "${quarkus.version}", To: "3.15.2"}},
+			[]DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "io.quarkus.platform", ArtifactID: "quarkus-bom", Managed: true, BOM: true, From: "${quarkus.version}", To: "3.15.2"}},
 		},
 		"two changes, sorted direct first": {
 			replaceOnce(t, replaceOnce(t, basePOM, "<version>3.12.0</version>", "<version>3.18.0</version>"), "<version>1.9</version>", "<version>1.10.0.Final</version>"),
@@ -106,6 +106,10 @@ func TestDependencyVersionUpdatesAreAccepted(t *testing.T) {
 		"version moved within the dependency and padded": {
 			replaceOnce(t, basePOM, "<groupId>org.apache.commons</groupId>\n      <artifactId>commons-text</artifactId>\n      <version>1.9</version>",
 				"<version> 1.10.0 </version><groupId>org.apache.commons</groupId>\n      <artifactId>commons-text</artifactId>"),
+			[]DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "org.apache.commons", ArtifactID: "commons-text", From: "1.9", To: "1.10.0"}},
+		},
+		"cdata version": {
+			replaceOnce(t, basePOM, "<version>1.9</version>", "<version><![CDATA[1.10.0]]></version>"),
 			[]DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "org.apache.commons", ArtifactID: "commons-text", From: "1.9", To: "1.10.0"}},
 		},
 		"comment inside a value": {
@@ -160,14 +164,29 @@ func TestOtherKeyFileChangesAreNotVersionUpdates(t *testing.T) {
 		"processing instruction":       replaceOnce(t, basePOM, "<modelVersion>", "<?m2e ignore?><modelVersion>"),
 		"other encoding":               replaceOnce(t, basePOM, `encoding="UTF-8"`, `encoding="ISO-8859-1"`),
 		"double hyphen in a comment":   replaceOnce(t, basePOM, "<!-- text processing -->", "<!-- a -- b -->"),
-		"xml:space":                    replaceOnce(t, basePOM, "<artifactId>maven-surefire-plugin</artifactId>", `<artifactId xml:space="preserve">maven-surefire-plugin</artifactId>`),
-		"namespace change":             replaceOnce(t, basePOM, `xmlns="http://maven.apache.org/POM/4.0.0"`, `xmlns="http://maven.apache.org/POM/4.1.0"`),
-		"second root":                  basePOM + "<project/>\n",
-		"truncated":                    basePOM[:len(basePOM)-12],
-		"not xml":                      "version=1.10.0\n",
-		"text in dependencies":         replaceOnce(t, basePOM, "<!-- text processing -->", "text"),
-		"text around a comment":        replaceOnce(t, basePOM, "<version>3.2.5</version>", "<version>3.2. <!-- -->5</version>"),
-		"profile dependency":           replaceOnce(t, basePOM, "<build>", "<profiles><profile><dependencies><dependency><groupId>a</groupId><artifactId>b</artifactId><version>2</version></dependency></dependencies></profile></profiles><build>"),
+		// Only the whitespace Java's String.trim removes is ignored.
+		"nbsp in a value":           replaceOnce(t, basePOM, "<version>3.2.5</version>", "<version>3.2.5&#xA0;</version>"),
+		"next line in a value":      replaceOnce(t, basePOM, "<scope>test</scope>", "<scope>test&#x85;</scope>"),
+		"line separator in a value": replaceOnce(t, basePOM, "<artifactId>maven-surefire-plugin</artifactId>", "<artifactId>&#x2028;maven-surefire-plugin</artifactId>"),
+		"ideographic space node":    replaceOnce(t, basePOM, "<!-- text processing -->", "&#x3000;"),
+		"em space node":             replaceOnce(t, basePOM, "<modelVersion>", "&#x2003;<modelVersion>"),
+		"nbsp node":                 replaceOnce(t, basePOM, "<!-- text processing -->", "&#xA0;"),
+		"nbsp in a new version":     replaceOnce(t, basePOM, "<version>1.9</version>", "<version>1.10.0&#xA0;</version>"),
+		// Maven reads names without namespaces: a prefixed element is
+		// another element, whatever the prefix is bound to.
+		"prefixed plugin":          replaceOnce(t, replaceOnce(t, basePOM, "<plugin>", `<p:plugin xmlns:p="http://maven.apache.org/POM/4.0.0">`), "</plugin>", "</p:plugin>"),
+		"prefixed project ns":      replaceOnce(t, basePOM, `xmlns:xsi=`, `xmlns:m="http://maven.apache.org/POM/4.0.0" xmlns:xsi=`),
+		"timestamped snapshot":     replaceOnce(t, basePOM, "<version>1.9</version>", "<version>1.10.0-20240101.123456-7</version>"),
+		"version split by comment": replaceOnce(t, basePOM, "<version>1.9</version>", "<version>1.<!-- x -->10.0</version>"),
+		"version split by cdata":   replaceOnce(t, basePOM, "<version>1.9</version>", "<version>1.<![CDATA[10.0]]></version>"),
+		"xml:space":                replaceOnce(t, basePOM, "<artifactId>maven-surefire-plugin</artifactId>", `<artifactId xml:space="preserve">maven-surefire-plugin</artifactId>`),
+		"namespace change":         replaceOnce(t, basePOM, `xmlns="http://maven.apache.org/POM/4.0.0"`, `xmlns="http://maven.apache.org/POM/4.1.0"`),
+		"second root":              basePOM + "<project/>\n",
+		"truncated":                basePOM[:len(basePOM)-12],
+		"not xml":                  "version=1.10.0\n",
+		"text in dependencies":     replaceOnce(t, basePOM, "<!-- text processing -->", "text"),
+		"text around a comment":    replaceOnce(t, basePOM, "<version>3.2.5</version>", "<version>3.2. <!-- -->5</version>"),
+		"profile dependency":       replaceOnce(t, basePOM, "<build>", "<profiles><profile><dependencies><dependency><groupId>a</groupId><artifactId>b</artifactId><version>2</version></dependency></dependencies></profile></profiles><build>"),
 	} {
 		if got, ok := versionChanges(t, candidate); ok {
 			t.Fatalf("%s: accepted as a version update: %v", name, got)
@@ -222,6 +241,11 @@ func TestVersionUpdatesAreBounded(t *testing.T) {
 	if n, err := parsePOM([]byte(fragments)); err != nil || n.children[0].children[0].text != strings.Repeat("1", 30000) {
 		t.Fatal("fragments", err)
 	}
+	for _, bad := range []string{"<project><a></b></project>", "<project></a></project>", "<project><p:a></a></project>"} {
+		if _, err := parsePOM([]byte(bad)); err == nil {
+			t.Fatal("accepted mismatched end elements", bad)
+		}
+	}
 	deep := strings.Repeat("<a>", maxPOMDepth+1) + strings.Repeat("</a>", maxPOMDepth+1)
 	if _, err := parsePOM([]byte(deep)); err == nil {
 		t.Fatal("accepted a deep document")
@@ -237,7 +261,7 @@ func TestReleaseVersions(t *testing.T) {
 			t.Fatal("refused", v)
 		}
 	}
-	for _, v := range []string{"", "v1.0", "1.0-SNAPSHOT", "${v}", "[1,2)", "1,2", "LATEST", "release", "1 0", strings.Repeat("1", 65)} {
+	for _, v := range []string{"", "v1.0", "1.0-20240101.123456-7", "2.3-20991231.235959-12", "1.0-SNAPSHOT", "${v}", "[1,2)", "1,2", "LATEST", "release", "1 0", strings.Repeat("1", 65)} {
 		if ReleaseVersion(v) {
 			t.Fatal("accepted", v)
 		}

@@ -422,7 +422,10 @@ func dependencyVersionList(changes []project.DependencyVersionChange) string {
 			break
 		}
 		section := ""
-		if c.Managed {
+		switch {
+		case c.BOM:
+			section = " (BOM import in dependencyManagement: moves all versions it manages)"
+		case c.Managed:
 			section = " (dependencyManagement)"
 		}
 		to := c.To

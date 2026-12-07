@@ -60,6 +60,10 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 	if dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV1}) != "" {
 		t.Fatal("v1 proofs add nothing")
 	}
+	bom := dependencyVersionList([]project.DependencyVersionChange{{Path: "pom.xml", GroupID: "io.quarkus.platform", ArtifactID: "quarkus-bom", Managed: true, BOM: true, From: "3.15.1", To: "3.15.2"}})
+	if bom != "pom.xml io.quarkus.platform:quarkus-bom (BOM import in dependencyManagement: moves all versions it manages) 3.15.1 -> 3.15.2" {
+		t.Fatal(bom)
+	}
 	many := make([]project.DependencyVersionChange, project.MaxDependencyVersionChanges)
 	for i := range many {
 		many[i] = changes[0]

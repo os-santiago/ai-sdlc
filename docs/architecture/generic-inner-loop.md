@@ -188,8 +188,13 @@ dependency to a fixed release. A `pom.xml` that only
 a harness change when its change is a *dependency version update*. The
 verifier builds the delta itself (`repositorytests.BuildTrees`) and compares
 the base and candidate files as XML trees
-(`project.DependencyVersionChanges`); comments and whitespace-only text are
-ignored, and values are trimmed as Maven reads them. The accepted grammar is:
+(`project.DependencyVersionChanges`). Comments and whitespace-only text are
+ignored, and values are trimmed as Maven reads them (Java's `String.trim`,
+so only space, tab, CR and LF: U+00A0, U+0085, U+2028, U+3000 and other
+Unicode spaces are content). Names are compared as written, prefix
+included, because Maven reads POMs without namespace processing:
+`<p:plugin>` is not `<plugin>`, and the project and its sections must be
+unprefixed. The accepted grammar is:
 
 - the trees are identical except inside the dependency elements at
   `project/dependencies/dependency` and
@@ -204,7 +209,10 @@ ignored, and values are trimmed as Maven reads them. The accepted grammar is:
   reference). The candidate either declares a literal release in its place,
   or removes it so the managed (BOM) version applies. A literal release starts
   with a digit, holds only letters, digits, `.`, `_`, `+` and `-` (at most 64),
-  and is not a `SNAPSHOT` or Maven's `LATEST` or `RELEASE`. So no property, no
+  and is not a `SNAPSHOT` (also not a timestamped one such as
+`1.0-20240101.123456-7`) or Maven's `LATEST` or `RELEASE`. A `version`,
+`groupId` or `artifactId` value split by a comment or CDATA section is
+refused. So no property, no
   range and no list;
 - at most 32 changed dependencies in the whole candidate.
 
@@ -218,8 +226,10 @@ none, adding or removing a dependency, and any change to `.mvn/**`, the
 wrapper scripts or an npm key file stay `harness-changed`.
 
 The decision summary lists every change as `dependencyVersionChanges`
-(`path`, `groupId`, `artifactId`, `managed`, `from`, and `to`, which is empty
-for a removal). The field is omitted otherwise, so other summaries and their
+(`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, and `to`, which
+is empty for a removal). `bom` marks a managed dependency with scope
+`import`: moving it moves every version the BOM manages, and the reviewer's
+note says so. The field is omitted otherwise, so other summaries and their
 digests are unchanged. The reviewer gets an optional note (at most about
 4 KiB, dropped when the review body would not fit) that names each change
 (`pom.xml org.apache.commons:commons-text 1.9 -> 1.10.0`) and asks whether it
