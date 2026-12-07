@@ -20,6 +20,7 @@ is sent only to that URL. Replace it with the real API client when access
 exists (docs/architecture/vulnerability-intake.md).
 """
 import datetime
+import http.client
 import json
 from pathlib import Path
 import re
@@ -301,14 +302,14 @@ def download_report(url, token=None, opener=None, what='Report'):
     except urllib.error.HTTPError as error:
         error.close()
         raise FetchError(f'{what} from {host} failed with HTTP {error.code}') from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         raise FetchError(f'{what} from {host} could not be read') from None
     if len(raw) > MAX_REPORT_BYTES:
         raise FetchError(f'{what} from {host} exceeds the size bound')
     return raw
 
 
-def fetch_lightwell(repository, report=None, url=None, token_file=None, opener=None):
+def fetch_lightwell(repository, report=None, url=None, token_file=None, opener=None, name='lightwell-csaf-vex'):
     """A SIMULATED Lightwell export: one CSAF 2.0 VEX or security advisory document read from a
     report file or an HTTPS URL. The real Lightwell API and format are not known; this reads the
     standard CSAF format only and claims nothing about Lightwell's own interface."""
@@ -328,7 +329,8 @@ def fetch_lightwell(repository, report=None, url=None, token_file=None, opener=N
         raise FetchError('The Lightwell report is not JSON') from None
     if parsers.detect_format(data) != 'csaf-vex':
         raise FetchError('The Lightwell report is not a CSAF 2.0 VEX or security advisory document')
-    return envelope('lightwell', repository, 'lightwell-csaf-vex', 'csaf-vex', data)
+    return envelope('lightwell', repository, re.sub(r'[^A-Za-z0-9_.-]', '-', name)[:96] or 'lightwell-csaf-vex',
+                    'csaf-vex', data)
 
 
 def repository_index(client, repository, revision=None):

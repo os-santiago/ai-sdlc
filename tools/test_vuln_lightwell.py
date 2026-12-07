@@ -276,6 +276,64 @@ class ParserTests(unittest.TestCase):
         [uploaded] = parsers.parse_envelope(fetch.envelope('file', REPO, 'upload.json', 'json', sample()), index())
         self.assertEqual(uploaded['provider'], 'file')
         self.assertEqual(uploaded['tool'], 'csaf-vex')
+        self.assertTrue(uploaded['providerId'].startswith('upload.json#'), 'namespaced by the report name')
+        revised = sample()
+        revised['vulnerabilities'][0]['product_status']['fixed'] = []
+        revised['vulnerabilities'][0]['remediations'] = []
+        merged = parsers.merge_observations([
+            parsers.parse_envelope(fetch.envelope('file', REPO, 'a.json', 'json', sample()), index()),
+            parsers.parse_envelope(fetch.envelope('file', REPO, 'b.json', 'json', revised), index())])
+        self.assertEqual(len(merged), 2, 'two uploaded revisions of one advisory are both kept')
+
+    def test_malformed_values_raise_report_errors_not_type_errors(self):
+        for mutate in (lambda v: v['remediations'][0].update(product_ids=[['x']]),
+                       lambda v: v['remediations'][0].update(group_ids=[['x']]),
+                       lambda v: v['scores'][0].update(products=[['x']]),
+                       lambda v: v['scores'][0]['cvss_v3'].update(baseSeverity=[]),
+                       lambda v: v['threats'][0].update(product_ids=[{}])):
+            document = sample()
+            mutate(document['vulnerabilities'][0])
+            with self.subTest(mutate=mutate):
+                try:
+                    observations(document)
+                except parsers.ReportError:
+                    pass
+
+    def test_unusable_scores_fall_back_to_the_aggregate_severity(self):
+        document = sample()
+        vulnerability = document['vulnerabilities'][0]
+        vulnerability['scores'][0]['cvss_v3'] = {'baseSeverity': 'BOGUS'}
+        vulnerability['threats'] = []
+        document['document']['aggregate_severity'] = {'text': 'Important'}
+        self.assertEqual(observations(document)[0]['severity'], 'high')
+
+    def test_normalized_product_ids_stay_distinct(self):
+        document = sample()
+        tree = document['product_tree']
+        tree['full_product_names'] = [
+            {'name': n, 'product_id': n, 'product_identification_helper': {'purl': f'pkg:maven/org.example/{a}@1.0'}}
+            for n, a in (('a+b', 'one'), ('a?b', 'two'))]
+        document['vulnerabilities'][0]['product_status']['known_affected'] = ['a+b', 'a?b']
+        ids = [o['providerId'] for o in observations(document)]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertTrue(all(schema.PROVIDER_ID.fullmatch(i) for i in ids))
+        self.assertEqual(len(parsers.merge_observations([observations(document)])), 2)
+
+    def test_maven_version_order(self):
+        cmp = schema.maven_compare
+        for low, high in (('1.9', '1.10.0'), ('1.0', '1.0-sp1'), ('1.0-rc9', '1.0-rc10'), ('1.0.0.RC1', '1.0.0'),
+                          ('1.0-alpha1', '1.0-beta1'), ('1.0-SNAPSHOT', '1.0'), ('2.13.4.Final', '2.13.5.Final')):
+            with self.subTest(low=low, high=high):
+                self.assertEqual(cmp(low, high), -1)
+                self.assertEqual(cmp(high, low), 1)
+        for a, b in (('1.10', '1.10.0'), ('1.0.0.Final', '1.0.0'), ('1.0-ga', '1.0')):
+            self.assertEqual(cmp(a, b), 0, (a, b))
+        document = sample()
+        document['product_tree']['full_product_names'] = [
+            {'name': 'eq', 'product_id': 'ct-1.9.0', 'product_identification_helper': {'purl': 'pkg:maven/org.apache.commons/commons-text@1.9.0'}}]
+        document['vulnerabilities'][0]['product_status']['fixed'] = ['ct-1.9.0']
+        document['vulnerabilities'][0]['remediations'] = []
+        self.assertIsNone(observations(document)[0]['package']['fixedVersion'], '1.9.0 equals 1.9: not a fix')
 
     def test_dedupes_with_dependabot_for_the_same_identity(self):
         dependabot = parsers.observation(
@@ -394,6 +452,32 @@ class PolicyTests(unittest.TestCase):
     def test_multiple_products_become_one_armed_issue_each(self):
         armed = [i for i in plan(add_module(sample(), 'rest-heroes'), ENABLED)['issues'] if i['armed']]
         self.assertEqual(sorted(i['title'].rsplit(' ', 1)[-1] for i in armed), ['rest-heroes', 'rest-villains'])
+
+    def test_project_contract_guards_arming(self):
+        project = json.loads((ROOT / 'examples' / 'quarkus-super-heroes-rest-villains.project.json').read_text())
+        guarded = issues.plan(findings(), [], issues.load_policy(ENABLED), project)
+        [issue] = guarded['issues']
+        self.assertFalse(issue['armed'], 'the contract protects pom.xml as a harness file')
+        self.assertTrue(any('not armed' in w for w in guarded['warnings']))
+        open_contract = copy.deepcopy(project)
+        open_contract['verification']['harnessGlobs'] = ['.mvn/**', 'mvnw']
+        open_contract['publication']['allow'].append('rest-villains/pom.xml')
+        allowed = issues.plan(findings(), [], issues.load_policy(ENABLED), open_contract)
+        self.assertTrue(allowed['issues'][0]['armed'])
+        self.assertFalse(any('contract' in w for w in allowed['warnings']))
+        unchecked = issues.plan(findings(), [], issues.load_policy(ENABLED))
+        self.assertTrue(any('without checking the project contract' in w for w in unchecked['warnings']))
+        with self.assertRaises(issues.PolicyError):
+            issues.plan(findings(), [], issues.load_policy(ENABLED), {'version': 'x'})
+        self.assertTrue(issues.manifest_deliverable({'verification': {'harnessGlobs': ['**/pom.xml']},
+                                                     'publication': {'allow': ['**']}}, 'pom.xml') is False)
+
+    def test_maven_downgrades_are_never_armed(self):
+        policy = issues.load_policy(ENABLED)
+        [finding] = findings()['findings']
+        for installed, fixed in (('1.0-sp1', '1.0'), ('1.0-rc10', '1.0-rc9'), ('1.10', '1.10.0')):
+            changed = dict(finding, component=dict(finding['component'], versions=[installed], fixedVersion=fixed))
+            self.assertFalse(issues.dependency_triggers(changed, policy), (installed, fixed))
 
     def test_reruns_respect_markers_from_the_intake_account(self):
         policy = dict(ENABLED, intakeLogin='intake-bot')
@@ -523,6 +607,15 @@ class FetchTests(unittest.TestCase):
             fetch.fetch_lightwell(REPO, url=self.URL)
         self.assertTrue(any(isinstance(h, fetch._NoRedirect) for h in captured['handlers']))
 
+    def test_truncated_responses_are_controlled_errors(self):
+        import http.client
+
+        class Truncated(FakeResponse):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b'partial', 100)
+        with self.assertRaisesRegex(fetch.FetchError, 'could not be read'):
+            fetch.fetch_lightwell(REPO, url=self.URL, opener=Opener(lambda r: Truncated(b'{}')))
+
     def test_response_bounds(self):
         too_long = Opener(lambda r: FakeResponse(sample(), headers={'Content-Length': str(fetch.MAX_REPORT_BYTES + 1)}))
         with self.assertRaisesRegex(fetch.FetchError, 'size bound'):
@@ -619,9 +712,30 @@ class CommandLineTests(unittest.TestCase):
                      ['run', '--repository', REPO, '--provider', 'dependabot', '--lightwell-url', FetchTests.URL,
                       '--dry-run', '--no-index', '--offline'],
                      ['run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE),
-                      '--lightwell-url', FetchTests.URL, '--dry-run', '--no-index', '--offline']):
+                      '--lightwell-url', FetchTests.URL, '--dry-run', '--no-index', '--offline'],
+                     ['run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE),
+                      '--lightwell-token-file', '/nonexistent', '--dry-run', '--no-index', '--offline']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 self.run_cli(argv)
+
+    def test_several_reports_keep_their_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, _ = self.run_cli([
+                'run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE), '--report', str(SAMPLE),
+                '--dry-run', '--offline', '--output-dir', tmp])
+            self.assertEqual(code, 0, err)
+            names = sorted(p.name for p in (Path(tmp) / 'reports').iterdir())
+        self.assertEqual(names, ['lightwell-csaf-vex-1.json', 'lightwell-csaf-vex-2.json'])
+
+    def test_project_manifest_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, _ = self.run_cli([
+                'run', '--repository', REPO, '--provider', 'lightwell', '--report', str(SAMPLE), '--dry-run', '--offline',
+                '--policy', self.policy_file(tmp), '--project-manifest',
+                str(ROOT / 'examples' / 'quarkus-super-heroes-rest-villains.project.json')])
+        self.assertEqual(code, 0, err)
+        self.assertIn('dependency upgrade not armed', err)
+        self.assertEqual(json.loads(out[out.rindex('\n{'):])['armed'], 0)
 
     def test_fetch_stage_never_logs_the_token(self):
         def unauthorized(request):

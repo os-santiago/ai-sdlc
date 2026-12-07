@@ -16,6 +16,7 @@ generative triage stage can interpret. Every text field from a report is
 untrusted: it is cleaned (vuln_schema.clean_text) and bounded here, and it is
 fenced again before any prompt.
 """
+import functools
 import hashlib
 import json
 import re
@@ -426,9 +427,10 @@ def _csaf_manifest(parent, products, index):
 
 
 def _applies(entry, product_id, groups):
-    ids = set(_csaf_list(entry.get('product_ids'), 'product_ids'))
+    ids = {p for p in _csaf_list(entry.get('product_ids'), 'product_ids') if _csaf_id(p)}
     for group in _csaf_list(entry.get('group_ids'), 'group_ids'):
-        ids |= groups.get(group, set())
+        if _csaf_id(group):
+            ids |= groups.get(group, set())
     return product_id in ids
 
 
@@ -437,13 +439,17 @@ def _csaf_severity(vulnerability, product_id, groups, document):
     the document's aggregate severity."""
     found = []
     for score in _csaf_list(vulnerability.get('scores'), 'scores'):
-        if not isinstance(score, dict) or product_id not in _csaf_list(score.get('products'), 'products'):
+        if (not isinstance(score, dict)
+                or product_id not in {p for p in _csaf_list(score.get('products'), 'products') if _csaf_id(p)}):
             continue
         v3 = score.get('cvss_v3') if isinstance(score.get('cvss_v3'), dict) else {}
         v2 = score.get('cvss_v2') if isinstance(score.get('cvss_v2'), dict) else {}
-        found.append(CSAF_SEVERITY.get(v3.get('baseSeverity')) or severity_from_score(v3.get('baseScore'))
-                     or severity_from_score(v2.get('baseScore')))
-    if any(found):
+        base = v3.get('baseSeverity') if isinstance(v3.get('baseSeverity'), str) else None
+        level = (CSAF_SEVERITY.get(base) or severity_from_score(v3.get('baseScore'))
+                 or severity_from_score(v2.get('baseScore')))
+        if level:
+            found.append(level)
+    if found:
         return schema.severity_max(found)
     for threat in _csaf_list(vulnerability.get('threats'), 'threats'):
         if (isinstance(threat, dict) and threat.get('category') == 'impact' and isinstance(threat.get('details'), str)
@@ -462,7 +468,7 @@ def _csaf_fixed_version(vulnerability, product_id, package, status, products, re
     products of the same package (and parent, when both state one), else from a vendor_fix
     remediation for the product that names exactly one such version."""
     name, installed, parent = package
-    above = lambda v: schema.version_key(v) > schema.version_key(installed)
+    above = lambda v: schema.maven_compare(v, installed) > 0
     candidates = set()
     for key in CSAF_FIXED:
         for other in status.get(key, ()):
@@ -477,7 +483,7 @@ def _csaf_fixed_version(vulnerability, product_id, package, status, products, re
                 stated = {v for v in stated if schema.VERSION.fullmatch(v) and above(v)}
                 if len(stated) == 1:
                     candidates |= stated
-    return min(candidates, key=schema.version_key) if candidates else None
+    return min(candidates, key=functools.cmp_to_key(schema.maven_compare)) if candidates else None
 
 
 def parse_csaf_vex(document, *, provider='lightwell', index=None):
@@ -528,7 +534,8 @@ def parse_csaf_vex(document, *, provider='lightwell', index=None):
             name, version, parent = package
             raw_id = f'{tracking_id}:{cve or f"vulnerability-{position + 1}"}:{product_id}'
             provider_id = re.sub(r'[^A-Za-z0-9_.:/#-]', '-', raw_id)
-            if len(provider_id) > 128:
+            if provider_id != raw_id or len(provider_id) > 128:
+                # Keep distinct product ids distinct after normalization (a+b and a?b) and bounded.
                 provider_id = provider_id[:110] + ':' + hashlib.sha256(raw_id.encode()).hexdigest()[:16]
             out.append(observation(
                 provider=provider, providerId=provider_id, tool='csaf-vex', ruleId=cve, title=title, message=message,
@@ -561,7 +568,10 @@ PARSERS = {
     'sarif': lambda data, provider, index: parse_sarif(data, provider='sarif'),
     'github-code-scanning-alerts': lambda data, provider, index: parse_code_scanning_alerts(data),
     'dependabot-alerts': lambda data, provider, index: parse_dependabot_alerts(data),
-    'csaf-vex': lambda data, provider, index: parse_csaf_vex(data, provider=provider, index=index),
+    # From a plain report file, CSAF observations are parsed as another provider so that _as_file
+    # re-namespaces them under the report name; they end up provider "file" all the same.
+    'csaf-vex': lambda data, provider, index: parse_csaf_vex(
+        data, provider='lightwell' if provider == 'file' else provider, index=index),
 }
 
 

@@ -174,11 +174,52 @@ def dependency_triggers(finding, policy):
             and finding['confidence'] >= base['minConfidence']
             and component['ecosystem'] in rule['ecosystems']
             and fixed is not None and len(versions) == 1
-            and schema.version_key(fixed) > schema.version_key(versions[0])
+            and schema.maven_compare(fixed, versions[0]) > 0
             and manifest is not None and finding['correlation']['pathExists'] is True
             and manifest.rsplit('/', 1)[-1] == MANIFEST_UPGRADE[component['ecosystem']]
             and finding['module'] is not None and manifest == f'{finding["module"]}/{MANIFEST_UPGRADE[component["ecosystem"]]}'
             and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources']))
+
+
+PROJECT_SCHEMA = 'ai-sdlc.project/v1'
+
+
+def _glob(pattern):
+    """A project contract glob (`**/` any directories, `*` within one) as a regular expression."""
+    out, i = '', 0
+    while i < len(pattern):
+        if pattern.startswith('**/', i):
+            out, i = out + '(?:.*/)?', i + 3
+        elif pattern.startswith('**', i):
+            out, i = out + '.*', i + 2
+        elif pattern[i] == '*':
+            out, i = out + '[^/]*', i + 1
+        elif pattern[i] == '?':
+            out, i = out + '[^/]', i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out)
+
+
+def validate_project(project):
+    if (not isinstance(project, dict) or project.get('version') != PROJECT_SCHEMA
+            or not isinstance(project.get('verification'), dict) or not isinstance(project.get('publication'), dict)):
+        raise PolicyError(f'Project contract must be an {PROJECT_SCHEMA} document')
+    for globs in (project['verification'].get('harnessGlobs') or [], project['publication'].get('allow') or []):
+        if not isinstance(globs, list) or not all(isinstance(g, str) and 0 < len(g) <= 256 for g in globs):
+            raise PolicyError('Project contract globs are malformed')
+    return project
+
+
+def manifest_deliverable(project, manifest):
+    """Whether the factory can deliver a change to the manifest under the project contract: it is not a
+    protected harness file and publication allows it. Without a contract, None (not checked)."""
+    if project is None:
+        return None
+    harness = project['verification'].get('harnessGlobs') or []
+    allowed = project['publication'].get('allow') or []
+    return (not any(_glob(g).fullmatch(manifest) for g in harness)
+            and any(_glob(g).fullmatch(manifest) for g in allowed))
 
 
 # ---------------------------------------------------------------- templates
@@ -502,9 +543,15 @@ def existing_fingerprints(issues, login=None):
     return found
 
 
-def plan(document, existing_issues, policy):
-    """The issues to create, in priority order, and what was skipped and why."""
+def plan(document, existing_issues, policy, project=None):
+    """The issues to create, in priority order, and what was skipped and why.
+
+    With the repository's AI-SDLC project contract, a dependency upgrade is
+    armed only when the contract lets the factory change and publish the
+    manifest; otherwise it is filed unarmed with a warning."""
     schema.validate_document(document)
+    if project is not None:
+        validate_project(project)
     known = existing_fingerprints(existing_issues, policy['intakeLogin'])
     warnings = [] if policy['intakeLogin'] else [
         'intakeLogin is not set: de-duplication markers are trusted from any issue author']
@@ -517,13 +564,21 @@ def plan(document, existing_issues, policy):
             skipped.append({'finding': finding['id'], 'reason': f'severity {finding["severity"]} below policy minimum'})
         elif finding['category'] == 'code':
             code.append(finding)
-        elif dependency_triggers(finding, policy):
+        elif dependency_triggers(finding, policy) and manifest_deliverable(project, finding['component']['manifest']) is False:
+            warnings.append(f'{finding["component"]["manifest"]}: dependency upgrade not armed, the project contract '
+                            'protects the manifest (harnessGlobs) or does not publish it (publication.allow)')
+            c = finding['component']
+            deps.setdefault((c['ecosystem'], c['manifest'], True), []).append(finding)
+        elif dependency_triggers(finding, policy) and manifest_deliverable(project, finding['component']['manifest']) is not False:
             upgrades.append(finding)
         else:
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'] or 'unknown-manifest', c['fixedVersion'] is not None),
                             []).append(finding)
     issues = [render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
+    if upgrades and project is None:
+        warnings.append('dependency upgrades armed without checking the project contract: pass --project-manifest '
+                        'to confirm the factory may change and publish the manifest')
     for (ecosystem, manifest, fixable), members in sorted(deps.items()):
         members.sort(key=lambda f: (-schema.SEVERITY_RANK[f['severity']], f['component']['name']))
         if not fixable:

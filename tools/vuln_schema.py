@@ -97,6 +97,35 @@ def version_key(version):
     return (parts, 0 if pre else 1, pre)
 
 
+# Maven qualifier order (ComparableVersion): pre-releases < release (and its aliases) < sp < unknown.
+_MAVEN_QUALIFIERS = {'alpha': 0, 'a': 0, 'beta': 1, 'b': 1, 'milestone': 2, 'm': 2, 'rc': 3, 'cr': 3,
+                     'snapshot': 4, '': 5, 'ga': 5, 'final': 5, 'release': 5, 'sp': 6}
+
+
+def _maven_items(version):
+    items = []
+    for token in re.findall(r'[0-9]+|[a-z]+', version.lower()):
+        items.append((2, int(token), '') if token.isdigit() else (1, _MAVEN_QUALIFIERS.get(token, 7), token))
+    while items and items[-1] in ((2, 0, ''), (1, 5, items[-1][2])):
+        items.pop()  # trailing zeros and release qualifiers do not change the version
+    return items
+
+
+def maven_compare(left, right):
+    """Compare Maven versions like Maven's ComparableVersion for common forms: 1.10 == 1.10.0,
+    1.0.0.Final == 1.0.0, 1.0-RC1 < 1.0, rc9 < rc10 (numbers compare as integers), 1.0 < 1.0-sp1."""
+    a, b = _maven_items(left), _maven_items(right)
+    padding = (1, 5, '')  # a missing item compares like a release qualifier, or like 0 against a number
+    for x, y in zip(a + [None] * (len(b) - len(a)), b + [None] * (len(a) - len(b))):
+        if x is None:
+            x = (2, 0, '') if y[0] == 2 else padding
+        if y is None:
+            y = (2, 0, '') if x[0] == 2 else padding
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
 def primary_cwe(cwes):
     """The fingerprint weakness: the lowest-numbered CWE (usually the most
     general, so two tools that tag different children still agree)."""
