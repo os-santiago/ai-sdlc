@@ -27,6 +27,12 @@ spec:
     - name: maven-mirror-url
       type: string
       default: ""
+    - name: resolution
+      type: string
+      default: verify
+    - name: cache-layout
+      type: string
+      default: nested
   workspaces:
     - name: source
     - name: maven-cache
@@ -55,6 +61,10 @@ spec:
           value: ["$(params.maven-args[*])"]
         - name: maven-mirror-url
           value: $(params.maven-mirror-url)
+        - name: resolution
+          value: $(params.resolution)
+        - name: cache-layout
+          value: $(params.cache-layout)
       workspaces:
         - name: source
           workspace: source

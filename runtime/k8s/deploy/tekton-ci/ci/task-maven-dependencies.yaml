@@ -1,9 +1,26 @@
 # Resolve one Maven module's complete dependency and plugin set into the
 # shared cache, from trusted inputs only: callers run it on the current
-# base-branch head (tools/tekton_ci_run.py enforces this). It runs the full
-# verify lifecycle with test failures ignored, because Maven resolves test
-# providers and packaging plugins only when those phases execute; an
-# offline maven-build-test needs all of them.
+# base-branch head (tools/tekton_ci_run.py enforces this) or on a merge
+# commit whose merged record was verified again (the delivery controller).
+#
+# Two resolutions (the resolution parameter):
+# - verify (default, operator fills): the full verify lifecycle with test
+#   failures ignored, because Maven resolves test providers and packaging
+#   plugins only when those phases execute. This RUNS the module's tests,
+#   that is repository code, with this Task's egress.
+# - no-tests (the delivery controller's refresh, and
+#   dependency_cache_install.py refresh): verify with -DskipTests -DskipITs
+#   (the test phase is skipped by default, though a POM can override it;
+#   whatever the build binds to compile and package runs, which can include
+#   repository code: build plugins and extensions such as exec, antrun or
+#   Quinoa, Quarkus augmentation, reactor-built annotation processors),
+#   then the pinned maven-dependency-plugin resolves every
+#   declared dependency (all scopes) and plugin, Quarkus' go-offline goal
+#   when the POM declares the Quarkus plugin (test-mode and codegen
+#   dependencies), and the surefire provider surefire would otherwise fetch
+#   lazily at test time (JUnit Platform with its launcher, JUnit 4 or TestNG,
+#   by the frameworks on the test classpath), for the versions the module,
+#   or every project of a reactor, resolves.
 #
 # The maven step runs in the step-image parameter's image. A module whose
 # build-test runs in the browser image (ai-sdlc-maven-build-test-browser) is
@@ -15,6 +32,24 @@
 # Egress: the ai-sdlc.io/ci-egress: fetch label allows DNS and public HTTPS.
 # With the in-cluster dependency proxy, pass maven-mirror-url and narrow the
 # policy to the proxy (docs/operations/tekton-ci.md).
+#
+# Cache layout (the cache-layout parameter): nested (default) writes the
+# Maven repository under repository/ of the workspace, the shared Tekton CI
+# cache that maven-build-test reads; flat makes the workspace root the
+# repository, for a deps-<key> verifier cache work claim, which verification
+# reads as -Dmaven.repo.local.tail=<cachePath> (dependency_cache_install.py).
+#
+# With a repository manager (./install.sh local --repository-manager nexus or
+# --repository-manager-url, docs/operations/repository-manager.md), the
+# installer applies this Task rewritten by
+# tools/tekton_ci_install.py repository_manager_task: the label becomes
+# ai-sdlc.io/ci-egress: repository-manager (no fetch egress: the in-cluster
+# manager's pods only, or for an external manager DNS and its port on the
+# operator's --repository-manager-egress-cidr networks, or on public
+# addresses when none are given), the maven step mounts the ai-sdlc-maven-settings
+# ConfigMap and MAVEN_SETTINGS_FILE names its settings.xml (mirrorOf * to the
+# manager's group). The script then refuses maven-mirror-url and a missing
+# settings file. These committed bytes are the mode without one.
 apiVersion: tekton.dev/v1
 kind: Task
 metadata:
@@ -50,6 +85,18 @@ spec:
       type: string
       default: ""
       description: Optional Maven repository proxy URL (mirrorOf *); empty uses Maven Central.
+    - name: resolution
+      type: string
+      default: verify
+      description: verify (run the verify lifecycle, tests included, failures ignored) or no-tests (resolve without executing tests).
+    - name: cache-layout
+      type: string
+      default: nested
+      description: >-
+        nested (the Maven repository under repository/ of the workspace: the
+        shared Tekton CI cache that maven-build-test reads) or flat (the
+        workspace root is the Maven repository: a deps-<key> verifier cache
+        work claim, which verification mounts as maven.repo.local.tail).
   workspaces:
     - name: source
       description: Contains the checkout under source/.
@@ -257,6 +304,14 @@ spec:
           value: $(workspaces.maven-cache.path)
         - name: MAVEN_MIRROR_URL
           value: $(params.maven-mirror-url)
+        # Empty here; the repository-manager rewrite sets it to the mounted
+        # ai-sdlc-maven-settings settings.xml.
+        - name: MAVEN_SETTINGS_FILE
+          value: ""
+        - name: RESOLUTION
+          value: $(params.resolution)
+        - name: CACHE_LAYOUT
+          value: $(params.cache-layout)
         # Tests run without a container engine: Dev Services and
         # Testcontainers cannot start containers, so services come from
         # the sidecars above.
@@ -287,9 +342,27 @@ spec:
         matches "$SERVICES" '(none|postgres|mongodb)(,(none|postgres|mongodb))*' \
           || { echo 'unsupported services value' >&2; exit 2; }
         [ -f "$SOURCE/$MODULE/pom.xml" ] || { echo "no pom.xml in $MODULE" >&2; exit 2; }
+        case "${RESOLUTION:-verify}" in
+          verify|no-tests) ;;
+          *) echo 'resolution must be verify or no-tests' >&2; exit 2;;
+        esac
+        case "${CACHE_LAYOUT:-nested}" in
+          nested) repository="$CACHE/repository";;
+          flat) repository="$CACHE";;
+          *) echo 'cache-layout must be nested or flat' >&2; exit 2;;
+        esac
         mkdir -p "$HOME/.m2"
         settings="$HOME/.m2/settings.xml"
-        if [ -n "$MAVEN_MIRROR_URL" ]; then
+        if [ -n "${MAVEN_SETTINGS_FILE:-}" ]; then
+          # Repository manager mode: its consumer settings are the only
+          # source; the egress label reaches nothing else.
+          [ -z "$MAVEN_MIRROR_URL" ] \
+            || { echo 'maven-mirror-url is not accepted with the repository manager' >&2; exit 2; }
+          [ -s "$MAVEN_SETTINGS_FILE" ] \
+            || { echo 'the repository manager settings (ConfigMap ai-sdlc-maven-settings) are missing' >&2; exit 2; }
+          settings="$MAVEN_SETTINGS_FILE"
+          echo "Resolving through the repository manager"
+        elif [ -n "$MAVEN_MIRROR_URL" ]; then
           matches "$MAVEN_MIRROR_URL" 'https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?' \
             || { echo 'invalid Maven mirror URL' >&2; exit 2; }
           printf '%s\n' '<settings><mirrors><mirror><id>ai-sdlc-proxy</id><mirrorOf>*</mirrorOf>' \
@@ -297,7 +370,7 @@ spec:
         else
           printf '%s\n' '<settings/>' > "$settings"
         fi
-        set -- "-Dmaven.repo.local=$CACHE/repository" -Dmaven.test.failure.ignore=true "$@"
+        set -- "-Dmaven.repo.local=$repository" -Dmaven.test.failure.ignore=true "$@"
         case ",$SERVICES," in
           *,postgres,*)
             export QUARKUS_DATASOURCE_USERNAME=ci
@@ -308,8 +381,49 @@ spec:
           *,mongodb,*) export QUARKUS_MONGODB_CONNECTION_STRING=mongodb://127.0.0.1:27017;;
         esac
         cd "$SOURCE/$MODULE"
-        echo "Resolving dependencies for module $MODULE (services: $SERVICES)"
-        mvn -B -ntp -s "$settings" "$@" verify 2>&1 | tee /tmp/maven.log
+        echo "Resolving dependencies for module $MODULE (services: $SERVICES, resolution: ${RESOLUTION:-verify})"
+        if [ "${RESOLUTION:-verify}" = verify ]; then
+          mvn -B -ntp -s "$settings" "$@" verify 2>&1 | tee /tmp/maven.log
+          exit 0
+        fi
+        # no-tests: the test phase is skipped by default (a POM can override
+        # it); what the build binds to compile and package still runs. Every
+        # step must pass; the step exits with the first failing Maven exit code.
+        dep=org.apache.maven.plugins:maven-dependency-plugin:3.8.1
+        step() { mvn -B -ntp -s "$settings" "$@" 2>&1 | tee -a /tmp/maven.log; }
+        : > /tmp/maven.log
+        step "$@" -DskipTests -DskipITs verify
+        # Listings accumulate over every project of a reactor (module "."):
+        # appendOutput, files truncated once here.
+        : > /tmp/plugins.txt
+        : > /tmp/frameworks.txt
+        step "$@" "$dep:resolve"
+        step "$@" -DoutputFile=/tmp/plugins.txt -DappendOutput=true "$dep:resolve-plugins"
+        step "$@" -DoutputFile=/tmp/frameworks.txt -DappendOutput=true \
+          -DincludeArtifactIds=junit-platform-engine,junit,testng "$dep:list"
+        if grep -q '<artifactId>quarkus-maven-plugin</artifactId>' pom.xml; then
+          step "$@" quarkus:go-offline
+        fi
+        # The test provider surefire selects at test time, which it would
+        # fetch lazily: JUnit Platform when an engine is on a test classpath,
+        # otherwise JUnit 4 (junit4, and junit47 for parallel runs) when
+        # junit:junit is, and TestNG when org.testng:testng is.
+        framework() { sed -n "s/^ *$1:jar:\([0-9A-Za-z.-]\{1,40\}\):.*/\1/p" /tmp/frameworks.txt | sort -u; }
+        engines="$(framework 'org\.junit\.platform:junit-platform-engine')"
+        junit4="$(framework 'junit:junit')"
+        testng="$(framework 'org\.testng:testng')"
+        providers=""
+        if [ -n "$engines" ]; then providers="surefire-junit-platform"
+        elif [ -n "$junit4" ]; then providers="surefire-junit4 surefire-junit47"; fi
+        [ -z "$testng" ] || providers="$providers surefire-testng"
+        for version in $(sed -n 's/^ *org\.apache\.maven\.plugins:maven-\(surefire\|failsafe\)-plugin:maven-plugin:\([0-9A-Za-z.-]\{1,40\}\)\(:.*\)\{0,1\}$/\2/p' /tmp/plugins.txt | sort -u); do
+          for provider in $providers; do
+            step "$@" "$dep:get" -Dartifact=org.apache.maven.surefire:"$provider":"$version"
+          done
+        done
+        for version in $engines; do
+          step "$@" "$dep:get" -Dartifact=org.junit.platform:junit-platform-launcher:"$version"
+        done
     - name: summarize
       image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
       computeResources:

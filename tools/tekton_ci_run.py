@@ -216,15 +216,39 @@ def maven_image(repository, revision, module, base_image, registry_address, runt
                         module, runtime_class)
 
 
-def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False):
+# A verifier cache work claim (tools/dependency_cache_install.py refresh):
+# the catalog admission admits it for maven-dependencies, for administrators.
+WORK_CLAIM = re.compile(r'deps-[0-9a-f]{64}')
+
+
+RESOLUTIONS = ('verify', 'no-tests')
+
+
+def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False, claim=None,
+                       resolution='verify'):
+    """The cache fill; claim, when set, is a deps-<key> verifier cache work
+    claim instead of the repository's shared cache. resolution verify runs
+    the module's tests (failures ignored); no-tests skips the test phase by
+    default and resolves the test-time artifacts explicitly; what the build
+    binds to compile and package still runs (task-maven-dependencies.yaml)."""
+    if resolution not in RESOLUTIONS:
+        raise ValueError('resolution must be verify or no-tests')
     if mirror_url and not MIRROR.fullmatch(mirror_url):
         raise ValueError('Invalid Maven mirror URL')
+    if claim is not None and not WORK_CLAIM.fullmatch(claim):
+        raise ValueError('The cache claim must be a deps-<key> work claim')
     return pipeline_run(browser_pipeline('ai-sdlc-maven-dependencies', browser), repository, revision,
                         [{'name': 'module', 'value': validate_path(module)},
                          {'name': 'services', 'value': validate_services(services)},
                          {'name': 'maven-args', 'value': validate_maven_args(maven_args)},
-                         {'name': 'maven-mirror-url', 'value': mirror_url}],
-                        [{'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton_ci_install.cache_claim(repository.lower())}}],
+                         {'name': 'maven-mirror-url', 'value': mirror_url},
+                         {'name': 'resolution', 'value': resolution},
+                         # A deps-<key> verifier cache is read as the Maven
+                         # repository itself (maven.repo.local.tail=<claim
+                         # root>); the shared CI cache keeps repository/.
+                         {'name': 'cache-layout', 'value': 'flat' if claim else 'nested'}],
+                        [{'name': 'maven-cache', 'persistentVolumeClaim': {
+                            'claimName': claim or tekton_ci_install.cache_claim(repository.lower())}}],
                         module)
 
 
@@ -431,7 +455,8 @@ def render_from_args(args, project, browser=None):
             raise ValueError('maven-image packages with fixed arguments and no services')
         return maven_image(repository, args.revision, args.module, args.base_image or '', args.registry_address or '',
                            runtime_class)
-    return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser)
+    return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser,
+                              resolution=getattr(args, 'resolution', 'verify'))
 
 
 def render_runs(args, project):
@@ -459,6 +484,10 @@ def main(argv=None):
     parser.add_argument('--services', help='Comma-separated services; defaults to the catalog entry or none')
     parser.add_argument('--maven-arg', action='append', default=None, help='Extra Maven switch; replaces the catalog arguments')
     parser.add_argument('--maven-mirror-url', default='', help='maven-dependencies: Maven proxy URL; dependency-audit (maven): Maven registry, Central or the proxy')
+    parser.add_argument('--resolution', choices=RESOLUTIONS, default='verify',
+                        help='maven-dependencies: verify runs the module tests (failures ignored); no-tests skips the '
+                             'test phase by default and resolves test-time artifacts explicitly (compile and package '
+                             'still run the build plugins the POM binds)')
     parser.add_argument('--directory', help='npm-lock-update: directory with package-lock.json; dependency-audit: the target directory or module')
     parser.add_argument('--ecosystem', choices=['npm', 'maven'], help='dependency-audit: npm or maven')
     parser.add_argument('--mode', default='update', choices=['update', 'audit-fix'])

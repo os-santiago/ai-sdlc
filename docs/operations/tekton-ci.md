@@ -514,9 +514,13 @@ public HTTPS.
 The catalog also ships `ai-sdlc-ci-repository-manager`: pods labelled
 `ai-sdlc.io/ci-egress: repository-manager` reach only the in-cluster
 [repository manager](repository-manager.md) pods on TCP 8081, with no DNS.
-Only `maven-dependency-overlay` carries that label: a trusted stage whose
-only inputs are release coordinates. A task that runs candidate code never
-carries it.
+Only trusted dependency stages carry it, never a task that runs candidate
+code: `maven-dependency-overlay`, whose only inputs are release coordinates,
+and, with a repository manager selected, `maven-dependencies`, which the
+installer applies with that label instead of `fetch` and with the manager's
+consumer settings mounted
+([dependency cache](dependency-cache.md#the-ci-side-of-the-contract) describes the
+mode); the committed `maven-dependencies` bytes stay the public-HTTPS mode.
 
 ### Security boundaries and network exposure
 
@@ -532,17 +536,25 @@ code, so the build and test phases are equally untrusted; they run only in
   repository code, and reach only the API server; the chart grants and
   bounds that account only with `--dependency-overlay`
   ([candidate overlays](dependency-cache.md#candidate-overlays)). No `valueFrom` or `envFrom`
-  appears in any Task, and the only Secret volume is the registry push
-  credential, in the push step of `oci-image-append` (tests enforce this).
+  appears in any committed Task, and the only Secret volume is the registry
+  push credential, in the push step of `oci-image-append` (tests enforce
+  this). The one installer-applied exception: with an external repository
+  manager and a reader credential, the repository-manager mode of
+  `maven-dependencies` reads that read-only credential into its maven step
+  (`secretKeyRef`).
 - **Admission.** The `ai-sdlc-ci-pipelineruns` ValidatingAdmissionPolicy admits
   a PipelineRun in `ai-sdlc-ci` only when it references a catalog pipeline,
   uses the runner account without a token (also in per-task overrides), and
   sets no `ai-sdlc.io/ci-egress` label on the run or a per-task override
   (labels propagate to pods, where the network policy reads them), and binds
   only a fresh `source` claim (no data source or pre-bound volume) and a
-  repository cache, read-only except for `maven-dependencies`. Only cluster
-  administrators may create `maven-dependencies` runs (plain or `-browser`), which write a cache,
-  and `maven-image` runs, which push to the delivery registry; `maven-image`,
+  repository cache, read-only except for `maven-dependencies` (which an
+  administrator may also bind to a `deps-<64 hex>` verifier cache work
+  claim). Only cluster administrators and the delivery controller (its
+  [dependency refresh](delivery-controller.md#dependency-refresh), limited by
+  the chart's own policy) may create `maven-dependencies` runs (plain or
+  `-browser`), which write a cache, and `maven-image` runs, which push to the
+  delivery registry; `maven-image`,
   like `maven-build-test`, must run `build-test` under the sandbox runtime
   class and the candidate quota.
   Admission cannot read GitHub or compute the claim digest, so the rules that

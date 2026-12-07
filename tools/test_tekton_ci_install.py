@@ -432,6 +432,17 @@ class InstallerOptionTests(unittest.TestCase):
             self.assertEqual(shared['cacheStorageClass'], 'ai-sdlc-shared')
             self.assertRegex(shared['appliedAdmissionPolicySHA256'], r'^[0-9a-f]{64}$')
             self.assertNotIn('appliedAdmissionPolicySHA256', report)
+            self.assertEqual(report['mavenDependencies'], {'egress': 'fetch'})
+            # With a repository manager the dependency Task is rewritten
+            # before ownership is checked and before anything is applied.
+            selection = {'mode': 'external', 'credential': True}
+            seen = []
+            with patch.object(tekton, 'repository_manager_task', side_effect=lambda items, s: seen.append(s) or items):
+                managed = tekton.install(Mock(), ['kubectl'], UID, Path('/nonexistent'), '5m', ['a/b'], repository_manager=selection)
+            self.assertEqual(seen, [selection])
+            self.assertEqual({k: v for k, v in managed['mavenDependencies'].items() if k != 'appliedTaskSHA256'},
+                             {'egress': 'repository-manager', 'settingsConfigMap': 'ai-sdlc-ci/ai-sdlc-maven-settings', 'credential': True})
+            self.assertRegex(managed['mavenDependencies']['appliedTaskSHA256'], r'^[0-9a-f]{64}$')
             del calls[calls.index('verify', 1):]
         self.assertEqual(calls, ['verify', 'objects', 'own', ('apply', 'tekton'), 'ready', 'objects',
                                  ('quotas', {'candidate': 1, 'fetch': 1}), 'own',

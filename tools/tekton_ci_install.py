@@ -499,7 +499,76 @@ def shared_placement(items):
     return items
 
 
-def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None, pod_template=None, cache_storage_class=None):
+# The repository manager consumer contract (tools/repository_manager_install.py,
+# docs/operations/repository-manager.md): the ConfigMap the installer
+# publishes in ai-sdlc-ci, the egress label its NetworkPolicies admit, and the
+# Secret of an external manager's reader credential.
+MAVEN_SETTINGS_CONFIGMAP = 'ai-sdlc-maven-settings'
+MAVEN_SETTINGS_DIR = '/etc/ai-sdlc/repository-manager'
+REPOSITORY_MANAGER_EGRESS = 'repository-manager'
+REPOSITORY_MANAGER_CREDENTIAL = 'ai-sdlc-repository-manager-credential'
+EGRESS_LABEL = 'ai-sdlc.io/ci-egress'
+
+
+def repository_manager_task(items, selection):
+    """Rewrite the maven-dependencies Task to resolve through the repository
+    manager: its pods carry the repository-manager egress label instead of
+    fetch (the in-cluster manager's pods only; for an external manager DNS
+    and its port on --repository-manager-egress-cidr networks, or on public
+    addresses when none are given), and its maven step
+    mounts the consumer settings read-only and names them in
+    MAVEN_SETTINGS_FILE, so the script uses them and refuses a mirror URL.
+    With an external manager's reader credential (which the installer
+    accepts only together with --repository-manager-egress-cidr), the maven
+    step reads it from the installer-owned Secret into the two variables the
+    settings reference; the Task never holds it. In the verify resolution the
+    module's tests run in that step and inherit the variables; in the
+    no-tests resolution, which the delivery refresh and
+    dependency_cache_install.py refresh use, the test phase is skipped by
+    default, but whatever the build binds to compile and package (which can
+    include repository code) can read them. selection is None (the committed
+    bytes, unchanged) or {'mode': 'nexus'|'external', 'credential': bool}.
+    The -browser pipelines use the same Task, so both fills follow."""
+    if selection is None:
+        return items
+    if selection.get('mode') not in ('nexus', 'external') or type(selection.get('credential')) is not bool \
+            or (selection['credential'] and selection['mode'] != 'external'):
+        raise ValueError('Unsupported repository manager selection for the dependency Task')
+    tasks = [i for i in items if i['kind'] == 'Task' and i['metadata']['name'] == 'maven-dependencies']
+    if len(tasks) != 1:
+        raise ValueError('The catalog must hold exactly one maven-dependencies Task')
+    task = tasks[0]
+    labels = task['metadata'].get('labels', {})
+    spec = task['spec']
+    steps = [s for s in spec.get('steps', []) if s.get('name') == 'maven']
+    if labels.get(EGRESS_LABEL) != 'fetch' or len(steps) != 1:
+        raise ValueError('The maven-dependencies Task is not the reviewed fetch Task')
+    step = steps[0]
+    env = step.get('env', [])
+    settings = [e for e in env if e.get('name') == 'MAVEN_SETTINGS_FILE']
+    if len(settings) != 1 or settings[0].get('value', '') != '' or any(
+            v.get('name') == 'repository-manager-settings' for v in spec.get('volumes', [])):
+        raise ValueError('The maven-dependencies Task lacks the reviewed MAVEN_SETTINGS_FILE variable')
+    labels[EGRESS_LABEL] = REPOSITORY_MANAGER_EGRESS
+    # optional: a missing ConfigMap (removed contract) leaves the directory
+    # empty and the script stops with a named error instead of a pod that
+    # never starts.
+    spec.setdefault('volumes', []).append({'name': 'repository-manager-settings', 'configMap': {
+        'name': MAVEN_SETTINGS_CONFIGMAP, 'optional': True, 'defaultMode': 0o444,
+        'items': [{'key': 'settings.xml', 'path': 'settings.xml'}]}})
+    step.setdefault('volumeMounts', []).append({'name': 'repository-manager-settings', 'mountPath': MAVEN_SETTINGS_DIR,
+                                                'readOnly': True})
+    settings[0]['value'] = MAVEN_SETTINGS_DIR + '/settings.xml'
+    if selection['credential']:
+        for name, key in (('AI_SDLC_REPOSITORY_MANAGER_USERNAME', 'username'),
+                          ('AI_SDLC_REPOSITORY_MANAGER_PASSWORD', 'password')):
+            env.append({'name': name, 'valueFrom': {'secretKeyRef': {
+                'name': REPOSITORY_MANAGER_CREDENTIAL, 'key': key, 'optional': True}}})
+    return items
+
+
+def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None, pod_template=None, cache_storage_class=None,
+            repository_manager=None):
     quotas = quotas or pod_quotas()
     lock, lock_digest = lockfile()
     config, config_digest = configuration()
@@ -514,6 +583,12 @@ def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None
     # Tekton kinds are only known to kubectl once the CRDs are established.
     ci = apply_pod_quotas(desired_ci(objects(run, kubectl, b'\n---\n'.join(ci_raw[name] for name in CI_FILES)) + claims,
                                      cluster_uid), quotas)
+    ci = repository_manager_task(ci, repository_manager)
+    task_digest = None
+    if repository_manager is not None:
+        # The applied Task differs from the committed bytes in ciSHA256.
+        task_digest = digest(json.dumps([i for i in ci if i['kind'] == 'Task' and i.get('metadata', {}).get('name') == 'maven-dependencies'],
+                                        sort_keys=True, separators=(',', ':')).encode())
     policy_digest = None
     if cache_storage_class:
         ci = shared_placement(ci)
@@ -540,6 +615,9 @@ def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None
                 **({'cacheStorageClass': cache_storage_class, 'admittedPlacement': 'sandbox-workers',
                     'appliedAdmissionPolicySHA256': policy_digest}
                    if cache_storage_class else {}),
+                mavenDependencies=({'egress': REPOSITORY_MANAGER_EGRESS, 'settingsConfigMap': CI_NAMESPACE + '/' + MAVEN_SETTINGS_CONFIGMAP,
+                                    'credential': repository_manager['credential'], 'appliedTaskSHA256': task_digest}
+                                   if repository_manager is not None else {'egress': 'fetch'}),
                 cacheClaims={r: cache_claim(r) for r in sorted(set(repositories))})
 
 

@@ -2,7 +2,9 @@
 // production each merged change of the installed project manifest's delivery
 // section (docs/operations/delivery-controller.md). It is deterministic: no
 // model, no issue content, no inbox. It reads verified merged records from
-// the journal, creates only ai-sdlc-maven-image PipelineRuns in ai-sdlc-ci,
+// the journal, creates only ai-sdlc-maven-image PipelineRuns in ai-sdlc-ci
+// (and, with a repository manager, the maven-dependencies refresh of a merge
+// that changed dependency key files),
 // reads only the pinned delivery registry, and patches only the manifest's
 // Deployments in the authority policy's environment.
 package main
@@ -15,8 +17,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
@@ -77,7 +83,16 @@ func loadScope(policyFile, manifestFile string) (deliveryflow.Installed, error) 
 		return deliveryflow.Installed{}, deliveryflow.ErrDeliveryFlow
 	}
 	installed = &manifest
-	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section}, nil
+	modules := map[string]project.TektonModule{}
+	if manifest.Tekton != nil {
+		for name, module := range manifest.Tekton.Modules {
+			module.Services = slices.Clone(module.Services)
+			module.MavenArgs = slices.Clone(module.MavenArgs)
+			modules[name] = module
+		}
+	}
+	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section,
+		Tekton: modules, DependencyGlobs: manifest.DependencyKeyGlobs()}, nil
 }
 
 func duration(name string, fallback, low, high time.Duration) (time.Duration, error) {
@@ -113,7 +128,43 @@ func settings() (deliveryflow.Settings, error) {
 	if s.Poll, err = duration("AI_SDLC_DELIVERY_POLL", 5*time.Second, time.Second, time.Minute); err != nil {
 		return s, err
 	}
+	// The chart sets it only with a repository manager (delivery.dependencyRefresh).
+	switch os.Getenv("AI_SDLC_DELIVERY_DEPENDENCY_REFRESH") {
+	case "", "false":
+	case "true":
+		s.DependencyRefresh = true
+	default:
+		return s, errors.New("invalid AI_SDLC_DELIVERY_DEPENDENCY_REFRESH")
+	}
 	return s, nil
+}
+
+// tasks is the Tekton Task resource; the controller may only get the
+// maven-dependencies Task in ai-sdlc-ci (chart Role, resourceNames).
+var tasks = schema.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "tasks"}
+
+// taskEgress reads the egress label of the installed maven-dependencies Task.
+func taskEgress(ctx context.Context, client dynamic.Interface) (string, error) {
+	task, err := client.Resource(tasks).Namespace(tektontasks.Namespace).Get(ctx, "maven-dependencies", metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	return task.GetLabels()["ai-sdlc.io/ci-egress"], nil
+}
+
+var configMaps = schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+// refreshSettings reports whether the repository manager's consumer settings
+// are published (a get limited by the chart Role to this ConfigMap).
+func refreshSettings(ctx context.Context, client dynamic.Interface) error {
+	settings, err := client.Resource(configMaps).Namespace(tektontasks.Namespace).Get(ctx, "ai-sdlc-maven-settings", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if value, _, _ := unstructured.NestedString(settings.Object, "data", "settings.xml"); value == "" {
+		return errors.New("repository manager settings are empty")
+	}
+	return nil
 }
 
 func run() error {
@@ -162,7 +213,9 @@ func run() error {
 		Journal: db, Load: load, Pipelines: tektontasks.DynamicCluster{Client: client},
 		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
 		Prober: deliveryflow.HTTPProber{}, Lookup: net.DefaultResolver.LookupHost, Settings: s,
-		Log: func(line string) { log.Print(line) },
+		TaskEgress:      func(ctx context.Context) (string, error) { return taskEgress(ctx, client) },
+		RefreshSettings: func(ctx context.Context) error { return refreshSettings(ctx, client) },
+		Log:             func(line string) { log.Print(line) },
 	}
 	stop := bootstrap.Periodic(s.Poll, func(ctx context.Context) {
 		state, err := controller.PollOnce(ctx)

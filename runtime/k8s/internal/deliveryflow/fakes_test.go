@@ -54,6 +54,9 @@ type memoryJournal struct {
 	renewErr func() error
 	// transientReads fails that many source reads of enqueued merges.
 	transientReads int
+	// pending and pendingErr answer DeliveryRefreshPending.
+	pending    bool
+	pendingErr error
 }
 
 func newJournal() *memoryJournal {
@@ -204,6 +207,13 @@ func (m *memoryJournal) FinishDelivery(ctx context.Context, run *store.DeliveryR
 }
 
 func (m *memoryJournal) RecoverDeliveries(ctx context.Context) (int, error) { return 0, nil }
+
+func (m *memoryJournal) DeliveryRefreshPending(ctx context.Context, run *store.DeliveryRun) (bool, error) {
+	if m.pendingErr != nil {
+		return false, m.pendingErr
+	}
+	return m.pending, nil
+}
 
 func (m *memoryJournal) run(module string) *store.DeliveryRun {
 	for _, r := range m.runs {

@@ -79,7 +79,36 @@ class OptionTests(unittest.TestCase):
             'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/', 'credential': False,
             'consumerSettings': 'ai-sdlc-ci/ai-sdlc-maven-settings',
             'consumerLabel': {'ai-sdlc.io/ci-egress': 'repository-manager'},
+            'dependencyTask': 'maven-dependencies resolves through the manager (egress label repository-manager)',
+            'deliveryRefresh': 'off: an external manager needs --repository-manager-egress-cidr',
             'consumerEgress': {'port': 443, 'cidrs': 'public'}})
+
+    def test_external_credential_and_delivery_refresh_need_pinned_egress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            credential = Path(tmp) / 'credential'
+            credential.write_text('reader:fixture-not-a-secret\n')
+            url = 'https://nexus.example.com/repository/maven-public/'
+            with self.assertRaisesRegex(ValueError, 'requires --repository-manager-egress-cidr'):
+                self.plan('--repository-manager-url', url, '--repository-manager-credential-file', str(credential))
+            _, report = self.plan('--repository-manager-url', url, '--repository-manager-credential-file', str(credential),
+                                  '--repository-manager-egress-cidr', '10.20.0.0/16')
+            self.assertTrue(report['repositoryManager']['credential'])
+            self.assertEqual(report['repositoryManager']['deliveryRefresh'], 'allowed')
+        self.assertTrue(rm.refresh_allowed({'mode': 'nexus', 'upstreamCIDRs': []}))
+        self.assertFalse(rm.refresh_allowed({'mode': 'external', 'egressCIDRs': []}))
+        self.assertTrue(rm.refresh_allowed({'mode': 'external', 'egressCIDRs': ['10.20.0.0/16']}))
+        self.assertFalse(rm.refresh_allowed(None))
+
+    def test_the_dependency_task_selection_never_carries_the_credential(self):
+        self.assertIsNone(rm.task_selection(None))
+        self.assertEqual(rm.task_selection({'mode': 'nexus', 'upstreamCIDRs': []}), {'mode': 'nexus', 'credential': False})
+        external = {'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/', 'port': 443, 'egressCIDRs': [],
+                    'credential': {'username': 'reader', 'password': 'fixture-not-a-secret'}}
+        selection = rm.task_selection(external)
+        self.assertEqual(selection, {'mode': 'external', 'credential': True})
+        self.assertNotIn('fixture-not-a-secret', json.dumps(selection))
+        _, report = self.plan(*NEXUS)
+        self.assertIn('repository-manager', report['repositoryManager']['dependencyTask'])
 
     def test_invalid_selections_fail_before_any_effect(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -45,7 +45,7 @@ var (
 	ErrDeliveryChangedPaths = errors.New("merged change has no verified changed paths")
 )
 
-// Delivery run states, stages, effect kinds, outcomes and reasons (0052).
+// Delivery run states, stages, effect kinds, outcomes and reasons (0052, 0062).
 const (
 	DeliveryQueued      = "queued"
 	DeliveryClaimed     = "claimed"
@@ -66,6 +66,11 @@ const (
 	EffectSmoke       = "smoke"
 	EffectRollback    = "rollback"
 	EffectRecovery    = "recovery"
+	// EffectDependencyRefresh and EffectDependencyRefreshBrowser are the
+	// maven-dependencies runs that refresh the shared Maven cache before a
+	// merge that changed dependency key files is packaged (0062).
+	EffectDependencyRefresh        = "dependency-refresh"
+	EffectDependencyRefreshBrowser = "dependency-refresh-browser"
 
 	OutcomeSucceeded = "succeeded"
 	OutcomeFailed    = "failed"
@@ -75,14 +80,14 @@ const (
 // DeliveryReasons is the closed reason vocabulary of a finished run.
 var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown", "module-unselected", "source-unverified", "deployment-unavailable", "expired",
 	"uncertain", "build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch", "patch-precondition",
-	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed"}
+	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed", "dependency-refresh-failed", "dependency-refresh-timeout"}
 
 // DeliveryCauses are the failures a rollback answered.
 var DeliveryCauses = []string{"rollout-timeout", "rollout-failed", "smoke-failed"}
 
 // DeliveryEffectDiagnostics is the closed diagnostic vocabulary of a failed effect.
 var DeliveryEffectDiagnostics = []string{"build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch",
-	"patch-precondition", "patch-failed", "rollout-timeout", "rollout-failed", "smoke-failed"}
+	"patch-precondition", "patch-failed", "rollout-timeout", "rollout-failed", "smoke-failed", "dependency-refresh-failed", "dependency-refresh-timeout"}
 
 // preClaimStops are the reasons a run may be recorded already stopped,
 // before any claim or effect.
@@ -96,7 +101,7 @@ var (
 	deliveryUID       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	deliveryRepo      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 	deliveryStages    = []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify}
-	deliveryKinds     = []string{EffectPipelineRun, EffectRelease, EffectPatch, EffectRollout, EffectSmoke, EffectRollback, EffectRecovery}
+	deliveryKinds     = []string{EffectPipelineRun, EffectRelease, EffectPatch, EffectRollout, EffectSmoke, EffectRollback, EffectRecovery, EffectDependencyRefresh, EffectDependencyRefreshBrowser}
 	deliveryOutcomes  = []string{OutcomeSucceeded, OutcomeFailed, OutcomeNotSent}
 	deliveryTerminals = []string{DeliverySucceeded, DeliveryFailed, DeliveryStopped, DeliveryQuarantined}
 )
@@ -354,6 +359,35 @@ func (db *DB) EnqueueDelivery(ctx context.Context, source MergedBuildSource, pla
 		}
 		return nil
 	}))
+}
+
+// DeliveryRefreshPending reports whether an earlier run of the claimed
+// run's module may have left a dependency refresh undone: a run of an older
+// merge, merged after the newest run of the module whose image build or
+// dependency refresh succeeded, that itself never built (superseded, stopped,
+// failed, quarantined or expired). Its merge's dependency change is part of
+// this run's tree, but not of its changed paths. A cache that a later build
+// or refresh proved sufficient ends the obligation. Read-only.
+func (db *DB) DeliveryRefreshPending(ctx context.Context, run *DeliveryRun) (bool, error) {
+	if run == nil || !deliveryRunID.MatchString(run.ID) || !deliveryRepo.MatchString(run.Repository) || !deliveryModule.MatchString(run.Module) {
+		return false, ErrDelivery
+	}
+	var pending bool
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `WITH proven AS (
+   SELECT max(r.merged_at) AS at FROM delivery_runs r JOIN delivery_effects e ON e.run_id=r.id
+   WHERE r.repository=$1 AND r.module=$2 AND r.merged_at<$3 AND e.outcome='succeeded'
+     AND e.kind IN ('pipeline-run','dependency-refresh','dependency-refresh-browser'))
+ SELECT EXISTS(SELECT 1 FROM delivery_runs o, proven
+   WHERE o.repository=$1 AND o.module=$2 AND o.merged_at<$3 AND o.id<>$4
+     AND o.merged_at>COALESCE(proven.at,'-infinity'::timestamptz) AND o.state IN ('stopped','failed','quarantined')
+     AND NOT EXISTS(SELECT 1 FROM delivery_effects x WHERE x.run_id=o.id AND x.kind='pipeline-run' AND x.outcome='succeeded'))`,
+			run.Repository, run.Module, run.MergedAt, run.ID).Scan(&pending)
+	})
+	if err != nil {
+		return false, ErrDelivery
+	}
+	return pending, nil
 }
 
 // DeliveryRun is one claimed run.

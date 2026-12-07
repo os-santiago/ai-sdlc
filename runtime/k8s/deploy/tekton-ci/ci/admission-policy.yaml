@@ -3,9 +3,11 @@
 # propagate from the PipelineRun to its pods, where network-policy.yaml reads
 # them), and only the reviewed workspace bindings: a fresh source claim
 # without a data source, and a repository cache that is read-only except for
-# maven-dependencies. Writing a cache (maven-dependencies and its browser
-# variant) and pushing an image to the delivery registry (maven-image) are
-# limited to cluster administrators; that its revision is the current
+# maven-dependencies (which an administrator may also bind to a deps-<key>
+# verifier cache work claim, docs/operations/dependency-cache.md). Writing a
+# cache (maven-dependencies and its browser variant) and pushing an image to
+# the delivery registry (maven-image) are limited to cluster administrators
+# and the delivery controller; that its revision is the current
 # base-branch head and its claim belongs to its repository is checked by the caller
 # (tools/tekton_ci_run.py, internal/tektontasks), because admission can
 # neither read GitHub nor compute the claim digest. Tekton accepts no inline
@@ -102,10 +104,19 @@ spec:
         (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
           !has(s.metadata) || !has(s.metadata.labels) || !('ai-sdlc.io/ci-egress' in s.metadata.labels)))
       message: egress labels come only from the reviewed Tasks
+    # Besides cluster administrators, the delivery controller may refresh its
+    # repository's cache after a merge that changed dependency key files, and
+    # only with a repository manager: the chart renders its
+    # ai-sdlc-delivery-controller-pipelineruns policy with these pipelines
+    # only under delivery.dependencyRefresh, and limits them to its own
+    # repository, cache claim, manifest modules and their reviewed services
+    # and Maven arguments, with no mirror URL
+    # (docs/operations/delivery-controller.md#dependency-refresh).
     - expression: >-
         !(object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
-        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')
-      message: only cluster administrators may run maven-dependencies (and its browser variant), which writes a shared cache
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
+      message: only cluster administrators and the delivery controller may run maven-dependencies (and its browser variant), which writes a shared cache
     # The dependency overlay pipeline (epic #1035 step 2) seals what it
     # resolves into the verifier namespace. Besides cluster administrators,
     # only the verifier may run it; the chart's
@@ -158,16 +169,22 @@ spec:
            w.configMap.name.startsWith('ai-sdlc-candidate-') &&
            object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser']) ||
           (w.name == 'maven-cache' && w.all(k, k in ['name', 'persistentVolumeClaim']) && has(w.persistentVolumeClaim) &&
-           w.persistentVolumeClaim.claimName.startsWith('ai-sdlc-ci-maven-cache-') &&
-           (object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] ||
-            (has(w.persistentVolumeClaim.readOnly) && w.persistentVolumeClaim.readOnly == true))) ||
+           ((w.persistentVolumeClaim.claimName.startsWith('ai-sdlc-ci-maven-cache-') &&
+             (object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] ||
+              (has(w.persistentVolumeClaim.readOnly) && w.persistentVolumeClaim.readOnly == true))) ||
+            (w.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$') &&
+             object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] &&
+             request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins')))) ||
           (w.name == 'overlay' && w.all(k, k in ['name', 'persistentVolumeClaim']) && has(w.persistentVolumeClaim) &&
            w.persistentVolumeClaim.all(k, k in ['claimName']) &&
            w.persistentVolumeClaim.claimName.matches('^deps-overlay-[0-9a-f]{64}$') &&
            object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay') ||
           (w.name == 'maven-settings' && w.all(k, k in ['name', 'configMap']) && w.configMap.all(k, k in ['name']) &&
            w.configMap.name == 'ai-sdlc-maven-settings' && object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay'))
-      message: workspaces are a fresh source claim, a candidate ConfigMap, a repository cache (read-only except for maven-dependencies), and for the dependency overlay pipeline its work claim and the repository manager settings
+      message: >-
+        workspaces are a fresh source claim, a candidate ConfigMap, a repository cache (read-only except for
+        maven-dependencies, which an administrator may also point at a deps-<key> verifier cache work claim), and for
+        the dependency overlay pipeline its work claim and the repository manager settings
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

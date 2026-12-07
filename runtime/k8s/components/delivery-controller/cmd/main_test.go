@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -54,6 +55,10 @@ func TestLoadScopeInstallsTheBoundManifestAndClearsItOnRefusal(t *testing.T) {
 	if !project.Supported(manifest.Repository) {
 		t.Fatal("the bound manifest was not installed as the project scope")
 	}
+	// The dependency refresh reads the manifest's tekton modules and keyGlobs.
+	if !slices.Equal(installed.DependencyGlobs, manifest.DependencyKeyGlobs()) || len(installed.Tekton) != len(manifest.Tekton.Modules) {
+		t.Fatalf("refresh scope: %+v", installed)
+	}
 	// A policy that binds another manifest is refused and clears the scope.
 	policy.ProjectSHA256 = "a" + manifest.Digest()[1:]
 	if manifest.Digest()[0] == 'a' {
@@ -65,5 +70,22 @@ func TestLoadScopeInstallsTheBoundManifestAndClearsItOnRefusal(t *testing.T) {
 	}
 	if project.Supported(manifest.Repository) {
 		t.Fatal("a refused reload left the previous scope installed")
+	}
+}
+
+func TestSettingsReadTheDependencyRefreshSwitch(t *testing.T) {
+	t.Setenv("AI_SDLC_DELIVERY_REGISTRY", "registry.ai-sdlc-delivery.svc.cluster.local:5000")
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		t.Setenv("AI_SDLC_DELIVERY_DEPENDENCY_REFRESH", value)
+		s, err := settings()
+		if err != nil || s.DependencyRefresh != want {
+			t.Fatal(value, s.DependencyRefresh, err)
+		}
+	}
+	for _, bad := range []string{"1", "yes", "TRUE"} {
+		t.Setenv("AI_SDLC_DELIVERY_DEPENDENCY_REFRESH", bad)
+		if _, err := settings(); err == nil {
+			t.Fatal("accepted", bad)
+		}
 	}
 }

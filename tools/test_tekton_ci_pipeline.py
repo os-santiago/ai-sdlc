@@ -59,6 +59,13 @@ def execute(text, env, path_prefix=''):
                           capture_output=True, text=True, timeout=60)
 
 
+def isolated(text, directory):
+    """The script with its /tmp files moved into a test's own directory, so
+    concurrent test runs never share a listing or log."""
+    Path(directory, 'tmp').mkdir(exist_ok=True)
+    return text.replace('/tmp/', str(directory) + '/tmp/')
+
+
 def go_marshal_string(value):
     """Encode a string exactly as Go's encoding/json does (HTML escaping on)."""
     out = ['"']
@@ -568,6 +575,181 @@ class ScriptTests(unittest.TestCase):
                 for module, services, mirror in cases:
                     result = execute(text, dict(base, MODULE=module, SERVICES=services, MAVEN_MIRROR_URL=mirror))
                     self.assertEqual(result.returncode, 2, (task, module, services, mirror, result.stderr))
+
+    def test_dependencies_resolve_through_the_repository_manager_when_installed(self):
+        committed = by_kind('Task')['maven-dependencies']
+        self.assertEqual(committed['metadata']['labels']['ai-sdlc.io/ci-egress'], 'fetch')
+        self.assertEqual(tekton.repository_manager_task(documents(), None), documents())
+        for selection in ({'mode': 'nexus', 'credential': False}, {'mode': 'external', 'credential': False},
+                          {'mode': 'external', 'credential': True}):
+            items = tekton.repository_manager_task(documents(), selection)
+            task = next(i for i in items if i['kind'] == 'Task' and i['metadata']['name'] == 'maven-dependencies')
+            self.assertEqual(task['metadata']['labels']['ai-sdlc.io/ci-egress'], 'repository-manager')
+            volume = next(v for v in task['spec']['volumes'] if v['name'] == 'repository-manager-settings')
+            self.assertEqual(volume['configMap'], {'name': 'ai-sdlc-maven-settings', 'optional': True, 'defaultMode': 0o444,
+                                                   'items': [{'key': 'settings.xml', 'path': 'settings.xml'}]})
+            steps = {s['name']: s for s in task['spec']['steps']}
+            # Only the maven step mounts the settings, read-only.
+            self.assertEqual([m for m in steps['maven']['volumeMounts'] if m['name'] == 'repository-manager-settings'],
+                             [{'name': 'repository-manager-settings', 'mountPath': '/etc/ai-sdlc/repository-manager', 'readOnly': True}])
+            self.assertFalse([n for n, s in steps.items() if n != 'maven'
+                              and any(m['name'] == 'repository-manager-settings' for m in s.get('volumeMounts', []))])
+            env = {e['name']: e for e in steps['maven']['env']}
+            self.assertEqual(env['MAVEN_SETTINGS_FILE']['value'], '/etc/ai-sdlc/repository-manager/settings.xml')
+            credential = {n: e for n, e in env.items() if n.startswith('AI_SDLC_REPOSITORY_MANAGER_')}
+            if selection['credential']:
+                self.assertEqual({n: e['valueFrom']['secretKeyRef'] for n, e in credential.items()}, {
+                    'AI_SDLC_REPOSITORY_MANAGER_USERNAME': {'name': 'ai-sdlc-repository-manager-credential', 'key': 'username', 'optional': True},
+                    'AI_SDLC_REPOSITORY_MANAGER_PASSWORD': {'name': 'ai-sdlc-repository-manager-credential', 'key': 'password', 'optional': True}})
+            else:
+                self.assertEqual(credential, {})
+            # Nothing else changes: other Tasks keep their bytes, the build
+            # Task keeps no network, and the -browser pipelines reuse the Task.
+            self.assertEqual([i for i in items if i is not task], [d for d in documents() if not (
+                d['kind'] == 'Task' and d['metadata']['name'] == 'maven-dependencies')])
+        for bad in ({'mode': 'proxy', 'credential': False}, {'mode': 'nexus', 'credential': True}, {'mode': 'external'}):
+            with self.assertRaises(ValueError):
+                tekton.repository_manager_task(documents(), bad)
+        # A Task that is not the reviewed fetch Task is refused, not rewritten twice.
+        once = tekton.repository_manager_task(documents(), {'mode': 'nexus', 'credential': False})
+        with self.assertRaises(ValueError):
+            tekton.repository_manager_task(once, {'mode': 'nexus', 'credential': False})
+
+    def test_dependencies_script_uses_only_the_repository_manager_settings(self):
+        text = step('maven-dependencies', 'maven')['script']
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'source/app').mkdir(parents=True)
+            script = isolated(text, directory)
+            Path(directory, 'source/app/pom.xml').write_text('<project/>')
+            Path(directory, 'bin').mkdir()
+            Path(directory, 'bin/mvn').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/mvn-args"\n')
+            Path(directory, 'bin/mvn').chmod(0o755)
+            settings = Path(directory, 'settings.xml')
+            base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                    'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'MAVEN_SETTINGS_FILE': str(settings)}
+            # The settings are missing (the contract was not published yet).
+            result = execute(script, base, directory + '/bin:')
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('ai-sdlc-maven-settings', result.stderr)
+            settings.write_text('<settings/>')
+            # A run-chosen mirror is refused next to the manager.
+            result = execute(script, dict(base, MAVEN_MIRROR_URL='http://10.0.0.1:8080/maven2'), directory + '/bin:')
+            self.assertEqual(result.returncode, 2, result.stderr)
+            result = execute(script, base, directory + '/bin:')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = Path(directory, 'home/mvn-args').read_text().split('\n')
+            self.assertEqual(args[args.index('-s') + 1], str(settings))
+            # Without the variable the committed behavior stays: a written
+            # settings file (empty, or the proxy mirror).
+            result = execute(script, dict(base, MAVEN_SETTINGS_FILE=''), directory + '/bin:')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = Path(directory, 'home/mvn-args').read_text().split('\n')
+            self.assertEqual(args[args.index('-s') + 1], directory + '/home/.m2/settings.xml')
+
+    def test_no_tests_resolution_never_runs_tests_and_resolves_test_time_artifacts(self):
+        text = step('maven-dependencies', 'maven')['script']
+        for pipeline in ('ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'):
+            spec = by_kind('Pipeline')[pipeline]['spec']
+            self.assertIn({'name': 'resolution', 'type': 'string', 'default': 'verify'}, spec['params'])
+            task = next(t for t in spec['tasks'] if t['name'] == 'dependencies')
+            self.assertIn({'name': 'resolution', 'value': '$(params.resolution)'}, task['params'])
+        dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
+
+        def fill(frameworks, quarkus=True):
+            """Run the no-tests script with a stub Maven of a two-project
+            reactor: each listing goal writes one block per project, the
+            second project (a pom module) empty, appending only with
+            -DappendOutput=true as maven-dependency-plugin 3.8.1 does."""
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, 'source/app').mkdir(parents=True)
+                pom = '<project><artifactId>quarkus-maven-plugin</artifactId></project>' if quarkus else '<project/>'
+                Path(directory, 'source/app/pom.xml').write_text(pom)
+                Path(directory, 'bin').mkdir()
+                Path(directory, 'plugins').write_text('The following plugins have been resolved:\n'
+                                                      '   org.apache.maven.plugins:maven-surefire-plugin:maven-plugin:3.6.0\n'
+                                                      '      org.apache.maven.surefire:surefire-api:jar:3.6.0\n'
+                                                      '   org.apache.maven.plugins:maven-failsafe-plugin:maven-plugin:3.5.4:runtime\n')
+                Path(directory, 'frameworks').write_text(''.join('   %s -- module x\n' % f for f in frameworks))
+                Path(directory, 'bin/mvn').write_text(
+                    '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$HOME/calls"\nout=; append=\n'
+                    'for a in "$@"; do case "$a" in -DoutputFile=*) out="${a#-DoutputFile=}";; -DappendOutput=true) append=1;; esac; done\n'
+                    '[ -n "$out" ] || exit 0\nsrc=%s/$(basename "$out" .txt)\n'
+                    'if [ -n "$append" ]; then cat "$src" >> "$out"; else cat "$src" > "$out"; fi\n'
+                    '# The empty second project of the reactor.\n'
+                    'if [ -n "$append" ]; then : >> "$out"; else : > "$out"; fi\n' % directory)
+                Path(directory, 'bin/mvn').chmod(0o755)
+                script = isolated(text, directory)
+                # A stale listing from an earlier run must not count.
+                Path(directory, 'tmp/frameworks.txt').write_text('   org.testng:testng:jar:7.0.0:test\n')
+                base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                        'MODULE': '.' if not quarkus else 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'RESOLUTION': 'no-tests'}
+                if base['MODULE'] == '.':
+                    Path(directory, 'source/pom.xml').write_text(pom)
+                result = execute(script, base, directory + '/bin:')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = Path(directory, 'home/calls').read_text().splitlines()
+                # A failing step fails the step with its exit code.
+                Path(directory, 'bin/mvn').write_text('#!/bin/sh\nexit 3\n')
+                self.assertEqual(execute(script, base, directory + '/bin:').returncode, 3)
+                self.assertEqual(execute(script, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
+                self.assertEqual(execute(script, dict(base, CACHE_LAYOUT='other'), directory + '/bin:').returncode, 2)
+                return calls, sorted(c.rsplit('-Dartifact=', 1)[1] for c in calls if dep + ':get' in c)
+
+        calls, gets = fill(['org.junit.platform:junit-platform-engine:jar:6.1.3:test', 'junit:junit:jar:4.13.2:test'])
+        self.assertTrue(calls[0].endswith('-DskipTests -DskipITs verify'), calls[0])
+        self.assertTrue(calls[1].endswith(dep + ':resolve'), calls[1])
+        self.assertIn('-DappendOutput=true ' + dep + ':resolve-plugins', calls[2])
+        self.assertIn('-DappendOutput=true -DincludeArtifactIds=junit-platform-engine,junit,testng ' + dep + ':list', calls[3])
+        self.assertTrue(calls[4].endswith('quarkus:go-offline'), calls[4])
+        # JUnit Platform wins over JUnit 4, as surefire selects it.
+        self.assertEqual(gets, ['org.apache.maven.surefire:surefire-junit-platform:3.5.4',
+                                'org.apache.maven.surefire:surefire-junit-platform:3.6.0',
+                                'org.junit.platform:junit-platform-launcher:6.1.3'])
+        # Every invocation skips tests or runs only resolution goals.
+        for call in calls:
+            self.assertTrue('-DskipTests' in call or dep in call or call.endswith('quarkus:go-offline'), call)
+        # JUnit 4 only (a reactor, module "."): its providers, no launcher.
+        calls, gets = fill(['junit:junit:jar:4.13.2:test'], quarkus=False)
+        self.assertFalse([c for c in calls if 'go-offline' in c])
+        self.assertEqual(gets, sorted(['org.apache.maven.surefire:surefire-junit4:3.5.4', 'org.apache.maven.surefire:surefire-junit4:3.6.0',
+                                       'org.apache.maven.surefire:surefire-junit47:3.5.4', 'org.apache.maven.surefire:surefire-junit47:3.6.0']))
+        # TestNG next to JUnit Platform.
+        _, gets = fill(['org.junit.platform:junit-platform-engine:jar:6.1.3:test', 'org.testng:testng:jar:7.10.2:test'])
+        self.assertIn('org.apache.maven.surefire:surefire-testng:3.6.0', gets)
+        # No test framework (an old default surefire, no tests): no provider
+        # is requested, so a missing one never blocks the fill.
+        _, gets = fill([])
+        self.assertEqual(gets, [])
+
+    def test_cache_layout_puts_a_verifier_cache_at_the_claim_root(self):
+        text = step('maven-dependencies', 'maven')['script']
+        for pipeline in ('ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'):
+            spec = by_kind('Pipeline')[pipeline]['spec']
+            self.assertIn({'name': 'cache-layout', 'type': 'string', 'default': 'nested'}, spec['params'])
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'source/app').mkdir(parents=True)
+            script = isolated(text, directory)
+            Path(directory, 'source/app/pom.xml').write_text('<project/>')
+            Path(directory, 'bin').mkdir()
+            # A stub Maven that resolves two artifacts into its local repository.
+            Path(directory, 'bin/mvn').write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/mvn-args"\n'
+                'for a in "$@"; do case "$a" in -Dmaven.repo.local=*) r="${a#-Dmaven.repo.local=}";; esac; done\n'
+                'mkdir -p "$r/org/junit/junit/4" "$r/io/quarkus/quarkus-core/3"\n')
+            Path(directory, 'bin/mvn').chmod(0o755)
+            base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                    'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': ''}
+            # The sealed verifier cache is flat: org/ and io/ at the claim root.
+            claim = Path(directory, 'claim')
+            claim.mkdir()
+            self.assertEqual(execute(script, dict(base, CACHE=str(claim), CACHE_LAYOUT='flat'), directory + '/bin:').returncode, 0)
+            self.assertEqual(sorted(p.name for p in claim.iterdir()), ['io', 'org'])
+            for layout, expected in ((None, directory + '/cache/repository'), ('nested', directory + '/cache/repository'),
+                                     ('flat', directory + '/cache')):
+                env = dict(base, **({'CACHE_LAYOUT': layout} if layout else {}))
+                self.assertEqual(execute(script, env, directory + '/bin:').returncode, 0)
+                args = Path(directory, 'home/mvn-args').read_text().split('\n')
+                self.assertIn('-Dmaven.repo.local=' + expected, args, layout)
 
     def gate(self, outcomes):
         """Replay connect outcomes: 'timeout' (exit 124), 'refused', 'open' or 'other'."""

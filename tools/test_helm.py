@@ -1283,7 +1283,7 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertEqual(policy['spec']['matchConditions'][0]['expression'],
                          'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
         expressions = ' '.join(v['expression'] for v in policy['spec']['validations'])
-        for needle in ("object.spec.pipelineRef.name == 'ai-sdlc-maven-image'", '"example/service"', '["rest-villains","rest-heroes"]',
+        for needle in ("variables.pipeline in ['ai-sdlc-maven-image']", '"example/service"', '["rest-villains","rest-heroes"]',
                        '"' + self.DELIVERY_SECTION['baseImage'] + '"', "matches('^[0-9a-f]{40}$')", "p.name == 'registry-address'", ":5000$"):
             self.assertIn(needle, expressions)
         self.assertEqual(policy['spec']['failurePolicy'], 'Fail')
@@ -1316,6 +1316,56 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertEqual(sorted(p['port'] for p in production_egress['ports']), [8083, 8084])
         api = next(e for e in egress if e['to'][0].get('ipBlock', {}).get('cidr') == '10.96.0.1/32')
         self.assertEqual(sorted(p['port'] for p in api['ports']), [443, 6443])
+
+    def test_delivery_dependency_refresh_admits_only_reviewed_fills(self):
+        manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': self.DELIVERY_SECTION,
+                               'tekton': {'modules': {'rest-villains': {'services': ['postgres'], 'mavenArgs': ['-DskipITs=true', '-Dtest=!UI*']},
+                                                      'rest-heroes': {'services': ['postgres', 'mongodb'], 'browser': True}}}},
+                              separators=(',', ':'))
+        def policy(delivery):
+            rendered = self.render_values(self.delivery_values(delivery, manifest_json=manifest))
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            docs = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+            controller = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')
+            env = {e['name']: e.get('value') for e in controller['spec']['template']['spec']['containers'][0]['env']}
+            return next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns'), env, docs
+        off, off_env, off_docs = policy({'enabled': True})
+        on, on_env, on_docs = policy({'enabled': True, 'dependencyRefresh': True})
+        self.assertNotIn('AI_SDLC_DELIVERY_DEPENDENCY_REFRESH', off_env)
+        self.assertEqual(on_env['AI_SDLC_DELIVERY_DEPENDENCY_REFRESH'], 'true')
+        off_text = ' '.join(v['expression'] for v in off['spec']['validations'])
+        on_text = ' '.join(v['expression'] for v in on['spec']['validations'])
+        self.assertIn("variables.pipeline in ['ai-sdlc-maven-image']", off_text)
+        self.assertNotIn('ai-sdlc-maven-dependencies', off_text)
+        self.assertIn("variables.pipeline in ['ai-sdlc-maven-image','ai-sdlc-maven-dependencies','ai-sdlc-maven-dependencies-browser']", on_text)
+        # Both pin the policy repository's own cache claim.
+        claim = 'ai-sdlc-ci-maven-cache-' + hashlib.sha256(b'example/service').hexdigest()[:16]
+        for text in (off_text, on_text):
+            self.assertIn('w.persistentVolumeClaim.claimName == "%s"' % claim, text)
+        # The module map carries the reviewed tekton.modules entries (CEL-tested
+        # in internal/tektontasks/delivery_dependency_cel_test.go).
+        self.assertIn("s.value == {'rest-villains': 'postgres', 'rest-heroes': 'postgres,mongodb'}[m.value]", on_text)
+        self.assertIn("a.value == {'rest-villains': [\"-DskipITs=true\",\"-Dtest=!UI*\"], 'rest-heroes': []}[m.value]", on_text)
+        self.assertIn('m.value in ["rest-heroes"]', on_text)
+        self.assertNotIn('__', on_text)
+        self.assertIn("p.name == 'maven-mirror-url' && p.value == ''", on_text)
+        # The image-only checks stay, scoped to the image pipeline.
+        self.assertIn("variables.pipeline != 'ai-sdlc-maven-image' ||", on_text)
+        self.assertEqual(len(on['spec']['validations']), len(off['spec']['validations']) + 4)
+        self.assertIn("p.name == 'resolution' && p.value == 'no-tests'", on_text)
+        # RBAC adds only the get of the installed fill Task (its egress label
+        # is checked before every refresh).
+        pipelineruns = {'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get']}
+        roles = [d for d in on_docs if d['kind'] == 'Role' and d['metadata']['namespace'] == 'ai-sdlc-ci']
+        self.assertEqual([r['rules'] for r in roles], [[pipelineruns, {'apiGroups': ['tekton.dev'], 'resources': ['tasks'],
+                                                                     'resourceNames': ['maven-dependencies'], 'verbs': ['get']},
+                                                        {'apiGroups': [''], 'resources': ['configmaps'],
+                                                         'resourceNames': ['ai-sdlc-maven-settings'], 'verbs': ['get']}]])
+        off_roles = [d for d in off_docs if d['kind'] == 'Role' and d['metadata']['namespace'] == 'ai-sdlc-ci']
+        self.assertEqual([r['rules'] for r in off_roles], [[pipelineruns]])
+        self.assertFalse([d for d in on_docs if d['kind'] in ('ClusterRole', 'ClusterRoleBinding') and 'delivery' in d['metadata']['name']])
+        for bad in ('yes', 1):
+            self.assertNotEqual(self.render_values(self.delivery_values({'enabled': True, 'dependencyRefresh': bad})).returncode, 0)
 
     def test_delivery_controller_refuses_an_unpinned_registry_and_missing_prerequisites(self):
         values = self.delivery_values

@@ -566,5 +566,172 @@ class SealTests(unittest.TestCase):
             self.assertEqual(printed, ['deps-' + GO_VECTOR])
 
 
+CATALOG = {'version': 1, 'repository': 'example/service', 'baseBranch': 'main', 'modules': {
+    'rest-villains': {'status': 'supported', 'services': ['postgres'], 'mavenArgs': ['-DskipITs=true'], 'note': ''},
+    'ui': {'status': 'supported', 'services': ['none'], 'mavenArgs': [], 'note': '', 'browser': True}}}
+REVISION = 'c' * 40
+
+
+class RefreshCluster(FakeCluster):
+    """FakeCluster with the Tekton objects refresh reads and writes: the
+    installed maven-dependencies Task and the fill PipelineRuns, which finish
+    as scripted."""
+
+    def __init__(self, egress='repository-manager', outcome=lambda n: ('True', 0)):
+        super().__init__()
+        self.egress, self.outcome, self.runs, self.created = egress, outcome, {}, []
+        self.refuse_patch, self.keep_on_delete = False, False
+
+    def finished(self, rendered, name):
+        status, code = self.outcome(name)
+        summary = json.dumps({'module': rendered['metadata']['annotations']['ai-sdlc.io/target'], 'mavenExitCode': code})
+        return dict(rendered, metadata=dict(rendered['metadata'], name=name, namespace='ai-sdlc-ci'),
+                    status={'conditions': [{'type': 'Succeeded', 'status': status}],
+                            'results': [{'name': 'commit', 'value': REVISION}, {'name': 'summary', 'value': summary}]})
+
+    def run(self, args, input=None, capture_output=True, check=True):
+        command = args[4:]
+        if command[:2] == ['get', 'task.tekton.dev']:
+            self.calls.append(command)
+            return self.reply({'metadata': {'labels': {'ai-sdlc.io/ci-egress': self.egress}}})
+        if command[:2] == ['get', 'pipelinerun.tekton.dev']:
+            self.calls.append(command)
+            return self.reply(copy.deepcopy(self.runs.get(command[2])))
+        if command[:3] == ['create', '-f', '-'] and 'PipelineRun' in input.decode():
+            self.calls.append(command)
+            rendered = json.loads(input)
+            name = rendered['metadata']['name']
+            if name in self.runs:
+                raise subprocess.CalledProcessError(1, args)
+            self.created.append(rendered)
+            self.runs[name] = self.finished(rendered, name)
+            return SimpleNamespace(returncode=0, stdout=b'')
+        if command[:2] == ['patch', 'pipelinerun.tekton.dev']:
+            self.calls.append(command)
+            return SimpleNamespace(returncode=1 if self.refuse_patch else 0, stdout=b'')
+        if command[:2] == ['delete', 'pipelinerun.tekton.dev']:
+            self.calls.append(command)
+            if not self.keep_on_delete:
+                self.runs.pop(command[2], None)
+            return SimpleNamespace(returncode=0, stdout=b'')
+        if command[:2] == ['patch', 'pvc']:
+            self.calls.append(command)
+            claim = self.claims[(command[4], command[2])]
+            claim['metadata'].setdefault('annotations', {}).update(json.loads(command[-1])['metadata']['annotations'])
+            return SimpleNamespace(returncode=0, stdout=b'')
+        return super().run(args, input=input, capture_output=capture_output, check=check)
+
+
+class RefreshTests(unittest.TestCase):
+    def refresh(self, fake, modules=('rest-villains', 'ui')):
+        return deps.refresh(deps.Cluster(fake.run, 'kind-test'), GO_VECTOR, CATALOG, REVISION, list(modules), sleep=lambda _: None)
+
+    def test_refresh_fills_every_module_through_the_manager_and_seals(self):
+        fake = RefreshCluster()
+        report = self.refresh(fake)
+        self.assertEqual(report['sealed'], 'deps-' + GO_VECTOR)
+        self.assertEqual([(f['module'], f['passed']) for f in report['fills']], [('rest-villains', True), ('ui', True), ('ui', True)])
+        # The plain fill, then the browser fill for a browser module, each on
+        # the work claim, no mirror URL, the module's catalog entry.
+        pipelines = [r['spec']['pipelineRef']['name'] for r in fake.created]
+        self.assertEqual(pipelines, ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'])
+        for rendered in fake.created:
+            workspace = rendered['spec']['workspaces'][1]
+            self.assertEqual(workspace, {'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': 'deps-' + GO_VECTOR}})
+            params = {p['name']: p['value'] for p in rendered['spec']['params']}
+            self.assertEqual((params['revision'], params['maven-mirror-url'], params['resolution']), (REVISION, '', 'no-tests'))
+            # The verifier reads the claim root as the Maven repository.
+            self.assertEqual(params['cache-layout'], 'flat')
+        self.assertEqual({p['name']: p['value'] for p in fake.created[0]['spec']['params']}['services'], 'postgres')
+        # Every finished run was deleted with its pods before the hand-over.
+        self.assertEqual(fake.runs, {})
+        deletes = [c for c in fake.calls if c[:2] == ['delete', 'pipelinerun.tekton.dev']]
+        self.assertTrue(deletes and all('--cascade=foreground' in c for c in deletes))
+        self.assertLess(fake.calls.index(deletes[-1]), next(i for i, c in enumerate(fake.calls) if c[:2] == ['delete', 'pvc']))
+        claim = fake.claims[('ai-sdlc-verifiers', 'deps-' + GO_VECTOR)]
+        self.assertEqual(claim['metadata']['labels']['ai-sdlc.io/dependency-state'], 'sealed')
+        # A rerun finds the sealed key and changes nothing.
+        fake.calls.clear()
+        self.assertEqual(self.refresh(fake)['fills'], [])
+        self.assertTrue(all(c[0] == 'get' for c in fake.calls))
+
+    def test_refresh_resolves_only_through_the_repository_manager(self):
+        fake = RefreshCluster(egress='fetch')
+        with self.assertRaisesRegex(ValueError, 'repository manager'):
+            self.refresh(fake)
+        self.assertEqual(fake.claims, {})
+        self.assertEqual(fake.created, [])
+
+    def test_a_failed_fill_seals_nothing_and_a_rerun_skips_filled_modules(self):
+        failing = {'ui': True}
+        fake = RefreshCluster(outcome=lambda name: ('True', 1 if failing['ui'] and name == deps.fill_name(GO_VECTOR, 'ui', False) else 0))
+        with self.assertRaisesRegex(RuntimeError, 'fill of ui did not pass'):
+            self.refresh(fake)
+        self.assertNotIn(('ai-sdlc-verifiers', 'deps-' + GO_VECTOR), fake.claims)
+        work = fake.claims[('ai-sdlc-ci', 'deps-' + GO_VECTOR)]
+        self.assertEqual(work['metadata']['annotations'][deps.FILLED_ANNOTATION], 'rest-villains')
+        failing['ui'] = False
+        report = self.refresh(fake)
+        self.assertEqual(report['fills'][0], {'module': 'rest-villains', 'skipped': 'already filled'})
+        self.assertEqual(report['sealed'], 'deps-' + GO_VECTOR)
+
+    def test_an_unknown_module_stops_before_any_effect(self):
+        fake = RefreshCluster()
+        with self.assertRaisesRegex(ValueError, 'not in the project catalog'):
+            self.refresh(fake, modules=('rest-villains', 'rest-fights'))
+        self.assertEqual((fake.claims, fake.created), ({}, []))
+
+    def running(self, fake):
+        original = fake.run
+
+        def run(args, **kwargs):
+            result = original(args, **kwargs)
+            for item in fake.runs.values():
+                item['status'] = {}
+            return result
+        fake.run = run
+        return deps.Cluster(fake.run, 'kind-test')
+
+    def test_a_fill_that_does_not_finish_is_cancelled_and_deleted(self):
+        fake = RefreshCluster()
+        cluster = self.running(fake)
+        rendered = deps.fill_runs(CATALOG, REVISION, 'rest-villains', GO_VECTOR)[0]
+        with self.assertRaisesRegex(RuntimeError, 'was cancelled and deleted'):
+            deps.run_fill(cluster, rendered, REVISION, 60, sleep=lambda _: None)
+        self.assertEqual(fake.runs, {})
+        # A refused cancellation is said so; the run is still deleted.
+        fake = RefreshCluster()
+        fake.refuse_patch = True
+        with self.assertRaisesRegex(RuntimeError, 'cancellation refused'):
+            deps.run_fill(self.running(fake), rendered, REVISION, 60, sleep=lambda _: None)
+        self.assertEqual(fake.runs, {})
+        # A deletion that cannot be confirmed is reported, never announced
+        # as done.
+        fake = RefreshCluster()
+        fake.refuse_patch, fake.keep_on_delete = True, True
+        with self.assertRaisesRegex(RuntimeError, 'REFUSED.*Could not confirm'):
+            deps.run_fill(self.running(fake), rendered, REVISION, 60, sleep=lambda _: None)
+
+    def test_a_rerun_adopts_the_fill_an_interrupted_refresh_left(self):
+        runs = deps.fill_runs(CATALOG, REVISION, 'ui', GO_VECTOR)
+        names = [r['metadata']['name'] for r in runs]
+        self.assertEqual(names, [deps.fill_name(GO_VECTOR, 'ui', False), deps.fill_name(GO_VECTOR, 'ui', True)])
+        self.assertTrue(all('generateName' not in r['metadata'] for r in runs))
+        self.assertEqual(names, [r['metadata']['name'] for r in deps.fill_runs(CATALOG, REVISION, 'ui', GO_VECTOR)])
+        # The process died after creating the plain fill: the rerun adopts it
+        # (no second writer), then deletes it.
+        fake = RefreshCluster()
+        fake.runs[names[0]] = fake.finished(runs[0], names[0])
+        observed = deps.run_fill(deps.Cluster(fake.run, 'kind-test'), runs[0], REVISION, 60, sleep=lambda _: None)
+        self.assertTrue(observed['passed'])
+        self.assertEqual((fake.created, fake.runs), ([], {}))
+        # A leftover of another revision is deleted before a fresh fill.
+        stale = deps.fill_runs(CATALOG, 'd' * 40, 'ui', GO_VECTOR)[0]
+        fake = RefreshCluster()
+        fake.runs[names[0]] = fake.finished(stale, names[0])
+        deps.run_fill(deps.Cluster(fake.run, 'kind-test'), runs[0], REVISION, 60, sleep=lambda _: None)
+        self.assertEqual(len(fake.created), 1)
+        self.assertEqual(fake.created[0]['spec']['params'][1]['value'], REVISION)
+
 if __name__ == '__main__':
     unittest.main()
