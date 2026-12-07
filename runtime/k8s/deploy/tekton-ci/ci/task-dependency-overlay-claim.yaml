@@ -41,7 +41,7 @@ spec:
     - name: claim-size
       type: string
       default: 2Gi
-      description: Requested size of the work claim (1-9999 Mi or Gi).
+      description: Requested size of the work claim (1Gi to 999Gi, the canonical quantity form).
     - name: storage-class
       type: string
       default: ""
@@ -50,6 +50,9 @@ spec:
       type: string
       default: ReadWriteOnce
       description: ReadWriteOnce or ReadWriteMany.
+    - name: run-name
+      type: string
+      description: The PipelineRun this task belongs to (prepare refuses while another run of the key is unfinished).
   results:
     - name: claim
       description: The sealed overlay claim in ai-sdlc-verifiers (seal), or the work claim (prepare).
@@ -86,6 +89,8 @@ spec:
           value: $(params.storage-class)
         - name: ACCESS_MODE
           value: $(params.access-mode)
+        - name: RUN_NAME
+          value: $(params.run-name)
         - name: RESULT
           value: $(results.claim.path)
       script: |
@@ -110,7 +115,9 @@ spec:
         RESOLVING, SEALED = 'resolving', 'sealed'
         KEY = re.compile(r'[a-f0-9]{64}')
         CLAIM = re.compile(r'deps-overlay-[a-f0-9]{64}')
-        SIZE = re.compile(r'[1-9][0-9]{0,3}(Mi|Gi)')
+        RUN = re.compile(r'deps-overlay-[a-f0-9]{32}-[a-z0-9]{1,20}')
+        RUNS = '/apis/tekton.dev/v1/namespaces/' + CI + '/pipelineruns'
+        SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
         STORAGE_CLASS = re.compile(r'([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)?')
         MODES = ('ReadWriteOnce', 'ReadWriteMany')
         # The modes the verifier accepts on a sealed claim.
@@ -174,8 +181,23 @@ spec:
                     and (meta.get('labels') or {}).get(STATE_LABEL) == state and not meta.get('deletionTimestamp'))
 
 
-        def prepare(api, key, size, storage_class, mode):
+        def overlay_runs(api):
+            selector = urllib.parse.urlencode({'labelSelector': 'tekton.dev/pipeline=' + PIPELINE, 'limit': '500'})
+            _, document = expect(api, 'GET', RUNS + '?' + selector, (200,))
+            return [r for r in document.get('items') or []
+                    if ((r.get('spec') or {}).get('pipelineRef') or {}).get('name') == PIPELINE]
+
+
+        def prepare(api, key, size, storage_class, mode, run_name):
             name = 'deps-overlay-' + key
+            # One writer per key: while another unfinished run of this key
+            # may still resolve into the work claim, this run stops (its
+            # verification runs without an overlay; a later one gets it).
+            for run in overlay_runs(api):
+                other = (run.get('metadata') or {}).get('name', '')
+                if (other != run_name and other.startswith('deps-overlay-' + key[:32] + '-')
+                        and not (run.get('status') or {}).get('completionTime')):
+                    raise Refused('another overlay run of this key is unfinished: ' + other)
             spec = {'accessModes': [mode], 'resources': {'requests': {'storage': size}}}
             if storage_class:
                 spec['storageClassName'] = storage_class
@@ -190,9 +212,16 @@ spec:
                 if status == 201:
                     return name
                 status, claim = expect(api, 'GET', claim_path(CI, name), (200,))
-            # A failed attempt of the same key left its claim: reuse it.
+            # A failed attempt of the same key left its claim: reuse it, but
+            # only with the installation's current settings.
             if not keyed(claim, key, RESOLVING):
                 raise Refused('the work claim ' + name + ' is not this overlay\'s resolving claim')
+            current = claim.get('spec') or {}
+            if (current.get('accessModes') != [mode]
+                    or ((current.get('resources') or {}).get('requests') or {}).get('storage') != size
+                    or (storage_class and current.get('storageClassName') != storage_class)):
+                raise Refused('the work claim ' + name + ' has other settings than this installation: '
+                              'delete it (kubectl -n ai-sdlc-ci delete pvc ' + name + ') and retry')
             return name
 
 
@@ -211,8 +240,10 @@ spec:
                 # A rerun after the claim was created: only the bind is left.
                 return wait_bound(api, key, name, target['spec']['volumeName'], wait, sleep)
             _, work = expect(api, 'GET', claim_path(CI, name), (200,))
-            if not keyed(work, key, RESOLVING) or not bound(work):
-                raise Refused('the work claim ' + name + ' is not bound and resolving')
+            # A rerun after the volume moved may find the work claim Lost:
+            # its volume name still identifies the moved volume, checked below.
+            if not keyed(work, key, RESOLVING) or not (work.get('spec') or {}).get('volumeName'):
+                raise Refused('the work claim ' + name + ' is not this overlay\'s resolving claim')
             volume = work['spec']['volumeName']
             pv_path = '/api/v1/persistentvolumes/' + urllib.parse.quote(volume, safe='')
             _, pv = expect(api, 'GET', pv_path, (200,))
@@ -222,6 +253,8 @@ spec:
                 raise Refused('the volume of ' + name + ' has an access mode the verifier cannot share')
             moved = ref.get('namespace') == VERIFIERS and ref.get('name') == name
             if not moved:
+                if not bound(work):
+                    raise Refused('the work claim ' + name + ' is not bound')
                 if ref.get('namespace') != CI or ref.get('name') != name or ref.get('uid') != work['metadata'].get('uid'):
                     raise Refused('the volume of ' + name + ' is not bound to the work claim')
                 # Atomic on the work claim's identity: the test fails if the
@@ -289,33 +322,40 @@ spec:
             overlays.sort(key=created, reverse=True)
             for index, claim in enumerate(overlays):
                 if index + 1 >= KEEP or now - created(claim) > MAX_AGE:
-                    deleted.append(claim_path(VERIFIERS, claim['metadata']['name']))
+                    deleted.append((claim_path(VERIFIERS, claim['metadata']['name']), claim['metadata'].get('uid')))
             selector = urllib.parse.urlencode({'labelSelector': STATE_LABEL + '=' + RESOLVING, 'limit': '500'})
             for claim in items(claim_path(CI) + '?' + selector):
                 name = claim['metadata'].get('name', '')
                 if CLAIM.fullmatch(name) and name != current and now - created(claim) > MAX_AGE:
-                    deleted.append(claim_path(CI, name))
-            runs = '/apis/tekton.dev/v1/namespaces/' + CI + '/pipelineruns'
-            selector = urllib.parse.urlencode({'labelSelector': 'tekton.dev/pipeline=' + PIPELINE, 'limit': '500'})
-            for run in items(runs + '?' + selector):
+                    deleted.append((claim_path(CI, name), claim['metadata'].get('uid')))
+            for run in overlay_runs(api):
                 finished = (run.get('status') or {}).get('completionTime')
-                if ((run.get('spec') or {}).get('pipelineRef') or {}).get('name') != PIPELINE or not finished:
+                if not finished:
                     continue
                 try:
                     if now - timestamp(finished) > RUN_AGE:
-                        deleted.append(runs + '/' + urllib.parse.quote(run['metadata']['name'], safe=''))
+                        deleted.append((RUNS + '/' + urllib.parse.quote(run['metadata']['name'], safe=''), run['metadata'].get('uid')))
                 except (KeyError, TypeError, ValueError):
                     continue
-            for path in deleted[:MAX_DELETES]:
-                expect(api, 'DELETE', path, (200, 202, 404))
-            return deleted[:MAX_DELETES]
+            removed = []
+            for path, uid in deleted[:MAX_DELETES]:
+                if not uid:
+                    continue
+                # Only the object evaluated: a newer object of the same
+                # name (409 on the UID precondition) is left alone.
+                status, _ = expect(api, 'DELETE', path, (200, 202, 404, 409),
+                                   {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}})
+                if status != 409:
+                    removed.append(path)
+            return removed
 
 
         def main(env, api=None):
             phase, key = env.get('PHASE', ''), env.get('OVERLAY_KEY', '')
             size, storage_class, mode = env.get('CLAIM_SIZE', ''), env.get('STORAGE_CLASS', ''), env.get('ACCESS_MODE', '')
             if phase not in ('prepare', 'seal') or not KEY.fullmatch(key) or not SIZE.fullmatch(size) \
-                    or not STORAGE_CLASS.fullmatch(storage_class) or mode not in MODES:
+                    or not STORAGE_CLASS.fullmatch(storage_class) or mode not in MODES \
+                    or not RUN.fullmatch(env.get('RUN_NAME', '')):
                 print('invalid overlay claim parameters', file=sys.stderr)
                 return 2
             if api is None:
@@ -330,7 +370,7 @@ spec:
                               ssl.create_default_context(cafile=TOKEN_DIR + '/ca.crt'))
             try:
                 if phase == 'prepare':
-                    claim = prepare(api, key, size, storage_class, mode)
+                    claim = prepare(api, key, size, storage_class, mode, env.get('RUN_NAME', ''))
                 else:
                     claim = seal(api, key)
                     removed = collect(api, claim, time.time())

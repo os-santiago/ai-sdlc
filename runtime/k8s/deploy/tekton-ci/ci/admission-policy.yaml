@@ -129,7 +129,7 @@ spec:
          object.spec.params.exists_one(p, has(p.name) && p.name == 'artifacts' && has(p.value) && type(p.value) == string &&
            p.value.split('\n').size() <= 32 &&
            p.value.split('\n').all(l, l.matches('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)$') &&
-             !l.upperAscii().contains('SNAPSHOT') && !l.matches('-[0-9]{8}[.][0-9]{6}-[0-9]+:(jar|pom)$'))))
+             !l.split(':')[2].upperAscii().contains('SNAPSHOT') && !l.matches('-[0-9]{8}[.][0-9]{6}-[0-9]+:(jar|pom)$'))))
       message: a dependency overlay run takes its key, its own key's work claim and 1-32 release coordinates
     # Its image task mounts the registry push credential. Besides cluster
     # administrators, only the delivery controller's service account may run

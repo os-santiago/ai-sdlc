@@ -449,11 +449,16 @@ func TestSealerVolumeAdmissionMovesOnlyTheClaimReference(t *testing.T) {
 		"from verifiers": func(_, old map[string]any) {
 			old["spec"].(map[string]any)["claimRef"].(map[string]any)["namespace"] = VerifierNamespace
 		},
-		"with uid":     func(o, _ map[string]any) { o["spec"].(map[string]any)["claimRef"].(map[string]any)["uid"] = "x" },
-		"reclaim":      func(o, _ map[string]any) { o["spec"].(map[string]any)["persistentVolumeReclaimPolicy"] = "Retain" },
-		"path":         func(o, _ map[string]any) { o["spec"].(map[string]any)["hostPath"] = map[string]any{"path": "/etc"} },
-		"affinity":     func(o, _ map[string]any) { delete(o["spec"].(map[string]any), "nodeAffinity") },
-		"modes":        func(o, _ map[string]any) { o["spec"].(map[string]any)["accessModes"] = []any{"ReadWriteMany"} },
+		"with uid": func(o, _ map[string]any) { o["spec"].(map[string]any)["claimRef"].(map[string]any)["uid"] = "x" },
+		"reclaim":  func(o, _ map[string]any) { o["spec"].(map[string]any)["persistentVolumeReclaimPolicy"] = "Retain" },
+		"path":     func(o, _ map[string]any) { o["spec"].(map[string]any)["hostPath"] = map[string]any{"path": "/etc"} },
+		"affinity": func(o, _ map[string]any) { delete(o["spec"].(map[string]any), "nodeAffinity") },
+		"modes":    func(o, _ map[string]any) { o["spec"].(map[string]any)["accessModes"] = []any{"ReadWriteMany"} },
+		"mount options": func(o, old map[string]any) {
+			old["spec"].(map[string]any)["mountOptions"] = []any{"ro"}
+			o["spec"].(map[string]any)["mountOptions"] = []any{"rw"}
+		},
+		"capacity":     func(o, _ map[string]any) { o["spec"].(map[string]any)["capacity"] = map[string]any{"storage": "200Gi"} },
 		"label":        func(o, _ map[string]any) { o["metadata"].(map[string]any)["labels"] = map[string]any{"a": "b"} },
 		"no reference": func(o, _ map[string]any) { delete(o["spec"].(map[string]any), "claimRef") },
 	} {
@@ -480,7 +485,8 @@ func TestSealerVolumeAdmissionMovesOnlyTheClaimReference(t *testing.T) {
 	}
 	walk(reflect.TypeOf(core.PersistentVolumeSpec{}))
 	for _, field := range fields {
-		if field != "claimRef" && !strings.Contains(string(raw), "(has(object.spec."+field+") == has(oldObject.spec."+field+"))") {
+		compared := "(has(object.spec." + field + ") == has(oldObject.spec." + field + ")) && (!has(object.spec." + field + ") || object.spec." + field + " == oldObject.spec." + field + ")"
+		if field != "claimRef" && !strings.Contains(string(raw), compared) {
 			t.Error("PersistentVolumeSpec field not compared:", field)
 		}
 	}

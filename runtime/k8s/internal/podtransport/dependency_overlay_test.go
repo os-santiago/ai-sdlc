@@ -50,7 +50,7 @@ func TestDependencyOverlayRunShape(t *testing.T) {
 	for label, change := range map[string]func(*DependencyOverlayRequest, *string){
 		"key":       func(r *DependencyOverlayRequest, _ *string) { r.Key = "../x" },
 		"artifacts": func(r *DependencyOverlayRequest, _ *string) { r.Artifacts = "a:b:1-SNAPSHOT:jar" },
-		"size":      func(r *DependencyOverlayRequest, _ *string) { r.Size = "1Ti" },
+		"size":      func(r *DependencyOverlayRequest, _ *string) { r.Size = "1024Mi" },
 		"class":     func(r *DependencyOverlayRequest, _ *string) { r.StorageClass = "Bad Class" },
 		"mode":      func(r *DependencyOverlayRequest, _ *string) { r.AccessMode = "ReadWriteOncePod" },
 		"name":      func(_ *DependencyOverlayRequest, n *string) { *n = "deps-overlay-x" },

@@ -31,9 +31,9 @@ class OptionTests(unittest.TestCase):
         # Shared storage: the work claim uses the shared ReadWriteMany class.
         self.assertEqual(overlay.values(options, True), {'enabled': True, 'storageSize': '2Gi', 'storageClass': 'ai-sdlc-shared',
                                                          'accessMode': 'ReadWriteMany', 'waitSeconds': 600})
-        self.assertEqual(overlay.parse(args(dependency_overlay_size='512Mi', dependency_overlay_wait=1200), MANIFEST,
+        self.assertEqual(overlay.parse(args(dependency_overlay_size='16Gi', dependency_overlay_wait=1200), MANIFEST,
                                        {'mode': 'external', 'url': 'https://nexus.example.com/repository/maven-public/'}),
-                         {'storageSize': '512Mi', 'waitSeconds': 1200})
+                         {'storageSize': '16Gi', 'waitSeconds': 1200})
 
     def test_refusals_before_any_effect(self):
         no_overlay = {'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml']}}}
@@ -49,6 +49,8 @@ class OptionTests(unittest.TestCase):
             'no dependencies': (args(), {'verification': {}}, NEXUS),
             'size': (args(dependency_overlay_size='1Ti'), MANIFEST, NEXUS),
             'size zero': (args(dependency_overlay_size='0Gi'), MANIFEST, NEXUS),
+            'non-canonical': (args(dependency_overlay_size='1024Mi'), MANIFEST, NEXUS),
+            'size 1Ti': (args(dependency_overlay_size='1024Gi'), MANIFEST, NEXUS),
             'short wait': (args(dependency_overlay_wait=59), MANIFEST, NEXUS),
             'long wait': (args(dependency_overlay_wait=1201), MANIFEST, NEXUS),
         }

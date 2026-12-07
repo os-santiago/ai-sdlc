@@ -677,7 +677,7 @@ def _main(argv, stack):
     parser.add_argument('--repository-manager-credential-file', type=Path, help='File with one username:password line for --repository-manager-url; stored in the installer-owned Secret ai-sdlc-repository-manager-credential in ai-sdlc-ci and never printed')
     parser.add_argument('--repository-manager-accept-terms', action='store_true', default=None, help='Accept, on the operator\'s behalf, the Sonatype Nexus Repository Community Edition EULA and acknowledge its mandatory usage telemetry; required by --repository-manager nexus')
     parser.add_argument('--dependency-overlay', action='store_true', default=None, help='Let the verifier request the trusted resolution of a candidate\'s dependency overlay (the releases an accepted dependency version update needs, resolved through the repository manager and sealed read-only; docs/operations/dependency-cache.md#candidate-overlays); requires the verification profile, --project-manifest with verification.dependencies.overlayPath, --tekton-ci and a repository manager option; off by default, and omitting it on a later install disables it')
-    parser.add_argument('--dependency-overlay-size', help='Size of each overlay claim (1-9999 Mi or Gi); default 2Gi')
+    parser.add_argument('--dependency-overlay-size', help='Size of each overlay claim (1Gi to 999Gi); default 2Gi')
     parser.add_argument('--dependency-overlay-wait', type=int, help='Seconds a verification waits for its sealed overlay (60-1200); default 600')
     parser.add_argument('--repository-manager-egress-cidr', action='append', help='IPv4 network the repository manager path may reach: with nexus, the upstream\'s public addresses on TCP 443; with --repository-manager-url, the external manager\'s addresses on its port (private networks allowed); repeatable, at most 32; default: any public address')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
@@ -993,6 +993,10 @@ def _main(argv, stack):
                 preview_values['repositoryManager'] = repository_manager_install.values(repository_manager)
             if dependency_overlay:
                 preview_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))
+                # The chart reads overlayPath from the manifest, which the
+                # preview binds above only with publication.
+                if 'project' not in preview_values:
+                    preview_values['project'] = {'manifestJSON': json.dumps(project_manifest, sort_keys=True, separators=(',', ':'))}
                 # Local reads the API server addresses from the cluster; the
                 # preview needs a placeholder (TEST-NET-1) for the sealer's
                 # egress rule only.

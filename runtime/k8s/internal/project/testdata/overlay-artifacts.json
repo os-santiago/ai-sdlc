@@ -4,6 +4,7 @@
     "org.apache.commons:commons-text:1.10.0:jar",
     "io.quarkus.platform:quarkus-bom:3.15.2:pom",
     "a:b:1:jar",
+    "com.example:snapshot-client:1.2.3:jar",
     "com.example_x:art-1.x:2.0.0-beta+build.7:jar",
     "org.apache.commons:commons-text:1.10.0:jar\norg.apache.commons:commons-lang3:3.17.0:jar"
   ],

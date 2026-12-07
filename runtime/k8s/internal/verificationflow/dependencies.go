@@ -242,10 +242,15 @@ func ParseOverlayResolution(getenv func(string) string) (*OverlayResolution, err
 		return nil, ErrOverlayConfiguration
 	}
 	seconds, err := strconv.Atoi(getenv("AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS"))
+	// The range is checked on the seconds, before the conversion could
+	// overflow.
+	if err != nil || seconds < 60 || seconds > int(MaxOverlayWait/time.Second) {
+		return nil, ErrOverlayConfiguration
+	}
 	r := &OverlayResolution{Size: getenv("AI_SDLC_DEPENDENCY_OVERLAY_SIZE"), StorageClass: getenv("AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS"),
 		AccessMode: getenv("AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE"), Wait: time.Duration(seconds) * time.Second}
 	probe := podtransport.DependencyOverlayRequest{Key: strings.Repeat("0", 64), Artifacts: "a:b:1:jar", Size: r.Size, StorageClass: r.StorageClass, AccessMode: r.AccessMode}
-	if err != nil || seconds < 60 || r.Wait > MaxOverlayWait || !probe.Valid() {
+	if !probe.Valid() {
 		return nil, ErrOverlayConfiguration
 	}
 	return r, nil

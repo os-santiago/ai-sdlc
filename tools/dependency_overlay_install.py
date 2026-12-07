@@ -14,7 +14,9 @@ import re
 
 import kind_nodes
 
-SIZE = re.compile(r'[1-9][0-9]{0,3}(Mi|Gi)')
+# Gi only, 1-999: the canonical quantity form, which the admission policy
+# compares as a string (1024Mi would arrive as 1Gi).
+SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
 DEFAULT_SIZE = '2Gi'
 DEFAULT_WAIT = 600
 MIN_WAIT, MAX_WAIT = 60, 1200
@@ -47,7 +49,7 @@ def parse(args, project_manifest, repository_manager):
         raise ValueError('--dependency-overlay requires --project-manifest with verification.dependencies.overlayPath')
     size = DEFAULT_SIZE if size is None else size
     if not isinstance(size, str) or not SIZE.fullmatch(size):
-        raise ValueError('--dependency-overlay-size takes 1-9999 Mi or Gi, for example 2Gi')
+        raise ValueError('--dependency-overlay-size takes 1Gi to 999Gi, for example 2Gi')
     wait = DEFAULT_WAIT if wait is None else wait
     if type(wait) is not int or not MIN_WAIT <= wait <= MAX_WAIT:
         raise ValueError('--dependency-overlay-wait takes %d to %d seconds' % (MIN_WAIT, MAX_WAIT))

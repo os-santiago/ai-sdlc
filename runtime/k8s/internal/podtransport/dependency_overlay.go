@@ -62,8 +62,10 @@ const (
 )
 
 var (
-	overlayRunName   = regexp.MustCompile(`^deps-overlay-[a-f0-9]{32}-[a-f0-9]{6}$`)
-	overlaySize      = regexp.MustCompile(`^[1-9][0-9]{0,3}(Mi|Gi)$`)
+	overlayRunName = regexp.MustCompile(`^deps-overlay-[a-f0-9]{32}-[a-f0-9]{6}$`)
+	// Gi only, 1-999: the canonical form Kubernetes serializes a quantity
+	// in, so the admission policy's string comparison holds.
+	overlaySize      = regexp.MustCompile(`^[1-9][0-9]{0,2}Gi$`)
 	overlayClassName = regexp.MustCompile(`^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)?$`)
 	digest64         = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )

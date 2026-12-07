@@ -222,7 +222,7 @@ func TestParseOverlayResolution(t *testing.T) {
 			t.Fatal("off", off, r, err)
 		}
 	}
-	for key, bad := range map[string]string{"AI_SDLC_DEPENDENCY_OVERLAY": "true", "AI_SDLC_DEPENDENCY_OVERLAY_SIZE": "1Ti",
+	for key, bad := range map[string]string{"AI_SDLC_DEPENDENCY_OVERLAY": "true", "AI_SDLC_DEPENDENCY_OVERLAY_SIZE": "1024Mi",
 		"AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE": "ReadWriteOncePod", "AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS": "Bad",
 		"AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS": "1201"} {
 		values := map[string]string{}
@@ -234,7 +234,7 @@ func TestParseOverlayResolution(t *testing.T) {
 			t.Error("accepted", key, bad)
 		}
 	}
-	for _, seconds := range []string{"", "59", "x"} {
+	for _, seconds := range []string{"", "59", "x", "18446744074", "-600"} {
 		values := map[string]string{}
 		for k, v := range enabled {
 			values[k] = v

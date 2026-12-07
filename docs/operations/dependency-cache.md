@@ -423,8 +423,26 @@ It requires the verification profile, a manifest with
 `verification.dependencies.overlayPath`, the Tekton CI catalog and a
 repository manager (in-cluster, or `--repository-manager-url` read
 anonymously; a `--repository-manager-credential-file` is refused for now).
-Omitting it on a later install removes what it added. Off, the chart renders
-exactly as before.
+`--dependency-overlay-size` takes 1Gi to 999Gi (the canonical quantity form
+the admission policy compares). Off, the chart renders exactly as before.
+
+**Turning it off.** Omitting `--dependency-overlay` on a later install
+removes what the chart added (the sealer account, its RBAC, the admission
+policies, the API egress policy and the verifier's settings), so no new
+overlay is resolved and none is collected. Claims the tasks created stay:
+sealed `deps-overlay-*` claims in `ai-sdlc-verifiers` (the verifier still
+mounts a sealed one while the manifest keeps `overlayPath`), `resolving` work
+claims in `ai-sdlc-ci`, and finished overlay runs. Remove them with your own
+authority when they are no longer needed:
+
+```bash
+kubectl -n ai-sdlc-verifiers get pvc -o name | grep '/deps-overlay-' | xargs -r kubectl -n ai-sdlc-verifiers delete
+kubectl -n ai-sdlc-ci get pvc -o name | grep '/deps-overlay-' | xargs -r kubectl -n ai-sdlc-ci delete
+kubectl -n ai-sdlc-ci delete pipelinerun -l tekton.dev/pipeline=ai-sdlc-maven-dependency-overlay
+```
+
+Their volumes follow their storage class's reclaim policy (local-path:
+deleted). Never delete `deps-<key>` caches this way: they are not overlays.
 
 ### Flow
 
@@ -445,7 +463,11 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    the managed version applies, and the base cache resolved it. A coordinate
    that is a property reference cannot be resolved without the POM, so it is
    left out (its release, missing offline, fails the candidate run). At most
-   32 distinct coordinates, sorted, joined by newlines.
+   32 distinct coordinates, sorted, joined by newlines. With more than 32,
+   no overlay is requested at all (not the first 32): the candidate runs with
+   the base cache only, and a missing release fails it offline
+   (`candidate-failed`). An update that large is not a version update anyway
+   (the verifier bounds those to 32 changes).
 2. **Request.** When the overlay claim for the candidate's key is not sealed
    yet, the verifier, under current authority (the verification fence),
    creates one PipelineRun `deps-overlay-<first 32 digits of the key>-<6 random
@@ -458,6 +480,12 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    creates the work claim `deps-overlay-<key>` in `ai-sdlc-ci`, labelled
    `resolving` and annotated with the key, or reuses it after a failed
    attempt of the same key.
+   It refuses while another unfinished overlay run of the same key exists
+   (one writer per key: that verification runs without an overlay and a
+   later one gets it), and refuses to reuse a work claim whose size, access
+   mode or class differ from the installation's (it names the claim to
+   delete). A run's name must be `deps-overlay-<first 32 digits of the
+   key>-<suffix>`, also for a run an administrator starts by hand.
 4. **resolve** (`maven-dependency-overlay`, as the token-free runner,
    egress label `ai-sdlc.io/ci-egress: repository-manager`) waits for the
    network policy, checks the coordinates again, and runs, in an empty
@@ -484,8 +512,9 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    operation tests the work claim's UID, creates that claim already labelled
    `sealed` and bound to the volume (class, modes and size copied from it),
    waits for it to bind, then deletes the work claim (it goes once the
-   finished resolve pod is collected). A rerun resumes after the move and
-   is idempotent once sealed. It then collects old objects (below).
+   finished resolve pod is collected). A rerun resumes after the move (the
+   work claim may then read `Lost`; the volume's claim reference identifies
+   the move) or after the claim was created, and is idempotent once sealed. It then collects old objects (below).
 6. **Wait.** The verifier polls every 5 seconds for the sealed claim,
    renewing its verification claim. It stops when the claim is sealed, when
    the run failed or no longer exists, or when the wait ends: the configured
@@ -525,7 +554,10 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
   - `ai-sdlc-ci-overlay-sealer-claims`: the sealer creates only
     `deps-overlay-<key>` claims annotated with their key, without a data
     source or selector: in `ai-sdlc-ci` labelled `resolving`, dynamically
-    provisioned with the installation's settings; in `ai-sdlc-verifiers`
+    provisioned with the installation's size and access mode (and class when
+    one is configured; with the default class, the class the API server
+    assigned is accepted, since admission cannot tell it from an explicit
+    one); in `ai-sdlc-verifiers`
     labelled `sealed` and bound to a named volume. It never updates a claim,
     and deletes only `deps-overlay-*` claims (never a `deps-<key>` cache).
   - `ai-sdlc-ci-overlay-sealer-volumes`: a volume update only moves the claim
@@ -539,9 +571,14 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
     key, its own work claim and 1-32 release coordinates (the grammar of
     `project.ValidOverlayArtifactsParam`); the sealer account only on its
     prepare and seal tasks.
-- **Network.** resolve reaches only the repository manager (the catalog's
-  `ai-sdlc-ci-repository-manager` policy, or the installer's policy for an
-  external manager), with no DNS. prepare and seal (label
+- **Network.** With the in-cluster manager, resolve reaches only the manager
+  pods on TCP 8081 (the catalog's `ai-sdlc-ci-repository-manager` policy),
+  with no DNS. With `--repository-manager-url`, the installer's
+  `ai-sdlc-ci-repository-manager-external` policy applies instead: cluster DNS
+  and the manager URL's port on the `--repository-manager-egress-cidr`
+  networks (by default any public address). NetworkPolicy cannot match a host
+  name, so narrow those networks to the manager's addresses; the settings
+  file only names the manager, and the task passes no other repository. prepare and seal (label
   `ai-sdlc.io/ci-egress: kube-api`) reach only the API server addresses
   (`ai-sdlc-ci-kube-api`, rendered from `candidate.apiServerCIDRs`). The
   verifier namespace keeps its single deny-all policy.
@@ -563,7 +600,9 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
 
 ### Collection
 
-After each seal, the sealer deletes, at most 32 objects per run:
+After each seal, the sealer deletes, at most 32 objects per run, each with
+its listed UID as a precondition (a newer object of the same name is left
+alone):
 
 - sealed overlays in `ai-sdlc-verifiers` beyond the 16 newest (the one just
   sealed always counts and is kept) or older than 7 days;
