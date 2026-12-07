@@ -228,8 +228,9 @@ def maven_dependencies(repository, revision, module, services, maven_args, mirro
                        resolution='verify'):
     """The cache fill; claim, when set, is a deps-<key> verifier cache work
     claim instead of the repository's shared cache. resolution verify runs
-    the module's tests (failures ignored); no-tests resolves without
-    executing any test or application code (task-maven-dependencies.yaml)."""
+    the module's tests (failures ignored); no-tests skips the test phase by
+    default and resolves the test-time artifacts explicitly; what the build
+    binds to compile and package still runs (task-maven-dependencies.yaml)."""
     if resolution not in RESOLUTIONS:
         raise ValueError('resolution must be verify or no-tests')
     if mirror_url and not MIRROR.fullmatch(mirror_url):
@@ -484,8 +485,9 @@ def main(argv=None):
     parser.add_argument('--maven-arg', action='append', default=None, help='Extra Maven switch; replaces the catalog arguments')
     parser.add_argument('--maven-mirror-url', default='', help='maven-dependencies: Maven proxy URL; dependency-audit (maven): Maven registry, Central or the proxy')
     parser.add_argument('--resolution', choices=RESOLUTIONS, default='verify',
-                        help='maven-dependencies: verify runs the module tests (failures ignored); no-tests resolves '
-                             'without executing tests or application code')
+                        help='maven-dependencies: verify runs the module tests (failures ignored); no-tests skips the '
+                             'test phase by default and resolves test-time artifacts explicitly (compile and package '
+                             'still run the build plugins the POM binds)')
     parser.add_argument('--directory', help='npm-lock-update: directory with package-lock.json; dependency-audit: the target directory or module')
     parser.add_argument('--ecosystem', choices=['npm', 'maven'], help='dependency-audit: npm or maven')
     parser.add_argument('--mode', default='update', choices=['update', 'audit-fix'])

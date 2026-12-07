@@ -10,9 +10,11 @@
 #   that is repository code, with this Task's egress.
 # - no-tests (the delivery controller's refresh, and
 #   dependency_cache_install.py refresh): verify with -DskipTests -DskipITs
-#   (compiles and packages: build plugins, build extensions and annotation
-#   processors the POM declares run, but no test and no application code is
-#   executed), then the pinned maven-dependency-plugin resolves every
+#   (the test phase is skipped by default, though a POM can override it;
+#   whatever the build binds to compile and package runs, which can include
+#   repository code: build plugins and extensions such as exec, antrun or
+#   Quinoa, Quarkus augmentation, reactor-built annotation processors),
+#   then the pinned maven-dependency-plugin resolves every
 #   declared dependency (all scopes) and plugin, Quarkus' go-offline goal
 #   when the POM declares the Quarkus plugin (test-mode and codegen
 #   dependencies), and the surefire JUnit Platform provider and launcher
@@ -383,8 +385,9 @@ spec:
           mvn -B -ntp -s "$settings" "$@" verify 2>&1 | tee /tmp/maven.log
           exit 0
         fi
-        # no-tests: no test and no application code runs. Every step must
-        # pass; the step exits with the first failing Maven exit code.
+        # no-tests: the test phase is skipped by default (a POM can override
+        # it); what the build binds to compile and package still runs. Every
+        # step must pass; the step exits with the first failing Maven exit code.
         dep=org.apache.maven.plugins:maven-dependency-plugin:3.8.1
         step() { mvn -B -ntp -s "$settings" "$@" 2>&1 | tee -a /tmp/maven.log; }
         : > /tmp/maven.log

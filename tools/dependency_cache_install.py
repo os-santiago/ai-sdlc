@@ -28,7 +28,8 @@ reachable host. This operator tool brackets that run:
     repository manager (docs/operations/repository-manager.md): name the key
     of the current base-branch head, prepare the work claim, run the
     maven-dependencies fills (plain, then -browser for a browser module;
-    resolution no-tests, so no test or application code runs) of each module
+    resolution no-tests: the test phase skipped by default, compile and
+    package still run what the POM binds) of each module
     with the work claim as the cache, delete each finished run,
     and seal. A rerun skips what is already done: a sealed key, a handed-over
     volume, modules recorded as filled on the work claim. It refuses unless
@@ -774,9 +775,9 @@ def fill_runs(catalog, revision, module, key, allow_unverified=False):
     import tekton_ci_run
     entry = tekton_ci_run.module_entry(catalog, module, allow_unverified)
     variants = [False, True] if entry.get('browser', False) else [False]
-    # no-tests: the fill runs no test and no application code
-    # (task-maven-dependencies.yaml), only the build with tests skipped and
-    # explicit resolution of the test-time artifacts.
+    # no-tests: the build with the test phase skipped by default, then
+    # explicit resolution of the test-time artifacts; what the POM binds to
+    # compile and package still runs (task-maven-dependencies.yaml).
     return [tekton_ci_run.maven_dependencies(catalog['repository'], revision, module, entry['services'], entry['mavenArgs'],
                                              browser=browser, claim=claim_name(key), resolution='no-tests')
             for browser in variants]

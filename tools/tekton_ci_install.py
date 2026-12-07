@@ -520,9 +520,11 @@ def repository_manager_task(items, selection):
     accepts only together with --repository-manager-egress-cidr), the maven
     step reads it from the installer-owned Secret into the two variables the
     settings reference; the Task never holds it. In the verify resolution the
-    module's tests run in that step and inherit the variables; the no-tests
-    resolution, which the delivery refresh and dependency_cache_install.py
-    refresh use, runs no test or application code. selection is None (the committed
+    module's tests run in that step and inherit the variables; in the
+    no-tests resolution, which the delivery refresh and
+    dependency_cache_install.py refresh use, the test phase is skipped by
+    default, but whatever the build binds to compile and package (which can
+    include repository code) can read them. selection is None (the committed
     bytes, unchanged) or {'mode': 'nexus'|'external', 'credential': bool}.
     The -browser pipelines use the same Task, so both fills follow."""
     if selection is None:

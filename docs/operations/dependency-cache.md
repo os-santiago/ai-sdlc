@@ -128,7 +128,8 @@ settings are missing. The `-browser` pipelines use the same Task. A
 `resolution` parameter selects `verify` (the default: the verify lifecycle,
 tests included, failures ignored) or `no-tests` (package with tests skipped,
 then explicit resolution of every dependency, plugin, Quarkus offline set and
-surefire test-time provider, with no test or application code executed; see
+surefire test-time provider; the test phase is skipped by default, but
+whatever the build binds to compile and package still runs; see
 [dependency refresh](delivery-controller.md#dependency-refresh) for the
 sequence and how its completeness was checked). The
 committed Task bytes stay the mode without a manager, and an install without
@@ -571,10 +572,15 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
     warm run only on the current base-branch head; its default `verify`
     resolution runs the module's tests. The delivery controller's refresh,
     and `dependency_cache_install.py refresh`, use the `no-tests` resolution:
-    no test and no application code runs, but the build extensions, plugins
-    and annotation processors the POM selects do, outside the sandbox (the
-    sandbox runtime class has no network) with egress to the repository
-    manager only and write access to the cache. The controller fills only
+    the test phase is skipped by default (a POM can override it), and
+    whatever the merged build binds to compile and package runs, which can
+    include repository code (build plugins and extensions such as exec,
+    antrun or Quinoa, Quarkus augmentation, reactor-built annotation
+    processors). It runs outside the sandbox (the sandbox runtime class has
+    no network) with egress to the repository manager only, write access to
+    the cache and, when configured, the external reader credential in its
+    environment. The boundary is that POMs are key files: a candidate can
+    only bump release versions of declared dependencies in them. The controller fills only
     the merge commit of a merged record it verified again at claim time,
     with the module's reviewed services and Maven arguments (its admission
     policy pins them and the `no-tests` mode).
@@ -614,10 +620,10 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
   exception: with an external repository manager and a reader credential
   (accepted only together with `--repository-manager-egress-cidr`), the
   repository-manager mode of `maven-dependencies` sets that read-only
-  credential in the maven step's environment from its Secret. In the
-  `no-tests` resolution no test or application code runs, but build plugins
-  and annotation processors can read the environment; in the `verify`
-  resolution (operator fills) the tests can too. The step's egress reaches
+  credential in the maven step's environment from its Secret. Anything the
+  build runs can read it: in the `no-tests` resolution what is bound to
+  compile and package (which can include repository code), and in the
+  `verify` resolution (operator fills) the tests too. The step's egress reaches
   only the manager's networks, and the credential can only read.
 - **Disclosure.** Upstream registries see which artifacts the installation
   downloads. With `npm.audit`, the npm registry also receives the audited

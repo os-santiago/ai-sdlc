@@ -273,7 +273,7 @@ Each run fills the module at the merge commit into the repository's own
 cache, writable, with `maven-mirror-url` empty, the token-free runner account,
 restricted pods, a fresh source claim and the **no-tests** resolution:
 
-- `mvn -DskipTests -DskipITs verify` (compile and package; no test runs);
+- `mvn -DskipTests -DskipITs verify` (compile and package; the test phase is skipped unless the POM overrides it);
 - the pinned `maven-dependency-plugin:3.8.1` `resolve` and `resolve-plugins`
   (every declared dependency in every scope, and every plugin);
 - `quarkus:go-offline` when the POM declares the Quarkus plugin (the
@@ -283,14 +283,24 @@ restricted pods, a fresh source claim and the **no-tests** resolution:
   Platform engine version the module resolves: surefire fetches these lazily
   at test time, so a run with tests skipped would not.
 
-**Trust decision.** No test and no application code is executed. The fill
-does run code the reviewed POM selects: Maven build extensions, build plugins
-and annotation processors, at the versions the merged POM names, with write
-access to the shared cache and egress to the manager only. It runs outside
-the sandbox because the sandbox runtime class has no network. This is the
-same trust as an operator fill of the base head (which also runs the tests),
-narrowed: the revision is a verified merge, and the admission policy pins
-the module's reviewed services and Maven arguments and the no-tests mode.
+**Trust decision.** The test phase is skipped by default
+(`-DskipTests -DskipITs`; a POM can still override that, for example with
+surefire `<skipTests>false</skipTests>` or `<skip>`). Whatever the reviewed
+merged build binds to compile and package does run, and that can include
+repository code: build plugins and extensions (exec, antrun, frontend or
+Quinoa, which runs npm scripts), Quarkus augmentation (`quarkus:build`
+loads application classes), and annotation processors built in the reactor.
+It runs outside the sandbox (the sandbox runtime class has no network), with
+egress to the manager only, write access to the shared cache, and, for an
+external manager with a reader credential, that credential in its
+environment. The trust boundary is the POM itself: POMs are dependency key
+files, so the only change a candidate can make to one is a release version
+bump of a dependency the base already declares, after verification and
+review; any other build change is refused as `harness-changed`. The
+revision is a verified merge, and the admission policy pins the module's
+reviewed services and Maven arguments and the no-tests mode. This narrows,
+but does not change, the trust of an operator fill of the base head, which
+also runs the tests.
 
 **Completeness.** Checked on 2026-12-07 with the pinned Maven image against
 `quarkus-super-heroes` `rest-villains` (Quarkus 3.40.1, surefire 3.6.0,

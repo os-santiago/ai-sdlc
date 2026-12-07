@@ -35,8 +35,8 @@ const (
 	paramMavenArgs            = "maven-args"
 	paramMirror               = "maven-mirror-url"
 	paramResolution           = "resolution"
-	// resolutionNoTests resolves without executing tests or application
-	// code (task-maven-dependencies.yaml).
+	// resolutionNoTests skips the test phase by default and resolves the
+	// test-time artifacts explicitly (task-maven-dependencies.yaml).
 	resolutionNoTests = "no-tests"
 	// RepositoryManagerEgress is the egress label of the installed
 	// maven-dependencies Task in repository-manager mode.
@@ -86,11 +86,14 @@ func (r RefreshRequest) validate() error {
 // the token-free runner account, restricted pods, a fresh source claim, the
 // repository's own Maven cache writable, no mirror URL (the installed Task
 // resolves through the repository manager's settings), and the no-tests
-// resolution: Maven compiles and packages the merged revision with tests
-// skipped and resolves the test-time artifacts explicitly, so no test and no
-// application code runs. The build plugins, extensions and annotation
-// processors the reviewed POM declares do run, with egress to the manager
-// only, outside the sandbox (whose runtime class has no network). Admission
+// resolution: Maven compiles and packages the merged revision with the test
+// phase skipped by default and resolves the test-time artifacts explicitly.
+// Whatever the merged build binds to compile and package still runs, which
+// can include repository code (build plugins and extensions, Quarkus
+// augmentation, reactor-built annotation processors), with egress to the
+// manager only, outside the sandbox (whose runtime class has no network);
+// the boundary is that POMs are key files a candidate can change only by
+// release version bumps of declared dependencies. Admission
 // in ai-sdlc-ci (the catalog policy and the chart's delivery controller
 // policy) refuses any other shape.
 func (r RefreshRequest) PipelineRun() (map[string]any, error) {
