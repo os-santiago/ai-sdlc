@@ -58,7 +58,10 @@ per step plus the final answer, so a generation that uses its whole
 allocation ends on its step budget, and that candidate is exported, captured
 (`generationEnded=step-budget`; a generation that runs out of time instead is
 captured the same way with `generationEnded=time-budget`, see
-[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26))
+[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26),
+and one that SCC stops on repeated identical actions with
+`generationEnded=livelock`, see
+[livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23))
 and goes through the same verification and
 review, instead of having a model call refused, which ends the generation
 without a candidate. `ActivateModel` derives the first attempt's allocation

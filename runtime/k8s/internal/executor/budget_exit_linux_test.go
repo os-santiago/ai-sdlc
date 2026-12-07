@@ -4,6 +4,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/engine"
 )
 
 // SCC's exit 22 becomes the launcher's step-budget code only when the
@@ -72,5 +75,19 @@ func TestLauncherConfiguresNoTokenBudget(t *testing.T) {
 	}
 	if strings.Contains(string(SCCConfiguration(p, toolchainFixture())), "otalTokens") {
 		t.Fatal("token budget in the SCC configuration")
+	}
+}
+
+// SCC's livelock exit is passed through as SCC's own code 23, which the
+// controller exports (#1023). It stays apart from the launcher's own budget
+// codes, so each exported code names one ending.
+func TestLivelockExitCodeIsSCCsOwnCode(t *testing.T) {
+	if candidate.LivelockExitCode != int32(engine.SCCLivelock) {
+		t.Fatal("livelock code", candidate.LivelockExitCode, engine.SCCLivelock)
+	}
+	for _, code := range []int32{StepBudgetExitCode, TimeBudgetExitCode, int32(engine.SCCBudgetExceeded)} {
+		if code == candidate.LivelockExitCode {
+			t.Fatal("ambiguous exit code", code)
+		}
 	}
 }

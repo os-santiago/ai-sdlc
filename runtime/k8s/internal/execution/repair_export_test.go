@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -241,12 +240,13 @@ func RejectRepairReviewForTest(t *testing.T, f RepairFixtureForTest, id string) 
 	return r
 }
 
-// FinishStepBudgetForTest ends l's generation the way the launcher's
-// step-budget exit does (candidate.StepBudgetExitCode observed on pod) and
-// runs the controller's own finishGeneration: export, then capture.
-func FinishStepBudgetForTest(t *testing.T, l *Lifecycle, pod string, exported []byte) (store.CandidateRecord, error) {
+// FinishExportedExitForTest ends l's generation the way an exported nonzero
+// exit does (candidate.ExportedExitCode: the launcher's step-budget or
+// time-budget exit, or SCC's livelock exit, observed on pod) and runs the
+// controller's own finishGeneration: export, then capture.
+func FinishExportedExitForTest(t *testing.T, l *Lifecycle, pod string, exported []byte, code int32) (store.CandidateRecord, error) {
 	t.Helper()
-	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.StepBudgetExitCode, raw: exported}
+	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: code, raw: exported}
 	stage := "execution"
-	return finishGeneration(context.Background(), l.db, l, end, nonzeroWorkerExit{candidate.StepBudgetExitCode}, &stage)
+	return finishGeneration(context.Background(), l.db, l, end, nonzeroWorkerExit{code}, &stage)
 }

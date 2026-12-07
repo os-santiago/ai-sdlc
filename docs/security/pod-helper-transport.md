@@ -122,14 +122,16 @@ A successful marker acknowledgement is not proof of successful SCC execution.
 before and after `/workspace-transfer export`. The exit code must remain the
 same. It returns bounded, decoded candidate bytes through a copying accessor.
 Nonzero worker exits are retained for diagnostics, never accepted as successful
-software. Two nonzero codes are exported and captured for verification: the
-launcher's step-budget exit 25 and time-budget exit 26, only after the
+software. Three nonzero codes are exported and captured for verification: the
+launcher's step-budget exit 25 and time-budget exit 26, and SCC's livelock
+exit 23, only after the
 controller has retained the worker-exit observation for the same Pod and code
 and only when the workspace holds a change, through the same capture bounds as
 exit zero. They are not success either: the same independent verification and
 review decide. See
-[step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25)
-and [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26). A valid bundle and zero exit still require independent validation,
+[step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
+[time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
+and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23). A valid bundle and zero exit still require independent validation,
 review and release policy. A new session cannot bind an already terminated
 worker; durable recovery/reconciliation is not implemented by this library.
 

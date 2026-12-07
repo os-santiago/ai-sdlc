@@ -1,9 +1,10 @@
 # Executor failure diagnostics
 
 A nonzero exit from the original executor stops the attempt before candidate
-export, with two exceptions: the [step-budget exit](#step-budget-exit-25) and
-the [time-budget exit](#time-budget-exit-26), whose change is exported for
-independent verification and review. The controller
+export, with three exceptions: the [step-budget exit](#step-budget-exit-25),
+the [time-budget exit](#time-budget-exit-26) and the
+[livelock exit](#livelock-exit-23), whose change is exported for independent
+verification and review. The controller
 reobserves that same Pod and container instance, including the termination
 container ID and zero restarts. Within the original live claim it appends the
 bounded exit code to `execution_failures`, then cleans up.
@@ -13,9 +14,10 @@ the database observation time, update or delete a diagnostic. Identical repeated
 observations retain the original timestamp; contradictory observations reject.
 No failure observation grants a candidate, retry, claim renewal or release.
 One observation is also a precondition: a candidate after the
-[step-budget exit](#step-budget-exit-25) or the
-[time-budget exit](#time-budget-exit-26) is captured only when its code-25 or
-code-26 row exists for the same request and Pod. The row still grants nothing by itself;
+[step-budget exit](#step-budget-exit-25), the
+[time-budget exit](#time-budget-exit-26) or the
+[livelock exit](#livelock-exit-23) is captured only when its code-25, code-26
+or code-23 row exists for the same request and Pod. The row still grants nothing by itself;
 the comment in migration 0034 predates this and migrations are not edited.
 
 `workerExitCode` is the observed launcher exit code. The launcher can collapse
@@ -162,6 +164,44 @@ unvalidated data as any other candidate and goes through the same verification
 and independent review. Exit 124, the launcher's kill at `maxSeconds` with a
 call or tool still in flight, still stops before export: SCC did not end the
 run itself.
+
+This changes no configuration: the execution configuration, its digest and
+every compiled workload are unchanged.
+
+#### Livelock exit 23
+
+Issue #1023 (quarkus issue 27, runs 10 and 13): SCC ended a review repair, and
+later a first attempt of about 25 minutes, with its exit 23 (`engine.SCCLivelock`)
+after detecting repeated identical actions. The flow stopped as
+`worker-exit-23` and the generation's edits were lost, with no repair offered,
+although a step-budget run with the same edits would have been exported.
+
+Exit 23 is SCC's own code, passed through by the launcher unchanged (the
+launcher passes only 10, 20, 21 and 23 through; its own budget codes are 25 and
+26, and nothing else maps to 23). SCC stops a livelocked run between steps, so
+the workspace holds what its completed tool steps wrote; the launcher kills
+SCC's process group before it exits, and the export starts only once the worker
+container is observed terminated. On exit 23 the controller does what it does
+on the [step-budget exit 25](#step-budget-exit-25), for a first attempt and for
+a repair alike:
+
+- It retains the observation in `execution_failures` (code 23) first. Without
+  it, the attempt stops before export.
+- It exports and captures with every bound of a clean exit. The store accepts a
+  code-23 export receipt only with the code-23 row for the same Pod.
+- If the workspace holds no change (its tree equals the source tree, or the
+  rejected candidate's tree for a repair), the attempt stops as before, as
+  `worker-exit workerExitCode=23 failureRecorded=true` with the trace counts. A
+  repair whose net tree is otherwise unchanged is refused by the capture as
+  `repair-no-change`.
+
+A captured livelock candidate is logged as `candidate reconciliation:
+candidate-captured generationEnded=livelock trace=...`, and the flow console's
+`execution/candidate` event carries `generationEnded=livelock` and `exitCode`
+23. It is the same unvalidated data as any other candidate: repeated actions
+say nothing about whether the change is right, so it goes through the same
+verification and independent review, and a refusal there can offer a repair as
+for any other candidate. A livelock without a change is still a stop.
 
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
@@ -575,7 +615,7 @@ accepts the same created state as waiting.
 
 ## Candidate export stops
 
-After the generator's worker exits (exit 0, or the step-budget exit), the
+After the generator's worker exits (exit 0, or the step-budget, time-budget or livelock exit), the
 controller exports its workspace. A failed export used to stop as a bare
 `export`. It now names the step:
 

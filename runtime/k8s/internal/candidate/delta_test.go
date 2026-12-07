@@ -125,3 +125,21 @@ func TestDeltaRejectsEmptyOversizedAndAmbiguousEncodings(t *testing.T) {
 		}
 	}
 }
+
+// The launcher's budget codes and SCC's livelock code are the only nonzero
+// exits whose workspace is exported, each with its own marker (#1023).
+func TestExportedExitCodesAndTheirMarkers(t *testing.T) {
+	for code, want := range map[int32]string{StepBudgetExitCode: GenerationEndedStepBudget, TimeBudgetExitCode: GenerationEndedTimeBudget, LivelockExitCode: GenerationEndedLivelock} {
+		if !ExportedExitCode(code) || GenerationEnded(code) != want {
+			t.Fatal("exported code", code, GenerationEnded(code))
+		}
+	}
+	if BudgetExitCode(LivelockExitCode) {
+		t.Fatal("livelock is not a budget code")
+	}
+	for _, code := range []int32{0, 1, NoChangeExitCode, 20, 21, 22, 24, 124, 255} {
+		if ExportedExitCode(code) || GenerationEnded(code) != "" {
+			t.Fatal("not exported", code)
+		}
+	}
+}

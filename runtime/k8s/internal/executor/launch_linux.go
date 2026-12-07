@@ -297,6 +297,9 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		case 22:
 			return budgetExitCode(p, monotonic, wall)
 		case 10, 20, 21, 23:
+			// SCC's own codes, passed through unchanged. 23 (livelock,
+			// candidate.LivelockExitCode) is exported like the launcher's
+			// budget codes 25 and 26, which no SCC code shares.
 			return exit.ExitCode()
 		}
 	}

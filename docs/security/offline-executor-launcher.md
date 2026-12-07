@@ -62,9 +62,11 @@ attempt, not an automatic replay.
    launcher's step-budget exit 25 or time-budget exit 26, which it derives from
    its own clocks (SCC exit 22 while both its monotonic and wall-clock readings
    are strictly below SCC's time budget is 25, at or after it 26), never from
-   SCC's output or summary files. See
-   [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25)
-   and [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26).
+   SCC's output or summary files, nor does SCC's livelock exit 23, which the
+   launcher passes through unchanged. See
+   [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
+   [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
+   and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
 
 The canonical tree digest includes the source commit and every sorted UTF-8 path,
 Git executable mode, byte length and SHA-256 content digest. Its versioned binary
