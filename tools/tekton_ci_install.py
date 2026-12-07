@@ -511,12 +511,18 @@ EGRESS_LABEL = 'ai-sdlc.io/ci-egress'
 def repository_manager_task(items, selection):
     """Rewrite the maven-dependencies Task to resolve through the repository
     manager: its pods carry the repository-manager egress label instead of
-    fetch (no public HTTPS; only the manager is reachable), and its maven step
+    fetch (the in-cluster manager's pods only; for an external manager DNS
+    and its port on --repository-manager-egress-cidr networks, or on public
+    addresses when none are given), and its maven step
     mounts the consumer settings read-only and names them in
     MAVEN_SETTINGS_FILE, so the script uses them and refuses a mirror URL.
-    With an external manager's reader credential, the maven step reads it
-    from the installer-owned Secret into the two variables the settings
-    reference; the Task never holds it. selection is None (the committed
+    With an external manager's reader credential (which the installer
+    accepts only together with --repository-manager-egress-cidr), the maven
+    step reads it from the installer-owned Secret into the two variables the
+    settings reference; the Task never holds it. In the verify resolution the
+    module's tests run in that step and inherit the variables; the no-tests
+    resolution, which the delivery refresh and dependency_cache_install.py
+    refresh use, runs no test or application code. selection is None (the committed
     bytes, unchanged) or {'mode': 'nexus'|'external', 'credential': bool}.
     The -browser pipelines use the same Task, so both fills follow."""
     if selection is None:

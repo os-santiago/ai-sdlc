@@ -117,12 +117,20 @@ Test tasks carry no egress label, so only the default deny applies to them.
 With a repository manager installed, the installer applies
 `maven-dependencies` in a third mode instead
 (`tools/tekton_ci_install.py repository_manager_task`): the label
-`ai-sdlc.io/ci-egress: repository-manager` (only the manager is reachable,
-no DNS for the in-cluster one, no public HTTPS), the `ai-sdlc-maven-settings`
+`ai-sdlc.io/ci-egress: repository-manager` instead of `fetch` (for the
+in-cluster manager its pods only, with no DNS; for an external manager DNS
+and its port on the `--repository-manager-egress-cidr` networks, or on public
+addresses when none are given), the `ai-sdlc-maven-settings`
 ConfigMap mounted read-only into the maven step, and `MAVEN_SETTINGS_FILE`
 naming its `settings.xml` (`mirrorOf *` to the manager's group). In that mode
 the step refuses a `maven-mirror-url` and stops with a named error when the
-settings are missing. The `-browser` pipelines use the same Task. The
+settings are missing. The `-browser` pipelines use the same Task. A
+`resolution` parameter selects `verify` (the default: the verify lifecycle,
+tests included, failures ignored) or `no-tests` (package with tests skipped,
+then explicit resolution of every dependency, plugin, Quarkus offline set and
+surefire test-time provider, with no test or application code executed; see
+[dependency refresh](delivery-controller.md#dependency-refresh) for the
+sequence and how its completeness was checked). The
 committed Task bytes stay the mode without a manager, and an install without
 one re-applies them (server-side apply removes the rewrite).
 
@@ -393,9 +401,11 @@ a merge whose verified changed paths touch the key files, waits for it, and
 journals it. See
 [dependency refresh](delivery-controller.md#dependency-refresh). Without the
 delivery controller, run
-`python3 tools/tekton_ci_run.py maven-dependencies --project <catalog> --module <m> --wait 3600`
+`python3 tools/tekton_ci_run.py maven-dependencies --project <catalog> --module <m> --resolution no-tests --wait 3600`
 on the new base head; with a repository manager installed it resolves
-through the manager (pass no `--maven-mirror-url`).
+through the manager (pass no `--maven-mirror-url`). The refresh covers
+delivery modules only; fill `tekton.modules` entries that only `build_test`
+builds the same way.
 
 ### The verifier cache: one operator command
 
@@ -542,16 +552,25 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
   path allowlist when one is set. Bodies, query strings and client headers
   are not forwarded. This is why only reviewed base code runs there.
   - A cache fill runs the base revision's build. The Tekton run tool accepts a
-    warm run only on the current base-branch head. The delivery controller's
-    refresh fills only the merge commit of a merged record it verified again
-    at claim time, with the module's reviewed services and Maven arguments
-    (its admission policy pins them), and only through the repository
-    manager.
+    warm run only on the current base-branch head; its default `verify`
+    resolution runs the module's tests. The delivery controller's refresh,
+    and `dependency_cache_install.py refresh`, use the `no-tests` resolution:
+    no test and no application code runs, but the build extensions, plugins
+    and annotation processors the POM selects do, outside the sandbox (the
+    sandbox runtime class has no network) with egress to the repository
+    manager only and write access to the cache. The controller fills only
+    the merge commit of a merged record it verified again at claim time,
+    with the module's reviewed services and Maven arguments (its admission
+    policy pins them and the `no-tests` mode).
   - Key files are harness, so a candidate that changes the build or
     dependency definition is refused before its cache could matter. The one
-    exception, a dependency version update, changes no code that runs with
-    network access. It only selects other releases of declared artifacts
-    from read-only volumes that trusted stages filled.
+    exception, a dependency version update, adds no code to verification
+    (candidate runs stay offline on read-only volumes). Once merged, though,
+    the new releases are fetched through the manager by the refresh, and a
+    new release of a dependency that acts at build time (an annotation
+    processor, a Quarkus extension's deployment artifact) runs in that fill.
+    Only releases (the manager refuses snapshots) of artifacts the base
+    already declares can be selected, after verification and review.
 - **The cache cannot be poisoned by a candidate.**
   - ai-sdlc runs attach the sealed claim read-only and mount it read-only.
   - Maven writes to a pod-local head, and npm reads the cache only.
@@ -576,11 +595,14 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
 - **No credentials anywhere.** The proxy uses anonymous upstream access.
   The dependency tasks and the seal tool use no tokens. `seal` (and
   `refresh`) needs an administrator's kubeconfig, used locally. One
-  exception: with an external repository manager and a reader credential,
-  the repository-manager mode of `maven-dependencies` sets that read-only
-  credential in the maven step's environment from its Secret, so the base
-  revision's build and tests can read it; the step's egress reaches only the
-  manager, which the credential can only read.
+  exception: with an external repository manager and a reader credential
+  (accepted only together with `--repository-manager-egress-cidr`), the
+  repository-manager mode of `maven-dependencies` sets that read-only
+  credential in the maven step's environment from its Secret. In the
+  `no-tests` resolution no test or application code runs, but build plugins
+  and annotation processors can read the environment; in the `verify`
+  resolution (operator fills) the tests can too. The step's egress reaches
+  only the manager's networks, and the credential can only read.
 - **Disclosure.** Upstream registries see which artifacts the installation
   downloads. With `npm.audit`, the npm registry also receives the audited
   lockfile's package names and versions.

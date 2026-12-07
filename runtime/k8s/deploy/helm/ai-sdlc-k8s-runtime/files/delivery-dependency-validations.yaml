@@ -12,8 +12,12 @@
 # claim, the repository cache as the only writable workspace).
 - expression: >-
     !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
-    variables.params.all(p, p.name in ['repository', 'revision', 'module', 'services', 'maven-args', 'maven-mirror-url'])
+    variables.params.all(p, p.name in ['repository', 'revision', 'module', 'services', 'maven-args', 'maven-mirror-url', 'resolution'])
   message: a dependency refresh sets only the reviewed parameters
+- expression: >-
+    !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
+    variables.params.exists(p, p.name == 'resolution' && p.value == 'no-tests')
+  message: a dependency refresh resolves without executing tests (resolution no-tests)
 - expression: >-
     !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
     variables.params.exists(p, p.name == 'maven-mirror-url' && p.value == '')

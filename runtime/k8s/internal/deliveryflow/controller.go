@@ -84,8 +84,11 @@ type Controller struct {
 	Cluster   Cluster
 	Prober    Prober
 	// Lookup resolves the registry host when Settings.RegistryAddress is empty.
-	Lookup   func(context.Context, string) ([]string, error)
-	Settings Settings
+	Lookup func(context.Context, string) ([]string, error)
+	// TaskEgress reads the egress label of the installed maven-dependencies
+	// Task (dependency refresh only; nil refuses every refresh).
+	TaskEgress func(context.Context) (string, error)
+	Settings   Settings
 	// Now and Sleep are the clock (tests replace them).
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error

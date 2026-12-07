@@ -115,7 +115,8 @@ subjects:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
 ---
 # CI: create and read PipelineRuns only (no list, watch, update, patch, delete or cancel,
-# no TaskRuns or Pods). The admission policy below limits what it creates.
+# no TaskRuns or Pods), and with the dependency refresh a get of the
+# maven-dependencies Task. The admission policy below limits what it creates.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -127,6 +128,14 @@ rules:
   - apiGroups: [tekton.dev]
     resources: [pipelineruns]
     verbs: [create, get]
+  {{- if .Values.delivery.dependencyRefresh }}
+  # The refresh reads the installed fill Task's egress label first and
+  # refuses unless it is in repository-manager mode.
+  - apiGroups: [tekton.dev]
+    resources: [tasks]
+    resourceNames: [maven-dependencies]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -622,6 +622,50 @@ class ScriptTests(unittest.TestCase):
             args = Path(directory, 'home/mvn-args').read_text().split('\n')
             self.assertEqual(args[args.index('-s') + 1], directory + '/home/.m2/settings.xml')
 
+    def test_no_tests_resolution_never_runs_tests_and_resolves_test_time_artifacts(self):
+        text = step('maven-dependencies', 'maven')['script']
+        for pipeline in ('ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'):
+            spec = by_kind('Pipeline')[pipeline]['spec']
+            self.assertIn({'name': 'resolution', 'type': 'string', 'default': 'verify'}, spec['params'])
+            task = next(t for t in spec['tasks'] if t['name'] == 'dependencies')
+            self.assertIn({'name': 'resolution', 'value': '$(params.resolution)'}, task['params'])
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'source/app').mkdir(parents=True)
+            Path(directory, 'source/app/pom.xml').write_text('<project><artifactId>quarkus-maven-plugin</artifactId></project>')
+            Path(directory, 'bin').mkdir()
+            # A stub Maven that logs each invocation and writes the listing
+            # files the way maven-dependency-plugin 3.8.1 formats them.
+            Path(directory, 'bin/mvn').write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n'
+                'for a in "$@"; do case "$a" in -DoutputFile=/tmp/plugins.txt) out=plugins;; -DoutputFile=/tmp/engines.txt) out=engines;; esac; done\n'
+                'case "$out" in plugins) printf "%s\\n" "The following plugins have been resolved:" '
+                '"   org.apache.maven.plugins:maven-surefire-plugin:maven-plugin:3.6.0" '
+                '"      org.apache.maven.surefire:surefire-api:jar:3.6.0" '
+                '"   org.apache.maven.plugins:maven-failsafe-plugin:maven-plugin:3.5.4:runtime" > /tmp/plugins.txt;;\n'
+                ' engines) printf "%s\\n" "   org.junit.platform:junit-platform-engine:jar:6.1.3:test -- module x" > /tmp/engines.txt;; esac\n')
+            Path(directory, 'bin/mvn').chmod(0o755)
+            base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                    'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': '', 'RESOLUTION': 'no-tests'}
+            result = execute(text, base, directory + '/bin:')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = Path(directory, 'home/calls').read_text().splitlines()
+            dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
+            self.assertTrue(calls[0].endswith('-DskipTests -DskipITs verify'), calls[0])
+            self.assertIn(dep + ':resolve ' + dep + ':resolve-plugins', calls[1])
+            self.assertIn(dep + ':list', calls[2])
+            self.assertTrue(calls[3].endswith('quarkus:go-offline'), calls[3])
+            gets = sorted(c.rsplit('-Dartifact=', 1)[1] for c in calls if dep + ':get' in c)
+            self.assertEqual(gets, ['org.apache.maven.surefire:surefire-junit-platform:3.5.4',
+                                    'org.apache.maven.surefire:surefire-junit-platform:3.6.0',
+                                    'org.junit.platform:junit-platform-launcher:6.1.3'])
+            # Every invocation skips tests or runs only resolution goals.
+            for call in calls:
+                self.assertTrue('-DskipTests' in call or dep in call or call.endswith('quarkus:go-offline'), call)
+            # A failing step fails the step with its exit code.
+            Path(directory, 'bin/mvn').write_text('#!/bin/sh\nexit 3\n')
+            self.assertEqual(execute(text, base, directory + '/bin:').returncode, 3)
+            self.assertEqual(execute(text, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
+
     def gate(self, outcomes):
         """Replay connect outcomes: 'timeout' (exit 124), 'refused', 'open' or 'other'."""
         text = step('maven-build-test', 'egress-gate')['script']

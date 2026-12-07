@@ -38,6 +38,7 @@ func refreshRun(t *testing.T, pipeline, claim string) map[string]any {
 				map[string]any{"name": "services", "value": "postgres"},
 				map[string]any{"name": "maven-args", "value": []any{"-Dtest=!UIResourceTests,!*IT", "-DskipITs=true"}},
 				map[string]any{"name": "maven-mirror-url", "value": ""},
+				map[string]any{"name": "resolution", "value": "no-tests"},
 			},
 			"timeouts":        map[string]any{"pipeline": "1h0m0s"},
 			"taskRunTemplate": map[string]any{"serviceAccountName": "ai-sdlc-ci-runner", "podTemplate": pod},
@@ -108,7 +109,7 @@ func chartRefreshPolicy(t *testing.T) policySpec {
 	var validations []struct {
 		Expression string `yaml:"expression"`
 	}
-	if err := yaml.Unmarshal([]byte(rendered), &validations); err != nil || len(validations) != 3 {
+	if err := yaml.Unmarshal([]byte(rendered), &validations); err != nil || len(validations) != 4 {
 		t.Fatal("validations", err, len(validations))
 	}
 	var p policySpec
@@ -193,6 +194,8 @@ func TestChartRefreshValidationsLimitTheControllerToReviewedModuleEntries(t *tes
 		"no args":           set("maven-args", nil),
 		"undeclared module": set("module", "rest-fights"),
 		"extra param":       set("step-image", "docker.io/library/maven@sha256:"+strings.Repeat("0", 64)),
+		"runs tests":        set("resolution", "verify"),
+		"no resolution":     set("resolution", nil),
 	} {
 		if got := check(run); got != "deny" {
 			t.Fatal("a refresh outside the review is admitted:", name, got)

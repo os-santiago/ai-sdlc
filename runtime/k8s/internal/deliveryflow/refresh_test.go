@@ -27,6 +27,7 @@ func refreshHarness(t *testing.T) *harness {
 		"rest-heroes":   {Services: []string{"postgres"}, Browser: true},
 	}
 	h.installed.DependencyGlobs = project.DefaultDependencyKeyGlobs
+	h.c.TaskEgress = func(context.Context) (string, error) { return RepositoryManagerEgress, nil }
 	// A fill publishes a commit and a Maven summary, never an image.
 	h.pipelines.status = func(name string) map[string]any {
 		if strings.HasPrefix(name, "delivery-deps") {
@@ -74,7 +75,7 @@ func TestDependencyKeyChangeRefreshesTheCacheBeforeTheImage(t *testing.T) {
 	got := params(t, fill)
 	if spec["pipelineRef"].(map[string]any)["name"] != DependencyPipeline || meta["name"] != RefreshRunName(run.ID, false) || meta["namespace"] != "ai-sdlc-ci" ||
 		got["repository"] != testRepo || got["revision"] != testSHA || got["module"] != "rest-villains" || got["services"] != "postgres" ||
-		!slices.Equal(got["maven-args"].([]any), []any{"-Dquarkus.http.test-port=0"}) || got["maven-mirror-url"] != "" || len(got) != 6 {
+		!slices.Equal(got["maven-args"].([]any), []any{"-Dquarkus.http.test-port=0"}) || got["maven-mirror-url"] != "" || got["resolution"] != "no-tests" || len(got) != 7 {
 		t.Fatal("refresh run", fill)
 	}
 	if h.journal.intents[run.ID][store.EffectDependencyRefresh].ResourceName != RefreshRunName(run.ID, false) {
@@ -270,4 +271,21 @@ func (s *scriptedPipelines) Create(ctx context.Context, object map[string]any) (
 
 func (s *scriptedPipelines) Get(ctx context.Context, name string) (map[string]any, error) {
 	return s.existing(name)
+}
+
+func TestRefreshRefusesATaskOutsideRepositoryManagerMode(t *testing.T) {
+	for name, egress := range map[string]func(context.Context) (string, error){
+		"fetch":      func(context.Context) (string, error) { return "fetch", nil },
+		"unreadable": func(context.Context) (string, error) { return "", errors.New("forbidden") },
+		"no reader":  nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := refreshHarness(t)
+			h.c.TaskEgress = egress
+			state, run := h.deliverMerge(t, "rest-villains", "rest-villains/pom.xml")
+			if state != "delivery-failed-dependency-refresh-failed" || run.Reason != "dependency-refresh-failed" || h.order() != "" || len(h.pipelines.created) != 0 {
+				t.Fatal(state, h.order(), len(h.pipelines.created))
+			}
+		})
+	}
 }

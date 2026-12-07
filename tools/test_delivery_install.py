@@ -131,9 +131,15 @@ class DeliveryOptionTests(unittest.TestCase):
             self.assertTrue(added and all('delivery-controller' in d['metadata']['name'] for d in added))
 
     def test_a_repository_manager_turns_on_the_dependency_refresh(self):
-        values, stdout, plan = self.plan('--delivery', '--repository-manager-url', 'https://nexus.example.com/repository/maven-public/')
+        url = 'https://nexus.example.com/repository/maven-public/'
+        values, stdout, plan = self.plan('--delivery', '--repository-manager-url', url, '--repository-manager-egress-cidr', '10.20.0.0/16')
         self.assertEqual(values['delivery'], {'enabled': True, 'apiServerCIDRs': ['192.0.2.1/32'], 'dependencyRefresh': True})
         self.assertIn('repository-manager', plan['repositoryManager']['dependencyTask'])
+        # An external manager whose consumers may reach any public address
+        # on its port never turns the refresh on.
+        values, _, plan = self.plan('--delivery', '--repository-manager-url', url)
+        self.assertNotIn('dependencyRefresh', values['delivery'])
+        self.assertIn('egress-cidr', plan['repositoryManager']['deliveryRefresh'])
         if helm() is not None:
             self.assertIn('AI_SDLC_DELIVERY_DEPENDENCY_REFRESH', stdout)
         # Without a repository manager the controller never fills the cache.

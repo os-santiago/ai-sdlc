@@ -977,7 +977,8 @@ def _main(argv, stack):
                         'environment': args.environment})}
             if delivery:
                 preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {}),
-                                              **({'dependencyRefresh': True} if repository_manager else {})}
+                                              **({'dependencyRefresh': True}
+                                                 if repository_manager_install.refresh_allowed(repository_manager) else {})}
                 # Local reads the API server addresses from the cluster
                 # (candidate.apiServerCIDRs); the preview needs a placeholder
                 # (TEST-NET-1) for the controller's egress rule only.
@@ -1290,10 +1291,11 @@ def _main(argv, stack):
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
         public_values['delivery'] = {'enabled': True, 'digest': delivery_digest}
-        if repository_manager:
+        if repository_manager_install.refresh_allowed(repository_manager):
             # With a repository manager the controller refreshes the shared
             # Maven cache (maven-dependencies through the manager) before it
-            # packages a merge that changed dependency key files.
+            # packages a merge that changed dependency key files. An external
+            # manager qualifies only with pinned egress networks.
             public_values['delivery']['dependencyRefresh'] = True
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.

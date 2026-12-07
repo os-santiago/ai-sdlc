@@ -34,6 +34,13 @@ const (
 	paramServices             = "services"
 	paramMavenArgs            = "maven-args"
 	paramMirror               = "maven-mirror-url"
+	paramResolution           = "resolution"
+	// resolutionNoTests resolves without executing tests or application
+	// code (task-maven-dependencies.yaml).
+	resolutionNoTests = "no-tests"
+	// RepositoryManagerEgress is the egress label of the installed
+	// maven-dependencies Task in repository-manager mode.
+	RepositoryManagerEgress = "repository-manager"
 )
 
 // RefreshRequest is one cache fill of one delivery module at one merged
@@ -77,11 +84,15 @@ func (r RefreshRequest) validate() error {
 
 // PipelineRun renders the refresh: the reviewed fill pipeline by reference,
 // the token-free runner account, restricted pods, a fresh source claim, the
-// repository's own Maven cache writable, and no mirror URL (the installed
-// Task resolves through the repository manager's settings). No task runs
-// candidate code, so no sandbox override is set. Admission in ai-sdlc-ci
-// (the catalog policy and the chart's delivery controller policy) refuses
-// any other shape.
+// repository's own Maven cache writable, no mirror URL (the installed Task
+// resolves through the repository manager's settings), and the no-tests
+// resolution: Maven compiles and packages the merged revision with tests
+// skipped and resolves the test-time artifacts explicitly, so no test and no
+// application code runs. The build plugins, extensions and annotation
+// processors the reviewed POM declares do run, with egress to the manager
+// only, outside the sandbox (whose runtime class has no network). Admission
+// in ai-sdlc-ci (the catalog policy and the chart's delivery controller
+// policy) refuses any other shape.
 func (r RefreshRequest) PipelineRun() (map[string]any, error) {
 	if r.validate() != nil {
 		return nil, ErrPipeline
@@ -110,7 +121,8 @@ func (r RefreshRequest) PipelineRun() (map[string]any, error) {
 		"spec": map[string]any{
 			"pipelineRef": map[string]any{"name": r.pipeline()},
 			"params": []any{param(paramRepository, r.Repository), param(paramRevision, r.Revision), param(paramModule, r.Module),
-				param(paramServices, strings.Join(r.Services, ",")), param(paramMavenArgs, args), param(paramMirror, "")},
+				param(paramServices, strings.Join(r.Services, ",")), param(paramMavenArgs, args), param(paramMirror, ""),
+				param(paramResolution, resolutionNoTests)},
 			"timeouts":        map[string]any{"pipeline": pipelineTimeout},
 			"taskRunTemplate": map[string]any{"serviceAccountName": tektontasks.ServiceAccount, "podTemplate": pod},
 			"workspaces": []any{
@@ -148,6 +160,19 @@ func (c *Controller) refresh(ctx context.Context, inst Installed, module project
 	if !ok {
 		// Manifest validation requires a tekton.modules entry for every
 		// delivery module; without one nothing was sent.
+		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
+	}
+	// Fail closed unless the installed fill Task resolves through the
+	// repository manager (a read-only get of its egress label): a Task left
+	// in the public-HTTPS mode, or an unreadable one, never runs.
+	if c.TaskEgress == nil {
+		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
+	}
+	call, cancel := bounded(ctx)
+	egress, err := c.TaskEgress(call)
+	cancel()
+	if err != nil || egress != RepositoryManagerEgress {
+		c.log("delivery-dependency-refresh-refused task-egress")
 		return c.finish(ctx, run, store.DeliveryFailed, "dependency-refresh-failed", "")
 	}
 	variants := []bool{false}

@@ -148,6 +148,12 @@ def parse(args):
     selection = {'mode': 'external', 'url': url, 'port': url_port(url),
                  'egressCIDRs': egress_cidrs(args.repository_manager_egress_cidr, public=False)}
     if args.repository_manager_credential_file is not None:
+        # The trusted dependency stage reads the credential into its maven
+        # step; its egress must then be pinned to the manager's networks,
+        # never every public address on the manager's port.
+        if not selection['egressCIDRs']:
+            raise ValueError('--repository-manager-credential-file requires --repository-manager-egress-cidr: the '
+                             'dependency stage that reads the credential may reach only the manager\'s networks')
         # Read and checked now, before any effect; kept only in memory.
         selection['credential'] = read_credential(args.repository_manager_credential_file)
     return selection
@@ -186,6 +192,15 @@ def values(selection):
             'memoryMiB': MEMORY_MIB, 'upstreamCIDRs': selection['upstreamCIDRs']}
 
 
+def refresh_allowed(selection):
+    """Whether the delivery controller may refresh the CI cache through this
+    manager: always with the in-cluster manager (its consumers reach only its
+    pods), and with an external one only when --repository-manager-egress-cidr
+    pins the consumers' egress to its networks (otherwise they may reach any
+    public address on its port)."""
+    return selection is not None and (selection['mode'] == 'nexus' or bool(selection.get('egressCIDRs')))
+
+
 def task_selection(selection):
     """What the Tekton CI installer needs to apply the maven-dependencies Task
     in repository manager mode (tekton_ci_install.repository_manager_task):
@@ -202,6 +217,8 @@ def plan(selection):
         return {'mode': 'external', 'url': selection['url'], 'credential': 'credential' in selection,
                 'consumerSettings': CI_NAMESPACE + '/' + SETTINGS, 'consumerLabel': CONSUMER_LABEL,
                 'dependencyTask': 'maven-dependencies resolves through the manager (egress label repository-manager)',
+                'deliveryRefresh': ('allowed' if selection['egressCIDRs'] else
+                                    'off: an external manager needs --repository-manager-egress-cidr'),
                 'consumerEgress': {'port': selection['port'], 'cidrs': selection['egressCIDRs'] or 'public'}}
     return {'mode': 'nexus', 'namespace': NAMESPACE, 'service': SERVICE + ':' + str(PORT),
             'group': GROUP_PATH, 'memoryMiB': MEMORY_MIB + SIDECAR_MIB, 'heapMiB': HEAP_MIB,

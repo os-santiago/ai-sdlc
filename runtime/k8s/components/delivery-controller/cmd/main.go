@@ -20,6 +20,8 @@ import (
 	"slices"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
@@ -136,6 +138,19 @@ func settings() (deliveryflow.Settings, error) {
 	return s, nil
 }
 
+// tasks is the Tekton Task resource; the controller may only get the
+// maven-dependencies Task in ai-sdlc-ci (chart Role, resourceNames).
+var tasks = schema.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "tasks"}
+
+// taskEgress reads the egress label of the installed maven-dependencies Task.
+func taskEgress(ctx context.Context, client dynamic.Interface) (string, error) {
+	task, err := client.Resource(tasks).Namespace(tektontasks.Namespace).Get(ctx, "maven-dependencies", metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	return task.GetLabels()["ai-sdlc.io/ci-egress"], nil
+}
+
 func run() error {
 	if bootstrap.ValidateMode() != nil || !bootstrap.MergeEnabled() {
 		return errors.New("delivery requires verified merge capability")
@@ -182,7 +197,8 @@ func run() error {
 		Journal: db, Load: load, Pipelines: tektontasks.DynamicCluster{Client: client},
 		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
 		Prober: deliveryflow.HTTPProber{}, Lookup: net.DefaultResolver.LookupHost, Settings: s,
-		Log: func(line string) { log.Print(line) },
+		TaskEgress: func(ctx context.Context) (string, error) { return taskEgress(ctx, client) },
+		Log:        func(line string) { log.Print(line) },
 	}
 	stop := bootstrap.Periodic(s.Poll, func(ctx context.Context) {
 		state, err := controller.PollOnce(ctx)

@@ -201,7 +201,8 @@ logs the failing step as `METHOD path returned HTTP status`, never a body.
   `https://`, a DNS name or IPv4 address, an optional port, a path ending in
   `/`, and no credentials, query or fragment.
 - The optional credential file holds one `username:password` line (an
-  Artifactory token can be the password). It becomes the installer-owned
+  Artifactory token can be the password). It requires
+  `--repository-manager-egress-cidr`. It becomes the installer-owned
   Secret `ai-sdlc-repository-manager-credential` (`username`, `password`)
   in `ai-sdlc-ci`, replaced from the file on every install, and deleted when
   a later install omits the file. It is never printed and never written to a
@@ -246,7 +247,12 @@ consumer label instead of `fetch`, the ConfigMap's `settings.xml` mounted
 read-only at `/etc/ai-sdlc/repository-manager/` in the maven step, and
 `MAVEN_SETTINGS_FILE` pointing at it. With an external credential the maven
 step also reads `AI_SDLC_REPOSITORY_MANAGER_USERNAME` and `_PASSWORD` from
-the credential Secret (`secretKeyRef`, optional). The Tekton report shows
+the credential Secret (`secretKeyRef`, optional); the installer accepts
+`--repository-manager-credential-file` only together with
+`--repository-manager-egress-cidr`, so a step holding the credential never
+reaches every public address on the manager's port. The delivery
+controller's dependency refresh likewise turns on only with the in-cluster
+manager or a pinned external one. The Tekton report shows
 `mavenDependencies.egress: repository-manager` and the applied Task digest.
 The Task follows the selection of the install that applies Tekton CI
 (`--tekton-ci`, or `--delivery`/generator tools): add or remove the

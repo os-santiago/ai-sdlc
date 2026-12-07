@@ -221,9 +221,17 @@ def maven_image(repository, revision, module, base_image, registry_address, runt
 WORK_CLAIM = re.compile(r'deps-[0-9a-f]{64}')
 
 
-def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False, claim=None):
+RESOLUTIONS = ('verify', 'no-tests')
+
+
+def maven_dependencies(repository, revision, module, services, maven_args, mirror_url='', browser=False, claim=None,
+                       resolution='verify'):
     """The cache fill; claim, when set, is a deps-<key> verifier cache work
-    claim instead of the repository's shared cache."""
+    claim instead of the repository's shared cache. resolution verify runs
+    the module's tests (failures ignored); no-tests resolves without
+    executing any test or application code (task-maven-dependencies.yaml)."""
+    if resolution not in RESOLUTIONS:
+        raise ValueError('resolution must be verify or no-tests')
     if mirror_url and not MIRROR.fullmatch(mirror_url):
         raise ValueError('Invalid Maven mirror URL')
     if claim is not None and not WORK_CLAIM.fullmatch(claim):
@@ -232,7 +240,8 @@ def maven_dependencies(repository, revision, module, services, maven_args, mirro
                         [{'name': 'module', 'value': validate_path(module)},
                          {'name': 'services', 'value': validate_services(services)},
                          {'name': 'maven-args', 'value': validate_maven_args(maven_args)},
-                         {'name': 'maven-mirror-url', 'value': mirror_url}],
+                         {'name': 'maven-mirror-url', 'value': mirror_url},
+                         {'name': 'resolution', 'value': resolution}],
                         [{'name': 'maven-cache', 'persistentVolumeClaim': {
                             'claimName': claim or tekton_ci_install.cache_claim(repository.lower())}}],
                         module)
@@ -441,7 +450,8 @@ def render_from_args(args, project, browser=None):
             raise ValueError('maven-image packages with fixed arguments and no services')
         return maven_image(repository, args.revision, args.module, args.base_image or '', args.registry_address or '',
                            runtime_class)
-    return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser)
+    return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser,
+                              resolution=getattr(args, 'resolution', 'verify'))
 
 
 def render_runs(args, project):
@@ -469,6 +479,9 @@ def main(argv=None):
     parser.add_argument('--services', help='Comma-separated services; defaults to the catalog entry or none')
     parser.add_argument('--maven-arg', action='append', default=None, help='Extra Maven switch; replaces the catalog arguments')
     parser.add_argument('--maven-mirror-url', default='', help='maven-dependencies: Maven proxy URL; dependency-audit (maven): Maven registry, Central or the proxy')
+    parser.add_argument('--resolution', choices=RESOLUTIONS, default='verify',
+                        help='maven-dependencies: verify runs the module tests (failures ignored); no-tests resolves '
+                             'without executing tests or application code')
     parser.add_argument('--directory', help='npm-lock-update: directory with package-lock.json; dependency-audit: the target directory or module')
     parser.add_argument('--ecosystem', choices=['npm', 'maven'], help='dependency-audit: npm or maven')
     parser.add_argument('--mode', default='update', choices=['update', 'audit-fix'])

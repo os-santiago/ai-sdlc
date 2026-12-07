@@ -1257,10 +1257,16 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertIn("p.name == 'maven-mirror-url' && p.value == ''", on_text)
         # The image-only checks stay, scoped to the image pipeline.
         self.assertIn("variables.pipeline != 'ai-sdlc-maven-image' ||", on_text)
-        self.assertEqual(len(on['spec']['validations']), len(off['spec']['validations']) + 3)
-        # RBAC is unchanged: create and get PipelineRuns only.
+        self.assertEqual(len(on['spec']['validations']), len(off['spec']['validations']) + 4)
+        self.assertIn("p.name == 'resolution' && p.value == 'no-tests'", on_text)
+        # RBAC adds only the get of the installed fill Task (its egress label
+        # is checked before every refresh).
+        pipelineruns = {'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get']}
         roles = [d for d in on_docs if d['kind'] == 'Role' and d['metadata']['namespace'] == 'ai-sdlc-ci']
-        self.assertEqual([r['rules'] for r in roles], [[{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get']}]])
+        self.assertEqual([r['rules'] for r in roles], [[pipelineruns, {'apiGroups': ['tekton.dev'], 'resources': ['tasks'],
+                                                                     'resourceNames': ['maven-dependencies'], 'verbs': ['get']}]])
+        off_roles = [d for d in off_docs if d['kind'] == 'Role' and d['metadata']['namespace'] == 'ai-sdlc-ci']
+        self.assertEqual([r['rules'] for r in off_roles], [[pipelineruns]])
         self.assertFalse([d for d in on_docs if d['kind'] in ('ClusterRole', 'ClusterRoleBinding') and 'delivery' in d['metadata']['name']])
         for bad in ('yes', 1):
             self.assertNotEqual(self.render_values(self.delivery_values({'enabled': True, 'dependencyRefresh': bad})).returncode, 0)
