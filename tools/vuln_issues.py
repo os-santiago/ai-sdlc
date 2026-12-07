@@ -15,8 +15,11 @@ Only report-stated facts and fixed templates reach an issue. Model free
 text never does: the issue is the next agent's task input.
 
 The trigger label is applied only by policy. Everything else is left for
-human triage with a different label. Dependency updates are handed to the
-deterministic lockfile-update Tekton pipeline, not to generation.
+human triage with a different label. Lockfile dependency updates are handed to
+the deterministic lockfile-update Tekton pipeline, not to generation. A
+manifest-only upgrade (a Maven pom.xml) of one parsed package with a known
+fixed version can be armed for generation when the policy's
+dependencyTrigger enables it; it is off by default.
 """
 import copy
 import json
@@ -40,6 +43,11 @@ DEFAULT_POLICY = {
                 # Report files never arm unless a pair such as "file/Trivy" is listed here.
                 'allowedSources': ['github-code-scanning/CodeQL'],
                 'minConfidence': 0.7, 'requirePathExists': True},
+    # Arming of manifest-only dependency upgrades (off by default). Only deterministic findings
+    # parsed from a report, with one installed version, a fixed version above it, and a manifest
+    # that exists in the indexed commit, from allowed provider/tool pairs (e.g. "lightwell/csaf-vex").
+    # Disposition and confidence follow trigger.dispositions and trigger.minConfidence.
+    'dependencyTrigger': {'enabled': False, 'minSeverity': 'high', 'ecosystems': ['maven'], 'allowedSources': []},
     'labels': {'base': ['security', 'vulnerability-intake'], 'triage': 'needs-triage',
                'dependency': 'dependency-update'},
     # The npm lockfile-update task accepts at most 16 packages per run.
@@ -51,6 +59,9 @@ DEFAULT_POLICY = {
 }
 
 LOCK_UPDATE = {'npm': {'pipeline': 'ai-sdlc-npm-lock-update', 'lockfiles': ('package-lock.json', 'npm-shrinkwrap.json')}}
+# Ecosystems whose upgrade is an edit of the manifest itself (no lockfile), so generation can make it.
+MANIFEST_UPGRADE = {'maven': 'pom.xml'}
+SOURCE = re.compile(r'(github-code-scanning|dependabot|sarif|file|lightwell)/[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,63}')
 
 
 class PolicyError(ValueError):
@@ -75,14 +86,19 @@ def load_policy(value=None):
             else:
                 policy[key] = item
     trigger = policy['trigger']
+    dependency = policy['dependencyTrigger']
+    if (type(dependency['enabled']) is not bool or dependency['minSeverity'] not in schema.SEVERITIES
+            or not isinstance(dependency['ecosystems'], list) or not set(dependency['ecosystems']) <= set(MANIFEST_UPGRADE)
+            or not isinstance(dependency['allowedSources'], list)
+            or not all(isinstance(v, str) and SOURCE.fullmatch(v) for v in dependency['allowedSources'])):
+        raise PolicyError('Policy dependencyTrigger values are out of range')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
             or not set(trigger['fixTypes']) <= set(schema.FIX_TYPES)
             or not set(trigger['dispositions']) <= set(schema.DISPOSITIONS)
             or type(trigger['minConfidence']) not in (int, float) or not 0 <= trigger['minConfidence'] <= 1
             or type(trigger['requirePathExists']) is not bool
             or not isinstance(trigger['allowedSources'], list)
-            or not all(isinstance(v, str) and re.fullmatch(r'(github-code-scanning|dependabot|sarif|file)/[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,63}', v)
-                       for v in trigger['allowedSources'])
+            or not all(isinstance(v, str) and SOURCE.fullmatch(v) for v in trigger['allowedSources'])
             or type(policy['dependencyGroupSize']) is not int or not 1 <= policy['dependencyGroupSize'] <= 16
             or type(policy['maxIssuesPerRun']) is not int or not 0 <= policy['maxIssuesPerRun'] <= 200
             or not (policy['intakeLogin'] is None or (isinstance(policy['intakeLogin'], str)
@@ -106,6 +122,29 @@ def triggers(finding, policy):
             and finding['disposition'] in rule['dispositions']
             and finding['confidence'] >= rule['minConfidence']
             and (finding['correlation']['pathExists'] is True or not rule['requirePathExists'])
+            and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources']))
+
+
+def dependency_triggers(finding, policy):
+    """Whether policy arms a dependency finding for generation as a manifest-only upgrade.
+
+    Only a parsed (deterministic) finding qualifies: one installed version, a
+    fixed version above it, an existing manifest of an allowed ecosystem that
+    is the root of the finding's module, and only allowed sources."""
+    rule, base = policy['dependencyTrigger'], policy['trigger']
+    if not rule['enabled'] or finding['category'] != 'dependency' or finding['triage']['method'] != 'deterministic':
+        return False
+    component = finding['component']
+    manifest, fixed, versions = component['manifest'], component['fixedVersion'], component['versions']
+    return (schema.severity_at_least(finding['severity'], rule['minSeverity'])
+            and finding['disposition'] in base['dispositions']
+            and finding['confidence'] >= base['minConfidence']
+            and component['ecosystem'] in rule['ecosystems']
+            and fixed is not None and len(versions) == 1
+            and schema.version_key(fixed) > schema.version_key(versions[0])
+            and manifest is not None and finding['correlation']['pathExists'] is True
+            and manifest.rsplit('/', 1)[-1] == MANIFEST_UPGRADE[component['ecosystem']]
+            and finding['module'] is not None and manifest == f'{finding["module"]}/{MANIFEST_UPGRADE[component["ecosystem"]]}'
             and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources']))
 
 
@@ -182,13 +221,16 @@ def acceptance_code(finding):
     ]
 
 
-def acceptance_dependencies(manifest, findings):
+def acceptance_dependencies(manifest, findings, ecosystem='npm'):
     directory = manifest.rsplit('/', 1)[0] if '/' in manifest else '.'
     targets = ', '.join(f'{_code(f["component"]["name"])} {", ".join(f["component"]["versions"]) or "any"} → ≥ '
                         f'{f["component"]["fixedVersion"]}' for f in findings)
+    first = (f'{_code(manifest)} no longer resolves any listed package to a vulnerable version; each listed installed '
+             f'version is replaced by its fixed version or later: {targets}.')
+    if ecosystem != 'npm':
+        return [first, 'The project build, including its existing tests, succeeds with the updated versions.']
     return [
-        f'{_code(manifest)} no longer resolves any listed package to a vulnerable version; each listed installed '
-        f'version is replaced by its fixed version or later: {targets}.',
+        first,
         f'Dependency ranges in {_code(directory + "/package.json" if directory != "." else "package.json")} change '
         'only where a fixed version is outside the current range.',
     ]
@@ -197,7 +239,7 @@ def acceptance_dependencies(manifest, findings):
 # ---------------------------------------------------------------- rendering
 
 PROVIDER_NAMES = {'github-code-scanning': 'GitHub code scanning alert', 'dependabot': 'Dependabot alert',
-                  'sarif': 'SARIF result', 'file': 'Report finding'}
+                  'sarif': 'SARIF result', 'file': 'Report finding', 'lightwell': 'Lightwell finding (simulated)'}
 
 
 def _references(findings):
@@ -308,7 +350,7 @@ def render_dependencies(manifest, ecosystem, findings, policy, part=None):
         '',
         '## Acceptance criteria',
         '',
-        *[f'- {item}' for item in acceptance_dependencies(manifest, findings)],
+        *[f'- {item}' for item in acceptance_dependencies(manifest, findings, ecosystem)],
         '',
         '## References',
         '',
@@ -321,6 +363,60 @@ def render_dependencies(manifest, ecosystem, findings, policy, part=None):
     return {'title': title, 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': False,
             'findings': [f['fingerprint'] for f in findings], 'severity': severity, 'kind': 'dependency-update',
             'lockUpdate': json.loads(marker[0][len('<!-- ai-sdlc-lock-update: '):-4]) if marker else None}
+
+
+def render_dependency_upgrade(finding, policy):
+    """One armed manifest-only upgrade of one package in one module (see dependency_triggers).
+
+    Like armed code issues it carries no provider prose: package, versions,
+    identifiers and the CWE name from the built-in table are validated tokens."""
+    component, module = finding['component'], finding['module']
+    name, manifest, fixed = component['name'], component['manifest'], component['fixedVersion']
+    installed = component['versions'][0]
+    advisories = finding['identifiers']['cve'][:3] + finding['identifiers']['ghsa'][:3]
+    title = f'fix(deps): upgrade {name} to {fixed} in {module}'
+    if advisories and len(f'{title} ({advisories[0]})') <= 90:
+        title = f'{title} ({advisories[0]})'
+    sources = sorted({f'{s["provider"]}/{s["tool"]}' for s in finding['sources']})
+    weakness = weakness_name(finding) if finding['identifiers']['cwe'] else 'not classified'
+    lines = [
+        f'Upgrade the {component["ecosystem"]} dependency {_code(name)} from {installed} to {fixed} or later in '
+        f'{_code(manifest)}. Version {installed} has a published security advisory '
+        f'({", ".join(advisories) or "no identifier"}, severity {finding["severity"]}). The fix is a dependency '
+        "version change in the module's manifest, not a code change.",
+        '',
+        '## Context',
+        '',
+        f'- Module: {_code(module)}',
+        f'- Manifest: {_code(manifest)}',
+        f'- Package: {_code(name)} ({component["ecosystem"]})',
+        f'- Installed version: {installed}',
+        f'- Fixed version: {fixed}',
+        f'- Advisories: {", ".join(advisories) or "none stated"}',
+        f'- Weakness: {weakness}',
+        f'- Severity: {finding["severity"]}; triage: {finding["disposition"]}, confidence {finding["confidence"]:.2f} '
+        f'({finding["triage"]["method"]})',
+        f'- Reported by: {", ".join(sources)}. Advisory text is kept in the triage artifact.',
+        '',
+        '## Acceptance criteria',
+        '',
+        f'- {_code(manifest)} declares {_code(name)} with version {fixed} or later: in its `<dependencies>` entry '
+        f'when the package is declared there, otherwise in a `<dependencyManagement>` entry, directly or through a '
+        f'version property, so the {_code(module)} module no longer resolves version {installed}.',
+        f"- The {_code(module)} module's Maven build, including its existing tests, succeeds with the upgraded "
+        'version.',
+        f'- The change is limited to {_code(manifest)}, plus source files under {_code(module + "/")} only where the '
+        'new version requires them to compile; no other dependency version is changed.',
+        '',
+        '## References',
+        '',
+        *_references([finding]),
+        '',
+        *_markers([finding]),
+    ]
+    labels = list(policy['labels']['base']) + [policy['triggerLabel']]
+    return {'title': _title(title), 'body': '\n'.join(lines) + '\n', 'labels': labels, 'armed': True,
+            'findings': [finding['fingerprint']], 'severity': finding['severity'], 'kind': 'dependency-upgrade'}
 
 
 def render_unfixable(manifest, ecosystem, findings, policy):
@@ -371,7 +467,7 @@ def plan(document, existing_issues, policy):
     known = existing_fingerprints(existing_issues, policy['intakeLogin'])
     warnings = [] if policy['intakeLogin'] else [
         'intakeLogin is not set: de-duplication markers are trusted from any issue author']
-    skipped, code, deps = [], [], {}
+    skipped, code, upgrades, deps = [], [], [], {}
     for finding in document['findings']:
         if finding['fingerprint'] in known:
             skipped.append({'finding': finding['id'], 'reason': f'already filed as #{known[finding["fingerprint"]]["number"]}'
@@ -380,11 +476,13 @@ def plan(document, existing_issues, policy):
             skipped.append({'finding': finding['id'], 'reason': f'severity {finding["severity"]} below policy minimum'})
         elif finding['category'] == 'code':
             code.append(finding)
+        elif dependency_triggers(finding, policy):
+            upgrades.append(finding)
         else:
             c = finding['component']
             deps.setdefault((c['ecosystem'], c['manifest'] or 'unknown-manifest', c['fixedVersion'] is not None),
                             []).append(finding)
-    issues = [render_code(f, policy) for f in code]
+    issues = [render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
     for (ecosystem, manifest, fixable), members in sorted(deps.items()):
         members.sort(key=lambda f: (-schema.SEVERITY_RANK[f['severity']], f['component']['name']))
         if not fixable:

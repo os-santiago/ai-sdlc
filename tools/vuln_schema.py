@@ -23,7 +23,7 @@ TRIAGE_METHODS = ('deterministic', 'model')
 REACHABILITY = ('yes', 'no', 'unknown')
 SCOPES = ('runtime', 'development', 'unknown')
 RELATIONSHIPS = ('direct', 'transitive', 'unknown')
-PROVIDERS = ('github-code-scanning', 'dependabot', 'sarif', 'file')
+PROVIDERS = ('github-code-scanning', 'dependabot', 'sarif', 'file', 'lightwell')
 
 CWE = re.compile(r'CWE-[1-9][0-9]{0,5}')
 CVE = re.compile(r'CVE-[0-9]{4}-[0-9]{4,7}')
@@ -86,6 +86,15 @@ def severity_max(values):
 
 def severity_at_least(value, threshold):
     return SEVERITY_RANK.get(value, 0) >= SEVERITY_RANK[threshold]
+
+
+def version_key(version):
+    """Order dotted versions numerically; a pre-release sorts before its release."""
+    main, _, pre = version.partition('-')
+    parts = []
+    for piece in re.split(r'[.+_]', main):
+        parts.append((0, int(piece), '') if piece.isdigit() else (1, 0, piece))
+    return (parts, 0 if pre else 1, pre)
 
 
 def primary_cwe(cwes):

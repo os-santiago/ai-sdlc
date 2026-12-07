@@ -7,15 +7,19 @@ formats are parsed here without a model:
 - SARIF 2.1.0 (CodeQL, and any scanner that emits SARIF: Trivy, OWASP
   Dependency-Check, Semgrep, SonarQube exports, ...);
 - the GitHub code scanning alerts API;
-- the GitHub Dependabot alerts API.
+- the GitHub Dependabot alerts API;
+- CSAF 2.0 VEX and security advisory documents (the format Red Hat publishes
+  advisories and VEX in), for Maven dependencies.
 
 Anything else becomes a bounded `document` observation that only the
 generative triage stage can interpret. Every text field from a report is
 untrusted: it is cleaned (vuln_schema.clean_text) and bounded here, and it is
 fenced again before any prompt.
 """
+import hashlib
 import json
 import re
+import urllib.parse
 
 import vuln_schema as schema
 
@@ -36,7 +40,8 @@ LOCKFILE_ECOSYSTEM = {'package-lock.json': 'npm', 'npm-shrinkwrap.json': 'npm', 
 
 GITHUB_URL = re.compile(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/')
 ENVELOPE_FORMATS = {'github-code-scanning': {'github-code-scanning-alerts', 'sarif'},
-                    'dependabot': {'dependabot-alerts'}, 'file': {'json', 'text'}}
+                    'dependabot': {'dependabot-alerts'}, 'file': {'json', 'text'},
+                    'lightwell': {'csaf-vex'}}
 
 
 class ReportError(ValueError):
@@ -311,6 +316,234 @@ def parse_dependabot_alerts(alerts):
     return out
 
 
+# ---------------------------------------------------------------- CSAF 2.0
+
+CSAF_CATEGORIES = ('csaf_vex', 'csaf_security_advisory')
+CSAF_AFFECTED = ('known_affected', 'first_affected', 'last_affected')
+CSAF_FIXED = ('first_fixed', 'fixed', 'recommended')
+CSAF_STATUSES = CSAF_AFFECTED + CSAF_FIXED + ('known_not_affected', 'under_investigation')
+CSAF_SEVERITY = {'CRITICAL': 'critical', 'HIGH': 'high', 'MEDIUM': 'medium', 'LOW': 'low', 'NONE': 'note'}
+# Red Hat states its own impact rating as a threat of category "impact".
+CSAF_IMPACT = {'critical': 'critical', 'important': 'high', 'moderate': 'medium', 'low': 'low'}
+MAX_CSAF_PRODUCTS = 20_000
+MAX_CSAF_DEPTH = 30
+MAX_CSAF_LIST = 20_000
+MAVEN_PURL = re.compile(r'pkg:maven/([^/@?#]{1,200})/([^/@?#]{1,200})@([^/?#]{1,128})(?:\?[^#]{0,512})?(?:#.{0,256})?')
+MAVEN_COORDINATE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
+# The only free-text fix statement accepted, and only when it names exactly one version.
+FIX_STATEMENT = re.compile(r'(?i)\b(?:fixed in|upgrade to|update to)\s+(?:version\s+)?v?([0-9][0-9A-Za-z.+_~-]{0,63})')
+
+
+def maven_purl(purl):
+    """(group:artifact, version) from pkg:maven/group/artifact@version, or None."""
+    match = MAVEN_PURL.fullmatch(purl) if isinstance(purl, str) and len(purl) <= 1024 else None
+    if not match:
+        return None
+    group, artifact, version = (urllib.parse.unquote(g) for g in match.groups())
+    if not (MAVEN_COORDINATE.fullmatch(group) and MAVEN_COORDINATE.fullmatch(artifact)
+            and schema.VERSION.fullmatch(version)):
+        return None
+    return f'{group}:{artifact}', version
+
+
+def _csaf_id(value):
+    return value if isinstance(value, str) and 0 < len(value) <= 256 else None
+
+
+def _csaf_list(value, where):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_CSAF_LIST:
+        raise ReportError(f'CSAF {where} must be a bounded list')
+    return value
+
+
+def _csaf_product_tree(tree):
+    """Products by id (name and purl), relationships (component, parent) by combined id, groups."""
+    if not isinstance(tree, dict):
+        raise ReportError('CSAF document has no product_tree')
+    products, relations, groups = {}, {}, {}
+
+    def add(product):
+        if not isinstance(product, dict) or not _csaf_id(product.get('product_id')):
+            return None
+        if len(products) >= MAX_CSAF_PRODUCTS:
+            raise ReportError('CSAF product tree exceeds the product bound')
+        helper = product.get('product_identification_helper')
+        purl = helper.get('purl') if isinstance(helper, dict) else None
+        products.setdefault(product['product_id'], {'purl': purl if isinstance(purl, str) else None})
+        return product['product_id']
+
+    stack = [(branch, 1) for branch in _csaf_list(tree.get('branches'), 'branches')]
+    seen = 0
+    while stack:
+        branch, depth = stack.pop()
+        seen += 1
+        if not isinstance(branch, dict) or depth > MAX_CSAF_DEPTH or seen > MAX_CSAF_PRODUCTS:
+            raise ReportError('CSAF branches are malformed or exceed a bound')
+        add(branch.get('product'))
+        stack.extend((child, depth + 1) for child in _csaf_list(branch.get('branches'), 'branches'))
+    for product in _csaf_list(tree.get('full_product_names'), 'full_product_names'):
+        add(product)
+    for relation in _csaf_list(tree.get('relationships'), 'relationships'):
+        if not isinstance(relation, dict):
+            raise ReportError('CSAF relationship must be an object')
+        combined = add(relation.get('full_product_name'))
+        component, parent = _csaf_id(relation.get('product_reference')), _csaf_id(relation.get('relates_to_product_reference'))
+        if combined and component:
+            relations[combined] = (component, parent)
+    for group in _csaf_list(tree.get('product_groups'), 'product_groups'):
+        if isinstance(group, dict) and _csaf_id(group.get('group_id')):
+            groups[group['group_id']] = {p for p in _csaf_list(group.get('product_ids'), 'product_ids') if _csaf_id(p)}
+    return products, relations, groups
+
+
+def _csaf_package(product_id, products, relations):
+    """(group:artifact, version, parent product id) of a product, or None when it is no Maven package.
+
+    A relationship product ("component X of product Y") resolves to the
+    component's purl and its parent; a plain product to its own purl."""
+    component, parent = relations.get(product_id, (product_id, None))
+    for candidate in (component, product_id):
+        coordinates = maven_purl((products.get(candidate) or {}).get('purl'))
+        if coordinates:
+            return coordinates[0], coordinates[1], parent
+    return None
+
+
+def _csaf_manifest(parent, products, index):
+    """The pom.xml of the repository module the parent product is: its Maven artifactId must name
+    exactly one indexed module directory that holds a pom.xml. Without an index, None."""
+    if not index or not parent:
+        return None
+    coordinates = maven_purl((products.get(parent) or {}).get('purl'))
+    if not coordinates:
+        return None
+    artifact = coordinates[0].split(':', 1)[1]
+    paths = index.get('_pathset') or set(index['paths'])
+    matches = [m for m in index['modules'] if m.rsplit('/', 1)[-1] == artifact and f'{m}/pom.xml' in paths]
+    return f'{matches[0]}/pom.xml' if len(matches) == 1 else None
+
+
+def _applies(entry, product_id, groups):
+    ids = set(_csaf_list(entry.get('product_ids'), 'product_ids'))
+    for group in _csaf_list(entry.get('group_ids'), 'group_ids'):
+        ids |= groups.get(group, set())
+    return product_id in ids
+
+
+def _csaf_severity(vulnerability, product_id, groups, document):
+    """The highest CVSS v3 (else v2) severity scored for the product; else its impact threat; else
+    the document's aggregate severity."""
+    found = []
+    for score in _csaf_list(vulnerability.get('scores'), 'scores'):
+        if not isinstance(score, dict) or product_id not in _csaf_list(score.get('products'), 'products'):
+            continue
+        v3 = score.get('cvss_v3') if isinstance(score.get('cvss_v3'), dict) else {}
+        v2 = score.get('cvss_v2') if isinstance(score.get('cvss_v2'), dict) else {}
+        found.append(CSAF_SEVERITY.get(v3.get('baseSeverity')) or severity_from_score(v3.get('baseScore'))
+                     or severity_from_score(v2.get('baseScore')))
+    if any(found):
+        return schema.severity_max(found)
+    for threat in _csaf_list(vulnerability.get('threats'), 'threats'):
+        if (isinstance(threat, dict) and threat.get('category') == 'impact' and isinstance(threat.get('details'), str)
+                and (not threat.get('product_ids') and not threat.get('group_ids') or _applies(threat, product_id, groups))):
+            impact = CSAF_IMPACT.get(threat['details'].strip().lower())
+            if impact:
+                found.append(impact)
+    if found:
+        return schema.severity_max(found)
+    aggregate = (document.get('aggregate_severity') or {}).get('text') if isinstance(document.get('aggregate_severity'), dict) else None
+    return CSAF_IMPACT.get(aggregate.strip().lower(), 'unknown') if isinstance(aggregate, str) else 'unknown'
+
+
+def _csaf_fixed_version(vulnerability, product_id, package, status, products, relations, groups):
+    """The lowest fixed version above the installed one: from fixed, first_fixed and recommended
+    products of the same package (and parent, when both state one), else from a vendor_fix
+    remediation for the product that names exactly one such version."""
+    name, installed, parent = package
+    above = lambda v: schema.version_key(v) > schema.version_key(installed)
+    candidates = set()
+    for key in CSAF_FIXED:
+        for other in status.get(key, ()):
+            fixed = _csaf_package(other, products, relations)
+            if fixed and fixed[0] == name and (not parent or not fixed[2] or fixed[2] == parent) and above(fixed[1]):
+                candidates.add(fixed[1])
+    if not candidates:
+        for remediation in _csaf_list(vulnerability.get('remediations'), 'remediations'):
+            if (isinstance(remediation, dict) and remediation.get('category') == 'vendor_fix'
+                    and isinstance(remediation.get('details'), str) and _applies(remediation, product_id, groups)):
+                stated = {v.rstrip('.') for v in FIX_STATEMENT.findall(remediation['details'][:2000])}
+                stated = {v for v in stated if schema.VERSION.fullmatch(v) and above(v)}
+                if len(stated) == 1:
+                    candidates |= stated
+    return min(candidates, key=schema.version_key) if candidates else None
+
+
+def parse_csaf_vex(document, *, provider='lightwell', index=None):
+    """Maven dependency observations from one CSAF 2.0 VEX or security advisory document.
+
+    Each product with status known_affected, first_affected or last_affected
+    whose package is a Maven purl (directly or as the component of a
+    relationship) is one observation. known_not_affected and
+    under_investigation products are not findings; fixed, first_fixed and
+    recommended products only supply the fixed version. With a repository
+    index, the parent product's artifactId locates the module's pom.xml."""
+    if not isinstance(document, dict) or not isinstance(document.get('document'), dict):
+        raise ReportError('Not a CSAF document')
+    meta = document['document']
+    if meta.get('csaf_version') != '2.0' or meta.get('category') not in CSAF_CATEGORIES:
+        raise ReportError('Only CSAF 2.0 VEX and security advisory documents are supported')
+    tracking = meta.get('tracking') if isinstance(meta.get('tracking'), dict) else {}
+    tracking_id = re.sub(r'[^A-Za-z0-9_.:-]', '-', str(tracking.get('id') or ''))[:48].strip('-.:') or 'csaf'
+    if not tracking_id[0].isalnum():
+        tracking_id = 'csaf-' + tracking_id
+    products, relations, groups = _csaf_product_tree(document.get('product_tree'))
+    out = []
+    for position, vulnerability in enumerate(_csaf_list(document.get('vulnerabilities'), 'vulnerabilities')):
+        if not isinstance(vulnerability, dict):
+            raise ReportError('CSAF vulnerability must be an object')
+        raw_status = vulnerability.get('product_status')
+        raw_status = {} if raw_status is None else raw_status
+        if not isinstance(raw_status, dict):
+            raise ReportError('CSAF product_status must be an object')
+        status = {key: {p for p in _csaf_list(raw_status.get(key), key) if _csaf_id(p)} for key in CSAF_STATUSES}
+        affected = set().union(*(status[k] for k in CSAF_AFFECTED))
+        contradicted = affected & (status['known_not_affected'] | status['fixed'] | status['first_fixed'])
+        if contradicted:
+            raise ReportError('CSAF product is both affected and not affected or fixed')
+        cve = vulnerability.get('cve') if isinstance(vulnerability.get('cve'), str) and schema.CVE.fullmatch(vulnerability['cve']) else None
+        cwe_entries = [vulnerability.get('cwe')] + _csaf_list(vulnerability.get('cwes'), 'cwes')
+        cwes = sorted({f'CWE-{int(c["id"][4:])}' for c in cwe_entries if isinstance(c, dict) and isinstance(c.get('id'), str)
+                       and re.fullmatch(r'CWE-[0-9]{1,6}', c['id']) and int(c['id'][4:]) > 0})
+        id_texts = [i.get('text') for i in _csaf_list(vulnerability.get('ids'), 'ids') if isinstance(i, dict)]
+        notes = [n for n in _csaf_list(vulnerability.get('notes'), 'notes') if isinstance(n, dict)]
+        message = next((n.get('text') for n in notes if n.get('category') in ('description', 'summary')
+                        and isinstance(n.get('text'), str)), '')
+        title = vulnerability.get('title') if isinstance(vulnerability.get('title'), str) else (cve or '')
+        for product_id in sorted(affected):
+            package = _csaf_package(product_id, products, relations)
+            if package is None:
+                continue  # not a Maven package: other purl types are not mapped yet
+            name, version, parent = package
+            raw_id = f'{tracking_id}:{cve or f"vulnerability-{position + 1}"}:{product_id}'
+            provider_id = re.sub(r'[^A-Za-z0-9_.:/#-]', '-', raw_id)
+            if len(provider_id) > 128:
+                provider_id = provider_id[:110] + ':' + hashlib.sha256(raw_id.encode()).hexdigest()[:16]
+            out.append(observation(
+                provider=provider, providerId=provider_id, tool='csaf-vex', ruleId=cve, title=title, message=message,
+                severity=_csaf_severity(vulnerability, product_id, groups, meta),
+                cwe=cwes, cve=[cve] if cve else [], ghsa=_ghsa(id_texts),
+                package={'ecosystem': 'maven', 'name': name, 'versions': [version],
+                         'manifest': _csaf_manifest(parent, products, index),
+                         'fixedVersion': _csaf_fixed_version(vulnerability, product_id, package, status,
+                                                             products, relations, groups),
+                         'vulnerableRange': None, 'scope': 'unknown', 'relationship': 'unknown'}))
+            if len(out) > MAX_OBSERVATIONS:
+                raise ReportError('Too many CSAF product statuses')
+    return out
+
+
 def document_observation(name, text):
     """An unparsed report: bounded text for the generative triage stage only."""
     safe_name = re.sub(r'[^A-Za-z0-9_.-]', '-', name)[:96] or 'report'
@@ -322,10 +555,13 @@ def document_observation(name, text):
                        text=text[:MAX_DOCUMENT_CHARS])
 
 
+# Each parser receives the content, the envelope's provider and the optional repository index.
+# SARIF results without an alert number are provider "sarif" whoever fetched them.
 PARSERS = {
-    'sarif': lambda data, provider: parse_sarif(data, provider=provider),
-    'github-code-scanning-alerts': lambda data, provider: parse_code_scanning_alerts(data),
-    'dependabot-alerts': lambda data, provider: parse_dependabot_alerts(data),
+    'sarif': lambda data, provider, index: parse_sarif(data, provider='sarif'),
+    'github-code-scanning-alerts': lambda data, provider, index: parse_code_scanning_alerts(data),
+    'dependabot-alerts': lambda data, provider, index: parse_dependabot_alerts(data),
+    'csaf-vex': lambda data, provider, index: parse_csaf_vex(data, provider=provider, index=index),
 }
 
 
@@ -333,6 +569,9 @@ def detect_format(data):
     """Recognize a known format from content alone."""
     if isinstance(data, dict) and data.get('version') == '2.1.0' and isinstance(data.get('runs'), list):
         return 'sarif'
+    if (isinstance(data, dict) and isinstance(data.get('document'), dict)
+            and data['document'].get('csaf_version') == '2.0' and data['document'].get('category') in CSAF_CATEGORIES):
+        return 'csaf-vex'
     if isinstance(data, list) and data and all(isinstance(a, dict) for a in data[:5]):
         first = data[0]
         if 'security_advisory' in first and 'dependency' in first:
@@ -342,7 +581,7 @@ def detect_format(data):
     return None
 
 
-def _parse_content(fmt, data, name):
+def _parse_content(fmt, data, name, provider, index):
     if fmt == 'text':
         if isinstance(data, str):
             try:
@@ -351,14 +590,14 @@ def _parse_content(fmt, data, name):
                 parsed = None
             detected = detect_format(parsed)
             if detected:
-                return PARSERS[detected](parsed, 'sarif')
+                return PARSERS[detected](parsed, provider, index)
         return [document_observation(name, data if isinstance(data, str) else json.dumps(data))]
     if fmt == 'json':
         detected = detect_format(data)
         if detected:
-            return PARSERS[detected](data, 'sarif')
+            return PARSERS[detected](data, provider, index)
         return [document_observation(name, json.dumps(data, sort_keys=True)[:MAX_DOCUMENT_CHARS + 1])]
-    return PARSERS[fmt](data, 'sarif')
+    return PARSERS[fmt](data, provider, index)
 
 
 def _as_file(obs, name):
@@ -372,15 +611,18 @@ def _as_file(obs, name):
     return obs
 
 
-def parse_envelope(envelope):
-    """Observations from one fetch artifact (see vuln_fetch.envelope)."""
+def parse_envelope(envelope, index=None):
+    """Observations from one fetch artifact (see vuln_fetch.envelope).
+
+    The repository index is optional; formats that do not state a manifest
+    path (CSAF) use it to locate the module's manifest."""
     if not isinstance(envelope, dict) or envelope.get('schema') != 'ai-sdlc.vulnerability-report/v1':
         raise ReportError('Not a vulnerability report envelope')
     provider, fmt, data = envelope.get('provider'), envelope.get('format'), envelope.get('data')
     name = re.sub(r'[^A-Za-z0-9_.-]', '-', str(envelope.get('name') or 'report'))[:96]
     if fmt not in ENVELOPE_FORMATS.get(provider, ()):
         raise ReportError(f'Format {fmt!r} is not accepted from provider {provider!r}')
-    observations = _parse_content(fmt, data, name)
+    observations = _parse_content(fmt, data, name, provider, index)
     if provider == 'file':
         return [_as_file(o, name) for o in observations]
     foreign = [o for o in observations if o['provider'] != provider]

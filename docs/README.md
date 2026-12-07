@@ -38,6 +38,9 @@ Start here:
 - [Vulnerability intake](architecture/vulnerability-intake.md): reports from
   any scanner become de-duplicated, AI-SDLC-ready issues through Tekton tasks
   and a validated triage stage.
+- [Lightwell intake demo](operations/vulnerability-intake-lightwell-demo.md):
+  the simulated Lightwell provider (CSAF 2.0 VEX) filing an armed dependency
+  upgrade for the factory to deliver.
 
 Current operational documentation lives with the Kubernetes/OpenShift runtime:
 
