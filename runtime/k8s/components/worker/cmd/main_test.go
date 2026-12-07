@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 )
 
@@ -48,5 +49,30 @@ func TestCandidateStopNamesTheStoppedModelRequest(t *testing.T) {
 	}
 	if line := candidateStopped(execution.ControllerError{Stage: "model-provider"}); strings.Contains(line, "request=") {
 		t.Fatal(line)
+	}
+}
+
+// A worker exit names SCC's original termination in the stop line, and its
+// sanitized stderr tail in a separate operator-only line; other stops, and a
+// worker exit without a record, carry neither.
+func TestCandidateStopNamesSCCTermination(t *testing.T) {
+	err := execution.WorkerExitStopForTest(1, true, executor.SCCTermination{Label: "signal:SIGKILL", RunEnded: false, Tail: "Error: model call failed\nat run (scc.js:1)"})
+	line := candidateStopped(err)
+	if line != "candidate reconciliation stopped safely: worker-exit cleanupPending=false workerExitCode=1 failureRecorded=true scc=signal:SIGKILL sccRunEnded=false" {
+		t.Fatal(line)
+	}
+	if diagnostic := sccDiagnostic(err); diagnostic != `worker diagnostic (operator only, untrusted SCC output): scc=signal:SIGKILL stderr="Error: model call failed\nat run (scc.js:1)"` {
+		t.Fatal(diagnostic)
+	}
+	for _, other := range []error{execution.WorkerExitStopForTest(1, true, executor.SCCTermination{}), execution.ControllerError{Stage: "export"}} {
+		if line := candidateStopped(other); strings.Contains(line, "scc=") || sccDiagnostic(other) != "" {
+			t.Fatal(line)
+		}
+	}
+	if line := candidateStopped(execution.WorkerExitStopForTest(124, true, executor.SCCTermination{Label: "signal:SIGKILL", RunEnded: true})); !strings.HasSuffix(line, " workerExitCode=124 failureRecorded=true scc=signal:SIGKILL sccRunEnded=true") {
+		t.Fatal(line)
+	}
+	if sccDiagnostic(execution.WorkerExitStopForTest(1, true, executor.SCCTermination{Label: "exit:7"})) != "" {
+		t.Fatal("a record without a tail logged a diagnostic line")
 	}
 }

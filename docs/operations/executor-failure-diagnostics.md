@@ -22,10 +22,82 @@ the comment in migration 0034 predates this and migrations are not edited.
 
 `workerExitCode` is the observed launcher exit code. The launcher can collapse
 several SCC errors to code 1, so this does not always identify the underlying SCC
-cause. Logs expose only this bounded code and `failureRecorded`; source text,
-prompts, model responses and arbitrary process output are not retained here.
+cause; the [SCC termination record](#scc-termination-record) names it. The
+durable row holds only this bounded code; source text, prompts, model responses
+and arbitrary process output are not retained in the database.
 If observation or persistence fails, cleanup still runs and the attempt remains
 stopped. A false `failureRecorded` must never be treated as durable evidence.
+
+### SCC termination record
+
+The launcher passes through only SCC's codes 10, 20, 21 and 23 and maps 22 to
+the budget codes 25 and 26. Every other SCC exit code and every death by
+signal becomes 1, or 124 once the run context ended. Since #1030 the launcher
+therefore records SCC's original termination after every SCC run, in the
+worker container's termination message file (`/dev/termination-log`, the
+Kubernetes default, policy `File`). The kubelet copies it into the container's
+terminated state, and the controller reads it with the same observation that
+binds the failure to the original Pod and container instance. A worker-exit
+stop then names it:
+
+```text
+candidate reconciliation stopped safely: worker-exit cleanupPending=false workerExitCode=1 failureRecorded=true scc=signal:SIGSEGV sccRunEnded=false
+worker diagnostic (operator only, untrusted SCC output): scc=signal:SIGSEGV stderr="Error: ...\n    at ..."
+```
+
+`scc` is one label of a bounded set:
+
+| Label | Meaning |
+| --- | --- |
+| `exit:<0-255>` | SCC exited with this code. |
+| `signal:<name>` | SCC died by this signal: `SIGABRT`, `SIGALRM`, `SIGBUS`, `SIGFPE`, `SIGHUP`, `SIGILL`, `SIGINT`, `SIGKILL`, `SIGPIPE`, `SIGQUIT`, `SIGSEGV`, `SIGSYS`, `SIGTERM`, `SIGTRAP`, `SIGUSR1`, `SIGUSR2`, `SIGXCPU` or `SIGXFSZ`; any other is `signal:other`. |
+| `io-held` | SCC exited 0, but a process it started (for example a build daemon) kept SCC's output open past the launcher's 250 ms wait delay, so the launcher reported a failure. |
+| `output-limit` | SCC wrote more than 256 KiB of output and the launcher killed it. |
+| `start-failed` | SCC could not be started. |
+| `wait-error` | SCC's end could not be observed. |
+
+`sccRunEnded=true` means the launcher's run context (the profile's
+`maxSeconds`, or the assignment's expiry) had ended; the launcher then killed
+SCC's process group, so the label is normally `signal:SIGKILL` and the
+launcher's code 124. A label is present only on a worker-exit stop whose
+observation matched the drive. It is absent when the launcher failed before
+SCC ran (its setup refusals are also code 1), when the worker image predates
+the record, or when the message did not parse.
+
+The second line is printed only when SCC wrote to stderr. `stderr` holds the
+last lines of SCC's stderr (stdout is not kept): at most 20 lines and 2 KiB,
+each line at most 240 characters, Go-quoted onto one line. A raw line is cut
+at 1 KiB before sanitizing and then loses its partial last word.
+
+**Untrusted text.** SCC's stderr can quote repository or model text, and SCC,
+its tools and every process they start run as the same user in the worker
+container, so they can write the termination message file too. The launcher
+writes the record after SCC and its process group ended, replacing anything
+in the file (after a successful SCC run, without stderr), but a detached
+process could still overwrite it. Therefore:
+
+- The launcher removes terminal escape sequences, keeps only printable ASCII
+  and redacts credential-shaped values with the secret-scan rules
+  (`secretscan.Redact`, the same rules as the
+  [verification diagnostic](#why-a-refused-run-failed)) before it writes the
+  record. The whole record stays within the kubelet's 4 KiB per-container
+  limit.
+- The controller accepts the message only in exactly the launcher's format
+  (`executor.ParseSCCTermination`): the `ai-sdlc.scc-termination/v1` header
+  with a label of the set above, then at most 20 non-empty printable ASCII
+  lines within the bounds. Anything else is dropped whole, never echoed or
+  truncated, and the observation itself is unaffected. The tail is sanitized
+  again before it is logged.
+- **Where it goes.** The record is in the worker Pod's status until the Pod is
+  deleted, and in the worker controller's log lines above. It is never stored
+  in the database, never counted in a metric, and never passed to a model, the
+  independent reviewer or a repair prompt. It never changes the stop, its
+  stage, `failureRecorded` or any decision: a forged record can at most
+  mislead the diagnosis of a run that already stopped.
+
+The record does not salvage the attempt: an SCC crash after edits still stops
+before export. Exporting such a workspace for verification, like the budget
+and livelock exits, is a separate decision.
 
 `workerExitCode=0` in a stop line means that the stop was not a worker exit,
 not that the worker exited 0. When the worker has already exited while a model

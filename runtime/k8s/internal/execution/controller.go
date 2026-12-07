@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
@@ -37,6 +38,9 @@ type workerFailure struct {
 	// stage names a worker exit with a known meaning; empty is the generic
 	// worker-exit stage.
 	stage string
+	// scc is the launcher's untrusted record of SCC's original termination
+	// (zero when absent), for the operator log only.
+	scc executor.SCCTermination
 }
 
 // RepairNoChangeStage is repair.NoChangeStage, the stop of a verification
@@ -83,6 +87,21 @@ func WorkerFailureDiagnostic(err error) (int32, bool) {
 	return 0, false
 }
 
+// SCCTerminationDiagnostic returns the launcher's record of SCC's original
+// termination for a worker-exit stop (issue #1030): its bounded label, whether
+// the run had ended, and the sanitized stderr tail. ok is false when the stop
+// carries none (not a worker exit, a launcher failure before SCC ran, a
+// worker image without the record, or a message that did not parse). The
+// record is untrusted operator output: it never changes a stop, its stage, a
+// metric or a durable row, and no model or reviewer ever receives it.
+func SCCTerminationDiagnostic(err error) (scc executor.SCCTermination, ok bool) {
+	var failed workerFailure
+	if errors.As(err, &failed) && failed.scc.Label != "" {
+		return failed.scc, true
+	}
+	return executor.SCCTermination{}, false
+}
+
 // GenerationTraceDiagnostic returns the bounded step trace summary of a
 // step-budget or livelock run that stopped without a change, or of a generation whose
 // capture was refused (the attribute form, only enumerated counts), or ""
@@ -123,6 +142,13 @@ func (e modelRequestStop) Unwrap() error { return e.stop }
 // packages' tests (the worker's log line); it grants and decides nothing.
 func ModelRequestStopForTest(stage string, sequence uint64, held, windowLeft time.Duration) error {
 	return modelRequestStop{stop: ControllerError{stage}, sequence: sequence, held: held, windowLeft: windowLeft}
+}
+
+// WorkerExitStopForTest is a generic worker-exit stop with the launcher's SCC
+// termination record, for other packages' tests (the worker's log line); it
+// grants and decides nothing.
+func WorkerExitStopForTest(code int32, recorded bool, scc executor.SCCTermination) error {
+	return workerFailure{code: code, recorded: recorded, scc: scc}
 }
 
 // ModelRequestDiagnostic returns the stopped model request's sequence, the
@@ -358,7 +384,7 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 // generationEnd is the part of the original executor session that ends a
 // generation: the bounded worker-exit observation and the candidate export.
 type generationEnd interface {
-	WorkerFailure(context.Context) (podUID, containerID string, code int32, err error)
+	WorkerFailure(context.Context) (podUID, containerID string, code int32, scc executor.SCCTermination, err error)
 	Export(context.Context) (raw []byte, code int32, err error)
 	// Trace reads the generation's content-free step trace after the
 	// export; false when it could not be read.
@@ -367,7 +393,7 @@ type generationEnd interface {
 
 type sessionEnd struct{ session *podtransport.Session }
 
-func (e sessionEnd) WorkerFailure(ctx context.Context) (string, string, int32, error) {
+func (e sessionEnd) WorkerFailure(ctx context.Context) (string, string, int32, executor.SCCTermination, error) {
 	return e.session.WorkerFailure(ctx)
 }
 
@@ -409,10 +435,13 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		if !errors.As(driven, &failure) {
 			return record, ControllerError{*stage}
 		}
-		uid, container, code, observationErr := end.WorkerFailure(ctx)
+		uid, container, code, scc, observationErr := end.WorkerFailure(ctx)
 		recorded := observationErr == nil && code == failure.code && db.RecordExecutionFailure(ctx, l.durable, uid, container, code) == nil
 		if !candidate.ExportedExitCode(failure.code) || !recorded {
-			return record, workerFailure{code: failure.code, recorded: recorded, stage: workerExitStage(l.prepared.assignment, failure.code)}
+			if observationErr != nil || code != failure.code {
+				scc = executor.SCCTermination{}
+			}
+			return record, workerFailure{code: failure.code, recorded: recorded, stage: workerExitStage(l.prepared.assignment, failure.code), scc: scc}
 		}
 		ended = failure.code
 	}

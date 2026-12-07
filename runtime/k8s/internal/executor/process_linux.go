@@ -3,11 +3,14 @@ package executor
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var ErrProcess = errors.New("executor subprocess failed or exceeded a bound")
@@ -19,6 +22,16 @@ const MaxProcessOutput = 256 * 1024
 // A PID-1 launcher must exit afterward; an external controller must observe the
 // worker container terminated before it exports any candidate files.
 func runBounded(ctx context.Context, binary, dir string, env, args []string) error {
+	_, err := runObserved(ctx, binary, dir, env, args, nil)
+	return err
+}
+
+// runObserved is runBounded that also reports how the child ended, as the
+// bounded SCCTermination label (runEnded is the caller's to set), and copies
+// the child's stderr to stderr when it is not nil. The copy only observes:
+// output is still counted against MaxProcessOutput and never becomes a
+// control-plane result.
+func runObserved(ctx context.Context, binary, dir string, env, args []string, stderr io.Writer) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
@@ -34,24 +47,62 @@ func runBounded(ctx context.Context, binary, dir string, env, args []string) err
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := &boundedDiscard{cancel: cancel}
 	cmd.Stdout, cmd.Stderr = out, out
+	if stderr != nil {
+		cmd.Stderr = &observedWriter{bound: out, copy: stderr}
+	}
 	if err := cmd.Start(); err != nil {
-		return ErrProcess
+		return SCCStartFailed, ErrProcess
 	}
 	// Kill any children still in our process group even when the direct child
 	// exits successfully. Detached descendants require container termination.
 	defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	err := cmd.Wait()
+	label := processLabel(cmd.ProcessState, err, out.exceeded)
 	if ctx.Err() != nil || out.exceeded {
-		return ErrProcess
+		return label, ErrProcess
 	}
 	if err != nil {
 		var exited *exec.ExitError
 		if errors.As(err, &exited) {
-			return exited
+			return label, exited
 		}
-		return ErrProcess
+		return label, ErrProcess
 	}
-	return nil
+	return label, nil
+}
+
+// processLabel names how the child ended: its signal or exit code, the
+// output bound, or, for a successful exit that Wait still reports as an
+// error, a descendant holding its output open past WaitDelay (io-held).
+func processLabel(state *os.ProcessState, err error, exceeded bool) string {
+	switch {
+	case exceeded:
+		return SCCOutputLimit
+	case state == nil:
+		return SCCWaitError
+	}
+	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return SCCSignalLabel(unix.SignalName(status.Signal()))
+	}
+	if state.Success() && errors.Is(err, exec.ErrWaitDelay) {
+		return SCCIOHeld
+	}
+	return SCCExitLabel(state.ExitCode())
+}
+
+// observedWriter counts a write against the shared bound, then copies what
+// the bound accepted.
+type observedWriter struct {
+	bound *boundedDiscard
+	copy  io.Writer
+}
+
+func (w *observedWriter) Write(p []byte) (int, error) {
+	n, err := w.bound.Write(p)
+	if n > 0 {
+		_, _ = w.copy.Write(p[:n])
+	}
+	return n, err
 }
 
 type boundedDiscard struct {

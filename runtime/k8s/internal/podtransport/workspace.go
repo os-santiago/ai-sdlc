@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -55,15 +56,20 @@ func (s *Session) WorkerExit(ctx context.Context) (code int32, exited bool, err 
 
 // WorkerFailure is an observation of the original non-restarted container only.
 // It never invokes a helper, exports workspace data or authorizes another run.
-func (s *Session) WorkerFailure(ctx context.Context) (podUID, containerID string, code int32, err error) {
+// scc is the launcher's record of SCC's original termination from the same
+// terminated instance's termination message, when it parses
+// (executor.ParseSCCTermination); it is untrusted and for operator
+// diagnostics only, and its absence never fails the observation.
+func (s *Session) WorkerFailure(ctx context.Context) (podUID, containerID string, code int32, scc executor.SCCTermination, err error) {
 	if s == nil {
-		return "", "", 0, ErrTransport
+		return "", "", 0, scc, ErrTransport
 	}
 	o, err := s.inspect(ctx, true)
 	if err != nil || o.workerExitCode == nil || *o.workerExitCode < 1 || *o.workerExitCode > 255 || o.workerTerminalID != o.instances["worker"].ID {
-		return "", "", 0, ErrTransport
+		return "", "", 0, scc, ErrTransport
 	}
-	return s.identity.PodUID, o.instances["worker"].ID, *o.workerExitCode, nil
+	scc, _ = executor.ParseSCCTermination(o.workerMessage)
+	return s.identity.PodUID, o.instances["worker"].ID, *o.workerExitCode, scc, nil
 }
 
 // ImportSource accepts only the exact source/tree bound by the assignment.

@@ -277,7 +277,17 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		env = append(env, "SC_ROLE_MAX_FIXES=0")
 	}
 	started := time.Now()
-	err = runBounded(runCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args)
+	tail := &stderrTail{}
+	label, err := runObserved(runCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
+	// SCC's original termination, for the operator log only (issue #1030):
+	// the exit codes below collapse most of it to 1 or 124. Written on every
+	// end, so a record SCC or its tools wrote is overwritten; a successful
+	// run keeps no stderr. Best effort: a failed write changes nothing.
+	termination := SCCTermination{Label: label, RunEnded: runCtx.Err() != nil}
+	if err != nil {
+		termination.Tail = tail.Text()
+	}
+	writeSCCTermination(termination)
 	// SCC measures its time budget on the wall clock; the monotonic reading
 	// stops during a host suspend, and the wall clock can be stepped. Both
 	// are kept and the classification uses the larger.
@@ -307,6 +317,25 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 124
 	}
 	return 1
+}
+
+// terminationMessagePath is TerminationMessagePath; a variable only for tests.
+var terminationMessagePath = TerminationMessagePath
+
+// writeSCCTermination writes SCC's termination record to the container's
+// termination message file, which the kubelet creates. It never creates the
+// file elsewhere and ignores any failure: the record is a diagnostic only.
+func writeSCCTermination(t SCCTermination) {
+	record := FormatSCCTermination(t)
+	if record == nil {
+		return
+	}
+	f, err := os.OpenFile(terminationMessagePath, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(record)
+	_ = f.Close()
 }
 
 // generationProfile is the profile Run starts SCC with at now. A repair or

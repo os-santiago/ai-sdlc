@@ -22,9 +22,11 @@ type fakeEnd struct {
 	pod, container string
 	code           int32
 	observeErr     error
-	raw            []byte
-	exports        int
-	exportErr      error
+	// scc is the launcher's SCC termination record the observation reads.
+	scc       executor.SCCTermination
+	raw       []byte
+	exports   int
+	exportErr error
 	// trace is the step trace the end reads; nil reads none.
 	trace  *steptrace.Trace
 	traces int
@@ -38,8 +40,8 @@ func (e *fakeEnd) Trace(context.Context) (steptrace.Trace, bool) {
 	return *e.trace, true
 }
 
-func (e *fakeEnd) WorkerFailure(context.Context) (string, string, int32, error) {
-	return e.pod, e.container, e.code, e.observeErr
+func (e *fakeEnd) WorkerFailure(context.Context) (string, string, int32, executor.SCCTermination, error) {
+	return e.pod, e.container, e.code, e.scc, e.observeErr
 }
 
 func (e *fakeEnd) Export(context.Context) ([]byte, int32, error) {
@@ -143,6 +145,40 @@ func TestOtherNonzeroExitsStopBeforeExport(t *testing.T) {
 				t.Fatal("nonzero exit exported")
 			}
 		})
+	}
+}
+
+// A collapsed worker exit carries the launcher's record of SCC's original
+// termination to the stop's diagnostic (issue #1030), unchanged in every
+// other respect; an observation that failed or contradicts the drive carries
+// none.
+func TestWorkerExitCarriesSCCTermination(t *testing.T) {
+	record := executor.SCCTermination{Label: "signal:SIGSEGV", Tail: "Error: provider [redacted]"}
+	for _, scenario := range []string{"observed", "observation-error", "different-code"} {
+		t.Run(scenario, func(t *testing.T) {
+			f, l, _, raw, pod := exitedWorkerFixture(t)
+			candidatePrivileges(t, f.preparationFixture.fixture)
+			end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: 1, raw: raw, scc: record}
+			switch scenario {
+			case "observation-error":
+				end.observeErr = errors.New("observation failed")
+			case "different-code":
+				end.code = 124
+			}
+			stage := "execution"
+			_, err := finishGeneration(context.Background(), f.db, l, end, nonzeroWorkerExit{1}, &stage)
+			code, recorded := WorkerFailureDiagnostic(err)
+			if err == nil || code != 1 || DiagnosticStage(err) != "worker-exit" || end.exports != 0 || recorded != (scenario == "observed") {
+				t.Fatal("worker exit changed", err, code, recorded)
+			}
+			got, ok := SCCTerminationDiagnostic(err)
+			if scenario == "observed" && (!ok || got != record) || scenario != "observed" && (ok || got != executor.SCCTermination{}) {
+				t.Fatal("unexpected SCC termination", got, ok)
+			}
+		})
+	}
+	if _, ok := SCCTerminationDiagnostic(ControllerError{"export"}); ok {
+		t.Fatal("a stop that is not a worker exit carried an SCC termination")
 	}
 }
 
