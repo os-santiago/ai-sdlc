@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -375,8 +376,43 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
+	if len(s.DependencyVersionChanges) > 0 {
+		text += " The candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(s.DependencyVersionChanges) +
+			". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	}
 	if s.Weak {
 		text += " This is a weak result (no per-test report): it shows only that the changed tests fail on the base code. Judge whether they test the requested behaviour, rather than failing for another reason."
 	}
 	return text
+}
+
+// maxDependencyVersionText bounds the rendered dependency version changes.
+const maxDependencyVersionText = 4096
+
+// dependencyVersionList renders a summary's dependency version changes as
+// "path group:artifact old -> new" (or "-> removed, managed version applies"),
+// in summary order. The fields are bounded to a conservative character set
+// by the verifier; the text is bounded by maxDependencyVersionText, so the
+// review body keeps its room (the decision the proof binds keeps the whole
+// list).
+func dependencyVersionList(changes []project.DependencyVersionChange) string {
+	parts := make([]string, 0, len(changes))
+	size := 0
+	for i, c := range changes {
+		if size > maxDependencyVersionText {
+			parts = append(parts, fmt.Sprintf("and %d more", len(changes)-i))
+			break
+		}
+		section := ""
+		if c.Managed {
+			section = " (dependencyManagement)"
+		}
+		to := c.To
+		if to == "" {
+			to = "removed, managed version applies"
+		}
+		part := fmt.Sprintf("%s %s:%s%s %s -> %s", c.Path, c.GroupID, c.ArtifactID, section, c.From, to)
+		parts, size = append(parts, part), size+len(part)
+	}
+	return strings.Join(parts, "; ")
 }

@@ -30,8 +30,9 @@ const Recipe = "repository-tests/v1"
 // it, so commands signed under the old rules no longer verify. The analysis
 // rule did not change it: it applies only to manifests with analysis, whose
 // new manifest digest the signed authority revision already binds. v2 adds
-// the compile-failure rule (see CompileErrors).
-const RulesVersion = "decide/v2"
+// the compile-failure rule (see CompileErrors); v3 accepts a dependency
+// version update of a pom.xml (see Change.VersionOnly).
+const RulesVersion = "decide/v3"
 
 // Bounds of one runner result line.
 const (
@@ -206,6 +207,13 @@ type Change struct {
 	Path    string
 	Deleted bool // the candidate removes the file (a rename is a delete and an add)
 	Added   bool // the file does not exist at the base revision
+	// VersionOnly is set by BuildTrees on a modified pom.xml the manifest
+	// lets carry a dependency version update (project.VersionUpdatable)
+	// whose change is nothing else (project.DependencyVersionChanges), with
+	// those changes in DependencyVersions (empty for a whitespace or comment
+	// change). Decide then does not count it as a harness change.
+	VersionOnly        bool
+	DependencyVersions []project.DependencyVersionChange
 }
 
 // Evidence is everything a decision depends on.
@@ -253,6 +261,12 @@ type Summary struct {
 	// behaviour, so the reviewer must judge them.
 	CompileFailToPass int      `json:"compileFailToPass,omitempty"`
 	CompileErrorFiles []string `json:"compileErrorFiles,omitempty"`
+	// With a dependency version update only (omitted otherwise, so other
+	// summaries are unchanged): every dependency whose version the
+	// candidate's pom.xml files change, sorted, at most
+	// project.MaxDependencyVersionChanges. The reviewer judges whether the
+	// update is the one requested.
+	DependencyVersionChanges []project.DependencyVersionChange `json:"dependencyVersionChanges,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -260,7 +274,8 @@ type Summary struct {
 //
 //	"incomplete-evidence": the number of candidate runs differs from Repeat;
 //	"invalid-delta": a changed path is invalid or both added and deleted;
-//	"harness-changed": the candidate changes a test harness file;
+//	"harness-changed": the candidate changes a test harness file, other than
+//	a dependency version update of a pom.xml (Change.VersionOnly);
 //	"test-deleted": the candidate deletes or renames a test file;
 //	"no-test-change": the candidate changes no test file;
 //	"uncertain": candidate runs disagree (flaky or nondeterministic);
@@ -347,8 +362,11 @@ func Decide(v project.Verification, e Evidence) Decision {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
 		}
-		if v.MatchesHarness(change.Path) {
+		if v.MatchesHarness(change.Path) && !versionUpdate(v, change) {
 			harness = true
+		}
+		if !harness && change.VersionOnly {
+			s.DependencyVersionChanges = append(s.DependencyVersionChanges, change.DependencyVersions...)
 		}
 		if v.MatchesTest(change.Path) {
 			if change.Deleted {
@@ -364,6 +382,13 @@ func Decide(v project.Verification, e Evidence) Decision {
 	sort.Strings(s.ChangedTestFiles)
 	if len(s.ChangedTestFiles) > MaxSummaryPaths {
 		s.ChangedTestFiles = s.ChangedTestFiles[:MaxSummaryPaths]
+	}
+	if harness || len(s.DependencyVersionChanges) == 0 {
+		s.DependencyVersionChanges = nil
+	} else if len(s.DependencyVersionChanges) > project.MaxDependencyVersionChanges {
+		// The reviewer must see every changed version: a larger update
+		// stays a harness change.
+		s.DependencyVersionChanges, harness = nil, true
 	}
 	switch {
 	case harness:
@@ -437,6 +462,22 @@ func Decide(v project.Verification, e Evidence) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// versionUpdate reports whether a change is a dependency version update the
+// manifest accepts: a modified pom.xml only the dependency key globs make
+// harness, whose recorded changes are each well formed.
+func versionUpdate(v project.Verification, change Change) bool {
+	if !change.VersionOnly || change.Added || change.Deleted || !v.VersionUpdatable(change.Path) ||
+		len(change.DependencyVersions) > project.MaxDependencyVersionChanges {
+		return false
+	}
+	for _, d := range change.DependencyVersions {
+		if d.Path != change.Path || !project.ValidDependencyVersionChange(d) {
+			return false
+		}
+	}
+	return true
 }
 
 // compileFailure returns the files of a cross run that failed only because

@@ -43,7 +43,9 @@ VERIFIER_NAMESPACE = 'ai-sdlc-verifiers'
 KEY_ANNOTATION = 'ai-sdlc.io/dependency-key'
 STATE_LABEL = 'ai-sdlc.io/dependency-state'
 # Struct order of project.Dependencies: the key hashes the same canonical JSON.
-FIELDS = ('cachePath', 'keyGlobs')
+FIELDS = ('cachePath', 'keyGlobs', 'overlayPath')
+# overlayPath is optional and omitted when empty (omitempty).
+REQUIRED_FIELDS = ('cachePath', 'keyGlobs')
 PINNED_IMAGE = re.compile(r'[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}')
 KEY = re.compile(r'[a-f0-9]{64}')
 REVISION = re.compile(r'[a-f0-9]{40}')
@@ -377,7 +379,8 @@ def dependencies(manifest):
     """The verification and dependencies sections of a manifest."""
     verification = manifest.get('verification') if isinstance(manifest, dict) else None
     section = verification.get('dependencies') if isinstance(verification, dict) else None
-    if not isinstance(section, dict) or set(section) != set(FIELDS):
+    if (not isinstance(section, dict) or not set(REQUIRED_FIELDS) <= set(section) <= set(FIELDS)
+            or section.get('overlayPath', None) == ''):
         raise ValueError('The project manifest declares no complete verification.dependencies section')
     if not PINNED_IMAGE.fullmatch(str(verification.get('image', ''))):
         raise ValueError('verification.dependencies needs a verification image pinned by digest')
@@ -386,6 +389,8 @@ def dependencies(manifest):
         raise ValueError('verification.dependencies.keyGlobs must list one to 32 globs')
     if not isinstance(section['cachePath'], str) or not section['cachePath'].startswith('/'):
         raise ValueError('verification.dependencies.cachePath must be absolute')
+    if 'overlayPath' in section and (not isinstance(section['overlayPath'], str) or not section['overlayPath'].startswith('/')):
+        raise ValueError('verification.dependencies.overlayPath must be absolute')
     refuse_reactor_selection(verification)
     return verification, section
 
@@ -393,7 +398,7 @@ def dependencies(manifest):
 def canonical(section):
     """The section's canonical JSON as Go encodes it (struct order, no HTML
     escaping, U+2028 and U+2029 escaped)."""
-    text = json.dumps({name: section[name] for name in FIELDS}, separators=(',', ':'), ensure_ascii=False)
+    text = json.dumps({name: section[name] for name in FIELDS if name in section}, separators=(',', ':'), ensure_ascii=False)
     return text.replace('\u2028', '\\u2028').replace('\u2029', '\\u2029').encode()
 
 
@@ -449,6 +454,25 @@ def claim_name(key):
     if not KEY.fullmatch(key):
         raise ValueError('Invalid dependency key')
     return 'deps-' + key
+
+
+OVERLAY_VERSION = 'ai-sdlc.dependency-overlay/v1'
+
+
+def overlay_key(base_key, candidate_key):
+    """project.DependencyOverlayKey: the per-candidate overlay that serves one
+    base cache and one candidate key-file set (epic #1035 step 2 seals it as
+    overlay_claim_name(key) in the verifier namespace)."""
+    if not KEY.fullmatch(base_key) or not KEY.fullmatch(candidate_key) or base_key == candidate_key:
+        raise ValueError('Invalid dependency overlay keys')
+    text = OVERLAY_VERSION + '\nbase ' + base_key + '\ncandidate ' + candidate_key + '\n'
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def overlay_claim_name(key):
+    if not KEY.fullmatch(key):
+        raise ValueError('Invalid dependency overlay key')
+    return 'deps-overlay-' + key
 
 
 def revision_key(run, manifest, repository, revision):

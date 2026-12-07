@@ -139,8 +139,13 @@ verifier settings and rendered pods.
   `/runner`, `/etc`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`,
   `/var/tmp` or a system binary or library directory.
 - `keyGlobs` lists 1–32 globs with the manifest glob syntax.
-- Files matching `keyGlobs` are always harness files. A candidate that
-  changes one is refused (`harness-changed`), whatever `harnessGlobs` says.
+- Files matching `keyGlobs` are harness files. A candidate that changes one
+  is refused (`harness-changed`), whatever `harnessGlobs` says. There is one
+  exception: a `pom.xml` change limited to
+  [dependency version updates](#dependency-version-updates).
+- `overlayPath` (optional) is where the candidate run mounts its sealed
+  dependency overlay. It has the same rules as `cachePath`, and neither path
+  can be the other or under it.
 - **Run Maven per module.** The `maven-dependencies` task fills the cache
   from one module's directory, so the cache holds what that module's build
   resolves. A command that runs Maven from the root with a reactor selection
@@ -251,7 +256,9 @@ settings <sha256 of the canonical dependencies section>
 ```
 
 The key covers the base tree only. The cross tree adds test files, and the
-candidate cannot change key files, so all three runs read the same cache.
+only key-file change a candidate can make is a dependency version update, so
+all three runs read the same cache. The candidate run can also read its
+overlay (see below).
 
 **Before any pod is created,** the verifier reads (`get` only) the claim. The
 claim must:
@@ -343,6 +350,56 @@ pending.
 Nothing in `ai-sdlc-verifiers` can write to a sealed volume. Delete old
 `deps-*` claims there when their base revision is gone.
 
+## Dependency version updates
+
+A candidate that only moves declared dependencies to other releases, or drops
+a pinned version so the managed (BOM) version applies, is accepted by the
+verifier (issue #1036). The exact grammar is in
+[dependency version updates](../architecture/generic-inner-loop.md#dependency-version-updates).
+Any other change to a key file is still refused as `harness-changed`. To use
+it:
+
+- `publication.allow` must include the POMs, for example
+  `rest-villains/pom.xml` (or `**/pom.xml`). Otherwise verification refuses
+  the candidate earlier as `out-of-publication-scope`, as it did before.
+- The manifest must not list the POM in `harnessGlobs`.
+
+The verifier still mounts the base revision's cache, keyed by the base tree.
+A new release that is not in it has to come from a **candidate overlay**:
+
+- **Interface (for the trusted resolution stage, epic #1035 step 2).** Set
+  `dependencies.overlayPath`, for example `/deps-overlay`, and name it as a
+  second tail in the command:
+  `-Dmaven.repo.local.tail=/deps,/deps-overlay`. The overlay for a candidate
+  is the claim `deps-overlay-<overlay key>` in `ai-sdlc-verifiers`, where
+  `overlay key` is the sha256 of:
+
+  ```text
+  ai-sdlc.dependency-overlay/v1
+  base <dependency key of the base tree>
+  candidate <dependency key of the candidate tree>
+  ```
+
+  `tools/dependency_cache_install.py` provides `overlay_key` and
+  `overlay_claim_name`. The claim is handed over like a cache. It must be
+  bound, carry `ai-sdlc.io/dependency-key: <overlay key>` and the label
+  `ai-sdlc.io/dependency-state: sealed`, and use the same access modes. It
+  holds only what the update needs on top of the base cache: the stage
+  resolves the candidate's POMs through the repository manager without
+  running candidate code, and accepts only releases.
+- **With an overlay,** the candidate run attaches the claim read-only and
+  mounts it read-only at `overlayPath` in the `tests` container. The
+  baseline and cross runs build the base POMs and never see it.
+- **Without one** (no `overlayPath`, no sealed claim, or a claim the verifier
+  cannot read), an empty, read-only directory is mounted at `overlayPath`.
+  Nothing stops: the candidate runs offline with the base cache only. A
+  release that is missing from it fails the run, and the candidate is
+  refused as `candidate-failed`. That is the safe side.
+
+The verifier only reads (`get`) the overlay claim with the permission it
+already has for caches. It never creates, writes or deletes one. Candidate
+code never gets network access.
+
 ## Measurements (os-santiago/quarkus-super-heroes, rest-villains)
 
 Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27:
@@ -370,7 +427,10 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
   - A cache fill runs the base revision's build. The Tekton run tool accepts a
     warm run only on the current base-branch head.
   - Key files are harness, so a candidate that changes the build or
-    dependency definition is refused before its cache could matter.
+    dependency definition is refused before its cache could matter. The one
+    exception, a dependency version update, changes no code that runs with
+    network access. It only selects other releases of declared artifacts
+    from read-only volumes that trusted stages filled.
 - **The cache cannot be poisoned by a candidate.**
   - ai-sdlc runs attach the sealed claim read-only and mount it read-only.
   - Maven writes to a pod-local head, and npm reads the cache only.
@@ -416,22 +476,16 @@ review and easy to get wrong. The flow is:
    - It publishes the bounded change and the diff digest. The adapter makes
      exactly that diff (`package.json`, `package-lock.json`) the candidate.
    - For Maven, the equivalent is a `<version>`-only change to a `pom.xml`.
-2. **Verification of such a candidate (not implemented yet).** Its key
-   files differ from the base, so the base cache does not contain the new
-   versions. A safe design:
-   - Accept a key-file change only when it is byte-identical to the
-     recorded output of the trusted update step (lockfile digest), or for
-     Maven when it changes only `<version>` text of existing dependencies.
-   - Fill a candidate-scoped cache with resolution only:
-     - npm: `npm ci --ignore-scripts` downloads and integrity-checks exactly
-       the lockfile's tarballs and runs no package code.
-     - Maven: resolve declared dependencies only, with no new plugins.
-   - Seal it like a base cache, and run the three offline runs against it.
-   - Any other change to a key file stays `harness-changed`.
-
-   Until this exists, dependency-update candidates are refused by ai-sdlc's
-   verifier (`harness-changed`) and are verified by the Tekton test tasks
-   instead.
+2. **Verification of such a candidate.** For Maven, this is implemented as
+   described in [dependency version updates](#dependency-version-updates): a
+   `pom.xml` change limited to `<version>` updates of declared dependencies
+   is accepted, and the new releases come from a sealed, per-candidate
+   overlay (epic #1035 step 2 fills it). Any other change to a key file stays
+   `harness-changed`. npm key files (`package.json`, `package-lock.json`) are
+   still refused as `harness-changed`. They are verified by the Tekton test
+   tasks instead. A safe npm design would accept a lockfile only when it is
+   byte-identical to the recorded output of the trusted update step, and
+   fill a candidate-scoped cache with `npm ci --ignore-scripts`.
 
 ## Maintainer decisions
 
@@ -465,6 +519,7 @@ review and easy to get wrong. The flow is:
 - Automatic cache fill and seal per base revision (Tekton trigger on
   base-branch pushes that change key files), and pruning of old `deps-*`
   claims.
-- Verification of dependency-update candidates (section above).
+- The trusted resolution stage that fills a candidate's dependency overlay
+  (epic #1035 step 2), and verification of npm dependency-update candidates.
 - An npm shared cache claim for Tekton test tasks, filled by
   `npm ci --ignore-scripts` on the base revision.

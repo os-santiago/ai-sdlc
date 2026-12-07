@@ -1,10 +1,12 @@
 package repositorytests
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	delta "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -83,5 +85,83 @@ func TestBuildTreesRefusesADeltaForAnotherBase(t *testing.T) {
 	v.Network = "default"
 	if _, err := BuildTrees(base, d, v); err == nil {
 		t.Fatal("unreviewed settings accepted")
+	}
+}
+
+func TestBuildTreesClassifiesDependencyVersionUpdates(t *testing.T) {
+	const pom = "<project><dependencies><dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>%s</version></dependency></dependencies></project>\n"
+	file := func(path, data string) workspacebundle.File {
+		return workspacebundle.File{Path: path, Mode: 0o644, Data: []byte(data)}
+	}
+	v := testPod().Verification
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml", ".mvn/**"}}
+	base := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{
+		file(".mvn/maven.config", "-B\n"), file("a/pom.xml", fmt.Sprintf(pom, "1.9")), file("b/pom.xml", fmt.Sprintf(pom, "1.9")), file("c/pom.xml", fmt.Sprintf(pom, "1.9"))}}
+	result := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: base.SourceSHA, Files: []workspacebundle.File{
+		file(".mvn/maven.config", "-B -U\n"), file("a/pom.xml", fmt.Sprintf(pom, "1.10.0")), file("b/pom.xml", fmt.Sprintf(pom, "${v}")), file("c/pom.xml", fmt.Sprintf(pom, "1.10.0")),
+		file("d/pom.xml", fmt.Sprintf(pom, "1.10.0"))}}
+	d, err := delta.Build(base, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := BuildTrees(base, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]Change{}
+	for _, c := range trees.Changes {
+		got[c.Path] = c
+	}
+	for path, want := range map[string]bool{".mvn/maven.config": false, "a/pom.xml": true, "b/pom.xml": false, "c/pom.xml": true, "d/pom.xml": false} {
+		if got[path].VersionOnly != want {
+			t.Fatal(path, got[path])
+		}
+	}
+	if c := got["a/pom.xml"].DependencyVersions; len(c) != 1 || c[0].From != "1.9" || c[0].To != "1.10.0" || c[0].Path != "a/pom.xml" {
+		t.Fatal("changes", c)
+	}
+	// The cross tree keeps the base POMs: only test files are applied.
+	for _, f := range trees.Cross.Files {
+		if strings.HasSuffix(f.Path, "pom.xml") && !strings.Contains(string(f.Data), "1.9") {
+			t.Fatal("cross tree carries the candidate POM", f.Path)
+		}
+	}
+}
+
+// From the stored delta to the decision: a POM version update with a new
+// test passes, and the same delta with any other POM change is refused.
+func TestVersionUpdateDeltaDecides(t *testing.T) {
+	const pom = "<project>\n  <dependencies>\n    <dependency>\n      <groupId>org.apache.commons</groupId>\n      <artifactId>commons-text</artifactId>\n      <version>%s</version>\n    </dependency>\n  </dependencies>\n</project>\n"
+	file := func(path, data string) workspacebundle.File {
+		return workspacebundle.File{Path: path, Mode: 0o644, Data: []byte(data)}
+	}
+	v := testPod().Verification
+	v.Result.JUnitPath = "report.xml"
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml"}}
+	base := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{
+		file("m/pom.xml", fmt.Sprintf(pom, "1.9")), file("m/text.go", "package m\n")}}
+	for candidatePOM, want := range map[string]string{
+		fmt.Sprintf(pom, "1.10.0"):                                                      "",
+		fmt.Sprintf(pom, "1.10.0") + "<!-- tail -->\n":                                  "",
+		fmt.Sprintf(pom, "${commons.version}"):                                          "harness-changed",
+		strings.Replace(fmt.Sprintf(pom, "1.10.0"), "commons-text", "commons-text2", 1): "harness-changed",
+	} {
+		result := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: base.SourceSHA, Files: []workspacebundle.File{
+			file("m/pom.xml", candidatePOM), file("m/text.go", "package m\n"), file("m/text_test.go", "package m\n")}}
+		d, err := delta.Build(base, result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trees, err := BuildTrees(base, d, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: trees.Changes})
+		if decision.Reason != want || decision.Passed != (want == "") {
+			t.Fatal(candidatePOM, decision.Reason)
+		}
+		if want == "" && (len(decision.Summary.DependencyVersionChanges) != 1 || decision.Summary.DependencyVersionChanges[0].To != "1.10.0") {
+			t.Fatal("summary", decision.Summary)
+		}
 	}
 }

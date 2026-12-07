@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
@@ -31,6 +32,32 @@ func TestReviewerSeesCompileFailureEvidence(t *testing.T) {
 	}
 	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
 	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "compile") {
+		t.Fatal(text)
+	}
+}
+
+// A dependency version update lists every changed coordinate for the
+// reviewer (issue #1036), and a summary without one reads as before.
+func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
+	changes := []project.DependencyVersionChange{
+		{Path: "rest-villains/pom.xml", GroupID: "org.apache.commons", ArtifactID: "commons-text", From: "1.9", To: "1.10.0"},
+		{Path: "pom.xml", GroupID: "org.apache.commons", ArtifactID: "commons-lang3", Managed: true, From: "3.12.0", To: ""},
+	}
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}, DependencyVersionChanges: changes}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "rest-villains/pom.xml org.apache.commons:commons-text 1.9 -> 1.10.0; pom.xml org.apache.commons:commons-lang3 (dependencyManagement) 3.12.0 -> removed, managed version applies.") {
+		t.Fatal(text)
+	}
+	many := make([]project.DependencyVersionChange, project.MaxDependencyVersionChanges)
+	for i := range many {
+		many[i] = changes[0]
+		many[i].Path = strings.Repeat("m", 200) + "/pom.xml"
+	}
+	if text := dependencyVersionList(many); len(text) > maxDependencyVersionText+512 || !strings.HasSuffix(text, " more") {
+		t.Fatal("unbounded list", len(text))
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "pom.xml") {
 		t.Fatal(text)
 	}
 }

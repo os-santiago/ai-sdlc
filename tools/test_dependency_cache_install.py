@@ -51,6 +51,30 @@ class DependencyKeyTests(unittest.TestCase):
         self.assertEqual(deps.canonical(shuffled), json.dumps(SECTION, separators=(',', ':')).encode())
         self.assertIn(b'\\u2028', deps.canonical(dict(SECTION, keyGlobs=['a '])))
 
+    def test_overlay_path_is_optional_and_bound_in_go_struct_order(self):
+        """project.TestDependencyOverlayPath: overlayPath follows keyGlobs and
+        is omitted when absent, so existing keys do not change."""
+        section = {'overlayPath': '/deps-overlay', **SECTION}
+        self.assertEqual(deps.canonical(section),
+                         b'{"cachePath":"/deps","keyGlobs":["**/pom.xml",".mvn/**","mvnw"],"overlayPath":"/deps-overlay"}')
+        manifest = copy.deepcopy(MANIFEST)
+        manifest['verification']['dependencies'] = section
+        verification, parsed = deps.dependencies(manifest)
+        self.assertNotEqual(deps.dependency_key(verification, parsed, FILES), GO_VECTOR)
+        for bad in ('', 'relative', 7):
+            manifest['verification']['dependencies'] = dict(SECTION, overlayPath=bad)
+            with self.assertRaises(ValueError, msg=bad):
+                deps.dependencies(manifest)
+
+    def test_overlay_key_matches_the_runtime(self):
+        """The vector of project.TestDependencyOverlayKey."""
+        key = deps.overlay_key('a' * 64, 'b' * 64)
+        self.assertEqual(key, 'e77f88404d848baa489e3c7d4e5fd460bd753434c762d24599736228f4857ad4')
+        self.assertEqual(deps.overlay_claim_name(key), 'deps-overlay-' + key)
+        for base, candidate in (('a' * 64, 'a' * 64), ('', 'b' * 64), ('A' * 64, 'b' * 64)):
+            with self.assertRaises(ValueError):
+                deps.overlay_key(base, candidate)
+
     def test_globs_match_like_the_runtime(self):
         for pattern, path, want in [('**/pom.xml', 'pom.xml', True), ('**/pom.xml', 'a/b/pom.xml', True),
                                     ('**/pom.xml', 'a/pom.xml.bak', False), ('.mvn/**', '.mvn/wrapper/x', True),

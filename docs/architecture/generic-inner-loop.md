@@ -70,7 +70,7 @@ verifier logs for operators; see
 |---|---|
 | `incomplete-evidence` | The number of candidate runs differs from `repeat` |
 | `invalid-delta` | A changed path is invalid or contradictory |
-| `harness-changed` | A path matching the manifest's `harnessGlobs` (build, dependency, test configuration, helper or data files) was changed |
+| `harness-changed` | A path matching the manifest's `harnessGlobs` (build, dependency, test configuration, helper or data files) or its dependency `keyGlobs` was changed, other than a [dependency version update](#dependency-version-updates) of a `pom.xml` |
 | `test-deleted` | A test file was deleted or renamed |
 | `no-test-change` | No test file was changed |
 | `uncertain` | Candidate runs disagree |
@@ -178,6 +178,67 @@ request). Every component (verifier, `model-mailbox` runner, orchestrator,
 reviewer and publication controllers) must come from the same revision. An
 old runner refuses the unknown `locate` argument, so a verifier newer than
 its runner fails every verification closed.
+
+### Dependency version updates
+
+Issue #1036, step 3 of epic #1035. A vulnerability fix often only moves a
+dependency to a fixed release. A `pom.xml` that only
+`verification.dependencies.keyGlobs` make harness (not the manifest's own
+`harnessGlobs`), and that the candidate modifies (not adds or deletes), is not
+a harness change when its change is a *dependency version update*. The
+verifier builds the delta itself (`repositorytests.BuildTrees`) and compares
+the base and candidate files as XML trees
+(`project.DependencyVersionChanges`); comments and whitespace-only text are
+ignored, and values are trimmed as Maven reads them. The accepted grammar is:
+
+- the trees are identical except inside the dependency elements at
+  `project/dependencies/dependency` and
+  `project/dependencyManagement/dependencies/dependency`, in the project's
+  namespace. Profiles, plugins, extensions, the parent, properties and the
+  project's own coordinates are not included;
+- such a dependency keeps its attributes and every child other than
+  `version`, in order and unchanged. Its `groupId`, `artifactId`, `type`,
+  `classifier`, `scope`, `optional` and `exclusions` cannot change, so only a
+  dependency the base already declares can move;
+- the base declares exactly one leaf `version` (a literal or a property
+  reference). The candidate either declares a literal release in its place,
+  or removes it so the managed (BOM) version applies. A literal release starts
+  with a digit, holds only letters, digits, `.`, `_`, `+` and `-` (at most 64),
+  and is not a `SNAPSHOT` or Maven's `LATEST` or `RELEASE`. So no property, no
+  range and no list;
+- at most 32 changed dependencies in the whole candidate.
+
+A file either side cannot read this way is not a version update: not UTF-8, a
+`DOCTYPE` or any other directive (so no entity can be declared, and strict
+parsing refuses undeclared ones), a processing instruction other than the
+leading XML declaration, a comment holding `--`, more than one root, more than
+64 levels, 65,536 tokens or 512 KiB. Pinning a version where the base had
+none, adding or removing a dependency, and any change to `.mvn/**`, the
+wrapper scripts or an npm key file stay `harness-changed`.
+
+The decision summary lists every change as `dependencyVersionChanges`
+(`path`, `groupId`, `artifactId`, `managed`, `from`, and `to`, which is empty
+for a removal). The field is omitted otherwise, so other summaries and their
+digests are unchanged. The reviewer's verification note names each change
+(`pom.xml org.apache.commons:commons-text 1.9 -> 1.10.0`) and asks whether it
+is the update the issue requests. The other rules still apply: the candidate
+needs a changed test that fails on the base code, and its runs stay offline.
+A release that is missing from the base cache and from the candidate's
+[overlay](../operations/dependency-cache.md#dependency-version-updates) fails
+the candidate run, which is refused as `candidate-failed`.
+
+*Gaming.* The update changes only which release of an already declared
+artifact Maven resolves, from read-only volumes that a trusted stage filled.
+Candidate code never resolves anything with network access. A plugin or
+parent version, a property, a repository, a new dependency or a scope change
+could change what the build runs or reaches, so each one stays harness.
+Reading both sides strictly guards against a parser differential: a file that
+is valid for Maven but that `encoding/xml` reads otherwise is refused, never
+reinterpreted.
+
+*Upgrade.* The rule changes the decision rules, so `RulesVersion` is now
+`decide/v3`. Commands signed under `decide/v2` no longer verify. Drain the
+inner loop first, as for any rules-version bump. The runner is unchanged.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

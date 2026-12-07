@@ -108,8 +108,8 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 			switch fun.Name {
 			case "testsPod":
 				calls[fun.Name]++
-				if len(n.Args) != 8 || !isIdent(n.Args[7], "summarize") {
-					t.Error("testsPod must receive the summarize option as its last argument")
+				if len(n.Args) != 9 || !isIdent(n.Args[8], "summarize") || !isIdent(n.Args[4], "cache") || !isIdent(n.Args[5], "overlay") {
+					t.Error("testsPod must receive the base cache, the candidate overlay and, as its last argument, the summarize option")
 				}
 			case "failureToRecord":
 				calls[fun.Name]++
