@@ -665,6 +665,36 @@ class ScriptTests(unittest.TestCase):
             Path(directory, 'bin/mvn').write_text('#!/bin/sh\nexit 3\n')
             self.assertEqual(execute(text, base, directory + '/bin:').returncode, 3)
             self.assertEqual(execute(text, dict(base, RESOLUTION='all'), directory + '/bin:').returncode, 2)
+            self.assertEqual(execute(text, dict(base, CACHE_LAYOUT='other'), directory + '/bin:').returncode, 2)
+
+    def test_cache_layout_puts_a_verifier_cache_at_the_claim_root(self):
+        text = step('maven-dependencies', 'maven')['script']
+        for pipeline in ('ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'):
+            spec = by_kind('Pipeline')[pipeline]['spec']
+            self.assertIn({'name': 'cache-layout', 'type': 'string', 'default': 'nested'}, spec['params'])
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'source/app').mkdir(parents=True)
+            Path(directory, 'source/app/pom.xml').write_text('<project/>')
+            Path(directory, 'bin').mkdir()
+            # A stub Maven that resolves two artifacts into its local repository.
+            Path(directory, 'bin/mvn').write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/mvn-args"\n'
+                'for a in "$@"; do case "$a" in -Dmaven.repo.local=*) r="${a#-Dmaven.repo.local=}";; esac; done\n'
+                'mkdir -p "$r/org/junit/junit/4" "$r/io/quarkus/quarkus-core/3"\n')
+            Path(directory, 'bin/mvn').chmod(0o755)
+            base = {'SOURCE': directory + '/source', 'HOME': directory + '/home', 'CACHE': directory + '/cache',
+                    'MODULE': 'app', 'SERVICES': 'none', 'MAVEN_MIRROR_URL': ''}
+            # The sealed verifier cache is flat: org/ and io/ at the claim root.
+            claim = Path(directory, 'claim')
+            claim.mkdir()
+            self.assertEqual(execute(text, dict(base, CACHE=str(claim), CACHE_LAYOUT='flat'), directory + '/bin:').returncode, 0)
+            self.assertEqual(sorted(p.name for p in claim.iterdir()), ['io', 'org'])
+            for layout, expected in ((None, directory + '/cache/repository'), ('nested', directory + '/cache/repository'),
+                                     ('flat', directory + '/cache')):
+                env = dict(base, **({'CACHE_LAYOUT': layout} if layout else {}))
+                self.assertEqual(execute(text, env, directory + '/bin:').returncode, 0)
+                args = Path(directory, 'home/mvn-args').read_text().split('\n')
+                self.assertIn('-Dmaven.repo.local=' + expected, args, layout)
 
     def gate(self, outcomes):
         """Replay connect outcomes: 'timeout' (exit 124), 'refused', 'open' or 'other'."""

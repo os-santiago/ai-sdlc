@@ -273,6 +273,17 @@ verifier settings and rendered pods.
   that never interprets the manifest's command, and the mismatch is reported
   before any cache is filled instead of as a failed verification.
 
+**Layout.** The sealed claim's root is the Maven repository itself
+(`<cachePath>/org/...`), because commands read it as
+`-Dmaven.repo.local.tail=<cachePath>`. The shared Tekton CI cache keeps its
+repository under `repository/` (`maven-build-test` reads
+`<cache>/repository`). The fill Task's `cache-layout` parameter selects
+`nested` (default, the CI cache) or `flat` (a `deps-<key>` work claim);
+`dependency_cache_install.py refresh` and `tools/tekton_ci_run.py` with a
+work claim pass `flat`. A cache filled with the nested layout would hold its
+artifacts under `<cachePath>/repository/` and every offline verification
+would miss them.
+
 **Key.** The cache is the claim `deps-<key>` in `ai-sdlc-verifiers`. `key` is
 the sha256 of this text:
 
@@ -315,9 +326,12 @@ python3 tools/dependency_cache_install.py prepare --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA> --size 8Gi
 # 2. Run maven-dependencies on <base SHA> with the work claim as its
 #    writable maven-cache workspace (catalog admission admits a deps-<key>
-#    claim for maven-dependencies, for administrators only) and the proxy as
-#    maven-mirror-url, once for each module the verification command builds
-#    (-f <module>/pom.xml).
+#    claim for maven-dependencies, for administrators only), the parameter
+#    cache-layout=flat (the claim root IS the Maven repository, as the
+#    manifest's -Dmaven.repo.local.tail=<cachePath> reads it; the default
+#    nested layout writes repository/ for the shared CI cache) and the proxy
+#    as maven-mirror-url, once for each module the verification command
+#    builds (-f <module>/pom.xml).
 # 3. Hand the filled volume over to the verifier namespace.
 python3 tools/dependency_cache_install.py seal --context kind-ai-sdlc \
   --project-manifest manifest.json --source ./clone --revision <base SHA>
@@ -429,7 +443,9 @@ It:
    `ai-sdlc-ci` (`prepare`);
 4. runs, per module (default: the manifest's `tekton.modules`), the
    `maven-dependencies` fill with the work claim as its cache, and the
-   `-browser` fill too for a browser module; each fill is waited for
+   `-browser` fill too for a browser module, with `cache-layout=flat` so the
+   artifacts land at the claim root (`org/`, `io/`, ...), which is what the
+   manifest's `-Dmaven.repo.local.tail=<cachePath>` reads; each fill is waited for
    (`--wait`, cancelled when exceeded), must pass (Maven exit 0 at the
    requested commit), and is deleted with its pods (foreground cascade) so
    the hand-over is not blocked; a passed module is recorded on the work

@@ -241,7 +241,11 @@ def maven_dependencies(repository, revision, module, services, maven_args, mirro
                          {'name': 'services', 'value': validate_services(services)},
                          {'name': 'maven-args', 'value': validate_maven_args(maven_args)},
                          {'name': 'maven-mirror-url', 'value': mirror_url},
-                         {'name': 'resolution', 'value': resolution}],
+                         {'name': 'resolution', 'value': resolution},
+                         # A deps-<key> verifier cache is read as the Maven
+                         # repository itself (maven.repo.local.tail=<claim
+                         # root>); the shared CI cache keeps repository/.
+                         {'name': 'cache-layout', 'value': 'flat' if claim else 'nested'}],
                         [{'name': 'maven-cache', 'persistentVolumeClaim': {
                             'claimName': claim or tekton_ci_install.cache_claim(repository.lower())}}],
                         module)

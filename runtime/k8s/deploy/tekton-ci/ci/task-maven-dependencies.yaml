@@ -30,6 +30,12 @@
 # With the in-cluster dependency proxy, pass maven-mirror-url and narrow the
 # policy to the proxy (docs/operations/tekton-ci.md).
 #
+# Cache layout (the cache-layout parameter): nested (default) writes the
+# Maven repository under repository/ of the workspace, the shared Tekton CI
+# cache that maven-build-test reads; flat makes the workspace root the
+# repository, for a deps-<key> verifier cache work claim, which verification
+# reads as -Dmaven.repo.local.tail=<cachePath> (dependency_cache_install.py).
+#
 # With a repository manager (./install.sh local --repository-manager nexus or
 # --repository-manager-url, docs/operations/repository-manager.md), the
 # installer applies this Task rewritten by
@@ -80,6 +86,14 @@ spec:
       type: string
       default: verify
       description: verify (run the verify lifecycle, tests included, failures ignored) or no-tests (resolve without executing tests).
+    - name: cache-layout
+      type: string
+      default: nested
+      description: >-
+        nested (the Maven repository under repository/ of the workspace: the
+        shared Tekton CI cache that maven-build-test reads) or flat (the
+        workspace root is the Maven repository: a deps-<key> verifier cache
+        work claim, which verification mounts as maven.repo.local.tail).
   workspaces:
     - name: source
       description: Contains the checkout under source/.
@@ -293,6 +307,8 @@ spec:
           value: ""
         - name: RESOLUTION
           value: $(params.resolution)
+        - name: CACHE_LAYOUT
+          value: $(params.cache-layout)
         # Tests run without a container engine: Dev Services and
         # Testcontainers cannot start containers, so services come from
         # the sidecars above.
@@ -327,6 +343,11 @@ spec:
           verify|no-tests) ;;
           *) echo 'resolution must be verify or no-tests' >&2; exit 2;;
         esac
+        case "${CACHE_LAYOUT:-nested}" in
+          nested) repository="$CACHE/repository";;
+          flat) repository="$CACHE";;
+          *) echo 'cache-layout must be nested or flat' >&2; exit 2;;
+        esac
         mkdir -p "$HOME/.m2"
         settings="$HOME/.m2/settings.xml"
         if [ -n "${MAVEN_SETTINGS_FILE:-}" ]; then
@@ -346,7 +367,7 @@ spec:
         else
           printf '%s\n' '<settings/>' > "$settings"
         fi
-        set -- "-Dmaven.repo.local=$CACHE/repository" -Dmaven.test.failure.ignore=true "$@"
+        set -- "-Dmaven.repo.local=$repository" -Dmaven.test.failure.ignore=true "$@"
         case ",$SERVICES," in
           *,postgres,*)
             export QUARKUS_DATASOURCE_USERNAME=ci

@@ -630,6 +630,8 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual(workspace, {'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': 'deps-' + GO_VECTOR}})
             params = {p['name']: p['value'] for p in rendered['spec']['params']}
             self.assertEqual((params['revision'], params['maven-mirror-url'], params['resolution']), (REVISION, '', 'no-tests'))
+            # The verifier reads the claim root as the Maven repository.
+            self.assertEqual(params['cache-layout'], 'flat')
         self.assertEqual({p['name']: p['value'] for p in fake.created[0]['spec']['params']}['services'], 'postgres')
         # Every finished run was deleted with its pods before the hand-over.
         self.assertEqual(fake.runs, {})

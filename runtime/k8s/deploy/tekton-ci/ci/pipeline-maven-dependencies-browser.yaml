@@ -35,6 +35,9 @@ spec:
     - name: resolution
       type: string
       default: verify
+    - name: cache-layout
+      type: string
+      default: nested
   workspaces:
     - name: source
     - name: maven-cache
@@ -65,6 +68,8 @@ spec:
           value: $(params.maven-mirror-url)
         - name: resolution
           value: $(params.resolution)
+        - name: cache-layout
+          value: $(params.cache-layout)
         - name: step-image
           value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
       workspaces:

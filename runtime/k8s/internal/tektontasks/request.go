@@ -229,7 +229,7 @@ func (r Request) PipelineRun(runtimeClass string) (map[string]any, error) {
 		} else {
 			// The default resolution: the full verify lifecycle (tests
 			// included), as tools/tekton_ci_run.py renders it.
-			params = append(params, param("maven-mirror-url", ""), param("resolution", "verify"))
+			params = append(params, param("maven-mirror-url", ""), param("resolution", "verify"), param("cache-layout", "nested"))
 		}
 		workspaces = append(workspaces, map[string]any{"name": "maven-cache", "persistentVolumeClaim": cache})
 	case project.TektonNpmLockUpdate:
