@@ -270,3 +270,58 @@ func TestNoteIsBounded(t *testing.T) {
 		t.Fatalf("note %d bytes: %.200s", len(note), note)
 	}
 }
+
+// A removal counts against the base file's method that held it: removing a
+// method's last statement modifies it, removing a blank line between two
+// methods modifies neither, and a substitution in a body still modifies it.
+func TestRemovalsCountAgainstTheMethodThatHeldThem(t *testing.T) {
+	methods := func(name, before, after string) ([]string, []string) {
+		t.Helper()
+		added, modified, test := TestMethods(name, []byte(before), []byte(after), candidate.Hunks([]byte(before), []byte(after), HunkContext))
+		if !test {
+			t.Fatalf("%s: not a test file", name)
+		}
+		return added, modified
+	}
+	py := "def test_value():\n    assert one()\n    assert two()\n\n\ndef test_other():\n    assert three()\n"
+	if added, modified := methods("tests/test_values.py", py, strings.Replace(py, "    assert two()\n", "", 1)); added != nil || fmt.Sprint(modified) != "[test_value]" {
+		t.Fatalf("last statement removed: %q %q", added, modified)
+	}
+	java := "class T {\n  @Test\n  void first() {\n    check();\n  }\n\n  @Test\n  void second() {\n    check();\n  }\n}\n"
+	if added, modified := methods("src/test/java/T.java", java, strings.Replace(java, "  }\n\n  @Test", "  }\n  @Test", 1)); added != nil || modified != nil {
+		t.Fatalf("blank line between methods removed: %q %q", added, modified)
+	}
+	if added, modified := methods("src/test/java/T.java", java, strings.Replace(java, "    check();\n  }\n}", "    verify();\n  }\n}", 1)); added != nil || fmt.Sprint(modified) != "[second]" {
+		t.Fatalf("substitution in a body: %q %q", added, modified)
+	}
+}
+
+// A Kotlin expression-bodied test ends on its declaration: the next test's
+// brace is not taken as its body, so both are listed.
+func TestKotlinExpressionBodyDoesNotSwallowTheNextTest(t *testing.T) {
+	kt := "class T {\n  @Test fun first() = check(true)\n  @Test fun second() {\n    check(true)\n  }\n  @Test\n  fun third(): Unit =\n    check(true)\n}\n"
+	added, _, test := TestMethods("src/test/kotlin/T.kt", nil, []byte(kt), candidate.Hunks(nil, []byte(kt), HunkContext))
+	if !test || fmt.Sprint(added) != "[first second third]" {
+		t.Fatalf("added: %q", added)
+	}
+}
+
+// A later tool call that reuses an id replaces the earlier read: a partial
+// read never takes another read's file.
+func TestRewriteForgetsAReadWhoseIDIsReused(t *testing.T) {
+	before, after := strings.Join(villainTests(false), "\n"), strings.Join(villainTests(true), "\n")
+	c := changesOf(t, testPath, before, after)
+	raw, err := json.Marshal(map[string]any{"model": "m", "messages": []any{
+		map[string]any{"role": "user", "content": "task"},
+		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"` + testPath + `"}`}}}},
+		map[string]any{"role": "tool", "tool_call_id": "call_1", "content": "short"},
+		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"other/B.java","offset":1,"limit":700}`}}}},
+		map[string]any{"role": "tool", "tool_call_id": "call_1", "content": sccRead(after)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, n := c.Rewrite(raw); n != 0 || string(out) != string(raw) {
+		t.Fatal("a reused id rewrote another read's result")
+	}
+}

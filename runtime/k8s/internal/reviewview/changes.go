@@ -78,7 +78,7 @@ func New(source workspacebundle.Bundle, delta candidate.Delta) Changes {
 			continue
 		}
 		f := File{Path: change.Path, Hunks: hunks}
-		f.Added, f.Modified, f.Test = TestMethods(change.Path, updated, hunks)
+		f.Added, f.Modified, f.Test = TestMethods(change.Path, old, updated, hunks)
 		c.Files = append(c.Files, f)
 	}
 	return c
@@ -200,40 +200,40 @@ var (
 )
 
 // TestMethods returns the test methods of a changed file whose declaration
-// the hunks add (added) or whose span they otherwise change (modified),
-// each in file order and at most maxMethods, and whether the file holds
-// test methods at all. Java and Kotlin files use JUnit-style annotations
-// (@Test, @ParameterizedTest, @RepeatedTest, @TestFactory, @TestTemplate)
-// and a method spans from its annotation to the brace that closes its body;
-// Python test files (test_*.py, *_test.py, conftest.py excluded) use pytest
-// def test_* functions, which span to the next line indented no deeper.
-// The extraction is a deterministic name pattern, not a parser: it is a
-// checklist for the review, which still reads the code.
-func TestMethods(name string, data []byte, hunks []candidate.Hunk) (added, modified []string, test bool) {
-	var spans []methodSpan
-	lines := strings.Split(string(data), "\n")
-	switch path.Ext(name) {
-	case ".java", ".kt":
-		spans = junitSpans(lines)
-	case ".py":
-		base := path.Base(name)
-		if strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py") {
-			spans = pytestSpans(lines)
-		}
-	}
+// the hunks add (added) or whose body they otherwise change (modified),
+// each in file order and at most maxMethods, and whether the candidate file
+// holds test methods at all. An added line counts against the candidate's
+// methods (by candidate line), a removed line against the base file's
+// methods (by base line), so removing a method's last statement modifies it
+// and removing a blank line between two methods modifies neither. Java and
+// Kotlin files use JUnit-style annotations (@Test, @ParameterizedTest,
+// @RepeatedTest, @TestFactory, @TestTemplate) and a method spans from its
+// annotation to the brace that closes its body; Python test files
+// (test_*.py, *_test.py) use pytest def test_* functions, which span to the
+// next line indented no deeper. The extraction is a deterministic name
+// pattern, not a parser: it is a checklist for the review, which still
+// reads the code.
+func TestMethods(name string, old, data []byte, hunks []candidate.Hunk) (added, modified []string, test bool) {
+	spans := testSpans(name, data)
 	if len(spans) == 0 {
 		return nil, nil, false
 	}
-	adds, changes := map[int]bool{}, map[int]bool{}
+	adds, removals := map[int]bool{}, map[int]bool{}
 	for _, h := range hunks {
 		for _, line := range h.Lines {
 			switch line.Kind {
 			case '+':
 				adds[line.New] = true
-				changes[line.New] = true
 			case '-':
-				changes[line.New] = true
+				removals[line.Old] = true
 			}
+		}
+	}
+	// Methods of the base file a removal fell in, by name.
+	removedFrom := map[string]bool{}
+	for _, s := range testSpans(name, old) {
+		if touched(removals, s) {
+			removedFrom[s.name] = true
 		}
 	}
 	for _, s := range spans {
@@ -242,13 +242,28 @@ func TestMethods(name string, data []byte, hunks []candidate.Hunk) (added, modif
 			if len(added) < maxMethods {
 				added = append(added, s.name)
 			}
-		case touched(changes, s):
+		case touched(adds, s) || removedFrom[s.name]:
 			if len(modified) < maxMethods {
 				modified = append(modified, s.name)
 			}
 		}
 	}
 	return added, modified, true
+}
+
+// testSpans returns the test methods of one version of a file (TestMethods).
+func testSpans(name string, data []byte) []methodSpan {
+	lines := strings.Split(string(data), "\n")
+	switch path.Ext(name) {
+	case ".java", ".kt":
+		return junitSpans(lines)
+	case ".py":
+		base := path.Base(name)
+		if strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py") {
+			return pytestSpans(lines)
+		}
+	}
+	return nil
 }
 
 // methodSpan is one test method: its name, its declaration line and the
@@ -260,7 +275,6 @@ type methodSpan struct {
 
 func touched(changes map[int]bool, s methodSpan) bool {
 	for n := range changes {
-		// A removal at the line after the span removed its last lines.
 		if n >= s.first && n <= s.last {
 			return true
 		}
@@ -309,12 +323,14 @@ func junitSpans(lines []string) []methodSpan {
 
 // braceEnd returns the line on which the body opened at or after from
 // closes, ignoring braces in string and character literals and in line
-// comments. Without an opening brace within a few lines (a Kotlin
-// expression body, an abstract method) the method ends on its declaration.
+// comments. A method without an opening brace ends on its declaration: one
+// whose signature reaches a top-level "=" first (a Kotlin expression body),
+// or reaches an annotation line, or has no brace within a few lines (an
+// abstract method), so the next method's brace is never taken as its own.
 func braceEnd(lines []string, from int) int {
-	depth, opened := 0, false
+	depth, parens, opened := 0, 0, false
 	for k := from; k < len(lines) && k < from+2000; k++ {
-		if !opened && k > from+3 {
+		if !opened && (k > from+3 || (k > from && strings.HasPrefix(strings.TrimSpace(lines[k]), "@"))) {
 			return from
 		}
 		quote := byte(0)
@@ -332,6 +348,12 @@ func braceEnd(lines []string, from int) int {
 				quote = ch
 			case ch == '/' && j+1 < len(line) && line[j+1] == '/':
 				j = len(line)
+			case !opened && ch == '(':
+				parens++
+			case !opened && ch == ')':
+				parens--
+			case !opened && parens == 0 && ch == '=' && (j+1 == len(line) || line[j+1] != '='):
+				return from
 			case ch == '{':
 				depth++
 				opened = true

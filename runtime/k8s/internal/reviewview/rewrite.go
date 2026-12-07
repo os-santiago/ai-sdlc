@@ -27,9 +27,10 @@ const viewPrefix = "[ai-sdlc: "
 // changed-region-first view (View). A result qualifies when its tool call
 // (matched by tool_call_id in an earlier assistant message) is read_file
 // with a path in c and neither offset nor limit, and its content is a
-// string with exactly one SCC compression marker. Every other byte of the
-// request is kept: a request with nothing to rewrite is returned unchanged
-// (the same bytes), and a rewritten one is never larger. It reports how many
+// string with exactly one SCC compression marker. A request with nothing to
+// rewrite is returned unchanged (the same bytes); a rewritten one keeps every
+// other JSON value, re-serialized (key order and whitespace may differ), and
+// is never larger. It reports how many
 // results it rewrote. A request it cannot read is returned unchanged; the
 // broker's own checks decide about it.
 func (c Changes) Rewrite(raw []byte) ([]byte, int) {
@@ -116,7 +117,8 @@ func (c Changes) Rewrite(raw []byte) ([]byte, int) {
 }
 
 // collectReads records the whole-file read_file calls of one assistant
-// message's tool_calls, by call id.
+// message's tool_calls, by call id; any other call with a recorded id
+// removes it.
 func collectReads(raw json.RawMessage, reads map[string]string) {
 	var calls []struct {
 		ID       string `json:"id"`
@@ -129,6 +131,9 @@ func collectReads(raw json.RawMessage, reads map[string]string) {
 		return
 	}
 	for _, call := range calls {
+		// A later call with the same id replaces the earlier one, whatever
+		// it is, so a result never takes another read's file.
+		delete(reads, call.ID)
 		if call.Function.Name != "read_file" || call.ID == "" {
 			continue
 		}

@@ -114,8 +114,10 @@ by the compressed output with its head shortened so the result is never
 larger than before (`reviewview.Changes.Rewrite`). The hunk section takes at
 most 4000 bytes or half the result; hunks beyond it are named by candidate
 line range. Each shown line is redacted (`secretscan.Redact`) and cut to 240
-bytes. Every other request byte keeps its value; a request without such a
-result is sent byte for byte. The journal records the request sent, and the
+bytes. A request without such a result is sent byte for byte. A rewritten
+request keeps every other JSON value (messages, their order, tool calls and
+ids), though it is re-serialized, so key order and insignificant whitespace
+may differ; the journal records the representation sent, and the
 mailbox reply still binds the worker's own request digest, as for the final
 turn. For example:
 
@@ -151,8 +153,10 @@ candidate lines and the test methods the candidate added or modified.
 **Changed lines and test methods.** The review data's body ends with a list
 of the candidate's changes (`reviewview.Changes.Note`): per added or modified
 file, its changed candidate line ranges and, for a test file, the test methods
-whose declaration the candidate added (`addedTestMethods`) or whose span it
-otherwise changed (`modifiedTestMethods`). Methods are found by name pattern,
+whose declaration the candidate added (`addedTestMethods`) or whose body it
+otherwise changed (`modifiedTestMethods`: an added line inside the
+candidate's method, or a removed line inside the base file's method of the
+same name). Methods are found by name pattern,
 not parsed: JUnit-style annotations (`@Test`, `@ParameterizedTest`,
 `@RepeatedTest`, `@TestFactory`, `@TestTemplate`) in `.java` and `.kt` files,
 spanning to the brace that closes the body, and pytest `def test_*` functions
