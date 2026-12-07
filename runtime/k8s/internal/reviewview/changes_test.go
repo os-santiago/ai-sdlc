@@ -465,4 +465,15 @@ func TestKotlinTrailingLambdaBodyIsABlock(t *testing.T) {
 	if !test || fmt.Sprint(modified) != "[loads]" {
 		t.Fatalf("modified: %q", modified)
 	}
+	// The call may start on the line after "=", and a following test is
+	// still its own method.
+	before = "class T {\n  @Test fun loads() =\n    runTest {\n      check(true)\n    }\n\n  @Test fun other() = check(true)\n}\n"
+	after = strings.Replace(before, "      check(true)\n", "      check(true)\n      check(false)\n", 1)
+	_, modified, _ = TestMethods("src/test/kotlin/T.kt", []byte(before), []byte(after), candidate.Hunks([]byte(before), []byte(after), HunkContext))
+	if fmt.Sprint(modified) != "[loads]" {
+		t.Fatalf("next-line lambda modified: %q", modified)
+	}
+	if spans := junitSpans(strings.Split(before, "\n")); len(spans) != 2 || spans[1].name != "other" {
+		t.Fatalf("spans: %+v", spans)
+	}
 }

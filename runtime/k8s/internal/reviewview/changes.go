@@ -375,7 +375,8 @@ func braceEnd(lines []string, from int) int {
 				// An expression body ends on its declaration, unless it is
 				// a call with a trailing lambda (= runTest { ... }), whose
 				// braces are then the body.
-				if !blockExpression.MatchString(line[j+1:]) {
+				// The call may also start on the next non-blank line.
+				if !blockExpression.MatchString(line[j+1:]) && !(strings.TrimSpace(line[j+1:]) == "" && blockExpression.MatchString(nextNonBlank(lines, k))) {
 					return from
 				}
 			case ch == '{':
@@ -393,6 +394,16 @@ func braceEnd(lines []string, from int) int {
 		return from
 	}
 	return min(len(lines), from+2000) - 1
+}
+
+// nextNonBlank returns the first non-blank line after k, or "".
+func nextNonBlank(lines []string, k int) string {
+	for n := k + 1; n < len(lines) && n <= k+3; n++ {
+		if strings.TrimSpace(lines[n]) != "" {
+			return lines[n]
+		}
+	}
+	return ""
 }
 
 // pytestSpans finds pytest test functions (and methods of test classes).
