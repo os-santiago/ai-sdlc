@@ -206,16 +206,27 @@ spec:
             status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
             if status == 200 and keyed(target, key, SEALED) and (target.get('spec') or {}).get('volumeName'):
                 return name, 'sealed'
-            # One writer per key: while another unfinished run of this key
-            # may still resolve into the work claim, this run yields without
-            # holding a pod (the CI fetch quota admits one at a time). It
-            # succeeds, so the verifier keeps waiting for the claim the other
-            # run seals.
-            for run in overlay_runs(api):
+            # One writer per key: this run yields to an OLDER unfinished run of
+            # the key (creation time, then name), so of overlapping runs the
+            # oldest always proceeds and the others end at once, short fetch
+            # pods that never hold the resolve pod's slot (the CI fetch quota
+            # admits one pod at a time). A yielding run succeeds, so the
+            # verifier keeps waiting for the claim the older run seals.
+            runs = [r for r in overlay_runs(api)
+                    if ((r.get('metadata') or {}).get('name', '')).startswith('deps-overlay-' + key[:32] + '-')]
+
+            def order(run):
+                meta = run.get('metadata') or {}
+                return (meta.get('creationTimestamp') or '', meta.get('name', ''))
+
+            own = next((order(r) for r in runs if (r.get('metadata') or {}).get('name') == run_name),
+                       # Not listed yet: newer than every listed run.
+                       ('9999-12-31T23:59:59Z', run_name))
+            for run in runs:
                 other = (run.get('metadata') or {}).get('name', '')
-                if (other != run_name and other.startswith('deps-overlay-' + key[:32] + '-')
-                        and not (run.get('status') or {}).get('completionTime')):
-                    print('Another overlay run of this key is unfinished: ' + other)
+                if (other != run_name and not (run.get('status') or {}).get('completionTime')
+                        and order(run) < own):
+                    print('An older overlay run of this key is unfinished: ' + other)
                     return name, 'busy'
             spec = {'accessModes': [mode], 'resources': {'requests': {'storage': size}}}
             if storage_class:

@@ -486,13 +486,18 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    creates the work claim `deps-overlay-<key>` in `ai-sdlc-ci`, labelled
    `resolving` and annotated with the key, or reuses it after a failed
    attempt of the same key.
-   When the sealed overlay exists already it ends as `sealed`. While another
-   unfinished overlay run of the same key exists it ends as `busy` (one
-   writer per key) without creating anything or holding a pod, since the CI
-   fetch quota admits one pod at a time and the other run needs it. In both
+   When the sealed overlay exists already it ends as `sealed`. While an older
+   unfinished overlay run of the same key exists (by creation time, then
+   name, so of overlapping runs the oldest always proceeds) it ends as `busy`
+   (one writer per key) without creating anything. That prepare is a short
+   fetch pod that ends at once: it never holds the slot the older run's
+   resolve pod needs (the CI fetch quota admits one pod at a time). In both
    cases resolve and seal are skipped (`when` on prepare's `state` result)
    and the run succeeds, so the verifier keeps waiting for the claim the
-   other run seals. It refuses to reuse a work claim whose size, access
+   older run seals. The verifier can only read its own run (no list
+   permission in `ai-sdlc-ci`), so if the older run fails, it notices only
+   when its wait ends and the candidate runs without an overlay (the safe
+   side); a later verification requests a new run. It refuses to reuse a work claim whose size, access
    mode or class differ from the installation's (it names the claim to
    delete). A run's name must be `deps-overlay-<first 32 digits of the
    key>-<suffix>`, also for a run an administrator starts by hand.

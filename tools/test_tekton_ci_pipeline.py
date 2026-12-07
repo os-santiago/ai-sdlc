@@ -1228,8 +1228,9 @@ class OverlayClaimScriptTests(unittest.TestCase):
     RUN = 'deps-overlay-' + KEY[:32] + '-0a1b2c'
     RUNS = '/apis/tekton.dev/v1/namespaces/ai-sdlc-ci/pipelineruns/'
 
-    def overlay_run(self, name, finished):
-        run = {'metadata': {'name': name, 'uid': 'uid-' + name, 'labels': {'tekton.dev/pipeline': OVERLAY_PIPELINE}},
+    def overlay_run(self, name, finished, created='2026-12-07T10:00:00Z'):
+        run = {'metadata': {'name': name, 'uid': 'uid-' + name, 'creationTimestamp': created,
+                            'labels': {'tekton.dev/pipeline': OVERLAY_PIPELINE}},
                'spec': {'pipelineRef': {'name': OVERLAY_PIPELINE}}, 'status': {}}
         if finished:
             run['status']['completionTime'] = '2026-12-07T09:00:00Z'
@@ -1282,8 +1283,8 @@ class OverlayClaimScriptTests(unittest.TestCase):
         self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'prepared'))
         self.api.objects.pop(self.WORK)
         other = 'deps-overlay-' + self.KEY[:32] + '-000003'
-        self.api.objects[self.RUNS + other] = self.overlay_run(other, False)
-        # It yields (succeeds as busy, so resolve and seal are skipped and the
+        self.api.objects[self.RUNS + other] = self.overlay_run(other, False, created='2026-12-07T09:59:00Z')
+        # It yields to the older run (succeeds as busy, so resolve and seal are skipped and the
         # verifier keeps waiting for the other run's claim) without creating
         # anything or holding a pod.
         self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'busy'))
@@ -1293,6 +1294,28 @@ class OverlayClaimScriptTests(unittest.TestCase):
                                                       'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
                                          'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}}
         self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN), (self.NAME, 'sealed'))
+
+    def test_of_two_unfinished_runs_only_the_newer_yields(self):
+        # Two overlapping runs of the key: each one's prepare sees the other
+        # unfinished. The older proceeds, the newer yields, so one resolves.
+        older, newer = 'deps-overlay-' + self.KEY[:32] + '-aaaaaa', 'deps-overlay-' + self.KEY[:32] + '-bbbbbb'
+        self.api.objects[self.RUNS + older] = self.overlay_run(older, False, created='2026-12-07T10:00:00Z')
+        self.api.objects[self.RUNS + newer] = self.overlay_run(newer, False, created='2026-12-07T10:00:05Z')
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', newer), (self.NAME, 'busy'))
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', older), (self.NAME, 'prepared'))
+        # Created in the same second: the name breaks the tie, the same way
+        # for both.
+        self.api.objects.pop(self.WORK)
+        self.api.objects[self.RUNS + newer]['metadata']['creationTimestamp'] = '2026-12-07T10:00:00Z'
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', newer), (self.NAME, 'busy'))
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', older), (self.NAME, 'prepared'))
+        # A run not listed yet counts as the newest.
+        self.api.objects.pop(self.WORK)
+        unlisted = 'deps-overlay-' + self.KEY[:32] + '-cccccc'
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', unlisted), (self.NAME, 'busy'))
+        # A newer unfinished run never makes an older one yield.
+        self.api.objects[self.RUNS + older]['status']['completionTime'] = '2026-12-07T10:01:00Z'
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', older), (self.NAME, 'prepared'))
 
     def test_seal_moves_the_volume_to_a_claim_created_sealed(self):
         self.bound_work_claim()
