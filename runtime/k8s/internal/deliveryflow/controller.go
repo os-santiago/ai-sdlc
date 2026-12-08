@@ -189,9 +189,10 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 		return "", ErrDeliveryFlow
 	}
 	// A frozen authority policy claims nothing, as intake observes nothing.
-	// The runs stay queued, never stopped, and recording new merges goes on,
-	// so a freeze longer than the delivery window loses no merge. A run
-	// claimed before the freeze is not interrupted by it.
+	// The freeze stops no run: queued runs stay queued (a newer merge of the
+	// same module still supersedes them, as always) and recording new merges
+	// goes on, so a freeze longer than the delivery window loses no merge. A
+	// run claimed before the freeze is not interrupted by it.
 	if inst.Frozen {
 		return "delivery-policy-frozen", nil
 	}

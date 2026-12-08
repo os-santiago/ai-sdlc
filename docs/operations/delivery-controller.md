@@ -123,8 +123,11 @@ poll does three things:
    controller claims nothing, as intake observes nothing. It reads the
    freeze from the same mounted policy it already reloads every poll, so no
    extra permission or setting is involved. Recovery and enqueueing go on:
-   new merges are still recorded and their runs stay `queued`, never stopped
-   or failed, so a freeze longer than `delivery.windowHours` loses no merge.
+   new merges are still recorded and their runs stay `queued`, so a freeze
+   longer than `delivery.windowHours` loses no merge. The freeze itself
+   stops or fails no run; the supersede rule above still applies, so a newer
+   merge of the same module stops the older queued run (`superseded`) and
+   the newer one is delivered after the freeze.
    The poll returns `delivery-policy-frozen`, and the controller logs that
    line on every poll while the freeze lasts. The freeze is checked before
    the dependency-refresh readiness, so a frozen controller reads nothing
