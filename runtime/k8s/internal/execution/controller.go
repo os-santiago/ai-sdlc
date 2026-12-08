@@ -488,8 +488,9 @@ func finishAfterModelFailure(ctx context.Context, db *store.DB, l *Lifecycle, en
 // finishGeneration decides, after the original worker exited, whether its
 // workspace is exported and captured. driven is nil for exit zero or the
 // nonzero exit driveModel observed. A nonzero exit stops before export, with
-// three exceptions (candidate.ExportedExitCode): the launcher's budget codes,
-// the step budget and the time budget, and SCC's livelock code. Once such an
+// four exceptions (candidate.ExportedExitCode): the launcher's budget codes,
+// the step budget and the time budget, SCC's livelock code and the launcher's
+// unbuilt-final-edit code (issue #1097). Once such an
 // exit's observation is retained (that row is the candidate's durable
 // marker), the run goes through the same export and capture as exit zero,
 // with every bound, and then the same independent verification and review.
@@ -497,7 +498,7 @@ func finishAfterModelFailure(ctx context.Context, db *store.DB, l *Lifecycle, en
 // SCC's process group before it exits, and the export requires the worker's
 // terminated state.
 //
-// A step-budget or livelock run that left no change (its tree equals the
+// A step-budget, livelock or unbuilt-final-edit run that left no change (its tree equals the
 // source, or for a repair the refused candidate) stops as the worker exit it
 // is, as before. A
 // time-budget run that left no change goes to the capture, which refuses it
@@ -599,7 +600,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	if modelStop != nil && l.Unchanged(exported) {
 		return record, modelStop
 	}
-	if (ended == candidate.StepBudgetExitCode || ended == candidate.LivelockExitCode) && l.Unchanged(exported) {
+	if (ended == candidate.StepBudgetExitCode || ended == candidate.LivelockExitCode || ended == candidate.UnbuiltFinalEditExitCode) && l.Unchanged(exported) {
 		failure := workerFailure{code: ended, recorded: true}
 		if trace != nil {
 			failure.trace = steptrace.Record{Trace: *trace, TestFiles: 0}.Counts().Attribute()

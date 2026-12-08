@@ -47,11 +47,24 @@ func BudgetExitCode(code int32) bool {
 // exported, when it holds a change, for independent verification.
 const LivelockExitCode = 23
 
+// UnbuiltFinalEditExitCode is the executor launcher's exit code for a
+// generation that SCC ended cleanly (exit 0) while, with generator tools
+// offered, the final candidate changed a declared module's files after the
+// last passing build_test run of that module, or no passing run covered it,
+// and the generation had no budget left to build it (issue #1097). The
+// launcher asks the generator to build first while its step, time and tool
+// budgets allow; this code is what remains. It is the launcher's own code,
+// outside SCC's documented codes and apart from the budget and model-failure
+// codes. The workspace holds a finished generation's change, so it is
+// exported and captured like a clean exit's, labeled unbuilt-final-edit.
+const UnbuiltFinalEditExitCode = 28
+
 // ExportedExitCode reports whether a nonzero worker exit code ends a
 // generation whose workspace is still exported for independent verification:
-// the launcher's budget codes (BudgetExitCode) and SCC's livelock code.
+// the launcher's budget codes (BudgetExitCode), SCC's livelock code and the
+// launcher's unbuilt-final-edit code.
 func ExportedExitCode(code int32) bool {
-	return BudgetExitCode(code) || code == LivelockExitCode
+	return BudgetExitCode(code) || code == LivelockExitCode || code == UnbuiltFinalEditExitCode
 }
 
 // ModelFailureExitCode is the executor launcher's exit code for a generation
@@ -89,6 +102,11 @@ const GenerationEndedLivelock = "livelock"
 // launcher stopped after its model call failed (ModelFailureExitCode).
 const GenerationEndedModelFailure = "model-failure"
 
+// GenerationEndedUnbuiltFinalEdit is the same marker for a generation that
+// finished with an edit no passing build_test run covered
+// (UnbuiltFinalEditExitCode).
+const GenerationEndedUnbuiltFinalEdit = "unbuilt-final-edit"
+
 // GenerationEnded is the marker of an exported nonzero exit code
 // (ExportedExitCode, or ModelFailureExitCode), or "" for any other.
 func GenerationEnded(code int32) string {
@@ -101,6 +119,8 @@ func GenerationEnded(code int32) string {
 		return GenerationEndedLivelock
 	case ModelFailureExitCode:
 		return GenerationEndedModelFailure
+	case UnbuiltFinalEditExitCode:
+		return GenerationEndedUnbuiltFinalEdit
 	}
 	return ""
 }

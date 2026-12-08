@@ -92,12 +92,12 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	runCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(request.ExpiresAt).Add(-toolAnswerMargin))
 	defer cancel()
 	lost := d.watchAuthority(runCtx, cancel)
-	status, text := 200, ""
+	status, text, passed := 200, "", false
 	call, err := tektontasks.ParseToolCall(request.Payload)
 	if err == nil {
 		var result tektontasks.ToolResult
 		result, err = d.run(runCtx, call)
-		text = result.Text()
+		text, passed = result.Text(), toolPassed(result)
 	}
 	cancel()
 	if lost() || ctx.Err() != nil {
@@ -105,9 +105,10 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	}
 	if err != nil {
 		status, text = toolFailure(err)
+		passed = false
 	}
 	response := modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "tool-response", Attempt: request.Attempt, PodUID: request.PodUID,
-		Sequence: request.Sequence, RequestSHA256: request.RequestSHA256, ExpiresAt: request.ExpiresAt, Status: status, Payload: toolPayload(text)}
+		Sequence: request.Sequence, RequestSHA256: request.RequestSHA256, ExpiresAt: request.ExpiresAt, Status: status, Payload: toolPayload(text, passed)}
 	if err := d.session.PublishToolResponse(ctx, response); err != nil && !errors.Is(err, podtransport.ErrToolNotPending) {
 		return driveStop{"execution-tool-publish"}
 	}
@@ -185,13 +186,27 @@ func toolFailure(err error) (int, string) {
 	return 500, "The tool run failed before producing a result."
 }
 
-// toolPayload encodes text within the mailbox tool response bound.
-func toolPayload(text string) []byte {
+// toolPassed is the controller's verdict on a run for the in-sandbox build
+// record (issue #1097): the run passed, or it stopped at dependency
+// resolution and its base-dependency check passed, which compiled and tested
+// every change but the pom.xml files the tool cannot resolve.
+func toolPassed(r tektontasks.ToolResult) bool {
+	return r.Passed || (r.BaseDependencies != nil && r.BaseDependencies.Passed)
+}
+
+// toolPayload encodes text within the mailbox tool response bound, with the
+// trusted passed member when the run passed. The generator sees only text;
+// the tools server records passed (generatortools.BuildRecord).
+func toolPayload(text string, passed bool) []byte {
 	for limit := len(text); ; limit -= 1024 {
 		if limit < 0 {
 			limit = 0
 		}
-		raw, _ := json.Marshal(map[string]string{"text": text[:limit]})
+		payload := map[string]any{"text": text[:limit]}
+		if passed {
+			payload["passed"] = true
+		}
+		raw, _ := json.Marshal(payload)
 		if len(raw) <= modelmailbox.MaxToolResponseBytes || limit == 0 {
 			return raw
 		}

@@ -507,6 +507,7 @@ differences are:
 | Resources | Up to 4 CPU and 6 GiB for Maven | `verification.cpu` and `verification.memory` (2 CPU, 3 GiB) |
 | Workspace | A Tekton volume claim | An `emptyDir` |
 | Repeats | One run per call | `verification.repeat` runs, each on a fresh copy |
+| Last edit | Must be covered by a passing run before the generation finishes, or the launcher asks for one ([build check](#build-before-finishing-build-check)) | Builds whatever the candidate holds |
 | Dependencies | The Tekton CI cache, filled from the base branch: a release that a candidate's `pom.xml` moves to is usually missing, so the run stops at dependency resolution (`missingDependencies`); the [base-dependency check](#dependency-upgrades-and-build_test) then builds the other changes | The base cache plus the candidate's sealed [overlay](dependency-cache.md#candidate-overlays), with the new releases |
 
 Full parity is not possible generically: the catalog task is reviewed with a
@@ -581,6 +582,76 @@ Bounds:
 There is no flag: the check runs only in the case above, where the tool
 gave no compile signal at all. A follow-up could let `build_test` mount the
 candidate's overlay itself.
+
+### Build before finishing (build check)
+
+Issue #1097 (quarkus-super-heroes #41, 2026-12-08). Attempt 1 called
+`build_test` once (about 14:57Z, passed), then edited `Villain.java` so it no
+longer compiled (`static methods cannot be annotated with @Override`), and
+finished. Verification refused the candidate as `candidate-failed` at 15:07Z,
+and the repair attempt was spent on a compile error the tool would have
+caught.
+
+So, when generator tools are offered, the executor launcher checks a clean
+SCC exit before the candidate is exported. The check is deterministic and
+makes no model call of its own:
+
+1. **Build record.** The in-sandbox tools server appends one line per relayed
+   call to `/workspaces/run/tool-builds.jsonl`: the target, the answer's
+   status, the controller's `passed` verdict and the SHA-256 of each file
+   section of the candidate diff the call ran on. The controller sends
+   `passed` beside the result text, outside the untrusted output: the run
+   passed, or its [base-dependency check](#dependency-upgrades-and-build_test)
+   passed. The model never sees it.
+2. **Comparison.** The launcher diffs the final workspace the same way and
+   groups each changed path under the most specific declared target that
+   contains it (paths outside every target are ignored; a module whose
+   changes are only `.md`, `.adoc`, `.rst` or `.txt` files needs no build). A
+   module has an **unbuilt final edit** when no passing run on it, on a parent
+   target or on `.` exists, or when its file sections differ from those of the
+   last such passing run. A run that failed, timed out or was refused does
+   not count.
+3. **Continuation.** If modules have an unbuilt final edit and the
+   generation still has budget, the launcher starts SCC once more on the same
+   workspace, with the original prompt followed by a fixed note naming the
+   modules ("your last edits to these declared modules were not built ... run
+   build_test on each of these modules now"). The module names are reviewed
+   manifest targets, never generator text. A continuation needs a tool call
+   left, at least 3 steps after one model call reserved for each earlier run's
+   final answer (so the model call ledger still ends it on its step budget),
+   and time for one tool window and one model call window before SCC's own
+   time budget ends. At most 2 continuations run per generation
+   (`executor.MaxBuildNudges`), so a generator that keeps editing after its
+   last build cannot loop. A continuation that changes nothing (SCC's exit 10)
+   counts as clean: the workspace holds the earlier run's change.
+4. **Label.** When no continuation fits, or the last one still ends with an
+   unbuilt final edit, the launcher exits with its own code 28. The controller
+   exports and captures the candidate as before and labels it
+   `generationEnded=unbuilt-final-edit`
+   ([exit 28](executor-failure-diagnostics.md#unbuilt-final-edit-exit-28)).
+   Verification and review decide as for any candidate.
+
+Every other end is unchanged: the step-budget, time-budget, livelock and
+model-failure exits of the first SCC run are returned as before, and a
+continuation's own budget, livelock or stop exit maps the same way. A
+continuation that fails in any other way (for example a provider error) still
+exports the earlier run's finished change, labeled `unbuilt-final-edit`. When
+the candidate cannot be diffed (over 768 KiB) the check cannot tell, and the
+clean exit stands.
+
+Trust: the build record and SCC's summary (`tool_calls_total`, used to size a
+continuation) live in the generation's state directory, outside the
+repository the file tools reach, but a generation with a shell runs as the
+same user and could rewrite them. Doing so can only skip a continuation, start
+one the model call ledger then ends, or change the label: no bound,
+verification, review or gate reads either file. Tool output stays untrusted
+data, and the candidate bounds are those of every tool call.
+
+There is no flag: the check runs only on installations with generator tools
+(`--generation-tool-calls`), within each generation's own step, time and tool
+budgets. It needs the worker image and the controller of this change
+together: an older controller sends no `passed` member, so every edit would
+look unbuilt, and an older controller does not export exit 28.
 
 ### Offline missing artifacts
 

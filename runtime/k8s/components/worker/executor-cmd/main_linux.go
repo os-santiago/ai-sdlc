@@ -76,7 +76,11 @@ func toolsMCP(args []string, workspace string, in io.Reader, out io.Writer) int 
 	ctx, stopWatch := generatortools.WatchDone(ctx, *doneFile, generatortools.DonePoll)
 	defer stopWatch()
 	candidate := generatortools.GitCandidate("/usr/bin/git", workspace+"/git", workspace+"/repository", workspace+"/tmp")
-	err := generatortools.Serve(ctx, in, out, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second))
+	// The launcher reads the build record after SCC exits (issue #1097); a
+	// line that cannot be written only leaves that call unrecorded.
+	records := generatortools.BuildRecordFile(workspace)
+	record := func(r generatortools.BuildRecord) { _ = generatortools.AppendBuildRecord(records, r) }
+	err := generatortools.ServeRecorded(ctx, in, out, spec, candidate, generatortools.MailboxRelay(time.Duration(*wait)*time.Second), record)
 	if err != nil && !errors.Is(context.Cause(ctx), generatortools.ErrGenerationDone) {
 		return 1
 	}
