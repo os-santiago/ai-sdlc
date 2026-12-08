@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -56,8 +57,17 @@ func (f snapshotFixture) write(name, body string) {
 func (f snapshotFixture) files() map[string]string {
 	f.t.Helper()
 	out := map[string]string{}
-	err := walkRepository(f.repo, func(rel string, d fs.DirEntry) error {
+	root, err := os.OpenRoot(f.repo)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer root.Close()
+	err = walkRepository(root, func(rel string, d fs.DirEntry) error {
 		path := filepath.Join(f.repo, rel)
+		if d.IsDir() {
+			out[rel+"/"] = ""
+			return nil
+		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			target, err := os.Readlink(path)
 			out[rel] = "->" + target
@@ -180,6 +190,54 @@ func TestSnapshotRestoreIgnoresTheContinuationsRulesAndLinks(t *testing.T) {
 	}
 }
 
+// Large files never cost their size in memory (re-audit of #1098): ignored
+// build output that is not in the baseline is never opened, and a changed
+// file over what is left of the cap refuses the snapshot from its size alone.
+func TestSnapshotAllocationStaysBoundedForLargeFiles(t *testing.T) {
+	f := newSnapshotFixture(t, map[string]string{".gitignore": "target/\n", "a.txt": "a\n"})
+	sparse := func(name string, size int64) {
+		t.Helper()
+		path := filepath.Join(f.repo, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+	}
+	allocated := func(run func()) uint64 {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		run()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	sparse("target/huge.bin", 1<<30)
+	f.write("a.txt", "changed\n")
+	var s *workspaceSnapshot
+	var err error
+	if got := allocated(func() { s, err = snapshotWorkspace(f.ctx, f.parent) }); err != nil || got > 64<<20 {
+		t.Fatalf("snapshot with ignored 1 GiB output: %v, %d bytes allocated", err, got)
+	}
+	if e := s.entries["target/huge.bin"]; !e.ignored || e.blob != "" {
+		t.Fatal("ignored output was opened", e)
+	}
+	f.write("a.txt", "broken")
+	if got := allocated(func() { err = restoreWorkspace(f.ctx, f.parent, s) }); err != nil || got > 64<<20 {
+		t.Fatalf("restore: %v, %d bytes allocated", err, got)
+	}
+	sparse("big.bin", 1<<30)
+	if got := allocated(func() { _, err = snapshotWorkspace(f.ctx, f.parent) }); err == nil || got > 64<<20 {
+		t.Fatalf("snapshot over the cap: %v, %d bytes allocated", err, got)
+	}
+}
+
 func TestSnapshotRefusesAnOversizedCandidate(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{"a.txt": "a\n"})
 	big := make([]byte, MaxSnapshotBytes+1)
@@ -188,5 +246,53 @@ func TestSnapshotRefusesAnOversizedCandidate(t *testing.T) {
 	}
 	if _, err := snapshotWorkspace(f.ctx, f.parent); err == nil {
 		t.Fatal("kept more than MaxSnapshotBytes")
+	}
+}
+
+// A nested repository a continuation creates is an extra path and is
+// removed; only the repository's own top-level .git is left alone.
+func TestSnapshotRestoreRemovesANestedGitDirectory(t *testing.T) {
+	f := newSnapshotFixture(t, map[string]string{"m/A.java": "class A {}\n"})
+	f.write("m/A.java", "class A { int x; }\n")
+	want := f.files()
+	s, err := snapshotWorkspace(f.ctx, f.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write("sub2/.git/HEAD", "ref: refs/heads/main\n")
+	f.write("m/.git", "gitdir: /elsewhere\n")
+	f.write("newdir/deep/x.java", "x")
+	if err := restoreWorkspace(f.ctx, f.parent, s); err != nil {
+		t.Fatal(err)
+	}
+	f.equal(f.files(), want)
+	if _, err := os.Lstat(filepath.Join(f.repo, ".git")); err != nil {
+		t.Fatal("the top-level .git entry was touched", err)
+	}
+}
+
+// A repository path replaced by a link is refused: nothing is restored
+// outside it.
+func TestSnapshotRefusesALinkedRepositoryRoot(t *testing.T) {
+	f := newSnapshotFixture(t, map[string]string{"a.txt": "a\n"})
+	s, err := snapshotWorkspace(f.ctx, f.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep"), []byte("k"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.repo, f.repo+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, f.repo); err != nil {
+		t.Fatal(err)
+	}
+	if restoreWorkspace(f.ctx, f.parent, s) == nil {
+		t.Fatal("restored through a linked repository root")
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 1 {
+		t.Fatal("the restore changed files outside the repository", entries)
 	}
 }

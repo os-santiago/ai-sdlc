@@ -647,7 +647,15 @@ whatever the ignore rules say by then, and rewrites every listed file that
 changed, from the kept content or the baseline blob (`git cat-file`, which runs
 no filter). Nothing is staged or checked out, so no Git attribute or filter
 applies. Ignored build output that predates the snapshot and is not in the
-baseline (`target/`) is neither kept nor restored, so the snapshot stays small.
+baseline (`target/`) is never opened, kept or restored, so the snapshot stays
+small. Files are hashed by streaming; content is read only for a file that
+differs from the baseline and fits what is left of the 32 MiB, and a larger
+one refuses the snapshot (the candidate is labeled). Every snapshot and
+restore operation goes through an `os.Root` on the repository (a repository
+path that is not a real directory is refused), files are opened non-blocking
+and checked to be regular after the open, and only the repository's top-level
+`.git` entry is skipped: a nested `.git` a continuation creates is removed
+like any new path.
 The continuation's time budget is measured again after the snapshot. A
 continuation that fails in any other way (for example a provider error, or a
 kill when the run's own time ran out) gets that candidate restored exactly
