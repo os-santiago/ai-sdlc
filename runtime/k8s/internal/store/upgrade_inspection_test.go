@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0066_delivery_drills.sql" {
+	if last != "0067_already_satisfied_decision.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -219,12 +219,10 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.delivery_quarantine_clears') IS NOT NULL
  AND to_regclass('public.delivery_approvals') IS NOT NULL
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_runs_state_check') LIKE '%awaiting-approval%'
- AND to_regclass('public.delivery_drills') IS NULL
- AND to_regclass('public.delivery_drill_uses') IS NULL
- AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='delivery_effects_drill_check')
- AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE proname IN ('delivery_effect_drill','delivery_run_drill','delivery_drill_one_armed'))
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_effects_kind_check') NOT LIKE '%drill%'
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_runs_cause_check') NOT LIKE '%drill%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND to_regclass('public.delivery_drills') IS NOT NULL
+ AND to_regclass('public.delivery_drill_uses') IS NOT NULL
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='delivery_effects_drill_check')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') NOT LIKE '%already-satisfied%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

@@ -10,8 +10,8 @@ import (
 // the soak effect kind, its diagnostics and the rollback causes they answer,
 // which the schema before refused; any other value is still refused.
 func TestDeliveryProductionSoakMigrationKeepsInstalledRows(t *testing.T) {
-	// Omit 0063 and the later 0064 to 0066.
-	db, _, source := upgradeFixture(t, 4)
+	// Omit 0063 and the later 0064 to 0067.
+	db, _, source := upgradeFixture(t, 5)
 	if source[len(source)-1].Filename != "0062_delivery_dependency_refresh.sql" {
 		t.Fatal("fixture is not the schema before 0063")
 	}

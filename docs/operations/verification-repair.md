@@ -181,6 +181,12 @@ ends. `no-failing-test` is decided from one cross run; a test that
 passes on the base code by chance (a flaky test) can therefore make a
 correct candidate pay for one repair round, which the same rules bound.
 
+**Already satisfied.** Since `decide/v7`, a candidate that changes only test
+files, whose new tests pass on the base code and on the candidate, is refused
+`already-satisfied` instead of `no-failing-test`
+([already-satisfied rule](#already-satisfied-by-the-base)). It is not a
+missing-tests refusal and is never repaired.
+
 **Dependency maintenance.** With the installation's
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
 enabled (`--verification-dependency-maintenance`), a candidate that changes no
@@ -730,6 +736,42 @@ Verification and `build_test` read the same fixed strings
 use the rule to pass: a printed marker can at most turn its own repairable
 failure into a safe stop. A failing test, a compiler error or an incomplete
 capture keeps `candidate-failed`.
+
+### Already satisfied by the base
+
+Issue #1100. In quarkus-super-heroes #43 the issue asked for an endpoint
+that already existed. The generator added only tests, which passed on the
+base code. The verifier refused the candidate as `no-failing-test`, the
+factory spent its single repair asking for a test that fails on the base
+code, and the repair was refused the same way: two full attempts for an
+outcome the first one had already shown.
+
+Since `decide/v7` the verifier names such a candidate `already-satisfied`
+([already-satisfied rule](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
+The rule requires a JUnit report, a candidate that changes only test files
+(no non-test file, no dependency version update), a passing baseline, cross
+run and candidate, and at least one new test that passes on the candidate,
+with every such test also passing on the base code. The stop:
+
+- is recorded as a decision refusal (`comparison-failed`, decision
+  `already-satisfied`), but with no failure record and no refusal fact, so
+  no repair decision is made, whatever the installation enables;
+- logs `verification reconciliation stopped safely: already-satisfied`;
+- reads `verification-stopped` with cause `already-satisfied` in the
+  [flow console](flow-console.md);
+- reaches the requester through the operator: no component posts
+  verification outcomes on the issue.
+
+A candidate with any non-test change keeps the repairable `no-failing-test`.
+
+The decision is evidence, not proof. For a test-only candidate the cross
+tree is identical to the candidate tree, so the condition that the new tests
+pass on the base code holds whenever the candidate is green; it only filters
+flakiness. Trivially true or unrelated tests, a renamed test class, or one
+trivial new test next to `@Disabled` ones also qualify. Such a candidate
+costs at most the one repair and is never delivered: it is refused either
+way. The operator's confirmation, before the issue is closed, is the real
+safeguard. A reviewer confirmation gate is a planned follow-up.
 
 ### Test order
 

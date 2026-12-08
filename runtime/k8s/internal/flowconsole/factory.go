@@ -417,7 +417,9 @@ func moving(e flowevent.Event) bool {
 
 // cause names what an event recorded as the reason of a stop, never more.
 func cause(e flowevent.Event) string {
-	if e.Stage == "verification" && e.Step == "verdict" && e.Kind == flowevent.KindFailed {
+	// A verification refusal names its decision; so does the one stopped
+	// safely because the work was already satisfied (issue #1100).
+	if e.Stage == "verification" && e.Step == "verdict" && (e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindStoppedSafely) {
 		if d := e.Attributes["decision"]; d != "" && flowevent.IsName(d) {
 			return d
 		}

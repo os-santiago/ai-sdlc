@@ -162,13 +162,13 @@ func (db *DB) StopVerification(ctx context.Context, c VerificationClaim, reason 
 }
 
 // VerificationDecisions is the closed set of decide reasons a decision
-// refusal may record (verification_stops.decision, migrations 0050 and 0058):
-// the repository-tests rules, the candidate baseline and the publication
-// scope check (#982). verificationflow keeps
+// refusal may record (verification_stops.decision, migrations 0050, 0058 and
+// 0067): the repository-tests rules, the candidate baseline and the
+// publication scope check (#982). verificationflow keeps
 // the same set (refusalReason) and a test holds them equal.
 var VerificationDecisions = []string{"incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
 	"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing", "candidate-secret", "candidate-analysis",
-	project.OutOfPublicationScope, project.DeltaTooLarge}
+	project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied}
 
 // StopVerificationWithDecision is StopVerification that also names the decide
 // reason of a decision refusal: decision must be empty, or one of
