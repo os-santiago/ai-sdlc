@@ -302,13 +302,14 @@ def derived_production_url(address, source):
     return url
 
 
-def control_plane_address(kubectl, cluster):
+def control_plane_address(kubectl, cluster, runner=None):
     """The InternalIP of the kind control-plane node (read-only), as an IPv4
     address; kind sets it to the node container's address on its network,
-    which the host reaches. Refused when it cannot be read."""
-    result = run(kubectl + ['get', 'node', cluster + '-control-plane', '--ignore-not-found', '-o',
-                            'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}'],
-                 capture_output=True, check=False)
+    which the host reaches. Refused when it cannot be read. runner defaults
+    to run (the doctor passes its read-only runner)."""
+    result = (runner or run)(kubectl + ['get', 'node', cluster + '-control-plane', '--ignore-not-found', '-o',
+                                        'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}'],
+                             capture_output=True, check=False)
     addresses = (result.stdout or '').split() if result.returncode == 0 else []
     for address in addresses:
         try:
@@ -684,6 +685,10 @@ def _main(argv, stack):
     if selected and selected[0] == 'supply-chain':
         import supply_chain_install
         return supply_chain_install.main(selected[1:])
+    if selected and selected[0] == 'doctor':
+        # Read-only diagnosis of an existing installation (docs/operations/doctor.md).
+        import install_doctor
+        return install_doctor.main(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.
@@ -691,7 +696,7 @@ def _main(argv, stack):
         import kit
         return kit.main(selected[1:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain', 'build-foundation', 'release-target', 'registry-node', 'initial-runtime'])
+    parser.add_argument('command', choices=['plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain', 'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor'])
     parser.add_argument('--configure-host', action='store_true', help='Raise inotify limits to committed minima for this boot; requires root')
     parser.add_argument('--config', type=Path, help='Reviewed local installation JSON; credentials remain explicit CLI choices')
     parser.add_argument('--platform', choices=['kind', 'konflux', 'openshift'])
@@ -1620,24 +1625,26 @@ def _main(argv, stack):
     return 0
 
 
-def container_storage(provider):
+def container_storage(provider, runner=None):
     """The container runtime's storage root, where kind node images and
-    node-local volumes live; None when the runtime does not report it."""
+    node-local volumes live; None when the runtime does not report it.
+    runner defaults to run (the doctor passes its read-only runner)."""
     template = '{{.Store.GraphRoot}}' if provider == 'podman' else '{{.DockerRootDir}}'
-    result = run([provider, 'info', '--format', template], capture_output=True, check=False)
+    result = (runner or run)([provider, 'info', '--format', template], capture_output=True, check=False)
     root = result.stdout.strip() if result.returncode == 0 else ''
     return Path(root) if root.startswith('/') else None
 
 
-def cluster_memory(provider, kind, cluster, env):
+def cluster_memory(provider, kind, cluster, env, runner=None):
     """MiB the running cluster's node containers use now, read-only from
     `stats`; None when it cannot be read."""
-    names = run([kind, 'get', 'nodes', '--name', cluster], env=env, capture_output=True, check=False)
+    run_ = runner or run
+    names = run_([kind, 'get', 'nodes', '--name', cluster], env=env, capture_output=True, check=False)
     names = [n for n in names.stdout.split() if n.startswith(cluster + '-')] if names.returncode == 0 else []
     if not names:
         return None
-    result = run([provider, 'stats', '--no-stream', '--format', '{{.MemUsage}}', *names],
-                 capture_output=True, check=False, timeout=60)
+    result = run_([provider, 'stats', '--no-stream', '--format', '{{.MemUsage}}', *names],
+                  capture_output=True, check=False, timeout=60)
     lines = [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
     used = [host_resources.parse_usage(line) for line in lines]
     if len(used) != len(names) or None in used:

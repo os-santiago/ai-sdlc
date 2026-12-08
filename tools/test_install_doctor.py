@@ -1,0 +1,412 @@
+"""Read-only installation doctor (tools/install_doctor.py, docs/operations/doctor.md)."""
+import copy
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import install
+import install_doctor
+
+REPOSITORY = 'quay.io/os-santiago/ai-sdlc'
+CLUSTER = 'fixture'
+MIB = 1024 ** 2
+
+
+def digest_of(key):
+    return 'sha256:' + hashlib.sha256(key.encode()).hexdigest()
+
+
+IMAGES = {'image': {'repository': REPOSITORY, 'tag': 'a' * 40},
+          'components': {k: {'digest': digest_of(k)} for k in install.COMPONENTS},
+          'migrator': {'digest': digest_of('migrator')}}
+
+
+def deployment(name, images, replicas=1, ready=None, env=None, namespace=install.NAMESPACE):
+    ready = replicas if ready is None else ready
+    return {'kind': 'Deployment', 'metadata': {'name': name, 'namespace': namespace, 'generation': 2},
+            'spec': {'replicas': replicas, 'template': {'spec': {'containers': [
+                dict({'name': 'main', 'image': image}, **({'env': env} if env else {})) for image in images]}}},
+            'status': {'observedGeneration': 2, 'readyReplicas': ready, 'availableReplicas': ready,
+                       'updatedReplicas': ready}}
+
+
+def healthy_cluster():
+    """Objects the fake API serves: a verification installation with the flow
+    console, delivery, Tekton CI, an in-cluster Nexus and a sealed cache."""
+    runtime = [deployment('ai-sdlc-' + name, [REPOSITORY + '@' + IMAGES['components'][key]['digest']])
+               for key, name in install.COMPONENT_NAMES.items()]
+    runtime.append(deployment(install.CONSOLE_SERVICE, [REPOSITORY + '@' + digest_of('console')],
+                              env=[{'name': install_doctor.PRODUCTION_URL_ENV, 'value': 'http://10.89.0.2:30084/'}]))
+    runtime.append(dict(deployment('ai-sdlc-postgres', ['postgres@' + digest_of('pg')]), kind='StatefulSet'))
+    return {
+        'nodes': [{'metadata': {'name': CLUSTER + '-control-plane'},
+                   'status': {'conditions': [{'type': 'Ready', 'status': 'True'}],
+                              'addresses': [{'type': 'InternalIP', 'address': '10.89.0.2'}]}}],
+        install.NAMESPACE: runtime,
+        'ai-sdlc-production': [deployment('rest-villains', ['registry/rest-villains@' + digest_of('v')],
+                                          namespace='ai-sdlc-production')],
+        'repository-manager': deployment('repository-manager', ['nexus@' + digest_of('nexus')],
+                                         namespace='ai-sdlc-dependencies'),
+        'settings': True,
+        'endpoints': 1,
+        'pvcs': [{'metadata': {'name': 'deps-' + 'b' * 64, 'labels': {'ai-sdlc.io/dependency-state': 'sealed'}},
+                  'status': {'phase': 'Bound'}},
+                 {'metadata': {'name': 'deps-fill-abc-def-p', 'labels': {}}, 'status': {'phase': 'Bound'}}],
+        'uid': 'uid-1',
+        'clusters': [CLUSTER],
+    }
+
+
+def completed(args, stdout='', returncode=0):
+    return subprocess.CompletedProcess(args, returncode, stdout, '')
+
+
+class FakeRun:
+    """A container runtime, kind and Kubernetes API that answer only reads,
+    recording every command it was given."""
+    def __init__(self, cluster):
+        self.cluster = cluster
+        self.calls = []
+
+    def __call__(self, args, **kwargs):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        tool = Path(args[0]).name
+        if tool == 'podman':
+            if args[1] == 'info':
+                return completed(args, '/var/lib/containers/storage\n' if '--format' in args else '')
+            return completed(args, '2GiB / 8GiB\n')
+        if tool.startswith('kind'):
+            if args[2] == 'clusters':
+                return completed(args, '\n'.join(self.cluster['clusters']) + '\n')
+            return completed(args, CLUSTER + '-control-plane\n')
+        assert tool.startswith('kubectl'), args
+        verb = args[args.index('get'):]
+        if verb[1:3] == ['namespace', 'kube-system']:
+            return completed(args, self.cluster['uid'])
+        if verb[1] == 'nodes':
+            return completed(args, json.dumps({'items': self.cluster['nodes']}))
+        if verb[1] == 'node':
+            return completed(args, ' '.join(a['address'] for a in self.cluster['nodes'][0]['status']['addresses']))
+        if verb[1] == 'deployments,statefulsets':
+            namespace = verb[verb.index('-n') + 1]
+            return completed(args, json.dumps({'items': self.cluster.get(namespace, [])}))
+        if verb[1] == 'endpointslices':
+            return completed(args, json.dumps({'items': [{'endpoints': [{'conditions': {'ready': True}}]
+                                                          * self.cluster['endpoints']}]}))
+        if verb[1] == 'deployment':
+            item = self.cluster['repository-manager']
+            return completed(args, json.dumps(item) if item else '')
+        if verb[1] == 'configmap':
+            return completed(args, 'configmap/ai-sdlc-maven-settings\n' if self.cluster['settings'] else '')
+        if verb[1] == 'pvc':
+            return completed(args, json.dumps({'items': self.cluster['pvcs']}))
+        raise AssertionError('unexpected read: ' + ' '.join(verb))
+
+
+def tekton_ready(run, kubectl):
+    return {'release': 'v1.15.5', 'deployments': {'tekton-pipelines/tekton-pipelines-controller': True},
+            'hardenedConfiguration': True, 'pipelines': ['p'], 'tasks': ['t'], 'ready': True}
+
+
+def host(available_gib=40, cpus=16, free_gib=500):
+    def observe(paths):
+        return {'cpus': cpus, 'memTotalMiB': 64 * 1024, 'memAvailableMiB': available_gib * 1024,
+                'disk': {n: {'path': str(p), 'freeGiB': free_gib, 'device': 1}
+                         for n, p in paths.items() if p is not None}}
+    return observe
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.state, self.cache = root / 'state', root / 'cache'
+        self.state.mkdir()
+        self.cache.mkdir()
+        lock = {}
+        for name in install.CLUSTER_TOOLS:
+            data = ('fake ' + name).encode()
+            (self.cache / (name + '-1.0.0')).write_bytes(data)
+            lock[name] = {'version': '1.0.0', 'binarySha256': hashlib.sha256(data).hexdigest()}
+        self.lock = root / 'tools.lock.json'
+        self.lock.write_text(json.dumps(lock))
+        self.record = {'cluster': CLUSTER, 'platform': 'kind', 'provider': 'podman', 'mode': 'verification',
+                       'repository': 'example/app', 'environment': 'ai-sdlc-production',
+                       'flowConsoleEnabled': True, 'deliveryStation': {'namespace': 'ai-sdlc-production', 'enabled': True},
+                       'tektonCI': {'ready': True}, 'repositoryManager': {'mode': 'nexus'},
+                       'dependencyCacheAuto': {'enabled': True},
+                       'hostResources': {'estimate': {'memoryMiB': 24768, 'cpus': 7, 'peakStation': 'ci'}},
+                       'images': IMAGES}
+        (self.state / 'ownership.json').write_text(json.dumps({'cluster': CLUSTER, 'provider': 'podman',
+                                                               'clusterUID': 'uid-1'}))
+        (self.state / 'kubeconfig').write_text('fixture: not a credential\n')
+        self.cluster = healthy_cluster()
+        which = patch.object(install_doctor.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name)
+        which.start()
+        self.addCleanup(which.stop)
+        tekton = patch.object(install_doctor.tekton_ci_install, 'observe', side_effect=tekton_ready)
+        self.tekton = tekton.start()
+        self.addCleanup(tekton.stop)
+
+    def diagnose(self, observe=None, manifest=None):
+        (self.state / 'installation.json').write_text(json.dumps(self.record))
+        self.run = FakeRun(self.cluster)
+        report = install_doctor.diagnose(CLUSTER, self.state, self.cache, run=self.run, manifest=manifest,
+                                         observe=observe or host(), tools_lock=self.lock)
+        return report, {c['id']: c for c in report['checks']}
+
+    def assertReadOnly(self):
+        for args in self.run.calls:
+            tool = Path(args[0]).name
+            if tool.startswith('kubectl'):
+                self.assertEqual(args[args.index('--request-timeout') + 2], 'get', args)
+                self.assertNotIn('secret', ' '.join(args).lower())
+            elif tool.startswith('kind'):
+                self.assertEqual(args[1], 'get', args)
+            else:
+                self.assertIn(args[1], ('info', 'stats'), args)
+
+    def test_healthy_installation_reports_every_check_ok_with_stable_shape(self):
+        report, checks = self.diagnose()
+        self.assertEqual(report['version'], 'ai-sdlc.doctor/v1')
+        self.assertEqual(report['cluster'], CLUSTER)
+        self.assertTrue(report['healthy'])
+        self.assertEqual(list(checks), ['installation-record', 'host-tools', 'container-runtime', 'host-resources',
+                                        'kind-cluster', 'nodes', 'runtime-workloads', 'runtime-images',
+                                        'flow-console', 'tekton-ci', 'repository-manager', 'dependency-caches',
+                                        'delivery', 'production-url'])
+        for item in report['checks']:
+            self.assertEqual(set(item), {'id', 'status', 'reason', 'detail', 'remedy'})
+            self.assertEqual(item['status'], 'ok', item)
+            self.assertIsNone(item['remedy'])
+        self.assertEqual(checks['production-url']['detail'], {'url': 'http://10.89.0.2:30084/'})
+        self.assertEqual(checks['dependency-caches']['detail']['sealed'], 1)
+        self.assertEqual(checks['host-resources']['detail']['availableForClusterMiB'], 40 * 1024 + 2048)
+        self.assertReadOnly()
+        # Tekton readiness comes from the shared observer, through the guard.
+        self.assertTrue(self.tekton.called)
+        with self.assertRaises(install_doctor.NotReadOnly):
+            self.tekton.call_args[0][0](self.tekton.call_args[0][1] + ['apply', '-f', '-'])
+
+    def test_guard_refuses_writes_and_secrets_before_running_them(self):
+        ran = []
+        kubectl = ['kubectl', '--kubeconfig', 'k', '--context', 'kind-x']
+        guarded = install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'podman')
+        for args in (kubectl + ['apply', '-f', '-'], kubectl + ['delete', 'pod', 'x'], kubectl + ['patch', 'x'],
+                     kubectl + ['exec', 'pod', '--', 'sh'], kubectl + ['get', 'secret', 'x'],
+                     kubectl + ['get', 'secrets', '-A'], kubectl + ['get', 'deployments,secrets'],
+                     kubectl + ['get', 'Secret/x'], ['kind', 'delete', 'cluster'], ['kind', 'export', 'kubeconfig'],
+                     ['podman', 'rm', 'x'], ['podman', 'exec', 'x'], ['helm', 'upgrade'], ['sh', '-c', 'true']):
+            with self.subTest(args=args), self.assertRaises(install_doctor.NotReadOnly):
+                guarded(args)
+        self.assertEqual(ran, [])
+        guarded(kubectl + ['get', 'pvc', '-n', 'x', '-o', 'json'])
+        self.assertEqual(len(ran), 1)
+
+    def test_missing_installation_record_and_cluster_fail_without_inspecting_further(self):
+        self.cluster['clusters'] = []
+        report = install_doctor.diagnose(CLUSTER, self.state, self.cache, run=FakeRun(self.cluster),
+                                         observe=host(), tools_lock=self.lock)
+        checks = {c['id']: c for c in report['checks']}
+        self.assertFalse(report['healthy'])
+        self.assertEqual(checks['installation-record']['reason'], 'installation-record-missing')
+        self.assertEqual(checks['kind-cluster']['reason'], 'cluster-missing')
+        self.assertIn('./install.sh local --cluster ' + CLUSTER, checks['kind-cluster']['remedy'])
+        self.assertEqual(checks['host-resources']['reason'], 'host-resources-no-estimate')
+        for name in install_doctor.CLUSTER_CHECKS:
+            self.assertEqual((checks[name]['status'], checks[name]['reason']), ('warn', 'not-checked'))
+
+    def test_missing_or_altered_pinned_tool_fails_and_is_never_downloaded(self):
+        (self.cache / 'kubectl-1.0.0').unlink()
+        with patch.object(install, 'tools', side_effect=AssertionError('download')):
+            report, checks = self.diagnose()
+        self.assertEqual(checks['host-tools']['reason'], 'tool-missing')
+        self.assertIn('./install.sh tools', checks['host-tools']['remedy'])
+        self.assertEqual(checks['kind-cluster']['reason'], 'cluster-not-inspectable')
+        self.assertFalse(report['healthy'])
+        (self.cache / 'kubectl-1.0.0').write_bytes(b'tampered')
+        _, checks = self.diagnose()
+        self.assertEqual(checks['host-tools']['reason'], 'tool-digest-mismatch')
+
+    def test_container_runtime_problems_fail(self):
+        with patch.object(install_doctor.shutil, 'which', return_value=None):
+            _, checks = self.diagnose()
+        self.assertEqual(checks['container-runtime']['reason'], 'container-runtime-missing')
+        original = FakeRun.__call__
+
+        def down(fake, args, **kwargs):
+            if Path(str(args[0])).name == 'podman':
+                return completed(args, '', 125)
+            return original(fake, args, **kwargs)
+        with patch.object(FakeRun, '__call__', down):
+            _, checks = self.diagnose()
+        self.assertEqual(checks['container-runtime']['reason'], 'container-runtime-unavailable')
+
+    def test_host_shortfalls_warn_against_the_recorded_planning_peak(self):
+        _, checks = self.diagnose(observe=host(available_gib=10))
+        self.assertEqual((checks['host-resources']['status'], checks['host-resources']['reason']),
+                         ('warn', 'host-memory-short'))
+        _, checks = self.diagnose(observe=host(free_gib=1))
+        self.assertEqual(checks['host-resources']['reason'], 'host-disk-low')
+        _, checks = self.diagnose(observe=host(cpus=4))
+        self.assertEqual(checks['host-resources']['reason'], 'host-cpus-short')
+
+    def test_foreign_cluster_identity_fails(self):
+        self.cluster['uid'] = 'uid-other'
+        _, checks = self.diagnose()
+        self.assertEqual(checks['kind-cluster']['reason'], 'cluster-ownership-mismatch')
+        self.assertEqual(checks['nodes']['reason'], 'not-checked')
+        self.cluster['uid'] = ''
+        _, checks = self.diagnose()
+        self.assertEqual(checks['kind-cluster']['reason'], 'cluster-unreachable')
+
+    def test_unready_nodes_and_workloads_and_image_drift_fail(self):
+        self.cluster['nodes'][0]['status']['conditions'] = [{'type': 'Ready', 'status': 'False'}]
+        runtime = self.cluster[install.NAMESPACE]
+        runtime[0] = deployment(runtime[0]['metadata']['name'], [REPOSITORY + '@' + digest_of('other')], ready=0)
+        report, checks = self.diagnose()
+        self.assertEqual(checks['nodes']['reason'], 'nodes-not-ready')
+        self.assertEqual(checks['runtime-workloads']['reason'], 'runtime-workloads-unavailable')
+        self.assertEqual(checks['runtime-workloads']['detail']['unavailable'], ['ai-sdlc-intake'])
+        self.assertEqual(checks['runtime-images']['reason'], 'image-digest-drift')
+        self.assertEqual(checks['runtime-images']['detail']['drift'], {'intake': 'runs another image'})
+        self.assertFalse(report['healthy'])
+
+    def test_scaled_to_zero_maintenance_workloads_are_available(self):
+        runtime = self.cluster[install.NAMESPACE]
+        relay = runtime[5]
+        runtime[5] = deployment(relay['metadata']['name'],
+                                [relay['spec']['template']['spec']['containers'][0]['image']], replicas=0)
+        _, checks = self.diagnose()
+        self.assertEqual(checks['runtime-workloads']['reason'], 'runtime-workloads-available')
+        self.assertEqual(checks['runtime-workloads']['detail']['scaledToZero'], ['ai-sdlc-relay'])
+
+    def test_empty_runtime_namespace_fails(self):
+        self.cluster[install.NAMESPACE] = []
+        _, checks = self.diagnose()
+        self.assertEqual(checks['runtime-workloads']['reason'], 'runtime-not-installed')
+        self.assertEqual(checks['runtime-images']['detail']['drift']['intake'], 'absent')
+
+    def test_console_without_endpoints_or_deployment_fails(self):
+        self.cluster['endpoints'] = 0
+        _, checks = self.diagnose()
+        self.assertEqual(checks['flow-console']['reason'], 'console-no-endpoints')
+        self.cluster[install.NAMESPACE] = [d for d in self.cluster[install.NAMESPACE]
+                                           if d['metadata']['name'] != install.CONSOLE_SERVICE]
+        _, checks = self.diagnose()
+        self.assertEqual(checks['flow-console']['reason'], 'console-missing')
+
+    def test_disabled_options_are_ok_and_not_read(self):
+        for key in ('flowConsoleEnabled', 'deliveryStation', 'tektonCI', 'repositoryManager', 'dependencyCacheAuto'):
+            self.record.pop(key)
+        self.cluster['pvcs'] = []
+        report, checks = self.diagnose()
+        self.assertTrue(report['healthy'])
+        self.assertEqual([checks[i]['reason'] for i in ('flow-console', 'tekton-ci', 'repository-manager',
+                                                        'dependency-caches', 'delivery', 'production-url')],
+                         ['console-not-enabled', 'tekton-not-enabled', 'repository-manager-not-enabled',
+                          'dependency-cache-not-enabled', 'delivery-not-enabled', 'production-url-not-applicable'])
+        self.assertFalse(self.tekton.called)
+
+    def test_tekton_and_repository_manager_not_ready_fail(self):
+        self.tekton.side_effect = lambda run, kubectl: dict(tekton_ready(run, kubectl), ready=False, pipelines=[],
+                                                            deployments={'tekton-pipelines/tekton-pipelines-webhook': False})
+        self.cluster['repository-manager'] = deployment('repository-manager', ['nexus@x'], ready=0)
+        _, checks = self.diagnose()
+        self.assertEqual(checks['tekton-ci']['reason'], 'tekton-not-ready')
+        self.assertEqual(checks['tekton-ci']['detail']['unavailable'], ['tekton-pipelines/tekton-pipelines-webhook'])
+        self.assertEqual(checks['repository-manager']['reason'], 'repository-manager-not-ready')
+        self.cluster['repository-manager'] = None
+        _, checks = self.diagnose()
+        self.assertEqual(checks['repository-manager']['reason'], 'repository-manager-missing')
+        self.record['repositoryManager'] = {'mode': 'external'}
+        self.cluster['settings'] = False
+        _, checks = self.diagnose()
+        self.assertEqual(checks['repository-manager']['reason'], 'repository-manager-contract-missing')
+
+    def test_unsealed_or_absent_dependency_caches_warn_by_name_only(self):
+        self.cluster['pvcs'].append({'metadata': {'name': 'deps-' + 'c' * 64, 'labels': {}}, 'status': {'phase': 'Bound'}})
+        report, checks = self.diagnose()
+        self.assertEqual(checks['dependency-caches']['reason'], 'dependency-cache-unsealed')
+        self.assertEqual(checks['dependency-caches']['detail']['unsealed'], ['deps-' + 'c' * 64])
+        self.assertTrue(report['healthy'])
+        self.cluster['pvcs'] = []
+        _, checks = self.diagnose()
+        self.assertEqual(checks['dependency-caches']['reason'], 'dependency-cache-none-sealed')
+
+    def test_production_workloads(self):
+        self.cluster['ai-sdlc-production'][0]['status']['readyReplicas'] = 0
+        _, checks = self.diagnose()
+        self.assertEqual(checks['delivery']['reason'], 'production-workloads-unavailable')
+        self.cluster['ai-sdlc-production'] = []
+        _, checks = self.diagnose()
+        self.assertEqual((checks['delivery']['status'], checks['delivery']['reason']), ('warn', 'production-not-deployed'))
+
+    def test_production_url_unset_is_classified_with_the_installer_rule(self):
+        console = next(d for d in self.cluster[install.NAMESPACE] if d['metadata']['name'] == install.CONSOLE_SERVICE)
+        console['spec']['template']['spec']['containers'][0].pop('env')
+        _, checks = self.diagnose()
+        self.assertEqual((checks['production-url']['status'], checks['production-url']['reason']),
+                         ('warn', 'production-url-unset'))
+        manifest = {'delivery': {'modules': [{'name': 'rest-villains'}]}}
+        _, checks = self.diagnose(manifest=manifest)
+        self.assertEqual(checks['production-url']['reason'], 'production-url-no-node-port')
+        manifest['delivery']['modules'][0]['nodePort'] = 30084
+        _, checks = self.diagnose(manifest=manifest)
+        self.assertEqual(checks['production-url']['reason'], 'production-url-derivable')
+        self.assertEqual(checks['production-url']['detail'],
+                         {'module': 'rest-villains', 'nodePort': 30084, 'url': 'http://10.89.0.2:30084/'})
+        self.assertReadOnly()
+
+    def test_api_errors_fail_the_check_without_printing_command_lines(self):
+        original = FakeRun.__call__
+
+        def broken(fake, args, **kwargs):
+            if 'pvc' in [str(a) for a in args]:
+                raise subprocess.CalledProcessError(1, [str(a) for a in args])
+            return original(fake, args, **kwargs)
+        with patch.object(FakeRun, '__call__', broken):
+            report, checks = self.diagnose()
+        self.assertEqual(checks['dependency-caches']['reason'], 'check-error')
+        self.assertNotIn('kubeconfig', json.dumps(checks['dependency-caches']))
+        self.assertFalse(report['healthy'])
+
+    def test_other_platforms_are_reported_not_inspected(self):
+        self.record['platform'] = 'openshift'
+        _, checks = self.diagnose()
+        self.assertEqual(checks['kind-cluster']['reason'], 'platform-not-supported')
+        self.assertEqual(checks['delivery']['reason'], 'not-checked')
+
+    def test_main_prints_json_and_exits_nonzero_on_a_failed_check(self):
+        healthy = install_doctor.report(CLUSTER, [install_doctor.check('x', 'warn', 'r', 'd', 'fix')])
+        broken = install_doctor.report(CLUSTER, [install_doctor.check('x', 'fail', 'r', 'd', 'fix')])
+        for result, code in ((healthy, 0), (broken, 1)):
+            output = io.StringIO()
+            with patch.object(install_doctor, 'diagnose', return_value=copy.deepcopy(result)) as diagnose, \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(install.main(['doctor', '--cluster', CLUSTER]), code)
+            self.assertEqual(json.loads(output.getvalue()), result)
+            self.assertEqual(diagnose.call_args[0][0], CLUSTER)
+        with self.assertRaisesRegex(ValueError, 'Invalid cluster name'):
+            install.main(['doctor', '--cluster', 'Bad_Name'])
+
+    def test_misplaced_doctor_rejects_before_any_effect(self):
+        with patch.object(install.install_config, 'resolve') as resolve, patch.object(install, 'tools') as tools, \
+                patch.object(install, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'first argument'):
+                install.main(['--cluster', CLUSTER, 'doctor'])
+        resolve.assert_not_called()
+        tools.assert_not_called()
+        run.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
