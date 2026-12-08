@@ -1895,6 +1895,24 @@ class OverlayClaimScriptTests(unittest.TestCase):
                          (self.NAME, 'prepared'))
         self.assertEqual(slept, [2, 2])
 
+    def test_prepare_re_releases_while_waiting_for_a_terminating_work_claim(self):
+        # Audit L3: a pod that finishes during prepare's wait is released on
+        # the next poll, so the claim goes without waiting for the bound.
+        self.terminating_work_claim()
+        pod = PODS + 'x-resolve-pod'
+        self.api.objects[pod] = tekton_pod('x-resolve-pod', OVERLAY_PIPELINE, 'resolve', 'Running', self.NAME)
+        slept = []
+
+        def finishes(seconds):
+            slept.append(seconds)
+            self.api.objects[pod]['status']['phase'] = 'Failed'
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN, sleep=finishes),
+                             (self.NAME, 'prepared'))
+        self.assertEqual(slept, [2])
+        self.assertNotIn(pod, self.api.objects)
+        self.assertNotIn('deletionTimestamp', self.api.objects[self.WORK]['metadata'])
+
     def test_collect_bounds_overlays_by_count_and_age_and_removes_finished_runs(self):
         now = self.m['timestamp']('2026-12-07T12:00:00Z')
         prefix = '/api/v1/namespaces/ai-sdlc-verifiers/persistentvolumeclaims/'
@@ -2151,6 +2169,99 @@ class CacheClaimScriptTests(unittest.TestCase):
         listing = next(c for c in self.api.calls if c[0] == 'GET' and c[1].startswith(PODS.rstrip('/') + '?'))
         self.assertIn('labelSelector=tekton.dev%2Fpipeline%3D' + CACHE_PIPELINE, listing[1])
         self.assertEqual([c[1] for c in self.api.calls if c[0] == 'DELETE'][-1], self.WORK)
+
+    def cache_work_claim(self):
+        self.api.objects[self.WORK] = {
+            'metadata': {'name': self.NAME, 'namespace': 'ai-sdlc-ci', 'uid': 'work-uid', 'labels': {'ai-sdlc.io/dependency-state': 'filling'},
+                         'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
+            'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}, 'status': {'phase': 'Bound'}}
+        self.api.objects[self.VOLUME] = {
+            'metadata': {'name': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd', 'annotations': {'pv.kubernetes.io/provisioned-by': 'rancher.io/local-path'}},
+            'spec': {'capacity': {'storage': '8Gi'}, 'accessModes': ['ReadWriteOnce'], 'storageClassName': 'standard',
+                     'claimRef': {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim', 'namespace': 'ai-sdlc-ci', 'name': self.NAME, 'uid': 'work-uid'}}}
+
+    def test_seal_waits_for_a_fill_pod_still_stopping_its_sidecars(self):
+        # Live 2026-12-08: seal started while the fill-2-browser pod's steps
+        # had ended but its browser and database sidecars still ran (phase
+        # Running); the pod turned Failed 31 s later and kept the moved work
+        # claim Terminating. Seal now polls it and deletes it once finished.
+        self.cache_work_claim()
+        browser = PODS + 'c-fill-2-browser-pod'
+        self.api.objects[PODS + 'c-fill-1-pod'] = tekton_pod('c-fill-1-pod', CACHE_PIPELINE, 'fill-1', 'Succeeded', self.NAME)
+        self.api.objects[browser] = tekton_pod('c-fill-2-browser-pod', CACHE_PIPELINE, 'fill-2-browser', 'Running', self.NAME)
+        slept = []
+
+        def sidecars_stop(seconds):
+            slept.append(seconds)
+            if slept.count(3) == 3:
+                self.api.objects[browser]['status']['phase'] = 'Failed'
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.m['seal'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', sleep=sidecars_stop, kind='cache'), self.NAME)
+        self.assertNotIn(browser, self.api.objects)
+        self.assertNotIn(PODS + 'c-fill-1-pod', self.api.objects)
+        self.assertEqual(slept.count(3), 3)
+        deletes = [c for c in self.api.calls if c[0] == 'DELETE']
+        # Never deleted while running; deleted with its UID, before the work claim.
+        self.assertEqual([c[1] for c in deletes], [PODS + 'c-fill-1-pod', browser, self.WORK])
+        self.assertEqual(deletes[1][2]['preconditions']['uid'], 'uid-c-fill-2-browser-pod')
+        self.assertIn('Released ' + self.NAME + ' from the finished pod c-fill-2-browser-pod', out.getvalue())
+
+    def test_seal_gives_up_on_a_fill_pod_that_never_finishes_within_its_bound(self):
+        self.cache_work_claim()
+        browser = PODS + 'c-fill-2-browser-pod'
+        self.api.objects[browser] = tekton_pod('c-fill-2-browser-pod', CACHE_PIPELINE, 'fill-2-browser', 'Running', self.NAME)
+        slept = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.m['seal'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', sleep=slept.append, kind='cache'), self.NAME)
+        # Bounded (within the pipeline timeout), the running pod left alone
+        # and the claim still sealed and the work claim deleted: a later
+        # prepare's bounded wait releases it once the pod finished.
+        polls = [s for s in slept if s == self.m['PENDING_POLL']]
+        self.assertEqual(sum(polls), self.m['PENDING_WAIT'])
+        self.assertLessEqual(self.m['PENDING_WAIT'], 90)
+        self.assertIn(browser, self.api.objects)
+        self.assertNotIn(browser, [c[1] for c in self.api.calls if c[0] == 'DELETE'])
+        self.assertIn(self.SEALED, self.api.objects)
+        self.assertNotIn(self.WORK, self.api.objects)
+        self.assertIn('Still running after 90 seconds', out.getvalue())
+
+    def test_seal_continues_when_the_pod_listing_fails_transiently(self):
+        # Audit L1: after the volume moved, a 5xx or a failed connection on
+        # the pod listing is not a seal failure.
+        for failure in (503, 'connection'):
+            self.api = FakeKubernetes()
+            self.cache_work_claim()
+            self.api.objects[PODS + 'c-fill-1-pod'] = tekton_pod('c-fill-1-pod', CACHE_PIPELINE, 'fill-1', 'Succeeded', self.NAME)
+            if failure == 'connection':
+                real = self.api.call
+
+                def broken(method, path, body=None, content_type='application/json', real=real):
+                    if method == 'GET' and path.startswith(PODS.rstrip('/') + '?'):
+                        raise self.m['Refused']('GET ' + path.split('?')[0] + ' failed')
+                    return real(method, path, body, content_type)
+                self.api.call = broken
+            else:
+                self.api.fail[('GET', PODS.rstrip('/'))] = failure
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.m['seal'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', sleep=lambda _: None, kind='cache'),
+                                 self.NAME, failure)
+                self.assertEqual(self.m['release'](self.api, self.NAME, 'cache'), -1, failure)
+            self.assertIn(self.SEALED, self.api.objects, failure)
+            self.assertNotIn(self.WORK, self.api.objects, failure)
+            self.assertIn('Could not list the cache pods', out.getvalue(), failure)
+        # A transient failure deleting one pod does not stop the others.
+        self.api = FakeKubernetes()
+        self.cache_work_claim()
+        for name in ('c-fill-1-pod', 'c-fill-2-pod'):
+            self.api.objects[PODS + name] = tekton_pod(name, CACHE_PIPELINE, name[2:-4], 'Succeeded', self.NAME)
+        self.api.fail[('DELETE', PODS + 'c-fill-1-pod')] = 500
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m['seal'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', sleep=lambda _: None, kind='cache'), self.NAME)
+        self.assertIn(PODS + 'c-fill-1-pod', self.api.objects)
+        self.assertNotIn(PODS + 'c-fill-2-pod', self.api.objects)
 
     def test_collect_keeps_the_current_cache_and_never_touches_overlays(self):
         now = self.m['timestamp']('2026-12-07T12:00:00Z')

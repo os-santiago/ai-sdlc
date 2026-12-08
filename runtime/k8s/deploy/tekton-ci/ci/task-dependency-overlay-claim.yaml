@@ -14,7 +14,8 @@
 #   overlays (by count and age), stale work claims and finished runs. Before
 #   deleting the work claim, seal deletes the finished resolve (or cache
 #   fill) pods that still reference it, which claim protection would
-#   otherwise keep Terminating until the run is collected an hour later; a
+#   otherwise keep Terminating until the run is collected an hour later
+#   (waiting, bounded, for such a pod that still stops its sidecars); a
 #   prepare that finds its key's work claim Terminating releases those pods
 #   too and waits for the claim, bounded (issue #1066).
 #
@@ -165,6 +166,14 @@ spec:
         TERMINATING_WAIT = 300
         # Pod phases that never use a volume again.
         FINISHED = ('Succeeded', 'Failed')
+        # How long seal waits, polling every PENDING_POLL seconds, for a
+        # claim-mounting pod of its run that still runs although its steps
+        # ended (Tekton stops its service sidecars, such as the browser
+        # fill's browser and database, after the TaskRun completes, so seal
+        # may start while the pod is still Running): bounded, within the
+        # pipeline timeout; a pod still running then is left to prepare's
+        # bounded wait (issue #1066).
+        PENDING_WAIT, PENDING_POLL = 90, 3
         PIPELINE_LABEL, TASK_LABEL = 'tekton.dev/pipeline', 'tekton.dev/pipelineTask'
         # Pod listing: page size and the most pages read (2000 pods).
         POD_PAGE, POD_PAGES = 20, 100
@@ -319,8 +328,11 @@ spec:
             """Wait until the Terminating work claim name is gone, after
             releasing the finished pods that still reference it."""
             deadline = time.monotonic() + wait
-            release(api, name, kind)
             while True:
+                # Released again on every poll: a pod that finished meanwhile
+                # (its sidecars stopped) goes at once, not when its run is
+                # collected.
+                release(api, name, kind)
                 status, claim = expect(api, 'GET', claim_path(CI, name), (200, 404))
                 if status == 404:
                     return
@@ -337,7 +349,7 @@ spec:
             return '/api/v1/namespaces/' + CI + '/pods' + ('/' + urllib.parse.quote(name, safe='') if name else '')
 
 
-        def release(api, name, kind='overlay'):
+        def release(api, name, kind='overlay', wait=0, sleep=time.sleep):
             """Delete the finished pods of the kind's claim-mounting tasks
             (resolve, or the cache fills) that still reference the work claim
             name. Kubernetes claim protection keeps a deleted claim while any
@@ -345,9 +357,30 @@ spec:
             would otherwise stay Terminating until its run is collected, an
             hour later. Only pods: a finished TaskRun keeps its status and
             results, and deleting a TaskRun of a running PipelineRun could
-            make Tekton run it again. Best effort (an installation whose
-            chart does not grant it yet answers 403): return how many pods
-            still reference the claim (-1 when they cannot be listed)."""
+            make Tekton run it again. Such a pod that has not finished yet
+            (seal starts once its steps end, while Tekton still stops its
+            sidecars) is pending: with wait, release polls it, at most wait
+            seconds, and deletes it once it finished. Best effort (an
+            installation whose chart does not grant it yet answers 403, and a
+            failed or unexpected listing is not a seal failure): return how
+            many pods still reference the claim (-1 when they cannot be
+            listed)."""
+            deadline = time.monotonic() + wait
+            for attempt in range(wait // PENDING_POLL + 1):
+                holding, pending = release_once(api, name, kind)
+                if holding < 0 or not pending:
+                    return holding
+                if attempt == wait // PENDING_POLL or time.monotonic() >= deadline:
+                    break
+                sleep(PENDING_POLL)
+            if wait:
+                print('Still running after ' + str(wait) + ' seconds, left for a later prepare: ' + ', '.join(pending))
+            return holding
+
+
+        def release_once(api, name, kind):
+            """One pass of release(): (pods still referencing name or -1,
+            names of the kind's claim-mounting pods not finished yet)."""
             k = KINDS[kind]
             pods, token = [], ''
             # Small pages (a Tekton pod carries its step scripts, tens of KB):
@@ -356,35 +389,46 @@ spec:
                 query = {'labelSelector': PIPELINE_LABEL + '=' + k['pipeline'], 'limit': str(POD_PAGE)}
                 if token:
                     query['continue'] = token
-                status, document = expect(api, 'GET', pod_path() + '?' + urllib.parse.urlencode(query), (200, 403, 410))
-                if status != 200:
-                    print('Could not list the ' + k['what'] + ' pods (HTTP ' + str(status) + '): ' + name +
+                try:
+                    status, document = api.call('GET', pod_path() + '?' + urllib.parse.urlencode(query))
+                except Refused as error:
+                    status, document = str(error), None
+                if status != 200 or not isinstance(document, dict):
+                    print('Could not list the ' + k['what'] + ' pods (' + (
+                        'HTTP ' + str(status) if isinstance(status, int) else status) + '): ' + name +
                           ' goes once its run is collected')
-                    return -1
+                    return -1, []
                 pods.extend(document.get('items') or [])
                 token = (document.get('metadata') or {}).get('continue') or ''
                 if not token:
                     break
-            holding = 0
+            holding, pending = 0, []
             for pod in pods:
                 meta = pod.get('metadata') or {}
                 if not any(((v or {}).get('persistentVolumeClaim') or {}).get('claimName') == name
                            for v in (pod.get('spec') or {}).get('volumes') or []):
                     continue
                 holding += 1
-                if ((pod.get('status') or {}).get('phase') not in FINISHED or not meta.get('uid')
-                        or (meta.get('labels') or {}).get(PIPELINE_LABEL) != k['pipeline']
+                if (not meta.get('uid') or (meta.get('labels') or {}).get(PIPELINE_LABEL) != k['pipeline']
                         or not k['writer'].fullmatch((meta.get('labels') or {}).get(TASK_LABEL, ''))):
                     continue
+                if (pod.get('status') or {}).get('phase') not in FINISHED:
+                    # The admission policy admits deleting finished pods only.
+                    pending.append(meta.get('name', ''))
+                    continue
                 # Only the pod evaluated: a newer pod of the same name is left alone.
-                status, _ = expect(api, 'DELETE', pod_path(meta.get('name', '')), (200, 202, 403, 404, 409),
-                                   {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': meta['uid']}})
-                if status == 403:
-                    print('Could not delete the finished pod ' + meta.get('name', '') + ' (HTTP 403)')
-                elif status != 409:
+                try:
+                    status, _ = api.call('DELETE', pod_path(meta.get('name', '')),
+                                         {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': meta['uid']}})
+                except Refused:
+                    status = 'failed'
+                if status in (200, 202, 404):
                     holding -= 1
                     print('Released ' + name + ' from the finished pod ' + meta.get('name', ''))
-            return holding
+                elif status != 409:
+                    print('Could not delete the finished pod ' + meta.get('name', '') + ' (' + (
+                        'HTTP ' + str(status) if isinstance(status, int) else status) + ')')
+            return holding, pending
 
 
         def bound(claim):
@@ -461,8 +505,9 @@ spec:
             # The work claim lost its volume. Claim protection keeps it
             # Terminating while a pod names it, finished or not: release the
             # finished resolve (or fill) pods first, so it goes at once and a
-            # later fill of the key never meets it.
-            release(api, name, kind)
+            # later fill of the key never meets it; a pod of the run still
+            # stopping its sidecars is awaited, bounded.
+            release(api, name, kind, PENDING_WAIT, sleep)
             expect(api, 'DELETE', claim_path(CI, name), (200, 202, 404))
             return name
 
