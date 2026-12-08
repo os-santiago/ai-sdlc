@@ -1372,7 +1372,7 @@
     ]
   },
   "dora": {
-    "windowDays": 0.13671814814814814,
+    "windowDays": 0,
     "deployments": 0,
     "deploymentFrequency": null,
     "productionChanges": 0,

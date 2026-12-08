@@ -98,14 +98,24 @@ test('the DORA tiles say when there is not enough data, in both languages', () =
       assert.deepStrictEqual(tiles.map((x) => x.note), [t('fx.dora.freq.none'), t('fx.dora.cfr.none'), t('fx.dora.mttr.none'), t('fx.dora.lead.none')]);
     }
     // Failures, none restored: no time to restore, and the open failures said.
-    const open = factory.doraTiles({ deploymentFrequency: 1, deployments: 1, windowDays: 0.1, productionChanges: 2, changeFailures: 1, changeFailureRate: 0.5, restored: 0, openFailures: 1, mttrP50Seconds: null, leadChanges: 0 }, t);
+    const open = factory.doraTiles({ deploymentFrequency: 1, deployments: 1, windowDays: 1, productionChanges: 2, changeFailures: 1, changeFailureRate: 0.5, restored: 0, openFailures: 1, mttrP50Seconds: null, leadChanges: 0 }, t);
     assert.strictEqual(open[2].value, '–');
-    assert.strictEqual(open[2].note, t('fx.dora.mttr.unrestored') + t('fx.dora.mttr.open', { n: 1 }));
-    assert.strictEqual(open[0].note, t('fx.dora.freq.note', { n: 1, d: '1' }));
+    assert.strictEqual(open[2].note, t('fx.dora.mttr.unrestored') + t('fx.dora.mttr.open.one'));
+    assert.strictEqual(open[0].note, t('fx.dora.freq.note.one', { n: 1 }));
+    assert.strictEqual(open[2].note.endsWith(t('fx.dora.mttr.open.one')), true);
     // No failure at all: a zero rate and no open failure.
     const clean = factory.doraTiles({ deploymentFrequency: 2, deployments: 2, windowDays: 1, productionChanges: 2, changeFailures: 0, changeFailureRate: 0, restored: 0, openFailures: 0, leadChanges: 0, leadUnmeasured: 2 }, t);
     assert.strictEqual(clean[1].value, '0%');
     assert.strictEqual(clean[2].note, t('fx.dora.mttr.none'));
     assert.strictEqual(clean[3].note, t('fx.dora.lead.none') + t('fx.dora.lead.unmeasured', { n: 2 }));
   }
+});
+
+test('a count of one reads in the singular in both languages', () => {
+  const one = { windowDays: 1, deployments: 1, deploymentFrequency: 1, productionChanges: 1, changeFailures: 1, changeFailureRate: 1, restored: 1, openFailures: 1,
+    mttrP50Seconds: 60, mttrP90Seconds: 60, leadChanges: 1, leadTimeForChangesP50Seconds: 30, leadTimeForChangesP90Seconds: 30 };
+  assert.deepStrictEqual(factory.doraTiles(one, translator('en')).map((x) => x.note), ['1 production-verified in 1 day', '1 failed of 1 production change',
+    'p90 1 min · 1 restored · 1 open', 'p90 30 s · 1 change']);
+  assert.deepStrictEqual(factory.doraTiles(one, translator('es')).map((x) => x.note), ['1 verificados en producción en 1 día', '1 fallidos de 1 cambio en producción',
+    'p90 1 min · 1 restaurado · 1 abierto', 'p90 30 s · 1 cambio']);
 });

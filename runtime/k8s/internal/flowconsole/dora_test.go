@@ -168,7 +168,7 @@ func TestDORAOnTheOuterLoopFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := Factory(events, Status{}, time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC)).DORA
-	if d.Deployments != 1 || *d.DeploymentFrequency != 1 || d.ProductionChanges != 2 || d.ChangeFailures != 1 || d.PendingChanges != 0 || *d.ChangeFailureRate != 0.5 {
+	if d.Deployments != 1 || *d.DeploymentFrequency != 1 || d.WindowDays != 1 || d.ProductionChanges != 2 || d.ChangeFailures != 1 || d.PendingChanges != 0 || *d.ChangeFailureRate != 0.5 {
 		t.Fatal("deployments and failures", d)
 	}
 	if d.Restored != 0 || d.OpenFailures != 1 || d.MTTRP50Seconds != nil || d.MTTRP90Seconds != nil {
@@ -192,7 +192,7 @@ func TestDORAWithoutData(t *testing.T) {
 	}
 	// Inner-loop work only (outer loop not delivered): still no figure.
 	inner := newFB(t, 70).admitted().stage(1, "execution", C(), "").delivered(1)
-	if d := Factory(inner.events, Status{}, now).DORA; d.DeploymentFrequency != nil || d.ChangeFailureRate != nil || d.LeadChanges != 0 {
+	if d := Factory(inner.events, Status{}, now).DORA; d.DeploymentFrequency != nil || d.WindowDays != 0 || d.ChangeFailureRate != nil || d.LeadChanges != 0 {
 		t.Fatal("inner loop only", d)
 	}
 	// Deliveries without any failure: a zero failure rate, and no time to
@@ -206,7 +206,7 @@ func TestDORAWithoutData(t *testing.T) {
 	}
 	d := Factory(Derive(j, DeriveOptions{}), Status{}, now).DORA
 	if d.Deployments != 2 || d.ProductionChanges != 2 || d.ChangeFailures != 0 || d.ChangeFailureRate == nil || *d.ChangeFailureRate != 0 ||
-		d.Restored != 0 || d.OpenFailures != 0 || d.MTTRP50Seconds != nil || *d.DeploymentFrequency != 2 || d.LeadUnmeasured != 2 {
+		d.Restored != 0 || d.OpenFailures != 0 || d.MTTRP50Seconds != nil || *d.DeploymentFrequency != 2 || d.WindowDays != 1 || d.LeadUnmeasured != 2 {
 		t.Fatal("no failures", d)
 	}
 }
@@ -240,5 +240,39 @@ func TestDORACountsOnlySentPatches(t *testing.T) {
 	}
 	if d := Factory([]flowevent.Event{bare}, Status{}, doraBase.Add(time.Hour)).DORA; d.Deployments != 0 || d.ProductionChanges != 0 || d.LeadUnmeasured != 0 {
 		t.Fatal("an event without a revision counted", d)
+	}
+}
+
+// Runs stopped safely at deploy never sent their patch: the deployment
+// could not be read (patch not sent, deployment-unavailable), or the claim
+// lapsed before a patch was sent (expired, RecoverDeliveries). Neither is a
+// production change; a delivered run beside them keeps the rate at 0.
+func TestDORAIgnoresDeployStopsWithoutAPatch(t *testing.T) {
+	j := store.FlowJournal{ObservedAt: doraBase.Add(time.Hour)}
+	add := func(run store.FlowDelivery, effects []store.FlowDeliveryEffect) {
+		j.Deliveries = append(j.Deliveries, run)
+		j.DeliveryEffects = append(j.DeliveryEffects, effects...)
+	}
+	for i, reason := range []string{"deployment-unavailable", "expired"} {
+		run, effects := deliveryRun(doraBase.Add(time.Duration(i)*time.Minute), 92+i, "rest-heroes", strings.Repeat(string(rune('a'+i)), 40), villainsImg,
+			store.DeliveryStopped, store.StageDeploy, reason, "", store.EffectPipelineRun, store.EffectRelease, store.EffectPatch)
+		effects[len(effects)-1].Outcome = store.OutcomeNotSent
+		add(run, effects)
+	}
+	run, effects := deliveredJournal(doraBase.Add(10*time.Minute), 94, "rest-villains")
+	add(run[0], effects)
+	events := Derive(j, DeriveOptions{})
+	var stops []string
+	for _, e := range events {
+		if e.Stage == StageDeploy && e.Step == OuterStepVerdict && e.Kind == flowevent.KindStoppedSafely {
+			stops = append(stops, e.Diagnostic)
+		}
+	}
+	if strings.Join(stops, ",") != "deployment-unavailable,expired" {
+		t.Fatal("deploy stops", stops)
+	}
+	d := Factory(events, Status{}, doraBase.Add(time.Hour)).DORA
+	if d.ProductionChanges != 1 || d.PendingChanges != 0 || d.ChangeFailures != 0 || d.ChangeFailureRate == nil || *d.ChangeFailureRate != 0 || d.Deployments != 1 {
+		t.Fatal("a deploy stop without a patch is a production change", d)
 	}
 }

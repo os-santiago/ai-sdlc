@@ -392,17 +392,19 @@ tooltips and the *Definitions* panel).
     changes whose `production-verify` verdict completed (`deployments`) /
     the window's days from its first event to the read time
     (`windowDays`), at least one, so a short window is never extrapolated.
-    `null` when the window holds no outer-loop event at all (the outer
-    loop is not delivering, or not readable).
+    `null` (and `windowDays` 0) when the window holds no outer-loop event
+    at all (the outer loop is not delivering, or not readable).
   - *Change failure rate* (`changeFailureRate`) = `changeFailures` /
     `productionChanges`. A change failure is a production change with a
     `failed` or `quarantined` event or a `rollback` step after its patch: a
     failed patch, rollout, smoke or soak verdict (`soak-smoke-failed`,
     `soak-restart`, `soak-unready`), a rollback (`rolled-back`,
     `rollback-uncertain`, `recovery-failed`) or a quarantined run.
-    `productionChanges` counts the changes that ended (verified, failed or
-    stopped safely); changes still running are `pendingChanges` and in
-    neither. `null` when no change ended.
+    `productionChanges` counts the changes that ended (verified or failed);
+    changes still running are `pendingChanges` and in neither. A run
+    stopped safely at deploy (`deployment-unavailable`, `expired`) never
+    sent its patch (the store quarantines a run whose patch may have been
+    sent), so it is no production change. `null` when no change ended.
   - *Time to restore* (`mttrP50Seconds`, `mttrP90Seconds`): for each change
     failure, from its first failure event to the next `production-verify`
     verdict completed of the same repository and module (any revision).
@@ -423,6 +425,13 @@ tooltips and the *Definitions* panel).
     *Lead time* tile, which ends at the merge.
 
   Percentiles are nearest-rank, in whole seconds (rounded down).
+
+  Two deliberate deviations from the DORA definitions: the change failure
+  rate's denominator is the changes that *ended* (not every deployment,
+  so running changes neither dilute nor inflate it), and time to restore
+  ends at the next production-verified release of the module (which
+  includes its smoke checks and soak window), not at the rollback's
+  completion.
 
   ![Delivery tiles on the DORA fixture](flow-console-factory-dora.png)
 

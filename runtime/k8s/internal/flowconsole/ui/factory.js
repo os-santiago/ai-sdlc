@@ -56,21 +56,25 @@
   }
   // The delivery (DORA) tiles of /api/factory's dora block: label, value,
   // note and help of each, with the "not enough data" state spelled out.
+  // Some notes have a singular form (key + '.one') for a count of 1.
+  function plural(t, key, n, vars) { return t(n === 1 ? key + '.one' : key, vars); }
   function doraTiles(d, t) {
     d = d || {};
     const tiles = [];
+    // windowDays is the server's denominator (at least one day).
+    const days = Math.round((d.windowDays || 0) * 10) / 10;
     let note = d.deploymentFrequency === null || d.deploymentFrequency === undefined ? t('fx.dora.freq.none')
-      : t('fx.dora.freq.note', { n: d.deployments || 0, d: String(Math.round(Math.max(d.windowDays || 0, 1) * 10) / 10) });
+      : plural(t, 'fx.dora.freq.note', days, { n: d.deployments || 0, d: String(days) });
     tiles.push({ label: t('fx.dora.freq'), value: frequency(d.deploymentFrequency, t), note, help: t('fx.dora.freq.help') });
     note = d.changeFailureRate === null || d.changeFailureRate === undefined ? t('fx.dora.cfr.none')
-      : t('fx.dora.cfr.note', { n: d.changeFailures || 0, m: d.productionChanges || 0 });
+      : plural(t, 'fx.dora.cfr.note', d.productionChanges, { n: d.changeFailures || 0, m: d.productionChanges || 0 });
     if (d.pendingChanges) note += t('fx.dora.pending', { n: d.pendingChanges });
     tiles.push({ label: t('fx.dora.cfr'), value: pct(d.changeFailureRate), note, help: t('fx.dora.cfr.help') });
-    if (d.restored) note = t('fx.dora.mttr.note', { p90: dur(secs(d.mttrP90Seconds)), n: d.restored });
+    if (d.restored) note = plural(t, 'fx.dora.mttr.note', d.restored, { p90: dur(secs(d.mttrP90Seconds)), n: d.restored });
     else note = d.openFailures ? t('fx.dora.mttr.unrestored') : t('fx.dora.mttr.none');
-    if (d.openFailures) note += t('fx.dora.mttr.open', { n: d.openFailures });
+    if (d.openFailures) note += plural(t, 'fx.dora.mttr.open', d.openFailures, { n: d.openFailures });
     tiles.push({ label: t('fx.dora.mttr'), value: d.restored ? dur(secs(d.mttrP50Seconds)) : '–', note, help: t('fx.dora.mttr.help') });
-    note = d.leadChanges ? t('fx.dora.lead.note', { p90: dur(secs(d.leadTimeForChangesP90Seconds)), n: d.leadChanges }) : t('fx.dora.lead.none');
+    note = d.leadChanges ? plural(t, 'fx.dora.lead.note', d.leadChanges, { p90: dur(secs(d.leadTimeForChangesP90Seconds)), n: d.leadChanges }) : t('fx.dora.lead.none');
     if (d.leadUnmeasured) note += t('fx.dora.lead.unmeasured', { n: d.leadUnmeasured });
     tiles.push({ label: t('fx.dora.lead'), value: d.leadChanges ? dur(secs(d.leadTimeForChangesP50Seconds)) : '–', note, help: t('fx.dora.lead.help') });
     return tiles;

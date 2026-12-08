@@ -20,15 +20,17 @@ import (
 // run's lane repeats its carrier's events; a change is counted once.
 //
 //   - Deployments: production changes whose production-verify verdict
-//     completed; DeploymentFrequency = Deployments / max(WindowDays, 1), null
-//     when the window holds no outer-loop event at all. WindowDays is the
-//     window from its first event to the read time, in days.
+//     completed; DeploymentFrequency = Deployments / WindowDays, where
+//     WindowDays is the window from its first event to the read time, in
+//     days, at least one. Both are null and zero when the window holds no
+//     outer-loop event at all.
 //   - ChangeFailures: production changes that failed after the patch was
 //     sent: a failed or quarantined event (a failed patch, rollout, smoke or
 //     soak verdict, a quarantined run) or a rollback step (rolled back,
 //     rollback-uncertain, recovery-failed). ProductionChanges counts the
-//     changes that ended (verified, failed or stopped safely);
-//     PendingChanges the others. ChangeFailureRate = ChangeFailures /
+//     changes that ended (verified or failed); PendingChanges the others.
+//     A run stopped safely never sent its patch (the store quarantines a
+//     run whose patch may have been sent), so it is no production change. ChangeFailureRate = ChangeFailures /
 //     ProductionChanges, null when no change ended.
 //   - Time to restore: for each change failure, from its first failure
 //     event to the next production-verify verdict completed of the same
@@ -67,10 +69,9 @@ type productionChange struct {
 	sent     bool   // the production patch was sent
 	failed   *time.Time
 	verified *time.Time
-	stopped  bool
 }
 
-func (c *productionChange) ended() bool { return c.failed != nil || c.verified != nil || c.stopped }
+func (c *productionChange) ended() bool { return c.failed != nil || c.verified != nil }
 
 // changeFailure reports an event that makes a production change a failure.
 func changeFailure(e flowevent.Event) bool {
@@ -88,9 +89,11 @@ const DiagnosticPatchPrecondition = "patch-precondition"
 
 // patchSent reports an event that shows a module's production patch was
 // sent: the patch progressed (acknowledged), a rollout, smoke, soak or
-// rollback step, any production-verify event, or a deploy stop other than
-// a patch refused before sending (a patch the API server rejected was
-// sent). A patch intent alone (patch started) is not.
+// rollback step, any production-verify event, or a failed or quarantined
+// deploy verdict other than a patch refused before sending (a patch the
+// API server rejected was sent). A patch intent alone (patch started), a
+// patch not sent and a deploy verdict stopped safely (deployment-unavailable,
+// expired: runs whose patch was not sent) are not.
 func patchSent(e flowevent.Event) bool {
 	switch {
 	case e.Stage == StageProductionVerify:
@@ -98,7 +101,7 @@ func patchSent(e flowevent.Event) bool {
 	case e.Step == "patch":
 		return e.Kind == flowevent.KindProgressed || (e.Kind == flowevent.KindFailed && e.Diagnostic != DiagnosticPatchPrecondition)
 	case e.Step == OuterStepVerdict:
-		return e.Kind != flowevent.KindCompleted && e.Diagnostic != DiagnosticPatchPrecondition
+		return (e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindQuarantined) && e.Diagnostic != DiagnosticPatchPrecondition
 	}
 	return true
 }
@@ -149,12 +152,7 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 				c.verified = &at
 			}
 			verifications[c.module] = append(verifications[c.module], at)
-		case e.Kind == flowevent.KindStoppedSafely:
-			c.stopped = true
 		}
-	}
-	if w.From != nil {
-		out.WindowDays = w.Now.Sub(*w.From).Hours() / 24
 	}
 
 	var restores []int64
@@ -183,12 +181,9 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		}
 		restores = append(restores, seconds(times[i].Sub(*c.failed)))
 	}
-	if outer {
-		days := out.WindowDays
-		if days < 1 {
-			days = 1
-		}
-		f := float64(out.Deployments) / days
+	if outer && w.From != nil {
+		out.WindowDays = max(w.Now.Sub(*w.From).Hours()/24, 1)
+		f := float64(out.Deployments) / out.WindowDays
 		out.DeploymentFrequency = &f
 	}
 	out.ChangeFailureRate = rate(out.ChangeFailures, out.ProductionChanges)

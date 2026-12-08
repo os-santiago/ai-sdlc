@@ -426,7 +426,7 @@
     "items": []
   },
   "dora": {
-    "windowDays": 0.03435502047453704,
+    "windowDays": 0,
     "deployments": 0,
     "deploymentFrequency": null,
     "productionChanges": 0,
