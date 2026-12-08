@@ -381,6 +381,12 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Sto
 		usedSteps, readable = usedSteps+steps, readable && ok
 		records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(WorkspaceDirectory))
 		current, diffErr := diff(runCtx)
+		if errors.Is(diffErr, generatortools.ErrGitAttributes) {
+			// The generation planted Git attributes the check cannot
+			// trust: it cannot tell, and labels rather than continues.
+			end.unbuilt = true
+			return end
+		}
 		modules, err := unbuiltModules(*a.Tools, current, diffErr, records)
 		if err != nil || len(modules) == 0 {
 			return end

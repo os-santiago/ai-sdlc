@@ -70,9 +70,11 @@ attempt, not an automatic replay.
    ([build check](../operations/verification-repair.md#build-before-finishing-build-check)).
    The build record and SCC's summary it reads are untrusted: they can only
    skip or start a continuation or change the label, never a bound. Before a
-   continuation the launcher writes the finished files as a Git tree object
-   (private index, pinned Git environment) and restores them exactly when the
-   continuation fails on its own or is killed at the run's end.
+   continuation the launcher keeps an inventory of the finished files in its
+   own memory (paths, modes, blob ids and the content that differs from the
+   baseline) and restores it when the continuation fails on its own or is
+   killed at the run's end: new paths are removed whatever the ignore rules
+   say, and no Git attribute or filter applies.
 6. The launcher exits immediately after its last SCC run. **An external observer must verify
    that the worker container with the assigned Pod UID terminated before export.**
    Child exit, summary files and start markers cannot prove this. A detached child

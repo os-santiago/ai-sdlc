@@ -30,6 +30,14 @@ const EmptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 var GitHardening = []string{"--attr-source=" + EmptyTree, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
 	"-c", "core.attributesFile=/dev/null", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"}
 
+// ErrGitAttributes refuses a candidate while the Git directory holds an
+// info/attributes file: Git always reads it (--attr-source and
+// core.attributesFile do not replace it), so a generation with a shell could
+// name a filter there that changes what is staged. The baseline's Git
+// directory is created from an empty template, so the file exists only when
+// the generation wrote it.
+var ErrGitAttributes = errors.New("the generation's Git directory holds info/attributes")
+
 // MaxDiffBytes bounds a candidate diff (the catalog's apply-candidate limit).
 const MaxDiffBytes = 768 * 1024
 
@@ -43,6 +51,9 @@ func GitCandidate(gitPath, gitDir, repository, scratch string) Candidate {
 	return func(ctx context.Context) (string, error) {
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
+		if _, err := os.Lstat(filepath.Join(gitDir, "info", "attributes")); !errors.Is(err, os.ErrNotExist) {
+			return "", ErrGitAttributes
+		}
 		index := filepath.Join(scratch, "ai-sdlc-tool-index")
 		defer os.Remove(index)
 		env := append(os.Environ(), "GIT_INDEX_FILE="+index, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1",

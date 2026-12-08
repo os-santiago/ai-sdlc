@@ -368,8 +368,10 @@ most twice) with a fixed note asking for those builds. Exit 28 is what remains:
 SCC finished cleanly, the final candidate still holds an unbuilt final edit,
 and no continuation fits (or the last one also ended that way). A
 continuation that failed on its own, or was killed when the run's own time ran
-out, also exits 28, after the launcher restored the finished candidate it
-kept before that continuation. It is the launcher's own code, outside SCC's
+out, also exits 28, after the launcher tried to restore the finished
+candidate it kept before that continuation. The restore is best effort: if
+it fails, the workspace is exported as it is, which can include the
+continuation's partial edits, and verification decides. It is the launcher's own code, outside SCC's
 documented codes.
 
 The controller handles it like the [livelock exit 23](#livelock-exit-23): it

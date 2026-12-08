@@ -638,12 +638,17 @@ Every other end is unchanged: the step-budget, time-budget, livelock and
 model-failure exits of the first SCC run are returned as before, and a
 continuation's own budget, livelock or stop exit maps the same way (SCC ended
 between steps, so the workspace holds the continuation's completed steps).
-Before each continuation the launcher keeps the finished candidate as a Git
-tree object in the generation's Git directory, written from a private index
-that starts from the baseline commit, like the candidate the tools send:
-ignored build output (`target/`) is neither kept nor removed, so the snapshot
-stays small. The continuation's time budget is measured again after the
-snapshot. A
+Before each continuation the launcher keeps the finished candidate as an
+inventory in its own memory: every path of the repository (regular files and
+links, never a `.git` entry) with its mode and Git blob id, plus the content
+of each file that differs from the baseline commit (at most 32 MiB, or no
+continuation starts). A restore removes every path the inventory lacks,
+whatever the ignore rules say by then, and rewrites every listed file that
+changed, from the kept content or the baseline blob (`git cat-file`, which runs
+no filter). Nothing is staged or checked out, so no Git attribute or filter
+applies. Ignored build output that predates the snapshot and is not in the
+baseline (`target/`) is neither kept nor restored, so the snapshot stays small.
+The continuation's time budget is measured again after the snapshot. A
 continuation that fails in any other way (for example a provider error, or a
 kill when the run's own time ran out) gets that candidate restored exactly
 and exported, labeled `unbuilt-final-edit`, so half of a fix never replaces
@@ -655,9 +660,10 @@ Every git call of the tools server and the launcher on the workspace passes
 `--attr-source` with the empty tree and `core.attributesFile=/dev/null`, so no
 filter, textconv or diff driver the generator names in `.gitattributes` runs,
 and forces the `a/` and `b/` diff prefixes, so every section header stays
-readable. The Git directory's own configuration is still read; a generation
-with a shell can write it, which is why a failed restore only exports the
-workspace as it is.
+readable. Git always reads the Git directory's `info/attributes`, which the
+baseline's empty template never creates: while a generation has written one,
+the candidate diff is refused (`generatortools.ErrGitAttributes`), and the
+build check labels the candidate `unbuilt-final-edit` instead of continuing.
 
 Trust: the build record and SCC's summary (`tool_calls_total`, used to size a
 continuation) live in the generation's state directory, outside the

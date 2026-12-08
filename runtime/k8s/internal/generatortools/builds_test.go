@@ -282,5 +282,14 @@ func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
 	}
 	if !strings.Contains(diff, "diff --git a/A.java b/A.java") {
 		t.Fatal(diff)
+	}	// Git always reads the Git directory's info/attributes, so a candidate
+	// is refused while the generation has written one.
+	os.MkdirAll(filepath.Join(repo, ".git", "info"), 0o755)
+	os.WriteFile(filepath.Join(repo, ".git", "info", "attributes"), []byte("* filter=x\n"), 0o644)
+	if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background()); !errors.Is(err, ErrGitAttributes) {
+		t.Fatal("candidate with info/attributes", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("a generator driver ran", err)
 	}
 }
