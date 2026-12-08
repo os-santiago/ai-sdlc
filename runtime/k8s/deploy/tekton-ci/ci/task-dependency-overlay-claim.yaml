@@ -166,6 +166,8 @@ spec:
         # Pod phases that never use a volume again.
         FINISHED = ('Succeeded', 'Failed')
         PIPELINE_LABEL, TASK_LABEL = 'tekton.dev/pipeline', 'tekton.dev/pipelineTask'
+        # Pod listing: page size and the most pages read (2000 pods).
+        POD_PAGE, POD_PAGES = 20, 100
         MAX_DELETES = 32
         MAX_RESPONSE = 4 * 1024 * 1024
         TOKEN_DIR = '/var/run/secrets/kubernetes.io/serviceaccount'
@@ -251,6 +253,12 @@ spec:
             name = k['prefix'] + key
             status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
             if status == 200 and keyed(target, key, SEALED) and (target.get('spec') or {}).get('volumeName'):
+                # A work claim a seal left Terminating (before #1066, or with
+                # its release refused): release its finished pods, best
+                # effort, without waiting; nothing needs the claim.
+                status, work = expect(api, 'GET', claim_path(CI, name), (200, 403, 404))
+                if status == 200 and (work.get('metadata') or {}).get('deletionTimestamp'):
+                    release(api, name, kind)
                 return name, 'sealed'
             # One writer per key: this run yields to an OLDER unfinished run of
             # the key (creation time, then name), so of overlapping runs the
@@ -341,13 +349,24 @@ spec:
             chart does not grant it yet answers 403): return how many pods
             still reference the claim (-1 when they cannot be listed)."""
             k = KINDS[kind]
-            selector = urllib.parse.urlencode({'labelSelector': PIPELINE_LABEL + '=' + k['pipeline'], 'limit': '500'})
-            status, document = expect(api, 'GET', pod_path() + '?' + selector, (200, 403))
-            if status == 403:
-                print('Could not list the ' + k['what'] + ' pods (HTTP 403): ' + name + ' goes once its run is collected')
-                return -1
+            pods, token = [], ''
+            # Small pages (a Tekton pod carries its step scripts, tens of KB):
+            # each response stays far below MAX_RESPONSE, at most POD_PAGES.
+            for _ in range(POD_PAGES):
+                query = {'labelSelector': PIPELINE_LABEL + '=' + k['pipeline'], 'limit': str(POD_PAGE)}
+                if token:
+                    query['continue'] = token
+                status, document = expect(api, 'GET', pod_path() + '?' + urllib.parse.urlencode(query), (200, 403, 410))
+                if status != 200:
+                    print('Could not list the ' + k['what'] + ' pods (HTTP ' + str(status) + '): ' + name +
+                          ' goes once its run is collected')
+                    return -1
+                pods.extend(document.get('items') or [])
+                token = (document.get('metadata') or {}).get('continue') or ''
+                if not token:
+                    break
             holding = 0
-            for pod in document.get('items') or []:
+            for pod in pods:
                 meta = pod.get('metadata') or {}
                 if not any(((v or {}).get('persistentVolumeClaim') or {}).get('claimName') == name
                            for v in (pod.get('spec') or {}).get('volumes') or []):

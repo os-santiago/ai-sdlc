@@ -1073,7 +1073,8 @@ hour later (70 to 79 minutes in two live runs,
 fill of the same key could not prepare a claim of that name.
 
 So seal, after the sealed claim bound and before deleting the work claim,
-lists the pipeline's pods (label `tekton.dev/pipeline`) and deletes each
+lists the pipeline's pods (label `tekton.dev/pipeline`, in pages of 20
+following `metadata.continue`, at most 2000 pods) and deletes each
 finished pod of its claim-mounting tasks that names the work claim, with the
 pod's UID as a precondition. Only pods: the TaskRuns keep their status and
 results (the verifier reads the run, never pod logs), and deleting a TaskRun
@@ -1086,9 +1087,10 @@ run is collected, as before.
 
 prepare, when it finds its key's work claim `Terminating` (a work claim left
 by a seal from before this change, or one whose release was refused),
-releases the finished pods that name it the same way, then polls every 2
-seconds for up to 300 seconds until the claim is gone and creates a fresh
-one. A claim still held after that (a pod that is not finished names it)
+releases the finished pods that name it the same way. When the sealed claim
+of the key exists it then ends as `sealed` at once (nothing needs the work
+claim). Otherwise it polls every 2 seconds for up to 300 seconds until the
+claim is gone and creates a fresh one. A claim still held after that (a pod that is not finished names it)
 fails prepare with `the work claim deps-...-<key> is still being deleted
 after 300 seconds: a pod still references it`, never by reusing a claim that
 is being deleted. A later run of the key prepares again.
@@ -1128,7 +1130,8 @@ It updates the `dependency-overlay-claim` Task and adds the sealers'
 `ai-sdlc-ci-cache-sealer-pods` admission policies. No verifier or data
 change. Between the catalog and the chart update, a seal that cannot delete
 the pods logs HTTP 403 and seals as before. A work claim already stuck
-`Terminating` is released by the next prepare of its key, or by hand:
+`Terminating` is released by the next run of its key (its prepare releases
+the finished pods, whether or not the key is sealed), or by hand:
 `kubectl -n ai-sdlc-ci delete pod -l tekton.dev/pipelineRun=<run>` for the
 finished run that names it.
 

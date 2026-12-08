@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.parse
 from unittest.mock import Mock, patch
 
 import yaml
@@ -1790,6 +1791,46 @@ class OverlayClaimScriptTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.m['seal'](api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
         self.assertIn(self.SEALED, api.objects)
+
+    def test_release_reads_the_pods_in_small_pages(self):
+        # Many pods of the pipeline (each with its step scripts): the listing
+        # follows metadata.continue in pages far below the response bound.
+        self.bound_work_claim()
+        for i in range(45):
+            pod = tekton_pod('r%02d-resolve-pod' % i, OVERLAY_PIPELINE, 'resolve', 'Succeeded', self.NAME if i == 44 else None)
+            self.api.objects[PODS + pod['metadata']['name']] = pod
+        real = self.api.call
+        pages = []
+
+        def paged(method, path, body=None, content_type='application/json'):
+            if method == 'GET' and path.startswith(PODS.rstrip('/') + '?'):
+                query = urllib.parse.parse_qs(path.split('?', 1)[1])
+                limit, start = int(query['limit'][0]), int(query.get('continue', ['0'])[0])
+                status, document = real(method, path, body, content_type)
+                items = sorted(document['items'], key=lambda o: o['metadata']['name'])
+                pages.append(limit)
+                rest = {'continue': str(start + limit)} if start + limit < len(items) else {}
+                return status, {'items': items[start:start + limit], 'metadata': rest}
+            return real(method, path, body, content_type)
+        self.api.call = paged
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m['seal'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', sleep=lambda _: None), self.NAME)
+        self.assertEqual(pages, [20, 20, 20])
+        self.assertNotIn(PODS + 'r44-resolve-pod', self.api.objects)
+        self.assertNotIn(self.WORK, self.api.objects)
+
+    def test_a_sealed_prepare_releases_a_terminating_work_claim_without_waiting(self):
+        self.terminating_work_claim()
+        self.api.objects[self.SEALED] = {'metadata': {'name': self.NAME, 'labels': {'ai-sdlc.io/dependency-state': 'sealed'},
+                                                      'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
+                                         'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}}
+        self.api.objects[PODS + 'r-resolve-pod'] = tekton_pod('r-resolve-pod', OVERLAY_PIPELINE, 'resolve', 'Succeeded', self.NAME)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m['prepare'](self.api, self.KEY, '2Gi', '', 'ReadWriteOnce', self.RUN,
+                                               sleep=lambda _: self.fail('no wait')), (self.NAME, 'sealed'))
+        self.assertNotIn(PODS + 'r-resolve-pod', self.api.objects)
+        self.assertNotIn(self.WORK, self.api.objects)
+        self.assertNotIn('POST', [c[0] for c in self.api.calls])
 
     def terminating_work_claim(self):
         self.bound_work_claim()
