@@ -57,6 +57,10 @@ type memoryJournal struct {
 	// pending and pendingErr answer DeliveryRefreshPending.
 	pending    bool
 	pendingErr error
+	// cleared are the runs an operator cleared (the quarantine clears of
+	// 0064); quarantineErr fails DeliveryQuarantines.
+	cleared       map[string]bool
+	quarantineErr error
 }
 
 func newJournal() *memoryJournal {
@@ -112,7 +116,7 @@ func (m *memoryJournal) ClaimDelivery(ctx context.Context, lease time.Duration) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.runs {
-		if r.State == store.DeliveryQueued {
+		if r.State == store.DeliveryQueued && !m.blocked(r.Repository, r.Module) {
 			r.State, r.Token = store.DeliveryClaimed, fmt.Sprintf("00000000-0000-4000-8000-%012d", len(m.order))
 			return *r, true, nil
 		}
@@ -213,6 +217,74 @@ func (m *memoryJournal) DeliveryRefreshPending(ctx context.Context, run *store.D
 		return false, m.pendingErr
 	}
 	return m.pending, nil
+}
+
+// blocked is the memory form of the journal's blocking quarantine: a
+// quarantined run of the module that no clear covers and no later run of
+// the module succeeded after (the runs are in finish order here).
+func (m *memoryJournal) blocked(repository, module string) bool {
+	return len(m.blocking(repository, module)) > 0
+}
+
+func (m *memoryJournal) blocking(repository, module string) []*store.DeliveryRun {
+	var out []*store.DeliveryRun
+	for i, r := range m.runs {
+		if r.Repository != repository || r.Module != module || r.State != store.DeliveryQuarantined {
+			continue
+		}
+		covered := false
+		for _, later := range m.runs[i:] {
+			if later.Repository == repository && later.Module == module && (m.cleared[later.ID] || (later.State == store.DeliverySucceeded && later != r)) {
+				covered = true
+			}
+		}
+		if !covered {
+			out = append([]*store.DeliveryRun{r}, out...)
+		}
+	}
+	return out
+}
+
+func (m *memoryJournal) DeliveryQuarantines(ctx context.Context, repository string) ([]store.DeliveryQuarantine, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.quarantineErr != nil {
+		return nil, m.quarantineErr
+	}
+	modules := map[string]bool{}
+	var names []string
+	for _, r := range m.runs {
+		if r.Repository == repository && !modules[r.Module] {
+			modules[r.Module] = true
+			names = append(names, r.Module)
+		}
+	}
+	slices.Sort(names)
+	var out []store.DeliveryQuarantine
+	for _, module := range names {
+		held := 0
+		for _, r := range m.runs {
+			if r.Repository == repository && r.Module == module && r.State == store.DeliveryQueued {
+				held++
+			}
+		}
+		// The newest blocking quarantine of the module only.
+		for _, r := range m.blocking(repository, module)[:min(1, len(m.blocking(repository, module)))] {
+			out = append(out, store.DeliveryQuarantine{RunID: r.ID, MergeID: r.MergeID, Module: r.Module, IssueNumber: r.IssueNumber, SourceSHA: r.SourceSHA,
+				Reason: r.Reason, Cause: r.Cause, Held: held})
+		}
+	}
+	return out, nil
+}
+
+// clear records an operator's clear of a quarantined run, idempotently.
+func (m *memoryJournal) clear(runID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cleared == nil {
+		m.cleared = map[string]bool{}
+	}
+	m.cleared[runID] = true
 }
 
 func (m *memoryJournal) run(module string) *store.DeliveryRun {

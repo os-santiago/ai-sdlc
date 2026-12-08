@@ -70,11 +70,23 @@ type journalOuterEvent struct {
 //     example superseded) or quarantined, with its reason;
 //   - a superseded run's lane also shows the newer run that carries its
 //     change (its run start and events), without a work item;
+//   - a queued run held by a quarantine of its module (0064) is build/hold
+//     blocked with diagnostic module-quarantined, at the later of its
+//     creation and the quarantine; like a stale wait, the event exists only
+//     while the run is held (the claim ends it);
+//   - an operator's clear of a quarantined run is step quarantine of the
+//     stage that quarantined, kind progressed with diagnostic
+//     quarantine-cleared, at the clear time: work may move again, so the
+//     quarantine's andon incident is resolved;
 //   - within a run and module, event times strictly increase, so the order
 //     never depends on event ids; every time is a database time of the
 //     journal (or 1 ms after the previous event), so no outer event is
 //     earlier than its merge.
-func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeliveryEffect) {
+func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeliveryEffect, clears []store.FlowDeliveryClear) {
+	d.cleared = map[string]time.Time{}
+	for _, c := range clears {
+		d.cleared[c.Run] = c.ClearedAt
+	}
 	byRun := map[string]map[string]store.FlowDeliveryEffect{}
 	for _, e := range effects {
 		if byRun[e.Run] == nil {
@@ -166,7 +178,7 @@ func (d *deriver) emitPlan(l link, plan journalOuterEvent, revision string, key 
 // increasing times.
 func (d *deriver) emitRun(l link, plan journalOuterEvent, r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect, key ...string) {
 	last := plan.at
-	for _, e := range runEvents(r, effects) {
+	for _, e := range outerEvents(r, effects, d.cleared) {
 		if !e.at.After(last) {
 			e.at = last.Add(time.Millisecond)
 		}
@@ -174,6 +186,41 @@ func (d *deriver) emitRun(l link, plan journalOuterEvent, r store.FlowDelivery, 
 		pairs := append([]string{"module", r.Module, "revision", short(r.Revision)}, e.attributes...)
 		d.emit(l, e.stage, e.step, e.kind, e.diagnostic, e.at, e.duration, 0, attrs(pairs...), append(append([]string{}, key...), e.step, e.kind)...)
 	}
+}
+
+// Held and cleared delivery runs (0064).
+const (
+	outerStepHold               = "hold"
+	outerStepQuarantine         = "quarantine"
+	DiagnosticModuleQuarantined = "module-quarantined"
+	DiagnosticQuarantineCleared = "quarantine-cleared"
+)
+
+// outerEvents lists one module's outer events in order: runEvents, then the
+// hold of a queued run a quarantine holds, or the clear of a quarantined run.
+func outerEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect, cleared map[string]time.Time) []journalOuterEvent {
+	out := runEvents(r, effects)
+	switch {
+	case r.State == store.DeliveryQueued && r.HeldSince != nil:
+		at := r.CreatedAt
+		if r.HeldSince.After(at) {
+			at = *r.HeldSince
+		}
+		out = append(out, journalOuterEvent{stage: stageBuild, step: outerStepHold, kind: flowevent.KindBlocked, diagnostic: DiagnosticModuleQuarantined, at: at})
+	case r.State == store.DeliveryQuarantined && r.FinishedAt != nil:
+		at, ok := cleared[r.ID]
+		if !ok {
+			break
+		}
+		// The stage of the quarantine event: the last event's (the deploy
+		// verdict after a rollback, or the stage verdict).
+		stage := stageBuild
+		if len(out) > 0 {
+			stage = out[len(out)-1].stage
+		}
+		out = append(out, journalOuterEvent{stage: stage, step: outerStepQuarantine, kind: flowevent.KindProgressed, diagnostic: DiagnosticQuarantineCleared, at: at})
+	}
+	return out
 }
 
 // runEvents lists one module's outer events in order.

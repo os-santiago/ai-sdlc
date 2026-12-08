@@ -415,6 +415,8 @@ body[data-view="factory"] > .timeline, body[data-view="factory"] > .legend { dis
 .fx-incidents .time { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .fx-inc-diag, .fx-inc-note { grid-column: 3; color: var(--diag-text); font-size: 12px; }
 .fx-inc-note { color: var(--text-muted); }
+.fx-inc-blocking { color: var(--diag-text); font-weight: 600; }
+.fx-blocked { margin: 0 0 8px; padding: 6px 10px; border-left: 3px solid var(--diag-text); color: var(--diag-text); font-weight: 600; }
 .fx-incidents li.resolved .fx-inc-what { color: var(--text-secondary); }
 .fx-flows { max-height: 360px; overflow-y: auto; }
 .fx-flow { border-bottom: 1px solid var(--grid); }

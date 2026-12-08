@@ -459,6 +459,21 @@ tooltips and the *Definitions* panel).
   total and open counts cover every incident. Resolution says the flow recovered, not that, for
   example, an uncertain cleanup was cleaned up. Cleanup retries and other
   degradations the stage absorbed are not incidents.
+- **Held delivery modules.** A delivery quarantine holds its module: the
+  delivery controller claims no new run of it until an operator clears the
+  quarantine ([quarantine hold](delivery-controller.md#quarantine-hold)).
+  An outer-loop incident carries `module`; a quarantine that still holds its
+  module is `blocking: true`, and `incidents.blocked` lists each held module
+  (repository, module, `since`, the blocking `incident` and its lane and
+  issue; absent when none is held). A quarantine stops holding its module
+  once a later event of that module, on any lane, shows the clear
+  (`quarantine` progressed `quarantine-cleared`) or a passed production
+  verification, as the journal decides (a later run that only started or
+  failed does not end it). A queued run the
+  quarantine holds is itself an incident on its own lane (`blocked`,
+  `module-quarantined`) while it is held; its claim ends it. The page shows
+  the held modules above the incident list and marks the blocking
+  quarantine.
 
 ### Limits of the factory view
 
@@ -565,7 +580,8 @@ console implements it in `internal/flowconsole/factory.go` (the constants
 | **Retry**: kind `retried` at a stage, or step `pipeline` kind `started` at `build` with an `attempt` above all the module's earlier events | Restarts that stage and the stages after it. It clears a stop or block only when it is at or before the stopped stage. No other `started` or `waiting` event clears a stop or a block: a smoke wait, a build cleanup or a rollout during a rollback changes nothing. |
 | step `rollback` (stage `deploy`) | A rollback of the module's deploy. While it runs (`started`, `progressed`, `waiting`), deployed is `blocked` with diagnostic `rollback`. Once ended, it stops at deployed, with cause `rolled-back` for kind `completed` or `stopped-safely` or diagnostic `rolled-back`, or with the event's own diagnostic (`rollback-uncertain`, `recovery-failed`, ...) for kind `failed` or `quarantined` or diagnostic `rollback-uncertain`. Deployed and production-verified are then not reached, even after full production. |
 | kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. A real failure or stop of another module in the same run wins: the bar shows that stop, not *superseded*. |
-| kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. |
+| kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. A run held by a quarantine of its module is step `hold`, kind `blocked`, diagnostic `module-quarantined` at `build`; the console derives it only while the run is held, and the run's later `pipeline` `started` ends that block (only that one), so a consumer that kept the event still sees the module move. |
+| step `quarantine`, kind `progressed`, diagnostic `quarantine-cleared` | An operator cleared the quarantined run. Progress only: the module stays stopped at its stage on the bar, while the quarantine's andon incident is resolved and no longer holds the module. |
 
 **Superseded runs.** When revision B replaces revision A's run, the
 controller emits B's run on A's lane too, without a work item, since B
@@ -690,7 +706,8 @@ the first attempt.
 Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
 `production-verify` are owned by component `delivery-controller`, and the
 attributes are `module`, `revision`, `image`, `rollout` and `rollback`. The
-console derives these events from the delivery journal (migration 0052). Their
+console derives these events from the delivery journal (migrations 0052 and
+0064). Their
 steps, kinds and diagnostics are pinned in
 [delivery-controller.md](delivery-controller.md#flow-events).
 
@@ -1204,6 +1221,17 @@ ready.
   request (a claim token). It adds no table, column, grant or row and is
   admitted by the same reviewed list as 0050
   (`store.VerificationStopMigrations`).
+- **Migration `0064_delivery_quarantine_clears.sql`** adds the empty
+  `delivery_quarantine_clears` table (an operator's clear of a quarantined
+  delivery run, issue #1069) and the console's `SELECT` policy on it. Role
+  provisioning grants the console only `run_id` and `cleared_at` (never the
+  actor or the note). A console whose roles predate the grant reads a
+  `journal-partial` journal without clears and without held runs (no `hold`
+  event, no `quarantine-cleared` event); the factory andon then still shows
+  each quarantine, but cannot see a clear. `/api/factory` stays
+  `ai-sdlc.flow-factory/v1` and only gains optional fields
+  (`incidents.blocked`, `incidents.items[].module` and `.blocking`), so the
+  eval-report fixtures are unchanged.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

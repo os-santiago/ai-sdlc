@@ -7,7 +7,9 @@
 // Deployment conditionally, verifies the rollout by pod image digest, runs
 // HTTP smoke checks (and, with delivery.soakSeconds, keeps them and the
 // pods' restart and readiness state for a soak window), and rolls back at
-// most once when the rollout, the smoke checks or the soak fail. No model is involved and no issue content is read.
+// most once when the rollout, the smoke checks or the soak fail. A module
+// with a quarantined run is held (no claim) until an operator clears the
+// quarantine. No model is involved and no issue content is read.
 //
 // Every effect is journaled (store, migration 0052) as an intent under the
 // run's live claim before it is sent, and completed once with its outcome.
@@ -36,6 +38,9 @@ type Journal interface {
 	// have left a dependency refresh undone (superseded or failed before its
 	// image was built).
 	DeliveryRefreshPending(ctx context.Context, run *store.DeliveryRun) (bool, error)
+	// DeliveryQuarantines lists the quarantined runs that still block their
+	// module (ClaimDelivery claims no run of such a module).
+	DeliveryQuarantines(ctx context.Context, repository string) ([]store.DeliveryQuarantine, error)
 }
 
 // Pipelines creates and reads PipelineRuns in the CI namespace; the
