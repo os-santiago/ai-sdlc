@@ -178,6 +178,13 @@ func main() {
 	if err != nil {
 		log.Fatal("invalid dependency overlay configuration")
 	}
+	// Automated refresh and seal of the base dependency cache
+	// (docs/operations/dependency-cache.md#automated-refresh-and-seal); off
+	// unless the chart enables it.
+	caches, err := verificationflow.ParseCacheFill(os.Getenv)
+	if err != nil {
+		log.Fatal("invalid dependency cache automation configuration")
+	}
 	stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 		config, _, err := execution.LoadRuntime(os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"))
 		if err != nil {
@@ -191,7 +198,7 @@ func main() {
 		// Recheck the complete installation config, including pinned images, before every effect.
 		sealed, _ := json.Marshal(config)
 		r := verificationflow.Runtime{DB: c.DB, Load: newLoader(workspacebundle.Digest(sealed)), Client: client, Image: config.Placement.WorkerImage, MailboxImage: config.Placement.MailboxImage, RuntimeClass: config.Placement.SandboxRuntimeClass(), Source: source,
-			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair, DependencyOverlay: overlays}
+			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair, DependencyOverlay: overlays, DependencyCacheAuto: caches}
 		var reviewPoll queuePoll
 		if reviewEnabled {
 			review := reviewflow.Runtime{DB: c.DB, Policy: r.Load, Load: loadReview, Client: client, Source: source}

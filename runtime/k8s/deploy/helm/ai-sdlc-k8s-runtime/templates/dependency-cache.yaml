@@ -1,0 +1,166 @@
+{{- if .Values.dependencyCacheAuto.enabled }}
+{{- /* Automated refresh and seal of the verifier's base dependency cache
+(issue #1057, docs/operations/dependency-cache.md#automated-refresh-and-seal).
+When a verification finds no sealed deps-<key> for its base key, the verifier
+may create one catalog ai-sdlc-maven-dependency-cache run per key; its
+prepare and seal tasks act as ai-sdlc-ci-cache-sealer, the only identity that
+writes base caches automatically, and its fills run as the token-free runner
+through the repository manager. RBAC grants each its verbs; the admission
+policies in files/dependency-cache-policies.yaml bound what those verbs may
+create, change or delete. The verifier's Role in ai-sdlc-ci and the sealer
+tasks' API egress policy are in templates/dependency-ci-access.yaml. */}}
+{{- if ne .Values.runtime.mode "verification" }}
+{{- fail "dependencyCacheAuto.enabled requires verification mode" }}
+{{- end }}
+{{- if not (include "ai-sdlc-k8s-runtime.dependencyCache" .) }}
+{{- fail "dependencyCacheAuto.enabled requires a project manifest with verification.dependencies" }}
+{{- end }}
+{{- $manifest := fromJson .Values.project.manifestJSON }}
+{{- $tektonModules := dict }}
+{{- if kindIs "map" $manifest.tekton }}{{- if kindIs "map" $manifest.tekton.modules }}{{- $tektonModules = $manifest.tekton.modules }}{{- end }}{{- end }}
+{{- $names := keys $tektonModules | sortAlpha }}
+{{- if or (lt (len $names) 1) (gt (len $names) 8) }}
+{{- fail "dependencyCacheAuto.enabled requires 1 to 8 tekton.modules in the project manifest (the modules the cache pipeline fills)" }}
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- fail "dependencyCacheAuto.enabled requires networkPolicy.enabled" }}
+{{- end }}
+{{- /* The catalog admission rule admits the verifier's runs from
+ai-sdlc-runtime only. */}}
+{{- if ne (include "ai-sdlc-k8s-runtime.namespace" .) "ai-sdlc-runtime" }}
+{{- fail "dependencyCacheAuto.enabled requires the runtime namespace ai-sdlc-runtime (the CI admission rule admits the verifier there)" }}
+{{- end }}
+{{- if lt (len .Values.candidate.apiServerCIDRs) 1 }}
+{{- fail "dependencyCacheAuto.enabled requires candidate.apiServerCIDRs for the sealer's Kubernetes API egress" }}
+{{- end }}
+{{- $auto := .Values.dependencyCacheAuto }}
+{{- /* The slot parameters podtransport.DependencyCacheRun sets: modules in
+name order, slot n = the n-th module. */}}
+{{- $strings := list }}
+{{- $args := list }}
+{{- range $index, $name := $names }}
+{{- $entry := get $tektonModules $name }}
+{{- $slot := add1 $index }}
+{{- $strings = append $strings (printf "'module-%d': '%s'" $slot $name) }}
+{{- $strings = append $strings (printf "'services-%d': '%s'" $slot (join "," ($entry.services | default list))) }}
+{{- $strings = append $strings (printf "'browser-%d': '%s'" $slot (ternary "true" "false" (eq (toString $entry.browser) "true"))) }}
+{{- $args = append $args (printf "'maven-args-%d': %s" $slot (toJson ($entry.mavenArgs | default list))) }}
+{{- end }}
+{{- $policies := .Files.Get "files/dependency-cache-policies.yaml" | replace "__CLAIM_SIZE__" (squote $auto.storageSize) | replace "__STORAGE_CLASS__" (squote $auto.storageClass) | replace "__ACCESS_MODE__" (squote $auto.accessMode) | replace "__REPOSITORY__" (squote (toString $manifest.repository)) | replace "__SLOT_STRINGS__" (printf "{%s}" (join ", " $strings)) | replace "__SLOT_ARGS__" (printf "{%s}" (join ", " $args)) | fromYaml }}
+{{- $sealer := "ai-sdlc-ci-cache-sealer" }}
+# Used only by the cache pipeline's prepare and seal tasks (the catalog
+# admission policy admits it there alone, with a token). No other pod in
+# ai-sdlc-ci may use it, and it has no token by default.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sealer }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# The hand-over moves a volume's claim reference: a cluster-scoped write,
+# which ai-sdlc-ci-cache-sealer-volumes limits to dynamically provisioned
+# volumes moving from ai-sdlc-ci/deps-<key> to the same name in
+# ai-sdlc-verifiers.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $sealer }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $sealer }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sealer }}, namespace: ai-sdlc-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $sealer }}}
+---
+# CI: the work claims (create, read, delete; never update) and the
+# collection of finished cache runs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sealer }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, create, delete]
+  - apiGroups: [tekton.dev]
+    resources: [pipelineruns]
+    verbs: [list, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sealer }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sealer }}, namespace: ai-sdlc-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sealer }}}
+---
+# Verifier namespace: the sealed caches (create, read, collect superseded
+# ones; never update). Pods, ConfigMaps and network policies stay out of
+# reach.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sealer }}
+  namespace: ai-sdlc-verifiers
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sealer }}
+  namespace: ai-sdlc-verifiers
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sealer }}, namespace: ai-sdlc-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sealer }}}
+{{- range $name, $policy := $policies }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" $ | nindent 4 }}
+spec:
+  {{- toYaml $policy.spec | nindent 2 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  {{- with $policy.binding }}
+  matchResources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}

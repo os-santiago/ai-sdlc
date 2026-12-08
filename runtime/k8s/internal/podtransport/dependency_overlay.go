@@ -148,6 +148,12 @@ func (client *Client) DependencyOverlayRunState(ctx context.Context, name string
 	if client == nil || client.http == nil || client.config == nil || !overlayRunName.MatchString(name) {
 		return OverlayRunFailed
 	}
+	return client.pipelineRunState(ctx, name)
+}
+
+// pipelineRunState reads the Succeeded condition of a CI PipelineRun the
+// caller named and validated.
+func (client *Client) pipelineRunState(ctx context.Context, name string) DependencyOverlayRunState {
 	status, raw, err := client.ciRequest(ctx, http.MethodGet, name, nil)
 	switch {
 	case err != nil:

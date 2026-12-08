@@ -324,7 +324,10 @@ claim must:
   pending).
 
 Otherwise the verification stops with `dependencies-unavailable`, and with
-`dependencies-key` when the key cannot be computed. Every run attaches the
+`dependencies-key` when the key cannot be computed. With
+`--dependency-cache-auto`, a missing cache is first filled and sealed
+automatically within a bounded wait
+([automated refresh and seal](#automated-refresh-and-seal)). Every run attaches the
 claim read-only and mounts it read-only in the `tests` container only. The
 chart grants the verifier `persistentvolumeclaims: get` in
 `ai-sdlc-verifiers` only when the manifest declares the section.
@@ -422,7 +425,9 @@ example) leaves two caches behind: the shared Tekton CI cache that
 `maven-image` and `build_test` read offline, and the verifier's sealed
 `deps-<key>` cache, whose key changes with the key files, so verification
 stops with `dependencies-unavailable`. Both are refreshed through the
-repository manager only.
+repository manager only; the verifier cache automatically with
+`--dependency-cache-auto` ([automated refresh and
+seal](#automated-refresh-and-seal)).
 
 ### The Tekton CI cache: automated
 
@@ -480,44 +485,222 @@ cancelled and deleted with its pods; the command reports a refused
 cancellation, and a deletion it cannot confirm, by name instead of claiming
 success. A failed fill seals nothing.
 
-### Why the seal is not automated
+### Automated refresh and seal
+
+Issue [#1057](https://github.com/os-santiago/ai-sdlc/issues/1057). Without
+it, every merge that changes key files blocks verification of all later
+issues (`dependencies-unavailable`) until an operator runs `refresh`. With it,
+the verifier fills and seals the missing cache itself and waits for it:
+
+```bash
+./install.sh local ... --profile verification --project-manifest manifest.json \
+  --tekton-ci --repository-manager nexus --repository-manager-accept-terms \
+  --dependency-cache-auto [--dependency-cache-auto-size 8Gi] [--dependency-cache-auto-wait 1200]
+```
+
+It requires the verification profile, a manifest with
+`verification.dependencies` and 1 to 8 `tekton.modules` (the modules the
+fill covers), the Tekton CI catalog and a repository manager whose egress is
+pinned: the in-cluster manager, or `--repository-manager-url` together with
+`--repository-manager-egress-cidr` (the same rule as the delivery
+controller's [dependency refresh](delivery-controller.md#dependency-refresh)).
+An external manager's reader credential is accepted: the installed
+`maven-dependencies` Task reads it from its Secret. `--dependency-cache-auto-size`
+takes 1Gi to 999Gi, `--dependency-cache-auto-wait` 60 to 3600 seconds. Off,
+the chart renders exactly as before. It can be combined with
+`--dependency-overlay`.
+
+**Turning it off.** Omitting `--dependency-cache-auto` on a later install
+removes what the chart added (the cache sealer account, its RBAC, its
+admission policies and the verifier's settings, and the verifier's Role in
+`ai-sdlc-ci` and the API egress policy unless `--dependency-overlay` keeps
+them). Sealed caches stay and keep serving verifications; `filling` work
+claims and finished cache runs stay until you remove them.
+
+#### Flow
+
+```text
+verifier (ai-sdlc-runtime)               ai-sdlc-ci                                       ai-sdlc-verifiers
+  no sealed deps-<key>  --create PipelineRun--> prepare (cache sealer)  creates deps-<key> (filling)
+  for the base key                              checkout (runner)       the pinned base revision
+  waits (bounded) for the claim                 fill-<n> (runner)       maven-dependencies, no-tests, flat --> repository manager
+                                                seal (cache sealer)     moves the volume -------------> deps-<key> (sealed)
+  mounts it read-only in every run <------------------------------------------------------------ the sealed claim
+```
+
+1. **Trigger.** `dependencyCache` finds no sealed, bound `deps-<key>` for
+   the base tree's key (the check above). Instead of stopping at once, the
+   verifier, under current authority (the verification fence), creates one
+   PipelineRun `deps-cache-<first 32 digits of the key>-<6 random hexadecimal
+   digits>` of the catalog pipeline `ai-sdlc-maven-dependency-cache`. The run
+   is not a verification effect: it writes nothing the verification owns, and
+   its cache serves every later verification of the key.
+2. **Inputs.** The key, the repository, the revision and the modules. The
+   revision is the verification's pinned source revision: the base-branch
+   head the signed verification command names (observed at readiness), the
+   same commit the base tree and the key come from. The candidate is a delta
+   the verifier applies on top of it, never a commit the fill could check
+   out, so candidate code never runs with network access. The modules are the
+   manifest's `tekton.modules` in name order, each with its reviewed services,
+   Maven arguments and browser flag, at most 8 (the pipeline's module slots);
+   with more, nothing is requested and the stop stays.
+3. **prepare** (the shared `dependency-overlay-claim` Task with kind
+   `cache`, as `ai-sdlc-ci-cache-sealer`) creates the work claim `deps-<key>`
+   in `ai-sdlc-ci`, labelled `filling` and annotated with the key, with the
+   installation's size, access mode and class, or reuses a `filling` work
+   claim of the key (a failed earlier attempt, or an operator's `prepare`)
+   with the same settings. When the sealed cache exists already it ends as
+   `sealed`. While an older unfinished cache run of the key exists it ends as
+   `busy` (one writer per key, oldest wins, as for overlays). In both cases
+   every later task is skipped and the run succeeds; the verifier keeps
+   waiting for the claim.
+4. **checkout and fills** (as the token-free runner): `source-checkout`
+   fetches the revision into a fresh claim, then, one module at a time,
+   `maven-dependencies` fills the work claim with `resolution=no-tests`,
+   `cache-layout=flat` (the claim root is the Maven repository, which
+   `-Dmaven.repo.local.tail=<cachePath>` reads), no mirror URL (the installed
+   Task resolves through the repository manager only) and
+   `require-success=true`, so a Maven failure fails the task and seal never
+   runs. A browser module gets a second fill in the pinned browser image, as
+   `refresh` does. Unused module slots, and the browser fill of a module
+   without browser tests, are skipped.
+5. **seal** (as the cache sealer) checks the work claim (bound, its key,
+   `filling`) and its volume (bound to that claim's UID, dynamically
+   provisioned, no `ReadWriteOncePod`), moves the volume's claim reference to
+   `ai-sdlc-verifiers/deps-<key>` with a JSON patch whose first operation
+   tests the work claim's UID, creates that claim already labelled `sealed`
+   (class from the volume, the installation's mode and size), waits for it
+   to bind and deletes the work claim. It resumes after any interruption and
+   is idempotent, as for overlays. Unlike `seal`, it does not change the
+   volume's reclaim policy (admission admits only the claim reference move),
+   so the sealed volume keeps its class's policy (`Delete` for local-path),
+   and it cannot check node placement (it has no node read access); the fill
+   runs under Tekton's default pod template on the CI worker, as the
+   overlays do.
+6. **Wait.** The verifier polls every 5 seconds, renewing its verification
+   claim, until the claim is sealed (the verification continues with it),
+   the run failed or no longer exists, or the wait ends. A run that yielded
+   as `busy` does not end the wait. The wait is
+   `--dependency-cache-auto-wait` (default 1200 seconds), and never so long
+   that the runs' own deadline plus two minutes would outlive the command.
+   On a failure or timeout the verification stops with
+   `dependencies-unavailable`, as before. A run that outlasts the wait (its
+   own bound is 3600 seconds) keeps going and seals for the next
+   verification; that one finds the cache sealed, or yields to the run in
+   progress and waits for it.
+
+The verifier waits for the base cache before it resolves a candidate
+overlay; both waits share the command's remaining time.
+
+#### Trust and least privilege
 
 `seal` rebinds a PersistentVolume from the work claim in `ai-sdlc-ci` to
-`ai-sdlc-verifiers` (reclaim policy, annotations, `claimRef`). PersistentVolumes
-are cluster-scoped and RBAC cannot narrow `persistentvolumes: patch` by name
-(volume names are generated). An automated seal therefore needs:
+`ai-sdlc-verifiers`. PersistentVolumes are cluster-scoped and RBAC cannot
+narrow `persistentvolumes: patch` by name (volume names are generated), so
+the automation follows the overlay sealer's pattern: a dedicated identity
+whose writes admission bounds.
 
-- a dedicated, installer-created ServiceAccount (never the delivery or
-  execution controller, and never a CI runner pod, which runs base code with
-  network access) with a ClusterRole for `persistentvolumes: get, list,
-  patch`, and Roles for `persistentvolumeclaims: get, create, delete` in
-  `ai-sdlc-ci` and `get, create` in `ai-sdlc-verifiers`, plus `pods: list`
-  in `ai-sdlc-ci`;
-- ValidatingAdmissionPolicies matched to that account that admit only:
-  - a PersistentVolume UPDATE whose old `claimRef` is a `deps-<64 hex>`
-    claim in `ai-sdlc-ci` (or already the same name in
-    `ai-sdlc-verifiers`), that changes nothing but the reclaim policy, the
-    two seal annotations and `claimRef` to
-    `ai-sdlc-verifiers/deps-<same key>`, and never the other way;
-  - claim creation and deletion only for `deps-<64 hex>` names, the
-    verifier claim only labelled `sealed` with the key annotation;
-- the key of the new base revision, which needs the base tree (a forge
-  read) and the manifest.
+- **Only the cache sealer writes base caches automatically.**
+  `ai-sdlc-ci-cache-sealer` (ServiceAccount in `ai-sdlc-ci`, no token by
+  default) is a separate identity from the overlay sealer, so each sealer's
+  policies stay scoped to its own claim names. Only the cache pipeline's
+  prepare and seal tasks may run as it, with a token (catalog admission).
+  Those tasks mount no workspace and run no Maven or repository code. The
+  fills run as the token-free runner, never with the sealer's token.
+- **RBAC (chart, `templates/dependency-cache.yaml` and
+  `templates/dependency-ci-access.yaml`):**
 
-That is a new privileged component with cluster-scoped write authority over
-storage, and its policies could not be checked on a live API server in this
-change. Getting one rule wrong (for example admitting a `claimRef` change on
-an unrelated volume) would let that identity attach any released volume to a
-verifier claim. This change therefore automates the CI cache (no new
-privilege beyond PipelineRun creation the controller already had) and gives
-the verifier cache one resumable command, run with an administrator's
-kubeconfig, which is what `seal` needed already. The candidate overlay
-stage (step 2, [candidate overlays](#candidate-overlays)) has since added
-such an identity for `deps-overlay-*` claims (`ai-sdlc-ci-overlay-sealer`
-and its admission policies); extending that pattern to base `deps-<key>`
-caches is the path for a later change. ReadWriteMany storage with a
-copy-based hand-over, or moving verification into Tekton test tasks, would
-remove the PV rebind altogether.
+  | Identity | Where | Verbs |
+  |---|---|---|
+  | `ai-sdlc-ci-cache-sealer` | cluster | `persistentvolumes`: `get`, `patch` |
+  | `ai-sdlc-ci-cache-sealer` | `ai-sdlc-ci` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete`; `pipelineruns`: `list`, `delete` |
+  | `ai-sdlc-ci-cache-sealer` | `ai-sdlc-verifiers` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete` |
+  | `ai-sdlc-verification-controller` | `ai-sdlc-ci` | `pipelineruns`: `create`, `get` (shared with overlays) |
+
+  No identity gains `update`, pods, ConfigMaps, Secrets or network policies.
+  The verifier's Role in `ai-sdlc-verifiers` is unchanged (it reads claims).
+- **Admission (`files/dependency-cache-policies.yaml`,
+  `files/dependency-verifier-policies.yaml`):**
+  - `ai-sdlc-verifier-pipelineruns`: the verifier creates only the runs of
+    the dependency pipelines the installation enables (overlay, cache or
+    both). Each pipeline's own policy now matches only its runs.
+  - `ai-sdlc-verifier-dependency-cache-runs`: the verifier's cache runs are
+    named from their key and take exactly the key, a revision, the
+    manifest's repository, the installation's size, class and access mode,
+    and exactly the manifest's modules in name order with their reviewed
+    services, Maven arguments and browser flag (the chart renders them from
+    the manifest); a fresh source claim and its own key's work claim; the
+    cache sealer on prepare and seal only, with nothing else overridden.
+  - `ai-sdlc-ci-cache-sealer-claims`: the sealer creates only `deps-<64 hex>`
+    claims annotated with their key, without a data source or selector, with
+    the installation's size and access mode and a non-empty class; in
+    `ai-sdlc-ci` labelled `filling` and dynamically provisioned, in
+    `ai-sdlc-verifiers` labelled `sealed` and naming a dynamically provisioned
+    volume (`pvc-<UID>`). It never updates a claim and deletes only
+    `deps-<64 hex>` claims: never an overlay, the Tekton CI cache or a source
+    claim.
+  - `ai-sdlc-ci-cache-sealer-volumes`: a volume update applies only to a
+    dynamically provisioned volume (`pvc-<UID>` with the
+    `pv.kubernetes.io/provisioned-by` annotation) and only moves the claim
+    reference from `ai-sdlc-ci/deps-<key>` to the same name in
+    `ai-sdlc-verifiers`, without a UID; every other spec field and the
+    metadata stay unchanged.
+  - `ai-sdlc-ci-cache-sealer-runs`: it deletes only finished cache runs.
+  - The catalog's `ai-sdlc-ci-pipelineruns` checks, for everyone: only
+    cluster administrators and the verifier may run the cache pipeline; a
+    full commit SHA, the key and, as the only writable cache, that key's work
+    claim `deps-<key>`; the cache sealer only on its prepare and seal tasks,
+    and the overlay sealer never there; no run-chosen step image.
+  These rules are evaluated with CEL, including mutations of every pinned
+  field, in `internal/podtransport/dependency_cache_cel_test.go`; they have
+  not yet been exercised on a live API server.
+- **What the fill runs.** The no-tests resolution builds the base revision's
+  compile and package phases, which can run repository code (build plugins
+  and extensions, Quarkus augmentation), with egress to the repository
+  manager only. That is reviewed code that entered the base branch, the same
+  trust the delivery controller's refresh gives a merged revision. Admission
+  cannot check that the revision is the base head (it cannot read GitHub);
+  the verifier, which computed the key from that revision's tree, names it.
+- **Network.** The fills reach only the repository manager (the installed
+  Task's `repository-manager` egress label), the checkout reaches GitHub
+  (`fetch`), and prepare and seal reach only the API server
+  (`ai-sdlc-ci-kube-api`). The verifier namespace keeps its deny-all policy.
+
+#### Collection
+
+After each seal, the cache sealer deletes, at most 32 objects per run, each
+with its listed UID as a precondition:
+
+- sealed caches in `ai-sdlc-verifiers` beyond the 4 newest (the one just
+  sealed always counts and is kept) or older than 7 days, other than the one
+  just sealed. Every other key is superseded: the key changes with the key
+  files and the verification image. Caches sealed by `seal` count too;
+- `filling` work claims in `ai-sdlc-ci` older than 7 days;
+- finished cache runs completed more than an hour ago.
+
+A cache in use by a running verification pod stays until the pod ends
+(claim protection). A collected key that a verification still needs (an
+older base) is filled again on demand.
+
+#### Deployment impact
+
+In place: re-run the same `./install.sh local` command with
+`--dependency-cache-auto` added. The installer applies the Tekton catalog
+(the new pipeline, the `require-success` parameter of `maven-dependencies`
+and `maven-build-test`, the `kind` parameter of `dependency-overlay-claim`
+and the admission rules) before the chart, and the chart adds the cache
+sealer account, its RBAC, the admission policies and the verifier's
+settings, which restarts the verifier pod (its environment changes). No
+cluster recreation and no data migration. Existing sealed caches are used as
+they are. The catalog changes are compatible with running pipelines: the new
+parameters default to the previous behaviour.
+
+#### Not yet automated
+
+- Pre-warming after a merge: the delivery controller refreshes the Tekton
+  CI cache after a dependency merge, but the base cache is filled when the
+  first verification of the new key needs it (that verification waits).
+- A manifest with more than 8 `tekton.modules` keeps the operator `refresh`.
 
 ## Dependency version updates
 
@@ -727,8 +910,9 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
   reads claims).
 - **Admission (`files/dependency-overlay-policies.yaml`).** RBAC cannot bound
   names or contents, so ValidatingAdmissionPolicies do:
-  - `ai-sdlc-verifier-dependency-overlay-runs`: the verifier creates only
-    overlay runs, named from their key, with exactly the key, the
+  - `ai-sdlc-verifier-dependency-overlay-runs`: the verifier's overlay runs
+    (`ai-sdlc-verifier-pipelineruns` admits only the enabled dependency
+    pipelines' runs from it) are named from their key, with exactly the key, the
     coordinates and the installation's size, class and access mode, its own
     key's work claim and the `ai-sdlc-maven-settings` ConfigMap, and the
     sealer account on prepare and seal only, with nothing else overridden.
@@ -946,11 +1130,11 @@ review and easy to get wrong. The flow is:
    dependency-upgrade stages (2 GiB, release-only policy, read-only
    consumers), and it does not replace the proxy.
 2. **The hand-over needs a cluster-scoped privilege** (patching a
-   PersistentVolume), so `seal` is an operator step today, wrapped by
-   `refresh`. Automating it needs a dedicated sealer identity with
-   `persistentvolumes: patch` restricted by admission policies, not a CI
-   runner account (see
-   [why the seal is not automated](#why-the-seal-is-not-automated)).
+   PersistentVolume). `seal` and `refresh` use an administrator's
+   kubeconfig; the automated form (`--dependency-cache-auto`) uses a
+   dedicated sealer identity with `persistentvolumes: patch` restricted by
+   admission policies, never a CI runner account (see
+   [automated refresh and seal](#automated-refresh-and-seal)).
    ReadWriteMany storage, or verification moving into Tekton test tasks,
    would remove the hand-over altogether.
 3. **DNS-free tasks.** Dependency tasks get the proxy's cluster IP, so they
@@ -966,11 +1150,12 @@ review and easy to get wrong. The flow is:
 - Switching `maven-dependencies`, `npm-lock-update` and `dependency-audit`
   from the `fetch` label to `ai-sdlc.io/ci-egress: dependency-proxy` when the
   proxy is installed (the catalog already ships the policy above).
-- An automated seal of the verifier base cache (the sealer identity designed
-  in [why the seal is not automated](#why-the-seal-is-not-automated)), a CI
-  cache refresh for merges made outside ai-sdlc, and pruning of old `deps-*`
-  claims. The CI cache refresh of ai-sdlc merges is automated (delivery
-  controller), and the verifier cache has the one-command `refresh`.
+- A CI cache refresh for merges made outside ai-sdlc, and pre-warming the
+  verifier base cache right after a merge. The CI cache refresh of ai-sdlc
+  merges is automated (delivery controller), and the verifier base cache is
+  filled, sealed and collected on demand with `--dependency-cache-auto`
+  ([automated refresh and seal](#automated-refresh-and-seal)), or with the
+  one-command `refresh`.
 - Verification of npm dependency-update candidates.
 - The generator's `build_test` tool and delivery (`maven-image`) read only
   the base cache: a dependency update's new releases reach them after the

@@ -113,7 +113,8 @@ func celVerdict(t *testing.T, p celPolicy, r celRequest) string {
 	if !matched {
 		return "skip"
 	}
-	env, err := cel.NewEnv(ext.Strings(ext.StringsVersion(2)), cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
+	// The API server compiles with homogeneous aggregate literals.
+	env, err := cel.NewEnv(cel.HomogeneousAggregateLiterals(), ext.Strings(ext.StringsVersion(2)), cel.Variable("object", cel.DynType), cel.Variable("oldObject", cel.DynType),
 		cel.Variable("request", cel.DynType), cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)))
 	if err != nil {
 		t.Fatal(err)
@@ -282,9 +283,13 @@ func TestOverlayRunAdmissionPinsTheVerifiersRun(t *testing.T) {
 		"seal resources": {func(r map[string]any) {
 			sealer(r, "seal")["computeResources"] = map[string]any{"limits": map[string]any{"memory": "8Gi"}}
 		}, false},
+		// The overlay policy applies to overlay runs only (#1057); the
+		// catalog refuses the verifier this pipeline, and
+		// ai-sdlc-verifier-pipelineruns any pipeline the installation does
+		// not enable (TestVerifierRunsOnlyTheEnabledPipelines).
 		"other pipeline": {func(r map[string]any) {
 			runSpec(r)["pipelineRef"] = map[string]any{"name": "ai-sdlc-maven-dependencies"}
-		}, false},
+		}, true},
 	} {
 		run := overlayRunObject(t)
 		c.change(run)

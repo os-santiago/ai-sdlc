@@ -40,6 +40,10 @@ type Runtime struct {
 	// dependency overlays (AI_SDLC_DEPENDENCY_OVERLAY); nil keeps the
 	// read-only overlay check.
 	DependencyOverlay *OverlayResolution
+	// DependencyCacheAuto enables the automated refresh and seal of the
+	// base dependency cache (AI_SDLC_DEPENDENCY_CACHE_AUTO); nil keeps the
+	// dependencies-unavailable stop for a missing cache.
+	DependencyCacheAuto *CacheFill
 }
 
 // SandboxUnavailable reports that a poll stopped only because the sandbox
@@ -141,7 +145,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay); err != nil {
+	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto); err != nil {
 		return "stopped", err
 	}
 	return "behavior-verified", nil

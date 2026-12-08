@@ -1118,7 +1118,7 @@ class ProjectManifestChartTests(unittest.TestCase):
         added = set(docs) - old
         sealer = 'ai-sdlc-ci-overlay-sealer'
         policies = {'ai-sdlc-verifier-dependency-overlay-runs', 'ai-sdlc-ci-overlay-sealer-claims',
-                    'ai-sdlc-ci-overlay-sealer-volumes', 'ai-sdlc-ci-overlay-sealer-runs'}
+                    'ai-sdlc-ci-overlay-sealer-volumes', 'ai-sdlc-ci-overlay-sealer-runs', 'ai-sdlc-verifier-pipelineruns'}
         self.assertEqual(added, {('ServiceAccount', 'ai-sdlc-ci', sealer), ('ClusterRole', None, sealer), ('ClusterRoleBinding', None, sealer),
                                  ('Role', 'ai-sdlc-ci', sealer), ('RoleBinding', 'ai-sdlc-ci', sealer),
                                  ('Role', 'ai-sdlc-verifiers', sealer), ('RoleBinding', 'ai-sdlc-verifiers', sealer),
@@ -1155,6 +1155,10 @@ class ProjectManifestChartTests(unittest.TestCase):
         self.assertNotIn('__', on.stdout, 'every placeholder is filled')
         runs = docs[('ValidatingAdmissionPolicy', None, 'ai-sdlc-verifier-dependency-overlay-runs')]['spec']
         self.assertIn("p.value == '2Gi'", json.dumps(runs))
+        # Without the cache automation the verifier may run the overlay
+        # pipeline only.
+        only = docs[('ValidatingAdmissionPolicy', None, 'ai-sdlc-verifier-pipelineruns')]['spec']['validations'][0]['expression']
+        self.assertIn("object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-overlay']", only)
         env = {e['name']: e.get('value') for e in docs[('Deployment', 'ai-sdlc-runtime', 'ai-sdlc-verifier')]['spec']['template']['spec']['containers'][0]['env']}
         self.assertEqual({k: v for k, v in env.items() if k.startswith('AI_SDLC_DEPENDENCY_OVERLAY')}, {
             'AI_SDLC_DEPENDENCY_OVERLAY': 'resolve', 'AI_SDLC_DEPENDENCY_OVERLAY_SIZE': '2Gi', 'AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS': '',
@@ -1181,6 +1185,117 @@ class ProjectManifestChartTests(unittest.TestCase):
             self.assertNotEqual(self.render_values(values).returncode, 0, label)
         with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
             json.dump(self.overlay_values({}), file)
+            file.flush()
+            self.assertNotEqual(ChartTests().render('-f', file.name, '--set', 'namespace.name=effective-runtime').returncode, 0, 'runtime namespace')
+
+    def cache_auto_values(self, auto=None, modules=None, overlay=None, **extra):
+        manifest = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
+                    'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'], 'overlayPath': '/deps-overlay'}},
+                    'tekton': {'modules': modules if modules is not None else {
+                        'rest-villains': {'services': ['postgres'], 'mavenArgs': ['-Dtest=!*IT'], 'browser': True},
+                        'rest-heroes': {'services': ['none']}}}}
+        values = {'runtime': {'mode': 'verification'}, 'verifier': {'digest': 'sha256:' + 'a' * 64},
+                  'candidate': {'apiServerCIDRs': ['172.18.0.2/32']},
+                  'project': {'manifestJSON': json.dumps(manifest, separators=(',', ':'))}}
+        if auto is not None:
+            values['dependencyCacheAuto'] = dict({'enabled': True, 'storageSize': '8Gi', 'storageClass': '',
+                                                  'accessMode': 'ReadWriteOnce', 'waitSeconds': 1200}, **auto)
+        if overlay is not None:
+            values['dependencyOverlay'] = dict({'enabled': True, 'storageSize': '2Gi', 'storageClass': '',
+                                                'accessMode': 'ReadWriteOnce', 'waitSeconds': 600}, **overlay)
+        values.update(extra)
+        return values
+
+    def test_dependency_cache_auto_is_off_by_default_and_grants_only_bounded_writes(self):
+        """#1057: enabled, the verifier may only create and read cache runs
+        pinned to the manifest's modules, and the cache sealer may only write
+        deps-<key> claims and move their volumes; off, the render is
+        unchanged."""
+        before = self.render_values(self.cache_auto_values())
+        self.assertEqual(before.returncode, 0, before.stderr)
+        off = self.render_values(self.cache_auto_values({'enabled': False}))
+        self.assertEqual(off.stdout, before.stdout, 'off renders byte-identically')
+        on = self.render_values(self.cache_auto_values({}))
+        self.assertEqual(on.returncode, 0, on.stderr)
+        old = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in yaml.safe_load_all(before.stdout) if d}
+        docs = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']): d for d in yaml.safe_load_all(on.stdout) if d}
+        added = set(docs) - old
+        sealer = 'ai-sdlc-ci-cache-sealer'
+        policies = {'ai-sdlc-verifier-dependency-cache-runs', 'ai-sdlc-ci-cache-sealer-claims',
+                    'ai-sdlc-ci-cache-sealer-volumes', 'ai-sdlc-ci-cache-sealer-runs', 'ai-sdlc-verifier-pipelineruns'}
+        self.assertEqual(added, {('ServiceAccount', 'ai-sdlc-ci', sealer), ('ClusterRole', None, sealer), ('ClusterRoleBinding', None, sealer),
+                                 ('Role', 'ai-sdlc-ci', sealer), ('RoleBinding', 'ai-sdlc-ci', sealer),
+                                 ('Role', 'ai-sdlc-verifiers', sealer), ('RoleBinding', 'ai-sdlc-verifiers', sealer),
+                                 ('Role', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'),
+                                 ('RoleBinding', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'),
+                                 ('NetworkPolicy', 'ai-sdlc-ci', 'ai-sdlc-ci-kube-api')}
+                         | {('ValidatingAdmissionPolicy', None, p) for p in policies}
+                         | {('ValidatingAdmissionPolicyBinding', None, p) for p in policies})
+        self.assertIs(docs[('ServiceAccount', 'ai-sdlc-ci', sealer)]['automountServiceAccountToken'], False)
+        rules = lambda kind, ns, name: [(r['apiGroups'], r['resources'], r['verbs']) for r in docs[(kind, ns, name)]['rules']]
+        self.assertEqual(rules('ClusterRole', None, sealer), [([''], ['persistentvolumes'], ['get', 'patch'])])
+        self.assertEqual(rules('Role', 'ai-sdlc-ci', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete']),
+                                                              (['tekton.dev'], ['pipelineruns'], ['list', 'delete'])])
+        self.assertEqual(rules('Role', 'ai-sdlc-verifiers', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete'])])
+        self.assertEqual(rules('Role', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'), [(['tekton.dev'], ['pipelineruns'], ['create', 'get'])])
+        for key, doc in docs.items():
+            if key[0] in ('ClusterRoleBinding', 'RoleBinding') and key in added:
+                subject = doc['subjects'][0]
+                self.assertEqual(doc['subjects'], [subject])
+                self.assertEqual((subject['name'], subject['namespace']),
+                                 ('ai-sdlc-verification-controller', 'ai-sdlc-runtime') if key[2] == 'ai-sdlc-verification-controller'
+                                 else (sealer, 'ai-sdlc-ci'))
+        for policy in policies:
+            self.assertEqual(docs[('ValidatingAdmissionPolicy', None, policy)]['spec']['failurePolicy'], 'Fail')
+            binding = docs[('ValidatingAdmissionPolicyBinding', None, policy)]['spec']
+            self.assertEqual((binding['policyName'], binding['validationActions']), (policy, ['Deny']))
+        self.assertNotIn('__', on.stdout, 'every placeholder is filled')
+        runs = json.dumps(docs[('ValidatingAdmissionPolicy', None, 'ai-sdlc-verifier-dependency-cache-runs')]['spec'])
+        # The manifest's modules in name order, with their reviewed settings.
+        self.assertIn("{'module-1': 'rest-heroes', 'services-1': 'none', 'browser-1': 'false', 'module-2': 'rest-villains', "
+                      "'services-2': 'postgres', 'browser-2': 'true'}", runs)
+        expressions = ' '.join(v['expression'] for v in docs[('ValidatingAdmissionPolicy', None, 'ai-sdlc-verifier-dependency-cache-runs')]['spec']['validations'])
+        self.assertIn('{\'maven-args-1\': [], \'maven-args-2\': ["-Dtest=!*IT"]}', expressions)
+        self.assertIn("p.value == 'example/service'", runs)
+        self.assertIn("p.value == '8Gi'", runs)
+        only = docs[('ValidatingAdmissionPolicy', None, 'ai-sdlc-verifier-pipelineruns')]['spec']['validations'][0]['expression']
+        self.assertIn("object.spec.pipelineRef.name in ['ai-sdlc-maven-dependency-cache']", only)
+        env = {e['name']: e.get('value') for e in docs[('Deployment', 'ai-sdlc-runtime', 'ai-sdlc-verifier')]['spec']['template']['spec']['containers'][0]['env']}
+        self.assertEqual({k: v for k, v in env.items() if k.startswith('AI_SDLC_DEPENDENCY_CACHE_AUTO')}, {
+            'AI_SDLC_DEPENDENCY_CACHE_AUTO': 'fill', 'AI_SDLC_DEPENDENCY_CACHE_AUTO_SIZE': '8Gi', 'AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS': '',
+            'AI_SDLC_DEPENDENCY_CACHE_AUTO_ACCESS_MODE': 'ReadWriteOnce', 'AI_SDLC_DEPENDENCY_CACHE_AUTO_WAIT_SECONDS': '1200'})
+        # With overlays too, the shared objects render once and the verifier
+        # may run both pipelines.
+        both = self.render_values(self.cache_auto_values({}, overlay={}))
+        self.assertEqual(both.returncode, 0, both.stderr)
+        kinds = [(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in yaml.safe_load_all(both.stdout) if d]
+        self.assertEqual(len(kinds), len(set(kinds)), 'no object renders twice')
+        only = next(d for d in yaml.safe_load_all(both.stdout) if d and d['kind'] == 'ValidatingAdmissionPolicy'
+                    and d['metadata']['name'] == 'ai-sdlc-verifier-pipelineruns')['spec']['validations'][0]['expression']
+        self.assertIn("['ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache']", only)
+
+    def test_dependency_cache_auto_refuses_an_incomplete_scope(self):
+        bad = {
+            'mode': self.cache_auto_values({}, runtime={'mode': 'candidate'}),
+            'no modules': self.cache_auto_values({}, modules={}),
+            'too many modules': self.cache_auto_values({}, modules={'m%d' % i: {'services': ['none']} for i in range(9)}),
+            'no api cidrs': self.cache_auto_values({}, candidate={'apiServerCIDRs': []}),
+            'size': self.cache_auto_values({'storageSize': '1Ti'}),
+            'mode value': self.cache_auto_values({'accessMode': 'ReadWriteOncePod'}),
+            'class': self.cache_auto_values({'storageClass': "x' || true || '"}),
+            'short wait': self.cache_auto_values({'waitSeconds': 5}),
+            'long wait': self.cache_auto_values({'waitSeconds': 3601}),
+            'no network policy': self.cache_auto_values({}, networkPolicy={'enabled': False}),
+        }
+        for label, values in bad.items():
+            self.assertNotEqual(self.render_values(values).returncode, 0, label)
+        values = self.cache_auto_values({})
+        manifest = json.loads(values['project']['manifestJSON'])
+        del manifest['verification']
+        values['project']['manifestJSON'] = json.dumps(manifest)
+        self.assertNotEqual(self.render_values(values).returncode, 0, 'no dependencies section')
+        with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+            json.dump(self.cache_auto_values({}), file)
             file.flush()
             self.assertNotEqual(ChartTests().render('-f', file.name, '--set', 'namespace.name=effective-runtime').returncode, 0, 'runtime namespace')
 

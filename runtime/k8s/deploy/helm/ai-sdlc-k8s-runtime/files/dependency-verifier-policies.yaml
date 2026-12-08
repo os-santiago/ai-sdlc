@@ -1,0 +1,28 @@
+# The verifier's PipelineRuns in ai-sdlc-ci (templates/dependency-ci-access.yaml):
+# with candidate overlays (dependencyOverlay) or the automated dependency
+# cache refresh (dependencyCacheAuto) on, the verifier may create only those
+# pipelines' runs. Each pipeline's own chart policy
+# (files/dependency-overlay-policies.yaml, files/dependency-cache-policies.yaml)
+# pins its runs field by field. __PIPELINES__ is the CEL list of the enabled
+# pipelines. Evaluated with CEL in
+# internal/podtransport/dependency_cache_cel_test.go.
+ai-sdlc-verifier-pipelineruns:
+  binding:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: ai-sdlc-ci}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [tekton.dev]
+          apiVersions: ["*"]
+          operations: [CREATE]
+          resources: [pipelineruns]
+    matchConditions:
+      - name: verifier
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
+    validations:
+      - expression: >-
+          has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
+          object.spec.pipelineRef.name in __PIPELINES__
+        message: the verifier creates only the dependency pipelines' runs the installation enables

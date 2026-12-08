@@ -9,10 +9,12 @@
 # Each entry is one ValidatingAdmissionPolicy (spec) and the
 # matchResources of its Deny binding.
 ai-sdlc-verifier-dependency-overlay-runs:
-  # The verifier's PipelineRuns: only the overlay pipeline, with exactly the
-  # shape podtransport.DependencyOverlayRun builds. The catalog policy
+  # The verifier's overlay PipelineRuns: exactly the shape
+  # podtransport.DependencyOverlayRun builds. The catalog policy
   # ai-sdlc-ci-pipelineruns applies every generic rule (fields, accounts,
-  # the artifacts grammar, workspaces) to these runs too.
+  # the artifacts grammar, workspaces) to these runs too, and
+  # ai-sdlc-verifier-pipelineruns (files/dependency-verifier-policies.yaml)
+  # admits only the pipelines the verifier may run at all.
   binding:
     namespaceSelector:
       matchLabels: {kubernetes.io/metadata.name: ai-sdlc-ci}
@@ -27,6 +29,10 @@ ai-sdlc-verifier-dependency-overlay-runs:
     matchConditions:
       - name: verifier
         expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
+      - name: overlay-pipeline
+        expression: >-
+          has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
+          object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay'
     variables:
       - name: params
         expression: "has(object.spec.params) ? object.spec.params : []"
@@ -35,8 +41,6 @@ ai-sdlc-verifier-dependency-overlay-runs:
           variables.params.exists(p, has(p.name) && p.name == 'overlay-key' && has(p.value) && type(p.value) == string) ?
           variables.params.filter(p, has(p.name) && p.name == 'overlay-key')[0].value : ''
     validations:
-      - expression: object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay'
-        message: the verifier creates only dependency overlay runs
       - expression: >-
           variables.key.matches('^[0-9a-f]{64}$') &&
           object.metadata.name.matches('^deps-overlay-[0-9a-f]{32}-[0-9a-f]{6}$') &&

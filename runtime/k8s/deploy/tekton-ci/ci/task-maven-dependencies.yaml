@@ -97,6 +97,14 @@ spec:
         shared Tekton CI cache that maven-build-test reads) or flat (the
         workspace root is the Maven repository: a deps-<key> verifier cache
         work claim, which verification mounts as maven.repo.local.tail).
+    - name: require-success
+      type: string
+      default: "false"
+      description: >-
+        false (the default: the task succeeds whenever it wrote its summary,
+        whose mavenExitCode carries the verdict) or true (the task also fails
+        when Maven did not exit 0, so a pipeline stops before a later task;
+        the cache pipeline ai-sdlc-maven-dependency-cache seals nothing then).
   workspaces:
     - name: source
       description: Contains the checkout under source/.
@@ -438,6 +446,8 @@ spec:
           value: $(steps.step-maven.exitCode.path)
         - name: RESULT
           value: $(results.summary.path)
+        - name: REQUIRE_SUCCESS
+          value: $(params.require-success)
       script: |
         #!/bin/sh
         set -eu
@@ -598,5 +608,9 @@ spec:
         done
         cat "$RESULT"; echo
         # The verdict travels in mavenExitCode: Tekton publishes no results
-        # from a failed task, so this step succeeds whenever it wrote one.
-        [ "$code" -eq 0 ] || echo "Maven exited with $code" >&2
+        # from a failed task, so this step succeeds whenever it wrote one,
+        # unless require-success asks it to fail on a Maven failure.
+        if [ "$code" -ne 0 ]; then
+          echo "Maven exited with $code" >&2
+          [ "${REQUIRE_SUCCESS:-false}" != true ] || exit 1
+        fi

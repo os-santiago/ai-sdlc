@@ -239,3 +239,75 @@ func TestRunWithMailboxResolvesTheOverlayBeforeThePlan(t *testing.T) {
 		t.Fatal("the overlay must be resolved before the runs are planned", resolved, planned)
 	}
 }
+
+// The automated cache fill is wired where a missing sealed cache would stop
+// the verification (#1057): only on dependencies-unavailable, with the
+// installation's caches option, the verification's pinned source revision
+// and repository, bounded by cacheBudget, fenced and renewing, and before
+// the runs are planned, so a sealed cache in time becomes the cache testsPod
+// receives.
+func TestRunWithMailboxFillsTheMissingCacheBeforeThePlan(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "controller.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "runWithMailbox" {
+			run = fn
+		}
+	}
+	if run == nil {
+		t.Fatal("runWithMailbox not found")
+	}
+	isIdent := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	isSelector := func(e ast.Expr, x, sel string) bool {
+		s, ok := e.(*ast.SelectorExpr)
+		return ok && isIdent(s.X, x) && s.Sel.Name == sel
+	}
+	filled, planned := token.NoPos, token.NoPos
+	ast.Inspect(run.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.IfStmt:
+			cond, ok := n.Cond.(*ast.BinaryExpr)
+			if !ok || cond.Op != token.EQL || !isIdent(cond.X, "e") || !isIdent(cond.Y, "stopDependencyUnavailable") {
+				return true
+			}
+			ast.Inspect(n.Body, func(inner ast.Node) bool {
+				call, ok := inner.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch {
+				case isIdent(call.Fun, "cacheRequest"):
+					if len(call.Args) != 6 || !isIdent(call.Args[0], "caches") || !isIdent(call.Args[1], "m") ||
+						!isSelector(call.Args[4], "c", "Repository") || !isSelector(call.Args[5], "c", "SourceSHA") {
+						t.Error("cacheRequest must receive the caches option, the bound manifest, the repository and the pinned source revision")
+					}
+				case isIdent(call.Fun, "fillDependencyCache"):
+					budget, ok := call.Args[3].(*ast.CallExpr)
+					if len(call.Args) != 6 || !isIdent(call.Args[1], "client") || !isIdent(call.Args[2], "request") || !ok ||
+						!isIdent(budget.Fun, "cacheBudget") || !isIdent(budget.Args[0], "caches") || !isIdent(call.Args[4], "fence") || !isIdent(call.Args[5], "renew") {
+						t.Error("fillDependencyCache must be bounded by cacheBudget(caches, ...), fenced and renewing")
+					}
+					if filled != token.NoPos {
+						t.Error("fillDependencyCache called twice")
+					}
+					filled = call.Pos()
+				}
+				return true
+			})
+		case *ast.CallExpr:
+			if isIdent(n.Fun, "testsPod") {
+				planned = n.Pos()
+			}
+		}
+		return true
+	})
+	if filled == token.NoPos || planned == token.NoPos || filled > planned {
+		t.Fatal("the missing cache must be filled, on dependencies-unavailable only, before the runs are planned", filled, planned)
+	}
+}
