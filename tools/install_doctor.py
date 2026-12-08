@@ -38,9 +38,18 @@ class NotReadOnly(ValueError):
     """A command the doctor must never run."""
 
 
+PROVIDERS = ('docker', 'podman')
+# kubectl options that would redirect a read to another cluster, identity or
+# raw API path; the doctor injects its own --kubeconfig and --context once.
+REFUSED_KUBECTL_OPTIONS = ('--raw', '--kubeconfig', '--context', '--cluster', '--user', '--server', '-s', '--token',
+                           '--as', '--username', '--password', '--client-key', '--client-certificate',
+                           '--certificate-authority', '--insecure-skip-tls-verify')
+
+
 def readonly(run, kubectl_prefix, kind, provider):
-    """run, restricted to read-only commands: kubectl get (never a Secret),
-    kind get, and the container runtime's info and stats."""
+    """run, restricted to read-only commands: kubectl get (never a Secret, a
+    raw API path or another cluster or identity), kind get clusters and
+    kind get nodes, and the container runtime's info and stats."""
     def guarded(args, **kwargs):
         args = [str(a) for a in args]
         if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
@@ -48,12 +57,14 @@ def readonly(run, kubectl_prefix, kind, provider):
             if not rest or rest[0] != 'get':
                 raise NotReadOnly('The doctor runs only kubectl get')
             for token in rest[1:]:
-                for part in token.lower().split(','):
-                    if part in ('secret', 'secrets') or part.startswith(('secret/', 'secrets/', 'secret.', 'secrets.')):
-                        raise NotReadOnly('The doctor never reads Secrets')
-        elif kind and args[:2] == [str(kind), 'get']:
+                if 'secret' in token.lower():
+                    raise NotReadOnly('The doctor never reads Secrets')
+                if token.split('=', 1)[0] in REFUSED_KUBECTL_OPTIONS:
+                    raise NotReadOnly('The doctor reads only through its own kubeconfig and context')
+        elif kind and (args == [str(kind), 'get', 'clusters']
+                       or (len(args) == 5 and args[:4] == [str(kind), 'get', 'nodes', '--name'])):
             pass
-        elif provider and args[:1] == [str(provider)] and args[1:2] in (['info'], ['stats']):
+        elif provider in PROVIDERS and args[:1] == [provider] and args[1:2] in (['info'], ['stats']):
             pass
         else:
             raise NotReadOnly('The doctor runs only read-only commands')
@@ -129,6 +140,9 @@ def tools_check(cache, lock_path=TOOLS_LOCK):
 
 
 def runtime_check(run, provider):
+    if provider is not None and provider not in PROVIDERS:
+        return check('container-runtime', 'fail', 'container-runtime-unrecognized',
+                     'the recorded container runtime is neither docker nor podman', LOCAL_REMEDY), False
     if not provider or not shutil.which(provider):
         return check('container-runtime', 'fail', 'container-runtime-missing',
                      'the recorded container runtime is not on PATH: ' + str(provider),
@@ -324,6 +338,9 @@ def delivery_check(run, kubectl, record):
     if not station.get('enabled'):
         return check('delivery', 'ok', 'delivery-not-enabled', 'the delivery station is not installed')
     namespace = station.get('namespace') or record.get('environment')
+    if not isinstance(namespace, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', namespace):
+        return check('delivery', 'fail', 'delivery-namespace-unknown',
+                     'the installation report names no valid delivery namespace', LOCAL_REMEDY)
     items = get_json(run, kubectl, 'deployments,statefulsets', '-n', namespace).get('items', [])
     if not items:
         return check('delivery', 'warn', 'production-not-deployed', {'namespace': namespace},
@@ -385,11 +402,14 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     checks = []
     record, problem = read_record(state)
     checks.append(record_check(record, problem, cluster))
+    if checks[-1]['status'] != 'ok':
+        # Never inspect with another cluster's (or an unreadable) report.
+        record = None
     try:
         ownership = json.loads((state / 'ownership.json').read_text())
     except (OSError, ValueError):
         ownership = None
-    if not isinstance(ownership, dict):
+    if not isinstance(ownership, dict) or ownership.get('cluster') != cluster:
         ownership = None
     tools_result, binaries = tools_check(cache, tools_lock)
     checks.append(tools_result)
@@ -427,7 +447,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
                             'the doctor inspects kind installations; this one is ' + str(record.get('platform')),
                             'use ./install.sh status for this platform'))
         checks += not_checked(CLUSTER_CHECKS, 'the platform is not inspected yet')
-        return report(cluster, checks)
+        return report(cluster, checks, inspected=False)
     cluster_result = attempt('kind-cluster', cluster_check, guarded, binaries, provider, runtime_ready, cluster,
                              kubeconfig, kubectl, ownership, env)
     checks.append(cluster_result)
@@ -498,10 +518,12 @@ def nodes_check(run, kubectl):
     return check('nodes', 'ok', 'nodes-ready', {'nodes': len(nodes)})
 
 
-def report(cluster, checks):
+def report(cluster, checks, inspected=True):
+    """healthy only when the installation was inspected and no check failed:
+    a platform the doctor cannot inspect is never reported healthy."""
     counts = {s: sum(1 for c in checks if c['status'] == s) for s in STATUSES}
-    return {'version': VERSION, 'cluster': cluster, 'healthy': counts['fail'] == 0, 'summary': counts,
-            'checks': checks}
+    return {'version': VERSION, 'cluster': cluster, 'inspected': inspected,
+            'healthy': inspected and counts['fail'] == 0, 'summary': counts, 'checks': checks}
 
 
 def main(argv):

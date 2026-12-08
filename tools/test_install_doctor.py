@@ -177,6 +177,7 @@ class DoctorTests(unittest.TestCase):
     def test_healthy_installation_reports_every_check_ok_with_stable_shape(self):
         report, checks = self.diagnose()
         self.assertEqual(report['version'], 'ai-sdlc.doctor/v1')
+        self.assertTrue(report['inspected'])
         self.assertEqual(report['cluster'], CLUSTER)
         self.assertTrue(report['healthy'])
         self.assertEqual(list(checks), ['installation-record', 'host-tools', 'container-runtime', 'host-resources',
@@ -204,12 +205,49 @@ class DoctorTests(unittest.TestCase):
                      kubectl + ['exec', 'pod', '--', 'sh'], kubectl + ['get', 'secret', 'x'],
                      kubectl + ['get', 'secrets', '-A'], kubectl + ['get', 'deployments,secrets'],
                      kubectl + ['get', 'Secret/x'], ['kind', 'delete', 'cluster'], ['kind', 'export', 'kubeconfig'],
-                     ['podman', 'rm', 'x'], ['podman', 'exec', 'x'], ['helm', 'upgrade'], ['sh', '-c', 'true']):
+                     ['podman', 'rm', 'x'], ['podman', 'exec', 'x'], ['helm', 'upgrade'], ['sh', '-c', 'true'],
+                     ['kind', 'get', 'kubeconfig', '--name', 'x'], ['kind', 'get', 'clusters', '--extra'],
+                     kubectl + ['get', '--raw', '/api/v1/namespaces/x/secrets'],
+                     kubectl + ['get', '--raw=/api/v1/namespaces/x/secrets/y'],
+                     kubectl + ['get', '--raw', '/api/v1/namespaces/x/pods'], kubectl + ['get', '--raw=/healthz'],
+                     kubectl + ['get', 'sealedSecrets.bitnami.com'], kubectl + ['get', 'pods', '-l', 'SECRET=1'],
+                     kubectl + ['get', 'pods', '--kubeconfig', 'other'], kubectl + ['get', 'pods', '--context=other'],
+                     kubectl + ['get', 'pods', '--server', 'https://elsewhere'], kubectl + ['get', 'pods', '--token=t'],
+                     kubectl + ['get', 'pods', '--as', 'admin'], kubectl + ['get', 'pods', '--user=other']):
             with self.subTest(args=args), self.assertRaises(install_doctor.NotReadOnly):
                 guarded(args)
         self.assertEqual(ran, [])
         guarded(kubectl + ['get', 'pvc', '-n', 'x', '-o', 'json'])
-        self.assertEqual(len(ran), 1)
+        guarded(['kind', 'get', 'clusters'])
+        guarded(['kind', 'get', 'nodes', '--name', 'x'])
+        self.assertEqual(len(ran), 3)
+        # A runtime name other than docker or podman never runs.
+        with self.assertRaises(install_doctor.NotReadOnly):
+            install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'sh')(['sh', 'info'])
+        self.assertEqual(len(ran), 3)
+
+    def test_unrecognized_recorded_container_runtime_fails_without_running_it(self):
+        self.record['provider'] = 'sh'
+        report, checks = self.diagnose()
+        self.assertEqual(checks['container-runtime']['reason'], 'container-runtime-unrecognized')
+        self.assertEqual(checks['kind-cluster']['reason'], 'cluster-not-inspectable')
+        self.assertFalse(any(Path(c[0]).name == 'sh' for c in self.run.calls))
+        self.assertFalse(report['healthy'])
+
+    def test_a_report_of_another_cluster_is_not_used(self):
+        self.record['cluster'] = 'other'
+        report, checks = self.diagnose()
+        self.assertEqual(checks['installation-record']['reason'], 'installation-record-invalid')
+        self.assertEqual(checks['flow-console']['reason'], 'console-not-enabled')
+        self.assertEqual(checks['runtime-images']['reason'], 'image-lock-not-recorded')
+        self.assertFalse(report['healthy'])
+
+    def test_delivery_without_a_valid_namespace_fails_without_a_read(self):
+        self.record['deliveryStation'] = {'enabled': True}
+        self.record.pop('environment')
+        _, checks = self.diagnose()
+        self.assertEqual(checks['delivery']['reason'], 'delivery-namespace-unknown')
+        self.assertFalse(any('None' in c for c in self.run.calls))
 
     def test_missing_installation_record_and_cluster_fail_without_inspecting_further(self):
         self.cluster['clusters'] = []
@@ -381,7 +419,10 @@ class DoctorTests(unittest.TestCase):
 
     def test_other_platforms_are_reported_not_inspected(self):
         self.record['platform'] = 'openshift'
-        _, checks = self.diagnose()
+        report, checks = self.diagnose()
+        # Nothing inspected is never healthy, so the exit status is 1.
+        self.assertEqual((report['inspected'], report['healthy']), (False, False))
+        self.assertEqual(report['summary']['fail'], 0)
         self.assertEqual(checks['kind-cluster']['reason'], 'platform-not-supported')
         self.assertEqual(checks['delivery']['reason'], 'not-checked')
 
