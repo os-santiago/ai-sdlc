@@ -7,6 +7,8 @@
 # than opens any entry it meets), and chown changes links themselves, never
 # their targets. A non-empty directory is left as is unless forced, or
 # unless an earlier restore stopped half way (its marker is still there).
+# cache_pending_marker, when set, names a second marker written with the
+# restore for the caller to remove after its own follow-up (the Tekton fill).
 - name: Check the cache source
   ansible.builtin.stat:
     path: "{{ cache_source }}"
@@ -70,6 +72,17 @@
         dest: "{{ cache_directory }}/{{ ai_sdlc_cache_restore_marker }}"
         mode: "0644"
         follow: false
+
+    # Optional (cache_pending_marker): a file the caller removes once it has
+    # topped the restored content up; written before the copy, so a restore
+    # that stops half way still leaves it.
+    - name: Mark the restored cache as due for a fill
+      ansible.builtin.copy:
+        content: "fill pending\n"
+        dest: "{{ cache_directory }}/{{ cache_pending_marker }}"
+        mode: "0644"
+        follow: false
+      when: cache_pending_marker | default('') != ''
 
     - name: Copy the cache
       ansible.builtin.command:
