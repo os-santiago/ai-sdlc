@@ -115,7 +115,10 @@ func TestOtherPropertyChangesAreNotVersionUpdates(t *testing.T) {
 		"defined twice":           replaceOnce(t, bumped, "</properties>", "</properties><properties>"+serverBumped+"</properties>"),
 		"read by no dependency": strings.ReplaceAll(replaceOnce(t, propertyPOM, serverProperty, serverBumped),
 			"<version>${openapi-generator-server.version}</version>", "<version>2.24.0</version>"),
-		"dependency changed too": replaceOnce(t, bumped, "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <version>", "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <scope>test</scope>\n      <version>"),
+		"read through project.properties": replaceOnce(t, bumped, "<version>${surefire-plugin.version}</version>", "<version>${project.properties(openapi-generator-server.version)}</version>"),
+		"read through a char reference":   replaceOnce(t, bumped, "<version>${surefire-plugin.version}</version>", "<version>${openapi-generator-server&#46;version}</version>"),
+		"mentioned in a plugin setting":   replaceOnce(t, bumped, "<artifactId>maven-surefire-plugin</artifactId>", "<artifactId>maven-surefire-plugin</artifactId><configuration><argLine>-Dv=openapi-generator-server.version</argLine></configuration>"),
+		"dependency changed too":          replaceOnce(t, bumped, "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <version>", "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <scope>test</scope>\n      <version>"),
 	} {
 		if got, ok := propertyChanges(t, candidate); ok {
 			t.Fatalf("%s: accepted as a version update: %v", name, got)
@@ -125,7 +128,8 @@ func TestOtherPropertyChangesAreNotVersionUpdates(t *testing.T) {
 
 func TestVersionProperty(t *testing.T) {
 	for name, want := range map[string]bool{
-		"openapi-generator-server.version": true, "quarkus.platform.version": true, "commons_text": true,
+		"openapi-generator-server.version": true, "quarkus.platform.version": true, "commons_text_version": true, "commonsTextVersion": true,
+		"commons_text": false, "surefire.rerunFailingTestsCount": false, "surefire.version": false, "jacoco.version": false, "skipTests": false, "versions": false,
 		"project.version": false, "maven.compiler.release": false, "env.HOME": false, "settings.localRepository": false,
 		"basedir": false, "version": false, "": false, ".x": false, "a b": false, "a${b}": false,
 	} {
@@ -152,12 +156,17 @@ func TestPropertyReferencesIsolated(t *testing.T) {
 		files []DependencyFile
 		want  bool
 	}{
-		"only the pom itself":           {[]DependencyFile{own, {Path: "rest-villains/src/main/java/A.java", Data: []byte("class A {}")}}, true},
-		"sibling defines its own value": {[]DependencyFile{own, sibling}, true},
-		"child inherits the property":   {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte(strings.Replace(propertyPOM, serverProperty, "", 1))}}, false},
-		"filtered resource":             {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/version.txt", Data: []byte("v=${openapi-generator-server.version}\n")}}, false},
-		"at-delimited resource":         {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/version.txt", Data: []byte("v=@openapi-generator-server.version@\n")}}, false},
-		"unreadable pom":                {[]DependencyFile{own, {Path: "x/pom.xml", Data: []byte("<!DOCTYPE x>${openapi-generator-server.version}")}}, false},
+		"only the pom itself":             {[]DependencyFile{own, {Path: "rest-villains/src/main/java/A.java", Data: []byte("class A {}")}}, true},
+		"sibling defines its own value":   {[]DependencyFile{own, sibling}, true},
+		"child inherits the property":     {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte(strings.Replace(propertyPOM, serverProperty, "", 1))}}, false},
+		"filtered resource":               {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/version.txt", Data: []byte("v=${openapi-generator-server.version}\n")}}, false},
+		"at-delimited resource":           {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/version.txt", Data: []byte("v=@openapi-generator-server.version@\n")}}, false},
+		"child via char reference":        {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte(strings.Replace(strings.Replace(propertyPOM, serverProperty, "", 1), "${openapi-generator-server.version}", "${openapi-generator-server&#46;version}", 2))}}, false},
+		"child via project.properties":    {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte(strings.Replace(strings.Replace(propertyPOM, serverProperty, "", 1), "${openapi-generator-server.version}", "${project.properties(openapi-generator-server.version)}", 2))}}, false},
+		"unrelated child pom":             {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte("<project><artifactId>c</artifactId></project>")}}, true},
+		"resource via project.properties": {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/v.txt", Data: []byte("v=${project.properties.openapi-generator-server.version}\n")}}, false},
+		"readme mention":                  {[]DependencyFile{own, {Path: "README.md", Data: []byte("bump openapi-generator-server.version\n")}}, true},
+		"unreadable pom":                  {[]DependencyFile{own, {Path: "x/pom.xml", Data: []byte("<!DOCTYPE x>${openapi-generator-server.version}")}}, false},
 	} {
 		if got := PropertyReferencesIsolated(own.Path, changes, tc.files); got != tc.want {
 			t.Error(name, got)

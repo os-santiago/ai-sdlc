@@ -720,16 +720,19 @@ verifier (issue #1036). Since `decide/v4` (issue #1073), the same is true
 when the dependency reads its version from a property
 (`<version>${openapi-generator-server.version}</version>`) and the candidate
 changes only that property's value in `<properties>`. The property must be
-read only by dependency versions of that POM, and by no other file of the
-tree, except a sibling POM that defines its own value. The exact grammar is
+named as a version (`foo.version`, `fooVersion`) and read only by dependency
+versions of that POM. No other file of the tree may read it, except a
+sibling POM that defines its own value. The exact grammar is
 in
 [dependency version updates](../architecture/generic-inner-loop.md#dependency-version-updates)
 and [property version updates](../architecture/generic-inner-loop.md#property-version-updates).
 Any other change to a key file is still refused as `harness-changed`. The
 stop line then reads
-`refused-harness-changed harness=dependency-key-file`. Such a candidate gets
-no overlay, so its offline Maven excerpt (`Cannot access central in offline
-mode`) is a consequence of the refusal, not its cause. To use it:
+`refused-harness-changed harness=dependency-key-file`. The refused change
+adds no coordinates to the overlay (other, accepted version updates of the
+same candidate still do). So an offline Maven excerpt for its release
+(`Cannot access central in offline mode`) is a consequence of the refusal,
+not its cause. To use it:
 
 - `publication.allow` must include the POMs, for example
   `rest-villains/pom.xml` (or `**/pom.xml`). Otherwise verification refuses

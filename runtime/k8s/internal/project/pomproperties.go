@@ -15,14 +15,16 @@ import (
 // of pomversions.go:
 //
 //   - every changed child of project/properties is an unprefixed leaf whose
-//     name is a plain property name (versionProperty: no Maven built-in or
-//     reserved prefix such as project., env., settings. or maven.), whose
-//     base value is coordinate text and whose new value is a literal release
-//     (ReleaseVersion); the properties element keeps its attributes and
-//     every other child;
+//     name is a plain property name that says it holds a version
+//     (versionProperty: foo.version, fooVersion; no Maven built-in or
+//     reserved prefix such as project., env., settings., maven. or
+//     surefire.), whose base value is coordinate text and whose new value is
+//     a literal release (ReleaseVersion); the properties element keeps its
+//     attributes and every other child;
 //   - in both the base and the candidate POM the property is defined exactly
-//     once, there, and every occurrence of "${name}" (in any text or
-//     attribute) is the whole value of the version leaf of a dependency at
+//     once, there, and every text or attribute that mentions the name at all
+//     (so also "${project.properties(name)}") is exactly "${name}", the whole
+//     value of the version leaf of a dependency at
 //     project/dependencies/dependency or
 //     project/dependencyManagement/dependencies/dependency, so a plugin, the
 //     parent, a profile, another property, a repository or the build cannot
@@ -42,17 +44,25 @@ type propertyChange struct{ name, from, to string }
 var (
 	// versionPropertyName is a property name a version update may change.
 	versionPropertyName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+	// versionPropertySuffix: the name must say it holds a version
+	// (foo.version, foo-version, foo_version, fooVersion). Plugins also read
+	// project properties by name, without any "${...}" in the POM (Surefire's
+	// surefire.rerunFailingTestsCount, for example); no list of plugins can
+	// enumerate those names, but a name that ends in "version" and whose
+	// value is a release can only select a release of something.
+	versionPropertySuffix = regexp.MustCompile(`(^|[._-])[Vv]ersion$|[a-z0-9]Version$`)
 	// reservedPropertyPrefixes are the namespaces Maven fills itself or
 	// plugins read as parameters (maven.compiler.release, for example), so
 	// changing one could change the build rather than a dependency.
-	reservedPropertyPrefixes = []string{"project.", "pom.", "parent.", "env.", "settings.", "maven.", "java.", "user.", "os.", "line.", "file.", "path."}
-	reservedPropertyNames    = map[string]bool{"basedir": true, "project": true, "pom": true, "settings": true, "env": true, "version": true, "groupId": true, "artifactId": true}
+	reservedPropertyPrefixes = []string{"project.", "pom.", "parent.", "env.", "settings.", "maven.", "java.", "user.", "os.", "line.", "file.", "path.",
+		"surefire.", "failsafe.", "jacoco.", "sonar."}
+	reservedPropertyNames = map[string]bool{"basedir": true, "project": true, "pom": true, "settings": true, "env": true, "version": true, "groupId": true, "artifactId": true}
 )
 
 // versionProperty reports whether name is a property a version update may
 // change.
 func versionProperty(name string) bool {
-	if !versionPropertyName.MatchString(name) || reservedPropertyNames[name] {
+	if !versionPropertyName.MatchString(name) || !versionPropertySuffix.MatchString(name) || reservedPropertyNames[name] {
 		return false
 	}
 	for _, prefix := range reservedPropertyPrefixes {
@@ -143,9 +153,13 @@ func propertyUses(root *pomNode, name string) ([]dependencyUse, bool) {
 	ref := "${" + name + "}"
 	var uses []dependencyUse
 	definitions := 0
+	// Any mention of the name counts, not only "${name}": Maven also reads
+	// a property through other expressions, such as
+	// "${project.properties(name)}". Text and attribute values are already
+	// decoded (character references), as Maven reads them.
 	ok := walkPOM(root, nil, func(n *pomNode, chain []*pomNode) bool {
 		if n.isText() {
-			if !strings.Contains(n.text, ref) {
+			if !strings.Contains(n.text, name) {
 				return true
 			}
 			dependency, managed, ok := versionLeafOf(chain)
@@ -157,7 +171,7 @@ func propertyUses(root *pomNode, name string) ([]dependencyUse, bool) {
 			return true
 		}
 		for _, attr := range n.attrs {
-			if strings.Contains(attr.Value, ref) {
+			if strings.Contains(attr.Value, name) {
 				return false
 			}
 		}
@@ -217,10 +231,17 @@ func walkPOM(n *pomNode, chain []*pomNode, visit func(n *pomNode, chain []*pomNo
 // PropertyReferencesIsolated reports whether the properties that the
 // recorded changes of the pom.xml at file move are read by no other file of
 // tree (the candidate tree): a module POM could inherit them and a filtered
-// resource could read them ("${name}" or "@name@"). Another pom.xml that
-// mentions one is accepted only when it defines the property itself in its
-// own project/properties, which overrides an inherited value. Changes
-// without a property need nothing.
+// resource could read them. Changes without a property need nothing.
+//
+//   - Another pom.xml is read as XML, as Maven reads it (so a character
+//     reference such as "${a&#46;version}" is seen decoded), whenever its
+//     bytes mention the name or hold a character reference. When any text,
+//     attribute or element name other than its own definition mentions the
+//     name, it must define the property itself in its own
+//     project/properties, which overrides an inherited value. A POM that
+//     cannot be read this way refuses the update.
+//   - Any other file must not mention the name inside a "${...}" expression
+//     or as "@name@" (resource filtering reads the bytes as they are).
 func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, tree []DependencyFile) bool {
 	names := map[string]bool{}
 	for _, c := range changes {
@@ -229,12 +250,18 @@ func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, 
 		}
 	}
 	for name := range names {
-		refs := [][]byte{[]byte("${" + name + "}"), []byte("@" + name + "@")}
+		filtered := regexp.MustCompile(`\$\{[^}]*` + regexp.QuoteMeta(name) + `|@` + regexp.QuoteMeta(name) + `@`)
 		for _, f := range tree {
-			if f.Path == file || (!bytes.Contains(f.Data, refs[0]) && !bytes.Contains(f.Data, refs[1])) {
+			if f.Path == file {
 				continue
 			}
-			if path.Base(f.Path) != "pom.xml" || !definesProperty(f.Data, name) {
+			if path.Base(f.Path) == "pom.xml" {
+				if (bytes.Contains(f.Data, []byte(name)) || bytes.Contains(f.Data, []byte("&#"))) && !pomIsolated(f.Data, name) {
+					return false
+				}
+				continue
+			}
+			if filtered.Match(f.Data) {
 				return false
 			}
 		}
@@ -242,22 +269,30 @@ func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, 
 	return true
 }
 
-// definesProperty reports whether a POM defines name in its own
-// project/properties.
-func definesProperty(raw []byte, name string) bool {
+// pomIsolated reports whether another POM does not read name from an
+// inherited value: it does not mention it, or defines it itself.
+func pomIsolated(raw []byte, name string) bool {
 	root, err := parsePOM(raw)
 	if err != nil || !root.isProject() {
 		return false
 	}
-	for _, section := range root.children {
-		if !section.element("", "properties") {
-			continue
+	mentioned, defined := false, false
+	walkPOM(root, nil, func(n *pomNode, chain []*pomNode) bool {
+		if n.isText() {
+			mentioned = mentioned || strings.Contains(n.text, name)
+			return true
 		}
-		for _, p := range section.children {
-			if p.element("", name) {
-				return true
+		for _, attr := range n.attrs {
+			mentioned = mentioned || strings.Contains(attr.Value, name)
+		}
+		if strings.Contains(n.name.Local, name) || strings.Contains(n.name.Space, name) {
+			if n.name.Local == name && n.name.Space == "" && len(chain) == 2 && chain[1].element("", "properties") {
+				defined = true
+			} else {
+				mentioned = true
 			}
 		}
-	}
-	return false
+		return true
+	})
+	return !mentioned || defined
 }

@@ -241,23 +241,33 @@ of these hold:
   element keeps its attributes and every other child, so no property is
   added, removed, renamed or reordered;
 - the name is a plain property name (letters, digits, `_`, `.`, `-`; at most
-  128) outside Maven's reserved namespaces: `project.`, `pom.`, `parent.`,
-  `env.`, `settings.`, `maven.`, `java.`, `user.`, `os.`, `line.`, `file.`,
-  `path.`, and `basedir`, `version`, `groupId`, `artifactId`. Plugins read
-  `maven.*` names, such as `maven.compiler.release`, as parameters;
+  128) that says it holds a version: it ends in `.version`, `-version`,
+  `_version` or `Version` (`fooVersion`). It must also be outside Maven's and
+  common plugins' reserved namespaces: `project.`, `pom.`, `parent.`, `env.`,
+  `settings.`, `maven.`, `java.`, `user.`, `os.`, `line.`, `file.`, `path.`,
+  `surefire.`, `failsafe.`, `jacoco.`, `sonar.`, and `basedir`, `version`,
+  `groupId`, `artifactId`. Plugins read some project properties by name, with
+  no `${...}` in the POM (Surefire reads `surefire.rerunFailingTestsCount`,
+  for example). No list can enumerate those names, but a property that is
+  named as a version and holds a release can only select a release of
+  something;
 - in both the base and the candidate POM, the property is defined exactly
-  once, in `project/properties`, so a profile cannot redefine it. Every
-  occurrence of `${name}`, in any text or attribute, is the whole value of
-  the `version` leaf of a dependency at one of the two dependency paths
-  above, so no plugin, parent, profile, repository, other property or build
-  setting reads it. The candidate reads it from at least one such
-  dependency;
-- no other file of the candidate tree mentions `${name}` or `@name@`
+  once, in `project/properties`, so a profile cannot redefine it. Every text
+  or attribute that mentions the name at all, as Maven reads it with
+  character references decoded, is exactly `${name}`: the whole value of the
+  `version` leaf of a dependency at one of the two dependency paths above.
+  So another expression such as `${project.properties(name)}` is refused,
+  and no plugin, parent, profile, repository, other property or build setting
+  reads it. The candidate reads it from at least one such dependency;
+- no other file of the candidate tree reads it
   (`project.PropertyReferencesIsolated`), because a child module inherits
-  the property and a filtered resource can read it. One exception: another
-  `pom.xml` that defines the same property in its own `project/properties`
-  (a sibling module with its own value) is allowed, because its own value
-  overrides an inherited one.
+  the property and a filtered resource can read it. Every other `pom.xml`
+  whose bytes mention the name or hold a character reference is read as XML.
+  If any text, attribute or element name in it mentions the name, it must
+  define the property in its own `project/properties`: a sibling module with
+  its own value is allowed, because its own value overrides an inherited
+  one. A POM that cannot be read this way refuses the update. Any other file
+  must not mention the name inside a `${...}` expression or as `@name@`.
 
 Each dependency that reads the property is recorded as a version change from
 the property's base value to its new value, with `property` set to its name.
@@ -304,10 +314,12 @@ first, as for any rules-version bump. The runner is unchanged.
 `refused-harness-changed harness=dependency-key-file` when the refused
 change is to a file only `keyGlobs` make harness (a POM change that is not an
 accepted dependency version update, or one whose property reaches another
-file), and `harness=harness-glob` when a `harnessGlobs` path changed. Such a
-candidate gets no overlay, so the operator-only excerpt that follows often
-shows Maven failing offline (`Cannot access central in offline mode`). That
-is a consequence of the refusal, not its cause.
+file), and `harness=harness-glob` when a `harnessGlobs` path changed. The
+refused change adds no coordinates to the overlay (other, accepted version
+updates of the same candidate still do). So the operator-only excerpt that
+follows often shows Maven failing offline on the refused change's release
+(`Cannot access central in offline mode`). That is a consequence of the
+refusal, not its cause.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the
