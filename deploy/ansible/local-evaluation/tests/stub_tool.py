@@ -176,6 +176,8 @@ def kubectl(s):
             print(uid, end='')
             return
         print(s.get('uid', ''), end='')
+    elif rest[:2] == ['get', 'tasks.tekton.dev']:
+        print(s.get('taskEgress', 'fetch'), end='')
     elif rest[:2] == ['get', 'pvc']:
         claim = s.get('pvcs', {}).get('%s/%s' % (namespace, rest[2]))
         if '--ignore-not-found' in rest:

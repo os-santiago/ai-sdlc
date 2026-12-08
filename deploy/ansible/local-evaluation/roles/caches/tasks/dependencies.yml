@@ -110,9 +110,10 @@
       ansible.builtin.assert:
         that: ai_sdlc_dependency_seed_markers.results | selectattr('stat', 'defined') | selectattr('stat.exists') | list | length == 0
         fail_msg: >-
-          {{ ai_sdlc_tekton_dir.directory | default('') }} holds a Tekton cache fill or restore that did not finish;
-          rerun with the Tekton fill enabled (ai_sdlc_tekton_fill_after_restore, or ai_sdlc_tekton_cache_fill) so it
-          completes before the dependency cache is seeded from it.
+          {{ ai_sdlc_tekton_dir.directory | default('') }} holds a Tekton cache fill or restore that did not finish.
+          Rerun with the Tekton fill enabled (ai_sdlc_tekton_fill_after_restore, or ai_sdlc_tekton_cache_fill) so it
+          completes before the dependency cache is seeded from it, or with ai_sdlc_tekton_fill_after_restore=false
+          to use a restored backup as is (ai_sdlc_cache_restore_force=true restores it again).
         quiet: true
       when: ai_sdlc_dependency_seed_markers.results is defined
 
