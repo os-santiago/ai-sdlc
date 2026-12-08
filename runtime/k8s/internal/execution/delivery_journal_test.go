@@ -354,6 +354,45 @@ func TestDeliveryJournalRecordsTheDependencyRefresh(t *testing.T) {
 	}
 }
 
+// The production soak (0063) is one effect of production-verify, at most
+// once per run; a failed soak's rollback ends the run with its cause.
+func TestDeliveryJournalRecordsTheProductionSoak(t *testing.T) {
+	for _, cause := range []string{"soak-smoke-failed", "soak-restart", "soak-unready"} {
+		d := newDeliveryFixture(t)
+		ctx := context.Background()
+		if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-villains"}}); err != nil {
+			t.Fatal(err)
+		}
+		run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+		if err != nil || !ok {
+			t.Fatal("claim", ok, err)
+		}
+		if err := d.delivery.AdvanceDelivery(ctx, &run, store.StageProductionVerify); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.delivery.BeginDeliveryEffect(ctx, &run, store.EffectSoak, store.DeliveryIntent{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.delivery.BeginDeliveryEffect(ctx, &run, store.EffectSoak, store.DeliveryIntent{}); !errors.Is(err, store.ErrDeliveryEffectRecorded) {
+			t.Fatal("a soak recorded twice", err)
+		}
+		if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectSoak, store.DeliveryOutcome{Outcome: store.OutcomeFailed, Diagnostic: cause}); err != nil {
+			t.Fatal(cause, err)
+		}
+		if err := d.delivery.FinishDelivery(ctx, &run, store.DeliveryFailed, "rolled-back", cause); err != nil {
+			t.Fatal(cause, err)
+		}
+		effects, err := d.delivery.ReadDeliveryEffects(ctx, run.ID)
+		if err != nil || len(effects) != 1 || effects[0].Kind != store.EffectSoak || effects[0].Diagnostic != cause {
+			t.Fatal(effects, err)
+		}
+		state, err := d.delivery.ReadDeliveryRun(ctx, run.ID)
+		if err != nil || state.State != store.DeliveryFailed || state.Reason != "rolled-back" || state.Cause != cause {
+			t.Fatal(state, err)
+		}
+	}
+}
+
 // A merge whose run never built (superseded) leaves a refresh pending for the
 // newer run that carries it, until a later build or refresh succeeds.
 func TestDeliveryRefreshPendingFollowsUnbuiltOlderRuns(t *testing.T) {

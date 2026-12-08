@@ -232,16 +232,7 @@ func (k KubeCluster) ListPods(ctx context.Context, namespace string, selector ma
 			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &p); err != nil {
 				return nil, err
 			}
-			pod := Pod{Name: p.Name, Terminating: p.DeletionTimestamp != nil}
-			for _, c := range p.Status.Conditions {
-				if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
-					pod.Ready = true
-				}
-			}
-			for _, c := range p.Status.ContainerStatuses {
-				pod.Containers = append(pod.Containers, PodContainer{Name: c.Name, ImageID: c.ImageID, Ready: c.Ready})
-			}
-			pods = append(pods, pod)
+			pods = append(pods, podOf(&p))
 		}
 		// Every page: a later page may hold a pod on another digest.
 		if options.Continue = list.GetContinue(); options.Continue == "" {
@@ -249,6 +240,21 @@ func (k KubeCluster) ListPods(ctx context.Context, namespace string, selector ma
 		}
 	}
 	return pods, nil
+}
+
+// podOf reports a pod's UID, readiness (the Ready condition), termination
+// and its containers' image IDs, readiness and restart counts.
+func podOf(p *corev1.Pod) Pod {
+	pod := Pod{Name: p.Name, UID: string(p.UID), Terminating: p.DeletionTimestamp != nil}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			pod.Ready = true
+		}
+	}
+	for _, c := range p.Status.ContainerStatuses {
+		pod.Containers = append(pod.Containers, PodContainer{Name: c.Name, ImageID: c.ImageID, Ready: c.Ready, RestartCount: c.RestartCount})
+	}
+	return pod
 }
 
 // patchError classifies a Deployment patch error: a refused test operation
