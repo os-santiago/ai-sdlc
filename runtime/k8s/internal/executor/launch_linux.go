@@ -284,7 +284,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// continues while the generation's budgets allow, and is labeled
 	// otherwise. Every other exit of the first run is returned as before.
 	if end.err == nil && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
-		end = buildChecked(runCtx, a, p, stop, env, prompt, started, tail, end)
+		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
 	}
 	label, err, byStop := end.label, end.err, end.byStop
 	// SCC's original termination, for the operator log only (issue #1030):
@@ -314,9 +314,10 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if stoppedOnRequest(byStop, err, runCtx.Err() != nil) {
 		return ModelFailureExitCode
 	}
-	// A continuation that failed on its own leaves the earlier run's
-	// finished change, exported as unbuilt (continuationExit).
-	if end.salvage && runCtx.Err() == nil {
+	// A continuation that failed on its own, or that the run's own time
+	// cut, exports the earlier run's finished change, restored from its
+	// snapshot, as unbuilt (continuationExit).
+	if end.salvage {
 		return UnbuiltFinalEditExitCode
 	}
 	var exit *exec.ExitError
@@ -366,9 +367,12 @@ func runGeneration(runCtx context.Context, p Profile, stop Stop, env, args []str
 // while the final candidate holds an unbuilt final edit and buildNudge
 // allows, SCC runs again with the original prompt and BuildCheckNote, its
 // summary of the earlier run moved aside so the tools server of the new run
-// waits for the new summary. It returns the last run's end, unbuilt when the
-// generation still ends cleanly with such an edit.
-func buildChecked(runCtx context.Context, a Assignment, p Profile, stop Stop, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
+// waits for the new summary. The finished candidate is kept as a snapshot
+// first (snapshotWorkspace); a continuation that fails on its own, or that
+// the run's own time cuts (runCtx), gets that candidate restored, within the
+// launcher's own bound (ctx), and is salvaged. It returns the last run's end,
+// unbuilt when the generation still ends cleanly with such an edit.
+func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Stop, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
 	diff := generatortools.GitCandidate("/usr/bin/git", WorkspaceDirectory+"/git", WorkspaceDirectory+"/repository", WorkspaceDirectory+"/tmp")
 	summary := SummaryFile(WorkspaceDirectory)
 	usedSteps, readable := 0, true
@@ -388,8 +392,12 @@ func buildChecked(runCtx context.Context, a Assignment, p Profile, stop Stop, en
 		}
 		original, err := os.ReadFile(prompt)
 		continued := fmt.Sprintf("%s/run/prompt-build-check-%d.md", WorkspaceDirectory, n+1)
-		if err != nil || os.WriteFile(continued, append(original, BuildCheckNote(modules)...), 0600) != nil ||
-			os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
+		if err != nil || os.WriteFile(continued, append(original, BuildCheckNote(modules)...), 0600) != nil {
+			end.unbuilt = true
+			return end
+		}
+		finished, err := snapshotWorkspace(runCtx, WorkspaceDirectory)
+		if err != nil || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
 			end.unbuilt = true
 			return end
 		}
@@ -403,6 +411,11 @@ func buildChecked(runCtx context.Context, a Assignment, p Profile, stop Stop, en
 			clean, salvage := continuationExit(code)
 			if !clean {
 				end.salvage = salvage && !end.byStop
+				if end.salvage {
+					// Best effort: a restore that fails exports the
+					// workspace as it is, which verification decides.
+					_ = restoreWorkspace(ctx, WorkspaceDirectory, finished)
+				}
 				return end
 			}
 			end.err = nil

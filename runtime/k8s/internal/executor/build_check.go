@@ -128,10 +128,12 @@ func unbuiltModules(spec generatortools.Spec, diff string, diffErr error, record
 // continuationExit maps a continuation's SCC exit to the launcher's: a
 // clean exit and SCC's no-change exit 10 (the continuation itself may change
 // nothing; the workspace holds the earlier run's change) are clean (ok);
-// the budget exit 22, SCC's livelock 23 and the controller's stop keep their
-// meaning (the caller maps them as for the first run); any other failure of
-// the continuation exports the finished earlier change as unbuilt (salvage),
-// unless the run's own time had ended.
+// the budget exit 22 and SCC's livelock 23 keep their meaning (the caller
+// maps them as for the first run: SCC ended between steps, so the workspace
+// holds what the continuation's completed steps wrote); any other end,
+// including a kill when the run's own time ran out (-1), salvages: the
+// earlier run's finished change is restored from its snapshot and exported
+// as unbuilt. A controller's stop is the caller's (stoppedOnRequest).
 func continuationExit(code int) (clean, salvage bool) {
 	switch code {
 	case 0, candidate.NoChangeExitCode:

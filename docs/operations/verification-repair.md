@@ -606,11 +606,14 @@ makes no model call of its own:
 2. **Comparison.** The launcher diffs the final workspace the same way and
    groups each changed path under the most specific declared target that
    contains it (paths outside every target are ignored; a module whose
-   changes are only `.md`, `.adoc`, `.rst` or `.txt` files needs no build). A
-   module has an **unbuilt final edit** when no passing run on it, on a parent
-   target or on `.` exists, or when its file sections differ from those of the
-   last such passing run. A run that failed, timed out or was refused does
-   not count.
+   changes are only `.md`, `.adoc` or `.rst` files outside any `src`
+   directory needs no build; plain text and anything under `src` can be a
+   resource a build reads). A module has an **unbuilt final edit** when no
+   passing run on its own target exists, or when its file sections differ
+   from those of the last such passing run. A run on a parent target or on `.`
+   does not count for a module below it: its reviewed Maven arguments can be
+   non-recursive (`-N`), and the record holds no proof of what it compiled. A
+   run that failed, timed out or was refused does not count either.
 3. **Continuation.** If modules have an unbuilt final edit and the
    generation still has budget, the launcher starts SCC once more on the same
    workspace, with the original prompt followed by a fixed note naming the
@@ -633,9 +636,15 @@ makes no model call of its own:
 
 Every other end is unchanged: the step-budget, time-budget, livelock and
 model-failure exits of the first SCC run are returned as before, and a
-continuation's own budget, livelock or stop exit maps the same way. A
-continuation that fails in any other way (for example a provider error) still
-exports the earlier run's finished change, labeled `unbuilt-final-edit`. When
+continuation's own budget, livelock or stop exit maps the same way (SCC ended
+between steps, so the workspace holds the continuation's completed steps).
+Before each continuation the launcher keeps the finished candidate as a Git
+tree object in the generation's Git directory (written from a private index,
+ignored files included, with the generation's pinned Git environment). A
+continuation that fails in any other way (for example a provider error, or a
+kill when the run's own time ran out) gets that candidate restored exactly
+and exported, labeled `unbuilt-final-edit`, so half of a fix never replaces
+the finished change. A restore that fails exports the workspace as it is. When
 the candidate cannot be diffed (over 768 KiB) the check cannot tell, and the
 clean exit stands.
 

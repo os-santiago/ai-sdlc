@@ -83,6 +83,8 @@ func TestUnbuiltModulesNeedsAPassingRunCoveringTheModule(t *testing.T) {
 		"failed":       {{Target: "a", Status: 200, Passed: false, Sections: SectionDigests(diff)}},
 		"refused":      {{Target: "a", Status: 429, Passed: true, Sections: SectionDigests(diff)}},
 		"other module": {passed("b", diff)},
+		// A root run can be non-recursive (-N): it never covers a module.
+		"root": {passed(".", diff)},
 	} {
 		if got := UnbuiltModules(spec, diff, records); !slices.Equal(got, []string{"a"}) {
 			t.Fatal(name, got)
@@ -90,7 +92,6 @@ func TestUnbuiltModulesNeedsAPassingRunCoveringTheModule(t *testing.T) {
 	}
 	for name, records := range map[string][]BuildRecord{
 		"module":                   {passed("a", diff)},
-		"root":                     {passed(".", diff)},
 		"failed then passed":       {{Target: "a", Status: 200, Sections: SectionDigests(diff)}, passed("a", diff)},
 		"passed then other passed": {passed("a", diff), passed("b", diff)},
 	} {
@@ -98,14 +99,22 @@ func TestUnbuiltModulesNeedsAPassingRunCoveringTheModule(t *testing.T) {
 			t.Fatal(name, got)
 		}
 	}
-	// A run on a parent target covers the modules below it; a run on a
-	// module never covers the root module's own files.
+	// Only a run on the module's own target covers it: a module run never
+	// covers the root module's own files, and a parent run never covers a
+	// module below it.
 	nested := section("svc/c/C.java", "x") + section("pom.xml", "root")
 	if got := UnbuiltModules(spec, nested, []BuildRecord{passed("svc/c", nested)}); !slices.Equal(got, []string{"."}) {
 		t.Fatal("nested", got)
 	}
-	if got := UnbuiltModules(buildSpec("svc", "svc/c"), section("svc/c/C.java", "x"), []BuildRecord{passed("svc", section("svc/c/C.java", "x"))}); len(got) != 0 {
+	if got := UnbuiltModules(spec, nested, []BuildRecord{passed(".", nested), passed("svc/c", nested)}); len(got) != 0 {
+		t.Fatal("both built", got)
+	}
+	if got := UnbuiltModules(buildSpec("svc", "svc/c"), section("svc/c/C.java", "x"), []BuildRecord{passed("svc", section("svc/c/C.java", "x"))}); !slices.Equal(got, []string{"svc/c"}) {
 		t.Fatal("parent target", got)
+	}
+	// A manifest that declares only "." builds every path through it.
+	if got := UnbuiltModules(buildSpec("."), nested, []BuildRecord{passed(".", nested)}); len(got) != 0 {
+		t.Fatal("root only", got)
 	}
 }
 
@@ -131,9 +140,15 @@ func TestUnbuiltModulesComparesWithTheLastPassingRun(t *testing.T) {
 
 func TestUnbuiltModulesIgnoresDocumentationAndUndeclaredPaths(t *testing.T) {
 	spec := buildSpec("a")
-	for _, diff := range []string{section("a/README.md", "doc") + section("a/notes.TXT", "n"), section("other/X.java", "x"), section("docs/guide.adoc", "g"), ""} {
+	for _, diff := range []string{section("a/README.md", "doc") + section("a/docs/guide.ADOC", "n"), section("other/X.java", "x"), section("docs/guide.adoc", "g"), ""} {
 		if got := UnbuiltModules(spec, diff, nil); len(got) != 0 {
 			t.Fatal(diff, got)
+		}
+	}
+	// Plain text and documents under src can be resources a build reads.
+	for _, p := range []string{"a/src/test/resources/fixture.txt", "a/notes.txt", "a/src/main/resources/templates/page.md"} {
+		if got := UnbuiltModules(spec, section(p, "r"), nil); !slices.Equal(got, []string{"a"}) {
+			t.Fatal(p, got)
 		}
 	}
 	// A documentation change beside a source change is part of the module.

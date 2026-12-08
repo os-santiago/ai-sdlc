@@ -175,18 +175,26 @@ func quotedEnd(s string) int {
 	return -1
 }
 
-// docExtensions are file kinds no build compiles or tests: a change limited
-// to them needs no build.
-var docExtensions = []string{".md", ".adoc", ".rst", ".txt"}
+// docExtensions are documentation file kinds: a change limited to them,
+// outside any src directory, needs no build. Plain text is not one of them
+// (it is often a test resource), and neither is a document under src, which
+// a build can package or read.
+var docExtensions = []string{".md", ".adoc", ".rst"}
 
 // buildRelevant reports whether a changed path can affect a build.
 func buildRelevant(p string) bool {
+	if p == "src" || strings.HasPrefix(p, "src/") || strings.Contains(p, "/src/") {
+		return true
+	}
 	return !slices.Contains(docExtensions, strings.ToLower(path.Ext(p)))
 }
 
-// covers reports whether a run on target builds the files of module.
+// covers reports whether a run on target builds the files of module. Only a
+// run on the module itself does: a parent target's run need not build the
+// modules below it (its reviewed Maven arguments can be non-recursive, -N),
+// and the record holds no proof of what a run compiled.
 func covers(target, module string) bool {
-	return target == "." || target == module || strings.HasPrefix(module, target+"/")
+	return target == module
 }
 
 // moduleOf returns the most specific declared target containing p, or "".
@@ -238,9 +246,9 @@ func moduleSections(targets []string, sections map[string]string) map[string]map
 // covering the module built, or that no passing run covered: the modules with
 // an unbuilt final edit. Each changed path belongs to the most specific
 // declared target containing it; a path outside every target is ignored, as
-// is a module whose changes are documentation only (docExtensions). A run on
-// a target covers that module, the modules below it, and every module for
-// target ".". A module whose changes were all reverted needs no build.
+// is a module whose changes are documentation only (docExtensions). Only a
+// run on the module's own target covers it (covers). A module whose changes
+// were all reverted needs no build.
 func UnbuiltModules(spec Spec, diff string, records []BuildRecord) []string {
 	targets := BuildTargets(spec)
 	final := moduleSections(targets, SectionDigests(diff))

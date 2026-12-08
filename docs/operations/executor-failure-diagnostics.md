@@ -366,8 +366,11 @@ SCC's clean exit: a declared module whose files changed after its last passing
 While the generation's step, time and tool budgets allow, SCC runs again (at
 most twice) with a fixed note asking for those builds. Exit 28 is what remains:
 SCC finished cleanly, the final candidate still holds an unbuilt final edit,
-and no continuation fits (or the last one also ended that way, or failed on
-its own). It is the launcher's own code, outside SCC's documented codes.
+and no continuation fits (or the last one also ended that way). A
+continuation that failed on its own, or was killed when the run's own time ran
+out, also exits 28, after the launcher restored the finished candidate it
+kept before that continuation. It is the launcher's own code, outside SCC's
+documented codes.
 
 The controller handles it like the [livelock exit 23](#livelock-exit-23): it
 retains the observation (code 28) first, exports and captures with every bound
