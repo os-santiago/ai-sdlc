@@ -426,7 +426,7 @@ summary. The behavior proof binds both, and they must agree
 
 A decision without the rule encodes exactly as before. The flow console's
 verification verdict does not name the mode yet: the journal it reads keeps a
-passed verification's reason empty by schema. Follow-up work tracks this.
+passed verification's reason empty by schema (follow-up #1090).
 
 **Security argument.** The rule accepts no change that a test could observe
 other than the version update itself. The version-update grammar admits
