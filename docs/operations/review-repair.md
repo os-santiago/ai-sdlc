@@ -61,7 +61,10 @@ captured the same way with `generationEnded=time-budget`, see
 [time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26),
 and one that SCC stops on repeated identical actions with
 `generationEnded=livelock`, see
-[livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23))
+[livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23), and one
+whose model call fails at the provider or its deadline with
+`generationEnded=model-failure`, see
+[model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27))
 and goes through the same verification and
 review, instead of having a model call refused, which ends the generation
 without a candidate. `ActivateModel` derives the first attempt's allocation

@@ -115,7 +115,9 @@ release.
 - **Worker log.** A captured candidate logs
   `candidate reconciliation: candidate-captured generationEnded=step-budget trace=n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2`.
   A time-budget candidate logs `generationEnded=time-budget` the same way, and
-  a livelock candidate (SCC's exit 23) `generationEnded=livelock`.
+  a livelock candidate (SCC's exit 23) `generationEnded=livelock`, and a
+  candidate exported after a failed model call (exit 27)
+  `generationEnded=model-failure`.
   A step-budget or livelock run that left no change, and so was not captured, adds
   `trace=...` to its `stopped safely: worker-exit` line. So does a generation
   whose capture was refused, for example

@@ -19,8 +19,9 @@ type CandidateRecord struct {
 	// GenerationEnded is empty for a clean generator exit,
 	// candidate.GenerationEndedStepBudget when the generator ended on its
 	// tool-step budget, candidate.GenerationEndedTimeBudget when it ended
-	// on its time budget and candidate.GenerationEndedLivelock when SCC ended
-	// it on its livelock detection. It is derived from the durable export receipt and the
+	// on its time budget, candidate.GenerationEndedLivelock when SCC ended
+	// it on its livelock detection and candidate.GenerationEndedModelFailure
+	// when the launcher stopped it after a failed model call. It is derived from the durable export receipt and the
 	// retained worker-exit observation, for evaluation only.
 	GenerationEnded string
 	// Trace is the stored generation step trace (steptrace.Record.Encode),
@@ -96,8 +97,20 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
 		if json.Unmarshal(receiptRaw, &receipt) != nil || receipt.UID != pod || receipt.ExitCode == nil || receipt.Digest != result.ExportSHA256 || receipt.Bytes != result.ExportBytes {
 			return ErrExecution
 		}
+		modelFailure := false
 		switch *receipt.ExitCode {
 		case 0:
+		case candidate.ModelFailureExitCode:
+			// A generation the launcher stopped after a failed model call
+			// (#1054) is captured only with its model-failure exit retained
+			// for the same Pod, and only with that failed call's durable
+			// state, checked with the ledger below.
+			var observed bool
+			if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_failures WHERE request_id=$1 AND pod_uid=$2 AND exit_code=$3)`, l.Claim.ID, pod, *receipt.ExitCode).Scan(&observed) != nil || !observed {
+				return ErrExecution
+			}
+			result.GenerationEnded = candidate.GenerationEnded(*receipt.ExitCode)
+			modelFailure = true
 		case candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode:
 			// A budget exit (step or time) or a livelock exit is captured only with its
 			// worker-exit observation already retained for the same Pod and
@@ -111,7 +124,18 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
 			return ErrExecution
 		}
 		ledger, e := lockModel(ctx, tx, allocationID)
-		if e != nil || ledger.state != "active" {
+		if e != nil {
+			return ErrExecution
+		}
+		// A model-failure generation's live ledger was stopped by its failed
+		// call's uncertain outcome (StopModelCall), and by nothing else.
+		if modelFailure {
+			column, key := ledger.budgetKey()
+			var reason string
+			if ledger.state != "stopped" || tx.QueryRowContext(ctx, `SELECT stop_reason FROM `+ledger.budgetTable()+` WHERE `+column+`=$1`, key).Scan(&reason) != nil || reason != "uncertain-outcome" {
+				return ErrExecution
+			}
+		} else if ledger.state != "active" {
 			return ErrExecution
 		}
 		var work string
@@ -123,10 +147,19 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
  `, l.Claim.ID, allocationID, pod, d.SourceSHA).Scan(&work) != nil || work != ledger.workItem {
 			return ErrExecution
 		}
-		var pending int
-		if tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE c.state<>'completed' OR c.response_handed_off_at IS NULL)
+		// Every call was answered and handed off, except, for a model-failure
+		// generation, exactly its failed call: this allocation's last call,
+		// abandoned (stopped or ambiguous) and never handed off, so no
+		// response for it ever reached the worker.
+		var pending, failed int
+		if tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE c.state<>'completed' OR c.response_handed_off_at IS NULL),
+ count(*) FILTER (WHERE c.allocation_id=$3::uuid AND c.state IN ('stopped','ambiguous') AND c.response_handed_off_at IS NULL
+  AND c.sequence=(SELECT max(last.sequence) FROM model_calls last WHERE last.allocation_id=$3::uuid))
  FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1
- AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id)))`, work, ledger.derived, allocationID).Scan(&result.ModelCalls, &pending) != nil || pending != 0 || result.ModelCalls < 1 || result.ModelCalls > 128 {
+ AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id)))`, work, ledger.derived, allocationID).Scan(&result.ModelCalls, &pending, &failed) != nil || result.ModelCalls < 1 || result.ModelCalls > 128 {
+			return ErrExecution
+		}
+		if (!modelFailure && pending != 0) || (modelFailure && (pending != 1 || failed != 1)) {
 			return ErrExecution
 		}
 		// An external review repair child, and only one, records its

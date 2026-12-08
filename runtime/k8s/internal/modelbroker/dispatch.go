@@ -386,6 +386,20 @@ func SafeFailureStage(stage string) string {
 	return "unknown"
 }
 
+// ModelFailureStage reports a failed model call whose generation may still be
+// salvaged (#1054): the provider call failed or exceeded its deadline
+// ("provider": a gateway deadline, or a backend failure after the gateway's
+// own retry), or the call's deadline left no time to dispatch it
+// ("deadline"). In both the broker abandoned the call before any response
+// existed, so nothing is, or ever will be, published to the worker for it.
+// Every other stop (authorization, reservation, storage, any publication
+// step, where a response may already have reached the worker) is not.
+// Deliver still stops uncertain either way; this names only which stops the
+// controller may follow by ending the worker and exporting its workspace.
+func ModelFailureStage(stage string) bool {
+	return stage == "provider" || stage == "deadline"
+}
+
 // A bounded container exit code (0-255), without leading zeros.
 var publicationWorkerExit = regexp.MustCompile(`^publication-worker-exit-(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])$`)
 

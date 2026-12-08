@@ -143,3 +143,20 @@ func TestExportedExitCodesAndTheirMarkers(t *testing.T) {
 		}
 	}
 }
+
+// The launcher's model-failure stop code (#1054) has its own marker but is
+// not exported on its own: only a stop the controller requested after a
+// failed model call is, so ExportedExitCode stays false for it.
+func TestModelFailureExitCodeIsMarkedButNotExportedOnItsOwn(t *testing.T) {
+	if ExportedExitCode(ModelFailureExitCode) || BudgetExitCode(ModelFailureExitCode) {
+		t.Fatal("model-failure code exported on its own")
+	}
+	if GenerationEnded(ModelFailureExitCode) != GenerationEndedModelFailure {
+		t.Fatal("marker", GenerationEnded(ModelFailureExitCode))
+	}
+	for _, code := range []int32{StepBudgetExitCode, TimeBudgetExitCode, LivelockExitCode, NoChangeExitCode, 20, 21, 22, 124} {
+		if code == ModelFailureExitCode {
+			t.Fatal("ambiguous exit code", code)
+		}
+	}
+}

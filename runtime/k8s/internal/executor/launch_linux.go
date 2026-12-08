@@ -278,7 +278,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	started := time.Now()
 	tail := &stderrTail{}
-	label, err := runObserved(runCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
+	sccCtx, stopSCC := context.WithCancel(runCtx)
+	defer stopSCC()
+	// A generation can be stopped by the controller after a failed model
+	// call (#1054): the watch kills SCC's process group through sccCtx.
+	stopped := watchStop(sccCtx, p, Stop{StopVersion, start.PodUID, assignmentDigest}, stopSCC)
+	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
+	byStop := stopped()
 	// SCC's original termination, for the operator log only (issue #1030):
 	// the exit codes below collapse most of it to 1 or 124. Written on every
 	// end, so a record SCC or its tools wrote is overwritten; a successful
@@ -297,6 +303,11 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return 1
 		}
 		return 0
+	}
+	// SCC killed on the controller's stop, before its own time ran out: the
+	// generation ended on a failed model call, not on an error of its own.
+	if stoppedOnRequest(byStop, err, runCtx.Err() != nil) {
+		return ModelFailureExitCode
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
@@ -317,6 +328,42 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 124
 	}
 	return 1
+}
+
+// stoppedOnRequest reports a run that ended because the launcher killed SCC on
+// the controller's stop (byStop, from watchStop): runObserved reports the kill
+// as ErrProcess, and the run's own time had not run out (runEnded), which
+// keeps its 124. An exit SCC made on its own, even one racing the stop, keeps
+// its own code.
+func stoppedOnRequest(byStop bool, err error, runEnded bool) bool {
+	return byStop && errors.Is(err, ErrProcess) && !runEnded
+}
+
+// stopDirectory is where watchStop looks for the marker; a variable only for
+// tests.
+var stopDirectory = WorkspaceDirectory
+
+// watchStop watches for the controller's stop marker (WatchStop) while a
+// generation's SCC runs, and calls kill when it appears. The returned function
+// ends the watch and reports whether the marker was seen before SCC ended; it
+// must be called once SCC has ended. Reviews are never stopped this way.
+func watchStop(ctx context.Context, p Profile, expected Stop, kill context.CancelFunc) func() bool {
+	if p.Version != ProfileVersion {
+		return func() bool { return false }
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	seen := make(chan bool, 1)
+	go func() {
+		found := WatchStop(ctx, stopDirectory, expected) == nil
+		if found {
+			kill()
+		}
+		seen <- found
+	}()
+	return func() bool {
+		cancel()
+		return <-seen
+	}
 }
 
 // terminationMessagePath is TerminationMessagePath; a variable only for tests.

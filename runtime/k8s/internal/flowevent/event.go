@@ -153,7 +153,7 @@ var attributeKeys = map[string]bool{
 	// n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2).
 	"trace": true,
 	// v3: how a captured candidate's generation ended when it was not a
-	// clean exit: step-budget, time-budget or livelock.
+	// clean exit: step-budget, time-budget, livelock or model-failure.
 	"generationEnded": true,
 }
 
