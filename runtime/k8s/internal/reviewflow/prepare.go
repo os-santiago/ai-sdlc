@@ -377,6 +377,9 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
+	if d.Reason == repositorytests.DependencyMaintenance && s.DependencyMaintenance {
+		text += " This verification passed in dependency maintenance mode (an installation policy), not by a failing test: no test fails on the base code. It passed only because the candidate changes no test file, every other change upgrades a dependency to a strictly newer release resolved into a sealed overlay, and the repository's existing, unchanged test suite passes on the base code and on the candidate. That shows only that the existing tests still pass, not that behaviour is unchanged where they do not reach, nor that the update is the one requested or safe: judge whether the version changes match the issue, and request changes for anything else."
+	}
 	if s.Weak {
 		text += " This is a weak result (no per-test report): it shows only that the changed tests fail on the base code. Judge whether they test the requested behaviour, rather than failing for another reason."
 	}
@@ -398,6 +401,18 @@ func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) strin
 	}
 	note := "\n\nThe candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(d.Summary.DependencyVersionChanges) +
 		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	var other []project.DependencyVersionChange
+	for _, c := range d.Summary.DependencyVersionChanges {
+		if !repositorytests.Upgrade(c) {
+			other = append(other, c)
+		}
+	}
+	if len(other) > 0 {
+		// The direction is flagged: a downgrade or a removal is rarely what
+		// an upgrade issue asks for.
+		note += " Not an upgrade to a strictly newer release (a downgrade, a removed version, or versions that cannot be ordered): " +
+			dependencyVersionList(other) + ". Judge whether that is intended."
+	}
 	if len(body)+len(note) > executor.MaxBodyBytes {
 		return ""
 	}

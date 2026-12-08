@@ -16,6 +16,7 @@ import (
 	"errors"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -32,8 +33,32 @@ const Recipe = "repository-tests/v1"
 // new manifest digest the signed authority revision already binds. v2 adds
 // the compile-failure rule (see CompileErrors); v3 accepts a dependency
 // version update of a pom.xml (see Change.VersionOnly); v4 also accepts a
-// property version update of a pom.xml (project.PropertyReferencesIsolated).
-const RulesVersion = "decide/v4"
+// property version update of a pom.xml (project.PropertyReferencesIsolated);
+// v5 adds the dependency maintenance rule (see DecideWith), which applies
+// only when the installation enables it (Policy) and otherwise decides
+// exactly as v4.
+const RulesVersion = "decide/v5"
+
+// DependencyMaintenance is the reason of a decision that passed by the
+// dependency maintenance rule (see DecideWith) rather than by a test that
+// fails on the base code. It is the only reason a passed decision carries.
+const DependencyMaintenance = "dependency-maintenance"
+
+// Policy is the installation's verification policy: operator configuration,
+// never read from the repository's manifest, so a repository cannot relax
+// its own gate. The zero value is the default policy.
+type Policy struct {
+	// DependencyMaintenance enables the dependency maintenance rule
+	// (installer --verification-dependency-maintenance,
+	// docs/architecture/generic-inner-loop.md#dependency-maintenance).
+	DependencyMaintenance bool
+}
+
+// PassedReason reports whether reason is one a passed decision may carry:
+// "" (a test fails on the base code) or DependencyMaintenance.
+func PassedReason(reason string) bool {
+	return reason == "" || reason == DependencyMaintenance
+}
 
 // Bounds of one runner result line.
 const (
@@ -223,6 +248,11 @@ type Evidence struct {
 	Cross     Run
 	Candidate []Run
 	Changes   []Change
+	// Overlay reports that the candidate runs mounted a sealed dependency
+	// overlay: the releases its dependency version changes need, resolved
+	// by the trusted resolution stage from those changes' coordinates only.
+	// Only the dependency maintenance rule reads it.
+	Overlay bool
 }
 
 // Decision is the verification outcome and its reviewable summary.
@@ -268,6 +298,11 @@ type Summary struct {
 	// project.MaxDependencyVersionChanges. The reviewer judges whether the
 	// update is the one requested.
 	DependencyVersionChanges []project.DependencyVersionChange `json:"dependencyVersionChanges,omitempty"`
+	// DependencyMaintenance marks a decision that passed by the dependency
+	// maintenance rule (omitted otherwise, so other summaries are
+	// unchanged): no test fails on the base code, and the reviewer must
+	// judge whether the update is the one requested and safe.
+	DependencyMaintenance bool `json:"dependencyMaintenance,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -330,7 +365,41 @@ type Summary struct {
 // their module did not compile (they are in the baseline report). What the
 // rule cannot show is that the tests check the requested behaviour; the
 // summary marks it for the reviewer.
+//
+// Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
+	return DecideWith(v, e, Policy{})
+}
+
+// DecideWith is Decide under the installation's Policy. With
+// Policy.DependencyMaintenance, a candidate that Decide would refuse with
+// "no-test-change" or "no-failing-test" passes instead, with the reason
+// DependencyMaintenance and Summary.DependencyMaintenance set, when all of
+// these hold (otherwise the refusal stands, unchanged):
+//
+//   - the candidate changes no test file at all (added, modified or
+//     deleted, test resources included): the existing suite, unchanged, is
+//     the only evidence, so the candidate cannot rewrite it;
+//   - every other change is an accepted dependency version update
+//     (Change.VersionOnly, the same rule that keeps it from being a harness
+//     change), and no non-test file is added or deleted;
+//   - at least one dependency version changes (DependencyVersionChanges is
+//     not empty), every change is an upgrade to a strictly newer release
+//     (Upgrade: no downgrade, no removal of a pinned version), and the
+//     candidate ran with a sealed overlay (Evidence.Overlay);
+//   - the manifest declares a JUnit report, and the baseline, the cross run
+//     and every candidate run exit zero, the candidate's report lists at
+//     least one passing test and no regression: the unchanged suite passes
+//     on the candidate offline and on the base code;
+//   - the version changes fit project.MaxDependencyVersionChanges (a larger
+//     update already is a harness change).
+//
+// Every earlier refusal (incomplete evidence, harness change, deleted test,
+// uncertain, candidate failure, missing report, regression) and the
+// analysis rule apply as before. The rule accepts no change a test could
+// observe other than the version update itself: the reviewer is told the
+// decision passed in maintenance mode and judges the update.
+func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	report := v.Result.JUnitPath != ""
 	s := Summary{BaselineExitCode: e.Baseline.ExitCode, CrossExitCode: e.Cross.ExitCode, CandidateRuns: len(e.Candidate),
 		TestReport: report, Weak: !report, BaselineFailing: e.Baseline.ExitCode != 0, ChangedTestFiles: []string{},
@@ -359,11 +428,17 @@ func Decide(v project.Verification, e Evidence) Decision {
 	// The summary's test file list is computed from the whole delta first,
 	// so it is canonical whatever the decision.
 	tests, deleted, harness := map[string]bool{}, false, false
+	// other: a non-test change that is not an accepted version update,
+	// which the dependency maintenance rule refuses.
+	other := false
 	for _, change := range e.Changes {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
 		}
 		update := versionUpdate(v, change)
+		if !update && !v.MatchesTest(change.Path) {
+			other = true
+		}
 		if v.MatchesHarness(change.Path) && !update {
 			harness = true
 		}
@@ -395,12 +470,26 @@ func Decide(v project.Verification, e Evidence) Decision {
 		// stays a harness change.
 		s.DependencyVersionChanges, harness = nil, true
 	}
+	// maintenance is the part of the dependency maintenance rule the delta
+	// decides; the runs decide the rest (see maintenancePass).
+	maintenance := policy.DependencyMaintenance && report && !other && !harness && !deleted && e.Overlay &&
+		len(tests) == 0 && len(s.DependencyVersionChanges) > 0 && allUpgrades(s.DependencyVersionChanges)
+	maintenancePass := func() (Decision, bool) {
+		if !maintenance || e.Baseline.ExitCode != 0 || e.Cross.ExitCode != 0 || s.Regressions != 0 || !anyPass(e.Candidate[0].Tests) {
+			return Decision{}, false
+		}
+		s.DependencyMaintenance = true
+		if s.AnalysisNewFailures > 0 {
+			return result(false, "candidate-analysis"), true
+		}
+		return result(true, DependencyMaintenance), true
+	}
 	switch {
 	case harness:
 		return result(false, "harness-changed")
 	case deleted:
 		return result(false, "test-deleted")
-	case len(tests) == 0:
+	case len(tests) == 0 && !maintenance:
 		return result(false, "no-test-change")
 	}
 	first := e.Candidate[0]
@@ -450,7 +539,16 @@ func Decide(v project.Verification, e Evidence) Decision {
 		if s.Regressions > 0 {
 			return result(false, "regression")
 		}
-		if s.FailToPass == 0 {
+		// Without a changed test (reached only when the delta qualifies for
+		// the dependency maintenance rule) a test failing on the base code
+		// never passes the candidate: only that rule can.
+		if s.FailToPass == 0 || len(tests) == 0 {
+			if d, ok := maintenancePass(); ok {
+				return d
+			}
+			if len(tests) == 0 {
+				return result(false, "no-test-change")
+			}
 			return result(false, "no-failing-test")
 		}
 		return pass()
@@ -553,6 +651,58 @@ func completeAnalysis(v project.Verification, e Evidence) bool {
 		}
 	}
 	return true
+}
+
+// allUpgrades reports whether every change is an Upgrade.
+func allUpgrades(changes []project.DependencyVersionChange) bool {
+	for _, c := range changes {
+		if !Upgrade(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// releaseNumbers is the leading numeric release of a version ("2.25.0" of
+// "2.25.0.Final") and its remainder (".Final").
+var releaseNumbers = regexp.MustCompile(`^([0-9]{1,9}(?:\.[0-9]{1,9}){0,7})(.*)$`)
+
+// Upgrade reports whether a dependency version change moves to a strictly
+// newer release: both versions start with a dotted numeric release, their
+// remainders (qualifiers such as ".Final" or "-jre") are identical, and the
+// new release is greater, comparing numbers one by one with missing ones
+// read as zero. A removed version (To == ""), a downgrade, an equal
+// release, a changed qualifier or a version this cannot order is not an
+// upgrade.
+func Upgrade(c project.DependencyVersionChange) bool {
+	from, to := releaseNumbers.FindStringSubmatch(c.From), releaseNumbers.FindStringSubmatch(c.To)
+	if from == nil || to == nil || from[2] != to[2] {
+		return false
+	}
+	a, b := strings.Split(from[1], "."), strings.Split(to[1], ".")
+	for i := 0; i < len(a) || i < len(b); i++ {
+		x, y := 0, 0
+		if i < len(a) {
+			x, _ = strconv.Atoi(a[i])
+		}
+		if i < len(b) {
+			y, _ = strconv.Atoi(b[i])
+		}
+		if x != y {
+			return y > x
+		}
+	}
+	return false
+}
+
+// anyPass reports whether a report lists a passing test.
+func anyPass(tests map[string]string) bool {
+	for _, status := range tests {
+		if status == Pass {
+			return true
+		}
+	}
+	return false
 }
 
 func sameTests(a, b map[string]string) bool {

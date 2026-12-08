@@ -231,6 +231,14 @@ const maxRunDiagnostics = 1 + 3
 // setStage follows the stage the controller reports on a stop.
 func compareRuns(v project.Verification, changes []repositorytests.Change, collect func(run string) ([]repositorytests.Run, []byte, error),
 	fence func() error, setStage func(string)) (repositorytests.Decision, map[string]string, error) {
+	return compareRunsWith(v, changes, repositorytests.Policy{}, false, collect, fence, setStage)
+}
+
+// compareRunsWith is compareRuns under the installation's verification
+// policy; overlay reports that the candidate runs mounted a sealed
+// dependency overlay (repositorytests.Evidence.Overlay).
+func compareRunsWith(v project.Verification, changes []repositorytests.Change, policy repositorytests.Policy, overlay bool,
+	collect func(run string) ([]repositorytests.Run, []byte, error), fence func() error, setStage func(string)) (repositorytests.Decision, map[string]string, error) {
 	setStage("results")
 	results := map[string][]repositorytests.Run{}
 	logs := map[string]string{}
@@ -242,8 +250,8 @@ func compareRuns(v project.Verification, changes []repositorytests.Change, colle
 		results[run], logs[repositorytests.LedgerKind(run)] = runs, authority.Digest(raw)
 	}
 	setStage("comparison")
-	decision := repositorytests.Decide(v, repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0], Cross: results[repositorytests.RunCross][0],
-		Candidate: results[repositorytests.RunCandidate], Changes: changes})
+	decision := repositorytests.DecideWith(v, repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0], Cross: results[repositorytests.RunCross][0],
+		Candidate: results[repositorytests.RunCandidate], Changes: changes, Overlay: overlay}, policy)
 	if !decision.Passed {
 		// A refusal is recorded only under current authority.
 		if fence() != nil {

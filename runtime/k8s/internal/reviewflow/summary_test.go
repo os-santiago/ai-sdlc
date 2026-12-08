@@ -81,3 +81,38 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+// A dependency maintenance pass tells the reviewer it passed in that mode,
+// without a failing test; any other decision reads as before.
+func TestReviewerIsToldOfADependencyMaintenancePass(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Reason: repositorytests.DependencyMaintenance,
+		Summary: repositorytests.Summary{TestReport: true, CandidateRuns: 2, ChangedTestFiles: []string{}, DependencyMaintenance: true}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "passed in dependency maintenance mode") || !strings.Contains(text, "no test fails on the base code") {
+		t.Fatal(text)
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "maintenance") {
+		t.Fatal(text)
+	}
+}
+
+// The dependency note flags changes that are not upgrades to a strictly
+// newer release; a note of upgrades only reads as before.
+func TestReviewerSeesTheDirectionOfDependencyVersionChanges(t *testing.T) {
+	note := func(changes ...project.DependencyVersionChange) string {
+		d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}, DependencyVersionChanges: changes}})
+		return dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	}
+	up := project.DependencyVersionChange{Path: "pom.xml", GroupID: "g", ArtifactID: "up", From: "2.14.1", To: "2.17.1"}
+	down := project.DependencyVersionChange{Path: "pom.xml", GroupID: "g", ArtifactID: "down", From: "2.17.1", To: "2.14.1"}
+	removed := project.DependencyVersionChange{Path: "pom.xml", GroupID: "g", ArtifactID: "gone", From: "1.0", To: ""}
+	if text := note(up); strings.Contains(text, "Not an upgrade") {
+		t.Fatal(text)
+	}
+	text := note(up, down, removed)
+	if !strings.Contains(text, "Not an upgrade to a strictly newer release") || !strings.Contains(text, "g:down 2.17.1 -> 2.14.1; pom.xml g:gone 1.0 -> removed") ||
+		strings.Contains(text[strings.Index(text, "Not an upgrade"):], "g:up") {
+		t.Fatal(text)
+	}
+}

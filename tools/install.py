@@ -745,6 +745,7 @@ def _main(argv, stack):
     parser.add_argument('--repository-manager-url', help='Use an existing Nexus or Artifactory Maven group instead of the in-cluster manager (https:// URL ending in /, for example https://nexus.example.com/repository/maven-public/); published to consumers in ai-sdlc-ci/ai-sdlc-maven-settings')
     parser.add_argument('--repository-manager-credential-file', type=Path, help='File with one username:password line for --repository-manager-url; stored in the installer-owned Secret ai-sdlc-repository-manager-credential in ai-sdlc-ci and never printed')
     parser.add_argument('--repository-manager-accept-terms', action='store_true', default=None, help='Accept, on the operator\'s behalf, the Sonatype Nexus Repository Community Edition EULA and acknowledge its mandatory usage telemetry; required by --repository-manager nexus')
+    parser.add_argument('--verification-dependency-maintenance', action='store_true', default=None, help='Let a repository-tests candidate pass verification without a test that fails on the base code when it changes no test file, every other change upgrades a dependency to a strictly newer release with a sealed overlay, and the unchanged test suite passes on the base code and on the candidate; the decision carries the reason "dependency-maintenance", which the reviewer and the pull request body name (docs/architecture/generic-inner-loop.md#dependency-maintenance); installation policy, off by default, and omitting it on a later install disables it and invalidates maintenance passes not yet published or merged; requires the verification profile and --independent-review')
     parser.add_argument('--dependency-overlay', action='store_true', default=None, help='Let the verifier request the trusted resolution of a candidate\'s dependency overlay (the releases an accepted dependency version update needs, resolved through the repository manager and sealed read-only; docs/operations/dependency-cache.md#candidate-overlays); requires the verification profile, --project-manifest with verification.dependencies.overlayPath, --tekton-ci and a repository manager option; off by default, and omitting it on a later install disables it')
     parser.add_argument('--dependency-overlay-size', help='Size of each overlay claim (1Gi to 999Gi); default 2Gi')
     parser.add_argument('--dependency-overlay-wait', type=int, help='Seconds a verification waits for its sealed overlay (60-1800); default 1200')
@@ -946,6 +947,12 @@ def _main(argv, stack):
         raise ValueError('--verification-repair requires plan or local without --configure-prepared')
     if getattr(args, 'verification_repair', None) and not (args.review_repair and args.profile == 'verification'):
         raise ValueError('Verification repair requires --review-repair and the verification profile')
+    if getattr(args, 'verification_dependency_maintenance', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
+        # The prepared transition renders from its durable intent, which does
+        # not record the option; refuse rather than silently omit it.
+        raise ValueError('--verification-dependency-maintenance requires plan or local without --configure-prepared')
+    if getattr(args, 'verification_dependency_maintenance', None) and not (args.independent_review and args.profile == 'verification'):
+        raise ValueError('Dependency maintenance verification requires --independent-review and the verification profile')
     if args.review_verdict_reask and not args.independent_review:
         raise ValueError('A review verdict re-ask requires independent review')
     if args.review_verdict_reask is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
@@ -1043,6 +1050,10 @@ def _main(argv, stack):
             # Rendered as AI_SDLC_ADMISSION_FEEDBACK for every component and
             # the migrator (journal grants); absent keeps the feature off.
             execution_values['admissionFeedback'] = {'enabled': True}
+        if getattr(args, 'verification_dependency_maintenance', None):
+            # Rendered as AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE for the
+            # verifier only; absent keeps the rule off.
+            execution_values['verificationDependencyMaintenance'] = {'enabled': True}
     elif args.model_upstream is not None:
         raise ValueError('A model upstream requires the candidate or verification profile')
     # A local install needs the reviewed console pin before any effect; a plan
@@ -1182,6 +1193,8 @@ def _main(argv, stack):
                              if args.external_review_repair else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          **({'verificationDependencyMaintenanceEnabled': True}
+                             if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
@@ -1618,6 +1631,8 @@ def _main(argv, stack):
                              if args.external_review_repair else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          **({'verificationDependencyMaintenanceEnabled': True}
+                             if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),

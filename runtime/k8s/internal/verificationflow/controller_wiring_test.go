@@ -124,10 +124,17 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 					continue
 				}
 				call, ok := assign.Rhs[0].(*ast.CallExpr)
-				if !ok || !isIdent(call.Fun, "compareRuns") {
+				if !ok || !isIdent(call.Fun, "compareRunsWith") {
 					continue
 				}
 				calls["compareRuns"]++
+				// The installation's verification policy and whether the
+				// candidate mounted an overlay decide (DecideWith).
+				if len(call.Args) != 7 || !isIdent(call.Args[2], "policy") {
+					t.Error("compareRunsWith must receive the installation's verification policy")
+				} else if mounted, ok := call.Args[3].(*ast.BinaryExpr); !ok || mounted.Op != token.NEQ || !isIdent(mounted.X, "overlay") {
+					t.Error(`compareRunsWith must receive overlay != ""`)
+				}
 				errName, _ := assign.Lhs[2].(*ast.Ident)
 				if errName == nil || i+1 == len(n.List) {
 					t.Error("compareRuns' error must be checked right after the call")

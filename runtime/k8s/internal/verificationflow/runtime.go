@@ -3,9 +3,11 @@ package verificationflow
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -44,6 +46,35 @@ type Runtime struct {
 	// base dependency cache (AI_SDLC_DEPENDENCY_CACHE_AUTO); nil keeps the
 	// dependencies-unavailable stop for a missing cache.
 	DependencyCacheAuto *CacheFill
+	// DependencyMaintenance enables the dependency maintenance rule of
+	// repository-tests verification (AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE,
+	// repositorytests.DecideWith); off by default, so decisions stay as
+	// before.
+	DependencyMaintenance bool
+}
+
+// DependencyMaintenanceInstalled reports whether this process's installation
+// currently enables the dependency maintenance rule. The chart renders the
+// setting into the configuration every component reads, so the verifier
+// (which decides, reviews and hands off) and the release manager (which
+// publishes and merges) agree; ValidBehaviorProof refuses a maintenance pass
+// without it.
+func DependencyMaintenanceInstalled() bool {
+	on, err := ParseDependencyMaintenance(os.Getenv)
+	return err == nil && on
+}
+
+// ParseDependencyMaintenance reads AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE:
+// unset or "false" is off, "true" is on, and any other value is an error, so
+// a typo never silently changes the gate.
+func ParseDependencyMaintenance(getenv func(string) string) (bool, error) {
+	switch getenv("AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE") {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, ControllerError{"configuration"}
 }
 
 // SandboxUnavailable reports that a poll stopped only because the sandbox
@@ -145,8 +176,13 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	if _, err = runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto); err != nil {
+	proof, err := runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto, repositorytests.Policy{DependencyMaintenance: r.DependencyMaintenance})
+	if err != nil {
 		return "stopped", err
+	}
+	// The operator log names a pass by the dependency maintenance rule.
+	if mode := PassMode(proof); mode != "" {
+		return "behavior-verified " + mode, nil
 	}
 	return "behavior-verified", nil
 }
