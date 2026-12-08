@@ -57,6 +57,13 @@ Reference measurements on the sample repositories are in
   CPUs (`--node-memory`, `--node-cpus`, off by default). It refuses a pid
   limit that cannot hold one verification run and the Tekton CI quotas; see
   [kind node resources](operations/kind-node-resources.md).
+- **Host resources.** Before any effect, `./install.sh local` compares the
+  planning peak of the selected options (memory, CPUs, disk) with the host
+  and warns about a shortfall, naming the largest contributors and the
+  remedies. `--resource-check enforce` refuses such a new cluster instead.
+  `./install.sh plan` reports the estimate (`resourceBudget`). `--node-memory`
+  is the protection against a host out-of-memory kill. See
+  [host resource budget](operations/kind-node-resources.md#host-resource-budget).
 - **Worker nodes.** `--workers N` (0 to 4, default 0) creates a kind cluster
   whose sandboxed and CI pods run only on the workers (Tekton CI and the
   verification runs on one CI worker), so verification load does not starve

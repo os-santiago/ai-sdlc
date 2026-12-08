@@ -28,6 +28,7 @@ import konflux_runtime_install
 import openshift_install
 import build_runtime_install
 import kind_nodes
+import host_resources
 import tekton_ci_install
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -693,6 +694,8 @@ def _main(argv, stack):
     parser.add_argument('--node-memory', help='Optional memory cap of each kind node that runs sandboxed pods (the single node, or each worker), for example 12g; off by default; kind only')
     parser.add_argument('--node-cpus', help='Optional CPU cap of each kind node that runs sandboxed pods (the single node, or each worker), for example 8 or 6.5; off by default; kind only')
     parser.add_argument('--console-images', type=Path, help='Reviewed console-images.json from tools/install_images.py --include-console; default: beside the image lock')
+    parser.add_argument('--resource-check', choices=['enforce', 'warn', 'off'], help='Host memory, CPU and disk preflight against the planning peak of the selected options (docs/operations/kind-node-resources.md#host-resource-budget): warn (default) reports a shortfall and continues, enforce refuses a new cluster whose memory or disk the host cannot hold before any effect (opt-in until the figures are calibrated; plan --resource-check enforce is the dry-run check), off skips it; CPUs only warn; kind only')
+    parser.add_argument('--resource-margin', type=int, help='Memory kept free on top of the planning peak, in percent of the host memory (0-50, default 5); requires the check')
     parser.add_argument('--generation-seconds', type=int, help='Generation time budget in seconds (600-1800, default 600); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-64, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
@@ -737,6 +740,13 @@ def _main(argv, stack):
         raise ValueError('--shared-storage requires plan or local on the kind platform')
     if args.shared_storage and (args.workers == 0 or (args.command == 'plan' and not args.workers)):
         raise ValueError('--shared-storage needs workers')
+    if (args.resource_check is not None or args.resource_margin is not None) and (
+            args.platform != 'kind' or args.command not in ('plan', 'local')):
+        raise ValueError('--resource-check and --resource-margin require plan or local on the kind platform')
+    resource_mode = host_resources.resolve_mode(args.resource_check, args.command)
+    if args.resource_margin is not None and resource_mode == 'off':
+        raise ValueError('--resource-margin requires the resource check (not --resource-check off)')
+    resource_margin = host_resources.margin_percent(args.resource_margin)
     import repository_manager_install
     repository_manager = repository_manager_install.parse(args)
     in_cluster_manager = bool(repository_manager and repository_manager['mode'] == 'nexus')
@@ -1032,7 +1042,34 @@ def _main(argv, stack):
         if warning:
             generator_tools_report['warning'] = warning
             print('Warning: ' + warning, file=sys.stderr)
+    resources = None
+    if args.platform == 'kind' and args.command in ('plan', 'local') and not args.configure_prepared:
+        # The whole selected feature set against the host, before any effect
+        # (docs/operations/kind-node-resources.md#host-resource-budget).
+        chosen = host_resources.selection(
+            profile=args.profile, independent_review=bool(args.independent_review), workers=args.workers or 0,
+            tekton_quotas=tekton_quotas, tekton_repositories=len(args.tekton_ci_repository or [args.repository]),
+            repository_manager=in_cluster_manager, dependency_proxy=dependency_proxy is not None,
+            flow_console=bool(args.flow_console), delivery=bool(delivery),
+            dependency_overlay_size=(dependency_overlay or {}).get('storageSize'),
+            project_manifest=project_manifest, shared_storage=bool(args.shared_storage))
+        node_memory = (node_resources or {}).get('memory')
+        resources = {'selection': chosen, 'estimate': host_resources.estimate(chosen, node_memory),
+                     'nodeMemory': node_memory}
     if args.command == 'plan':
+        resource_budget = None
+        if resources is not None:
+            state_dir = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
+            host = None if resource_mode == 'off' else host_resources.observe(
+                {'caches': state_dir / 'shared' if args.shared_storage else None})
+            # A plan assumes a new cluster; it reads no container runtime, so
+            # the container storage is checked by local.
+            checked = host_resources.check(resources['selection'], resources['estimate'], host, resource_mode,
+                                           resource_margin, True, resources['nodeMemory'])
+            print(host_resources.summary(checked), file=sys.stderr)
+            # Deterministic: the host observation goes to standard error only.
+            resource_budget = {'check': resource_mode, 'memoryMarginPercent': resource_margin,
+                               'estimate': resources['estimate']}
         print(json.dumps({'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE,
                           'chart': str(CHART.relative_to(ROOT)), 'mode': args.profile,
                           'images': image_lock(args.images), 'deliveryEnabled': False,
@@ -1061,6 +1098,7 @@ def _main(argv, stack):
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
+                          **({'resourceBudget': resource_budget} if resource_budget else {}),
                           'githubAuth': args.github_auth, 'repository': args.repository,
                           'environment': args.environment, 'configurationDigest': config_digest}, indent=2))
         return 0
@@ -1082,6 +1120,11 @@ def _main(argv, stack):
     if not provider or not shutil.which(provider):
         raise ValueError('Install Docker or Podman, then rerun; the installer does not change host privileges.')
     run([provider, 'info'], stdout=subprocess.DEVNULL)
+    resources_report = None
+    if resources is not None and args.command == 'local':
+        # Before any effect: no throwaway container, host change or cluster yet.
+        resources_report = resource_preflight(provider, binaries['kind'], args.cluster, state, resources,
+                                              resource_mode, resource_margin)
     if delivery and args.command == 'local':
         # The pinned migrator's strict manifest validation (delivery included)
         # before any cluster, Secret or chart effect, with a throwaway policy
@@ -1475,6 +1518,7 @@ def _main(argv, stack):
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
                                     'nodeAddresses': node_report['addresses']}} if node_report else {}),
+              **({'hostResources': resources_report} if resources_report else {}),
               'images': image_lock(args.images)}
     (state / 'installation.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
@@ -1484,6 +1528,47 @@ def _main(argv, stack):
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
     return 0
+
+
+def container_storage(provider):
+    """The container runtime's storage root, where kind node images and
+    node-local volumes live; None when the runtime does not report it."""
+    template = '{{.Store.GraphRoot}}' if provider == 'podman' else '{{.DockerRootDir}}'
+    result = run([provider, 'info', '--format', template], capture_output=True, check=False)
+    root = result.stdout.strip() if result.returncode == 0 else ''
+    return Path(root) if root.startswith('/') else None
+
+
+def cluster_memory(provider, kind, cluster, env):
+    """MiB the running cluster's node containers use now, read-only from
+    `stats`; None when it cannot be read."""
+    names = run([kind, 'get', 'nodes', '--name', cluster], env=env, capture_output=True, check=False)
+    names = [n for n in names.stdout.split() if n.startswith(cluster + '-')] if names.returncode == 0 else []
+    if not names:
+        return None
+    result = run([provider, 'stats', '--no-stream', '--format', '{{.MemUsage}}', *names],
+                 capture_output=True, check=False, timeout=60)
+    lines = [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+    used = [host_resources.parse_usage(line) for line in lines]
+    if len(used) != len(names) or None in used:
+        return None
+    return int(sum(used))
+
+
+def resource_preflight(provider, kind, cluster, state, resources, mode, margin):
+    """The host resource check of local: before any effect; with enforce it
+    refuses only a new cluster. A reinstall credits the memory the running
+    cluster uses now (docs/operations/kind-node-resources.md)."""
+    if mode == 'off':
+        return host_resources.check(resources['selection'], resources['estimate'], None, mode, margin)
+    env = dict(os.environ, KIND_EXPERIMENTAL_PROVIDER=provider)
+    creating = cluster not in run([kind, 'get', 'clusters'], env=env, capture_output=True).stdout.splitlines()
+    shared = resources['selection']['sharedStorage']
+    host = host_resources.observe({'containerStorage': container_storage(provider),
+                                   'caches': state / 'shared' if shared else None})
+    used = None if creating else cluster_memory(provider, kind, cluster, env)
+    return host_resources.check(resources['selection'], resources['estimate'], host, mode, margin, creating,
+                                resources['nodeMemory'], used)
 
 
 def previous_repository_manager(state):

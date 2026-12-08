@@ -138,7 +138,7 @@ class SharedStorageTests(unittest.TestCase):
              patch.dict(os.environ, XDG_STATE_HOME=directory), \
              patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
              patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
-             patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
+             patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
              self.assertRaisesRegex(ValueError, 'needs workers'):
             install.main(['local', '--shared-storage', '--cluster', 'c', '--provider', 'podman'])
         self.assertFalse(any(c[:3] == ['kind', 'create', 'cluster'] for c in calls))

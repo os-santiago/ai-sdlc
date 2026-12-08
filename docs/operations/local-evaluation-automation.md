@@ -310,6 +310,17 @@ and the flow console's factory and work documents on `repository#issue`; see
 
 ## Limits and manual steps
 
+- **Host resources.** `./install.sh local` compares the planning peak of
+  the selected flags with the host's memory, CPUs and disk before any
+  effect. By default it only warns; `resource-check: enforce` in
+  `ai_sdlc_install_flags` makes it refuse a new cluster whose memory or disk
+  the host cannot hold. Add `node-memory` to the flags to cap the sandbox
+  nodes; that cap is the real protection against a host out-of-memory kill.
+  A recreate deletes the old cluster before the installer runs, so the check
+  sees the freed memory, but a refused recreate leaves no cluster. Run
+  `./install.sh plan --resource-check enforce` with the same flags first
+  (issue #1063 tracks doing that, with the running cluster credited, in the
+  role before the delete). See [host resource budget](kind-node-resources.md#host-resource-budget).
 - kind cannot add workers or the shared mount to an existing cluster. To
   change `workers` or `shared-storage`, recreate the cluster; the installer
   refuses the change otherwise.
