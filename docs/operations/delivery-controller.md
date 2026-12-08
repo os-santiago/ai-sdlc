@@ -118,6 +118,26 @@ poll does three things:
 3. **Claim and deliver** at most one run, oldest first. A module never has two
    claimed runs: a partial unique index enforces it, even under ties of
    merge time. The scope is checked again at claim time.
+
+   **Authority freeze.** While the authority policy is frozen (`freeze:
+   true`, for example `./install.sh local --profile maintenance`), the
+   controller claims nothing, as intake observes nothing. It reads the
+   freeze from the same mounted policy it already reloads every poll, so no
+   extra permission or setting is involved. Recovery and enqueueing go on:
+   new merges are still recorded and their runs stay `queued`, so a freeze
+   longer than `delivery.windowHours` loses no merge. The freeze itself
+   stops or fails no run; the supersede rule above still applies, so a newer
+   merge of the same module stops the older queued run (`superseded`) and
+   the newer one is delivered after the freeze.
+   The poll returns `delivery-policy-frozen`, and the controller logs that
+   line on every poll while the freeze lasts. The freeze is checked before
+   the dependency-refresh readiness, so a frozen controller reads nothing
+   from the cluster. The first poll after the policy is unfrozen claims the
+   oldest queued run as usual. A run claimed before the freeze is not
+   interrupted: it finishes or rolls back as it would have. The flow console
+   derives delivery events from the journal rows, not from poll states, so
+   during a freeze a run shows its plan with no build started, as any queued
+   run does.
 4. **Re-verify the source.** The claimed row is not trusted. Before anything
    is built, the controller reads and verifies its merged record again. The
    record must name exactly the row's merge commit, repository, issue, merge
