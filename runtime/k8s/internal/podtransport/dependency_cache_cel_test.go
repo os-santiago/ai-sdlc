@@ -447,3 +447,36 @@ func TestCacheSealerDeletesOnlyFinishedCacheRuns(t *testing.T) {
 		t.Fatal("run collection")
 	}
 }
+
+func TestCacheSealerDeletesOnlyFinishedFillPodsHoldingACacheClaim(t *testing.T) {
+	policy := loadCachePolicies(t, "8Gi", "", "ReadWriteOnce")["ai-sdlc-ci-cache-sealer-pods"]
+	work := "deps-" + strings.Repeat("cd", 32)
+	remove := func(username string, old map[string]any) string {
+		return celVerdict(t, policy, celRequest{operation: "DELETE", resource: "pods", namespace: CINamespace, username: username, oldObject: old})
+	}
+	for _, task := range []string{"fill-1", "fill-1-browser", "fill-8", "fill-8-browser"} {
+		for _, phase := range []string{"Succeeded", "Failed"} {
+			if got := remove(cacheSealerSA, sealerPod(DependencyCachePipeline, task, phase, work)); got != "admit" {
+				t.Fatal("finished fill pod", task, phase, got)
+			}
+		}
+	}
+	for label, pod := range map[string]map[string]any{
+		"running":         sealerPod(DependencyCachePipeline, "fill-1", "Running", work),
+		"checkout task":   sealerPod(DependencyCachePipeline, "checkout", "Succeeded", work),
+		"seal task":       sealerPod(DependencyCachePipeline, "seal", "Succeeded", work),
+		"slot 9":          sealerPod(DependencyCachePipeline, "fill-9", "Succeeded", work),
+		"suffixed task":   sealerPod(DependencyCachePipeline, "fill-1-browserx", "Succeeded", work),
+		"overlay claim":   sealerPod(DependencyCachePipeline, "fill-1", "Succeeded", "deps-overlay-"+strings.Repeat("cd", 32)),
+		"source claim":    sealerPod(DependencyCachePipeline, "fill-1", "Succeeded", "pvc-0015d05ccb"),
+		"overlay resolve": sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", "deps-overlay-"+strings.Repeat("cd", 32)),
+		"other pipeline":  sealerPod("ai-sdlc-maven-build-test", "fill-1", "Succeeded", work),
+	} {
+		if got := remove(cacheSealerSA, pod); got != "deny" {
+			t.Error(label, got)
+		}
+	}
+	if remove(sealerSA, sealerPod(DependencyCachePipeline, "fill-1", "Succeeded", work)) != "skip" {
+		t.Fatal("the policy matches only the cache sealer's pod deletions")
+	}
+}

@@ -68,8 +68,10 @@ subjects:
   - {kind: ServiceAccount, name: {{ $sealer }}, namespace: ai-sdlc-ci}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $sealer }}}
 ---
-# CI: the work claims (create, read, delete; never update) and the
-# collection of finished overlay runs.
+# CI: the work claims (create, read, delete; never update), the collection
+# of finished overlay runs, and the finished pods of the run's claim-mounting
+# tasks that still reference a moved work claim (claim protection would keep
+# it Terminating; ai-sdlc-ci-overlay-sealer-pods admits only those).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -83,6 +85,9 @@ rules:
     verbs: [get, list, create, delete]
   - apiGroups: [tekton.dev]
     resources: [pipelineruns]
+    verbs: [list, delete]
+  - apiGroups: [""]
+    resources: [pods]
     verbs: [list, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

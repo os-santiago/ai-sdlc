@@ -559,8 +559,9 @@ verifier (ai-sdlc-runtime)               ai-sdlc-ci                             
    in `ai-sdlc-ci`, labelled `filling` and annotated with the key, with the
    installation's size, access mode and class, or reuses a `filling` work
    claim of the key (a failed earlier attempt, or an operator's `prepare`)
-   with the same settings. When the sealed cache exists already it ends as
-   `sealed`. While an older unfinished cache run of the key exists it ends as
+   with the same settings; a `Terminating` one is waited for, bounded, as
+   [for overlays](#releasing-the-work-claim). When the sealed cache exists
+   already it ends as `sealed`. While an older unfinished cache run of the key exists it ends as
    `busy` (one writer per key, oldest wins, as for overlays). In both cases
    every later task is skipped and the run succeeds; the verifier keeps
    waiting for the claim.
@@ -580,8 +581,9 @@ verifier (ai-sdlc-runtime)               ai-sdlc-ci                             
    `ai-sdlc-verifiers/deps-<key>` with a JSON patch whose first operation
    tests the work claim's UID, creates that claim already labelled `sealed`
    (class from the volume, the installation's mode and size), waits for it
-   to bind and deletes the work claim. It resumes after any interruption and
-   is idempotent, as for overlays. Unlike `seal`, it does not change the
+   to bind, then releases and deletes the work claim (the fill pods, as
+   [for overlays](#releasing-the-work-claim)). It resumes after any
+   interruption and is idempotent, as for overlays. Unlike `seal`, it does not change the
    volume's reclaim policy (admission admits only the claim reference move),
    so the sealed volume keeps its class's policy (`Delete` for local-path),
    and it cannot check node placement (it has no node read access); the fill
@@ -623,12 +625,15 @@ whose writes admission bounds.
   | Identity | Where | Verbs |
   |---|---|---|
   | `ai-sdlc-ci-cache-sealer` | cluster | `persistentvolumes`: `get`, `patch` |
-  | `ai-sdlc-ci-cache-sealer` | `ai-sdlc-ci` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete`; `pipelineruns`: `list`, `delete` |
+  | `ai-sdlc-ci-cache-sealer` | `ai-sdlc-ci` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete`; `pipelineruns`: `list`, `delete`; `pods`: `list`, `delete` |
   | `ai-sdlc-ci-cache-sealer` | `ai-sdlc-verifiers` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete` |
   | `ai-sdlc-verification-controller` | `ai-sdlc-ci` | `pipelineruns`: `create`, `get` (shared with overlays) |
 
-  No identity gains `update`, pods, ConfigMaps, Secrets or network policies.
-  The verifier's Role in `ai-sdlc-verifiers` is unchanged (it reads claims).
+  No identity gains `update`, `get` or `create` on pods, ConfigMaps, Secrets
+  or network policies; the pod verbs serve only
+  [releasing the work claim](#releasing-the-work-claim), bounded by
+  `ai-sdlc-ci-cache-sealer-pods`. The verifier's Role in `ai-sdlc-verifiers`
+  is unchanged (it reads claims).
 - **Admission (`files/dependency-cache-policies.yaml`,
   `files/dependency-verifier-policies.yaml`):**
   - `ai-sdlc-verifier-pipelineruns`: the verifier creates only the runs of
@@ -656,6 +661,9 @@ whose writes admission bounds.
     `ai-sdlc-verifiers`, without a UID; every other spec field and the
     metadata stay unchanged.
   - `ai-sdlc-ci-cache-sealer-runs`: it deletes only finished cache runs.
+  - `ai-sdlc-ci-cache-sealer-pods`: it deletes only finished (`Succeeded`
+    or `Failed`) pods of the cache pipeline's `fill-<1-8>` and
+    `fill-<1-8>-browser` tasks that mount a `deps-<64 hex>` claim.
   - The catalog's `ai-sdlc-ci-pipelineruns` checks, for everyone: only
     cluster administrators and the verifier may run the cache pipeline; a
     full commit SHA, the key and, as the only writable cache, that key's work
@@ -858,7 +866,9 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
 3. **prepare** (`dependency-overlay-claim`, as `ai-sdlc-ci-overlay-sealer`)
    creates the work claim `deps-overlay-<key>` in `ai-sdlc-ci`, labelled
    `resolving` and annotated with the key, or reuses it after a failed
-   attempt of the same key.
+   attempt of the same key. A work claim of the key that is still being
+   deleted (`Terminating`) is waited for, bounded, never reused (see
+   [Releasing the work claim](#releasing-the-work-claim)).
    When the sealed overlay exists already it ends as `sealed`. While an older
    unfinished overlay run of the same key exists (by creation time, then
    name, so of overlapping runs the oldest always proceeds) it ends as `busy`
@@ -933,8 +943,8 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    `ai-sdlc-verifiers/deps-overlay-<key>` with a JSON patch whose first
    operation tests the work claim's UID, creates that claim already labelled
    `sealed` and bound to the volume (class, modes and size copied from it),
-   waits for it to bind, then deletes the work claim (it goes once the
-   finished resolve pod is collected). A rerun resumes after the move (the
+   waits for it to bind, then releases and deletes the work claim (see
+   [Releasing the work claim](#releasing-the-work-claim)). A rerun resumes after the move (the
    work claim may then read `Lost`; the volume's claim reference identifies
    the move) or after the claim was created, and is idempotent once sealed. It then collects old objects (below).
 6. **Wait.** The verifier polls every 5 seconds for the sealed claim,
@@ -962,13 +972,15 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
   | Identity | Where | Verbs |
   |---|---|---|
   | `ai-sdlc-ci-overlay-sealer` | cluster | `persistentvolumes`: `get`, `patch` |
-  | `ai-sdlc-ci-overlay-sealer` | `ai-sdlc-ci` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete`; `pipelineruns`: `list`, `delete` |
+  | `ai-sdlc-ci-overlay-sealer` | `ai-sdlc-ci` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete`; `pipelineruns`: `list`, `delete`; `pods`: `list`, `delete` |
   | `ai-sdlc-ci-overlay-sealer` | `ai-sdlc-verifiers` | `persistentvolumeclaims`: `get`, `list`, `create`, `delete` |
   | `ai-sdlc-verification-controller` | `ai-sdlc-ci` | `pipelineruns`: `create`, `get` |
 
-  No identity gains `update`, pods, ConfigMaps, Secrets or network policies.
-  The verifier's Role in `ai-sdlc-verifiers` is unchanged (it still only
-  reads claims).
+  No identity gains `update`, `get` or `create` on pods, ConfigMaps, Secrets
+  or network policies; the pod verbs serve only
+  [releasing the work claim](#releasing-the-work-claim), bounded by
+  `ai-sdlc-ci-overlay-sealer-pods`. The verifier's Role in
+  `ai-sdlc-verifiers` is unchanged (it still only reads claims).
 - **Admission (`files/dependency-overlay-policies.yaml`).** RBAC cannot bound
   names or contents, so ValidatingAdmissionPolicies do:
   - `ai-sdlc-verifier-dependency-overlay-runs`: the verifier's overlay runs
@@ -995,6 +1007,10 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
     metadata stay unchanged. So the sealer cannot capture a cache, a source
     checkout or any other volume.
   - `ai-sdlc-ci-overlay-sealer-runs`: it deletes only finished overlay runs.
+  - `ai-sdlc-ci-overlay-sealer-pods`: it deletes only finished (`Succeeded`
+    or `Failed`) pods of the overlay pipeline's `resolve` task that mount a
+    `deps-overlay-<64 hex>` claim: never a running pod, a sealer or checkout
+    pod, or another pipeline's pod.
   - The catalog's `ai-sdlc-ci-pipelineruns` checks, for everyone: only
     cluster administrators and the verifier may run the overlay pipeline; the
     key, its own work claim and 1-32 release coordinates (the grammar of
@@ -1038,12 +1054,51 @@ alone):
   sealed always counts and is kept) or older than 7 days;
 - work claims in `ai-sdlc-ci` labelled `resolving` older than 7 days (failed
   attempts nobody retried);
-- finished overlay runs completed more than an hour ago (with their pods,
-  which releases the moved work claims).
+- finished overlay runs completed more than an hour ago (with their
+  TaskRuns and remaining pods).
 
 An overlay in use by a running candidate pod stays until the pod ends
 (Kubernetes claim protection). A collected overlay is resolved again by the
 next verification that needs it.
+
+### Releasing the work claim
+
+Kubernetes claim protection (the `kubernetes.io/pvc-protection` finalizer)
+keeps a deleted claim while any pod names it in its volumes, including a
+finished (`Completed`) pod. After seal moved the volume, the run's finished
+resolve pod (cache: fill pods) still named the work claim, so the deleted
+work claim stayed `Terminating` until the run was collected, more than an
+hour later (70 to 79 minutes in two live runs,
+[#1066](https://github.com/os-santiago/ai-sdlc/issues/1066)), and a new
+fill of the same key could not prepare a claim of that name.
+
+So seal, after the sealed claim bound and before deleting the work claim,
+lists the pipeline's pods (label `tekton.dev/pipeline`) and deletes each
+finished pod of its claim-mounting tasks that names the work claim, with the
+pod's UID as a precondition. Only pods: the TaskRuns keep their status and
+results (the verifier reads the run, never pod logs), and deleting a TaskRun
+of the still running PipelineRun could make Tekton run it again. The
+resolve (fill) pod's logs go with it; the run's TaskRun status keeps each
+step's exit state. This is best effort: where the pod verbs are refused
+(HTTP 403, for example a catalog applied before the chart that grants
+them), seal still seals, logs the refusal, and the work claim goes when the
+run is collected, as before.
+
+prepare, when it finds its key's work claim `Terminating` (a work claim left
+by a seal from before this change, or one whose release was refused),
+releases the finished pods that name it the same way, then polls every 2
+seconds for up to 300 seconds until the claim is gone and creates a fresh
+one. A claim still held after that (a pod that is not finished names it)
+fails prepare with `the work claim deps-...-<key> is still being deleted
+after 300 seconds: a pod still references it`, never by reusing a claim that
+is being deleted. A later run of the key prepares again.
+
+RBAC cannot select pods by label, so the sealers' `pods: list` reads every
+pod in `ai-sdlc-ci` (specs and status; no Secret data, which pods only
+reference); `pods: delete` is bounded by the `-pods` admission policies
+above, evaluated with CEL in
+`internal/podtransport/dependency_overlay_cel_test.go` and
+`dependency_cache_cel_test.go`.
 
 ### Storage
 
@@ -1065,6 +1120,17 @@ the verifier's settings, which restarts the verifier pod (its environment
 changes). No cluster recreation and no data migration. A verifier image that
 predates this change ignores the setting and keeps the read-only overlay
 check.
+
+Releasing the work claim (#1066) on an installation that already runs
+overlays or cache automation: re-run the same `./install.sh local` command.
+It updates the `dependency-overlay-claim` Task and adds the sealers'
+`pods: list, delete` rule and the `ai-sdlc-ci-overlay-sealer-pods` and
+`ai-sdlc-ci-cache-sealer-pods` admission policies. No verifier or data
+change. Between the catalog and the chart update, a seal that cannot delete
+the pods logs HTTP 403 and seals as before. A work claim already stuck
+`Terminating` is released by the next prepare of its key, or by hand:
+`kubectl -n ai-sdlc-ci delete pod -l tekton.dev/pipelineRun=<run>` for the
+finished run that names it.
 
 ## Measurements (os-santiago/quarkus-super-heroes, rest-villains)
 
