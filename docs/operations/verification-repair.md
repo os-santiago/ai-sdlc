@@ -648,9 +648,12 @@ changed, from the kept content or the baseline blob (`git cat-file`, which runs
 no filter). Nothing is staged or checked out, so no Git attribute or filter
 applies. Ignored build output that predates the snapshot and is not in the
 baseline (`target/`) is never opened, kept or restored, so the snapshot stays
-small. Files are hashed by streaming; content is read only for a file that
-differs from the baseline and fits what is left of the 32 MiB, and a larger
-one refuses the snapshot (the candidate is labeled). Every snapshot and
+small. Only a file of its baseline size is hashed (in chunks, within the
+snapshot's deadline); any other file is read only when its size fits what is
+left of the 32 MiB, and a larger one refuses the snapshot from its size alone
+(the candidate is labeled). A restore treats a file of another size as
+changed without reading it. The repository's top-level `.git` gitfile is
+recorded and put back if a continuation replaces it. Every snapshot and
 restore operation goes through an `os.Root` on the repository (a repository
 path that is not a real directory is refused), files are opened non-blocking
 and checked to be regular after the open, and only the repository's top-level

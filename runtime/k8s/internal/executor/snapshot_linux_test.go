@@ -296,3 +296,80 @@ func TestSnapshotRefusesALinkedRepositoryRoot(t *testing.T) {
 		t.Fatal("the restore changed files outside the repository", entries)
 	}
 }
+
+// A huge sparse file is never hashed to find out whether it is worth
+// keeping: its size alone refuses the snapshot, promptly, and a restore
+// treats a file of another size as changed without reading it.
+func TestSnapshotHandlesHugeSparseFilesPromptly(t *testing.T) {
+	f := newSnapshotFixture(t, map[string]string{"a.txt": "a\n", "base.bin": "small\n"})
+	s, err := snapshotWorkspace(f.ctx, f.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	huge := func(name string) {
+		t.Helper()
+		file, err := os.OpenFile(filepath.Join(f.repo, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(64 << 30); err != nil {
+			t.Skip("filesystem without 64 GiB sparse files", err)
+		}
+		file.Close()
+	}
+	// A new file and a baseline file both grown to 64 GiB.
+	huge("new.bin")
+	huge("base.bin")
+	ctx, cancel := context.WithTimeout(f.ctx, 500*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := snapshotWorkspace(ctx, f.parent); err == nil {
+		t.Fatal("kept a 64 GiB file")
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatal("snapshot read the huge files", took)
+	}
+	started = time.Now()
+	if err := restoreWorkspace(f.ctx, f.parent, s); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatal("restore read the huge files", took)
+	}
+	if body, _ := os.ReadFile(filepath.Join(f.repo, "base.bin")); string(body) != "small\n" {
+		t.Fatal("baseline file not restored", len(body))
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "new.bin")); !os.IsNotExist(err) {
+		t.Fatal("new huge file kept", err)
+	}
+}
+
+// The repository's top-level gitfile is restored when a continuation
+// replaces it with a directory carrying its own hooks or configuration.
+func TestSnapshotRestoresTheTopLevelGitfile(t *testing.T) {
+	f := newSnapshotFixture(t, map[string]string{"a.txt": "a\n"})
+	gitfile := filepath.Join(f.repo, ".git")
+	original, err := os.ReadFile(gitfile)
+	if err != nil {
+		t.Fatal("baseline wrote no gitfile", err)
+	}
+	s, err := snapshotWorkspace(f.ctx, f.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gitfile); err != nil {
+		t.Fatal(err)
+	}
+	f.write(".git/hooks/pre-commit", "#!/bin/sh\n")
+	f.write(".git/config", "[core]\n\thooksPath = hooks\n")
+	if err := restoreWorkspace(f.ctx, f.parent, s); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(gitfile)
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatal("gitfile not restored", err)
+	}
+	if got, _ := os.ReadFile(gitfile); string(got) != string(original) {
+		t.Fatal(string(got))
+	}
+}

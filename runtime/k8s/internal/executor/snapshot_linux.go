@@ -45,9 +45,10 @@ import (
 // Every file operation goes through an os.Root on the repository, so a path
 // a continuation swaps for a link cannot lead a snapshot or restore outside
 // it; files are opened non-blocking and checked to be regular after the open.
-// Only the repository's top-level .git entry is skipped (the generation's
-// Git directory is parent/git); a nested .git a continuation creates is an
-// extra path like any other and is removed.
+// Only the repository's top-level .git entry is skipped by the walk (the
+// generation's Git directory is parent/git); it is recorded on its own and
+// restored when it was the baseline's gitfile. A nested .git a continuation
+// creates is an extra path like any other and is removed.
 
 // snapshotBound bounds one snapshot or restore.
 const snapshotBound = 60 * time.Second
@@ -66,6 +67,7 @@ type snapshotEntry struct {
 	mode    fs.FileMode // fs.ModeSymlink, or a regular file's permission bits
 	link    string
 	blob    string // Git blob id of a regular file
+	size    int64  // a regular file's size
 	content []byte // kept content, nil when the baseline has the same blob
 	ignored bool   // ignored and not in the baseline: never opened, not restored
 }
@@ -74,6 +76,73 @@ type snapshotEntry struct {
 type workspaceSnapshot struct {
 	entries map[string]snapshotEntry
 	dirs    map[string]bool
+	// gitEntry is the repository's top-level .git entry, which the walk
+	// skips: gitAbsent, gitFile (InitializeBaseline's gitfile pointing to
+	// parent/git, kept in gitFileContent) or gitOther (left alone).
+	gitEntry       int
+	gitFileContent []byte
+}
+
+const (
+	gitAbsent = iota
+	gitFile
+	gitOther
+)
+
+// maxGitFileBytes bounds the top-level gitfile a snapshot keeps.
+const maxGitFileBytes = 4096
+
+// snapshotGitEntry records the repository's top-level .git entry.
+func snapshotGitEntry(root *os.Root, s *workspaceSnapshot) error {
+	info, err := root.Lstat(".git")
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		s.gitEntry = gitAbsent
+	case err != nil:
+		return errSnapshot
+	case info.Mode().IsRegular():
+		content, _, err := readBounded(root, ".git", maxGitFileBytes)
+		if err != nil {
+			return err
+		}
+		s.gitEntry, s.gitFileContent = gitFile, content
+	default:
+		s.gitEntry = gitOther
+	}
+	return nil
+}
+
+// restoreGitEntry puts the top-level .git entry back: the recorded gitfile
+// replaces whatever a continuation put there (a directory with its own hooks
+// or configuration, a link), and a .git that did not exist is removed.
+func restoreGitEntry(root *os.Root, s *workspaceSnapshot) error {
+	switch s.gitEntry {
+	case gitAbsent:
+		if err := root.RemoveAll(".git"); err != nil {
+			return errSnapshot
+		}
+	case gitFile:
+		if info, err := root.Lstat(".git"); err == nil && info.Mode().IsRegular() {
+			if content, _, err := readBounded(root, ".git", maxGitFileBytes); err == nil && bytes.Equal(content, s.gitFileContent) {
+				return nil
+			}
+		}
+		if err := root.RemoveAll(".git"); err != nil {
+			return errSnapshot
+		}
+		f, err := root.OpenFile(".git", os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+		if err != nil {
+			return errSnapshot
+		}
+		_, err = f.Write(s.gitFileContent)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return errSnapshot
+		}
+	}
+	return nil
 }
 
 // workspaceGit runs git on the generation's workspace (parent holds
@@ -123,22 +192,31 @@ func snapshotIndex(parent string) string {
 	return filepath.Join(parent, "tmp", "ai-sdlc-snapshot-index")
 }
 
-// baselineBlobs lists the baseline commit's regular files and their blob ids.
-func baselineBlobs(ctx context.Context, parent string) (map[string]string, error) {
-	raw, err := workspaceGit(ctx, parent, snapshotIndex(parent), maxListingBytes, nil, "ls-tree", "-r", "-z", "--full-tree", generatortools.BaselineRef)
+// baselineBlob is a baseline regular file's blob id and size.
+type baselineBlob struct {
+	blob string
+	size int64
+}
+
+// baselineBlobs lists the baseline commit's regular files with their blob
+// ids and sizes.
+func baselineBlobs(ctx context.Context, parent string) (map[string]baselineBlob, error) {
+	raw, err := workspaceGit(ctx, parent, snapshotIndex(parent), maxListingBytes, nil, "ls-tree", "-r", "-l", "-z", "--full-tree", generatortools.BaselineRef)
 	if err != nil {
 		return nil, errSnapshot
 	}
-	blobs := map[string]string{}
+	blobs := map[string]baselineBlob{}
 	for _, record := range strings.Split(string(raw), "\x00") {
 		meta, path, ok := strings.Cut(record, "\t")
 		fields := strings.Fields(meta)
-		if !ok || len(fields) != 3 {
+		if !ok || len(fields) != 4 || fields[1] != "blob" || fields[0] == "120000" {
 			continue
 		}
-		if fields[1] == "blob" && fields[0] != "120000" {
-			blobs[path] = fields[2]
+		size, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || size < 0 {
+			continue
 		}
+		blobs[path] = baselineBlob{blob: fields[2], size: size}
 	}
 	return blobs, nil
 }
@@ -216,39 +294,72 @@ func openRegular(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
 	return f, info, nil
 }
 
-// hashRegular streams a regular file into its Git blob id, and returns its
-// mode and size; it never holds the content.
-func hashRegular(root *os.Root, rel string) (string, fs.FileMode, int64, error) {
+// hashChunk is how much hashFile reads between context checks.
+const hashChunk = 1 << 20
+
+// hashFile streams an open regular file of size bytes into its Git blob id,
+// in chunks, checking ctx between them; it never holds the content. It is
+// called only for a file whose size equals a known one (the baseline's or
+// the snapshot's), never to find out whether a file is worth keeping.
+func hashFile(ctx context.Context, f *os.File, size int64) (string, error) {
+	h := sha1.New()
+	h.Write([]byte("blob " + strconv.FormatInt(size, 10) + "\x00"))
+	buffer := make([]byte, hashChunk)
+	var n int64
+	for {
+		if ctx.Err() != nil {
+			return "", errSnapshot
+		}
+		read, err := f.Read(buffer)
+		h.Write(buffer[:read])
+		n += int64(read)
+		if n > size {
+			return "", errSnapshot
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", errSnapshot
+		}
+	}
+	if n != size {
+		return "", errSnapshot
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashRegular opens a regular file and streams it into its Git blob id when
+// its size is want; another size reports "" without reading.
+func hashRegular(ctx context.Context, root *os.Root, rel string, want int64) (string, fs.FileMode, int64, error) {
 	f, info, err := openRegular(root, rel)
 	if err != nil {
 		return "", 0, 0, err
 	}
 	defer f.Close()
-	h := sha1.New()
-	h.Write([]byte("blob " + strconv.FormatInt(info.Size(), 10) + "\x00"))
-	n, err := io.Copy(h, f)
-	if err != nil || n != info.Size() {
-		return "", 0, 0, errSnapshot
+	if info.Size() != want {
+		return "", info.Mode().Perm(), info.Size(), nil
 	}
-	return hex.EncodeToString(h.Sum(nil)), info.Mode().Perm(), info.Size(), nil
+	blob, err := hashFile(ctx, f, info.Size())
+	return blob, info.Mode().Perm(), info.Size(), err
 }
 
-// readRegular reads a regular file of at most size bytes whose blob id is
-// blob.
-func readRegular(root *os.Root, rel string, size int64, blob string) ([]byte, error) {
+// readBounded reads a regular file whose size is at most limit, refusing a
+// larger one from its size alone, and returns its content and mode.
+func readBounded(root *os.Root, rel string, limit int64) ([]byte, fs.FileMode, error) {
 	f, info, err := openRegular(root, rel)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
-	if info.Size() != size {
-		return nil, errSnapshot
+	if info.Size() > limit {
+		return nil, 0, errSnapshot
 	}
-	content, err := io.ReadAll(io.LimitReader(f, size+1))
-	if err != nil || int64(len(content)) != size || blobID(content) != blob {
-		return nil, errSnapshot
+	content, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
+	if err != nil || int64(len(content)) != info.Size() {
+		return nil, 0, errSnapshot
 	}
-	return content, nil
+	return content, info.Mode().Perm(), nil
 }
 
 // snapshotWorkspace takes the inventory of the repository's current files.
@@ -269,6 +380,9 @@ func snapshotWorkspace(ctx context.Context, parent string) (*workspaceSnapshot, 
 	}
 	defer root.Close()
 	s := &workspaceSnapshot{entries: map[string]snapshotEntry{}, dirs: map[string]bool{}}
+	if err := snapshotGitEntry(root, s); err != nil {
+		return nil, errSnapshot
+	}
 	var kept int64
 	err = walkRepository(root, func(rel string, d fs.DirEntry) error {
 		if ctx.Err() != nil {
@@ -284,25 +398,29 @@ func snapshotWorkspace(ctx context.Context, parent string) (*workspaceSnapshot, 
 			}
 			s.entries[rel] = snapshotEntry{mode: fs.ModeSymlink, link: target}
 		case d.Type().IsRegular():
-			if ignored[rel] && baseline[rel] == "" {
+			base, inBaseline := baseline[rel]
+			if ignored[rel] && !inBaseline {
 				s.entries[rel] = snapshotEntry{ignored: true}
 				return nil
 			}
-			blob, mode, size, err := hashRegular(root, rel)
+			// A file of the baseline's size is hashed (bounded by that
+			// size); any other is read only when it fits the cap left.
+			if inBaseline {
+				blob, mode, size, err := hashRegular(ctx, root, rel, base.size)
+				if err != nil {
+					return err
+				}
+				if blob == base.blob {
+					s.entries[rel] = snapshotEntry{mode: mode, blob: blob, size: size}
+					return nil
+				}
+			}
+			content, mode, err := readBounded(root, rel, MaxSnapshotBytes-kept)
 			if err != nil {
 				return err
 			}
-			e := snapshotEntry{mode: mode, blob: blob}
-			if baseline[rel] != blob {
-				if size > MaxSnapshotBytes-kept {
-					return errSnapshot
-				}
-				if e.content, err = readRegular(root, rel, size, blob); err != nil {
-					return err
-				}
-				kept += size
-			}
-			s.entries[rel] = e
+			kept += int64(len(content))
+			s.entries[rel] = snapshotEntry{mode: mode, blob: blobID(content), size: int64(len(content)), content: content}
 		}
 		return nil
 	})
@@ -344,6 +462,9 @@ func restoreWorkspace(ctx context.Context, parent string, s *workspaceSnapshot) 
 			return errSnapshot
 		}
 	}
+	if err := restoreGitEntry(root, s); err != nil {
+		return err
+	}
 	paths := make([]string, 0, len(s.entries))
 	for rel := range s.entries {
 		paths = append(paths, rel)
@@ -354,7 +475,7 @@ func restoreWorkspace(ctx context.Context, parent string, s *workspaceSnapshot) 
 			return errSnapshot
 		}
 		e := s.entries[rel]
-		if e.ignored || unchanged(root, rel, e) {
+		if e.ignored || unchanged(ctx, root, rel, e) {
 			continue
 		}
 		if err := restoreEntry(ctx, parent, root, rel, e); err != nil {
@@ -364,8 +485,9 @@ func restoreWorkspace(ctx context.Context, parent string, s *workspaceSnapshot) 
 	return nil
 }
 
-// unchanged reports whether rel still is the entry, hashing by streaming.
-func unchanged(root *os.Root, rel string, e snapshotEntry) bool {
+// unchanged reports whether rel still is the entry: a file of another size
+// is changed without reading it; one of the same size is hashed in chunks.
+func unchanged(ctx context.Context, root *os.Root, rel string, e snapshotEntry) bool {
 	info, err := root.Lstat(rel)
 	if err != nil {
 		return false
@@ -377,7 +499,10 @@ func unchanged(root *os.Root, rel string, e snapshotEntry) bool {
 	if !info.Mode().IsRegular() {
 		return false
 	}
-	blob, mode, _, err := hashRegular(root, rel)
+	if info.Size() != e.size {
+		return false
+	}
+	blob, mode, _, err := hashRegular(ctx, root, rel, e.size)
 	return err == nil && blob == e.blob && mode == e.mode
 }
 
@@ -427,7 +552,7 @@ func restoreEntry(ctx context.Context, parent string, root *os.Root, rel string,
 	if err != nil || root.Chmod(rel, e.mode) != nil {
 		return errSnapshot
 	}
-	if blob, _, _, err := hashRegular(root, rel); err != nil || blob != e.blob {
+	if blob, _, _, err := hashRegular(ctx, root, rel, e.size); err != nil || blob != e.blob {
 		return errSnapshot
 	}
 	return nil
