@@ -17,6 +17,8 @@ Start here:
   fresh per-run repositories and clusters and writes the joined report, from
   one configuration file.
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
+- [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
+  read-only JSON health report of a local installation with stable reason codes.
 - [Runtime metrics](operations/metrics.md): queue depth, safe stops, model
   calls and deliveries, and how to scrape them.
 - [Try it](try-it.md) ([detailed](try-it-detailed.md)): label one issue and

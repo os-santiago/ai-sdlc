@@ -362,6 +362,11 @@ python3 tools/verify_local_install.py --provider podman
 ./install.sh status --provider podman
 ```
 
+`./install.sh doctor --cluster <name>` checks an existing installation
+read-only and prints a JSON report with a stable reason code and a remedy per
+check; it exits nonzero when a check fails. See
+[Installation doctor](operations/doctor.md).
+
 `test_helm.py` needs the pinned Python packages in
 [`quality-requirements.txt`](../tools/quality-requirements.txt). CI uses Docker
 for its kind installation and repeat-apply check. Both paths exercise the
