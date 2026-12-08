@@ -1233,9 +1233,16 @@ class OverlayTaskTests(unittest.TestCase):
     def vectors(self):
         return json.loads(OVERLAY_VECTORS.read_text())
 
-    def resolve(self, artifacts, key=None, fail_on=None):
+    def resolve(self, artifacts, key=None, fail_on=None, extensions=None, corrupt=()):
         """Run the resolve step with a recording mvn stub; return the result
-        and the recorded invocations (argv, working directory listing)."""
+        and the recorded invocations (argv, working directory listing).
+
+        The stub writes each resolved artifact at its Maven layout path; a
+        jar is a real zip, with META-INF/quarkus-extension.properties when
+        extensions maps its coordinate to the file's text (or with the
+        entries of a name-to-text mapping), and not a zip at all when its
+        coordinate is in corrupt. The task's metadata reader runs on the
+        real JDK."""
         text = step('maven-dependency-overlay', 'resolve')['script']
         with tempfile.TemporaryDirectory() as directory:
             bin_dir, overlay, home, tmp = (Path(directory, n) for n in ('bin', 'overlay', 'home', 'tmp'))
@@ -1243,17 +1250,42 @@ class OverlayTaskTests(unittest.TestCase):
                 d.mkdir()
             Path(directory, 'settings.xml').write_text('<settings/>')
             log = Path(directory, 'mvn.log')
-            Path(bin_dir, 'mvn').write_text('#!/bin/sh\n{ printf "%%s\\n" "$*"; printf "cwd=%%s files=%%s\\n" "$PWD" "$(ls -A)"; } >> "%s"\n'
-                                            'for a; do case "$a" in -Dmaven.repo.local=*) repo="${a#-Dmaven.repo.local=}";; '
-                                            '-Dartifact=*) art="${a#-Dartifact=}";; esac; done\n'
-                                            'mkdir -p "$repo/org/x" && echo jar > "$repo/org/x/$(printf %%s "$art" | tr : _).jar"\n'
-                                            '[ "$art" != "%s" ]\n' % (log, fail_on or ''))
+            Path(directory, 'stub.json').write_text(json.dumps({'log': str(log), 'fail_on': fail_on or '',
+                                                                'extensions': extensions or {}, 'corrupt': list(corrupt)}))
+            Path(bin_dir, 'mvn').write_text(
+                '#!/usr/bin/python3 -I\n'
+                'import json, os, sys, zipfile\n'
+                'stub = json.load(open(%r))\n'
+                'with open(stub["log"], "a") as f:\n'
+                '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                '    f.write("cwd=%%s files=%%s\\n" %% (os.getcwd(), " ".join(sorted(os.listdir(".")))))\n'
+                'opts = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("-D") and "=" in a)\n'
+                'art = opts["artifact"]\n'
+                'g, a, v, p = art.split(":")\n'
+                'd = os.path.join(opts["maven.repo.local"], *g.split("."), a, v)\n'
+                'os.makedirs(d, exist_ok=True)\n'
+                'path = os.path.join(d, "%%s-%%s.%%s" %% (a, v, p))\n'
+                'if p != "jar" or art in stub["corrupt"]:\n'
+                '    open(path, "w").write("not a zip")\n'
+                'else:\n'
+                '    with zipfile.ZipFile(path, "w") as z:\n'
+                '        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\\n")\n'
+                '        entries = stub["extensions"].get(art, {})\n'
+                '        if isinstance(entries, str):\n'
+                '            entries = {"META-INF/quarkus-extension.properties": entries}\n'
+                '        for name, data in entries.items():\n'
+                '            z.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)\n'
+                'sys.exit(1 if art == stub["fail_on"] else 0)\n' % str(Path(directory, 'stub.json')))
             Path(bin_dir, 'mvn').chmod(0o755)
             result_path = Path(directory, 'result')
             env = {'OVERLAY_KEY': self.KEY if key is None else key, 'ARTIFACTS': artifacts, 'OVERLAY': str(overlay),
-                   'SETTINGS': directory + '/settings.xml', 'RESULT': str(result_path), 'HOME': str(home), 'TMPDIR': str(tmp)}
+                   'SETTINGS': directory + '/settings.xml', 'RESULT': str(result_path), 'HOME': str(home), 'TMPDIR': str(tmp),
+                   # A UTF-8 locale, where [A-Za-z] can match non-ASCII
+                   # letters unless the script pins LC_ALL=C.
+                   'LANG': 'en_US.UTF-8', 'LC_ALL': 'en_US.UTF-8'}
             # mktemp -d /tmp/... in the task: the stub environment maps /tmp to TMPDIR.
-            script = text.replace('mktemp -d /tmp/overlay.XXXXXX', 'mktemp -d "$TMPDIR/overlay.XXXXXX"')
+            script = text.replace('mktemp -d /tmp/', 'mktemp -d "$TMPDIR"/')
+            self.assertNotIn(' /tmp/', script)
             result = execute(script, env, str(bin_dir) + ':')
             calls = log.read_text().splitlines() if log.exists() else []
             summary = json.loads(result_path.read_text()) if result_path.exists() else None
@@ -1273,6 +1305,10 @@ class OverlayTaskTests(unittest.TestCase):
             result, calls, summary, _, _, _ = self.resolve(artifacts)
             self.assertEqual(result.returncode, 2, (artifacts, result.stdout, result.stderr))
             self.assertEqual((calls, summary), ([], None), artifacts)
+        # Non-ASCII letters are refused under a UTF-8 locale too.
+        for artifacts in ('g\u00e9:a:1.0:jar', 'g:\u00e9:1.0:jar', 'g:a:1.0\u00e9:jar'):
+            result, calls, summary, _, _, _ = self.resolve(artifacts)
+            self.assertEqual((result.returncode, calls, summary), (2, [], None), artifacts)
         many = '\n'.join('g:a%d:1:jar' % i for i in range(33))
         self.assertEqual(self.resolve(many)[0].returncode, 2)
         self.assertEqual(self.resolve('\n'.join(many.split('\n')[:32]))[0].returncode, 0)
@@ -1304,6 +1340,109 @@ class OverlayTaskTests(unittest.TestCase):
         text = step('maven-dependency-overlay', 'resolve')['script']
         self.assertIn('set -euo pipefail', text)
         self.assertNotIn('onError', step('maven-dependency-overlay', 'resolve'), 'a failed resolution must stop before seal')
+
+    def require_java(self):
+        """The metadata reader runs on the real JDK. Skip only outside CI:
+        GitHub's ubuntu runners ship one, so a missing JDK there fails."""
+        if shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'):
+            return
+        if os.environ.get('CI'):
+            self.fail('the Quarkus extension metadata tests need a JDK on PATH in CI')
+        self.skipTest('the metadata reader needs a JDK')
+
+    SERVER = 'io.quarkiverse.openapi.generator:quarkus-openapi-generator-server:2.25.0:jar'
+    SERVER_DEPLOYMENT = 'io.quarkiverse.openapi.generator:quarkus-openapi-generator-server-deployment:2.25.0:jar'
+    # As the 2.25.0 jar ships it: java.util.Properties escapes the colons.
+    SERVER_PROPERTIES = ('#Generated\ndeployment-artifact=io.quarkiverse.openapi.generator\\:'
+                         'quarkus-openapi-generator-server-deployment\\:2.25.0\nrequires-quarkus-version=[3.33,)\n')
+
+    def test_resolve_adds_the_deployment_artifact_of_a_quarkus_extension(self):
+        self.require_java()
+        # #1080: quarkus-super-heroes #35 sealed an overlay with the runtime
+        # jar only, and code generation failed offline on its deployment
+        # artifact, which no POM names.
+        result, calls, summary, marker, overlay, directory = self.resolve(
+            self.SERVER + '\norg.apache.commons:commons-text:1.10.0:jar\nio.quarkus.platform:quarkus-bom:3.40.1:pom',
+            extensions={self.SERVER: self.SERVER_PROPERTIES})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifacts = [c.split('-Dartifact=')[1].split()[0] for c in calls[0::2]]
+        self.assertEqual(artifacts, [self.SERVER, 'org.apache.commons:commons-text:1.10.0:jar',
+                                     'io.quarkus.platform:quarkus-bom:3.40.1:pom', self.SERVER_DEPLOYMENT])
+        # The same pinned plugin, transitive, in the same empty directory.
+        self.assertEqual(calls[6], '-B -ntp -C -s %s/settings.xml -Dmaven.repo.local=%s '
+                                   'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get '
+                                   '-Dartifact=%s -Dtransitive=true' % (directory, overlay, self.SERVER_DEPLOYMENT))
+        self.assertRegex(calls[7], r'^cwd=\S+/overlay\.\w+ files=$')
+        self.assertEqual(marker.splitlines()[1:], [self.SERVER, 'org.apache.commons:commons-text:1.10.0:jar',
+                                                   'io.quarkus.platform:quarkus-bom:3.40.1:pom',
+                                                   'deployment-artifact ' + self.SERVER_DEPLOYMENT])
+        self.assertEqual((summary['artifacts'], summary['deploymentArtifacts'], summary['files']), (3, 1, 5))
+        self.assertIn('deployment artifact ' + self.SERVER_DEPLOYMENT, result.stdout)
+
+    def test_resolve_adds_no_deployment_artifact_twice_or_for_other_artifacts(self):
+        self.require_java()
+        # Requested already: resolved once. A jar without the metadata, or
+        # with an empty value, and a BOM add nothing.
+        result, calls, summary, marker, _, _ = self.resolve(
+            self.SERVER + '\n' + self.SERVER_DEPLOYMENT + '\na:plain:1:jar\na:empty:1:jar\na:bom:1:pom',
+            extensions={self.SERVER: self.SERVER_PROPERTIES, 'a:empty:1:jar': 'deployment-artifact=\n'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(summary['deploymentArtifacts'], 0)
+        self.assertNotIn('deployment-artifact ', marker)
+        # Two requested extensions with the same deployment artifact.
+        other = 'io.quarkiverse.openapi.generator:other:2.25.0:jar'
+        result, calls, summary, marker, _, _ = self.resolve(
+            self.SERVER + '\n' + other, extensions={self.SERVER: self.SERVER_PROPERTIES, other: self.SERVER_PROPERTIES})
+        self.assertEqual((result.returncode, len(calls), summary['deploymentArtifacts']), (0, 6, 1), result.stderr)
+        # Every separator and escape of java.util.Properties, as the Quarkus
+        # bootstrap reads the file; a repeated key keeps the last value.
+        for text in ('deployment-artifact = g\\:a-deployment\\:1.0\n', '  deployment-artifact:g:a-deployment:1.0\r\n',
+                     'deployment-artifact g:a-deployment:1.0\n', 'deployment-artifact=g:a-deploy\\\n    ment:1.0\n',
+                     'deployment-artifact=g:x:1.0\ndeployment-artifact=g:a-deployment:1.0\n'):
+            result, calls, summary, _, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': text})
+            self.assertEqual(result.returncode, 0, (text, result.stderr))
+            self.assertIn('-Dartifact=g:a-deployment:1.0:jar', calls[2], text)
+
+    def test_resolve_refuses_a_deployment_artifact_outside_the_release_grammar(self):
+        self.require_java()
+        # The value comes from a downloaded jar: anything a requested
+        # coordinate could not be fails the task before Maven sees it, so
+        # seal never runs.
+        for value in ('g\\:a-deployment\\:1.0-SNAPSHOT', 'g:a-deployment:1.0-20260101.101010-1', 'g:a-deployment:[1.0,)',
+                      'g:a-deployment:${quarkus.version}', 'g:a-deployment', 'g:a-deployment:1.0:pom', '../x:a:1.0',
+                      'g:a-deployment:1.0 -Dx=y', 'g:a-deployment:1.0\\u000ag:b-deployment:1.0',
+                      'g:a-deployment:1.0\\\n  :x', 'g:a-deployment:$(id)', 'g\u00e9:a-deployment:1.0',
+                      'g:a-d\u00e9ployment:1.0', 'g:a-deployment:1.0\u00e9', 'g:a-deployment:\uff11.0'):
+            text = 'deployment-artifact=%s\n' % value
+            result, calls, summary, marker, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': text})
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertEqual((len(calls), summary, marker), (2, None, None), value)
+        # Only the exact entry is read: jar xf would also extract an entry
+        # the name is a prefix of.
+        result, calls, summary, _, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': {
+            'META-INF/quarkus-extension.properties.bak': 'deployment-artifact=g:bak:1.0\n',
+            'META-INF/quarkus-extension.properties/x': 'deployment-artifact=g:dir:1.0\n'}})
+        self.assertEqual((result.returncode, len(calls), summary['deploymentArtifacts']), (0, 2, 0), result.stderr)
+        # A highly compressible entry is read up to the bound, never in full.
+        result, calls, summary, _, _, _ = self.resolve(
+            'g:a:1.0:jar', extensions={'g:a:1.0:jar': 'deployment-artifact=g:d:1.0\n' + '#' * (64 << 20)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('oversized extension metadata', result.stderr)
+        self.assertEqual((len(calls), summary), (2, None))
+        # Oversized metadata and an unreadable jar fail the same way.
+        result, calls, summary, _, _, _ = self.resolve(
+            'g:a:1.0:jar', extensions={'g:a:1.0:jar': 'x=' + 'y' * 70000 + '\ndeployment-artifact=g:d:1.0\n'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((len(calls), summary), (2, None))
+        result, calls, summary, _, _, _ = self.resolve('g:a:1.0:jar', corrupt=('g:a:1.0:jar',))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((len(calls), summary), (2, None))
+        # A failed deployment resolution fails the task too.
+        result, calls, summary, marker, _, _ = self.resolve(self.SERVER, fail_on=self.SERVER_DEPLOYMENT,
+                                                            extensions={self.SERVER: self.SERVER_PROPERTIES})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((len(calls), summary, marker), (4, None, None))
 
     def test_overlay_pipeline_shape(self):
         pipeline = by_kind('Pipeline')[OVERLAY_PIPELINE]['spec']

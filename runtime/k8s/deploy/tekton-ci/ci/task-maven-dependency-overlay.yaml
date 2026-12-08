@@ -9,7 +9,9 @@
 # an empty directory, so no project, POM, extension or plugin from any
 # repository is read or executed. The only plugin is the pinned
 # maven-dependency-plugin; dependency:get downloads artifacts and never runs
-# them. The claim's root becomes the local repository, so the candidate run
+# them. A requested jar that is a Quarkus extension also brings its
+# deployment artifact, named in the jar's META-INF/quarkus-extension.properties
+# (read by the JDK, never run) and checked against the same grammar. The claim's root becomes the local repository, so the candidate run
 # reads it as a second read-only tail
 # (-Dmaven.repo.local.tail=<cachePath>,<overlayPath>). It holds the resolved
 # closure of the coordinates and the plugin's own artifacts, not a difference
@@ -30,7 +32,7 @@ metadata:
     # Tekton copies Task labels to pods; network-policy.yaml selects on it.
     ai-sdlc.io/ci-egress: repository-manager
 spec:
-  description: Resolve release coordinates through the repository manager into a dependency overlay.
+  description: Resolve release coordinates, and the deployment artifacts of Quarkus extensions among them, through the repository manager into a dependency overlay.
   params:
     - name: overlay-key
       type: string
@@ -144,6 +146,9 @@ spec:
       script: |
         #!/bin/bash
         set -euo pipefail
+        # Byte-wise character classes: under a UTF-8 locale [A-Za-z] in grep
+        # and bash patterns can match non-ASCII letters.
+        export LC_ALL=C
         # Whole-value match: grep -x matches lines, so refuse a newline first.
         matches() { case "$1" in *"
         "*) return 1;; esac; printf '%s' "$1" | grep -Eqx "$2"; }
@@ -158,19 +163,24 @@ spec:
           ''|*"
         ") echo 'invalid artifacts' >&2; exit 2;;
         esac
+        # One release coordinate: the requested ones and the deployment
+        # artifacts of Quarkus extensions (below) pass the same check.
+        release_coordinate() {
+          matches "$1" '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)' \
+            || { echo 'invalid artifact coordinate' >&2; return 1; }
+          local version="${1#*:*:}"
+          version="${version%:*}"
+          case "${version^^}" in *SNAPSHOT*) echo 'snapshot versions are refused' >&2; return 1;; esac
+          if printf '%s' "$version" | grep -Eq -- '-[0-9]{8}\.[0-9]{6}-[0-9]+$'; then
+            echo 'snapshot versions are refused' >&2; return 1
+          fi
+        }
         count=0
         seen=$'\n'
         while IFS= read -r line; do
           count=$((count + 1))
           [ "$count" -le 32 ] || { echo 'too many artifacts' >&2; exit 2; }
-          matches "$line" '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)' \
-            || { echo 'invalid artifact coordinate' >&2; exit 2; }
-          version="${line#*:*:}"
-          version="${version%:*}"
-          case "${version^^}" in *SNAPSHOT*) echo 'snapshot versions are refused' >&2; exit 2;; esac
-          if printf '%s' "$version" | grep -Eq -- '-[0-9]{8}\.[0-9]{6}-[0-9]+$'; then
-            echo 'snapshot versions are refused' >&2; exit 2
-          fi
+          release_coordinate "$line" || exit 2
           case "$seen" in *$'\n'"$line"$'\n'*) echo 'duplicate artifact' >&2; exit 2;; esac
           seen="$seen$line"$'\n'
         done <<< "$ARTIFACTS"
@@ -180,12 +190,97 @@ spec:
         # .mvn directory or extension.
         empty="$(mktemp -d /tmp/overlay.XXXXXX)"
         cd "$empty"
+        resolve() {
+          echo "Resolving $1"
+          mvn -B -ntp -C -s "$SETTINGS" "-Dmaven.repo.local=$OVERLAY" "$plugin" "-Dartifact=$1" -Dtransitive=true
+        }
         while IFS= read -r line; do
-          echo "Resolving $line"
-          mvn -B -ntp -C -s "$SETTINGS" "-Dmaven.repo.local=$OVERLAY" "$plugin" "-Dartifact=$line" -Dtransitive=true
+          resolve "$line"
         done <<< "$ARTIFACTS"
-        printf '%s\n%s\n' "ai-sdlc.dependency-overlay/v1 $OVERLAY_KEY" "$ARTIFACTS" > "$OVERLAY/.ai-sdlc-overlay"
+        # Quarkus extensions (#1080): the build also needs an extension's
+        # deployment artifact, which no POM depends on. The Quarkus bootstrap
+        # reads it from META-INF/quarkus-extension.properties in the runtime
+        # jar (deployment-artifact=groupId\:artifactId\:version) and resolves
+        # it, with its closure, at code generation time. So for each
+        # requested jar that declares one, the deployment artifact is
+        # resolved the same way. A deployment artifact depends on the
+        # deployment artifacts of the extensions its runtime jar depends on,
+        # so its closure covers those. Only that one entry is read: the JDK
+        # reads the exact entry name (ZipFile.getEntry, not jar xf, which
+        # selects by prefix), at most 64 KiB of it, into memory, parses it
+        # with java.util.Properties as the Quarkus bootstrap does (every
+        # separator and escape) and prints the value; nothing from the jar is
+        # extracted or run. The value passes the same release grammar as a
+        # requested coordinate, so at most one more coordinate per requested
+        # one (64 in all).
+        reader="$(mktemp -d /tmp/extension.XXXXXX)/QuarkusExtension.java"
+        cat > "$reader" <<'JAVA'
+        import java.io.ByteArrayInputStream;
+        import java.io.InputStream;
+        import java.util.Properties;
+        import java.util.zip.ZipEntry;
+        import java.util.zip.ZipFile;
+
+        public class QuarkusExtension {
+            public static void main(String[] args) throws Exception {
+                try (ZipFile jar = new ZipFile(args[0])) {
+                    ZipEntry entry = jar.getEntry("META-INF/quarkus-extension.properties");
+                    if (entry == null || entry.isDirectory()) {
+                        return;
+                    }
+                    byte[] bytes;
+                    try (InputStream in = jar.getInputStream(entry)) {
+                        bytes = in.readNBytes(65537);
+                    }
+                    if (bytes.length > 65536) {
+                        System.err.println("oversized extension metadata");
+                        System.exit(3);
+                    }
+                    Properties properties = new Properties();
+                    properties.load(new ByteArrayInputStream(bytes));
+                    String value = properties.getProperty("deployment-artifact");
+                    if (value != null) {
+                        System.out.print(value);
+                    }
+                }
+            }
+        }
+        JAVA
+        deployments=''
+        dcount=0
+        while IFS= read -r line; do
+          case "$line" in *:jar) ;; *) continue;; esac
+          group="${line%%:*}"
+          rest="${line#*:}"
+          artifact="${rest%%:*}"
+          rest="${rest#*:}"
+          version="${rest%%:*}"
+          jarfile="$OVERLAY/${group//.//}/$artifact/$version/$artifact-$version.jar"
+          [ -f "$jarfile" ] || { echo "No jar for $line: no extension metadata to read"; continue; }
+          value="$(java -Xmx256m "$reader" "$jarfile")" \
+            || { echo "cannot read the extension metadata of $line" >&2; exit 1; }
+          [ -n "$value" ] || continue
+          deployment="$value:jar"
+          release_coordinate "$deployment" || { echo "invalid deployment artifact in $line" >&2; exit 1; }
+          case "$seen" in *$'\n'"$deployment"$'\n'*) continue;; esac
+          seen="$seen$deployment"$'\n'
+          deployments="$deployments$deployment"$'\n'
+          dcount=$((dcount + 1))
+          echo "Quarkus extension $line: deployment artifact $deployment"
+        done <<< "$ARTIFACTS"
+        while IFS= read -r line; do
+          [ -z "$line" ] || resolve "$line"
+        done <<< "$deployments"
+        # The marker records the key, the requested coordinates and each
+        # deployment artifact added for them.
+        {
+          printf '%s\n%s\n' "ai-sdlc.dependency-overlay/v1 $OVERLAY_KEY" "$ARTIFACTS"
+          while IFS= read -r line; do
+            [ -z "$line" ] || printf 'deployment-artifact %s\n' "$line"
+          done <<< "$deployments"
+        } > "$OVERLAY/.ai-sdlc-overlay"
         files="$(find "$OVERLAY" -type f | wc -l | tr -d ' ')"
         kib="$(du -sk "$OVERLAY" | cut -f1)"
-        printf '{"overlayKey":"%s","artifacts":%d,"files":%d,"kib":%d}' "$OVERLAY_KEY" "$count" "$files" "$kib" > "$RESULT"
-        echo "Resolved $count coordinates: $files files, $kib KiB"
+        printf '{"overlayKey":"%s","artifacts":%d,"deploymentArtifacts":%d,"files":%d,"kib":%d}' \
+          "$OVERLAY_KEY" "$count" "$dcount" "$files" "$kib" > "$RESULT"
+        echo "Resolved $count coordinates and $dcount deployment artifacts: $files files, $kib KiB"

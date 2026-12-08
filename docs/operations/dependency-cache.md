@@ -828,6 +828,7 @@ deleted). Never delete `deps-<key>` caches this way: they are not overlays.
 verifier (ai-sdlc-runtime)            ai-sdlc-ci                                   ai-sdlc-verifiers
   decision: version changes  --create PipelineRun--> prepare (sealer)  creates deps-overlay-<key> (resolving)
   coordinates only                                   resolve (runner)  dependency:get per coordinate --> repository manager
+                                                                       (+ Quarkus deployment artifacts)
   waits (bounded) for the claim                      seal (sealer)     moves the volume -------------> deps-overlay-<key> (sealed)
   mounts it read-only in the candidate run <-------------------------------------------- the sealed claim
 ```
@@ -888,10 +889,44 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    `dependency:get` downloads and never runs what it downloads. The claim's
    root becomes the local repository: the closure of the coordinates, their
    parent POMs and the pinned plugin's own artifacts (a few MB), plus the
-   marker `.ai-sdlc-overlay` (key and coordinates). It is not a difference
+   marker `.ai-sdlc-overlay` (key, coordinates and the deployment artifacts
+   below, each on a `deployment-artifact <g:a:v:jar>` line). It is not a difference
    with the base cache: that cache is a sealed volume in another namespace
    that the task cannot read, and a duplicate release is harmless. Any
    failure fails the task, so seal never runs.
+
+   **Quarkus extensions** ([#1080](https://github.com/os-santiago/ai-sdlc/issues/1080)).
+   A Quarkus extension has a deployment artifact that no POM depends on:
+   the runtime jar names it in `META-INF/quarkus-extension.properties`
+   (`deployment-artifact=io.quarkiverse.openapi.generator\:quarkus-openapi-generator-server-deployment\:2.25.0`),
+   and the Quarkus bootstrap resolves it, with its closure, during
+   `quarkus:generate-code` and `build`. Without it in the overlay, the
+   offline candidate fails with `Failed to collect dependencies of
+   ...-deployment:jar:<version>`. So, after the requested coordinates, the
+   step reads that one entry from each requested jar with a small JDK
+   program the task writes itself (`java QuarkusExtension.java <jar>`): it
+   opens the exact entry name (`ZipFile.getEntry`; `jar xf` would also
+   extract entries the name is a prefix of), reads at most 64 KiB of it into
+   memory, parses it with `java.util.Properties` as the Quarkus bootstrap
+   does (every separator and escape, the last of a repeated key) and prints
+   `deployment-artifact`. Nothing from the jar is extracted or run. The step
+   resolves the value as `groupId:artifactId:version:jar` with the same
+   command. The value must pass the requested coordinates' release grammar
+   (no SNAPSHOT, range, property, option or line break); anything else, an
+   entry over 64 KiB or a jar that is not a readable zip fails the task
+   before Maven sees it, so seal never runs. A deployment artifact already
+   requested or already added is resolved once.
+   That is at most one more coordinate per requested one, through the same
+   repository manager, into the same claim. A deployment artifact depends on
+   the deployment artifacts of the extensions its runtime jar depends on, so
+   its closure covers those. The result summary counts them
+   (`deploymentArtifacts`). Only requested jars are read: an extension that
+   only a BOM update moves is not (see the limits below), and Quarkus
+   `conditional-dependencies` are not resolved. The base cache does not
+   have this gap: its fill (`maven-dependencies`, `no-tests` or `verify`)
+   builds the trusted base revision, whose Quarkus augmentation resolves the
+   deployment artifacts, and runs `quarkus:go-offline` when the POM declares
+   the Quarkus plugin.
 5. **seal** (as the sealer) checks the work claim (bound, its key,
    `resolving`) and its volume (bound to that claim's UID, no
    `ReadWriteOncePod`). It moves the volume's claim reference to
@@ -985,8 +1020,9 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
   and mounts it read-only; baseline and cross runs never see it. Nothing in
   `ai-sdlc-verifiers` can write a sealed volume.
 - **Limits.** A BOM update resolves the BOM's POM, not every version it
-  manages; a managed version that moved and is missing from the base cache
-  fails the candidate offline. A `dependencyManagement` version in the
+  manages (nor the deployment artifacts of the extensions it moves); a
+  managed version that moved and is missing from the base cache fails the
+  candidate offline. A `dependencyManagement` version in the
   candidate project can select a transitive version other than the one
   `dependency:get` resolved from the artifact's own POM; if that version is
   not in the base cache either, the candidate fails offline. Both fail on
