@@ -187,6 +187,16 @@ spec:
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE, value: {{ .Values.dependencyOverlay.accessMode | quote }}}
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS, value: {{ .Values.dependencyOverlay.waitSeconds | quote }}}
             {{- end }}
+            {{- if .Values.dependencyCacheAuto.enabled }}
+            {{- /* Automated refresh and seal of the base dependency cache
+                   (templates/dependency-cache.yaml); the claim settings
+                   equal the admission policy's. */}}
+            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO, value: fill}
+            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_SIZE, value: {{ .Values.dependencyCacheAuto.storageSize | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS, value: {{ .Values.dependencyCacheAuto.storageClass | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_ACCESS_MODE, value: {{ .Values.dependencyCacheAuto.accessMode | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_WAIT_SECONDS, value: {{ .Values.dependencyCacheAuto.waitSeconds | quote }}}
+            {{- end }}
             {{- if .Values.verifier.sourceCredential }}
             {{- /* The repository-scoped read credential reaches only this
                    container: never the model gateway sidecar, and never a

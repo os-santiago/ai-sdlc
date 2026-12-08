@@ -21,7 +21,9 @@ const (
 	// The base tree's dependency key could not be computed.
 	stopDependencyKey dependencyStop = "dependencies-key"
 	// No sealed, bound cache claim exists for the key: fill and seal the
-	// cache for the base revision (docs/operations/dependency-cache.md).
+	// cache for the base revision (docs/operations/dependency-cache.md), or,
+	// with the automated refresh (CacheFill), it was not sealed within the
+	// bounded wait.
 	stopDependencyUnavailable dependencyStop = "dependencies-unavailable"
 )
 
@@ -165,11 +167,17 @@ func overlayBudget(r *OverlayResolution, v project.Verification, expires time.Ti
 	if r == nil {
 		return 0
 	}
+	return min(r.Wait, MaxOverlayWait, runsBudget(v, expires, now))
+}
+
+// runsBudget is the time left before the command expires once the runs'
+// own deadline and a reserve are kept for them.
+func runsBudget(v project.Verification, expires, now time.Time) time.Duration {
 	runs := time.Duration(0)
 	for _, run := range repositorytests.RunNames() {
 		runs = max(runs, time.Duration(repositorytests.DeadlineSeconds(run, v))*time.Second)
 	}
-	return min(r.Wait, MaxOverlayWait, expires.Sub(now)-runs-overlayReserve)
+	return expires.Sub(now) - runs - overlayReserve
 }
 
 // resolveDependencyOverlay requests the trusted resolution of a candidate's
@@ -185,50 +193,17 @@ func overlayBudget(r *OverlayResolution, v project.Verification, expires time.Ti
 // candidate key files, and the sealer's collection removes old runs and
 // overlays.
 func resolveDependencyOverlay(ctx context.Context, api overlayAPI, request podtransport.DependencyOverlayRequest, budget time.Duration, fence, renew func() error) string {
-	if budget < overlayPoll || !request.Valid() {
+	if !request.Valid() {
 		return ""
 	}
-	claim := project.DependencyOverlayClaimName(request.Key)
-	if api.CheckDependencyOverlay(ctx, request.Key) == nil {
-		return claim
-	}
-	if fence() != nil {
+	sealed := awaitSealed(ctx, budget, fence, renew,
+		func(ctx context.Context) bool { return api.CheckDependencyOverlay(ctx, request.Key) == nil },
+		func(ctx context.Context) (string, error) { return api.RequestDependencyOverlay(ctx, request) },
+		api.DependencyOverlayRunState)
+	if !sealed {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	name, err := api.RequestDependencyOverlay(ctx, request)
-	if err != nil {
-		return ""
-	}
-	ticker := time.NewTicker(overlayPoll)
-	defer ticker.Stop()
-	finished := false
-	for {
-		select {
-		case <-ctx.Done():
-			return ""
-		case <-ticker.C:
-		}
-		if renew() != nil {
-			return ""
-		}
-		if api.CheckDependencyOverlay(ctx, request.Key) == nil {
-			return claim
-		}
-		if finished {
-			continue
-		}
-		switch api.DependencyOverlayRunState(ctx, name) {
-		case podtransport.OverlayRunFailed:
-			return ""
-		case podtransport.OverlayRunSucceeded:
-			// Sealed by this run, or (prepare found another unfinished run
-			// of the key, which holds the work claim) by that run later:
-			// keep reading the claim until the budget ends.
-			finished = true
-		}
-	}
+	return project.DependencyOverlayClaimName(request.Key)
 }
 
 // ErrOverlayConfiguration refuses an invalid overlay resolution setting.

@@ -24,6 +24,7 @@ PROJECT = tekton.DESIRED / 'projects/quarkus-super-heroes.json'
 SHA = 'ae00455c01a7a50d89ae8f1db99483abd27abe25'
 FETCH_TASKS = {'source-checkout', 'maven-dependencies', 'npm-lock-update', 'dependency-audit'}
 OVERLAY_PIPELINE = 'ai-sdlc-maven-dependency-overlay'
+CACHE_PIPELINE = 'ai-sdlc-maven-dependency-cache'
 OVERLAY_VECTORS = tekton.ROOT / 'runtime/k8s/internal/project/testdata/overlay-artifacts.json'
 
 
@@ -267,7 +268,7 @@ class ManifestTests(unittest.TestCase):
             set_images = {(t['taskRef']['name'], p['value']) for t in spec['tasks'] for p in t.get('params', []) if p['name'] == 'step-image'}
             if name == 'ai-sdlc-maven-build-test-browser':
                 self.assertEqual(set_images, {('maven-build-test', tekton.BROWSER_IMAGE)})
-            elif name == 'ai-sdlc-maven-dependencies-browser':
+            elif name in ('ai-sdlc-maven-dependencies-browser', CACHE_PIPELINE):
                 self.assertEqual(set_images, {('maven-dependencies', tekton.BROWSER_IMAGE)})
             else:
                 self.assertEqual(set_images, set(), name)
@@ -334,9 +335,11 @@ class ManifestTests(unittest.TestCase):
             params = {p['name'] for p in spec['params']}
             workspaces = {w['name'] for w in spec['workspaces']}
             overlay = pipeline['metadata']['name'] == OVERLAY_PIPELINE
-            # Every pipeline but the overlay one starts from a checkout; the
-            # overlay pipeline reads no repository at all.
-            self.assertEqual(spec['tasks'][0]['taskRef'], {'name': 'dependency-overlay-claim' if overlay else 'source-checkout'})
+            cache = pipeline['metadata']['name'] == CACHE_PIPELINE
+            # Every pipeline but the overlay and cache ones starts from a
+            # checkout; the overlay pipeline reads no repository at all, and
+            # the cache pipeline prepares its work claim first.
+            self.assertEqual(spec['tasks'][0]['taskRef'], {'name': 'dependency-overlay-claim' if overlay or cache else 'source-checkout'})
             for entry in spec['tasks']:
                 self.assertEqual(set(entry['taskRef']), {'name'}, 'installed tasks only, no resolvers or bundles')
                 task = tasks[entry['taskRef']['name']]['spec']
@@ -345,7 +348,7 @@ class ManifestTests(unittest.TestCase):
                 required = {name for name, p in declared.items() if 'default' not in p}
                 self.assertLessEqual(required, {p['name'] for p in entry.get('params', [])})
                 for param in entry.get('params', []):
-                    for reference in re.findall(r'\$\(params\.([a-z-]+)', json.dumps(param['value'])):
+                    for reference in re.findall(r'\$\(params\.([a-z0-9-]+)', json.dumps(param['value'])):
                         self.assertIn(reference, params)
                 bound = {w['name'] for w in entry.get('workspaces', [])}
                 self.assertLessEqual({w['name'] for w in task.get('workspaces', []) if not w.get('optional')}, bound)
@@ -357,7 +360,7 @@ class ManifestTests(unittest.TestCase):
                 self.assertLessEqual({w['workspace'] for w in entry.get('workspaces', [])}, workspaces)
             candidate = any(w['name'] == 'candidate' for w in spec['workspaces'])
             image = pipeline['metadata']['name'] == 'ai-sdlc-maven-image'
-            self.assertEqual({r['name'] for r in spec['results']}, {'summary', 'claim'} if overlay else
+            self.assertEqual({r['name'] for r in spec['results']}, {'summary', 'claim'} if overlay else {'claim'} if cache else
                              {'commit', 'summary'} | ({'tree', 'candidate-sha256'} if candidate else set())
                              | ({'image'} if image else set()))
             # Only the image pipeline reaches the push task, and only after
@@ -1667,6 +1670,216 @@ class OverlayClaimScriptTests(unittest.TestCase):
         self.assertNotIn('workspaces', json.dumps(by_kind('Task')['dependency-overlay-claim']['spec']))
         for word in ('subprocess', 'socket.', 'print(document', 'print(raw', 'print(self.token', 'print(token'):
             self.assertNotIn(word, text)
+
+
+class CachePipelineTests(unittest.TestCase):
+    """#1057: the dependency cache pipeline fills a deps-<key> work claim from
+    the trusted revision, module slot by module slot, and seals it."""
+
+    def test_cache_pipeline_shape(self):
+        spec = by_kind('Pipeline')[CACHE_PIPELINE]['spec']
+        tasks = spec['tasks']
+        slots = tekton.CACHE_PIPELINE_SLOTS
+        fills = [name for i in range(1, slots + 1) for name in ('fill-%d' % i, 'fill-%d-browser' % i)]
+        self.assertEqual([t['name'] for t in tasks], ['prepare', 'checkout'] + fills + ['seal'])
+        by_name = {t['name']: t for t in tasks}
+        # One chain: each task after the one before, so fills never write the
+        # work claim concurrently and seal comes last.
+        order = [t['name'] for t in tasks]
+        for previous, task in zip(order, order[1:]):
+            self.assertEqual(by_name[task]['runAfter'], [previous], task)
+        prepared = {'input': '$(tasks.prepare.results.state)', 'operator': 'in', 'values': ['prepared']}
+        self.assertNotIn('when', by_name['prepare'])
+        for name in ['checkout', 'seal'] + fills:
+            self.assertEqual(by_name[name]['when'][0], prepared, name)
+        # The sealer tasks: the shared claim Task with kind cache, mounting nothing.
+        for phase in ('prepare', 'seal'):
+            task = by_name[phase]
+            self.assertEqual(task['taskRef'], {'name': 'dependency-overlay-claim'})
+            self.assertNotIn('workspaces', task)
+            params = {p['name']: p['value'] for p in task['params']}
+            self.assertEqual((params['phase'], params['kind'], params['overlay-key'], params['run-name']),
+                             (phase, 'cache', '$(params.cache-key)', '$(context.pipelineRun.name)'))
+        self.assertEqual(by_name['checkout']['taskRef'], {'name': 'source-checkout'})
+        self.assertEqual({p['name']: p['value'] for p in by_name['checkout']['params']},
+                         {'repository': '$(params.repository)', 'revision': '$(params.revision)'})
+        for i in range(1, slots + 1):
+            for browser in (False, True):
+                task = by_name['fill-%d' % i + ('-browser' if browser else '')]
+                self.assertEqual(task['taskRef'], {'name': 'maven-dependencies'})
+                params = {p['name']: p['value'] for p in task['params']}
+                expected = {'module': '$(params.module-%d)' % i, 'services': '$(params.services-%d)' % i,
+                            'maven-args': ['$(params.maven-args-%d[*])' % i], 'maven-mirror-url': '',
+                            'resolution': 'no-tests', 'cache-layout': 'flat', 'require-success': 'true'}
+                if browser:
+                    expected['step-image'] = tekton.BROWSER_IMAGE
+                self.assertEqual(params, expected)
+                when = task['when'][1:]
+                module = {'input': '$(params.module-%d)' % i, 'operator': 'notin', 'values': ['']}
+                self.assertEqual(when, [module] + ([{'input': '$(params.browser-%d)' % i, 'operator': 'in', 'values': ['true']}]
+                                                   if browser else []))
+                self.assertEqual(task['workspaces'], [{'name': 'source', 'workspace': 'source'},
+                                                      {'name': 'maven-cache', 'workspace': 'maven-cache'}])
+        declared = {p['name']: p for p in spec['params']}
+        self.assertEqual(set(declared), {'cache-key', 'repository', 'revision', 'claim-size', 'storage-class', 'access-mode'}
+                         | {'%s-%d' % (n, i) for n in ('module', 'services', 'maven-args', 'browser') for i in range(1, slots + 1)})
+        for i in range(1, slots + 1):
+            self.assertEqual((declared['module-%d' % i]['default'], declared['browser-%d' % i]['default'],
+                              declared['maven-args-%d' % i]['default']), ('', 'false', []))
+        self.assertNotIn('maven-mirror-url', declared, 'a run cannot choose a mirror')
+        # The admission policy and the verifier agree on the slot count.
+        go = (tekton.ROOT / 'runtime/k8s/internal/podtransport/dependency_cache_fill.go').read_text()
+        self.assertIn('MaxDependencyCacheModules = %d' % slots, go)
+
+    def test_summarize_fails_only_when_success_is_required(self):
+        text = step('maven-dependencies', 'summarize')['script']
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'source/app').mkdir(parents=True)
+            log = Path(directory, 'maven.log')
+            log.write_text('[INFO] x\n')
+            for code, required, want in (('0', 'true', 0), ('1', 'true', 1), ('1', 'false', 0), ('1', '', 0)):
+                Path(directory, 'exit').write_text(code)
+                result = execute(text.replace('/tmp/maven.log', str(log)),
+                                 {'SOURCE': directory + '/source', 'MODULE': 'app', 'MAVEN_EXIT_CODE_PATH': directory + '/exit',
+                                  'RESULT': directory + '/result', 'REQUIRE_SUCCESS': required})
+                self.assertEqual(result.returncode, want, (code, required, result.stderr))
+                self.assertEqual(json.loads(Path(directory, 'result').read_text())['mavenExitCode'], int(code))
+
+    def test_admission_admits_the_cache_sealer_and_work_claim_only_on_the_cache_pipeline(self):
+        rules = ' '.join(v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations'])
+        self.assertIn("object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache' && s.pipelineTaskName in ['prepare', 'seal']", rules)
+        self.assertIn("'ai-sdlc-ci-cache-sealer'", rules)
+        self.assertIn("w.persistentVolumeClaim.claimName == 'deps-' + p.value", rules)
+
+
+class CacheClaimScriptTests(unittest.TestCase):
+    """The claim script with kind cache: deps-<key> work claims labelled
+    filling, the cache pipeline's runs, its own collection bounds."""
+    KEY = 'ab' * 32
+    NAME = 'deps-' + KEY
+    WORK = '/api/v1/namespaces/ai-sdlc-ci/persistentvolumeclaims/' + NAME
+    SEALED = '/api/v1/namespaces/ai-sdlc-verifiers/persistentvolumeclaims/' + NAME
+    VOLUME = '/api/v1/persistentvolumes/pvc-0f9e8d7c-1111-4000-8000-00000000abcd'
+    RUN = 'deps-cache-' + KEY[:32] + '-0a1b2c'
+    RUNS = '/apis/tekton.dev/v1/namespaces/ai-sdlc-ci/pipelineruns/'
+
+    def setUp(self):
+        self.m = OverlayTaskTests.claim_module(self)
+        self.api = FakeKubernetes()
+
+    def cache_run(self, name, finished, created='2026-12-07T10:00:00Z', pipeline=CACHE_PIPELINE):
+        run = {'metadata': {'name': name, 'uid': 'uid-' + name, 'creationTimestamp': created, 'labels': {'tekton.dev/pipeline': pipeline}},
+               'spec': {'pipelineRef': {'name': pipeline}}, 'status': {}}
+        if finished:
+            run['status']['completionTime'] = '2026-12-07T09:00:00Z'
+        return run
+
+    def test_prepare_creates_a_filling_cache_work_claim_and_yields_to_an_older_run(self):
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', self.RUN, 'cache'), (self.NAME, 'prepared'))
+        created = self.api.objects[self.WORK]
+        self.assertEqual(created['metadata']['labels']['ai-sdlc.io/dependency-state'], 'filling')
+        self.assertEqual(created['metadata']['annotations'], {'ai-sdlc.io/dependency-key': self.KEY})
+        self.assertEqual(created['spec'], {'accessModes': ['ReadWriteOnce'], 'resources': {'requests': {'storage': '8Gi'}}})
+        # Reused after a failed fill, also an operator's prepare (same label).
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', self.RUN, 'cache'), (self.NAME, 'prepared'))
+        # An overlay run of the same key prefix never makes a cache run yield.
+        self.api.objects.pop(self.WORK)
+        overlay = 'deps-overlay-' + self.KEY[:32] + '-000001'
+        self.api.objects[self.RUNS + overlay] = self.cache_run(overlay, False, '2026-12-07T09:00:00Z', OVERLAY_PIPELINE)
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', self.RUN, 'cache'), (self.NAME, 'prepared'))
+        self.api.objects.pop(self.WORK)
+        older = 'deps-cache-' + self.KEY[:32] + '-000002'
+        self.api.objects[self.RUNS + older] = self.cache_run(older, False, '2026-12-07T09:59:00Z')
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', self.RUN, 'cache'), (self.NAME, 'busy'))
+        self.assertNotIn(self.WORK, self.api.objects)
+        # A cache sealed already (by an earlier run or an operator's seal).
+        self.api.objects[self.SEALED] = {'metadata': {'name': self.NAME, 'labels': {'ai-sdlc.io/dependency-state': 'sealed'},
+                                                      'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
+                                         'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}}
+        self.assertEqual(self.m['prepare'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', self.RUN, 'cache'), (self.NAME, 'sealed'))
+        # An overlay's resolving claim is not a cache work claim.
+        api = FakeKubernetes()
+        api.objects[self.WORK] = {'metadata': {'name': self.NAME, 'labels': {'ai-sdlc.io/dependency-state': 'resolving'},
+                                               'annotations': {'ai-sdlc.io/dependency-key': self.KEY}}, 'spec': {}}
+        with self.assertRaises(self.m['Refused']):
+            self.m['prepare'](api, self.KEY, '8Gi', '', 'ReadWriteOnce', self.RUN, 'cache')
+
+    def test_seal_moves_the_cache_volume_to_a_claim_created_sealed(self):
+        self.api.objects[self.WORK] = {
+            'metadata': {'name': self.NAME, 'namespace': 'ai-sdlc-ci', 'uid': 'work-uid', 'labels': {'ai-sdlc.io/dependency-state': 'filling'},
+                         'annotations': {'ai-sdlc.io/dependency-key': self.KEY}},
+            'spec': {'volumeName': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd'}, 'status': {'phase': 'Bound'}}
+        self.api.objects[self.VOLUME] = {
+            'metadata': {'name': 'pvc-0f9e8d7c-1111-4000-8000-00000000abcd', 'annotations': {'pv.kubernetes.io/provisioned-by': 'rancher.io/local-path'}},
+            'spec': {'capacity': {'storage': '8Gi'}, 'accessModes': ['ReadWriteOnce'], 'storageClassName': 'standard',
+                     'claimRef': {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim', 'namespace': 'ai-sdlc-ci', 'name': self.NAME, 'uid': 'work-uid'}}}
+        self.assertEqual(self.m['seal'](self.api, self.KEY, '8Gi', '', 'ReadWriteOnce', sleep=lambda _: None, kind='cache'), self.NAME)
+        patch = next(c for c in self.api.calls if c[0] == 'PATCH')
+        self.assertEqual(patch[2][1]['value'], {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim', 'namespace': 'ai-sdlc-verifiers', 'name': self.NAME})
+        sealed = self.api.objects[self.SEALED]
+        self.assertEqual(sealed['metadata']['labels'], {'app.kubernetes.io/part-of': 'ai-sdlc', 'ai-sdlc.io/dependency-state': 'sealed'})
+        self.assertEqual(sealed['spec']['resources'], {'requests': {'storage': '8Gi'}})
+        self.assertNotIn(self.WORK, self.api.objects)
+        # The overlay kind never seals a cache work claim.
+        api = FakeKubernetes()
+        api.objects[self.WORK.replace(self.NAME, 'deps-overlay-' + self.KEY)] = dict(self.api.objects.get(self.WORK) or {})
+        with self.assertRaises(self.m['Refused']):
+            self.m['seal'](api, self.KEY, '8Gi', '', 'ReadWriteOnce', sleep=lambda _: None)
+
+    def test_collect_keeps_the_current_cache_and_never_touches_overlays(self):
+        now = self.m['timestamp']('2026-12-07T12:00:00Z')
+        prefix = '/api/v1/namespaces/ai-sdlc-verifiers/persistentvolumeclaims/'
+        def claim(name, hours, state='sealed', namespace='ai-sdlc-verifiers'):
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - hours * 3600))
+            return {'metadata': {'name': name, 'namespace': namespace, 'creationTimestamp': stamp, 'uid': 'uid-' + name,
+                                 'labels': {'ai-sdlc.io/dependency-state': state}}}
+        names = ['deps-%064x' % i for i in range(8)]
+        for i, name in enumerate(names):
+            self.api.objects[prefix + name] = claim(name, i)
+        current = names[7]
+        overlay = 'deps-overlay-' + 'ef' * 32
+        self.api.objects[prefix + overlay] = claim(overlay, 500)
+        ci = '/api/v1/namespaces/ai-sdlc-ci/persistentvolumeclaims/'
+        stale, fresh = 'deps-' + '01' * 32, 'deps-' + '02' * 32
+        self.api.objects[ci + stale] = claim(stale, 200, 'filling', 'ai-sdlc-ci')
+        self.api.objects[ci + fresh] = claim(fresh, 1, 'filling', 'ai-sdlc-ci')
+        stale_overlay = 'deps-overlay-' + '03' * 32
+        self.api.objects[ci + stale_overlay] = claim(stale_overlay, 200, 'resolving', 'ai-sdlc-ci')
+        runs = '/apis/tekton.dev/v1/namespaces/ai-sdlc-ci/pipelineruns/'
+        def run(name, finished_hours, pipeline=CACHE_PIPELINE):
+            r = {'metadata': {'name': name, 'uid': 'uid-' + name, 'labels': {'tekton.dev/pipeline': pipeline}}, 'spec': {'pipelineRef': {'name': pipeline}}, 'status': {}}
+            if finished_hours is not None:
+                r['status']['completionTime'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - finished_hours * 3600))
+            return r
+        self.api.objects[runs + 'old'] = run('old', 2)
+        self.api.objects[runs + 'running'] = run('running', None)
+        self.api.objects[runs + 'old-overlay'] = run('old-overlay', 2, OVERLAY_PIPELINE)
+        self.m['collect'](self.api, current, now, 'cache')
+        kept = {p.rsplit('/', 1)[1] for p in self.api.objects if p.startswith(prefix)}
+        # The three newest others plus the current one: 4 caches; overlays untouched.
+        self.assertEqual(kept, set(names[:3]) | {current, overlay})
+        self.assertNotIn(ci + stale, self.api.objects)
+        self.assertIn(ci + fresh, self.api.objects)
+        self.assertIn(ci + stale_overlay, self.api.objects)
+        self.assertEqual({p.rsplit('/', 1)[1] for p in self.api.objects if p.startswith(runs)}, {'running', 'old-overlay'})
+
+    def test_main_takes_the_cache_kind_and_its_run_names(self):
+        base = {'PHASE': 'prepare', 'KIND': 'cache', 'OVERLAY_KEY': self.KEY, 'CLAIM_SIZE': '8Gi', 'STORAGE_CLASS': '',
+                'ACCESS_MODE': 'ReadWriteOnce', 'RUN_NAME': self.RUN}
+        for key, bad in (('KIND', 'other'), ('RUN_NAME', 'deps-overlay-' + self.KEY[:32] + '-0a1b2c')):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.m['main'](dict(base, **{key: bad}), api=self.api), 2, key)
+        # The overlay kind (the default) refuses a cache run name.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.m['main'](dict(base, KIND=''), api=self.api), 2)
+        self.assertEqual(self.api.calls, [])
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(base, RESULT=directory + '/claim', STATE_RESULT=directory + '/state')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.m['main'](env, api=self.api), 0)
+            self.assertEqual(Path(directory, 'claim').read_text(), self.NAME)
+            self.assertEqual(Path(directory, 'state').read_text(), 'prepared')
+        self.assertEqual(self.api.objects[self.WORK]['metadata']['labels']['ai-sdlc.io/dependency-state'], 'filling')
 
 
 class ImageTaskTests(unittest.TestCase):

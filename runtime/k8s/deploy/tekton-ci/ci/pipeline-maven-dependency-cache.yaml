@@ -1,0 +1,753 @@
+# Fill and seal one base dependency cache deps-<key> (issue #1057,
+# docs/operations/dependency-cache.md#automated-refresh-and-seal): the
+# automated form of dependency_cache_install.py refresh. Only cluster
+# administrators and the verifier may run it (admission-policy.yaml); the
+# verifier's runs are pinned field by field by the chart's
+# ai-sdlc-verifier-dependency-cache-runs policy (its repository, the
+# manifest's tekton.modules with their reviewed services and Maven
+# arguments, the installation's claim settings).
+#
+# - prepare (dependency-overlay-claim, kind cache, as ai-sdlc-ci-cache-sealer)
+#   creates the work claim deps-<key> in ai-sdlc-ci (filling), or reuses it,
+#   or ends the run at once as sealed (the cache exists) or busy (an older
+#   unfinished run of the key fills it: one writer per key);
+# - checkout fetches the one trusted revision (the verification's pinned
+#   base-branch head, never candidate code);
+# - fill-<n> (and fill-<n>-browser for a browser module) run maven-dependencies
+#   for module-<n> in order, one at a time (they share the RWO work claim),
+#   as the token-free runner, through the repository manager only (no
+#   mirror URL; the installed Task's repository-manager mode), with the
+#   no-tests resolution and the flat layout, and fail on a Maven failure
+#   (require-success), so seal never runs after a failed fill. A slot
+#   without a module is skipped (its when guard), and so is the browser
+#   fill of a module without browser tests; skipping a task does not skip
+#   the tasks after it;
+# - seal (as the sealer) moves the filled volume to
+#   ai-sdlc-verifiers/deps-<key>, created already labelled sealed, and
+#   collects superseded caches, stale work claims and finished cache runs.
+#
+# At most 8 modules: a manifest with more tekton.modules is not filled
+# automatically (the verifier keeps the dependencies-unavailable stop).
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-dependency-cache
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Fill a base dependency cache from the trusted base revision through the repository manager and seal it for verification.
+  params:
+    - name: cache-key
+      type: string
+    - name: repository
+      type: string
+    - name: revision
+      type: string
+    - name: claim-size
+      type: string
+      default: 8Gi
+    - name: storage-class
+      type: string
+      default: ""
+    - name: access-mode
+      type: string
+      default: ReadWriteOnce
+    - name: module-1
+      type: string
+      default: ""
+    - name: services-1
+      type: string
+      default: none
+    - name: maven-args-1
+      type: array
+      default: []
+    - name: browser-1
+      type: string
+      default: "false"
+    - name: module-2
+      type: string
+      default: ""
+    - name: services-2
+      type: string
+      default: none
+    - name: maven-args-2
+      type: array
+      default: []
+    - name: browser-2
+      type: string
+      default: "false"
+    - name: module-3
+      type: string
+      default: ""
+    - name: services-3
+      type: string
+      default: none
+    - name: maven-args-3
+      type: array
+      default: []
+    - name: browser-3
+      type: string
+      default: "false"
+    - name: module-4
+      type: string
+      default: ""
+    - name: services-4
+      type: string
+      default: none
+    - name: maven-args-4
+      type: array
+      default: []
+    - name: browser-4
+      type: string
+      default: "false"
+    - name: module-5
+      type: string
+      default: ""
+    - name: services-5
+      type: string
+      default: none
+    - name: maven-args-5
+      type: array
+      default: []
+    - name: browser-5
+      type: string
+      default: "false"
+    - name: module-6
+      type: string
+      default: ""
+    - name: services-6
+      type: string
+      default: none
+    - name: maven-args-6
+      type: array
+      default: []
+    - name: browser-6
+      type: string
+      default: "false"
+    - name: module-7
+      type: string
+      default: ""
+    - name: services-7
+      type: string
+      default: none
+    - name: maven-args-7
+      type: array
+      default: []
+    - name: browser-7
+      type: string
+      default: "false"
+    - name: module-8
+      type: string
+      default: ""
+    - name: services-8
+      type: string
+      default: none
+    - name: maven-args-8
+      type: array
+      default: []
+    - name: browser-8
+      type: string
+      default: "false"
+  workspaces:
+    - name: source
+    - name: maven-cache
+  tasks:
+    - name: prepare
+      taskRef:
+        name: dependency-overlay-claim
+      params:
+        - name: phase
+          value: prepare
+        - name: kind
+          value: cache
+        - name: overlay-key
+          value: $(params.cache-key)
+        - name: claim-size
+          value: $(params.claim-size)
+        - name: storage-class
+          value: $(params.storage-class)
+        - name: access-mode
+          value: $(params.access-mode)
+        - name: run-name
+          value: $(context.pipelineRun.name)
+    - name: checkout
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+      runAfter: [prepare]
+      taskRef:
+        name: source-checkout
+      params:
+        - name: repository
+          value: $(params.repository)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: source
+    - name: fill-1
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-1)
+          operator: notin
+          values: [""]
+      runAfter: [checkout]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-1)
+        - name: services
+          value: $(params.services-1)
+        - name: maven-args
+          value: ["$(params.maven-args-1[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-1-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-1)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-1)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-1]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-1)
+        - name: services
+          value: $(params.services-1)
+        - name: maven-args
+          value: ["$(params.maven-args-1[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-2
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-2)
+          operator: notin
+          values: [""]
+      runAfter: [fill-1-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-2)
+        - name: services
+          value: $(params.services-2)
+        - name: maven-args
+          value: ["$(params.maven-args-2[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-2-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-2)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-2)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-2]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-2)
+        - name: services
+          value: $(params.services-2)
+        - name: maven-args
+          value: ["$(params.maven-args-2[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-3
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-3)
+          operator: notin
+          values: [""]
+      runAfter: [fill-2-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-3)
+        - name: services
+          value: $(params.services-3)
+        - name: maven-args
+          value: ["$(params.maven-args-3[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-3-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-3)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-3)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-3]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-3)
+        - name: services
+          value: $(params.services-3)
+        - name: maven-args
+          value: ["$(params.maven-args-3[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-4
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-4)
+          operator: notin
+          values: [""]
+      runAfter: [fill-3-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-4)
+        - name: services
+          value: $(params.services-4)
+        - name: maven-args
+          value: ["$(params.maven-args-4[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-4-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-4)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-4)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-4]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-4)
+        - name: services
+          value: $(params.services-4)
+        - name: maven-args
+          value: ["$(params.maven-args-4[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-5
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-5)
+          operator: notin
+          values: [""]
+      runAfter: [fill-4-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-5)
+        - name: services
+          value: $(params.services-5)
+        - name: maven-args
+          value: ["$(params.maven-args-5[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-5-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-5)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-5)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-5]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-5)
+        - name: services
+          value: $(params.services-5)
+        - name: maven-args
+          value: ["$(params.maven-args-5[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-6
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-6)
+          operator: notin
+          values: [""]
+      runAfter: [fill-5-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-6)
+        - name: services
+          value: $(params.services-6)
+        - name: maven-args
+          value: ["$(params.maven-args-6[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-6-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-6)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-6)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-6]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-6)
+        - name: services
+          value: $(params.services-6)
+        - name: maven-args
+          value: ["$(params.maven-args-6[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-7
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-7)
+          operator: notin
+          values: [""]
+      runAfter: [fill-6-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-7)
+        - name: services
+          value: $(params.services-7)
+        - name: maven-args
+          value: ["$(params.maven-args-7[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-7-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-7)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-7)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-7]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-7)
+        - name: services
+          value: $(params.services-7)
+        - name: maven-args
+          value: ["$(params.maven-args-7[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-8
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-8)
+          operator: notin
+          values: [""]
+      runAfter: [fill-7-browser]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-8)
+        - name: services
+          value: $(params.services-8)
+        - name: maven-args
+          value: ["$(params.maven-args-8[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: fill-8-browser
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+        - input: $(params.module-8)
+          operator: notin
+          values: [""]
+        - input: $(params.browser-8)
+          operator: in
+          values: ["true"]
+      runAfter: [fill-8]
+      taskRef:
+        name: maven-dependencies
+      params:
+        - name: module
+          value: $(params.module-8)
+        - name: services
+          value: $(params.services-8)
+        - name: maven-args
+          value: ["$(params.maven-args-8[*])"]
+        - name: maven-mirror-url
+          value: ""
+        - name: resolution
+          value: no-tests
+        - name: cache-layout
+          value: flat
+        - name: require-success
+          value: "true"
+        - name: step-image
+          value: quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+    - name: seal
+      # Only when prepare created or reused the work claim: busy (another
+      # run of the key fills it) and sealed skip every later task.
+      when:
+        - input: $(tasks.prepare.results.state)
+          operator: in
+          values: [prepared]
+      runAfter: [fill-8-browser]
+      taskRef:
+        name: dependency-overlay-claim
+      params:
+        - name: phase
+          value: seal
+        - name: kind
+          value: cache
+        - name: overlay-key
+          value: $(params.cache-key)
+        - name: claim-size
+          value: $(params.claim-size)
+        - name: storage-class
+          value: $(params.storage-class)
+        - name: access-mode
+          value: $(params.access-mode)
+        - name: run-name
+          value: $(context.pipelineRun.name)
+  results:
+    - name: claim
+      value: $(tasks.seal.results.claim)

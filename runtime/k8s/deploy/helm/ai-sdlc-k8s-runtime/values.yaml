@@ -136,6 +136,27 @@ dependencyOverlay:
   # How long a verification waits for the sealed overlay (60-1800): one
   # resolution run (at most 900 s) and its wait for the CI fetch pod.
   waitSeconds: 1200
+# Automated refresh and seal of the verifier's base dependency cache (issue
+# #1057, docs/operations/dependency-cache.md#automated-refresh-and-seal). The
+# installer enables it with --dependency-cache-auto (verification mode, a
+# project manifest with verification.dependencies and 1-8 tekton.modules,
+# Tekton CI and a repository manager). Enabled, a verification that finds no
+# sealed deps-<key> for its base key may create one catalog
+# ai-sdlc-maven-dependency-cache run, and waits for it; the
+# ai-sdlc-ci-cache-sealer account seals the filled deps-<key> claim. Both are
+# bounded by RBAC and the admission policies in
+# files/dependency-cache-policies.yaml.
+dependencyCacheAuto:
+  enabled: false
+  # The work claim each fill writes and seals (the base cache).
+  storageSize: 8Gi
+  # Empty: the default class. ai-sdlc-shared with ReadWriteMany on a kind
+  # cluster created with --workers --shared-storage.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  # How long a verification waits for the sealed cache (60-3600). A fill
+  # that outlasts the wait keeps running and seals for later verifications.
+  waitSeconds: 1200
 # Optional in-cluster repository manager (Sonatype Nexus Repository Community
 # Edition): the single controlled egress to Maven Central for trusted
 # dependency stages, caching what it fetches. See

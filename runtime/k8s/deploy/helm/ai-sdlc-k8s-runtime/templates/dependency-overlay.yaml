@@ -5,7 +5,9 @@ only create and read the catalog's ai-sdlc-maven-dependency-overlay runs; the
 runs' prepare and seal tasks act as ai-sdlc-ci-overlay-sealer, the only
 identity that writes overlays. RBAC grants each its verbs; the admission
 policies in files/dependency-overlay-policies.yaml bound what those verbs may
-create, change or delete. */}}
+create, change or delete. The verifier's Role in ai-sdlc-ci and the sealer
+tasks' API egress policy, shared with the automated cache refresh, are in
+templates/dependency-ci-access.yaml. */}}
 {{- if ne .Values.runtime.mode "verification" }}
 {{- fail "dependencyOverlay.enabled requires verification mode" }}
 {{- end }}
@@ -30,7 +32,6 @@ ai-sdlc-runtime only. */}}
 {{- $overlay := .Values.dependencyOverlay }}
 {{- $policies := .Files.Get "files/dependency-overlay-policies.yaml" | replace "__CLAIM_SIZE__" (squote $overlay.storageSize) | replace "__STORAGE_CLASS__" (squote $overlay.storageClass) | replace "__ACCESS_MODE__" (squote $overlay.accessMode) | fromYaml }}
 {{- $sealer := "ai-sdlc-ci-overlay-sealer" }}
-{{- $runtimeNamespace := include "ai-sdlc-k8s-runtime.namespace" . }}
 # Used only by the overlay pipeline's prepare and seal tasks (the catalog
 # admission policy admits it there alone, with a token). No other pod in
 # ai-sdlc-ci may use it, and it has no token by default.
@@ -119,53 +120,6 @@ metadata:
 subjects:
   - {kind: ServiceAccount, name: {{ $sealer }}, namespace: ai-sdlc-ci}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sealer }}}
----
-# The verifier requests resolutions: create and read PipelineRuns only (no
-# list, update, patch or delete, no TaskRuns, Pods or claims in ai-sdlc-ci).
-# ai-sdlc-verifier-dependency-overlay-runs limits what it creates.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: ai-sdlc-verification-controller
-  namespace: ai-sdlc-ci
-  labels:
-    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
-rules:
-  - apiGroups: [tekton.dev]
-    resources: [pipelineruns]
-    verbs: [create, get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: ai-sdlc-verification-controller
-  namespace: ai-sdlc-ci
-  labels:
-    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
-subjects:
-  - {kind: ServiceAccount, name: ai-sdlc-verification-controller, namespace: {{ $runtimeNamespace }}}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ai-sdlc-verification-controller}
----
-# The sealer tasks (label ai-sdlc.io/ci-egress: kube-api, the catalog's
-# dependency-overlay-claim Task only) reach the Kubernetes API server and
-# nothing else, not even DNS: they use the in-cluster Service address.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: ai-sdlc-ci-kube-api
-  namespace: ai-sdlc-ci
-  labels:
-    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      ai-sdlc.io/ci-egress: kube-api
-  policyTypes: [Egress]
-  egress:
-    {{- range .Values.candidate.apiServerCIDRs }}
-    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
-      ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
-    {{- end }}
 {{- range $name, $policy := $policies }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

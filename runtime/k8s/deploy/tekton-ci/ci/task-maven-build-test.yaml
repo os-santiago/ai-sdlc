@@ -46,6 +46,14 @@ spec:
         Image of the maven step. Only a reviewed catalog pipeline sets it (the
         -browser pipelines pin the Playwright toolchain image); admission
         (ai-sdlc-ci-taskrun-step-images) admits only the reviewed digests.
+    - name: require-success
+      type: string
+      default: "false"
+      description: >-
+        The summarize step shared with maven-dependencies: false (the default
+        and the only value a catalog pipeline sets here; the verdict travels
+        in the summary's mavenExitCode) or true (the task also fails when
+        Maven did not exit 0).
   workspaces:
     - name: source
       description: Contains the checkout under source/.
@@ -314,6 +322,8 @@ spec:
           value: $(steps.step-maven.exitCode.path)
         - name: RESULT
           value: $(results.summary.path)
+        - name: REQUIRE_SUCCESS
+          value: $(params.require-success)
       script: |
         #!/bin/sh
         set -eu
@@ -474,5 +484,9 @@ spec:
         done
         cat "$RESULT"; echo
         # The verdict travels in mavenExitCode: Tekton publishes no results
-        # from a failed task, so this step succeeds whenever it wrote one.
-        [ "$code" -eq 0 ] || echo "Maven exited with $code" >&2
+        # from a failed task, so this step succeeds whenever it wrote one,
+        # unless require-success asks it to fail on a Maven failure.
+        if [ "$code" -ne 0 ]; then
+          echo "Maven exited with $code" >&2
+          [ "${REQUIRE_SUCCESS:-false}" != true ] || exit 1
+        fi

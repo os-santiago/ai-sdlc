@@ -1,6 +1,9 @@
 # The hand-over of a candidate's dependency overlay (epic #1035 step 2,
 # docs/operations/dependency-cache.md#candidate-overlays), in two phases of
-# the overlay pipeline:
+# the overlay pipeline, and with kind cache the same hand-over of a base
+# dependency cache deps-<key> (issue #1057,
+# docs/operations/dependency-cache.md#automated-refresh-and-seal) in the
+# cache pipeline ai-sdlc-maven-dependency-cache, as ai-sdlc-ci-cache-sealer:
 #
 # - prepare: create the work claim deps-overlay-<key> in ai-sdlc-ci
 #   (labelled resolving, annotated with the key), or reuse it after a failed
@@ -10,9 +13,12 @@
 #   so nothing in the verifier namespace can ever write it, and collect old
 #   overlays (by count and age), stale work claims and finished runs.
 #
-# Only these two pipeline tasks run as ai-sdlc-ci-overlay-sealer with a
-# Kubernetes API token (the catalog admission policy admits that account on
-# them alone). The chart grants it exactly these verbs, its admission
+# Only these two pipeline tasks run as ai-sdlc-ci-overlay-sealer (or, in
+# the cache pipeline, ai-sdlc-ci-cache-sealer) with a Kubernetes API token
+# (the catalog admission policy admits each account on its pipeline's
+# prepare and seal alone). The kind comes from the pipeline, never from a
+# run, and each account's admission policies bound it to its own claim
+# names whatever the kind. The chart grants it exactly these verbs, its admission
 # policies bound every write to deps-overlay-* claims and to volumes moving
 # from ai-sdlc-ci/deps-overlay-<key> to the same name in ai-sdlc-verifiers,
 # and its network policy (ai-sdlc.io/ci-egress: kube-api) reaches only the
@@ -30,14 +36,21 @@ metadata:
     # Tekton copies Task labels to pods; the chart's policy selects on it.
     ai-sdlc.io/ci-egress: kube-api
 spec:
-  description: Prepare or seal a dependency overlay claim.
+  description: Prepare or seal a dependency overlay or cache claim.
   params:
     - name: phase
       type: string
       description: prepare or seal.
+    - name: kind
+      type: string
+      default: overlay
+      description: >-
+        overlay (deps-overlay-<key> claims, the overlay pipeline's runs) or
+        cache (deps-<key> base caches, the cache pipeline's runs). Each
+        pipeline pins it.
     - name: overlay-key
       type: string
-      description: The overlay key (64 lowercase hexadecimal digits).
+      description: The overlay key, or with kind cache the dependency key (64 lowercase hexadecimal digits).
     - name: claim-size
       type: string
       default: 2Gi
@@ -55,7 +68,7 @@ spec:
       description: The PipelineRun this task belongs to (prepare yields while another run of the key is unfinished).
   results:
     - name: claim
-      description: The sealed overlay claim in ai-sdlc-verifiers (seal), or the work claim (prepare).
+      description: The sealed overlay or cache claim in ai-sdlc-verifiers (seal), or the work claim (prepare).
     - name: state
       description: >-
         prepare: prepared (resolve and seal run), busy (another unfinished run
@@ -86,6 +99,8 @@ spec:
           value: "1"
         - name: PHASE
           value: $(params.phase)
+        - name: KIND
+          value: $(params.kind)
         - name: OVERLAY_KEY
           value: $(params.overlay-key)
         - name: CLAIM_SIZE
@@ -102,7 +117,7 @@ spec:
           value: $(results.state.path)
       script: |
         #!/usr/bin/env python3
-        """Prepare or seal a dependency overlay claim (see the Task comment)."""
+        """Prepare or seal a dependency overlay or cache claim (see the Task comment)."""
         import json
         import os
         import re
@@ -142,6 +157,20 @@ spec:
         MAX_DELETES = 32
         MAX_RESPONSE = 4 * 1024 * 1024
         TOKEN_DIR = '/var/run/secrets/kubernetes.io/serviceaccount'
+        # Per kind: the claim prefix and name, the run names and pipeline, the
+        # work claim's state label and how many sealed claims collection
+        # keeps. The cache kind (issue #1057) hands over base dependency
+        # caches deps-<key> that the cache pipeline filled from the reviewed
+        # base revision; a cache is large and superseded by the next key, so
+        # fewer are kept. Its work claim state is filling, as
+        # dependency_cache_install.py prepare labels it.
+        KINDS = {
+            'overlay': {'prefix': 'deps-overlay-', 'claim': CLAIM, 'run': RUN, 'run_prefix': 'deps-overlay-',
+                        'pipeline': PIPELINE, 'work': RESOLVING, 'keep': KEEP, 'what': 'overlay'},
+            'cache': {'prefix': 'deps-', 'claim': re.compile(r'deps-[a-f0-9]{64}'),
+                      'run': re.compile(r'deps-cache-[a-f0-9]{32}-[a-z0-9]{1,20}'), 'run_prefix': 'deps-cache-',
+                      'pipeline': 'ai-sdlc-maven-dependency-cache', 'work': 'filling', 'keep': 4, 'what': 'cache'},
+        }
 
 
         class Refused(Exception):
@@ -192,17 +221,19 @@ spec:
                     and (meta.get('labels') or {}).get(STATE_LABEL) == state and not meta.get('deletionTimestamp'))
 
 
-        def overlay_runs(api):
-            selector = urllib.parse.urlencode({'labelSelector': 'tekton.dev/pipeline=' + PIPELINE, 'limit': '500'})
+        def overlay_runs(api, kind='overlay'):
+            pipeline = KINDS[kind]['pipeline']
+            selector = urllib.parse.urlencode({'labelSelector': 'tekton.dev/pipeline=' + pipeline, 'limit': '500'})
             _, document = expect(api, 'GET', RUNS + '?' + selector, (200,))
             return [r for r in document.get('items') or []
-                    if ((r.get('spec') or {}).get('pipelineRef') or {}).get('name') == PIPELINE]
+                    if ((r.get('spec') or {}).get('pipelineRef') or {}).get('name') == pipeline]
 
 
-        def prepare(api, key, size, storage_class, mode, run_name):
+        def prepare(api, key, size, storage_class, mode, run_name, kind='overlay'):
             """Return (claim, state): state prepared (resolve and seal follow),
             busy or sealed (both skip them and the run succeeds)."""
-            name = 'deps-overlay-' + key
+            k = KINDS[kind]
+            name = k['prefix'] + key
             status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
             if status == 200 and keyed(target, key, SEALED) and (target.get('spec') or {}).get('volumeName'):
                 return name, 'sealed'
@@ -212,8 +243,8 @@ spec:
             # pods that never hold the resolve pod's slot (the CI fetch quota
             # admits one pod at a time). A yielding run succeeds, so the
             # verifier keeps waiting for the claim the older run seals.
-            runs = [r for r in overlay_runs(api)
-                    if ((r.get('metadata') or {}).get('name', '')).startswith('deps-overlay-' + key[:32] + '-')]
+            runs = [r for r in overlay_runs(api, kind)
+                    if ((r.get('metadata') or {}).get('name', '')).startswith(k['run_prefix'] + key[:32] + '-')]
 
             def order(run):
                 meta = run.get('metadata') or {}
@@ -226,14 +257,14 @@ spec:
                 other = (run.get('metadata') or {}).get('name', '')
                 if (other != run_name and not (run.get('status') or {}).get('completionTime')
                         and order(run) < own):
-                    print('An older overlay run of this key is unfinished: ' + other)
+                    print('An older ' + k['what'] + ' run of this key is unfinished: ' + other)
                     return name, 'busy'
             spec = {'accessModes': [mode], 'resources': {'requests': {'storage': size}}}
             if storage_class:
                 spec['storageClassName'] = storage_class
             body = {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim',
                     'metadata': {'name': name, 'namespace': CI,
-                                 'labels': {'app.kubernetes.io/part-of': 'ai-sdlc', STATE_LABEL: RESOLVING},
+                                 'labels': {'app.kubernetes.io/part-of': 'ai-sdlc', STATE_LABEL: k['work']},
                                  'annotations': {KEY_ANNOTATION: key}},
                     'spec': spec}
             status, claim = expect(api, 'GET', claim_path(CI, name), (200, 404))
@@ -244,8 +275,8 @@ spec:
                 status, claim = expect(api, 'GET', claim_path(CI, name), (200,))
             # A failed attempt of the same key left its claim: reuse it, but
             # only with the installation's current settings.
-            if not keyed(claim, key, RESOLVING):
-                raise Refused('the work claim ' + name + ' is not this overlay\'s resolving claim')
+            if not keyed(claim, key, k['work']):
+                raise Refused('the work claim ' + name + ' is not this ' + k['what'] + '\'s ' + k['work'] + ' claim')
             current = claim.get('spec') or {}
             if (current.get('accessModes') != [mode]
                     or ((current.get('resources') or {}).get('requests') or {}).get('storage') != size
@@ -259,21 +290,22 @@ spec:
             return claim.get('status', {}).get('phase') == 'Bound' and claim.get('spec', {}).get('volumeName')
 
 
-        def seal(api, key, size, storage_class, mode, wait=120, sleep=time.sleep):
-            name = 'deps-overlay-' + key
+        def seal(api, key, size, storage_class, mode, wait=120, sleep=time.sleep, kind='overlay'):
+            k = KINDS[kind]
+            name = k['prefix'] + key
             status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
             if status == 200:
                 if not keyed(target, key, SEALED) or not target.get('spec', {}).get('volumeName'):
-                    raise Refused('the overlay claim ' + name + ' exists but is not this overlay\'s sealed claim')
+                    raise Refused('the ' + k['what'] + ' claim ' + name + ' exists but is not this ' + k['what'] + '\'s sealed claim')
                 if bound(target):
                     return name
                 # A rerun after the claim was created: only the bind is left.
-                return wait_bound(api, key, name, target['spec']['volumeName'], wait, sleep)
+                return wait_bound(api, key, name, target['spec']['volumeName'], wait, sleep, kind)
             _, work = expect(api, 'GET', claim_path(CI, name), (200,))
             # A rerun after the volume moved may find the work claim Lost:
             # its volume name still identifies the moved volume, checked below.
-            if not keyed(work, key, RESOLVING) or not (work.get('spec') or {}).get('volumeName'):
-                raise Refused('the work claim ' + name + ' is not this overlay\'s resolving claim')
+            if not keyed(work, key, k['work']) or not (work.get('spec') or {}).get('volumeName'):
+                raise Refused('the work claim ' + name + ' is not this ' + k['what'] + '\'s ' + k['work'] + ' claim')
             volume = work['spec']['volumeName']
             pv_path = '/api/v1/persistentvolumes/' + urllib.parse.quote(volume, safe='')
             _, pv = expect(api, 'GET', pv_path, (200,))
@@ -309,21 +341,21 @@ spec:
                              'volumeMode': pv['spec'].get('volumeMode', 'Filesystem'),
                              'resources': {'requests': {'storage': size}}}}
             expect(api, 'POST', claim_path(VERIFIERS), (201, 409), body)
-            return wait_bound(api, key, name, volume, wait, sleep)
+            return wait_bound(api, key, name, volume, wait, sleep, kind)
 
 
-        def wait_bound(api, key, name, volume, wait, sleep):
+        def wait_bound(api, key, name, volume, wait, sleep, kind='overlay'):
             """Wait until the sealed claim binds to the volume, then delete
             the work claim, which lost its volume."""
             deadline = time.monotonic() + wait
             while True:
                 _, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200,))
                 if not keyed(target, key, SEALED):
-                    raise Refused('the overlay claim ' + name + ' is not this overlay\'s sealed claim')
+                    raise Refused('the ' + KINDS[kind]['what'] + ' claim ' + name + ' is not this ' + KINDS[kind]['what'] + '\'s sealed claim')
                 if bound(target) == volume:
                     break
                 if time.monotonic() >= deadline:
-                    raise Refused('the overlay claim ' + name + ' did not bind')
+                    raise Refused('the ' + KINDS[kind]['what'] + ' claim ' + name + ' did not bind')
                 sleep(2)
             # The work claim lost its volume; it goes once the finished
             # resolve pod that still references it is collected.
@@ -335,10 +367,12 @@ spec:
             return datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
 
 
-        def collect(api, current, now):
-            """Delete sealed overlays beyond KEEP or older than MAX_AGE, work
-            claims older than MAX_AGE and finished overlay runs older than
-            RUN_AGE; never the current overlay, at most MAX_DELETES."""
+        def collect(api, current, now, kind='overlay'):
+            """Delete sealed claims of the kind beyond its keep count (KEEP
+            overlays, 4 caches) or older than MAX_AGE, its work claims older
+            than MAX_AGE and its finished runs older than RUN_AGE; never the
+            current claim, at most MAX_DELETES."""
+            k = KINDS[kind]
             deleted = []
 
             def items(path):
@@ -353,18 +387,18 @@ spec:
 
             selector = urllib.parse.urlencode({'labelSelector': STATE_LABEL + '=' + SEALED, 'limit': '500'})
             overlays = [c for c in items(claim_path(VERIFIERS) + '?' + selector)
-                        if CLAIM.fullmatch(c['metadata'].get('name', '')) and c['metadata']['name'] != current
+                        if k['claim'].fullmatch(c['metadata'].get('name', '')) and c['metadata']['name'] != current
                         and not c['metadata'].get('deletionTimestamp')]
             overlays.sort(key=created, reverse=True)
             for index, claim in enumerate(overlays):
-                if index + 1 >= KEEP or now - created(claim) > MAX_AGE:
+                if index + 1 >= k['keep'] or now - created(claim) > MAX_AGE:
                     deleted.append((claim_path(VERIFIERS, claim['metadata']['name']), claim['metadata'].get('uid')))
-            selector = urllib.parse.urlencode({'labelSelector': STATE_LABEL + '=' + RESOLVING, 'limit': '500'})
+            selector = urllib.parse.urlencode({'labelSelector': STATE_LABEL + '=' + k['work'], 'limit': '500'})
             for claim in items(claim_path(CI) + '?' + selector):
                 name = claim['metadata'].get('name', '')
-                if CLAIM.fullmatch(name) and name != current and now - created(claim) > MAX_AGE:
+                if k['claim'].fullmatch(name) and name != current and now - created(claim) > MAX_AGE:
                     deleted.append((claim_path(CI, name), claim['metadata'].get('uid')))
-            for run in overlay_runs(api):
+            for run in overlay_runs(api, kind):
                 finished = (run.get('status') or {}).get('completionTime')
                 if not finished:
                     continue
@@ -388,10 +422,11 @@ spec:
 
         def main(env, api=None):
             phase, key = env.get('PHASE', ''), env.get('OVERLAY_KEY', '')
+            kind = env.get('KIND') or 'overlay'
             size, storage_class, mode = env.get('CLAIM_SIZE', ''), env.get('STORAGE_CLASS', ''), env.get('ACCESS_MODE', '')
-            if phase not in ('prepare', 'seal') or not KEY.fullmatch(key) or not SIZE.fullmatch(size) \
+            if phase not in ('prepare', 'seal') or kind not in KINDS or not KEY.fullmatch(key) or not SIZE.fullmatch(size) \
                     or not STORAGE_CLASS.fullmatch(storage_class) or mode not in MODES \
-                    or not RUN.fullmatch(env.get('RUN_NAME', '')):
+                    or not KINDS[kind]['run'].fullmatch(env.get('RUN_NAME', '')):
                 print('invalid overlay claim parameters', file=sys.stderr)
                 return 2
             if api is None:
@@ -406,11 +441,11 @@ spec:
                               ssl.create_default_context(cafile=TOKEN_DIR + '/ca.crt'))
             try:
                 if phase == 'prepare':
-                    claim, state = prepare(api, key, size, storage_class, mode, env.get('RUN_NAME', ''))
+                    claim, state = prepare(api, key, size, storage_class, mode, env.get('RUN_NAME', ''), kind)
                 else:
-                    claim, state = seal(api, key, size, storage_class, mode), 'sealed'
-                    removed = collect(api, claim, time.time())
-                    print('Collected ' + str(len(removed)) + ' old overlay objects')
+                    claim, state = seal(api, key, size, storage_class, mode, kind=kind), 'sealed'
+                    removed = collect(api, claim, time.time(), kind)
+                    print('Collected ' + str(len(removed)) + ' old ' + KINDS[kind]['what'] + ' objects')
             except Refused as error:
                 print(str(error), file=sys.stderr)
                 return 1

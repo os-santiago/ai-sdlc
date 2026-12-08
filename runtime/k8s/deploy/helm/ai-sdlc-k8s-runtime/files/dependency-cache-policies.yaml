@@ -1,0 +1,221 @@
+# Admission policies of the automated dependency cache refresh and seal
+# (templates/dependency-cache.yaml, issue #1057,
+# docs/operations/dependency-cache.md#automated-refresh-and-seal). RBAC
+# cannot restrict the names or contents of created objects, so these bound
+# every write the verifier and the cache sealer account may make. Evaluated
+# with CEL in internal/podtransport/dependency_cache_cel_test.go.
+# The template fills these CEL literals: __CLAIM_SIZE__, __STORAGE_CLASS__
+# and __ACCESS_MODE__ from dependencyCacheAuto; __REPOSITORY__ from the
+# manifest; __SLOT_STRINGS__ (module-<n>, services-<n>, browser-<n>) and
+# __SLOT_ARGS__ (maven-args-<n>) from the manifest's tekton.modules in name
+# order, exactly the slot parameters podtransport.DependencyCacheRun sets.
+# The API server's CEL environment requires homogeneous literals, hence two
+# slot maps.
+#
+# Each entry is one ValidatingAdmissionPolicy (spec) and the
+# matchResources of its Deny binding.
+ai-sdlc-verifier-dependency-cache-runs:
+  # The verifier's cache runs: exactly the shape podtransport builds. The
+  # catalog policy ai-sdlc-ci-pipelineruns applies every generic rule
+  # (fields, the token-free runner account, the sealer account on prepare
+  # and seal only, no egress label, a fresh source claim, the key's work
+  # claim) to these runs too; ai-sdlc-verifier-pipelineruns admits only the
+  # pipelines the verifier may run at all.
+  binding:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: ai-sdlc-ci}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [tekton.dev]
+          apiVersions: ["*"]
+          operations: [CREATE]
+          resources: [pipelineruns]
+    matchConditions:
+      - name: verifier
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
+      - name: cache-pipeline
+        expression: >-
+          has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
+          object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache'
+    variables:
+      - name: params
+        expression: "has(object.spec.params) ? object.spec.params : []"
+      - name: key
+        expression: >-
+          variables.params.exists(p, has(p.name) && p.name == 'cache-key' && has(p.value) && type(p.value) == string) ?
+          variables.params.filter(p, has(p.name) && p.name == 'cache-key')[0].value : ''
+    validations:
+      - expression: >-
+          variables.key.matches('^[0-9a-f]{64}$') &&
+          object.metadata.name.matches('^deps-cache-[0-9a-f]{32}-[0-9a-f]{6}$') &&
+          object.metadata.name.startsWith('deps-cache-' + variables.key.substring(0, 32) + '-')
+        message: the run is named deps-cache-<first 32 digits of its key>-<6 hexadecimal digits>
+      - expression: >-
+          variables.params.size() == 6 + __SLOT_STRINGS__.size() + __SLOT_ARGS__.size() &&
+          ['cache-key', 'repository', 'revision', 'claim-size', 'storage-class', 'access-mode'].all(n,
+            variables.params.exists_one(p, has(p.name) && p.name == n)) &&
+          variables.params.exists(p, p.name == 'repository' && p.value == __REPOSITORY__) &&
+          variables.params.exists(p, p.name == 'claim-size' && p.value == __CLAIM_SIZE__) &&
+          variables.params.exists(p, p.name == 'storage-class' && p.value == __STORAGE_CLASS__) &&
+          variables.params.exists(p, p.name == 'access-mode' && p.value == __ACCESS_MODE__)
+        message: the run takes its key, a revision, the manifest's repository and the installation's claim settings
+      - expression: >-
+          __SLOT_STRINGS__.all(n, variables.params.exists_one(p, has(p.name) && p.name == n && has(p.value) && p.value == __SLOT_STRINGS__[n])) &&
+          __SLOT_ARGS__.all(n, variables.params.exists_one(p, has(p.name) && p.name == n && has(p.value) && p.value == __SLOT_ARGS__[n]))
+        message: the run fills exactly the manifest's tekton.modules, in name order, with their reviewed services, Maven arguments and browser variant
+      - expression: >-
+          has(object.spec.workspaces) && object.spec.workspaces.size() == 2 &&
+          object.spec.workspaces.exists_one(w, w.name == 'source' && has(w.volumeClaimTemplate)) &&
+          object.spec.workspaces.exists_one(w, w.name == 'maven-cache' && has(w.persistentVolumeClaim) &&
+            w.persistentVolumeClaim.all(k, k in ['claimName']) &&
+            w.persistentVolumeClaim.claimName == 'deps-' + variables.key)
+        message: the run binds a fresh source claim and its own key's work claim
+      - expression: >-
+          has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.size() == 2 &&
+          ['prepare', 'seal'].all(n, object.spec.taskRunSpecs.exists_one(s, s.pipelineTaskName == n &&
+            s.all(k, k in ['pipelineTaskName', 'serviceAccountName', 'podTemplate']) &&
+            s.serviceAccountName == 'ai-sdlc-ci-cache-sealer' &&
+            s.podTemplate.all(k, k in ['automountServiceAccountToken']) && s.podTemplate.automountServiceAccountToken == true))
+        message: only prepare and seal run as the cache sealer account, with nothing else overridden
+ai-sdlc-ci-cache-sealer-claims:
+  # The cache sealer's claims: the work claim deps-<key> in ai-sdlc-ci
+  # (filling, dynamically provisioned with the installation's settings) and
+  # the sealed cache of the same name in ai-sdlc-verifiers (bound to a named
+  # volume); it deletes only deps-<64 hex> claims (never an overlay, the CI
+  # cache or a source claim).
+  binding:
+    namespaceSelector:
+      matchExpressions:
+        - {key: kubernetes.io/metadata.name, operator: In, values: [ai-sdlc-ci, ai-sdlc-verifiers]}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["*"]
+          operations: [CREATE, UPDATE, DELETE]
+          resources: [persistentvolumeclaims]
+    matchConditions:
+      - name: sealer
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-ci:ai-sdlc-ci-cache-sealer'
+    validations:
+      - expression: request.operation != 'UPDATE'
+        message: the cache sealer never changes a claim
+      - expression: >-
+          request.operation != 'DELETE' || oldObject.metadata.name.matches('^deps-[0-9a-f]{64}$')
+        message: the cache sealer deletes only dependency cache claims (deps-<key>)
+      - expression: >-
+          request.operation != 'CREATE' ||
+          (object.metadata.name.matches('^deps-[0-9a-f]{64}$') &&
+           has(object.metadata.annotations) && 'ai-sdlc.io/dependency-key' in object.metadata.annotations &&
+           object.metadata.annotations['ai-sdlc.io/dependency-key'] == object.metadata.name.substring(5) &&
+           !has(object.spec.dataSource) && !has(object.spec.dataSourceRef) && !has(object.spec.selector))
+        message: a dependency cache claim is named and annotated with its key and has no data source or selector
+      - expression: >-
+          request.operation != 'CREATE' || request.namespace != 'ai-sdlc-ci' ||
+          (has(object.metadata.labels) && 'ai-sdlc.io/dependency-state' in object.metadata.labels &&
+           object.metadata.labels['ai-sdlc.io/dependency-state'] == 'filling' &&
+           (!has(object.spec.volumeName) || object.spec.volumeName == '') &&
+           object.spec.accessModes == [__ACCESS_MODE__] && object.spec.resources.requests.storage == __CLAIM_SIZE__ &&
+           has(object.spec.storageClassName) && object.spec.storageClassName != '' &&
+           (__STORAGE_CLASS__ == '' || object.spec.storageClassName == __STORAGE_CLASS__))
+        message: a work claim is filling, dynamically provisioned (a class, the default one assigned by the API server when none is configured), with the installation's size, access mode and class
+      - expression: >-
+          request.operation != 'CREATE' || request.namespace != 'ai-sdlc-verifiers' ||
+          (has(object.metadata.labels) && 'ai-sdlc.io/dependency-state' in object.metadata.labels &&
+           object.metadata.labels['ai-sdlc.io/dependency-state'] == 'sealed' &&
+           has(object.spec.volumeName) &&
+           object.spec.volumeName.matches('^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+           object.spec.accessModes == [__ACCESS_MODE__] && object.spec.resources.requests.storage == __CLAIM_SIZE__ &&
+           has(object.spec.storageClassName) && object.spec.storageClassName != '' &&
+           (__STORAGE_CLASS__ == '' || object.spec.storageClassName == __STORAGE_CLASS__))
+        message: a cache claim in the verifier namespace is created sealed, with the installation's size, access mode and class, and bound to a dynamically provisioned volume (pvc-<UID>)
+ai-sdlc-ci-cache-sealer-volumes:
+  # The hand-over: the cache sealer may only move a volume's claim reference
+  # from the work claim ai-sdlc-ci/deps-<key> to ai-sdlc-verifiers/ of the
+  # same name, without a UID (the binder adds it). No other field changes.
+  binding: {}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["*"]
+          operations: [UPDATE]
+          resources: [persistentvolumes]
+    matchConditions:
+      - name: sealer
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-ci:ai-sdlc-ci-cache-sealer'
+    validations:
+      - expression: >-
+          oldObject.metadata.name.matches('^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+          has(oldObject.metadata.annotations) && 'pv.kubernetes.io/provisioned-by' in oldObject.metadata.annotations &&
+          has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) && has(oldObject.spec.claimRef.name) &&
+          oldObject.spec.claimRef.namespace == 'ai-sdlc-ci' && oldObject.spec.claimRef.name.matches('^deps-[0-9a-f]{64}$') &&
+          has(object.spec.claimRef) && object.spec.claimRef.namespace == 'ai-sdlc-verifiers' &&
+          object.spec.claimRef.name == oldObject.spec.claimRef.name && object.spec.claimRef.kind == 'PersistentVolumeClaim' &&
+          object.spec.claimRef.all(k, k in ['apiVersion', 'kind', 'namespace', 'name'])
+        message: the cache sealer only moves a dynamically provisioned work claim volume to the cache claim of the same name in the verifier namespace
+      - expression: >-
+          (has(object.metadata.labels) == has(oldObject.metadata.labels)) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels) &&
+          (has(object.metadata.annotations) == has(oldObject.metadata.annotations)) && (!has(object.metadata.annotations) || object.metadata.annotations == oldObject.metadata.annotations) &&
+          (has(object.metadata.finalizers) == has(oldObject.metadata.finalizers)) && (!has(object.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
+          (has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences)) && (!has(object.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)
+        message: the cache sealer changes no volume metadata
+      # Every PersistentVolumeSpec field but claimRef (the CEL test checks
+      # the list against the API type).
+      - expression: |-
+          (has(object.spec.capacity) == has(oldObject.spec.capacity)) && (!has(object.spec.capacity) || object.spec.capacity == oldObject.spec.capacity) &&
+            (has(object.spec.gcePersistentDisk) == has(oldObject.spec.gcePersistentDisk)) && (!has(object.spec.gcePersistentDisk) || object.spec.gcePersistentDisk == oldObject.spec.gcePersistentDisk) &&
+            (has(object.spec.awsElasticBlockStore) == has(oldObject.spec.awsElasticBlockStore)) && (!has(object.spec.awsElasticBlockStore) || object.spec.awsElasticBlockStore == oldObject.spec.awsElasticBlockStore) &&
+            (has(object.spec.hostPath) == has(oldObject.spec.hostPath)) && (!has(object.spec.hostPath) || object.spec.hostPath == oldObject.spec.hostPath) &&
+            (has(object.spec.glusterfs) == has(oldObject.spec.glusterfs)) && (!has(object.spec.glusterfs) || object.spec.glusterfs == oldObject.spec.glusterfs) &&
+            (has(object.spec.nfs) == has(oldObject.spec.nfs)) && (!has(object.spec.nfs) || object.spec.nfs == oldObject.spec.nfs) &&
+            (has(object.spec.rbd) == has(oldObject.spec.rbd)) && (!has(object.spec.rbd) || object.spec.rbd == oldObject.spec.rbd) &&
+            (has(object.spec.iscsi) == has(oldObject.spec.iscsi)) && (!has(object.spec.iscsi) || object.spec.iscsi == oldObject.spec.iscsi) &&
+            (has(object.spec.cinder) == has(oldObject.spec.cinder)) && (!has(object.spec.cinder) || object.spec.cinder == oldObject.spec.cinder) &&
+            (has(object.spec.cephfs) == has(oldObject.spec.cephfs)) && (!has(object.spec.cephfs) || object.spec.cephfs == oldObject.spec.cephfs) &&
+            (has(object.spec.fc) == has(oldObject.spec.fc)) && (!has(object.spec.fc) || object.spec.fc == oldObject.spec.fc) &&
+            (has(object.spec.flocker) == has(oldObject.spec.flocker)) && (!has(object.spec.flocker) || object.spec.flocker == oldObject.spec.flocker) &&
+            (has(object.spec.flexVolume) == has(oldObject.spec.flexVolume)) && (!has(object.spec.flexVolume) || object.spec.flexVolume == oldObject.spec.flexVolume) &&
+            (has(object.spec.azureFile) == has(oldObject.spec.azureFile)) && (!has(object.spec.azureFile) || object.spec.azureFile == oldObject.spec.azureFile) &&
+            (has(object.spec.vsphereVolume) == has(oldObject.spec.vsphereVolume)) && (!has(object.spec.vsphereVolume) || object.spec.vsphereVolume == oldObject.spec.vsphereVolume) &&
+            (has(object.spec.quobyte) == has(oldObject.spec.quobyte)) && (!has(object.spec.quobyte) || object.spec.quobyte == oldObject.spec.quobyte) &&
+            (has(object.spec.azureDisk) == has(oldObject.spec.azureDisk)) && (!has(object.spec.azureDisk) || object.spec.azureDisk == oldObject.spec.azureDisk) &&
+            (has(object.spec.photonPersistentDisk) == has(oldObject.spec.photonPersistentDisk)) && (!has(object.spec.photonPersistentDisk) || object.spec.photonPersistentDisk == oldObject.spec.photonPersistentDisk) &&
+            (has(object.spec.portworxVolume) == has(oldObject.spec.portworxVolume)) && (!has(object.spec.portworxVolume) || object.spec.portworxVolume == oldObject.spec.portworxVolume) &&
+            (has(object.spec.scaleIO) == has(oldObject.spec.scaleIO)) && (!has(object.spec.scaleIO) || object.spec.scaleIO == oldObject.spec.scaleIO) &&
+            (has(object.spec.local) == has(oldObject.spec.local)) && (!has(object.spec.local) || object.spec.local == oldObject.spec.local) &&
+            (has(object.spec.storageos) == has(oldObject.spec.storageos)) && (!has(object.spec.storageos) || object.spec.storageos == oldObject.spec.storageos) &&
+            (has(object.spec.csi) == has(oldObject.spec.csi)) && (!has(object.spec.csi) || object.spec.csi == oldObject.spec.csi) &&
+            (has(object.spec.accessModes) == has(oldObject.spec.accessModes)) && (!has(object.spec.accessModes) || object.spec.accessModes == oldObject.spec.accessModes) &&
+            (has(object.spec.persistentVolumeReclaimPolicy) == has(oldObject.spec.persistentVolumeReclaimPolicy)) && (!has(object.spec.persistentVolumeReclaimPolicy) || object.spec.persistentVolumeReclaimPolicy == oldObject.spec.persistentVolumeReclaimPolicy) &&
+            (has(object.spec.storageClassName) == has(oldObject.spec.storageClassName)) && (!has(object.spec.storageClassName) || object.spec.storageClassName == oldObject.spec.storageClassName) &&
+            (has(object.spec.mountOptions) == has(oldObject.spec.mountOptions)) && (!has(object.spec.mountOptions) || object.spec.mountOptions == oldObject.spec.mountOptions) &&
+            (has(object.spec.volumeMode) == has(oldObject.spec.volumeMode)) && (!has(object.spec.volumeMode) || object.spec.volumeMode == oldObject.spec.volumeMode) &&
+            (has(object.spec.nodeAffinity) == has(oldObject.spec.nodeAffinity)) && (!has(object.spec.nodeAffinity) || object.spec.nodeAffinity == oldObject.spec.nodeAffinity) &&
+            (has(object.spec.volumeAttributesClassName) == has(oldObject.spec.volumeAttributesClassName)) && (!has(object.spec.volumeAttributesClassName) || object.spec.volumeAttributesClassName == oldObject.spec.volumeAttributesClassName)
+        message: the cache sealer changes nothing but the claim reference
+ai-sdlc-ci-cache-sealer-runs:
+  # The cache sealer collects only finished cache runs.
+  binding:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: ai-sdlc-ci}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [tekton.dev]
+          apiVersions: ["*"]
+          operations: [DELETE]
+          resources: [pipelineruns]
+    matchConditions:
+      - name: sealer
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-ci:ai-sdlc-ci-cache-sealer'
+    validations:
+      - expression: >-
+          has(oldObject.spec.pipelineRef) && oldObject.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache' &&
+          has(oldObject.status) && has(oldObject.status.completionTime)
+        message: the cache sealer deletes only finished dependency cache runs
