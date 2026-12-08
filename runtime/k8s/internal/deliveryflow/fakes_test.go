@@ -123,6 +123,12 @@ func (m *memoryJournal) ClaimDelivery(ctx context.Context, lease time.Duration) 
 	for _, r := range m.runs {
 		if r.State == store.DeliveryQueued && !m.blocked(r.Repository, r.Module) {
 			r.State, r.Token = store.DeliveryClaimed, fmt.Sprintf("00000000-0000-4000-8000-%012d", len(m.order))
+			// The claim supersedes older runs of the module held for approval.
+			for _, h := range m.runs {
+				if h.State == store.DeliveryAwaitingApproval && h.Repository == r.Repository && h.Module == r.Module && h.MergedAt.Before(r.MergedAt) {
+					h.State, h.Reason = store.DeliveryStopped, "superseded"
+				}
+			}
 			return *r, true, nil
 		}
 	}

@@ -57,6 +57,10 @@ var (
 	// ErrDeliveryApprovalExpired refuses an approval of a hold whose
 	// deadline has passed: the controller stops it safely.
 	ErrDeliveryApprovalExpired = errors.New("delivery approval deadline passed")
+	// ErrDeliveryNewerRun refuses an approval of a held run whose module has
+	// a newer run that entered the queue: approving it could roll
+	// production back.
+	ErrDeliveryNewerRun = errors.New("a newer run of the module exists")
 )
 
 // Delivery run states, stages, effect kinds, outcomes and reasons (0052, 0062, 0063, 0065).
@@ -179,7 +183,7 @@ func sanitize(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrDeliveryClaimLost), errors.Is(err, ErrDeliveryEffectRecorded), errors.Is(err, ErrDeliveryChangedPaths), errors.Is(err, ErrDeliveryUnverified),
-		errors.Is(err, ErrDeliveryNotQuarantined), errors.Is(err, ErrDeliveryLaterQuarantine), errors.Is(err, ErrDeliveryNotAwaitingApproval), errors.Is(err, ErrDeliveryApprovalExpired):
+		errors.Is(err, ErrDeliveryNotQuarantined), errors.Is(err, ErrDeliveryLaterQuarantine), errors.Is(err, ErrDeliveryNotAwaitingApproval), errors.Is(err, ErrDeliveryApprovalExpired), errors.Is(err, ErrDeliveryNewerRun):
 		return err
 	default:
 		return ErrDelivery
@@ -486,7 +490,10 @@ func (db *DB) ClaimDelivery(ctx context.Context, lease time.Duration) (DeliveryR
 			return err
 		}
 		found = true
-		return nil
+		// A run that was claimed while a newer merge was recorded, then
+		// parked for approval, was not superseded by that enqueue: the claim
+		// of the newer run supersedes it here (0065).
+		return supersedeHeld(ctx, tx)
 	})
 	if err != nil {
 		return DeliveryRun{}, false, ErrDelivery

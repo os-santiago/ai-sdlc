@@ -25,8 +25,8 @@ func (f *fakeApprovals) DeliveryApprovals(ctx context.Context, repository string
 	return f.holds, f.listErr
 }
 
-func (f *fakeApprovals) ApproveDelivery(ctx context.Context, runID, actor, note string, timeout time.Duration) (store.DeliveryApproval, error) {
-	f.approvals = append(f.approvals, runID+"|"+actor+"|"+note)
+func (f *fakeApprovals) ApproveDelivery(ctx context.Context, repository, runID, actor, note string, timeout time.Duration) (store.DeliveryApproval, error) {
+	f.approvals = append(f.approvals, repository+"|"+runID+"|"+actor+"|"+note)
 	f.timeout = timeout
 	if f.approveErr != nil {
 		return store.DeliveryApproval{}, f.approveErr
@@ -73,7 +73,7 @@ func TestOperatorListsAndApprovesHeldRuns(t *testing.T) {
 			t.Fatal(i, out.String(), err)
 		}
 	}
-	if len(journal.approvals) != 2 || journal.approvals[0] != run+"|change-board|CHG-1234 approved" || journal.timeout != 4*time.Hour {
+	if len(journal.approvals) != 2 || journal.approvals[0] != "example-org/super-heroes|"+run+"|change-board|CHG-1234 approved" || journal.timeout != 4*time.Hour {
 		t.Fatal(journal.approvals, journal.timeout)
 	}
 }
@@ -103,6 +103,16 @@ func TestApprovalCommandsRefuseBadArgumentsAndSanitizeErrors(t *testing.T) {
 	if err := operateApproval(context.Background(), approve, &fakeApprovals{approveErr: store.ErrDeliveryApprovalExpired}, repo, time.Hour, &out); err == nil ||
 		!strings.Contains(err.Error(), "deadline") || out.Len() != 0 {
 		t.Fatal(err, out.String())
+	}
+	if err := operateApproval(context.Background(), approve, &fakeApprovals{approveErr: store.ErrDeliveryNewerRun}, repo, time.Hour, &out); err == nil ||
+		!strings.Contains(err.Error(), "newer run") || out.Len() != 0 {
+		t.Fatal(err, out.String())
+	}
+	// Without the installed scope nothing is approved.
+	noScope := &fakeApprovals{}
+	if err := operateApproval(context.Background(), approve, noScope, func() (string, error) { return "", errors.New("no policy") }, time.Hour, &out); err == nil ||
+		len(noScope.approvals) != 0 {
+		t.Fatal("approval without a scope", err)
 	}
 	if err := operateApproval(context.Background(), []string{"list-approvals"}, &fakeApprovals{listErr: errors.New("password=secret")}, repo, time.Hour, &out); err == nil ||
 		strings.Contains(err.Error(), "secret") {

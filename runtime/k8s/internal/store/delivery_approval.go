@@ -29,6 +29,28 @@ func validApprovalTimeout(d time.Duration) bool {
 	return d >= MinApprovalTimeout && d <= MaxApprovalTimeout
 }
 
+// newerRunOf is the condition, over a delivery_runs row aliased a, of a
+// newer run of its module that entered the queue (the condition
+// EnqueueDelivery supersedes by): it carries the row's change, so the row must
+// never patch after it.
+func newerRunOf(a string) string {
+	return `EXISTS(SELECT 1 FROM delivery_runs n WHERE n.repository=` + a + `.repository AND n.module=` + a + `.module AND n.merged_at>` + a + `.merged_at
+ AND (n.state<>'stopped' OR n.claim_token IS NOT NULL OR n.reason='superseded'))`
+}
+
+var newerRun = newerRunOf("r")
+
+// supersedeHeld stops, as superseded, every run held for approval whose
+// module has a newer run that entered the queue. EnqueueDelivery supersedes a
+// held run when the newer merge is recorded; a run that was still claimed
+// then (building) parks afterwards, so the claim and the resume of a held run
+// sweep again.
+func supersedeHeld(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `UPDATE delivery_runs r SET state='stopped',reason='superseded',finished_at=clock_timestamp(),updated_at=clock_timestamp()
+ WHERE r.state='awaiting-approval' AND `+newerRun)
+	return err
+}
+
 // HoldDelivery parks the live run, at stage deploy with a succeeded release
 // and an open approval effect, as awaiting-approval: the claim (token and
 // lease) is released, so the run survives a restart and the controller's
@@ -63,13 +85,16 @@ func (db *DB) ResumeDelivery(ctx context.Context, lease, timeout time.Duration) 
 	var run DeliveryRun
 	found := false
 	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := supersedeHeld(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT claim`); err != nil {
 			return err
 		}
 		var approved bool
 		row := tx.QueryRowContext(ctx, `UPDATE delivery_runs SET state='claimed',claim_token=$1,claim_until=clock_timestamp()+make_interval(secs=>$2),updated_at=clock_timestamp()
  WHERE id=(SELECT q.id FROM delivery_runs q JOIN delivery_effects a ON a.run_id=q.id AND a.kind='approval' AND a.outcome=''
-   WHERE q.state='awaiting-approval'
+   WHERE q.state='awaiting-approval' AND NOT `+newerRunOf("q")+`
    AND (EXISTS(SELECT 1 FROM delivery_approvals p WHERE p.run_id=q.id) OR a.created_at+make_interval(secs=>$3)<=clock_timestamp())
    AND NOT EXISTS(SELECT 1 FROM delivery_runs c WHERE c.repository=q.repository AND c.module=q.module AND c.state='claimed')
    AND NOT EXISTS(SELECT 1 FROM delivery_runs b WHERE b.repository=q.repository AND b.module=q.module AND `+blockingQuarantine+`)
@@ -167,17 +192,19 @@ type DeliveryApproval struct {
 // whatever the run's state since); a run that is not held for approval is
 // refused with ErrDeliveryNotAwaitingApproval, and a hold that started at
 // least timeout ago (the controller's deadline) with
-// ErrDeliveryApprovalExpired.
-func (db *DB) ApproveDelivery(ctx context.Context, runID, actor, note string, timeout time.Duration) (DeliveryApproval, error) {
-	if !deliveryRunID.MatchString(runID) || !deliveryActor.MatchString(actor) || len(note) > 500 || !utf8.ValidString(note) || !deliveryNote.MatchString(note) ||
+// ErrDeliveryApprovalExpired, and a run whose module has a newer run that
+// entered the queue with ErrDeliveryNewerRun. Only a run of repository (the
+// installed scope) is approved.
+func (db *DB) ApproveDelivery(ctx context.Context, repository, runID, actor, note string, timeout time.Duration) (DeliveryApproval, error) {
+	if !deliveryRepo.MatchString(repository) || !deliveryRunID.MatchString(runID) || !deliveryActor.MatchString(actor) || len(note) > 500 || !utf8.ValidString(note) || !deliveryNote.MatchString(note) ||
 		!validApprovalTimeout(timeout) {
 		return DeliveryApproval{}, ErrDelivery
 	}
 	out := DeliveryApproval{RunID: runID}
 	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		existing := func() error {
-			return tx.QueryRowContext(ctx, `SELECT p.image,p.approved_at,r.repository,r.module FROM delivery_approvals p JOIN delivery_runs r ON r.id=p.run_id WHERE p.run_id=$1`,
-				runID).Scan(&out.Image, &out.ApprovedAt, &out.Repository, &out.Module)
+			return tx.QueryRowContext(ctx, `SELECT p.image,p.approved_at,r.repository,r.module FROM delivery_approvals p JOIN delivery_runs r ON r.id=p.run_id WHERE p.run_id=$1 AND r.repository=$2`,
+				runID, repository).Scan(&out.Image, &out.ApprovedAt, &out.Repository, &out.Module)
 		}
 		err := existing()
 		if err == nil {
@@ -191,14 +218,19 @@ func (db *DB) ApproveDelivery(ctx context.Context, runID, actor, note string, ti
 		var state string
 		var image sql.NullString
 		var expired sql.NullBool
-		err = tx.QueryRowContext(ctx, `SELECT r.state,r.repository,r.module,a.image,a.created_at+make_interval(secs=>$2)<=clock_timestamp()
- FROM delivery_runs r LEFT JOIN delivery_effects a ON a.run_id=r.id AND a.kind='approval' AND a.outcome='' WHERE r.id=$1 AND r.state='awaiting-approval' FOR UPDATE OF r`,
-			runID, timeout.Seconds()).Scan(&state, &out.Repository, &out.Module, &image, &expired)
+		var newer bool
+		err = tx.QueryRowContext(ctx, `SELECT r.state,r.repository,r.module,a.image,a.created_at+make_interval(secs=>$2)<=clock_timestamp(),`+newerRun+`
+ FROM delivery_runs r LEFT JOIN delivery_effects a ON a.run_id=r.id AND a.kind='approval' AND a.outcome=''
+ WHERE r.id=$1 AND r.repository=$3 AND r.state='awaiting-approval' FOR UPDATE OF r`,
+			runID, timeout.Seconds(), repository).Scan(&state, &out.Repository, &out.Module, &image, &expired, &newer)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && !image.Valid) {
 			return ErrDeliveryNotAwaitingApproval
 		}
 		if err != nil {
 			return err
+		}
+		if newer {
+			return ErrDeliveryNewerRun
 		}
 		if expired.Bool {
 			return ErrDeliveryApprovalExpired
@@ -216,7 +248,7 @@ func (db *DB) ApproveDelivery(ctx context.Context, runID, actor, note string, ti
 			return err
 		}
 	})
-	if errors.Is(err, ErrDeliveryNotAwaitingApproval) || errors.Is(err, ErrDeliveryApprovalExpired) {
+	if errors.Is(err, ErrDeliveryNotAwaitingApproval) || errors.Is(err, ErrDeliveryApprovalExpired) || errors.Is(err, ErrDeliveryNewerRun) {
 		return DeliveryApproval{}, err
 	}
 	if err != nil {

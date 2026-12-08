@@ -20,6 +20,15 @@ func approvalImage(module string) string {
 // release, enters deploy with the approval effect and parks it.
 func (d deliveryFixture) releaseAndHold(t *testing.T, module string) store.DeliveryRun {
 	t.Helper()
+	run := d.release(t, module)
+	d.hold(t, &run)
+	return run
+}
+
+// release claims the queued run of module and records its build and
+// release; the run stays claimed at stage deploy.
+func (d deliveryFixture) release(t *testing.T, module string) store.DeliveryRun {
+	t.Helper()
 	ctx := context.Background()
 	run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
 	if err != nil || !ok || run.Module != module {
@@ -43,23 +52,39 @@ func (d deliveryFixture) releaseAndHold(t *testing.T, module string) store.Deliv
 	if err := d.delivery.AdvanceDelivery(ctx, &run, store.StageDeploy); err != nil {
 		t.Fatal(err)
 	}
+	// An effect's image never changes once recorded.
+	if err := d.delivery.CompleteDeliveryEffect(ctx, &run, store.EffectRelease, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}); err == nil {
+		t.Fatal("a completed effect completed again")
+	}
+	// Not even the owner (fixture admin, no row security) rewrites it.
+	if _, err := d.f.Admin.Pool.ExecContext(ctx, `UPDATE delivery_effects SET image=$2 WHERE run_id=$1 AND kind='release'`, run.ID, approvalImage("other")); err == nil ||
+		!strings.Contains(err.Error(), "image is immutable") {
+		t.Fatal("an effect image was rewritten", err)
+	}
+	return run
+}
+
+// hold records the approval effect of the released run and parks it.
+func (d deliveryFixture) hold(t *testing.T, run *store.DeliveryRun) {
+	t.Helper()
+	ctx := context.Background()
+	image := approvalImage(run.Module)
 	// Without the approval effect, the journal refuses the hold.
-	if err := d.delivery.HoldDelivery(ctx, &run); err == nil {
+	if err := d.delivery.HoldDelivery(ctx, run); err == nil {
 		t.Fatal("a hold without an approval effect")
 	}
-	if err := d.delivery.BeginDeliveryEffect(ctx, &run, store.EffectApproval, store.DeliveryIntent{}); err == nil {
+	if err := d.delivery.BeginDeliveryEffect(ctx, run, store.EffectApproval, store.DeliveryIntent{}); err == nil {
 		t.Fatal("an approval effect without its image")
 	}
-	if err := d.delivery.BeginDeliveryEffect(ctx, &run, store.EffectApproval, store.DeliveryIntent{Image: image}); err != nil {
+	if err := d.delivery.BeginDeliveryEffect(ctx, run, store.EffectApproval, store.DeliveryIntent{Image: image}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.delivery.HoldDelivery(ctx, &run); err != nil {
+	if err := d.delivery.HoldDelivery(ctx, run); err != nil {
 		t.Fatal("hold", err)
 	}
 	if s, _ := d.delivery.ReadDeliveryRun(ctx, run.ID); s.State != store.DeliveryAwaitingApproval || s.Stage != store.StageDeploy {
 		t.Fatal("not held", s)
 	}
-	return run
 }
 
 // A held run holds no claim and survives a restarted controller; it is
@@ -98,23 +123,27 @@ func TestDeliveryApprovalHoldsTheRunUntilApproved(t *testing.T) {
 		t.Fatal("held run outside the window", err)
 	}
 	// Only a held run is approved, and only for its own image.
-	if _, err := restarted.ApproveDelivery(ctx, "delivery-"+strings.Repeat("0", 64), "change-board", "CHG-1", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
+	if _, err := restarted.ApproveDelivery(ctx, d.source.Repository, "delivery-"+strings.Repeat("0", 64), "change-board", "CHG-1", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
 		t.Fatal("approval of an unknown run", err)
+	}
+	// Only a run of the installed repository is approved.
+	if _, err := restarted.ApproveDelivery(ctx, "other-org/other-repo", held.ID, "change-board", "CHG-1", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
+		t.Fatal("approval outside the installed repository", err)
 	}
 	if _, err := restarted.Pool.ExecContext(ctx, `INSERT INTO delivery_approvals(run_id,image,actor,note) VALUES($1,$2,'change-board','forged')`,
 		held.ID, approvalImage("rest-villains")); err == nil {
 		t.Fatal("an approval of another image was admitted")
 	}
 	for _, bad := range [][2]string{{"", "note"}, {"change board", "note"}, {"change-board", ""}, {"change-board", "line\nbreak"}} {
-		if _, err := restarted.ApproveDelivery(ctx, held.ID, bad[0], bad[1], time.Hour); err == nil {
+		if _, err := restarted.ApproveDelivery(ctx, d.source.Repository, held.ID, bad[0], bad[1], time.Hour); err == nil {
 			t.Fatal("approval accepted", bad)
 		}
 	}
-	first, err := restarted.ApproveDelivery(ctx, held.ID, "change-board", "CHG-1234 approved", time.Hour)
+	first, err := restarted.ApproveDelivery(ctx, d.source.Repository, held.ID, "change-board", "CHG-1234 approved", time.Hour)
 	if err != nil || !first.Recorded || first.Image != approvalImage("rest-heroes") || first.Module != "rest-heroes" || first.Repository != d.source.Repository {
 		t.Fatal("approval", first, err)
 	}
-	again, err := restarted.ApproveDelivery(ctx, held.ID, "someone-else", "again", time.Hour)
+	again, err := restarted.ApproveDelivery(ctx, d.source.Repository, held.ID, "someone-else", "again", time.Hour)
 	if err != nil || again.Recorded || !again.ApprovedAt.Equal(first.ApprovedAt) {
 		t.Fatal("approval not idempotent", again, err)
 	}
@@ -140,6 +169,10 @@ func TestDeliveryApprovalHoldsTheRunUntilApproved(t *testing.T) {
 	}
 	if err := restarted.CompleteDeliveryEffect(ctx, &resumed, store.EffectApproval, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}); err != nil {
 		t.Fatal(err)
+	}
+	// The patch must name the approved image.
+	if err := restarted.BeginDeliveryEffect(ctx, &resumed, store.EffectPatch, store.DeliveryIntent{ResourceName: "rest-heroes", Image: approvalImage("rest-villains")}); err == nil {
+		t.Fatal("a held run patched another image than the approved one")
 	}
 	if err := restarted.BeginDeliveryEffect(ctx, &resumed, store.EffectPatch, store.DeliveryIntent{ResourceName: "rest-heroes", Image: resumed.Image}); err != nil {
 		t.Fatal("the approved run cannot patch", err)
@@ -170,7 +203,7 @@ func TestDeliveryApprovalHoldExpiresSafely(t *testing.T) {
 	if _, err := d.f.Admin.Pool.ExecContext(ctx, `UPDATE delivery_effects SET created_at=created_at-interval '2 hours' WHERE run_id=$1 AND kind='approval'`, held.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.delivery.ApproveDelivery(ctx, held.ID, "change-board", "late", time.Hour); !errors.Is(err, store.ErrDeliveryApprovalExpired) {
+	if _, err := d.delivery.ApproveDelivery(ctx, d.source.Repository, held.ID, "change-board", "late", time.Hour); !errors.Is(err, store.ErrDeliveryApprovalExpired) {
 		t.Fatal("a late approval", err)
 	}
 	if _, ok, err := d.delivery.ResumeDelivery(ctx, time.Minute, 3*time.Hour); err != nil || ok {
@@ -195,7 +228,7 @@ func TestDeliveryApprovalHoldExpiresSafely(t *testing.T) {
 	if s, _ := d.delivery.ReadDeliveryRun(ctx, held.ID); s.State != store.DeliveryStopped || s.Reason != store.ApprovalExpired {
 		t.Fatal("expired run", s)
 	}
-	if _, err := d.delivery.ApproveDelivery(ctx, held.ID, "change-board", "after", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
+	if _, err := d.delivery.ApproveDelivery(ctx, d.source.Repository, held.ID, "change-board", "after", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
 		t.Fatal("approval of a stopped run", err)
 	}
 }
@@ -228,10 +261,85 @@ func TestDeliveryNewerMergeSupersedesAHeldRun(t *testing.T) {
 	if holds, err := d.delivery.DeliveryApprovals(ctx, d.source.Repository); err != nil || len(holds) != 0 {
 		t.Fatal("a superseded run still waits", holds, err)
 	}
-	if _, err := d.delivery.ApproveDelivery(ctx, held.ID, "change-board", "too late", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
+	if _, err := d.delivery.ApproveDelivery(ctx, d.source.Repository, held.ID, "change-board", "too late", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
 		t.Fatal("approval of a superseded run", err)
 	}
 	if run, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute); err != nil || !ok || run.MergeID != newer.MergeID {
 		t.Fatal("newer run", run, ok, err)
+	}
+}
+
+// A run that was still claimed (building) when a newer merge of its module
+// was recorded is not superseded by that enqueue, and parks afterwards. It
+// must never patch after the newer run: an approval is refused while the
+// newer run is queued, the newer run's claim supersedes the held one (with
+// the gate on, or turned off since), and the journal refuses its patch once
+// a newer run was claimed, held or finished.
+func TestDeliveryOlderHeldRunNeverPatchesAfterANewerRun(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	older := d.release(t, "rest-heroes")
+	newer := d.fakeMerge(t, "merge-"+strings.Repeat("7", 64), d.source.MergedAt.Add(time.Minute))
+	if err := d.delivery.EnqueueDelivery(ctx, newer, []store.DeliveryPlan{{Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	newerID := store.DeliveryRunID(newer.MergeID, "rest-heroes")
+	if s, _ := d.delivery.ReadDeliveryRun(ctx, older.ID); s.State != store.DeliveryClaimed {
+		t.Fatal("a claimed run was superseded by the enqueue", s)
+	}
+	d.hold(t, &older)
+	// While the newer run waits in the queue, the older one is not approved.
+	if _, err := d.delivery.ApproveDelivery(ctx, d.source.Repository, older.ID, "change-board", "CHG-1", time.Hour); !errors.Is(err, store.ErrDeliveryNewerRun) {
+		t.Fatal("an older held run was approved behind a newer queued one", err)
+	}
+	// The newer run's claim supersedes the held run in the same transaction.
+	claimed, ok, err := d.delivery.ClaimDelivery(ctx, time.Minute)
+	if err != nil || !ok || claimed.ID != newerID {
+		t.Fatal("newer claim", claimed.ID, ok, err)
+	}
+	if s, _ := d.delivery.ReadDeliveryRun(ctx, older.ID); s.State != store.DeliveryStopped || s.Reason != "superseded" {
+		t.Fatal("the held run was not superseded by the newer claim", s)
+	}
+	if _, err := d.delivery.ApproveDelivery(ctx, d.source.Repository, older.ID, "change-board", "CHG-1", time.Hour); !errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
+		t.Fatal("approval of a superseded run", err)
+	}
+	if _, ok, err := d.delivery.ResumeDelivery(ctx, time.Minute, time.Hour); err != nil || ok {
+		t.Fatal("a superseded run resumed", ok, err)
+	}
+}
+
+// Defense in depth: an approved held run that is resumed while a newer run
+// of the module has already finished (rows written outside the controller's
+// order, for example by an older release) is superseded by the resume, and
+// the journal refuses its patch even when claimed.
+func TestDeliveryJournalRefusesAnApprovedPatchAfterANewerDelivery(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	if err := d.delivery.EnqueueDelivery(ctx, d.source, []store.DeliveryPlan{{Module: "rest-heroes"}}); err != nil {
+		t.Fatal(err)
+	}
+	held := d.releaseAndHold(t, "rest-heroes")
+	if _, err := d.delivery.ApproveDelivery(ctx, d.source.Repository, held.ID, "change-board", "CHG-1", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	resumed, ok, err := d.delivery.ResumeDelivery(ctx, time.Minute, time.Hour)
+	if err != nil || !ok || resumed.Approval != store.ApprovalApproved {
+		t.Fatal("resume", resumed, ok, err)
+	}
+	// A newer delivery of the module succeeded meanwhile (fixture admin).
+	newer := d.fakeMerge(t, "merge-"+strings.Repeat("6", 64), d.source.MergedAt.Add(time.Minute))
+	if _, err := d.f.Admin.Pool.ExecContext(ctx, `INSERT INTO delivery_runs(id,merge_id,module,repository,issue_number,source_sha,merge_record_sha256,merged_at,state,stage,finished_at)
+ VALUES($1,$2,'rest-heroes',$3,$4,$5,$6,$7,'succeeded','production-verify',clock_timestamp())`, store.DeliveryRunID(newer.MergeID, "rest-heroes"), newer.MergeID,
+		d.source.Repository, d.source.IssueNumber, d.source.SourceSHA, d.source.MergeRecordSHA256, newer.MergedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.CompleteDeliveryEffect(ctx, &resumed, store.EffectApproval, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.delivery.BeginDeliveryEffect(ctx, &resumed, store.EffectPatch, store.DeliveryIntent{ResourceName: "rest-heroes", Image: resumed.Image}); err == nil {
+		t.Fatal("an older approved run patched after a newer delivery")
 	}
 }

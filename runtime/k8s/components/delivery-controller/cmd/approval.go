@@ -20,7 +20,9 @@ import (
 // its hold names, at the database time). Neither touches the cluster, the
 // registry or the forge, and neither prints a credential. Who may approve is
 // who may exec into the controller pod (Kubernetes RBAC, audited by the API
-// server); the journal records the actor they state.
+// server), since the controller role itself holds the approval insert; the
+// journal records the actor they state. Only a run of the installed
+// repository is approved.
 const (
 	approvalsVersion = "ai-sdlc.delivery-approvals/v1"
 	approveVersion   = "ai-sdlc.delivery-approval/v1"
@@ -30,7 +32,7 @@ const (
 // (*store.DB implements it).
 type approvalJournal interface {
 	DeliveryApprovals(ctx context.Context, repository string) ([]store.DeliveryApprovalHold, error)
-	ApproveDelivery(ctx context.Context, runID, actor, note string, timeout time.Duration) (store.DeliveryApproval, error)
+	ApproveDelivery(ctx context.Context, repository, runID, actor, note string, timeout time.Duration) (store.DeliveryApproval, error)
 }
 
 type approvalItem struct {
@@ -112,9 +114,17 @@ func operateApproval(ctx context.Context, args []string, journal approvalJournal
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *run == "" || *actor == "" || *note == "" {
 			return errApprovalUsage
 		}
-		approved, err := journal.ApproveDelivery(ctx, *run, *actor, *note, timeout)
+		// Only a run of the installed repository is approved.
+		repo, err := repository()
+		if err != nil {
+			return errors.New("the installed delivery scope is unavailable")
+		}
+		approved, err := journal.ApproveDelivery(ctx, repo, *run, *actor, *note, timeout)
 		if errors.Is(err, store.ErrDeliveryNotAwaitingApproval) {
 			return errors.New("the delivery run is not awaiting approval")
+		}
+		if errors.Is(err, store.ErrDeliveryNewerRun) {
+			return errors.New("a newer run of the module exists: approving this one could roll production back; approve the newer run instead")
 		}
 		if errors.Is(err, store.ErrDeliveryApprovalExpired) {
 			return errors.New("the approval deadline of the delivery run has passed: it is stopped safely")

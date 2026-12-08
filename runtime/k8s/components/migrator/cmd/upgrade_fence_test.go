@@ -74,7 +74,9 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		// Reverse 0065: the 0052 run lifecycle, policies and open-run check,
 		// and the 0064 kind, diagnostic and reason checks, without the
 		// approval gate.
-		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY delivery_run_progress ON public.delivery_runs;
+		if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER delivery_effect_image_immutable ON public.delivery_effects;
+ DROP FUNCTION public.delivery_effect_image_immutable();
+ DROP POLICY delivery_run_progress ON public.delivery_runs;
  DROP POLICY delivery_effect_intent ON public.delivery_effects;
  DROP POLICY delivery_effect_outcome ON public.delivery_effects;
  DROP TABLE public.delivery_approvals;

@@ -16,11 +16,15 @@
 -- safely with reason 'approval-expired' (effect diagnostic 'approval-expired').
 -- A newer merge of the module supersedes a held run like a queued one.
 --
--- The journal itself refuses a patch of a held run without an approval, and
--- an approval effect that succeeds without one.
+-- The journal itself refuses a patch of a held run without an approval of
+-- exactly the image its release produced, or once a newer run of the module
+-- was claimed, held or finished after a claim (so an older approval can never
+-- roll production back), and an approval effect that succeeds without an
+-- approval. An effect's image never changes once recorded.
 --
 -- This is not only a relaxation: it replaces the run lifecycle function and
--- two policies and adds a table (store.DeliveryApprovalMigrations). Every
+-- three policies (run progress, effect intent, effect outcome), and adds a
+-- table and an effect trigger (store.DeliveryApprovalMigrations). Every
 -- existing row keeps its meaning: no run is awaiting approval before this
 -- migration, and the new transitions start only from a live claim.
 ALTER TABLE delivery_runs DROP CONSTRAINT delivery_runs_state_check;
@@ -80,14 +84,20 @@ CREATE POLICY delivery_run_progress ON delivery_runs FOR UPDATE
     USING (current_user = 'aisdlc_delivery_controller' AND state IN ('queued', 'claimed', 'awaiting-approval'))
     WITH CHECK (current_user = 'aisdlc_delivery_controller');
 
--- A held run is never patched without an approval of its run.
+-- A held run is patched only with the image its approval names, and never
+-- once a newer run of the module was claimed, held or finished (a newer
+-- queued run is not one: it was recorded after this run resumed and follows
+-- it).
 DROP POLICY delivery_effect_intent ON delivery_effects;
 CREATE POLICY delivery_effect_intent ON delivery_effects FOR INSERT
     WITH CHECK (current_user = 'aisdlc_delivery_controller' AND outcome = '' AND completed_at IS NULL
         AND EXISTS (SELECT 1 FROM delivery_runs r WHERE r.id = run_id AND r.state = 'claimed' AND r.claim_until > clock_timestamp())
         AND (kind <> 'patch'
             OR NOT EXISTS (SELECT 1 FROM delivery_effects a WHERE a.run_id = delivery_effects.run_id AND a.kind = 'approval')
-            OR EXISTS (SELECT 1 FROM delivery_approvals p WHERE p.run_id = delivery_effects.run_id)));
+            OR (EXISTS (SELECT 1 FROM delivery_approvals p WHERE p.run_id = delivery_effects.run_id AND p.image = delivery_effects.image)
+                AND NOT EXISTS (SELECT 1 FROM delivery_runs r, delivery_runs n WHERE r.id = delivery_effects.run_id
+                    AND n.repository = r.repository AND n.module = r.module AND n.merged_at > r.merged_at
+                    AND n.state IN ('claimed', 'awaiting-approval', 'succeeded', 'failed', 'quarantined')))));
 -- An approval effect succeeds only with a recorded approval.
 DROP POLICY delivery_effect_outcome ON delivery_effects;
 CREATE POLICY delivery_effect_outcome ON delivery_effects FOR UPDATE
@@ -128,10 +138,10 @@ BEGIN
         END IF;
         IF NEW.state = 'awaiting-approval' THEN
             IF OLD.claim_until <= clock_timestamp() OR NEW.claim_token IS NOT NULL OR NEW.stage <> 'deploy'
-                OR NOT EXISTS (SELECT 1 FROM public.delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'release' AND e.outcome = 'succeeded')
-                OR NOT EXISTS (SELECT 1 FROM public.delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'approval' AND e.outcome = '')
+                OR NOT EXISTS (SELECT 1 FROM public.delivery_effects a JOIN public.delivery_effects e ON e.run_id = a.run_id AND e.kind = 'release'
+                    AND e.outcome = 'succeeded' AND e.image = a.image WHERE a.run_id = NEW.id AND a.kind = 'approval' AND a.outcome = '')
                 OR EXISTS (SELECT 1 FROM public.delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'patch') THEN
-                RAISE EXCEPTION 'only a live claim with a released image and an open approval hold waits for approval';
+                RAISE EXCEPTION 'only a live claim with an open approval hold of its released image waits for approval';
             END IF;
         ELSE
             IF NEW.claim_token IS DISTINCT FROM OLD.claim_token THEN
@@ -148,3 +158,15 @@ BEGIN
     RETURN NEW;
 END $$;
 REVOKE ALL ON FUNCTION delivery_run_transition() FROM PUBLIC;
+
+-- An effect's image, once recorded, never changes (the approval, patch and
+-- release name the same digest for their whole life).
+CREATE FUNCTION delivery_effect_image_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF OLD.image IS NOT NULL AND NEW.image IS DISTINCT FROM OLD.image THEN
+        RAISE EXCEPTION 'a delivery effect image is immutable';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER delivery_effect_image_immutable BEFORE UPDATE ON delivery_effects FOR EACH ROW EXECUTE FUNCTION delivery_effect_image_immutable();
+REVOKE ALL ON FUNCTION delivery_effect_image_immutable() FROM PUBLIC;

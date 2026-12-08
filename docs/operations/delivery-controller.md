@@ -475,9 +475,19 @@ repository, and a merged change must not be able to turn off its own gate.
    the run stops `approval-expired`. Nothing was patched. The merge is not
    delivered; the next merge of the module is, after its own approval.
 
-A newer merge of the module supersedes a held run like a queued one
-(`superseded`): the newer run carries the change and is approved on its own.
-An approved run is still held by a quarantine of its module. The authority
+**A held run never patches after a newer run of its module.** A newer
+merge supersedes a held run like a queued one (`superseded`): the newer run
+carries the change and is approved on its own. A run that was still being
+built when the newer merge was recorded parks afterwards; the claim of the
+newer run (and every resume) supersedes it in the same transaction, an
+approval is refused while a newer run of the module has entered the queue,
+and the journal refuses the held run's patch once a newer run of the module
+was claimed, held or finished. This holds with the gate turned off too.
+An approved run is still held by a quarantine of its module. An approved run
+whose resumed claim lapses (for example a controller restart during its
+rollout) is recovered like any other claim: `expired` before the patch,
+`uncertain` (quarantined) after it. It is not held again; its change is
+delivered by the module's next merge. The authority
 freeze resumes nothing. Turning the gate off later does not release held
 runs: they still need an approval or expire (with the default deadline when
 the chart no longer sets one).
@@ -507,24 +517,34 @@ with its merge, module, issue, revision, released `image` (by digest),
 
 - **Bound to the artifact.** An approval is one immutable row of
   `delivery_approvals` (migration 0065): the run, the released image digest
-  its hold names (the INSERT policy refuses any other), the actor
+  its hold names (the hold must name the image its release recorded, the
+  INSERT policy refuses any other image, the patch must name the approved
+  image, and no effect's image can change once recorded), the actor
   (`[A-Za-z0-9][A-Za-z0-9._@-]{0,99}`), the note (1 to 500 bytes, no control
   characters) and the database time. No role may update or delete it, and
   the flow console cannot read it.
 - **Idempotent.** Approving the same run again records nothing
   (`recorded: false`) and answers the first approval.
-- **Only a live hold.** A run that is not held (never held, already resumed,
-  superseded or stopped) is refused, and so is a hold past its deadline.
+- **Only a live hold of this installation.** A run that is not held (never
+  held, already resumed, superseded or stopped) or not of the installed
+  repository is refused, and so is a hold past its deadline or one whose
+  module has a newer run.
 - **Enforced by the journal.** The database refuses a `patch` intent of a
   held run without an approval row, an `approval` effect completed
   `succeeded` without one, and any transition of a held run other than a new
   claim or `superseded`.
 
-**Who approves.** Whoever may `kubectl exec` into the controller's pod in
-`ai-sdlc-runtime` (Kubernetes RBAC); the API server's audit log records the
-exec and its identity, and the journal records the actor and note the
-approver states. Grant `pods/exec` on that namespace only to the people who
-may approve production changes.
+**Who approves (threat model).** The approval authority is whoever can
+`kubectl exec` into the controller's pod in `ai-sdlc-runtime` (Kubernetes
+RBAC on `pods/exec`), because the controller's own database role holds the
+`INSERT` on `delivery_approvals`: anyone who can run code as the controller,
+or who holds its database credential, can approve. The gate therefore
+separates the merge from the production change only as far as that access
+is restricted. The API server's audit log records the exec and its identity;
+the journal records the actor and note the approver states, which are not
+verified. Grant `pods/exec` (and read access to the controller's database
+Secret) in that namespace only to the people who may approve production
+changes.
 
 **Why a controller subcommand, not a GitHub label.** The delivery controller
 deliberately holds no forge credential and reads no issue content; no
@@ -778,8 +798,8 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   - queued becomes claimed or stopped;
   - a claim keeps its token and never returns to the queue;
   - a lapsed claim only ends (it is never renewed or re-claimed);
-  - only a live claim at stage `deploy`, with a succeeded release, an open
-    `approval` effect and no `patch` effect, parks as `awaiting-approval`,
+  - only a live claim at stage `deploy`, with an open `approval` effect
+    naming the image of its succeeded release and no `patch` effect, parks as `awaiting-approval`,
     releasing its token; a held run keeps its stage and is claimed again or
     superseded, nothing else (0065);
   - succeeded requires a succeeded smoke check. The trigger does not know
@@ -802,8 +822,9 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   `soak-smoke-failed`, `soak-restart` and `soak-unready`; 0065 adds the kind
   `approval` (its intent names the released image), the diagnostic and run
   reason `approval-expired`, and refuses a `patch` intent of a run with an
-  `approval` effect but no approval, and a succeeded `approval` effect
-  without one;
+  `approval` effect unless an approval names the patched image and no newer
+  run of the module was claimed, held or finished, a succeeded `approval`
+  effect without an approval, and any change of an effect's recorded image;
 - written as an intent under the live claim before the effect is sent;
 - completed once with `succeeded`, `failed` (with a closed diagnostic) or
   `not-sent`;
@@ -1035,7 +1056,11 @@ push credential stays mounted only in the `oci-image-append` push step.
   count: it holds no claim.
 - The approval gate records who approved as the approver states it; the
   identity behind it is the Kubernetes identity allowed to exec into the
-  controller pod (audit log), not a forge account.
+  controller pod (audit log), not a forge account, and anyone with that
+  access or the controller's database credential can approve.
+- An approved run whose resumed claim lapses is not held again: it stops
+  `expired` (or quarantines `uncertain` after its patch), and its change
+  needs a new merge of the module.
 - A quarantine holds its module until an operator clears it; nothing clears
   it automatically. After an upgrade to 0064, a module whose newest
   quarantine has no later succeeded run is held at once.
