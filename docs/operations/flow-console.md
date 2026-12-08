@@ -467,8 +467,9 @@ tooltips and the *Definitions* panel).
   (repository, module, `since`, the blocking `incident` and its lane and
   issue; absent when none is held). A quarantine stops holding its module
   once a later event of that module, on any lane, shows the clear
-  (`quarantine` progressed `quarantine-cleared`), a new claim (`pipeline`
-  started) or a passed production verification. A queued run the
+  (`quarantine` progressed `quarantine-cleared`) or a passed production
+  verification, as the journal decides (a later run that only started or
+  failed does not end it). A queued run the
   quarantine holds is itself an incident on its own lane (`blocked`,
   `module-quarantined`) while it is held; its claim ends it. The page shows
   the held modules above the incident list and marks the blocking
@@ -579,7 +580,7 @@ console implements it in `internal/flowconsole/factory.go` (the constants
 | **Retry**: kind `retried` at a stage, or step `pipeline` kind `started` at `build` with an `attempt` above all the module's earlier events | Restarts that stage and the stages after it. It clears a stop or block only when it is at or before the stopped stage. No other `started` or `waiting` event clears a stop or a block: a smoke wait, a build cleanup or a rollout during a rollback changes nothing. |
 | step `rollback` (stage `deploy`) | A rollback of the module's deploy. While it runs (`started`, `progressed`, `waiting`), deployed is `blocked` with diagnostic `rollback`. Once ended, it stops at deployed, with cause `rolled-back` for kind `completed` or `stopped-safely` or diagnostic `rolled-back`, or with the event's own diagnostic (`rollback-uncertain`, `recovery-failed`, ...) for kind `failed` or `quarantined` or diagnostic `rollback-uncertain`. Deployed and production-verified are then not reached, even after full production. |
 | kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. A real failure or stop of another module in the same run wins: the bar shows that stop, not *superseded*. |
-| kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. A run held by a quarantine of its module is step `hold`, kind `blocked`, diagnostic `module-quarantined` at `build`; the event exists only while the run is held, so its claim (the run's `pipeline`) shows the module moving again. |
+| kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. A run held by a quarantine of its module is step `hold`, kind `blocked`, diagnostic `module-quarantined` at `build`; the console derives it only while the run is held, and the run's later `pipeline` `started` ends that block (only that one), so a consumer that kept the event still sees the module move. |
 | step `quarantine`, kind `progressed`, diagnostic `quarantine-cleared` | An operator cleared the quarantined run. Progress only: the module stays stopped at its stage on the bar, while the quarantine's andon incident is resolved and no longer holds the module. |
 
 **Superseded runs.** When revision B replaces revision A's run, the

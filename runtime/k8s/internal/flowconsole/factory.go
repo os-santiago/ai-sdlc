@@ -962,6 +962,14 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 				state = MilestoneFailed
 			}
 			end(state, n, cause(*e), e)
+		case r.state == MilestoneBlocked && r.diag == DiagnosticModuleQuarantined && e.Stage == StageBuild && e.Step == OuterStepPipeline &&
+			e.Kind == flowevent.KindStarted && e.Time.After(r.at):
+			// The claim of a held run ends its hold (a consumer that kept
+			// the hold event after the console stopped deriving it, such as
+			// the hub, still sees the module move). No other block is
+			// cleared this way.
+			clear(n)
+			r.state = ""
 		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
 			end(MilestoneBlocked, n, e.Diagnostic, e)
 		case retry(e, r.newest):
@@ -1930,14 +1938,13 @@ func moduleKey(e flowevent.Event) string {
 }
 
 // unblocks reports an outer event after which a module's earlier quarantine
-// no longer holds it: an operator's clear (which always names the module's
-// newest quarantine), a later claim (a build pipeline started) or a later
-// passed production verification.
+// no longer holds it, as the journal decides: an operator's clear (which
+// always names the module's newest quarantine) or a later passed production
+// verification. A later claim alone is not enough: a run started before
+// quarantines held anything may have failed, and the journal still holds.
 func unblocks(e flowevent.Event) bool {
 	switch {
 	case e.Step == outerStepQuarantine && e.Diagnostic == DiagnosticQuarantineCleared:
-		return true
-	case e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted:
 		return true
 	case e.Stage == StageProductionVerify && e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
 		return true

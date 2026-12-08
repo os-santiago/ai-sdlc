@@ -765,17 +765,24 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 // deliveries reads the delivery journal: runs created since the window
 // start, on the merged candidate's lane when the merge chain is readable.
 // With the quarantine clears readable, it also reads whether a queued run is
-// held by a quarantine of its module (the claim's own condition) and the
-// clears of the listed runs.
+// held by a quarantine of its module (the claim's own condition), the clears
+// made within the window, and the quarantined runs those decide even when
+// they were created before the window.
 func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
-	held := `NULL::timestamptz`
+	held, scope := `NULL::timestamptz`, `d.created_at>=$1`
 	if clears {
+		// Also the runs outside the window that decide a run of it: the
+		// blocking quarantine of a module whose queued run is in the window,
+		// and a quarantined run cleared within the window.
+		scope = `(d.created_at>=$1 OR (d.state='quarantined' AND (EXISTS(SELECT 1 FROM delivery_quarantine_clears c WHERE c.run_id=d.id AND c.cleared_at>=$1)
+ OR (EXISTS(SELECT 1 FROM delivery_runs h WHERE h.repository=d.repository AND h.module=d.module AND h.state='queued' AND h.created_at>=$1)
+ AND d.id IN (SELECT b.id FROM delivery_runs b WHERE b.repository=d.repository AND b.module=d.module AND ` + blockingQuarantine + `)))))`
 		held = `CASE WHEN d.state='queued' THEN (SELECT max(b.finished_at) FROM delivery_runs b WHERE b.repository=d.repository AND b.module=d.module AND ` + blockingQuarantine + `) END`
 	}
 	r.query(`SELECT d.id,d.merge_id,d.merged_at,COALESCE(x.work_item_uuid::text,''),COALESCE(x.attempt,0),d.repository,d.issue_number,d.module,d.source_sha,d.state,d.stage,d.reason,d.cause,
  d.created_at,d.updated_at,d.finished_at,`+held+`
  FROM delivery_runs d LEFT JOIN merge_requests m ON m.id=d.merge_id LEFT JOIN publication_requests p ON p.id=m.publication_id
- LEFT JOIN execution_requests x ON x.id=p.candidate_id WHERE d.created_at>=$1 ORDER BY d.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+ LEFT JOIN execution_requests x ON x.id=p.candidate_id WHERE `+scope+` ORDER BY d.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowDelivery
 		var finished, heldSince sql.NullTime
 		if err := rows.Scan(&v.ID, &v.MergeID, &v.MergedAt, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Module, &v.Revision, &v.State, &v.Stage, &v.Reason, &v.Cause,
@@ -787,7 +794,7 @@ func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
 		return nil
 	})
 	r.query(`SELECT e.run_id,e.kind,COALESCE(e.image,''),e.outcome,e.diagnostic,e.created_at,e.completed_at FROM delivery_effects e JOIN delivery_runs d ON d.id=e.run_id
- WHERE d.created_at>=$1 ORDER BY e.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+ WHERE `+scope+` ORDER BY e.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowDeliveryEffect
 		var completed sql.NullTime
 		if err := rows.Scan(&v.Run, &v.Kind, &v.Image, &v.Outcome, &v.Diagnostic, &v.CreatedAt, &completed); err != nil {
@@ -801,7 +808,7 @@ func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
 		return
 	}
 	r.query(`SELECT c.run_id,c.cleared_at FROM delivery_quarantine_clears c JOIN delivery_runs d ON d.id=c.run_id
- WHERE d.created_at>=$1 ORDER BY c.cleared_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+ WHERE (d.created_at>=$1 OR c.cleared_at>=$1) ORDER BY c.cleared_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowDeliveryClear
 		if err := rows.Scan(&v.Run, &v.ClearedAt); err != nil {
 			return err

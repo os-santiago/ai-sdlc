@@ -735,7 +735,8 @@ const blockingQuarantine = `b.state='quarantined'
  AND NOT EXISTS(SELECT 1 FROM delivery_quarantine_clears cl JOIN delivery_runs x ON x.id=cl.run_id
    WHERE x.repository=b.repository AND x.module=b.module AND x.finished_at>=b.finished_at)`
 
-// maxDeliveryQuarantines bounds the blocking quarantines one read lists.
+// maxDeliveryQuarantines bounds the modules one read lists (a manifest
+// declares at most 16 delivery modules).
 const maxDeliveryQuarantines = 100
 
 // DeliveryQuarantine is one quarantined run that still blocks its module.
@@ -749,16 +750,17 @@ type DeliveryQuarantine struct {
 	Held int
 }
 
-// DeliveryQuarantines lists the quarantined runs of repository that still
-// block their module, by module and then newest first, at most
-// maxDeliveryQuarantines. Read-only.
+// DeliveryQuarantines lists, for each module of repository that a quarantine
+// blocks, its newest blocking quarantined run (the one a clear must name; it
+// covers the older ones), by module, at most maxDeliveryQuarantines modules.
+// Read-only.
 func (db *DB) DeliveryQuarantines(ctx context.Context, repository string) ([]DeliveryQuarantine, error) {
 	if !deliveryRepo.MatchString(repository) {
 		return nil, ErrDelivery
 	}
 	var out []DeliveryQuarantine
 	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT b.id,b.merge_id,b.module,b.issue_number,b.source_sha,b.reason,b.cause,b.finished_at,
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT ON (b.module) b.id,b.merge_id,b.module,b.issue_number,b.source_sha,b.reason,b.cause,b.finished_at,
  (SELECT count(*) FROM delivery_runs h WHERE h.repository=b.repository AND h.module=b.module AND h.state='queued')
  FROM delivery_runs b WHERE b.repository=$1 AND `+blockingQuarantine+`
  ORDER BY b.module,b.finished_at DESC,b.id LIMIT $2`, repository, maxDeliveryQuarantines)

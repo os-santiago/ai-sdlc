@@ -87,6 +87,16 @@ func TestDeliveryQuarantineHoldsTheModuleUntilCleared(t *testing.T) {
 	if !hasOuter(flowconsole.Derive(journal, flowconsole.DeriveOptions{}), "hold", flowevent.KindBlocked, "module-quarantined") {
 		t.Fatal("no hold event")
 	}
+	// A window that starts after the quarantine still reads it, since it
+	// holds a run of the window.
+	var heldCreated time.Time
+	if err := d.f.Admin.Pool.QueryRowContext(ctx, `SELECT created_at FROM delivery_runs WHERE id=$1`, heldID).Scan(&heldCreated); err != nil {
+		t.Fatal(err)
+	}
+	journal, err = store.ReadFlowJournal(ctx, d.console, heldCreated.Add(-time.Millisecond), 1000)
+	if err != nil || !hasRun(journal, quarantined.ID) || !hasRun(journal, heldID) {
+		t.Fatal("the blocking quarantine outside the window", err, len(journal.Deliveries))
+	}
 	// Refusals: a run that is not quarantined, a malformed actor or note,
 	// and any identity other than the delivery controller.
 	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, heldID, "ops-oncall", "checked"); !errors.Is(err, store.ErrDeliveryNotQuarantined) {
@@ -126,6 +136,12 @@ func TestDeliveryQuarantineHoldsTheModuleUntilCleared(t *testing.T) {
 		if _, err := d.delivery.Pool.ExecContext(ctx, statement); err == nil {
 			t.Fatal("a clear was changed", statement)
 		}
+	}
+	// A window that starts after both runs still reads the clear made in it,
+	// and the run it cleared.
+	journal, err = store.ReadFlowJournal(ctx, d.console, cleared.ClearedAt.Add(-time.Millisecond), 1000)
+	if err != nil || len(journal.DeliveryClears) != 1 || !hasRun(journal, quarantined.ID) || hasRun(journal, heldID) {
+		t.Fatal("a clear made in the window", err, journal.DeliveryClears, len(journal.Deliveries))
 	}
 	// The console reads the clear but never who or why.
 	journal, err = store.ReadFlowJournal(ctx, d.console, time.Now().Add(-time.Hour), 1000)
@@ -173,9 +189,10 @@ func TestDeliveryQuarantineClearCoversOlderAndLaterSuccessEndsIt(t *testing.T) {
 		}
 	}
 	insert(secondID, second.MergeID, second.MergedAt, store.DeliveryQuarantined, store.StageDeploy, "uncertain")
+	// Only the newest blocking quarantine of the module is listed.
 	list, err := d.delivery.DeliveryQuarantines(ctx, d.source.Repository)
-	if err != nil || len(list) != 2 || list[0].RunID != secondID || list[1].RunID != first.ID {
-		t.Fatal("newest first", list, err)
+	if err != nil || len(list) != 1 || list[0].RunID != secondID {
+		t.Fatal("newest per module", list, err)
 	}
 	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, first.ID, "ops-oncall", "older"); !errors.Is(err, store.ErrDeliveryLaterQuarantine) {
 		t.Fatal("an older quarantine was cleared under a newer one", err)
@@ -219,6 +236,15 @@ func (d deliveryFixture) reopenDelivery(t *testing.T) *store.DB {
 	}
 	t.Cleanup(func() { conn.Close() })
 	return conn
+}
+
+func hasRun(j store.FlowJournal, id string) bool {
+	for _, r := range j.Deliveries {
+		if r.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func hasOuter(events []flowevent.Event, step, kind, diagnostic string) bool {

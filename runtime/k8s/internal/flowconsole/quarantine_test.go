@@ -112,12 +112,21 @@ func TestQuarantineClearResolvesTheAndon(t *testing.T) {
 	}
 }
 
-// A later claim (or passed production verification) of the module, on any
-// lane, means the quarantine no longer holds it: a quarantine recorded
-// before quarantines held anything is not listed as blocking.
+// A later passed production verification of the module, on any lane, means
+// the quarantine no longer holds it (a quarantine recorded before
+// quarantines held anything); a later run that only started, or failed,
+// does not.
 func TestLaterDeliveryUnblocksAnOlderQuarantine(t *testing.T) {
 	base := time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)
 	j, _, _ := heldJournal(base)
+	failed, failedEffects := deliveryRun(base.Add(10*time.Minute), 51, "rest-villains", villainsSHA, villainsImg, store.DeliveryFailed, store.StageBuild, "build-failed", "",
+		"pipeline-run:build-failed")
+	fj := j
+	fj.Deliveries = []store.FlowDelivery{j.Deliveries[0], failed}
+	fj.DeliveryEffects = append(append([]store.FlowDeliveryEffect{}, j.DeliveryEffects...), failedEffects...)
+	if doc := FactoryFor(Derive(fj, DeriveOptions{}), Status{}, base.Add(time.Hour), DeriveOptions{OuterLoop: true}); len(doc.Incidents.Blocked) != 1 {
+		t.Fatal("a later failed run unblocked the module", doc.Incidents.Blocked)
+	}
 	later, effects := deliveryRun(base.Add(10*time.Minute), 51, "rest-villains", villainsSHA, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "",
 		store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke)
 	j.Deliveries[1] = later
@@ -135,5 +144,40 @@ func TestLaterDeliveryUnblocksAnOlderQuarantine(t *testing.T) {
 	doc = FactoryFor(Derive(j, DeriveOptions{}), Status{}, base.Add(time.Hour), DeriveOptions{OuterLoop: true})
 	if len(doc.Incidents.Blocked) != 1 || doc.Incidents.Blocked[0].Module != "rest-heroes" || doc.Incidents.Blocked[0].Issue != 52 {
 		t.Fatal("the other module's quarantine", doc.Incidents.Blocked)
+	}
+}
+
+// A consumer that kept the hold event (the hub keeps every published event)
+// sees the module move once the held run is claimed: the run's pipeline ends
+// the module-quarantined block, and the delivery reaches production.
+func TestRetainedHoldEndsAtTheClaim(t *testing.T) {
+	full := []string{store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke}
+	var retained flowevent.Event
+	f := outerFlowOf(t, 61, func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+		held, _ := deliveryRun(base, 0, "rest-villains", villainsSHA, "", store.DeliveryQueued, store.StageBuild, "", "")
+		lane(&held)
+		since := base.Add(-time.Minute)
+		held.HeldSince = &since
+		for _, e := range Derive(store.FlowJournal{ObservedAt: base.Add(time.Hour), Deliveries: []store.FlowDelivery{held}}, DeriveOptions{}) {
+			if e.Step == "hold" {
+				retained = e
+			}
+		}
+		// The same run, claimed later and delivered.
+		delivered, effects := deliveryRun(base.Add(time.Minute), 0, "rest-villains", villainsSHA, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "", full...)
+		lane(&delivered)
+		delivered.CreatedAt = base
+		return []store.FlowDelivery{delivered}, effects
+	}, func() []flowevent.Event { return []flowevent.Event{retained} })
+	if retained.Step != "hold" {
+		t.Fatal("no hold derived")
+	}
+	for _, m := range f.Modules {
+		if m.Module == "rest-villains" && m.State != "reached" {
+			t.Fatal("the retained hold still blocks", m)
+		}
+	}
+	if len(f.Modules) == 0 || f.Progress.Reached != f.Progress.Total {
+		t.Fatal("the delivery did not reach production", f.Modules, f.Progress)
 	}
 }

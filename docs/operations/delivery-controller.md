@@ -343,7 +343,7 @@ database identity, and prints no credential):
 ```bash
 controller=$(kubectl -n ai-sdlc-runtime get deploy -l app.kubernetes.io/component=delivery-controller -o name)
 
-# The quarantines that hold a module, newest first per module.
+# The newest blocking quarantine of each held module.
 kubectl -n ai-sdlc-runtime exec "$controller" -- /component list-quarantines
 
 # Clear the newest quarantined run of the module.
@@ -352,11 +352,16 @@ kubectl -n ai-sdlc-runtime exec "$controller" -- /component clear-quarantine \
   --note "rest-heroes back on the previous image, smoke paths answer 200"
 ```
 
-`list-quarantines` prints `ai-sdlc.delivery-quarantines/v1` JSON: each
-blocking quarantined run with its merge, module, issue, revision, reason,
-cause, finish time and `held` (queued runs of the module).
+`list-quarantines` prints `ai-sdlc.delivery-quarantines/v1` JSON: for each
+held module, its newest blocking quarantined run (the one to clear; it
+covers the older ones) with its merge, issue, revision, reason, cause,
+finish time and `held` (queued runs of the module).
 `clear-quarantine` prints `ai-sdlc.delivery-quarantine-clear/v1` JSON with
-`recorded` and `clearedAt`. The next poll claims the module again.
+`recorded`, `clearedAt` and `stillBlocked`. With `stillBlocked: false` the
+next poll claims the module again. `stillBlocked: true` means another
+quarantine of the module still holds it (for example, a clear repeated after
+a later delivery was quarantined again): run `list-quarantines` and clear
+the run it shows.
 
 - **Audited.** A clear is one immutable row of `delivery_quarantine_clears`
   (migration 0064): the run, the actor (`[A-Za-z0-9][A-Za-z0-9._@-]{0,99}`),
@@ -365,7 +370,8 @@ cause, finish time and `held` (queued runs of the module).
   the Kubernetes audit log and is limited by RBAC to whoever may exec into
   the controller's pod.
 - **Idempotent.** Clearing the same run again records nothing
-  (`recorded: false`) and answers the first clear's time.
+  (`recorded: false`) and answers the first clear's time; `stillBlocked`
+  still reports the module's current state.
 - **The newest one.** A clear of a run while a later quarantine of the same
   module still blocks it is refused: clear the newest run that
   `list-quarantines` shows (it covers the older ones). A run that is not
@@ -732,7 +738,8 @@ The rules a consumer can rely on:
   event uses the controller's clock.
 - **Blocks.** The only block is a held run (`hold`, `module-quarantined`).
   It is not resumed by a `retried` event: the claim of the run ends it (the
-  event is no longer derived) and its `pipeline` starts as usual. An
+  event is no longer derived, and the run's later `pipeline` `started` ends
+  the block for a consumer that kept the event). An
   uncertain outcome is a terminal quarantine.
 - **Stops.** A run stopped without a stage verdict is a `verdict` of the
   stage where it stopped:

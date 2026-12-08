@@ -268,7 +268,8 @@ func (m *memoryJournal) DeliveryQuarantines(ctx context.Context, repository stri
 				held++
 			}
 		}
-		for _, r := range m.blocking(repository, module) {
+		// The newest blocking quarantine of the module only.
+		for _, r := range m.blocking(repository, module)[:min(1, len(m.blocking(repository, module)))] {
 			out = append(out, store.DeliveryQuarantine{RunID: r.ID, MergeID: r.MergeID, Module: r.Module, IssueNumber: r.IssueNumber, SourceSHA: r.SourceSHA,
 				Reason: r.Reason, Cause: r.Cause, Held: held})
 		}
