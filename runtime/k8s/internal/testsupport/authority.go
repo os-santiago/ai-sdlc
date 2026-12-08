@@ -56,7 +56,9 @@ func New(t *testing.T) Fixture {
 			t.Fatal(err)
 		}
 	}
-	if _, err := admin.Pool.ExecContext(ctx, `TRUNCATE authorized_outbox,authorized_inbox,authorized_nonces,admissions,admission_heads,planning_heads,plans,work_items,attempts CASCADE`); err != nil {
+	// Every other journal row references one of these tables and is emptied
+	// by the cascade; delivery_drills (0066) references none, so it is named.
+	if _, err := admin.Pool.ExecContext(ctx, `TRUNCATE authorized_outbox,authorized_inbox,authorized_nonces,admissions,admission_heads,planning_heads,plans,work_items,attempts,delivery_drills CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	material, err := authority.Bootstrap("example/project", "production-test")

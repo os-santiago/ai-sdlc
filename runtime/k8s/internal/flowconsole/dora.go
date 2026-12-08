@@ -38,6 +38,15 @@ import (
 //     with nearest-rank MTTRP50Seconds and MTTRP90Seconds (null without
 //     samples); OpenFailures counts failures without a later verification
 //     in the window, excluded from the percentiles.
+//   - Failure drills: a production change with an event of an operator's
+//     failure drill (drillEvent: the drill step, its failed verdict, or a
+//     rollback answering it) is excluded from Deployments, ProductionChanges,
+//     PendingChanges, ChangeFailures and the time to restore: the injected
+//     failure is no failure of the change, and the change is never verified.
+//     Drills counts those changes and DrillsRolledBack the ones whose
+//     rollback ended rolled-back (a drill whose rollback failed is a
+//     quarantine incident, labelled drill, in the andon); both are absent
+//     when zero.
 //   - Lead time for changes: per merged issue (lane) and revision, from the
 //     lane's newest merge verdict completed at or before the revision's
 //     first event on the lane to the moment every module of the revision
@@ -61,6 +70,8 @@ type FactoryDORA struct {
 	LeadUnmeasured               int      `json:"leadUnmeasured"`
 	LeadTimeForChangesP50Seconds *int64   `json:"leadTimeForChangesP50Seconds"`
 	LeadTimeForChangesP90Seconds *int64   `json:"leadTimeForChangesP90Seconds"`
+	Drills                       int      `json:"drills,omitempty"`
+	DrillsRolledBack             int      `json:"drillsRolledBack,omitempty"`
 }
 
 // productionChange is one module of one revision after its patch was sent.
@@ -69,6 +80,9 @@ type productionChange struct {
 	sent     bool   // the production patch was sent
 	failed   *time.Time
 	verified *time.Time
+	// drill and rolledBack: an operator's failure drill, and whether its
+	// rollback ended rolled-back.
+	drill, rolledBack bool
 }
 
 func (c *productionChange) ended() bool { return c.failed != nil || c.verified != nil }
@@ -145,6 +159,12 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 			continue
 		}
 		c.sent = true
+		if drillEvent(e) {
+			c.drill = true
+		}
+		if e.Step == OuterStepRollback && e.Diagnostic == DiagnosticRolledBack {
+			c.rolledBack = true
+		}
 		at := e.Time
 		switch {
 		case changeFailure(e):
@@ -163,6 +183,13 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 	for _, k := range order {
 		c := changes[k]
 		if !c.sent {
+			continue
+		}
+		if c.drill {
+			out.Drills++
+			if c.rolledBack {
+				out.DrillsRolledBack++
+			}
 			continue
 		}
 		if c.verified != nil {

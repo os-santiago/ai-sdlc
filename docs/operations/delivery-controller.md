@@ -330,7 +330,8 @@ If the rollout or the smoke checks fail, the controller rolls back **once**:
 Outcomes:
 
 - `failed / rolled-back`, with the cause `rollout-timeout`, `rollout-failed`,
-  `smoke-failed`, `soak-smoke-failed`, `soak-restart` or `soak-unready`;
+  `smoke-failed`, `soak-smoke-failed`, `soak-restart`, `soak-unready`, or
+  `drill-smoke-failed` (an operator's [failure drill](#failure-drill));
 - `quarantined / rollback-uncertain` (the rollback was refused, lost, or its
   rollout did not finish);
 - `quarantined / recovery-failed` (production still fails its smoke checks
@@ -348,7 +349,7 @@ confirmed:
   patch outcome is unknown;
 - `rollback-uncertain`: the rollback was refused, lost or left uncertain;
 - `recovery-failed`: the rollback was applied but production still fails its
-  smoke checks (after a smoke or soak failure).
+  smoke checks (after a smoke, soak or drill failure).
 
 Delivering the next merge of that module on top of such a Deployment would
 compound the problem, so the quarantine **holds the module**:
@@ -561,6 +562,155 @@ production* runs from the merge to the passed production verification, so
 it includes the approval wait (the factory view shows the held runs; see
 [flow-console.md](flow-console.md#factory-view)). An expired hold is no
 production change.
+
+## Failure drill
+
+Part of [epic #1048](https://github.com/os-santiago/ai-sdlc/issues/1048) B5
+([#1094](https://github.com/os-santiago/ai-sdlc/issues/1094), and the
+failure drill of [#938](https://github.com/os-santiago/ai-sdlc/issues/938)).
+The automatic rollback only runs when production fails, so on a healthy
+installation nobody has seen it work. A failure drill proves it on the real
+cluster, with a real release, without breaking the product on purpose: an
+operator arms a one-shot drill for a module, and the module's next delivery
+whose real smoke checks pass is treated as failed and rolled back for real.
+
+**What happens.**
+
+1. An operator arms a drill (`arm-drill`, below): one immutable
+   `delivery_drills` row naming the module, the kind (`smoke`, the only
+   one), who armed it and why, the database time and an expiry (default 24
+   hours, 1 minute to 7 days). A module has at most one armed drill.
+2. The next run of that module builds, releases, patches and rolls out as
+   usual, and runs its **real** smoke checks. The `smoke` effect records
+   their real outcome.
+3. Only if they passed, and before any soak, the controller consumes the
+   drill (`store.InjectDeliveryDrill`). Under the run's live claim, in one
+   transaction, it records one immutable `delivery_drill_uses` row (the drill
+   and the run, each used at most once) and the effect `drill`, failed with
+   `drill-smoke-failed`. The controller logs
+   `delivery-drill-injected module=<m> drill=<id> run=<run>`.
+4. The run takes the **real** bounded rollback: the conditional patch back
+   to the previous image by digest (`rollback`), then the rollout to the
+   previous digest and the real smoke checks against the restored revision
+   (`recovery`).
+5. The run ends `failed / rolled-back` with the cause `drill-smoke-failed`.
+   That is the evidence that the previous image is serving and answering
+   again. If the rollback itself fails, the run ends
+   `quarantined / rollback-uncertain` or `recovery-failed` with the same
+   cause, and the module is [held](#quarantine-hold) like after any failed
+   rollback. That is a real finding, and the drill exists to surface it.
+
+The released change is not delivered: its image is rolled back. The next
+merge of the module delivers it (it carries the change), so drill a module
+when the change being released can wait for the next merge, or arm the
+drill right before a deliberate no-op or low-risk merge.
+
+**A drill never masks a real failure.** It only acts after the real smoke
+checks passed. A real rollout or smoke failure rolls back first, is recorded
+with its own cause (`rollout-*`, `smoke-failed`), and leaves the drill armed
+for a later run. The journal enforces this, not only the controller:
+
+- a drill is used only by a live claimed run at `production-verify` whose
+  `smoke` effect succeeded and that has no `soak`, `rollback` or `drill`
+  effect;
+- a `drill` effect exists only for a run that used a drill, is only ever
+  open or failed with `drill-smoke-failed`, and no other effect carries that
+  diagnostic;
+- a run's cause is `drill-smoke-failed` exactly when it failed a drill (a
+  drilled run answers no other cause), and a drilled run never succeeds.
+
+**Bounded and one-shot.**
+
+- **Consumed once.** The drill's use is keyed by the drill and by the run
+  (primary key and unique key), so a drill drills one run and a run uses
+  one drill. Once used, the module may be armed again.
+- **Expires.** An unused drill past its expiry is never used. It reads
+  `expired` and no longer blocks arming a new one. It cannot be cancelled
+  early: arm short expiries (`--expires-in 1h`) when the timing matters.
+- **Restarts.** A drill is journal state: a restarted controller uses it
+  just the same. A controller that stops before the drill's transaction
+  leaves it armed: the run is recovered as usual, `uncertain` after its
+  patch, so clear that quarantine as usual. A controller that stops after
+  the transaction and before the rollback leaves a consumed drill on a run
+  that recovery quarantines (`uncertain`, its patch was sent). The release
+  is still in production with passing real smoke checks: clear the
+  quarantine after checking, then arm a new drill.
+- **Off unless armed.** Nothing changes for any delivery until an operator
+  arms a drill. There is no chart value or installer flag.
+
+### Running a failure drill
+
+From the delivery controller's own pod, as for a [quarantine
+clear](#clear-a-quarantine) (its image has no shell; the command runs the
+controller binary with its own database identity, and prints no
+credential):
+
+```bash
+controller=$(kubectl -n ai-sdlc-runtime get deploy -l app.kubernetes.io/component=delivery-controller -o name)
+
+# 1. Arm a one-shot smoke drill for the module's next delivery.
+kubectl -n ai-sdlc-runtime exec "$controller" -- /component arm-drill \
+  --module rest-villains --actor <operator> \
+  --note "Q4 rollback drill, ticket OPS-123" --expires-in 4h
+
+# 2. Merge a change of the module (or wait for the next one), then follow the
+#    lane on the flow console: smoke passes, drill fails, rollback completes.
+
+# 3. Read the evidence.
+kubectl -n ai-sdlc-runtime exec "$controller" -- /component list-drills
+```
+
+Before arming:
+
+- the module is delivered normally (no quarantine holds it:
+  `list-quarantines` is empty for it) and its smoke paths answer;
+- its Deployment runs an image of the pinned registry by digest (the
+  delivery starts only then), which the rollback restores;
+- nobody depends on the change being released that hour: it is rolled back
+  and arrives with the module's next merge.
+
+`arm-drill` prints `ai-sdlc.delivery-drill/v1` JSON with the drill id,
+module, kind, `state` (`armed`), actor, note, `armedAt`, `expiresAt` and
+`recorded`. Arming a module that already has an armed drill records nothing
+(`recorded: false`) and answers the armed drill. Only a module of the
+installed manifest's delivery section is accepted.
+
+`list-drills` prints `ai-sdlc.delivery-drills/v1` JSON, newest first (at
+most 100): each drill with its `state` (`armed`, `consumed` or `expired`),
+who armed it and why, and, once consumed, `usedAt` and the consuming run
+with its `runState`, `reason` and `cause`. A passed drill reads
+`consumed`, `runState: failed`, `reason: rolled-back`,
+`cause: drill-smoke-failed`.
+
+The drill's evidence:
+
+- the journal: the `delivery_drills` and `delivery_drill_uses` rows (who,
+  why, when, which run),
+  and the run's effects: `smoke` succeeded, `drill` failed
+  `drill-smoke-failed`, `rollback` succeeded (its intent names the restored
+  previous image), `recovery` succeeded;
+- the controller log line `delivery-drill-injected ...` and the run's
+  terminal line;
+- the flow console lane (`drill` step, rollback, deploy verdict), its andon
+  incident labelled as a drill, and the factory's DORA block (`drills`,
+  `drillsRolledBack`; see [flow-console.md](flow-console.md#factory-view));
+- the Deployment itself: `kubectl -n <production namespace> get deploy <module> -o jsonpath='{.spec.template.spec.containers[*].image}'`
+  shows the previous image by digest again.
+
+**Who may arm a drill (threat model).** As for approvals, whoever can
+`kubectl exec` into the controller's pod (or holds its database credential)
+can arm a drill, because the controller's own role holds the insert. A drill
+can only roll a module back to the image it ran before the release, by the
+same path as a real failure: it never changes an image to one the
+controller would not deploy, and it cannot stop a real failure from being
+recorded. The actor and note are stated, not verified; the API server's
+audit log records the exec.
+
+**DORA.** A drilled change is not a change failure: the flow console leaves
+it out of the change failure rate, the deployment count and the time to
+restore, and counts it separately (`dora.drills`, `dora.drillsRolledBack`).
+A drill whose rollback failed is a quarantine incident labelled as a drill
+on the andon, and holds its module like any other quarantine.
 
 ## Dependency refresh
 
@@ -778,7 +928,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 (`tools/dependency_cache_install.py refresh`, see
 [dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
-## Journal (migrations 0052, 0062, 0063, 0064 and 0065)
+## Journal (migrations 0052, 0062, 0063, 0064, 0065 and 0066)
 
 `delivery_runs`:
 
@@ -805,7 +955,10 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   - succeeded requires a succeeded smoke check. The trigger does not know
     the soak window (the manifest is not in the database): the controller
     finishes a soaked run as succeeded only after its `soak` effect
-    succeeded.
+    succeeded;
+  - a second trigger (`delivery_run_drill`, 0066) refuses the cause
+    `drill-smoke-failed` without a failed `drill` effect, any other cause
+    for a run with one, and `succeeded` for a drilled run.
 
   The function names its tables with their schema and fixes its search path
   (`pg_catalog, public, pg_temp`), so a temporary table can never stand in
@@ -825,6 +978,10 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   `approval` effect unless an approval names the patched image and no newer
   run of the module was claimed, held or finished, a succeeded `approval`
   effect without an approval, and any change of an effect's recorded image;
+  0066 adds the kind `drill` (only open or failed `drill-smoke-failed`, and
+  only for a run that used a drill: trigger `delivery_effect_drill`), the
+  diagnostic and rollback cause `drill-smoke-failed`, which no other kind
+  carries;
 - written as an intent under the live claim before the effect is sent;
 - completed once with `succeeded`, `failed` (with a closed diagnostic) or
   `not-sent`;
@@ -848,12 +1005,30 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   any role;
 - the flow console is granted nothing on it.
 
+`delivery_drills` and `delivery_drill_uses` (0066):
+
+- one immutable row per armed drill: `id`, `repository`, `module`, `kind`
+  (`smoke`), `actor`, `note`, `armed_at` (the database time; not granted)
+  and `expires_at` (after `armed_at`, at most 7 days later). The INSERT
+  policy refuses an expiry in the past and a second armed (unused,
+  unexpired) drill of the module;
+- one immutable row per use: `drill_id` (primary key: used once), `run_id`
+  (unique: one drill per run) and `used_at`. The INSERT policy admits only a
+  live claimed run of the drill's repository and module at
+  `production-verify`, before the drill expires, with a succeeded `smoke`
+  effect and no `soak`, `rollback` or `drill` effect;
+- no UPDATE or DELETE grant exists for any role, and the flow console is
+  granted nothing on them: it reads the drill from the `drill` effect and
+  the run's cause.
+
 The role `aisdlc_delivery_controller` exists only while `passwords.json`
 names it. Its grants (`store.deliveryPrivileges`):
 
 - Owns the journal through column grants and the 0052 row policies, and
   inserts quarantine clears (`run_id, actor, note`) under the 0064 policies
-  and approvals (`run_id, image, actor, note`) under the 0065 policies.
+  and approvals (`run_id, image, actor, note`) under the 0065 policies, and
+  arms drills (`id, repository, module, kind, actor, note, expires_at`) and
+  records their use (`drill_id, run_id`) under the 0066 policies.
 - Reads:
   - `merged_records` and `merge_requests`;
   - `id, candidate_id, repository, payload` of `publication_requests`;
@@ -883,7 +1058,10 @@ configuration fence refuses. 0062 and 0063 each only relax three checks
 the run lifecycle function and the run progress and effect policies, so it
 is not a relaxation, but no existing row changes meaning. A run held for
 approval sent nothing and holds no claim, so, like a queued run, it does not
-block an upgrade.
+block an upgrade. 0066 is admitted by its own reviewed list
+(`DeliveryDrillMigrations`): it adds two tables, a check and two triggers and
+replaces no function or policy; an armed drill is not work (it changes
+nothing until a claimed run, which the fence refuses, uses it).
 
 ## Flow events
 
@@ -924,9 +1102,10 @@ revision, always 1, because nothing is retried.
 | `patch` (deploy) | started, progressed | the patch intent, then the applied patch |
 | `rollout` (deploy) | started, progressed | the rollout check; a failed rollout is progressed with `rollout-timeout` or `rollout-failed` and attribute `rollout` |
 | `smoke` (production-verify) | started, progressed | the smoke checks; a failure is progressed with `smoke-failed` |
+| `drill` (production-verify) | progressed with `drill-smoke-failed` | only with an operator's [failure drill](#failure-drill), after the passing smoke step (progress only then); the production-verify verdict fails with `drill-smoke-failed`, and the rollback that follows carries it as attribute `reason` |
 | `soak` (production-verify) | started, progressed | only with a soak window: the soak start, then its end; a failure is progressed with `soak-smoke-failed`, `soak-restart` or `soak-unready`. With a soak, the passing smoke step is progress only and the production-verify verdict follows the soak |
-| `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed`, `soak-smoke-failed`, `soak-restart`, `soak-unready` |
-| `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout, smoke check or soak; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
+| `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed`, `soak-smoke-failed`, `soak-restart`, `soak-unready`, `drill-smoke-failed` |
+| `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout, smoke check, soak or drill; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
 | `approval` (deploy) | blocked with `awaiting-approval`; then progressed with `approved` or `approval-expired` | only with the [approval gate](#approval-gate): the hold start, then the approval that resumed the run or the deadline that stopped it (the stopped-safely deploy verdict `approval-expired` follows). The progressed `approved` ends the block |
 | `hold` (build) | blocked with `module-quarantined` | a queued run held by a quarantine of its module, at the later of its creation and the quarantine; like a stale wait, the event exists only while the run is held (the claim ends it) |
 | `quarantine` (the quarantined stage) | progressed with `quarantine-cleared` | an operator's clear of the quarantined run, at the clear time |

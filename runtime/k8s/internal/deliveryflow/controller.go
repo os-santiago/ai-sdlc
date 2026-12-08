@@ -1103,6 +1103,20 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	if c.complete(ctx, run, store.EffectSmoke, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}) != nil {
 		return "claim-lost", ErrDeliveryFlow
 	}
+	// An operator's failure drill (docs/operations/delivery-controller.md#failure-drill):
+	// only after the real smoke checks passed (a real failure has already
+	// rolled back above, and leaves the drill armed), the journal consumes
+	// the module's armed drill and records the drill failure, and the run
+	// takes the real rollback, whose recovery runs the real smoke checks
+	// against the restored image.
+	drill, drilled, err := c.Journal.InjectDeliveryDrill(ctx, run)
+	if err != nil {
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if drilled {
+		c.log("delivery-drill-injected module=" + module.Name + " drill=" + drill + " run=" + run.ID)
+		return c.rollback(ctx, inst, module, run, o, released, store.DrillSmokeFailed)
+	}
 	if seconds := inst.Delivery.SoakSeconds; seconds > 0 {
 		// The soak window: its intent is the soak start, its outcome the
 		// soak end. Any failure takes the same bounded rollback.

@@ -82,6 +82,8 @@
     note = d.changeFailureRate === null || d.changeFailureRate === undefined ? t('fx.dora.cfr.none')
       : plural(t, 'fx.dora.cfr.note', d.productionChanges, { n: d.changeFailures || 0, m: d.productionChanges || 0 });
     if (d.pendingChanges) note += t('fx.dora.pending', { n: d.pendingChanges });
+    // Changes failed by an operator's failure drill are left out (dora.drills).
+    if (d.drills) note += plural(t, 'fx.dora.drills', d.drills, { n: d.drills });
     tiles.push({ label: t('fx.dora.cfr'), value: pct(d.changeFailureRate), note, help: t('fx.dora.cfr.help') });
     if (d.restored) note = plural(t, 'fx.dora.mttr.note', d.restored, { p90: dur(secs(d.mttrP90Seconds)), n: d.restored });
     else note = d.openFailures ? t('fx.dora.mttr.unrestored') : t('fx.dora.mttr.none');
@@ -306,6 +308,7 @@
       el('span', 'fx-inc-what', laneName(i.lane, i.issue) + (i.attempt ? ' · ' + t('fx.attempt', { n: i.attempt }) : '') + ' · ' + stationLabel(i.station, t), li).title = i.lane;
       el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic + (i.module ? ' · ' + i.module : ''), li);
       if (i.blocking) el('span', 'fx-inc-note fx-inc-blocking', t('fx.blocking', { m: i.module }), li);
+      if (i.drill) el('span', 'fx-inc-note fx-inc-drill', t('fx.drill'), li);
       if (i.resolved && i.resolvedAt) el('span', 'fx-inc-note', t('fx.resolved.at', { t: stamp(i.resolvedAt) }), li);
     }
   }

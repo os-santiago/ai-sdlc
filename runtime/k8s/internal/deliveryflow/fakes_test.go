@@ -66,6 +66,54 @@ type memoryJournal struct {
 	heldAt   map[string]time.Time
 	approved map[string]bool
 	now      func() time.Time
+	// Failure drills (0066): the armed drills, in arming order, and an
+	// error InjectDeliveryDrill returns.
+	drills   []*memoryDrill
+	drillErr error
+}
+
+// memoryDrill is one armed drill: its module, expiry and consuming run.
+type memoryDrill struct {
+	id, module string
+	expires    time.Time
+	run        string
+}
+
+// arm arms a drill of module that expires after ttl on the journal clock.
+func (m *memoryJournal) arm(id, module string, ttl time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.drills = append(m.drills, &memoryDrill{id: id, module: module, expires: m.now().Add(ttl)})
+}
+
+func (m *memoryJournal) InjectDeliveryDrill(ctx context.Context, run *store.DeliveryRun) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.find(run, "drill")
+	if err != nil {
+		return "", false, err
+	}
+	if m.drillErr != nil {
+		return "", false, m.drillErr
+	}
+	effects := m.effects[run.ID]
+	smoke, ok := effects[store.EffectSmoke]
+	_, soaked := effects[store.EffectSoak]
+	_, rolledBack := effects[store.EffectRollback]
+	_, drilled := effects[store.EffectDrill]
+	if r.Stage != store.StageProductionVerify || !ok || smoke == nil || smoke.Outcome != store.OutcomeSucceeded || soaked || rolledBack || drilled {
+		return "", false, store.ErrDelivery
+	}
+	for _, d := range m.drills {
+		if d.module != r.Module || d.run != "" || !m.now().Before(d.expires) {
+			continue
+		}
+		d.run = run.ID
+		effects[store.EffectDrill] = &store.DeliveryOutcome{Outcome: store.OutcomeFailed, Diagnostic: store.DrillSmokeFailed}
+		m.order = append(m.order, store.EffectDrill+"=failed:"+store.DrillSmokeFailed)
+		return d.id, true, nil
+	}
+	return "", false, nil
 }
 
 func newJournal() *memoryJournal {

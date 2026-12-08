@@ -10,7 +10,8 @@
 // quarantined run is held until an operator clears it with the
 // clear-quarantine subcommand (quarantine.go). With the optional approval
 // gate, a released run waits before its patch until an operator approves it
-// with the approve-delivery subcommand (approval.go).
+// with the approve-delivery subcommand (approval.go). An operator proves the
+// rollback path with a one-shot failure drill (arm-drill, drill.go).
 package main
 
 import (
@@ -253,7 +254,7 @@ func run() error {
 		Consumes: []string{"merged-records"}, Produces: []string{"ai-sdlc.delivery-release/v1"}}, ready)
 }
 
-// runOperator runs an operator subcommand (quarantine.go, approval.go) with
+// runOperator runs an operator subcommand (quarantine.go, approval.go, drill.go) with
 // the pod's own database credential and installed scope.
 func runOperator(args []string) error {
 	if os.Getenv("DATABASE_URL") == "" {
@@ -277,11 +278,25 @@ func runOperator(args []string) error {
 		}
 		return operateApproval(ctx, args, db, repository, timeout, os.Stdout)
 	}
+	if drillCommand(args) {
+		scope := func() (string, []string, error) {
+			inst, err := load()
+			if err != nil {
+				return "", nil, err
+			}
+			var modules []string
+			for _, module := range inst.Delivery.Modules {
+				modules = append(modules, module.Name)
+			}
+			return inst.Repository, modules, nil
+		}
+		return operateDrill(ctx, args, db, scope, os.Stdout)
+	}
 	return operate(ctx, args, db, repository, os.Stdout)
 }
 
 func main() {
-	if operatorCommand(os.Args[1:]) || approvalCommand(os.Args[1:]) {
+	if operatorCommand(os.Args[1:]) || approvalCommand(os.Args[1:]) || drillCommand(os.Args[1:]) {
 		if err := runOperator(os.Args[1:]); err != nil {
 			log.Fatal(err)
 		}

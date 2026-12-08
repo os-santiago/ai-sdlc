@@ -79,6 +79,11 @@ type journalOuterEvent struct {
 //     the hold start, then progressed approved when an operator's approval
 //     resumed it, or progressed approval-expired when its deadline passed
 //     (the run's stopped-safely deploy verdict approval-expired follows);
+//   - an operator's failure drill (0066) is step drill of stage
+//     production-verify, progressed with diagnostic drill-smoke-failed after
+//     the passing smoke step (progress only then), followed by the failed
+//     production-verify verdict drill-smoke-failed and the rollback, whose
+//     events carry attribute reason drill-smoke-failed;
 //   - an operator's clear of a quarantined run is step quarantine of the
 //     stage that quarantined, kind progressed with diagnostic
 //     quarantine-cleared, at the clear time: work may move again, so the
@@ -201,6 +206,15 @@ const (
 	DiagnosticQuarantineCleared = "quarantine-cleared"
 )
 
+// An operator's failure drill (0066): step drill of production-verify,
+// progressed with DiagnosticDrillSmokeFailed after the real smoke checks
+// passed; the production-verify verdict fails with it, and the rollback that
+// follows carries it as attribute reason.
+const (
+	OuterStepDrill             = "drill"
+	DiagnosticDrillSmokeFailed = store.DrillSmokeFailed
+)
+
 // The approval hold before the production patch (0065).
 const (
 	OuterStepApproval          = "approval"
@@ -319,20 +333,29 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 	}
 	// With a soak window (a soak effect), the first passing smoke round is
 	// progress only: the soak's end decides production-verify.
+	// An operator's failure drill (0066) follows a passing smoke check: that
+	// smoke round is progress only, and the drill decides production-verify.
 	soak, soaked := effects[store.EffectSoak]
+	drill, drilled := effects[store.EffectDrill]
 	if e, ok := effects[store.EffectSmoke]; ok {
 		add(stageProductionVerify, "smoke", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
 		if at, duration, done := completed(e); done {
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
 				add(stageProductionVerify, "smoke", flowevent.KindProgressed, "", at, duration, "image", image)
-				if !soaked {
+				if !soaked && !drilled {
 					verdict(stageProductionVerify, flowevent.KindCompleted, "", at, duration, "image", image)
 				}
 			case store.OutcomeFailed:
 				add(stageProductionVerify, "smoke", flowevent.KindProgressed, e.Diagnostic, at, duration, "image", image)
 				verdict(stageProductionVerify, flowevent.KindFailed, e.Diagnostic, at, duration, "image", image)
 			}
+		}
+	}
+	if drilled {
+		if at, _, done := completed(drill); done && drill.Outcome == store.OutcomeFailed {
+			add(stageProductionVerify, OuterStepDrill, flowevent.KindProgressed, drill.Diagnostic, at, 0, "image", image)
+			verdict(stageProductionVerify, flowevent.KindFailed, drill.Diagnostic, at, 0, "image", image)
 		}
 	}
 	if soaked {

@@ -1,12 +1,13 @@
 package store
 
 // deliveryPrivileges are the delivery controller's only table privileges
-// (migrations 0052, 0064 and 0065, docs/operations/delivery-controller.md). It owns
+// (migrations 0052, 0064, 0065 and 0066, docs/operations/delivery-controller.md). It owns
 // the delivery journal through column grants and the 0052 row policies
 // (insert a run for a verified merged record, claim and progress open runs,
 // record and complete effects under a live claim) and the 0064 policies
 // (record an operator's clear of a quarantined run) and 0065 (record an
-// operator's approval of a run held before its production patch), and reads the verified
+// operator's approval of a run held before its production patch) and 0066
+// (arm an operator's failure drill and record its one use), and reads the verified
 // merge history and the merged candidate's delta, nothing else: no outbox,
 // inbox, nonce, identity or other stage's journal.
 var deliveryPrivileges = []string{
@@ -22,6 +23,10 @@ var deliveryPrivileges = []string{
 	// Approvals (0065): insert-only, the database chooses the time.
 	`GRANT SELECT ON delivery_approvals TO aisdlc_delivery_controller`,
 	`GRANT INSERT(run_id,image,actor,note) ON delivery_approvals TO aisdlc_delivery_controller`,
+	// Failure drills (0066): insert-only, the database chooses the times.
+	`GRANT SELECT ON delivery_drills,delivery_drill_uses TO aisdlc_delivery_controller`,
+	`GRANT INSERT(id,repository,module,kind,actor,note,expires_at) ON delivery_drills TO aisdlc_delivery_controller`,
+	`GRANT INSERT(drill_id,run_id) ON delivery_drill_uses TO aisdlc_delivery_controller`,
 	`GRANT SELECT ON merged_records TO aisdlc_delivery_controller`,
 	// Exactly the columns readMergedRecord, UndeliveredMerges and the
 	// lineage read use.

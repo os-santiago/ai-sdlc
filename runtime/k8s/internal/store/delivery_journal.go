@@ -116,8 +116,9 @@ var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-m
 	"uncertain", "build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch", "patch-precondition",
 	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed", "dependency-refresh-failed", "dependency-refresh-timeout", ApprovalExpired}
 
-// DeliveryCauses are the failures a rollback answered.
-var DeliveryCauses = []string{"rollout-timeout", "rollout-failed", "smoke-failed", "soak-smoke-failed", "soak-restart", "soak-unready"}
+// DeliveryCauses are the failures a rollback answered (DrillSmokeFailed: an
+// operator's failure drill, 0066).
+var DeliveryCauses = []string{"rollout-timeout", "rollout-failed", "smoke-failed", "soak-smoke-failed", "soak-restart", "soak-unready", DrillSmokeFailed}
 
 // DeliveryEffectDiagnostics is the closed diagnostic vocabulary of a failed effect.
 var DeliveryEffectDiagnostics = []string{"build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch",

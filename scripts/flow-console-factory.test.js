@@ -132,6 +132,18 @@ test('the DORA tiles say when there is not enough data, in both languages', () =
   }
 });
 
+test('changes failed by a failure drill are said to be left out of the change failure rate, in both languages', () => {
+  for (const lang of ['en', 'es']) {
+    const t = translator(lang);
+    const base = { deploymentFrequency: 1, deployments: 1, windowDays: 1, productionChanges: 1, changeFailures: 0, changeFailureRate: 0, restored: 0, openFailures: 0, leadChanges: 0 };
+    assert.strictEqual(factory.doraTiles(base, t)[1].note, t('fx.dora.cfr.note.one', { n: 0, m: 1 }));
+    assert.strictEqual(factory.doraTiles({ ...base, drills: 1, drillsRolledBack: 1 }, t)[1].note, t('fx.dora.cfr.note.one', { n: 0, m: 1 }) + t('fx.dora.drills.one'));
+    const two = factory.doraTiles({ ...base, drills: 2 }, t)[1].note;
+    assert.ok(two.endsWith(t('fx.dora.drills', { n: 2 })) && two.includes('2') && !two.includes('fx.dora'), two);
+    assert.ok(t('fx.drill') !== 'fx.drill' && t('fx.dora.cfr.help').length > 20);
+  }
+});
+
 test('a count of one reads in the singular in both languages', () => {
   const one = { windowDays: 1, deployments: 1, deploymentFrequency: 1, productionChanges: 1, changeFailures: 1, changeFailureRate: 1, restored: 1, openFailures: 1,
     mttrP50Seconds: 60, mttrP90Seconds: 60, leadChanges: 1, leadTimeForChangesP50Seconds: 30, leadTimeForChangesP90Seconds: 30 };

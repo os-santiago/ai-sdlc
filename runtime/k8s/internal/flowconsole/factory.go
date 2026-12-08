@@ -323,6 +323,10 @@ type FactoryIncident struct {
 	// delivery controller claims no run of the module until an operator
 	// clears it (docs/operations/delivery-controller.md#quarantine-hold).
 	Blocking bool `json:"blocking,omitempty"`
+	// Drill marks an incident of an operator's failure drill: the injected
+	// drill failure itself, or a rollback answering it that did not end
+	// rolled back (docs/operations/delivery-controller.md#failure-drill).
+	Drill bool `json:"drill,omitempty"`
 }
 
 // stationOf maps an event to its station. A child attempt's start
@@ -424,6 +428,13 @@ func cause(e flowevent.Event) string {
 	return CauseUnknown
 }
 
+// drillEvent reports an outer-loop event of an operator's failure drill: the
+// drill step, the production-verify verdict it failed, or a rollback event
+// answering it (attribute reason drill-smoke-failed).
+func drillEvent(e flowevent.Event) bool {
+	return outerStage(e.Stage) && (e.Step == OuterStepDrill || e.Diagnostic == DiagnosticDrillSmokeFailed || e.Attributes["reason"] == DiagnosticDrillSmokeFailed)
+}
+
 // andon reports the abnormal situations listed as incidents: quarantines,
 // blocks (a lapsed lease, a passed deadline, a person needed), uncertain
 // stops, failed or abandoned tool runs, uncertain forge replies and
@@ -432,6 +443,11 @@ func cause(e flowevent.Event) string {
 // incident when it is not an expected outcome (andonCaptureStops).
 func andon(e flowevent.Event) bool {
 	d := e.Diagnostic
+	// An operator's failure drill is an andon signal by design: the
+	// injected failure is visible (and labelled) until its rollback starts.
+	if outerStage(e.Stage) && e.Step == OuterStepDrill {
+		return true
+	}
 	switch e.Kind {
 	case flowevent.KindQuarantined, flowevent.KindBlocked:
 		return true
@@ -2029,6 +2045,7 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
 				item.Module = e.Attributes[AttributeModule]
+				item.Drill = drillEvent(e)
 				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {
 					item.Blocking = true
 					if b := blocked[moduleKey(e)]; b == nil || e.Time.After(b.Since) {
