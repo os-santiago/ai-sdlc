@@ -3,6 +3,7 @@ package verificationflow
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
@@ -50,6 +51,17 @@ type Runtime struct {
 	// repositorytests.DecideWith); off by default, so decisions stay as
 	// before.
 	DependencyMaintenance bool
+}
+
+// DependencyMaintenanceInstalled reports whether this process's installation
+// currently enables the dependency maintenance rule. The chart renders the
+// setting into the configuration every component reads, so the verifier
+// (which decides, reviews and hands off) and the release manager (which
+// publishes and merges) agree; ValidBehaviorProof refuses a maintenance pass
+// without it.
+func DependencyMaintenanceInstalled() bool {
+	on, err := ParseDependencyMaintenance(os.Getenv)
+	return err == nil && on
 }
 
 // ParseDependencyMaintenance reads AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE:

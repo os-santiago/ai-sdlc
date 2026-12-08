@@ -743,18 +743,19 @@ not its cause. To use it:
 - The manifest must not list the POM in `harnessGlobs`.
 
 Such a candidate still needs a test that fails on the base code. A routine
-upgrade whose acceptance is "behaviour unchanged" has none, so it ends
-`no-failing-test` (or `no-test-change`) even when everything passes. An
-installation can opt in to the
+upgrade has none, so it ends `no-test-change` (or `no-failing-test`) even
+when everything passes. An installation can opt in to the
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
-with `--verification-dependency-maintenance` (requires the verification
-profile and `--independent-review`; off by default, and omitting it on a later
-install disables it). With it, a candidate whose every non-test change is an
-accepted version update passes with the reason `dependency-maintenance` when
-its sealed overlay was mounted and the whole suite (any changed test included)
-passes on the base code and on the candidate. The reviewer and the pull
-request body are told it passed in that mode. The policy is the operator's:
-the manifest cannot enable it.
+with `--verification-dependency-maintenance`. It requires the verification
+profile and `--independent-review`, is off by default, and omitting it on a
+later install disables it. With it, a candidate that changes no test file and
+whose every other change upgrades a dependency to a strictly newer release
+passes with the reason `dependency-maintenance`, when its sealed overlay was
+mounted and the existing, unchanged suite passes on the base code and on the
+candidate. Downgrades and removed versions do not qualify. The reviewer and
+the pull request body are told it passed in that mode. The policy is the
+operator's: the manifest cannot enable it, and turning it off invalidates
+maintenance passes not yet published or merged.
 
 The verifier still mounts the base revision's cache, keyed by the base tree.
 A new release that is not in it has to come from a **candidate overlay**:

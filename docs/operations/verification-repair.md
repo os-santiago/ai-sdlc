@@ -178,14 +178,15 @@ correct candidate pay for one repair round, which the same rules bound.
 
 **Dependency maintenance.** With the installation's
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
-enabled (`--verification-dependency-maintenance`), a candidate whose every
-non-test change is an accepted dependency version update, with a mounted
-overlay and the whole suite passing on the base code and on the candidate,
-passes as `dependency-maintenance` instead of ending in a missing-tests
-refusal. So it needs no repair round. A candidate that misses any of the
-rule's conditions is refused, and repaired, exactly as above. The repair
-feedback still asks for a failing test, which a routine upgrade cannot write:
-for such work, enable the rule rather than rely on the repair.
+enabled (`--verification-dependency-maintenance`), a candidate that changes no
+test file passes as `dependency-maintenance` instead of ending in a
+missing-tests refusal, and needs no repair round. It must also upgrade
+dependencies to strictly newer releases only, with a mounted overlay, and the
+existing suite must pass on the base code and on the candidate. A candidate
+that misses any of the rule's conditions is refused, and repaired, exactly as
+above. The repair feedback asks for a failing test. Adding a test makes the
+candidate a normal one, never a maintenance one, so for routine upgrades
+enable the rule rather than rely on the repair.
 
 ## Publication scope refusals
 

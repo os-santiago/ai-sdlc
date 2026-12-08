@@ -16,6 +16,7 @@ import (
 	"errors"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -376,19 +377,21 @@ func Decide(v project.Verification, e Evidence) Decision {
 // DependencyMaintenance and Summary.DependencyMaintenance set, when all of
 // these hold (otherwise the refusal stands, unchanged):
 //
-//   - every non-test change is an accepted dependency version update
+//   - the candidate changes no test file at all (added, modified or
+//     deleted, test resources included): the existing suite, unchanged, is
+//     the only evidence, so the candidate cannot rewrite it;
+//   - every other change is an accepted dependency version update
 //     (Change.VersionOnly, the same rule that keeps it from being a harness
 //     change), and no non-test file is added or deleted;
 //   - at least one dependency version changes (DependencyVersionChanges is
-//     not empty) and the candidate ran with a sealed overlay
-//     (Evidence.Overlay);
+//     not empty), every change is an upgrade to a strictly newer release
+//     (Upgrade: no downgrade, no removal of a pinned version), and the
+//     candidate ran with a sealed overlay (Evidence.Overlay);
 //   - the manifest declares a JUnit report, and the baseline, the cross run
 //     and every candidate run exit zero, the candidate's report lists at
-//     least one passing test and no regression: the whole configured suite,
-//     including any test the candidate adds or changes, passes on the
-//     candidate offline and on the base code;
-//   - the changed test files fit the summary (MaxSummaryPaths), and the
-//     version changes fit project.MaxDependencyVersionChanges (a larger
+//     least one passing test and no regression: the unchanged suite passes
+//     on the candidate offline and on the base code;
+//   - the version changes fit project.MaxDependencyVersionChanges (a larger
 //     update already is a harness change).
 //
 // Every earlier refusal (incomplete evidence, harness change, deleted test,
@@ -469,8 +472,8 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	}
 	// maintenance is the part of the dependency maintenance rule the delta
 	// decides; the runs decide the rest (see maintenancePass).
-	maintenance := policy.DependencyMaintenance && report && !other && !harness && e.Overlay &&
-		len(s.DependencyVersionChanges) > 0 && len(tests) <= MaxSummaryPaths
+	maintenance := policy.DependencyMaintenance && report && !other && !harness && !deleted && e.Overlay &&
+		len(tests) == 0 && len(s.DependencyVersionChanges) > 0 && allUpgrades(s.DependencyVersionChanges)
 	maintenancePass := func() (Decision, bool) {
 		if !maintenance || e.Baseline.ExitCode != 0 || e.Cross.ExitCode != 0 || s.Regressions != 0 || !anyPass(e.Candidate[0].Tests) {
 			return Decision{}, false
@@ -648,6 +651,48 @@ func completeAnalysis(v project.Verification, e Evidence) bool {
 		}
 	}
 	return true
+}
+
+// allUpgrades reports whether every change is an Upgrade.
+func allUpgrades(changes []project.DependencyVersionChange) bool {
+	for _, c := range changes {
+		if !Upgrade(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// releaseNumbers is the leading numeric release of a version ("2.25.0" of
+// "2.25.0.Final") and its remainder (".Final").
+var releaseNumbers = regexp.MustCompile(`^([0-9]{1,9}(?:\.[0-9]{1,9}){0,7})(.*)$`)
+
+// Upgrade reports whether a dependency version change moves to a strictly
+// newer release: both versions start with a dotted numeric release, their
+// remainders (qualifiers such as ".Final" or "-jre") are identical, and the
+// new release is greater, comparing numbers one by one with missing ones
+// read as zero. A removed version (To == ""), a downgrade, an equal
+// release, a changed qualifier or a version this cannot order is not an
+// upgrade.
+func Upgrade(c project.DependencyVersionChange) bool {
+	from, to := releaseNumbers.FindStringSubmatch(c.From), releaseNumbers.FindStringSubmatch(c.To)
+	if from == nil || to == nil || from[2] != to[2] {
+		return false
+	}
+	a, b := strings.Split(from[1], "."), strings.Split(to[1], ".")
+	for i := 0; i < len(a) || i < len(b); i++ {
+		x, y := 0, 0
+		if i < len(a) {
+			x, _ = strconv.Atoi(a[i])
+		}
+		if i < len(b) {
+			y, _ = strconv.Atoi(b[i])
+		}
+		if x != y {
+			return y > x
+		}
+	}
+	return false
 }
 
 // anyPass reports whether a report lists a passing test.

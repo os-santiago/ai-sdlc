@@ -33,8 +33,14 @@ data:
   {{- end }}
   AI_SDLC_VERIFICATION_REPAIR: "true"
   {{- end }}
-  {{- if and (.Values.verificationDependencyMaintenance).enabled (not (and .Values.review.enabled (eq .Values.runtime.mode "verification"))) }}
+  {{- if (.Values.verificationDependencyMaintenance).enabled }}
+  {{- if not (and .Values.review.enabled (eq .Values.runtime.mode "verification")) }}
   {{- fail "dependency maintenance verification requires verification mode and independent review" }}
+  {{- end }}
+  {{- /* Read by the verifier (decision, review, handoff) and the release
+         manager (publication, merge): a maintenance pass is valid only
+         while this is set. */}}
+  AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE: "true"
   {{- end }}
   AI_SDLC_RUNTIME_MODE: {{ .Values.runtime.mode | quote }}
   {{- if .Values.openshift.enabled }}

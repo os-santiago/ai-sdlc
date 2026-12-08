@@ -187,12 +187,6 @@ spec:
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE, value: {{ .Values.dependencyOverlay.accessMode | quote }}}
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS, value: {{ .Values.dependencyOverlay.waitSeconds | quote }}}
             {{- end }}
-            {{- if (.Values.verificationDependencyMaintenance).enabled }}
-            {{- /* The dependency maintenance verification rule: operator
-                   policy, read only by the verifier (configmap.yaml
-                   refuses it without independent review). */}}
-            - {name: AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE, value: "true"}
-            {{- end }}
             {{- if .Values.dependencyCacheAuto.enabled }}
             {{- /* Automated refresh and seal of the base dependency cache
                    (templates/dependency-cache.yaml); the claim settings

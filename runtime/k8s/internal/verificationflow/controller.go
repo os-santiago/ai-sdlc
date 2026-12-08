@@ -89,9 +89,12 @@ func ValidBehaviorProof(b BehaviorProof, c verification.Command) bool {
 		keys = []string{"config", "baseline", "tests", "candidate"}
 		var d repositorytests.Decision
 		// A dependency maintenance pass (repositorytests.DecideWith) names
-		// its rule both in the reason and in the summary.
+		// its rule both in the reason and in the summary, and is valid only
+		// while the installation still enables the rule: turning the policy
+		// off stops review, publication and merge of such passes.
 		if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || !repositorytests.PassedReason(d.Reason) ||
-			(d.Reason == repositorytests.DependencyMaintenance) != d.Summary.DependencyMaintenance {
+			(d.Reason == repositorytests.DependencyMaintenance) != d.Summary.DependencyMaintenance ||
+			(d.Reason == repositorytests.DependencyMaintenance && !DependencyMaintenanceInstalled()) {
 			return false
 		}
 	default:

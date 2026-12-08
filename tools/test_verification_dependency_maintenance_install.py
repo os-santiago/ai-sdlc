@@ -2,7 +2,7 @@
 (docs/architecture/generic-inner-loop.md#dependency-maintenance): off by
 default, installation policy only, requires the verification profile and
 independent review, and renders AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE
-for the verifier container only when enabled."""
+in the shared configuration (verifier and release manager) only when enabled."""
 import json
 import os
 import shutil
@@ -48,7 +48,7 @@ class DependencyMaintenanceInstallTests(unittest.TestCase):
             self.skipTest('helm required')
         return test_publication_install.PublicationInstallTests().render(False, **changes)
 
-    def test_chart_renders_the_policy_for_the_verifier_only(self):
+    def test_chart_renders_the_policy_in_the_shared_configuration_only(self):
         import yaml
         for changes in ({'review': {'enabled': False, 'configJSON': '{}'}}, {'runtime': {'mode': 'candidate'}, 'review': {'enabled': False, 'configJSON': '{}'}}):
             failed = self.render(verificationDependencyMaintenance={'enabled': True}, **changes)
@@ -67,7 +67,11 @@ class DependencyMaintenanceInstallTests(unittest.TestCase):
                 for container in spec.get('containers', []) + spec.get('initContainers', []):
                     if any(e['name'] == ENV for e in container.get('env', [])):
                         holders.append(doc['metadata']['name'] + '/' + container['name'])
-            self.assertEqual(holders, ['ai-sdlc-verifier/verifier'] if enabled else [], (enabled, holders))
+            # Only the shared configuration every component reads (the
+            # verifier decides, the release manager publishes and merges).
+            self.assertEqual(holders, ['ConfigMap'] if enabled else [], (enabled, holders))
+            config = next(d['data'] for d in docs if d['kind'] == 'ConfigMap' and 'AI_SDLC_RELAY_ROUTES' in d.get('data', {}))
+            self.assertEqual(config.get(ENV), 'true' if enabled else None)
 
 
 if __name__ == '__main__':

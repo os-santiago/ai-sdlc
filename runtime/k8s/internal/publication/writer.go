@@ -244,7 +244,7 @@ func proofMarker(proofDigest string) string {
 
 // maintenanceNote is the pull request body line of a dependency
 // maintenance pass (Command.VerificationMode).
-const maintenanceNote = "Verification mode: dependency maintenance (installation policy). No test fails on the base code: every non-test change is a dependency version update, and the whole test suite passes on the base code and on the candidate. Review the version changes.\n"
+const maintenanceNote = "Verification mode: dependency maintenance (installation policy). No test fails on the base code: the candidate changes no test file, every other change upgrades a dependency to a newer release, and the repository's existing, unchanged tests pass on the base code and on the candidate. That shows only that those tests still pass; review the version changes.\n"
 
 func pullRequestBody(repository string, issue int, title, branch, proofDigest, mode string) pullRequestRequest {
 	note := ""
