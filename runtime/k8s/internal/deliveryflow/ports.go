@@ -9,7 +9,9 @@
 // pods' restart and readiness state for a soak window), and rolls back at
 // most once when the rollout, the smoke checks or the soak fail. A module
 // with a quarantined run is held (no claim) until an operator clears the
-// quarantine. No model is involved and no issue content is read.
+// quarantine. With the installation's optional approval gate, a released run
+// waits before its patch, holding no claim, until an operator approves it
+// or its deadline passes. No model is involved and no issue content is read.
 //
 // Every effect is journaled (store, migration 0052) as an intent under the
 // run's live claim before it is sent, and completed once with its outcome.
@@ -41,6 +43,14 @@ type Journal interface {
 	// DeliveryQuarantines lists the quarantined runs that still block their
 	// module (ClaimDelivery claims no run of such a module).
 	DeliveryQuarantines(ctx context.Context, repository string) ([]store.DeliveryQuarantine, error)
+	// HoldDelivery parks the live run, with its approval effect recorded,
+	// as awaiting-approval (no claim).
+	HoldDelivery(ctx context.Context, run *store.DeliveryRun) error
+	// ResumeDelivery claims a held run that was approved or whose hold is
+	// older than timeout (DeliveryRun.Approval says which).
+	ResumeDelivery(ctx context.Context, lease, timeout time.Duration) (store.DeliveryRun, bool, error)
+	// DeliveryApprovals lists the runs held for approval.
+	DeliveryApprovals(ctx context.Context, repository string) ([]store.DeliveryApprovalHold, error)
 }
 
 // Pipelines creates and reads PipelineRuns in the CI namespace; the

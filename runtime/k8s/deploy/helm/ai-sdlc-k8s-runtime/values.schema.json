@@ -1288,6 +1288,21 @@
           "description": "Run the reviewed maven-dependencies pipelines on the merged revision before packaging a merge that changed dependency key files (with a repository manager only).",
           "type": "boolean"
         },
+        "approval": {
+          "description": "Optional approval gate before the production patch (installer: --delivery-approval): a released run waits until an operator approves it (approve-delivery) or is stopped safely after timeoutHours.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "type": "boolean"
+            },
+            "timeoutHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 168
+            }
+          }
+        },
         "apiServerCIDRs": {
           "description": "Kubernetes API egress of the controller; empty uses candidate.apiServerCIDRs.",
           "type": "array",

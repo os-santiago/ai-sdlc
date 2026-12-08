@@ -735,6 +735,8 @@ def _main(argv, stack):
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
+    parser.add_argument('--delivery-approval', action='store_true', default=None, help='Hold every delivery after its image is built and released, before the production patch, until an operator approves the run (delivery-controller approve-delivery, run in the controller pod; docs/operations/delivery-controller.md#approval-gate); a hold no approval answers is stopped safely after --delivery-approval-timeout-hours; requires --delivery; off by default, and omitting it on a later install disables it')
+    parser.add_argument('--delivery-approval-timeout-hours', type=int, help='Hours a delivery waits for its approval before it is stopped safely without a patch (1 to 168, default 24); requires --delivery-approval')
     parser.add_argument('--delivery-images', type=Path, help='Reviewed delivery-images.json from tools/install_images.py --include-delivery; default: beside the image lock')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
     parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console. With --delivery on kind and unset, derived as http://<control-plane address>:<nodePort>/ from the first project manifest delivery module that declares a nodePort')
@@ -905,12 +907,23 @@ def _main(argv, stack):
         raise ValueError('--delivery requires plan or local without --configure-prepared')
     if args.delivery_images is not None and not args.delivery:
         raise ValueError('--delivery-images requires --delivery')
+    if args.delivery_approval and not args.delivery:
+        raise ValueError('--delivery-approval requires --delivery')
+    if args.delivery_approval_timeout_hours is not None and not args.delivery_approval:
+        raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
+    if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
+        raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
     if args.delivery:
         delivery = project_install.delivery_scope(project_manifest, args.environment)
         if not args.merge:
             raise ValueError('Delivery acts on merged changes: --delivery requires --merge')
         if not args.tekton_ci:
             raise ValueError('Delivery builds with the reviewed Tekton catalog: --delivery requires --tekton-ci')
+        if args.delivery_approval:
+            # An installation setting, never the manifest's: a merged change
+            # cannot turn off its own approval gate.
+            delivery['approval'] = {'required': True, **({'timeoutHours': args.delivery_approval_timeout_hours}
+                                                         if args.delivery_approval_timeout_hours is not None else {})}
     # Derived when the console links production and none was given; refused
     # before any effect when it cannot be.
     production_source = production_reason = None
@@ -1072,7 +1085,8 @@ def _main(argv, stack):
             if delivery:
                 preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {}),
                                               **({'dependencyRefresh': True}
-                                                 if repository_manager_install.refresh_allowed(repository_manager) else {})}
+                                                 if repository_manager_install.refresh_allowed(repository_manager) else {}),
+                                              **({'approval': delivery['approval']} if 'approval' in delivery else {})}
                 # Local reads the API server addresses from the cluster
                 # (candidate.apiServerCIDRs); the preview needs a placeholder
                 # (TEST-NET-1) for the controller's egress rule only.
@@ -1471,6 +1485,9 @@ def _main(argv, stack):
             # packages a merge that changed dependency key files. An external
             # manager qualifies only with pinned egress networks.
             public_values['delivery']['dependencyRefresh'] = True
+        if 'approval' in delivery:
+            # Only with the option: default values, and so renders, are unchanged.
+            public_values['delivery']['approval'] = delivery['approval']
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
         public_values['console'] = {'enabled': True, 'digest': console_digest,

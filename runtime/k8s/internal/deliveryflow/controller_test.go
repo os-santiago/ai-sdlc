@@ -34,6 +34,7 @@ func newHarness(t *testing.T) *harness {
 	h.installed = Installed{Repository: testRepo, Environment: "ai-sdlc-production", Delivery: testDelivery()}
 	h.prober.image = func() string { return h.cluster.running }
 	h.pipelines.status = func(name string) map[string]any { return finishedRun(name, "True", testSHA, newImage, 0) }
+	h.journal.now = func() time.Time { return h.clock }
 	h.c = &Controller{Journal: h.journal, Load: func() (Installed, error) { return h.installed, nil }, Pipelines: h.pipelines, Registry: h.registry,
 		Cluster: h.cluster, Prober: h.prober, Settings: Settings{Registry: testRegistry, RegistryAddress: "10.96.200.50:5000", RuntimeClass: "ai-sdlc-offline", Poll: 5 * time.Second},
 		Now: func() time.Time { return h.clock },

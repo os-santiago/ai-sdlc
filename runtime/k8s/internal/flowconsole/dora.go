@@ -92,12 +92,16 @@ const DiagnosticPatchPrecondition = "patch-precondition"
 // rollback step, any production-verify event, or a failed or quarantined
 // deploy verdict other than a patch refused before sending (a patch the
 // API server rejected was sent). A patch intent alone (patch started), a
-// patch not sent and a deploy verdict stopped safely (deployment-unavailable,
-// expired: runs whose patch was not sent) are not.
+// patch not sent, an approval hold before the patch (step approval: blocked,
+// approved or approval-expired) and a deploy verdict stopped safely
+// (deployment-unavailable, expired, approval-expired: runs whose patch was
+// not sent) are not.
 func patchSent(e flowevent.Event) bool {
 	switch {
 	case e.Stage == StageProductionVerify:
 		return true
+	case e.Step == OuterStepApproval:
+		return false
 	case e.Step == "patch":
 		return e.Kind == flowevent.KindProgressed || (e.Kind == flowevent.KindFailed && e.Diagnostic != DiagnosticPatchPrecondition)
 	case e.Step == OuterStepVerdict:

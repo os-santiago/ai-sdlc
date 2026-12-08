@@ -59,6 +59,12 @@ not Helm-owned and the installer never deletes it, so an install without
 `--delivery` or an uninstall leaves production in place. `plan` reports the
 namespace under `deliveryStation` and touches no cluster.
 
+With `--delivery-approval`, every delivery waits for an operator's approval
+before its production patch ([approval gate](#approval-gate));
+`--delivery-approval-timeout-hours <1-168>` sets its deadline (24 by
+default). Both are off by default and set only the chart values
+`delivery.approval.required` and `delivery.approval.timeoutHours`.
+
 With `--flow-console` as well, the installer sets `console.outerLoop`, so
 the progress bars count the four delivery milestones (11 instead of 7).
 `--production-url <url>` (requires `--flow-console`) sets
@@ -120,7 +126,7 @@ A later install without `--delivery` does three things:
 ## What it does
 
 The controller runs one poll every 5 seconds (`AI_SDLC_DELIVERY_POLL`). Each
-poll does three things:
+poll does these things:
 
 1. **Recover.** A claim whose lease lapsed (the lease is renewed on every
    observation) is never claimed again:
@@ -154,7 +160,11 @@ poll does three things:
      stops the queued runs of older merges of the same module (`superseded`).
      A run already in progress continues. An older merge found after a newer
      one is recorded already superseded.
-3. **Claim and deliver** at most one run, oldest first. A module never has two
+3. **Resume a held run.** With the [approval gate](#approval-gate), a run
+   held for approval that an operator approved, or whose deadline passed, is
+   claimed again first (`store.ResumeDelivery`) and finished: patched, or
+   stopped as `approval-expired`. Then the poll ends.
+4. **Claim and deliver** at most one run, oldest first. A module never has two
    claimed runs: a partial unique index enforces it, even under ties of
    merge time. A module with an uncleared quarantine has none either: its
    runs stay queued until an operator clears it
@@ -180,7 +190,7 @@ poll does three things:
    derives delivery events from the journal rows, not from poll states, so
    during a freeze a run shows its plan with no build started, as any queued
    run does.
-4. **Re-verify the source.** The claimed row is not trusted. Before anything
+5. **Re-verify the source.** The claimed row is not trusted. Before anything
    is built, the controller reads and verifies its merged record again. The
    record must name exactly the row's merge commit, repository, issue, merge
    time and record digest, and the module must be in the plan selected by
@@ -197,7 +207,7 @@ changed paths is retried; only rows that were read and do not verify record
 `no-changed-paths`. Every Kubernetes, Tekton and registry call is bounded
 (30 seconds), so an unanswered request never holds the poll loop.
 
-5. **Refresh dependencies** (only with `delivery.dependencyRefresh`; see
+6. **Refresh dependencies** (only with `delivery.dependencyRefresh`; see
    [dependency refresh](#dependency-refresh)). When the verified changed
    paths touch a dependency key file, the shared Maven cache is filled at the
    merge commit before the image is built.
@@ -208,7 +218,7 @@ A run moves through four stages:
 | --- | --- | --- |
 | `build` | `dependency-refresh` and, for a browser module, `dependency-refresh-browser` (only for a merge that changed dependency key files, [below](#dependency-refresh)); then `pipeline-run`: a PipelineRun named after the run (see the shape below) | `dependency-refresh-failed`, `dependency-refresh-timeout` (the refresh, before any image is built); `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
 | `release` | `release`: checks, then the unsigned release record (below) | `digest-mismatch`, `revision-mismatch`, `registry-unavailable` |
-| `deploy` | `patch`: the conditional JSON Patch (below), then `rollout` | `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
+| `deploy` | with the [approval gate](#approval-gate), first `approval`: the hold until an operator approves; then `patch`: the conditional JSON Patch (below), then `rollout` | `approval-expired` (no approval before the deadline; nothing patched); `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
 | `production-verify` | `smoke`: HTTP smoke checks (below); then, with `delivery.soakSeconds` above 0, `soak`: the [soak window](#soak-window) | `smoke-failed`; `soak-smoke-failed`, `soak-restart`, `soak-unready` |
 
 The `build` PipelineRun has this shape:
@@ -423,6 +433,134 @@ A quarantine also belongs to a module, not to an issue. Like the migrator's
 operator subcommands (`hold-*-upgrade-fence`), the clear is an explicit
 command run by a cluster operator, with the component's existing identity:
 no new role, grant beyond the insert-only clear, Secret or RBAC rule.
+
+## Approval gate
+
+Many organisations require a recorded human change approval before anything
+reaches production. The optional approval gate holds every delivery after
+its image is built and released, and before the production patch, until an
+operator approves that run.
+
+**Off by default.** Without `--delivery-approval` (chart value
+`delivery.approval.required: false`), nothing renders and delivery is
+exactly as described above: no approval effect, no hold. The gate is an
+installation setting, never a manifest field: the manifest is part of the
+repository, and a merged change must not be able to turn off its own gate.
+
+**What happens with the gate on.**
+
+1. The run builds and releases its image as usual (`build`, `release`).
+2. It enters stage `deploy`, records the effect `approval` (its intent names
+   the released image; its database time is the hold start) and parks in the
+   state `awaiting-approval` (`store.HoldDelivery`). The claim's token and
+   lease are released: nothing is patched, the controller's single delivery
+   loop goes on with other modules (each reaches its own hold), and the hold
+   survives controller restarts and upgrades. It is journal state, not
+   process state, and recovery never ends it.
+3. Every poll that claims nothing reports `delivery-awaiting-approval` and
+   logs one line per held run when the set changes:
+   `delivery-awaiting-approval module=<m> run=<run> since=<hold start> approved=<bool>`.
+   A quarantine hold takes precedence in the poll state
+   (`delivery-module-quarantined`).
+4. An operator approves the run (below). The next poll claims it again under
+   a fresh token (`store.ResumeDelivery`), completes the approval effect
+   `succeeded`, runs the claim-time checks again (scope, module, re-verified
+   merged record, pinned registry: a manifest or policy change while it
+   waited stops it safely) and patches **the image it released**: nothing is
+   rebuilt. Rollout, smoke checks, soak and rollback follow as usual.
+5. A hold that no approval answers within the deadline
+   (`--delivery-approval-timeout-hours`, chart
+   `delivery.approval.timeoutHours`, 1 to 168, default 24) is claimed the same
+   way and stopped safely: the approval effect fails `approval-expired` and
+   the run stops `approval-expired`. Nothing was patched. The merge is not
+   delivered; the next merge of the module is, after its own approval.
+
+**A held run never patches after a newer run of its module.** A newer
+merge supersedes a held run like a queued one (`superseded`): the newer run
+carries the change and is approved on its own. A run that was still being
+built when the newer merge was recorded parks afterwards; the claim of the
+newer run (and every resume) supersedes it in the same transaction, an
+approval is refused while a newer run of the module has entered the queue,
+and the journal refuses the held run's patch once a newer run of the module
+was claimed, held or finished. This holds with the gate turned off too.
+An approved run is still held by a quarantine of its module. An approved run
+whose resumed claim lapses (for example a controller restart during its
+rollout) is recovered like any other claim: `expired` before the patch,
+`uncertain` (quarantined) after it. It is not held again; its change is
+delivered by the module's next merge. The authority
+freeze resumes nothing. Turning the gate off later does not release held
+runs: they still need an approval or expire (with the default deadline when
+the chart no longer sets one).
+
+### Approve a delivery
+
+From the delivery controller's own pod, as for a [quarantine
+clear](#clear-a-quarantine):
+
+```bash
+controller=$(kubectl -n ai-sdlc-runtime get deploy -l app.kubernetes.io/component=delivery-controller -o name)
+
+# The runs held for approval, oldest merge first.
+kubectl -n ai-sdlc-runtime exec "$controller" -- /component list-approvals
+
+# Approve one run (the image is the one list-approvals shows).
+kubectl -n ai-sdlc-runtime exec "$controller" -- /component approve-delivery \
+  --run delivery-<64 hex> --actor <approver> --note "CHG-1234 approved by the change board"
+```
+
+`list-approvals` prints `ai-sdlc.delivery-approvals/v1` JSON: each held run
+with its merge, module, issue, revision, released `image` (by digest),
+`since` (the hold start), `expiresAt` (the controller's deadline) and
+`approvedAt` once approved. `approve-delivery` prints
+`ai-sdlc.delivery-approval/v1` JSON with the run, module, `image`,
+`recorded` and `approvedAt`; the next poll resumes the run.
+
+- **Bound to the artifact.** An approval is one immutable row of
+  `delivery_approvals` (migration 0065): the run, the released image digest
+  its hold names (the hold must name the image its release recorded, the
+  INSERT policy refuses any other image, the patch must name the approved
+  image, and no effect's image can change once recorded), the actor
+  (`[A-Za-z0-9][A-Za-z0-9._@-]{0,99}`), the note (1 to 500 bytes, no control
+  characters) and the database time. No role may update or delete it, and
+  the flow console cannot read it.
+- **Idempotent.** Approving the same run again records nothing
+  (`recorded: false`) and answers the first approval.
+- **Only a live hold of this installation.** A run that is not held (never
+  held, already resumed, superseded or stopped) or not of the installed
+  repository is refused, and so is a hold past its deadline or one whose
+  module has a newer run.
+- **Enforced by the journal.** The database refuses a `patch` intent of a
+  held run without an approval row, an `approval` effect completed
+  `succeeded` without one, and any transition of a held run other than a new
+  claim or `superseded`.
+
+**Who approves (threat model).** The approval authority is whoever can
+`kubectl exec` into the controller's pod in `ai-sdlc-runtime` (Kubernetes
+RBAC on `pods/exec`), because the controller's own database role holds the
+`INSERT` on `delivery_approvals`: anyone who can run code as the controller,
+or who holds its database credential, can approve. The gate therefore
+separates the merge from the production change only as far as that access
+is restricted. The API server's audit log records the exec and its identity;
+the journal records the actor and note the approver states, which are not
+verified. Grant `pods/exec` (and read access to the controller's database
+Secret) in that namespace only to the people who may approve production
+changes.
+
+**Why a controller subcommand, not a GitHub label.** The delivery controller
+deliberately holds no forge credential and reads no issue content; no
+component that touches production does. A label would need a forge read in
+the delivery path and a verified actor check: on GitHub, anyone with triage
+rights can add a label, and the label event's actor must then be checked
+for maintainer permission and against the bot, on every poll. The
+subcommand reuses the quarantine clear's audited pattern with the
+component's existing identity: no new role, Secret, RBAC rule or network
+egress, and only the insert-only approval grant.
+
+**Lead time.** The wait counts: the flow console's *lead time to
+production* runs from the merge to the passed production verification, so
+it includes the approval wait (the factory view shows the held runs; see
+[flow-console.md](flow-console.md#factory-view)). An expired hold is no
+production change.
 
 ## Dependency refresh
 
@@ -640,14 +778,17 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 (`tools/dependency_cache_install.py refresh`, see
 [dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
-## Journal (migrations 0052, 0062, 0063 and 0064)
+## Journal (migrations 0052, 0062, 0063, 0064 and 0065)
 
 `delivery_runs`:
 
 - one row per (merge, module), inserted only for a merged record at its merge
   time;
 - states `queued`, `claimed` (exactly once, under a fresh token), then one
-  terminal state: `succeeded`, `failed`, `stopped` or `quarantined`;
+  terminal state: `succeeded`, `failed`, `stopped` or `quarantined`; with the
+  approval gate (0065), a claimed run may park once as `awaiting-approval`
+  (open, at stage `deploy`, no claim) and is claimed again under a fresh
+  token or superseded;
 - every terminal state other than `succeeded` carries a closed reason, and a
   rollback also carries its cause;
 - terminal rows are immutable (row policy);
@@ -657,6 +798,10 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   - queued becomes claimed or stopped;
   - a claim keeps its token and never returns to the queue;
   - a lapsed claim only ends (it is never renewed or re-claimed);
+  - only a live claim at stage `deploy`, with an open `approval` effect
+    naming the image of its succeeded release and no `patch` effect, parks as `awaiting-approval`,
+    releasing its token; a held run keeps its stage and is claimed again or
+    superseded, nothing else (0065);
   - succeeded requires a succeeded smoke check. The trigger does not know
     the soak window (the manifest is not in the database): the controller
     finishes a soaked run as succeeded only after its `soak` effect
@@ -674,7 +819,12 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   `dependency-refresh-browser`, and the diagnostics and run reasons
   `dependency-refresh-failed` and `dependency-refresh-timeout`; 0063 adds
   the kind `soak`, and the diagnostics and rollback causes
-  `soak-smoke-failed`, `soak-restart` and `soak-unready`;
+  `soak-smoke-failed`, `soak-restart` and `soak-unready`; 0065 adds the kind
+  `approval` (its intent names the released image), the diagnostic and run
+  reason `approval-expired`, and refuses a `patch` intent of a run with an
+  `approval` effect unless an approval names the patched image and no newer
+  run of the module was claimed, held or finished, a succeeded `approval`
+  effect without an approval, and any change of an effect's recorded image;
 - written as an intent under the live claim before the effect is sent;
 - completed once with `succeeded`, `failed` (with a closed diagnostic) or
   `not-sent`;
@@ -688,11 +838,22 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   DELETE grant exists for any role;
 - the flow console reads only `run_id` and `cleared_at`.
 
+`delivery_approvals` (0065):
+
+- one immutable row per approved held run: `run_id`, `image` (the released
+  digest the hold names), `actor`, `note` and `approved_at` (the database
+  time; not granted);
+- the INSERT policy admits only a run in state `awaiting-approval` and the
+  image of its open `approval` effect; no UPDATE or DELETE grant exists for
+  any role;
+- the flow console is granted nothing on it.
+
 The role `aisdlc_delivery_controller` exists only while `passwords.json`
 names it. Its grants (`store.deliveryPrivileges`):
 
 - Owns the journal through column grants and the 0052 row policies, and
-  inserts quarantine clears (`run_id, actor, note`) under the 0064 policies.
+  inserts quarantine clears (`run_id, actor, note`) under the 0064 policies
+  and approvals (`run_id, image, actor, note`) under the 0065 policies.
 - Reads:
   - `merged_records` and `merge_requests`;
   - `id, candidate_id, repository, payload` of `publication_requests`;
@@ -717,6 +878,12 @@ Upgrade fence: 0052 is admitted as missing by its own reviewed list
 (`DeliveryJournalMigrations`), and a claimed run is in-flight work that the
 configuration fence refuses. 0062 and 0063 each only relax three checks
 (`RelaxationMigrations`), so a configuration upgrade applies them in place.
+0064 and 0065 are each admitted by their own reviewed list
+(`DeliveryQuarantineMigrations`, `DeliveryApprovalMigrations`): 0065 replaces
+the run lifecycle function and the run progress and effect policies, so it
+is not a relaxation, but no existing row changes meaning. A run held for
+approval sent nothing and holds no claim, so, like a queued run, it does not
+block an upgrade.
 
 ## Flow events
 
@@ -760,6 +927,7 @@ revision, always 1, because nothing is retried.
 | `soak` (production-verify) | started, progressed | only with a soak window: the soak start, then its end; a failure is progressed with `soak-smoke-failed`, `soak-restart` or `soak-unready`. With a soak, the passing smoke step is progress only and the production-verify verdict follows the soak |
 | `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed`, `soak-smoke-failed`, `soak-restart`, `soak-unready` |
 | `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout, smoke check or soak; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
+| `approval` (deploy) | blocked with `awaiting-approval`; then progressed with `approved` or `approval-expired` | only with the [approval gate](#approval-gate): the hold start, then the approval that resumed the run or the deadline that stopped it (the stopped-safely deploy verdict `approval-expired` follows). The progressed `approved` ends the block |
 | `hold` (build) | blocked with `module-quarantined` | a queued run held by a quarantine of its module, at the later of its creation and the quarantine; like a stale wait, the event exists only while the run is held (the claim ends it) |
 | `quarantine` (the quarantined stage) | progressed with `quarantine-cleared` | an operator's clear of the quarantined run, at the clear time |
 
@@ -775,7 +943,9 @@ The rules a consumer can rely on:
   (`clock_timestamp()` of the run, effect and finish rows), or 1 ms after the
   module's previous event. No outer event is earlier than its merge, and no
   event uses the controller's clock.
-- **Blocks.** The only block is a held run (`hold`, `module-quarantined`).
+- **Blocks.** The blocks are a held run (`hold`, `module-quarantined`) and
+  a run awaiting approval (`approval`, `awaiting-approval`, ended by its
+  progressed `approved` or `approval-expired`).
   It is not resumed by a `retried` event: the claim of the run ends it (the
   event is no longer derived, and the run's later `pipeline` `started` ends
   the block for a consumer that kept the event). An
@@ -788,7 +958,8 @@ The rules a consumer can rely on:
     selects the module for the merge's changed paths), `source-unverified`
     (the claimed row does not match its re-verified merged record),
     `deployment-unavailable` (the Deployment could not be read; nothing
-    was patched), `expired`;
+    was patched), `expired`, `approval-expired` (no approval before the
+    deadline; nothing was patched);
   - kind `quarantined`: `uncertain`.
 - **No retries.** Nothing is `started` or `waiting` after a stop: the
   controller never retries a run.
@@ -881,7 +1052,15 @@ push credential stays mounted only in the `oci-image-append` push step.
   Kubernetes, Tekton and registry clients. The end-to-end run on the live
   cluster is a separate validation step.
 - **The release record is unsigned.**
-- One delivery at a time (one replica).
+- One delivery at a time (one replica). A run held for approval does not
+  count: it holds no claim.
+- The approval gate records who approved as the approver states it; the
+  identity behind it is the Kubernetes identity allowed to exec into the
+  controller pod (audit log), not a forge account, and anyone with that
+  access or the controller's database credential can approve.
+- An approved run whose resumed claim lapses is not held again: it stops
+  `expired` (or quarantines `uncertain` after its patch), and its change
+  needs a new merge of the module.
 - A quarantine holds its module until an operator clears it; nothing clears
   it automatically. After an upgrade to 0064, a module whose newest
   quarantine has no later succeeded run is held at once.

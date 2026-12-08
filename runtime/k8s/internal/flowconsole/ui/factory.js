@@ -40,6 +40,13 @@
     const names = (blocked || []).map((b) => b.module);
     return names.length ? t('fx.blocked', { n: names.length, m: names.join(', ') }) : '';
   }
+  // The delivery runs held for a production approval
+  // (incidents.awaitingApproval, absent when none): one line naming their
+  // modules, or '' when none waits.
+  function awaitingSummary(awaiting, t) {
+    const names = (awaiting || []).map((b) => b.module);
+    return names.length ? t('fx.awaiting', { n: names.length, m: names.join(', ') }) : '';
+  }
   // A duration in milliseconds, or a dash when undefined.
   function dur(ms) {
     if (ms === undefined || ms === null || !isFinite(ms)) return '–';
@@ -86,7 +93,7 @@
     return tiles;
   }
 
-  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary };
+  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
   if (typeof document === 'undefined') return;
@@ -289,6 +296,9 @@
     const held = blockedSummary(d.incidents.blocked, t);
     $('fx-blocked').textContent = held;
     $('fx-blocked').hidden = !held;
+    const awaiting = awaitingSummary(d.incidents.awaitingApproval, t);
+    $('fx-awaiting').textContent = awaiting;
+    $('fx-awaiting').hidden = !awaiting;
     for (const i of d.incidents.items) {
       const li = el('li', i.resolved ? 'resolved' : 'open', null, list);
       el('span', 'time', stamp(i.time), li);

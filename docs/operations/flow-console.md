@@ -474,6 +474,20 @@ tooltips and the *Definitions* panel).
   `module-quarantined`) while it is held; its claim ends it. The page shows
   the held modules above the incident list and marks the blocking
   quarantine.
+- **Runs awaiting a production approval.** With the delivery controller's
+  optional [approval gate](delivery-controller.md#approval-gate), a run
+  that released its image waits before its patch for an operator's approval:
+  it is an incident on its lane (`blocked`, `awaiting-approval`, stage
+  `deploy`, with its `module`) until the approval (`approval` progressed
+  `approved`) or its deadline (`approval` progressed `approval-expired`)
+  moves it. `incidents.awaitingApproval` lists each module with an open hold
+  (repository, module, `since` the hold start, the `incident` and its lane
+  and issue; absent when none waits), and the page names them above the
+  incident list. Deployed reads blocked (`awaiting-approval`) on the bar
+  meanwhile. The wait **counts in the lead time to production**, which ends
+  at the passed production verification; a held or expired run sent no
+  patch, so it is no production change for deployment frequency or the
+  change failure rate.
 
 ### Limits of the factory view
 
@@ -576,11 +590,12 @@ console implements it in `internal/flowconsole/factory.go` (the constants
 | step `plan`, kind `started`, stage `build` | **Run start (module plan), required**, emitted once per revision before any module event. It needs no `module`, and it carries:<br>- `revision`;<br>- `attributes.modules`: the selected module names, sorted, unique and joined by `:` (for example `rest-heroes:rest-villains`). A comma cannot be used: attribute values match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`. A list longer than 64 characters is therefore an error, and the controller must not emit it;<br>- `attributes.moduleCount`: the number of names in the list.<br>The console expects exactly these modules: a module that has not emitted yet keeps every outer milestone from being reached. **There is no fallback.** If the plan is missing, empty or invalid (a bad name, a trailing `:`, an unsorted or repeated name), its count is missing or does not match, or it is dropped by the component filter, the plan is unknown: no outer milestone is reached, Built shows blocked with diagnostic `module-plan-unknown`, and the bar reads *module plan unknown* (`progress.planUnknown`). A real stop of a module still shows. |
 | step `verdict`, kind `completed` | The module reached the stage's milestone. Only a verdict reaches a milestone. While the module is stopped or blocked, a completed verdict changes nothing (a later stage's, or a late one of an earlier stage). Only a named retry since the stop, at its stage or an earlier one, lets verdicts count again. |
 | step `verdict`, kind `failed` or `stopped-safely` | The module stopped at the stage. The cause is the diagnostic, else the `reason` or `status` attribute. Only a verdict stops a milestone. |
-| progress steps: `pipeline`, `push` (build), `patch`, `rollout` (deploy), `smoke` and `soak` (production-verify) | Progress only. A progress step never reaches, stops or clears a milestone, even when it failed or waits. |
+| progress steps: `pipeline`, `push` (build), `patch`, `rollout` (deploy), `smoke` and `soak` (production-verify), and `approval` (deploy) other than its block | Progress only. A progress step never reaches, stops or clears a milestone, even when it failed or waits. |
 | **Retry**: kind `retried` at a stage, or step `pipeline` kind `started` at `build` with an `attempt` above all the module's earlier events | Restarts that stage and the stages after it. It clears a stop or block only when it is at or before the stopped stage. No other `started` or `waiting` event clears a stop or a block: a smoke wait, a build cleanup or a rollout during a rollback changes nothing. |
 | step `rollback` (stage `deploy`) | A rollback of the module's deploy. While it runs (`started`, `progressed`, `waiting`), deployed is `blocked` with diagnostic `rollback`. Once ended, it stops at deployed, with cause `rolled-back` for kind `completed` or `stopped-safely` or diagnostic `rolled-back`, or with the event's own diagnostic (`rollback-uncertain`, `recovery-failed`, ...) for kind `failed` or `quarantined` or diagnostic `rollback-uncertain`. Deployed and production-verified are then not reached, even after full production. |
 | kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. A real failure or stop of another module in the same run wins: the bar shows that stop, not *superseded*. |
 | kind `blocked` or `quarantined` (other than a rollback) | Blocks the module at the stage, with its diagnostic. A run held by a quarantine of its module is step `hold`, kind `blocked`, diagnostic `module-quarantined` at `build`; the console derives it only while the run is held, and the run's later `pipeline` `started` ends that block (only that one), so a consumer that kept the event still sees the module move. |
+| step `approval` (stage `deploy`) | The optional approval gate. Kind `blocked`, diagnostic `awaiting-approval`: deployed is blocked while the run waits for an operator's approval (nothing is patched). Kind `progressed`, diagnostic `approved`, ends that block (only that one); `approval-expired` keeps it until the run's stopped-safely deploy verdict `approval-expired`. An approval step never counts as a sent patch. |
 | step `quarantine`, kind `progressed`, diagnostic `quarantine-cleared` | An operator cleared the quarantined run. Progress only: the module stays stopped at its stage on the bar, while the quarantine's andon incident is resolved and no longer holds the module. |
 
 **Superseded runs.** When revision B replaces revision A's run, the
@@ -707,8 +722,8 @@ the first attempt.
 Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
 `production-verify` are owned by component `delivery-controller`, and the
 attributes are `module`, `revision`, `image`, `rollout` and `rollback`. The
-console derives these events from the delivery journal (migrations 0052 and
-0064). Their
+console derives these events from the delivery journal (migrations 0052,
+0064 and 0065). Their
 steps, kinds and diagnostics are pinned in
 [delivery-controller.md](delivery-controller.md#flow-events).
 
@@ -829,7 +844,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with lead time, lead p50/p90) and `incidents` (total, open, at most 500 items). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -1233,6 +1248,14 @@ ready.
   `ai-sdlc.flow-factory/v1` and only gains optional fields
   (`incidents.blocked`, `incidents.items[].module` and `.blocking`), so the
   eval-report fixtures are unchanged.
+- **Migration `0065_delivery_approvals.sql`** adds the delivery controller's
+  optional approval gate (issue #1077): the run state `awaiting-approval`,
+  the effect kind `approval` and the empty `delivery_approvals` table. The
+  console needs no new grant: it reads the hold from the approval effect in
+  `delivery_effects` (never the approval's actor, note or image), and is
+  granted nothing on `delivery_approvals`. `/api/factory` only gains the
+  optional `incidents.awaitingApproval`. With the gate off (the default)
+  nothing changes.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

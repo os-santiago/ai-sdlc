@@ -46,7 +46,7 @@ func deliveryRun(base time.Time, issue int, module, revision, image, state, stag
 		effects = append(effects, e)
 		at = done
 	}
-	if state != store.DeliveryQueued && state != store.DeliveryClaimed {
+	if state != store.DeliveryQueued && state != store.DeliveryClaimed && state != store.DeliveryAwaitingApproval {
 		finished := at.Add(time.Second)
 		run.FinishedAt, run.UpdatedAt = &finished, finished
 	}

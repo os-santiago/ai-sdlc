@@ -76,6 +76,16 @@ type Settings struct {
 	// RefreshTimeout bounds each refresh pipeline (it has its own 1h
 	// timeout).
 	RefreshTimeout time.Duration
+	// ApprovalRequired is the optional approval gate (chart value
+	// delivery.approval.required, off by default): a run that released its
+	// image is held before the production patch until an operator approves
+	// it (approval.go). It is an installation setting, never the manifest's:
+	// a merged change cannot turn off its own gate.
+	ApprovalRequired bool
+	// ApprovalTimeout is how long a hold waits for an approval before it is
+	// stopped safely (approval-expired). It applies to held runs even with
+	// the gate turned off since.
+	ApprovalTimeout time.Duration
 }
 
 // Controller runs one delivery at a time.
@@ -156,6 +166,9 @@ func (c *Controller) settings() Settings {
 	if s.RefreshTimeout <= 0 {
 		s.RefreshTimeout = defaultRefreshTimeout
 	}
+	if s.ApprovalTimeout <= 0 {
+		s.ApprovalTimeout = DefaultApprovalTimeout
+	}
 	return s
 }
 
@@ -198,6 +211,15 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 	if inst.Frozen {
 		return "delivery-policy-frozen", nil
 	}
+	// A run held for approval that was approved, or whose deadline passed,
+	// is finished first (approval.go); it needs no dependency refresh.
+	if run, ok, err := c.Journal.ResumeDelivery(ctx, c.settings().Lease, c.settings().ApprovalTimeout); err != nil {
+		return "", ErrDeliveryFlow
+	} else if ok {
+		state, err := c.resume(ctx, inst, &run)
+		c.log("delivery-" + state + " module=" + run.Module + " revision=" + run.SourceSHA[:12])
+		return "delivery-" + state, err
+	}
 	// With the dependency refresh, nothing is claimed until the refresh can
 	// run: the fill Task in repository-manager mode and the manager's
 	// settings published (the installer publishes them after the chart, so a
@@ -223,8 +245,10 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 
 // held reports a poll that claimed nothing: delivery-module-quarantined, with
 // one line per held module, when a quarantine holds queued runs, else
-// delivery-idle. A quarantine that holds no queued run is reported only by
-// the operator's list-quarantines (and the flow console andon).
+// delivery-awaiting-approval, with one line per held run, when runs wait for
+// an approval, else delivery-idle. A quarantine that holds no queued run is
+// reported only by the operator's list-quarantines (and the flow console
+// andon).
 func (c *Controller) held(ctx context.Context, inst Installed) (string, error) {
 	quarantines, err := c.Journal.DeliveryQuarantines(ctx, inst.Repository)
 	if err != nil {
@@ -241,6 +265,17 @@ func (c *Controller) held(ctx context.Context, inst Installed) (string, error) {
 		seen[q.Module] = true
 		state = "delivery-module-quarantined"
 		lines = append(lines, "delivery-module-quarantined module="+q.Module+" run="+q.RunID+" reason="+q.Reason+" held="+strconv.Itoa(q.Held))
+	}
+	approvals, err := c.Journal.DeliveryApprovals(ctx, inst.Repository)
+	if err != nil {
+		return "", ErrDeliveryFlow
+	}
+	for _, a := range approvals {
+		if state == "delivery-idle" {
+			state = "delivery-awaiting-approval"
+		}
+		lines = append(lines, "delivery-awaiting-approval module="+a.Module+" run="+a.RunID+" since="+a.Since.UTC().Format(time.RFC3339)+
+			" approved="+strconv.FormatBool(a.ApprovedAt != nil))
 	}
 	// The state is reported every poll; the detail only when it changes.
 	if detail := strings.Join(lines, "\n"); detail != c.heldDetail {
@@ -417,6 +452,9 @@ func (c *Controller) deliver(ctx context.Context, inst Installed, run *store.Del
 	}
 	if state, err := c.release(ctx, inst, module, run, image); state != "" {
 		return state, err
+	}
+	if c.Settings.ApprovalRequired {
+		return c.hold(ctx, run, image)
 	}
 	return c.deploy(ctx, inst, module, run, image)
 }

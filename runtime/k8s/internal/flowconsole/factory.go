@@ -286,6 +286,11 @@ type FactoryIncidents struct {
 	Open    int                    `json:"open"`
 	Items   []FactoryIncident      `json:"items"`
 	Blocked []FactoryBlockedModule `json:"blocked,omitempty"`
+	// AwaitingApproval lists the delivery runs held before their production
+	// patch for an operator's approval (the optional approval gate), by
+	// repository and module, from their open awaiting-approval incidents;
+	// absent when none waits. Lead time keeps counting while a run waits.
+	AwaitingApproval []FactoryBlockedModule `json:"awaitingApproval,omitempty"`
 }
 
 // FactoryBlockedModule is one delivery module a quarantine holds: since the
@@ -969,6 +974,11 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 			// the hub, still sees the module move). No other block is
 			// cleared this way.
 			clear(n)
+			r.state = ""
+		case r.state == MilestoneBlocked && r.diag == DiagnosticAwaitingApproval && e.Step == OuterStepApproval && e.Kind == flowevent.KindProgressed &&
+			e.Diagnostic == DiagnosticApproved:
+			// An operator's approval ends the hold before the patch; an
+			// expired hold stays blocked until its stopped-safely verdict.
 			r.state = ""
 		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
 			end(MilestoneBlocked, n, e.Diagnostic, e)
@@ -1964,6 +1974,7 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 		}
 	}
 	blocked := map[string]*FactoryBlockedModule{}
+	waiting := map[string]*FactoryBlockedModule{}
 	for _, k := range lanes {
 		lane := byLane[k]
 		ctx := newLaneContext(lane)
@@ -2024,6 +2035,11 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 						blocked[moduleKey(e)] = &FactoryBlockedModule{Repository: e.Repository, Module: item.Module, Since: e.Time, Incident: e.ID, Lane: k, Issue: e.Issue}
 					}
 				}
+				if e.Step == OuterStepApproval && e.Diagnostic == DiagnosticAwaitingApproval && !item.Resolved {
+					if b := waiting[moduleKey(e)]; b == nil || e.Time.After(b.Since) {
+						waiting[moduleKey(e)] = &FactoryBlockedModule{Repository: e.Repository, Module: item.Module, Since: e.Time, Incident: e.ID, Lane: k, Issue: e.Issue}
+					}
+				}
 			}
 			out.Total++
 			if !item.Resolved {
@@ -2045,11 +2061,19 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 	if len(out.Items) > MaxFactoryIncidents {
 		out.Items = out.Items[:MaxFactoryIncidents]
 	}
-	for _, b := range blocked {
-		out.Blocked = append(out.Blocked, *b)
+	out.Blocked = byModule(blocked)
+	out.AwaitingApproval = byModule(waiting)
+	return out
+}
+
+// byModule lists modules by repository and module (nil when none).
+func byModule(m map[string]*FactoryBlockedModule) []FactoryBlockedModule {
+	var out []FactoryBlockedModule
+	for _, b := range m {
+		out = append(out, *b)
 	}
-	sort.Slice(out.Blocked, func(i, j int) bool {
-		a, b := out.Blocked[i], out.Blocked[j]
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
 		if a.Repository != b.Repository {
 			return a.Repository < b.Repository
 		}

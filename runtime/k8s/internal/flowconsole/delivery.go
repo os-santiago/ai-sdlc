@@ -74,6 +74,11 @@ type journalOuterEvent struct {
 //     blocked with diagnostic module-quarantined, at the later of its
 //     creation and the quarantine; like a stale wait, the event exists only
 //     while the run is held (the claim ends it);
+//   - with the approval gate (0065), a run held before its patch is step
+//     approval of stage deploy, blocked with diagnostic awaiting-approval at
+//     the hold start, then progressed approved when an operator's approval
+//     resumed it, or progressed approval-expired when its deadline passed
+//     (the run's stopped-safely deploy verdict approval-expired follows);
 //   - an operator's clear of a quarantined run is step quarantine of the
 //     stage that quarantined, kind progressed with diagnostic
 //     quarantine-cleared, at the clear time: work may move again, so the
@@ -196,6 +201,13 @@ const (
 	DiagnosticQuarantineCleared = "quarantine-cleared"
 )
 
+// The approval hold before the production patch (0065).
+const (
+	OuterStepApproval          = "approval"
+	DiagnosticAwaitingApproval = "awaiting-approval"
+	DiagnosticApproved         = "approved"
+)
+
 // outerEvents lists one module's outer events in order: runEvents, then the
 // hold of a queued run a quarantine holds, or the clear of a quarantined run.
 func outerEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect, cleared map[string]time.Time) []journalOuterEvent {
@@ -268,6 +280,17 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 				verdict(stageRelease, flowevent.KindCompleted, "", at, duration, "image", image)
 			case store.OutcomeFailed:
 				verdict(stageRelease, flowevent.KindFailed, e.Diagnostic, at, duration, "image", image)
+			}
+		}
+	}
+	if e, ok := effects[store.EffectApproval]; ok {
+		add(stageDeploy, OuterStepApproval, flowevent.KindBlocked, DiagnosticAwaitingApproval, e.CreatedAt, 0, "image", image)
+		if at, duration, done := completed(e); done {
+			switch e.Outcome {
+			case store.OutcomeSucceeded:
+				add(stageDeploy, OuterStepApproval, flowevent.KindProgressed, DiagnosticApproved, at, duration, "image", image)
+			case store.OutcomeFailed:
+				add(stageDeploy, OuterStepApproval, flowevent.KindProgressed, e.Diagnostic, at, duration, "image", image)
 			}
 		}
 	}
