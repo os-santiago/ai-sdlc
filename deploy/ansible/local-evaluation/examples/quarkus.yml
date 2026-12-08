@@ -45,7 +45,10 @@ ai_sdlc_allowlist_keep: [10.89.0.1]
 ai_sdlc_allowlist_prune_network: 10.89.0.0/24
 
 # Caches: restore copies taken from an earlier cluster (override the paths
-# with -e to point at your copies).
+# with -e to point at your copies). The restored Tekton cache is topped up
+# with the per-module fill of the catalog's supported modules (plain and
+# -browser) before the dependency cache is sealed
+# (ai_sdlc_tekton_fill_after_restore, on by default).
 ai_sdlc_tekton_cache_backup: "{{ ai_sdlc_data_dir }}/backups/quarkus-tekton-cache"
 ai_sdlc_tekton_project: runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json
 ai_sdlc_dependency_cache: true

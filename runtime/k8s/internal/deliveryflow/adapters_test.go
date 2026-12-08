@@ -152,3 +152,22 @@ func TestKubeClusterPatchesOnce(t *testing.T) {
 		t.Fatal("200", d, err, requests)
 	}
 }
+
+// The pod adapter reports each pod's UID, readiness, termination and every
+// container's restart count (the production soak compares them).
+func TestPodOfReportsRestartsAndReadiness(t *testing.T) {
+	now := metav1.Now()
+	ready := podOf(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rest-villains-1", UID: "11111111-1111-4111-8111-111111111111"},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}, {Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "rest-villains", ImageID: "sha256:" + newDigest, Ready: true, RestartCount: 3}, {Name: "sidecar", RestartCount: 1}}}})
+	if ready.Name != "rest-villains-1" || ready.UID != "11111111-1111-4111-8111-111111111111" || !ready.Ready || ready.Terminating || len(ready.Containers) != 2 ||
+		ready.Containers[0] != (PodContainer{Name: "rest-villains", ImageID: "sha256:" + newDigest, Ready: true, RestartCount: 3}) || ready.Containers[1].RestartCount != 1 {
+		t.Fatal(ready)
+	}
+	leaving := podOf(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rest-villains-0", DeletionTimestamp: &now},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "rest-villains", RestartCount: 9}}}})
+	if leaving.Ready || !leaving.Terminating || leaving.UID != "" || leaving.Containers[0].RestartCount != 9 {
+		t.Fatal(leaving)
+	}
+}

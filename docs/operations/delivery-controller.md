@@ -7,8 +7,9 @@ The delivery controller is the outer loop of the production delivery demo
 production. For each module the change touched it builds an image with the
 reviewed Tekton pipeline `ai-sdlc-maven-image`, verifies the image in the
 delivery registry, records an unsigned release, patches the module's
-Deployment, verifies the rollout and runs HTTP smoke checks. If the rollout or
-the smoke checks fail, it rolls back once.
+Deployment, verifies the rollout and runs HTTP smoke checks, optionally kept
+under observation for a soak window. If the rollout, the smoke checks or the
+soak fail, it rolls back once.
 
 It is deterministic. It calls no model, reads no issue text, has no inbox and
 no signing identity, and acts only on verified merged records.
@@ -117,6 +118,26 @@ poll does three things:
 3. **Claim and deliver** at most one run, oldest first. A module never has two
    claimed runs: a partial unique index enforces it, even under ties of
    merge time. The scope is checked again at claim time.
+
+   **Authority freeze.** While the authority policy is frozen (`freeze:
+   true`, for example `./install.sh local --profile maintenance`), the
+   controller claims nothing, as intake observes nothing. It reads the
+   freeze from the same mounted policy it already reloads every poll, so no
+   extra permission or setting is involved. Recovery and enqueueing go on:
+   new merges are still recorded and their runs stay `queued`, so a freeze
+   longer than `delivery.windowHours` loses no merge. The freeze itself
+   stops or fails no run; the supersede rule above still applies, so a newer
+   merge of the same module stops the older queued run (`superseded`) and
+   the newer one is delivered after the freeze.
+   The poll returns `delivery-policy-frozen`, and the controller logs that
+   line on every poll while the freeze lasts. The freeze is checked before
+   the dependency-refresh readiness, so a frozen controller reads nothing
+   from the cluster. The first poll after the policy is unfrozen claims the
+   oldest queued run as usual. A run claimed before the freeze is not
+   interrupted: it finishes or rolls back as it would have. The flow console
+   derives delivery events from the journal rows, not from poll states, so
+   during a freeze a run shows its plan with no build started, as any queued
+   run does.
 4. **Re-verify the source.** The claimed row is not trusted. Before anything
    is built, the controller reads and verifies its merged record again. The
    record must name exactly the row's merge commit, repository, issue, merge
@@ -146,7 +167,7 @@ A run moves through four stages:
 | `build` | `dependency-refresh` and, for a browser module, `dependency-refresh-browser` (only for a merge that changed dependency key files, [below](#dependency-refresh)); then `pipeline-run`: a PipelineRun named after the run (see the shape below) | `dependency-refresh-failed`, `dependency-refresh-timeout` (the refresh, before any image is built); `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
 | `release` | `release`: checks, then the unsigned release record (below) | `digest-mismatch`, `revision-mismatch`, `registry-unavailable` |
 | `deploy` | `patch`: the conditional JSON Patch (below), then `rollout` | `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
-| `production-verify` | `smoke`: HTTP smoke checks (below) | `smoke-failed` |
+| `production-verify` | `smoke`: HTTP smoke checks (below); then, with `delivery.soakSeconds` above 0, `soak`: the [soak window](#soak-window) | `smoke-failed`; `soak-smoke-failed`, `soak-restart`, `soak-unready` |
 
 The `build` PipelineRun has this shape:
 
@@ -201,6 +222,50 @@ The `production-verify` smoke checks:
   timeout;
 - rounds repeat until one passes, within `smokeSeconds`.
 
+Without a soak window (`delivery.soakSeconds` 0, the default), the first
+passing round certifies the release.
+
+### Soak window
+
+Part of [epic #1048](https://github.com/os-santiago/ai-sdlc/issues/1048) B2
+and B3 ([#1049](https://github.com/os-santiago/ai-sdlc/issues/1049)). With
+`delivery.soakSeconds` from 1 to 900, a release that answers once is not yet
+certified: after the first passing round, the controller journals the `soak`
+intent (the soak start) and keeps production under observation for the
+window. Every poll interval it runs one round:
+
+1. it lists the module's pods (the Deployment's selector, every page) and
+   compares them with what it saw before:
+   - a container whose `restartCount` grew since its pod was first seen in
+     the soak is `soak-restart` (restarts before the soak are the baseline,
+     so a pod that restarted during the rollout does not fail it);
+   - a pod that was seen ready (the `Ready` condition, not terminating) and
+     is now not ready, terminating or gone is `soak-unready`;
+   - a pod first seen not ready (one still starting) is followed until it is
+     ready; the old replica set's terminating pods are never ready, so they
+     are ignored;
+2. it requests every smoke path once, as above; any answer other than 200 is
+   `soak-smoke-failed`.
+
+The pods are checked before the smoke paths, so a crash that also breaks the
+smoke checks reads as the more specific `soak-restart` or `soak-unready`.
+The first failing round ends the soak: the `soak` effect is completed failed
+with that diagnostic, and the release takes the same bounded rollback as a
+failed smoke check, with the diagnostic as the run's cause. The soak passes
+(the `soak` effect succeeds and the run is `succeeded`) once the window has
+elapsed with every round passing and a pod list read at or after its end. A
+failed pod read is not a failure by itself (the next round reads again, and a
+restart in between still shows in `restartCount`), but readiness is never
+assumed: if the pods still cannot be read three poll intervals after the
+window, the soak fails as `soak-unready`. The claim is renewed on every
+round; a claim lost during the soak leaves the `soak` intent open and
+recovery quarantines the run (`uncertain`), as during the smoke checks.
+
+The window bounds the run: a soaked delivery holds the controller (one
+delivery at a time) for up to `rolloutSeconds + smokeSeconds + soakSeconds`
+plus the rounds' own time. The recovery after a rollback runs only the smoke
+checks, not a soak.
+
 If the rollout or the smoke checks fail, the controller rolls back **once**:
 
 1. The `rollback` effect: a conditional patch that tests that the Deployment
@@ -212,8 +277,8 @@ If the rollout or the smoke checks fail, the controller rolls back **once**:
 
 Outcomes:
 
-- `failed / rolled-back`, with the cause `rollout-timeout`, `rollout-failed`
-  or `smoke-failed`;
+- `failed / rolled-back`, with the cause `rollout-timeout`, `rollout-failed`,
+  `smoke-failed`, `soak-smoke-failed`, `soak-restart` or `soak-unready`;
 - `quarantined / rollback-uncertain` (the rollback was refused, lost, or its
   rollout did not finish);
 - `quarantined / recovery-failed` (production still fails its smoke checks
@@ -438,7 +503,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 (`tools/dependency_cache_install.py refresh`, see
 [dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
-## Journal (migrations 0052 and 0062)
+## Journal (migrations 0052, 0062 and 0063)
 
 `delivery_runs`:
 
@@ -455,7 +520,10 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   - queued becomes claimed or stopped;
   - a claim keeps its token and never returns to the queue;
   - a lapsed claim only ends (it is never renewed or re-claimed);
-  - succeeded requires a succeeded smoke check.
+  - succeeded requires a succeeded smoke check. The trigger does not know
+    the soak window (the manifest is not in the database): the controller
+    finishes a soaked run as succeeded only after its `soak` effect
+    succeeded.
 
   The function names its tables with their schema and fixes its search path
   (`pg_catalog, public, pg_temp`), so a temporary table can never stand in
@@ -467,7 +535,9 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 
 - one row per (run, kind); 0062 adds the kinds `dependency-refresh` and
   `dependency-refresh-browser`, and the diagnostics and run reasons
-  `dependency-refresh-failed` and `dependency-refresh-timeout`;
+  `dependency-refresh-failed` and `dependency-refresh-timeout`; 0063 adds
+  the kind `soak`, and the diagnostics and rollback causes
+  `soak-smoke-failed`, `soak-restart` and `soak-unready`;
 - written as an intent under the live claim before the effect is sent;
 - completed once with `succeeded`, `failed` (with a closed diagnostic) or
   `not-sent`;
@@ -499,8 +569,8 @@ previous image or the release record.
 
 Upgrade fence: 0052 is admitted as missing by its own reviewed list
 (`DeliveryJournalMigrations`), and a claimed run is in-flight work that the
-configuration fence refuses. 0062 only relaxes three checks
-(`RelaxationMigrations`), so a configuration upgrade applies it in place.
+configuration fence refuses. 0062 and 0063 each only relax three checks
+(`RelaxationMigrations`), so a configuration upgrade applies them in place.
 
 ## Flow events
 
@@ -541,8 +611,9 @@ revision, always 1, because nothing is retried.
 | `patch` (deploy) | started, progressed | the patch intent, then the applied patch |
 | `rollout` (deploy) | started, progressed | the rollout check; a failed rollout is progressed with `rollout-timeout` or `rollout-failed` and attribute `rollout` |
 | `smoke` (production-verify) | started, progressed | the smoke checks; a failure is progressed with `smoke-failed` |
-| `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed` |
-| `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout or smoke check; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
+| `soak` (production-verify) | started, progressed | only with a soak window: the soak start, then its end; a failure is progressed with `soak-smoke-failed`, `soak-restart` or `soak-unready`. With a soak, the passing smoke step is progress only and the production-verify verdict follows the soak |
+| `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed`, `soak-smoke-failed`, `soak-restart`, `soak-unready` |
+| `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout, smoke check or soak; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
 
 The rules a consumer can rely on:
 
@@ -663,6 +734,10 @@ push credential stays mounted only in the `oci-image-append` push step.
 - Managed Deployments must not use a HorizontalPodAutoscaler or any other
   writer of their spec: a scaling change bumps the generation, and the
   rollout check reports `rollout-failed` (then rolls back or quarantines).
+  During a soak window, a ready pod removed for any reason (a scale-down, an
+  eviction, a node drain) also fails the soak as `soak-unready`.
+- The soak observes restarts and readiness of the module's pods and the
+  smoke paths only; it reads no metrics, logs or error rates.
 - A rollback restores the previous image by digest under its original
   repository, and the Deployment policy admits only manifest modules of the
   pinned registry. Managed Deployments must therefore start on such an image

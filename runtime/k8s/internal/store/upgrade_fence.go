@@ -78,8 +78,10 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // unique index over the rows that are not known unsent (issue #1013), as
 // 0040 did for merge requests: it admits every row set the key admitted.
 // 0062 admits the delivery dependency refresh effect kinds, diagnostics and
-// run reasons (issue #1041), as 0054 admitted a merge reason.
-var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql"}
+// run reasons (issue #1041), as 0054 admitted a merge reason. 0063 admits the
+// delivery soak effect kind, its diagnostics and the rollback causes they
+// answer (issue #1049), the same way.
+var RelaxationMigrations = []string{"0038_generic_publication_scope.sql", "0039_flow_console_reader.sql", "0040_merge_retry_before_send.sql", "0041_large_workspace_bounds.sql", "0047_flow_console_work_reader.sql", "0053_model_call_cap_48.sql", "0054_merge_required_check_failed.sql", "0057_review_budget_exhausted.sql", "0058_publication_scope_refusals.sql", "0059_capture_refusal_reasons.sql", "0060_model_call_cap_64.sql", "0061_publication_lookup_retry.sql", "0062_delivery_dependency_refresh.sql", "0063_delivery_production_soak.sql"}
 
 // ToolJournalMigrations is NOT a relaxation: 0042 adds the tool_calls table,
 // its owner policy and (through role provisioning) worker grants. It is the
@@ -331,12 +333,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 62 || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 63 || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 62; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 62)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 63; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 63)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.
@@ -655,7 +657,7 @@ func (db *DB) WithReviewFeedbackUpgradeFence(ctx context.Context, database strin
 // Feedback and all child ledgers must be empty: no historical work gains repair.
 func (db *DB) WithReviewRepairUpgradeFence(ctx context.Context, database string, source []MigrationIdentity, pause func(context.Context, *UpgradeFence) error) error {
 	// The shared table selection also serves the configuration protocol,
-	// which admits the 37- to 62-entry catalogs; this bridge admits only 36 and 37.
+	// which admits the 37- to 63-entry catalogs; this bridge admits only 36 and 37.
 	if len(source) != 36 && len(source) != 37 {
 		return ErrUpgradeFence
 	}

@@ -297,6 +297,9 @@ type fakeCluster struct {
 	onList   func()
 	listErr  error
 	extraPod *Pod
+	// pods, when set, replaces the scripted pod list (the soak tests
+	// change restart counts and readiness over time).
+	pods func() []Pod
 	// answer rewrites the object a successful patch answers with.
 	answer func(Deployment) Deployment
 }
@@ -381,6 +384,9 @@ func (c *fakeCluster) ListPods(ctx context.Context, namespace string, selector m
 	}
 	if c.listErr != nil {
 		return nil, c.listErr
+	}
+	if c.pods != nil {
+		return c.pods(), nil
 	}
 	if c.extraPod != nil {
 		return append(c.basePods(), *c.extraPod), nil

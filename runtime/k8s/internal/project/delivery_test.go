@@ -59,6 +59,30 @@ func TestDeliverySectionRoundTripsAndChangesOnlyItsDigest(t *testing.T) {
 	}
 }
 
+// A soak window of 0 (the default) is not encoded, so a delivery section
+// written before soakSeconds existed keeps its canonical bytes and digest; a
+// non-zero window is encoded and bound into the digest.
+func TestDeliverySoakSecondsIsOmittedAtZeroAndBound(t *testing.T) {
+	m := withDelivery()
+	if strings.Contains(string(m.Canonical()), "soakSeconds") {
+		t.Fatal("a zero soak window is encoded")
+	}
+	explicit := strings.Replace(string(m.Canonical()), `"smokeSeconds":`, `"soakSeconds":0,"smokeSeconds":`, 1)
+	if parsed, err := ParseManifest([]byte(explicit)); err != nil || parsed.Digest() != m.Digest() {
+		t.Fatal("an explicit zero soak window changed the digest", err)
+	}
+	soaked := withDelivery()
+	soaked.Delivery.SoakSeconds = 300
+	raw := soaked.Canonical()
+	parsed, err := ParseManifest(raw)
+	if err != nil || !strings.Contains(string(raw), `"soakSeconds":300`) || parsed.Delivery.SoakSeconds != 300 || soaked.Digest() == m.Digest() {
+		t.Fatal("soak window round trip", err)
+	}
+	if d, _ := parsed.DeliverySection(); d.SoakSeconds != 300 {
+		t.Fatal("the delivery section copy lost the soak window")
+	}
+}
+
 // An absent section leaves every existing manifest's canonical bytes and
 // digest unchanged: the same pinned digests as before the section existed.
 func TestAbsentDeliveryKeepsCanonicalFormAndDigest(t *testing.T) {
@@ -132,6 +156,8 @@ func TestInvalidDeliverySectionsAreRefused(t *testing.T) {
 		"rollout high": func(m *Manifest) { m.Delivery.RolloutSeconds = MaxDeliveryRolloutSeconds + 1 },
 		"smoke low":    func(m *Manifest) { m.Delivery.SmokeSeconds = MinDeliverySmokeSeconds - 1 },
 		"smoke high":   func(m *Manifest) { m.Delivery.SmokeSeconds = MaxDeliverySmokeSeconds + 1 },
+		"soak low":     func(m *Manifest) { m.Delivery.SoakSeconds = -1 },
+		"soak high":    func(m *Manifest) { m.Delivery.SoakSeconds = MaxDeliverySoakSeconds + 1 },
 		// modules
 		"no modules": func(m *Manifest) { m.Delivery.Modules = nil },
 		"too many modules": func(m *Manifest) {
@@ -293,6 +319,8 @@ func TestDeliveryBoundsAreInclusive(t *testing.T) {
 		"rollout max": func(m *Manifest) { m.Delivery.RolloutSeconds = MaxDeliveryRolloutSeconds },
 		"smoke min":   func(m *Manifest) { m.Delivery.SmokeSeconds = MinDeliverySmokeSeconds },
 		"smoke max":   func(m *Manifest) { m.Delivery.SmokeSeconds = MaxDeliverySmokeSeconds },
+		"soak min":    func(m *Manifest) { m.Delivery.SoakSeconds = 1 },
+		"soak max":    func(m *Manifest) { m.Delivery.SoakSeconds = MaxDeliverySoakSeconds },
 		"port min":    func(m *Manifest) { m.Delivery.Modules[0].Port = 1 },
 		"port max":    func(m *Manifest) { m.Delivery.Modules[0].Port = 65535 },
 		"smoke count": func(m *Manifest) { m.Delivery.Modules[0].Smoke = []string{"/a", "/b", "/c", "/d"} },
