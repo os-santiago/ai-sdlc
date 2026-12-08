@@ -219,3 +219,39 @@ ai-sdlc-ci-cache-sealer-runs:
           has(oldObject.spec.pipelineRef) && oldObject.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache' &&
           has(oldObject.status) && has(oldObject.status.completionTime)
         message: the cache sealer deletes only finished dependency cache runs
+ai-sdlc-ci-cache-sealer-pods:
+  # Releasing a moved work claim (issue #1066): Kubernetes claim protection
+  # keeps a deleted claim Terminating while any pod names it, finished or
+  # not, so the cache sealer deletes the finished fill pods of cache runs
+  # that still reference a deps-<key> work claim. Never a running
+  # pod, another task's pod or another pipeline's pod.
+  binding:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: ai-sdlc-ci}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["*"]
+          operations: [DELETE]
+          resources: [pods]
+    matchConditions:
+      - name: sealer
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-ci:ai-sdlc-ci-cache-sealer'
+    validations:
+      - expression: >-
+          has(oldObject.metadata.labels) &&
+          'tekton.dev/pipeline' in oldObject.metadata.labels &&
+          oldObject.metadata.labels['tekton.dev/pipeline'] == 'ai-sdlc-maven-dependency-cache' &&
+          'tekton.dev/pipelineTask' in oldObject.metadata.labels &&
+          oldObject.metadata.labels['tekton.dev/pipelineTask'].matches('^fill-[1-8](-browser)?$')
+        message: the cache sealer deletes only pods of the cache pipeline's fill tasks
+      - expression: >-
+          has(oldObject.status) && has(oldObject.status.phase) && oldObject.status.phase in ['Succeeded', 'Failed']
+        message: the cache sealer deletes only finished pods
+      - expression: >-
+          has(oldObject.spec.volumes) &&
+          oldObject.spec.volumes.exists(v, has(v.persistentVolumeClaim) &&
+            v.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$'))
+        message: the cache sealer deletes only pods that reference a dependency cache work claim

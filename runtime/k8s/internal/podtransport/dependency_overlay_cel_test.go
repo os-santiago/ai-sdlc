@@ -568,3 +568,59 @@ func TestOverlayArtifactsAdmissionMatchesTheSharedVectors(t *testing.T) {
 		}
 	}
 }
+
+// sealerPod is a pod as Tekton creates it for a pipeline task, mounting
+// claim (issue #1066: claim protection keeps a deleted work claim while any
+// pod names it, finished or not).
+func sealerPod(pipeline, task, phase, claim string) map[string]any {
+	return map[string]any{
+		"metadata": map[string]any{"name": "run-" + task + "-pod", "namespace": CINamespace,
+			"labels": map[string]any{"tekton.dev/pipeline": pipeline, "tekton.dev/pipelineTask": task}},
+		"spec": map[string]any{"volumes": []any{
+			map[string]any{"name": "ws-a", "persistentVolumeClaim": map[string]any{"claimName": claim}},
+			map[string]any{"name": "tekton-internal-workspace", "emptyDir": map[string]any{}}}},
+		"status": map[string]any{"phase": phase},
+	}
+}
+
+func TestSealerDeletesOnlyFinishedResolvePodsHoldingAnOverlayClaim(t *testing.T) {
+	policy := loadOverlayPolicies(t, "2Gi", "", "ReadWriteOnce")["ai-sdlc-ci-overlay-sealer-pods"]
+	work := "deps-overlay-" + strings.Repeat("ab", 32)
+	remove := func(username string, old map[string]any) string {
+		return celVerdict(t, policy, celRequest{operation: "DELETE", resource: "pods", namespace: CINamespace, username: username, oldObject: old})
+	}
+	for _, phase := range []string{"Succeeded", "Failed"} {
+		if got := remove(sealerSA, sealerPod(DependencyOverlayPipeline, "resolve", phase, work)); got != "admit" {
+			t.Fatal("finished resolve pod", phase, got)
+		}
+	}
+	unlabelled := sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", work)
+	delete(unlabelled["metadata"].(map[string]any), "labels")
+	noVolumes := sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", work)
+	delete(noVolumes, "spec")
+	noStatus := sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", work)
+	delete(noStatus, "status")
+	for label, pod := range map[string]map[string]any{
+		"running":         sealerPod(DependencyOverlayPipeline, "resolve", "Running", work),
+		"pending":         sealerPod(DependencyOverlayPipeline, "resolve", "Pending", work),
+		"no status":       noStatus,
+		"prepare task":    sealerPod(DependencyOverlayPipeline, "prepare", "Succeeded", work),
+		"other pipeline":  sealerPod("ai-sdlc-maven-build-test", "resolve", "Succeeded", work),
+		"cache pipeline":  sealerPod(DependencyCachePipeline, "fill-1", "Succeeded", "deps-"+strings.Repeat("ab", 32)),
+		"cache claim":     sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", "deps-"+strings.Repeat("ab", 32)),
+		"ci maven cache":  sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", "ai-sdlc-ci-maven-cache-0"),
+		"no labels":       unlabelled,
+		"no volumes":      noVolumes,
+		"short key claim": sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", "deps-overlay-abc"),
+	} {
+		if got := remove(sealerSA, pod); got != "deny" {
+			t.Error(label, got)
+		}
+	}
+	// Other identities are not bound by this policy (RBAC decides for them).
+	if remove(cacheSealerSA, sealerPod(DependencyOverlayPipeline, "resolve", "Succeeded", work)) != "skip" ||
+		celVerdict(t, policy, celRequest{operation: "CREATE", resource: "pods", namespace: CINamespace, username: sealerSA,
+			object: sealerPod(DependencyOverlayPipeline, "resolve", "Pending", work)}) != "skip" {
+		t.Fatal("the policy matches only the overlay sealer's pod deletions")
+	}
+}

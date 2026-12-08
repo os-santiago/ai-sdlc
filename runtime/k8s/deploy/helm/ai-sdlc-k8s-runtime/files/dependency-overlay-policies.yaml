@@ -205,3 +205,39 @@ ai-sdlc-ci-overlay-sealer-runs:
           has(oldObject.spec.pipelineRef) && oldObject.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay' &&
           has(oldObject.status) && has(oldObject.status.completionTime)
         message: the sealer deletes only finished dependency overlay runs
+ai-sdlc-ci-overlay-sealer-pods:
+  # Releasing a moved work claim (issue #1066): Kubernetes claim protection
+  # keeps a deleted claim Terminating while any pod names it, finished or
+  # not, so the sealer deletes the finished resolve pods of overlay runs
+  # that still reference a deps-overlay-<key> work claim. Never a running
+  # pod, another task's pod or another pipeline's pod.
+  binding:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: ai-sdlc-ci}
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["*"]
+          operations: [DELETE]
+          resources: [pods]
+    matchConditions:
+      - name: sealer
+        expression: request.userInfo.username == 'system:serviceaccount:ai-sdlc-ci:ai-sdlc-ci-overlay-sealer'
+    validations:
+      - expression: >-
+          has(oldObject.metadata.labels) &&
+          'tekton.dev/pipeline' in oldObject.metadata.labels &&
+          oldObject.metadata.labels['tekton.dev/pipeline'] == 'ai-sdlc-maven-dependency-overlay' &&
+          'tekton.dev/pipelineTask' in oldObject.metadata.labels &&
+          oldObject.metadata.labels['tekton.dev/pipelineTask'] == 'resolve'
+        message: the sealer deletes only pods of the overlay pipeline's resolve task
+      - expression: >-
+          has(oldObject.status) && has(oldObject.status.phase) && oldObject.status.phase in ['Succeeded', 'Failed']
+        message: the sealer deletes only finished pods
+      - expression: >-
+          has(oldObject.spec.volumes) &&
+          oldObject.spec.volumes.exists(v, has(v.persistentVolumeClaim) &&
+            v.persistentVolumeClaim.claimName.matches('^deps-overlay-[0-9a-f]{64}$'))
+        message: the sealer deletes only pods that reference a dependency overlay work claim

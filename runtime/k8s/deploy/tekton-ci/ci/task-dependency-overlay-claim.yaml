@@ -11,7 +11,12 @@
 # - seal: after maven-dependency-overlay filled it, rebind its volume to
 #   ai-sdlc-verifiers/deps-overlay-<key>, created already labelled sealed,
 #   so nothing in the verifier namespace can ever write it, and collect old
-#   overlays (by count and age), stale work claims and finished runs.
+#   overlays (by count and age), stale work claims and finished runs. Before
+#   deleting the work claim, seal deletes the finished resolve (or cache
+#   fill) pods that still reference it, which claim protection would
+#   otherwise keep Terminating until the run is collected an hour later; a
+#   prepare that finds its key's work claim Terminating releases those pods
+#   too and waits for the claim, bounded (issue #1066).
 #
 # Only these two pipeline tasks run as ai-sdlc-ci-overlay-sealer (or, in
 # the cache pipeline, ai-sdlc-ci-cache-sealer) with a Kubernetes API token
@@ -19,8 +24,9 @@
 # prepare and seal alone). The kind comes from the pipeline, never from a
 # run, and each account's admission policies bound it to its own claim
 # names whatever the kind. The chart grants it exactly these verbs, its admission
-# policies bound every write to deps-overlay-* claims and to volumes moving
-# from ai-sdlc-ci/deps-overlay-<key> to the same name in ai-sdlc-verifiers,
+# policies bound every write to deps-overlay-* claims, to volumes moving
+# from ai-sdlc-ci/deps-overlay-<key> to the same name in ai-sdlc-verifiers
+# and to deleting finished pods of its pipeline's claim-mounting tasks,
 # and its network policy (ai-sdlc.io/ci-egress: kube-api) reaches only the
 # API server. This task mounts no workspace, reads no repository data and
 # runs no Maven: its inputs are the key and the work claim settings, which
@@ -154,22 +160,33 @@ spec:
         KEEP = 16
         MAX_AGE = 7 * 24 * 3600
         RUN_AGE = 3600
+        # How long prepare waits for a work claim of its key that is being
+        # deleted (Terminating) before it refuses.
+        TERMINATING_WAIT = 300
+        # Pod phases that never use a volume again.
+        FINISHED = ('Succeeded', 'Failed')
+        PIPELINE_LABEL, TASK_LABEL = 'tekton.dev/pipeline', 'tekton.dev/pipelineTask'
+        # Pod listing: page size and the most pages read (2000 pods).
+        POD_PAGE, POD_PAGES = 20, 100
         MAX_DELETES = 32
         MAX_RESPONSE = 4 * 1024 * 1024
         TOKEN_DIR = '/var/run/secrets/kubernetes.io/serviceaccount'
         # Per kind: the claim prefix and name, the run names and pipeline, the
-        # work claim's state label and how many sealed claims collection
-        # keeps. The cache kind (issue #1057) hands over base dependency
+        # work claim's state label, how many sealed claims collection keeps
+        # and the pipeline tasks that mount the work claim (whose finished
+        # pods release() deletes). The cache kind (issue #1057) hands over base dependency
         # caches deps-<key> that the cache pipeline filled from the reviewed
         # base revision; a cache is large and superseded by the next key, so
         # fewer are kept. Its work claim state is filling, as
         # dependency_cache_install.py prepare labels it.
         KINDS = {
             'overlay': {'prefix': 'deps-overlay-', 'claim': CLAIM, 'run': RUN, 'run_prefix': 'deps-overlay-',
-                        'pipeline': PIPELINE, 'work': RESOLVING, 'keep': KEEP, 'what': 'overlay'},
+                        'pipeline': PIPELINE, 'work': RESOLVING, 'keep': KEEP, 'what': 'overlay',
+                        'writer': re.compile(r'resolve')},
             'cache': {'prefix': 'deps-', 'claim': re.compile(r'deps-[a-f0-9]{64}'),
                       'run': re.compile(r'deps-cache-[a-f0-9]{32}-[a-z0-9]{1,20}'), 'run_prefix': 'deps-cache-',
-                      'pipeline': 'ai-sdlc-maven-dependency-cache', 'work': 'filling', 'keep': 4, 'what': 'cache'},
+                      'pipeline': 'ai-sdlc-maven-dependency-cache', 'work': 'filling', 'keep': 4, 'what': 'cache',
+                      'writer': re.compile(r'fill-[1-8](-browser)?')},
         }
 
 
@@ -229,13 +246,19 @@ spec:
                     if ((r.get('spec') or {}).get('pipelineRef') or {}).get('name') == pipeline]
 
 
-        def prepare(api, key, size, storage_class, mode, run_name, kind='overlay'):
+        def prepare(api, key, size, storage_class, mode, run_name, kind='overlay', wait=TERMINATING_WAIT, sleep=time.sleep):
             """Return (claim, state): state prepared (resolve and seal follow),
             busy or sealed (both skip them and the run succeeds)."""
             k = KINDS[kind]
             name = k['prefix'] + key
             status, target = expect(api, 'GET', claim_path(VERIFIERS, name), (200, 404))
             if status == 200 and keyed(target, key, SEALED) and (target.get('spec') or {}).get('volumeName'):
+                # A work claim a seal left Terminating (before #1066, or with
+                # its release refused): release its finished pods, best
+                # effort, without waiting; nothing needs the claim.
+                status, work = expect(api, 'GET', claim_path(CI, name), (200, 403, 404))
+                if status == 200 and (work.get('metadata') or {}).get('deletionTimestamp'):
+                    release(api, name, kind)
                 return name, 'sealed'
             # One writer per key: this run yields to an OLDER unfinished run of
             # the key (creation time, then name), so of overlapping runs the
@@ -268,6 +291,12 @@ spec:
                                  'annotations': {KEY_ANNOTATION: key}},
                     'spec': spec}
             status, claim = expect(api, 'GET', claim_path(CI, name), (200, 404))
+            if status == 200 and (claim.get('metadata') or {}).get('deletionTimestamp'):
+                # An earlier seal deleted it after moving its volume, and a
+                # finished pod may still hold it (claim protection): release
+                # that pod and wait, bounded, for the claim to go.
+                wait_deleted(api, name, wait, sleep, kind)
+                status = 404
             if status == 404:
                 status, _ = expect(api, 'POST', claim_path(CI), (201, 409), body)
                 if status == 201:
@@ -284,6 +313,78 @@ spec:
                 raise Refused('the work claim ' + name + ' has other settings than this installation: '
                               'delete it (kubectl -n ai-sdlc-ci delete pvc ' + name + ') and retry')
             return name, 'prepared'
+
+
+        def wait_deleted(api, name, wait, sleep, kind='overlay'):
+            """Wait until the Terminating work claim name is gone, after
+            releasing the finished pods that still reference it."""
+            deadline = time.monotonic() + wait
+            release(api, name, kind)
+            while True:
+                status, claim = expect(api, 'GET', claim_path(CI, name), (200, 404))
+                if status == 404:
+                    return
+                if not (claim.get('metadata') or {}).get('deletionTimestamp'):
+                    # Recreated meanwhile by someone else: never adopted here.
+                    raise Refused('the work claim ' + name + ' was recreated while this run waited for its deletion')
+                if time.monotonic() >= deadline:
+                    raise Refused('the work claim ' + name + ' is still being deleted after ' + str(wait) +
+                                  ' seconds: a pod still references it')
+                sleep(2)
+
+
+        def pod_path(name=''):
+            return '/api/v1/namespaces/' + CI + '/pods' + ('/' + urllib.parse.quote(name, safe='') if name else '')
+
+
+        def release(api, name, kind='overlay'):
+            """Delete the finished pods of the kind's claim-mounting tasks
+            (resolve, or the cache fills) that still reference the work claim
+            name. Kubernetes claim protection keeps a deleted claim while any
+            pod naming it exists, finished or not, so the moved work claim
+            would otherwise stay Terminating until its run is collected, an
+            hour later. Only pods: a finished TaskRun keeps its status and
+            results, and deleting a TaskRun of a running PipelineRun could
+            make Tekton run it again. Best effort (an installation whose
+            chart does not grant it yet answers 403): return how many pods
+            still reference the claim (-1 when they cannot be listed)."""
+            k = KINDS[kind]
+            pods, token = [], ''
+            # Small pages (a Tekton pod carries its step scripts, tens of KB):
+            # each response stays far below MAX_RESPONSE, at most POD_PAGES.
+            for _ in range(POD_PAGES):
+                query = {'labelSelector': PIPELINE_LABEL + '=' + k['pipeline'], 'limit': str(POD_PAGE)}
+                if token:
+                    query['continue'] = token
+                status, document = expect(api, 'GET', pod_path() + '?' + urllib.parse.urlencode(query), (200, 403, 410))
+                if status != 200:
+                    print('Could not list the ' + k['what'] + ' pods (HTTP ' + str(status) + '): ' + name +
+                          ' goes once its run is collected')
+                    return -1
+                pods.extend(document.get('items') or [])
+                token = (document.get('metadata') or {}).get('continue') or ''
+                if not token:
+                    break
+            holding = 0
+            for pod in pods:
+                meta = pod.get('metadata') or {}
+                if not any(((v or {}).get('persistentVolumeClaim') or {}).get('claimName') == name
+                           for v in (pod.get('spec') or {}).get('volumes') or []):
+                    continue
+                holding += 1
+                if ((pod.get('status') or {}).get('phase') not in FINISHED or not meta.get('uid')
+                        or (meta.get('labels') or {}).get(PIPELINE_LABEL) != k['pipeline']
+                        or not k['writer'].fullmatch((meta.get('labels') or {}).get(TASK_LABEL, ''))):
+                    continue
+                # Only the pod evaluated: a newer pod of the same name is left alone.
+                status, _ = expect(api, 'DELETE', pod_path(meta.get('name', '')), (200, 202, 403, 404, 409),
+                                   {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': meta['uid']}})
+                if status == 403:
+                    print('Could not delete the finished pod ' + meta.get('name', '') + ' (HTTP 403)')
+                elif status != 409:
+                    holding -= 1
+                    print('Released ' + name + ' from the finished pod ' + meta.get('name', ''))
+            return holding
 
 
         def bound(claim):
@@ -357,8 +458,11 @@ spec:
                 if time.monotonic() >= deadline:
                     raise Refused('the ' + KINDS[kind]['what'] + ' claim ' + name + ' did not bind')
                 sleep(2)
-            # The work claim lost its volume; it goes once the finished
-            # resolve pod that still references it is collected.
+            # The work claim lost its volume. Claim protection keeps it
+            # Terminating while a pod names it, finished or not: release the
+            # finished resolve (or fill) pods first, so it goes at once and a
+            # later fill of the key never meets it.
+            release(api, name, kind)
             expect(api, 'DELETE', claim_path(CI, name), (200, 202, 404))
             return name
 

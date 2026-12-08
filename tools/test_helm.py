@@ -1118,7 +1118,8 @@ class ProjectManifestChartTests(unittest.TestCase):
         added = set(docs) - old
         sealer = 'ai-sdlc-ci-overlay-sealer'
         policies = {'ai-sdlc-verifier-dependency-overlay-runs', 'ai-sdlc-ci-overlay-sealer-claims',
-                    'ai-sdlc-ci-overlay-sealer-volumes', 'ai-sdlc-ci-overlay-sealer-runs', 'ai-sdlc-verifier-pipelineruns'}
+                    'ai-sdlc-ci-overlay-sealer-volumes', 'ai-sdlc-ci-overlay-sealer-runs', 'ai-sdlc-ci-overlay-sealer-pods',
+                    'ai-sdlc-verifier-pipelineruns'}
         self.assertEqual(added, {('ServiceAccount', 'ai-sdlc-ci', sealer), ('ClusterRole', None, sealer), ('ClusterRoleBinding', None, sealer),
                                  ('Role', 'ai-sdlc-ci', sealer), ('RoleBinding', 'ai-sdlc-ci', sealer),
                                  ('Role', 'ai-sdlc-verifiers', sealer), ('RoleBinding', 'ai-sdlc-verifiers', sealer),
@@ -1131,7 +1132,9 @@ class ProjectManifestChartTests(unittest.TestCase):
         rules = lambda kind, ns, name: [(r['apiGroups'], r['resources'], r['verbs']) for r in docs[(kind, ns, name)]['rules']]
         self.assertEqual(rules('ClusterRole', None, sealer), [([''], ['persistentvolumes'], ['get', 'patch'])])
         self.assertEqual(rules('Role', 'ai-sdlc-ci', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete']),
-                                                              (['tekton.dev'], ['pipelineruns'], ['list', 'delete'])])
+                                                              (['tekton.dev'], ['pipelineruns'], ['list', 'delete']),
+                                                              # Finished claim-mounting pods only (the -pods policy, #1066).
+                                                              ([''], ['pods'], ['list', 'delete'])])
         self.assertEqual(rules('Role', 'ai-sdlc-verifiers', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete'])])
         self.assertEqual(rules('Role', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'), [(['tekton.dev'], ['pipelineruns'], ['create', 'get'])])
         for key, doc in docs.items():
@@ -1222,7 +1225,8 @@ class ProjectManifestChartTests(unittest.TestCase):
         added = set(docs) - old
         sealer = 'ai-sdlc-ci-cache-sealer'
         policies = {'ai-sdlc-verifier-dependency-cache-runs', 'ai-sdlc-ci-cache-sealer-claims',
-                    'ai-sdlc-ci-cache-sealer-volumes', 'ai-sdlc-ci-cache-sealer-runs', 'ai-sdlc-verifier-pipelineruns'}
+                    'ai-sdlc-ci-cache-sealer-volumes', 'ai-sdlc-ci-cache-sealer-runs', 'ai-sdlc-ci-cache-sealer-pods',
+                    'ai-sdlc-verifier-pipelineruns'}
         self.assertEqual(added, {('ServiceAccount', 'ai-sdlc-ci', sealer), ('ClusterRole', None, sealer), ('ClusterRoleBinding', None, sealer),
                                  ('Role', 'ai-sdlc-ci', sealer), ('RoleBinding', 'ai-sdlc-ci', sealer),
                                  ('Role', 'ai-sdlc-verifiers', sealer), ('RoleBinding', 'ai-sdlc-verifiers', sealer),
@@ -1235,7 +1239,9 @@ class ProjectManifestChartTests(unittest.TestCase):
         rules = lambda kind, ns, name: [(r['apiGroups'], r['resources'], r['verbs']) for r in docs[(kind, ns, name)]['rules']]
         self.assertEqual(rules('ClusterRole', None, sealer), [([''], ['persistentvolumes'], ['get', 'patch'])])
         self.assertEqual(rules('Role', 'ai-sdlc-ci', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete']),
-                                                              (['tekton.dev'], ['pipelineruns'], ['list', 'delete'])])
+                                                              (['tekton.dev'], ['pipelineruns'], ['list', 'delete']),
+                                                              # Finished claim-mounting pods only (the -pods policy, #1066).
+                                                              ([''], ['pods'], ['list', 'delete'])])
         self.assertEqual(rules('Role', 'ai-sdlc-verifiers', sealer), [([''], ['persistentvolumeclaims'], ['get', 'list', 'create', 'delete'])])
         self.assertEqual(rules('Role', 'ai-sdlc-ci', 'ai-sdlc-verification-controller'), [(['tekton.dev'], ['pipelineruns'], ['create', 'get'])])
         for key, doc in docs.items():
