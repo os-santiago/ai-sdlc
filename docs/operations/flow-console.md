@@ -303,14 +303,18 @@ tooltips and the *Definitions* panel).
   example `verification-refused`, `review-refused` (shown as *Review
   requested changes*), `repair-stopped`, `external-review-stopped`,
   `admission-refused`, `generation-stopped`, `publication-refused` or
-  `merge-stopped`. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
+  `merge-stopped`. A verification refused with decision `already-satisfied`
+  (the candidate only added tests that already pass on the base code, issue
+  #1100) is the one decision refusal shown as stopped: its verdict is
+  `stopped-safely`, so the flow reads `verification-stopped` with cause
+  `already-satisfied`, and it raises no andon incident. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
   that no later reconciliation or work followed, while no other work item of
   the flow runs, makes the flow failed with category `quarantined`, with the
   stop before it as its trigger. A stop at a step
   that is not a stage's terminal step is `unclassified`. The cause is taken
   only from the deciding event: for a verification refusal its decide reason
-  (attribute `decision`, for example `candidate-failed` or
-  `no-test-change`), else `reason-not-recorded` when the event carries only
+  (attribute `decision`, for example `candidate-failed`,
+  `no-test-change` or `already-satisfied`), else `reason-not-recorded` when the event carries only
   `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
   attribute, else `unknown`. A failed repair names the refusal it was
   repairing (its trigger), for example *Repair refused ·
@@ -830,7 +834,7 @@ ids it has not published before.
 | `execution_candidates` | `changes` and `modelCalls` of the candidate, and `trace`, the counts of its [generation step trace](generation-step-trace.md) when it has one (column `generation_trace`, migration 0056) |
 | `execution_models`, `model_calls` | generator model calls: `progressed` with latency, `degraded` for a non-200 status or an `ambiguous` or `stopped` call |
 | `verification_requests`, `verification_effects` | verification `waiting`, `started`, `progressed`, `completed`, `failed` (`comparison-failed`, `rejected`) or `stopped-safely` (`expired`, `revoked`, `uncertain`), `quarantined` (`cleanup-uncertain`) |
-| `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret`, `out-of-publication-scope`, `delta-too-large` (the candidate is outside the manifest's publication scope, refused before any pod; migration 0058) or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |
+| `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret`, `out-of-publication-scope`, `delta-too-large` (the candidate is outside the manifest's publication scope, refused before any pod; migration 0058), `already-satisfied` (a test-only candidate whose new tests already pass on the base code, migration 0067; its verdict is `stopped-safely`, not `failed`) or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |
 | `review_runs`, `review_effects`, `review_model_calls` | the same for review (`request-changes` is a verdict), with reviewer model call latency. A review that reached its step budget without a verdict stops `stopped-safely` with reason `review-budget-exhausted` ([forced verdict](review-model-guard.md#step-budget-forced-verdict)), so the bar reads *stopped at reviewed: review-budget-exhausted* instead of *uncertain* |
 | `publication_requests`, `publication_effects`, `published_records` | publication. A request refused at once before its claim ([terminal refusals](publication-controller.md#terminal-refusals-before-the-claim), migration 0058) is a `failed` verdict with reason `out-of-publication-scope`, `delta-too-large` or `tree-plan-refused`, so the bar reads *stopped at pr-published: out-of-publication-scope* instead of `expired`; `source-unavailable` (the pinned source stayed unreadable within the bounded attempts) is `stopped-safely` like an expiry. Also `quarantined` (`unresolved-effect`) when a failed publication has an effect that was neither acknowledged nor sealed as not sent: the same condition that blocks the release manager. An effect of a failed publication that was resolved more than 120 s after its claim ended was resolved by [reconciliation](publication-reconciliation.md). It is shown as `progressed`, step `reconciled`, diagnostic `completed` or `not-sent`, with attributes `effect` and `reason`. A reconciliation that keeps the quarantine changes no row, so it stays the `quarantined` event. |
 | `merge_requests`, `merge_effects` | merge, with the same quarantine rule, and step `reconciled` (attribute `effect=merge`) for an effect resolved by [merge reconciliation](merge-reconciliation.md) more than 120 s after its claim ended. A merge stopped because a required check on the pull request's head concluded as failed is a `failed` verdict (`required-check-failed`, [merge controller](merge-controller.md#a-required-check-failed)), so the bar reads *stopped at merged: required-check-failed*; `expired`, `revoked`, `uncertain` and `not-sent` stay `stopped-safely` |
@@ -1296,6 +1300,12 @@ ready.
   `dora.drills` and
   `dora.drillsRolledBack`, so the eval-report fixtures are unchanged. Until
   an operator arms a drill nothing changes.
+- **Migration `0067_already_satisfied_decision.sql`** admits the
+  verification decision `already-satisfied` in `verification_stops` (issue
+  #1100). It only relaxes a check: the console needs no new grant. Such a
+  verdict is derived as `stopped-safely` (category `verification-stopped`,
+  cause `already-satisfied`); every other decision refusal stays `failed`.
+  `/api/factory` is unchanged in shape.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

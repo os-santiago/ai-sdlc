@@ -39,8 +39,23 @@ const Recipe = "repository-tests/v1"
 // exactly as v4; v6 adds the missing-dependency rule (see
 // CandidateDependenciesUnavailable), which stops a candidate run that failed
 // only because the offline cache lacks an artifact its dependency version
-// update needs instead of refusing it as "candidate-failed".
-const RulesVersion = "decide/v6"
+// update needs instead of refusing it as "candidate-failed"; v7 adds the
+// already-satisfied rule (see AlreadySatisfied), which names a test-only
+// candidate whose new tests already pass on the base code instead of
+// refusing it as the repairable "no-failing-test".
+const RulesVersion = "decide/v7"
+
+// AlreadySatisfied is the reason of a refusal that names an outcome rather
+// than a defect of the candidate: the candidate changes only test files, and
+// its new tests pass on the base code as on the candidate, so the requested
+// behaviour appears to exist already (issue #1100). The verifier stops the
+// work safely with this decision; it is not repairable (a repair generation
+// cannot add behaviour the base already has, and its fixed missing-tests
+// feedback would ask for a test that fails where nothing is missing). See
+// DecideWith for when it applies. The name states what the evidence shows,
+// not a proof that the issue is satisfied: the requester or operator
+// confirms it.
+const AlreadySatisfied = project.AlreadySatisfied
 
 // CandidateDependenciesUnavailable is the reason of a decision that neither
 // passes nor refuses the candidate: its runs failed only because the offline
@@ -355,6 +370,9 @@ type Summary struct {
 //	the cross run produced none and the compile-failure rule does not apply;
 //	"regression": a test passing on the baseline no longer passes;
 //	"baseline-failing": without a report, the baseline does not pass;
+//	"already-satisfied": no candidate test fails on the base code, the
+//	candidate changes only test files and its new tests pass on the base
+//	code (the already-satisfied rule below);
 //	"no-failing-test": no candidate test fails on the base code;
 //	"candidate-analysis": with analysis, an analysis command that passes on
 //	the baseline fails on the candidate.
@@ -432,6 +450,34 @@ type Summary struct {
 // did not, so the rule does not apply (such a refusal is not repairable
 // anyway: repair requires a report).
 //
+// The already-satisfied rule (decide/v7, issue #1100) names a candidate
+// AlreadySatisfied instead of "no-failing-test" when all of these hold:
+//
+//   - the manifest declares a JUnit report;
+//   - the candidate changes at least one test file and nothing else: no
+//     non-test file, not even an accepted dependency version update (a test
+//     file deleted, or a harness change, is refused earlier);
+//   - the baseline, the cross run and every candidate run exit zero, with no
+//     regression and no test failing on the base code (FailToPass is zero);
+//   - at least one test is new (in the candidate's report but not the
+//     baseline's) and passes on the candidate, and every such new passing
+//     test also passes on the base code: it is in the cross report with
+//     status pass (a test skipped or missing there proves nothing).
+//
+// Any other "no-failing-test" refusal stands, in particular one with a
+// non-test change: the change then did something the tests do not show, and
+// the repair's fixed feedback asks for the missing failing test.
+//
+// Gaming: the rule passes nothing. Both reasons refuse the candidate, so it
+// is never delivered. A generator that writes only passing tests (to escape
+// a repair, or because it did not find the work) trades its own repair for
+// a safe stop that the operator and the flow console name. The cost of a
+// wrong name is the opposite error: a missing behaviour whose generator
+// wrote only tests of existing behaviour is stopped as already satisfied
+// instead of being repaired once. The rule therefore requires new tests
+// that pass on the base code, and the stop is never treated as proof that
+// the issue is satisfied; the work can be asked for again.
+//
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
 	return DecideWith(v, e, Policy{})
@@ -495,8 +541,10 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	// so it is canonical whatever the decision.
 	tests, deleted, harness := map[string]bool{}, false, false
 	// other: a non-test change that is not an accepted version update,
-	// which the dependency maintenance rule refuses.
-	other := false
+	// which the dependency maintenance rule refuses. nonTest: any change
+	// other than a changed test file, which the already-satisfied rule
+	// refuses.
+	other, nonTest := false, false
 	for _, change := range e.Changes {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
@@ -504,6 +552,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		update := versionUpdate(v, change)
 		if !update && !v.MatchesTest(change.Path) {
 			other = true
+		}
+		if update || !v.MatchesTest(change.Path) {
+			nonTest = true
 		}
 		if v.MatchesHarness(change.Path) && !update {
 			harness = true
@@ -618,6 +669,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			if len(tests) == 0 {
 				return result(false, "no-test-change")
 			}
+			if !nonTest && alreadySatisfied(e) {
+				return result(false, AlreadySatisfied)
+			}
 			return result(false, "no-failing-test")
 		}
 		return pass()
@@ -634,6 +688,32 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// alreadySatisfied is the part of the already-satisfied rule the runs decide
+// (see Decide), for a report-backed decision that found no regression and no
+// test failing on the base code: every run passed, and at least one new test
+// passes on the candidate and every such test on the base code.
+func alreadySatisfied(e Evidence) bool {
+	if e.Baseline.ExitCode != 0 || e.Cross.ExitCode != 0 {
+		return false
+	}
+	newPassing := 0
+	for _, run := range e.Candidate {
+		if run.ExitCode != 0 {
+			return false
+		}
+	}
+	for id, status := range e.Candidate[0].Tests {
+		if _, inBaseline := e.Baseline.Tests[id]; status != Pass || inBaseline {
+			continue
+		}
+		if e.Cross.Tests[id] != Pass {
+			return false
+		}
+		newPassing++
+	}
+	return newPassing > 0
 }
 
 // Kinds of a harness change (HarnessKind), for the operator's stop log.

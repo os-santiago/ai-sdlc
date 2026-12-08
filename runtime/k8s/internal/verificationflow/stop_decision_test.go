@@ -20,6 +20,7 @@ func TestStopDecisionNamesOnlyAKnownRefusalReason(t *testing.T) {
 		"no test change":      {"comparison-failed", DecisionError{Reason: "no-test-change"}, "no-test-change"},
 		"candidate failed":    {"comparison-failed", DecisionError{Reason: "candidate-failed"}, "candidate-failed"},
 		"secret":              {"comparison-failed", DecisionError{Reason: SecretRefusal}, SecretRefusal},
+		"already satisfied":   {"comparison-failed", DecisionError{Reason: "already-satisfied"}, "already-satisfied"},
 		"unknown reason":      {"comparison-failed", DecisionError{Reason: "made-up"}, ""},
 		"no refusal":          {"comparison-failed", DecisionError{}, ""},
 		"uncertain stop":      {"uncertain", DecisionError{Reason: "regression"}, ""},
@@ -31,12 +32,12 @@ func TestStopDecisionNamesOnlyAKnownRefusalReason(t *testing.T) {
 	}
 }
 
-// The store's closed decision set (and the CHECK of migrations 0050 and
-// 0058, tested in store) is exactly the set of reasons the verifier may name.
+// The store's closed decision set (and the CHECK of migrations 0050, 0058
+// and 0067, tested in store) is exactly the set of reasons the verifier may name.
 func TestStoreDecisionsMatchRefusalReasons(t *testing.T) {
 	known := []string{"incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
 		"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing", SecretRefusal, "candidate-analysis",
-		"out-of-publication-scope", "delta-too-large"}
+		"out-of-publication-scope", "delta-too-large", "already-satisfied"}
 	for _, reason := range known {
 		if !refusalReason(reason) || !slices.Contains(store.VerificationDecisions, reason) {
 			t.Fatal("decision set differs", reason)

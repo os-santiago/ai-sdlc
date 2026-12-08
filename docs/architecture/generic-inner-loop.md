@@ -87,6 +87,7 @@ verifier logs for operators; see
 | `no-cross-report` | With a report, the candidate run produced none, or the cross run produced none and the compile-failure rule does not apply |
 | `regression` | With a report, a test that passed on the baseline no longer passes |
 | `baseline-failing` | Without a report, the baseline fails |
+| `already-satisfied` | No test fails on the base code, the candidate changes only test files, and its new tests pass on the base code: the requested behaviour appears to exist already ([already-satisfied rule](#already-satisfied-rule-decidev7-issue-1100)). The verifier stops safely; the candidate is not repaired |
 | `no-failing-test` | No test passes on the candidate and either fails explicitly on the base code or, by the compile-failure rule, could not compile there |
 | `dependency-maintenance` | Not a refusal: the candidate passed by the [dependency maintenance rule](#dependency-maintenance), an installation policy that is off by default |
 | `candidate-analysis` | With the optional `verification.analysis`, an analysis command that passes on the baseline fails on the candidate |
@@ -556,6 +557,95 @@ tasks also count the Quarkus form as `missingDependencies` once they are
 reinstalled, so build_test runs its
 [base-dependency check](../operations/verification-repair.md#dependency-upgrades-and-build_test) for that failure
 too.
+
+### Already-satisfied rule (`decide/v7`, issue #1100)
+
+An issue can ask for behaviour the base code already has. In
+quarkus-super-heroes #43 (2026-12-08) the issue asked for an endpoint that
+already existed on the default branch. The candidate added only tests,
+which passed on the base code. Before `decide/v7` that candidate was
+refused as `no-failing-test`, a repairable missing-tests refusal, so
+[verification repair](../operations/verification-repair.md) spent the issue's
+single repair asking for a test that fails on the base code. No such test
+exists when nothing is missing, so the repair was refused the same way
+(two full generation and verification attempts, about 19 minutes).
+
+The candidate is now named `already-satisfied`, instead of
+`no-failing-test`, when all of these hold:
+
+1. the manifest declares a JUnit report (`verification.result.junitPath`);
+2. the candidate changes at least one test file and nothing else: no
+   non-test file, not even an accepted
+   [dependency version update](#dependency-version-updates). A deleted test
+   file or a harness change is refused earlier;
+3. the baseline, the cross run and every candidate repetition exit zero,
+   with no regression and no test failing on the base code;
+4. at least one test is new (in the candidate's report but not in the
+   baseline's) and passes on the candidate, and every such new test also
+   passes on the base code: it is in the cross report with status pass. A
+   new test skipped or missing there proves nothing, so the refusal stays
+   `no-failing-test`.
+
+Any other `no-failing-test` refusal stands. In particular, a candidate with
+a non-test change keeps it: the change did something its tests do not
+show, and the repair's fixed feedback asks for the missing failing test.
+Without a report nothing tells a new test from an existing one, so the rule
+does not apply.
+
+The outcome is a refusal that names an outcome rather than a defect:
+
+- the verifier records it like any decision refusal (`comparison-failed`,
+  with decision `already-satisfied` in the verification stop record), but
+  with no failure record and no refusal fact. Verification repair therefore
+  never sees it, whatever the installation enables: a repair generation
+  cannot add behaviour the base code already has;
+- the operator log names the outcome without the `refused-` prefix, and the
+  metric `ai_sdlc_stops_total` uses the same stage. No diagnostic lines
+  follow, because every run passed:
+
+  ```text
+  verification reconciliation stopped safely: already-satisfied
+  ```
+
+- the [flow console](../operations/flow-console.md) shows the verification
+  verdict as `stopped-safely` with attribute `decision=already-satisfied`,
+  so the flow's category is `verification-stopped` and its cause
+  `already-satisfied`. It raises no andon incident;
+- the requester learns it from the operator. The only component that writes
+  to an issue is [admission feedback](../operations/admission-feedback.md),
+  which comments on admission decisions only; no component posts
+  verification outcomes, and this rule adds no forge write. The work item
+  ends without a pull request. An operator who reads the cause confirms that
+  the behaviour exists and closes the issue, or rewrites it if the
+  generator missed what was asked. A later outcome comment would reuse
+  admission feedback's fixed-template, off-by-default design.
+
+The name states what the evidence shows, not a proof that the issue is
+satisfied: the rules cannot tell whether the new tests check the requested
+behaviour.
+
+*Gaming.* The rule passes nothing: both `already-satisfied` and
+`no-failing-test` refuse the candidate, so it is never delivered. A
+generator that writes only passing tests, to escape a repair or because it
+did not find the work, trades its own repair for a safe stop that the
+operator log and the flow console name. That is harmless for the factory
+(the work stops either way), and the cost is bounded to the one repair the
+issue would otherwise have had. The opposite error is the real cost: a
+missing behaviour whose generator wrote only tests of existing behaviour is
+named already satisfied instead of being repaired once. The rule therefore
+requires new tests that pass on the base code, the requester or operator
+confirms the outcome, and the work can be requested again.
+
+**Upgrade.** The rule changes the decision rules, so `RulesVersion` is
+`decide/v7`. Commands signed under `decide/v6` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading.
+Migration 0067 lets the verification stop record carry the new decision. It
+only relaxes a check, so a configuration upgrade may apply it
+(`store.RelaxationMigrations`). A verifier running against a schema without
+it still records the refusal, but not its stop record, and the flow console
+then shows no decision for it. The verifier, migrator and flow console images
+must come from the same revision. No chart value or installer option
+changes.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

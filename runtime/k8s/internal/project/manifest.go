@@ -756,6 +756,13 @@ const (
 	DeltaTooLarge = "delta-too-large"
 )
 
+// AlreadySatisfied is the repository-tests decision of a candidate that
+// changes only test files whose new tests already pass on the base code
+// (repositorytests.Decide, decide/v7, issue #1100): the requested behaviour
+// appears to exist already. It is named here, beside the other decisions the
+// store and the flow console must know, because they cannot import the rules.
+const AlreadySatisfied = "already-satisfied"
+
 // Allows reports whether a publication may change the repository path.
 // Paths must be clean, relative and slash-separated; deny patterns (including
 // the always-denied repository automation) win over allow patterns.

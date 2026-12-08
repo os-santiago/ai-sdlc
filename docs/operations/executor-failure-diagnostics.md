@@ -985,6 +985,11 @@ an artifact that the candidate's dependency version update needs. The
 diagnostic lines that follow name it. The stop is not a refusal and is not
 repaired; complete the overlay, then retry. See the
 [missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082).
+`already-satisfied` (issue #1100) means the candidate changed only test
+files and its new tests already pass on the base code: the requested
+behaviour appears to exist already. No diagnostic lines follow (every run
+passed), and the stop is not repaired. See the
+[already-satisfied rule](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100).
 
 ### The runner's own failure
 

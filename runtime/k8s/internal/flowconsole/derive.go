@@ -14,6 +14,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -658,7 +659,11 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 			d.emit(l, stage, "verdict", flowevent.KindCompleted, "", at, ms(at.Sub(start)), 0, attrs("effects", strconv.Itoa(len(list))), key)
 		case r.State == "failed":
 			kind := flowevent.KindStoppedSafely
-			if verdictReasons[r.Reason] {
+			// A verification refused as already satisfied (decision 0067,
+			// issue #1100) is recorded as a refusal, but it names an
+			// outcome rather than a defect of the work: the requested
+			// behaviour already exists, so the flow stopped safely.
+			if verdictReasons[r.Reason] && !(stage == "verification" && r.Decision == project.AlreadySatisfied) {
 				kind = flowevent.KindFailed
 			}
 			// A verification stop recorded since 0050 carries its own time

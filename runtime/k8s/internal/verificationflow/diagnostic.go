@@ -52,6 +52,11 @@ func DiagnosticStage(err error) string {
 			// Not a verdict: the reason names what the operator must fix.
 			return refused.Reason
 		}
+		if refused.AlreadySatisfied() {
+			// A recorded refusal, but its reason names an outcome, not a
+			// defect of the candidate (issue #1100).
+			return refused.Reason
+		}
 		if refusalReason(refused.Reason) {
 			return "refused-" + refused.Reason
 		}
@@ -83,7 +88,7 @@ func refusalReason(reason string) bool {
 	switch reason {
 	case "incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
 		"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing",
-		SecretRefusal, "candidate-analysis", project.OutOfPublicationScope, project.DeltaTooLarge:
+		SecretRefusal, "candidate-analysis", project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied:
 		return true
 	}
 	return false

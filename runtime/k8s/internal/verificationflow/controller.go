@@ -79,11 +79,19 @@ type DecisionError struct {
 // the failed runs' operator-only excerpts.
 func (e DecisionError) Infrastructure() bool { return repositorytests.InfrastructureReason(e.Reason) }
 
+// AlreadySatisfied reports whether the decision is the already-satisfied
+// outcome (repositorytests.AlreadySatisfied, issue #1100): the candidate only
+// added tests that already pass on the base code. Unlike an infrastructure
+// stop it is recorded as a refusal with its decision, so the flow console
+// names it; like one it carries no failure record, so it is never repaired.
+// The operator log names the outcome without the "refused-" prefix.
+func (e DecisionError) AlreadySatisfied() bool { return e.Reason == repositorytests.AlreadySatisfied }
+
 // SecretRefusal is the reason of a candidate that adds a credential.
 const SecretRefusal = "candidate-secret"
 
 func (e DecisionError) Error() string {
-	if e.Infrastructure() {
+	if e.Infrastructure() || e.AlreadySatisfied() {
 		return "verification stopped: " + e.Reason
 	}
 	return "verification refused: " + e.Reason
