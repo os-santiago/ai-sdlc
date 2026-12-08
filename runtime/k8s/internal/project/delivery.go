@@ -27,10 +27,17 @@ type Delivery struct {
 	// an IPv4 address), without a scheme, credentials or path.
 	Registry string `json:"registry"`
 	// BaseImage is the runtime base image in Registry, pinned by digest.
-	BaseImage      string           `json:"baseImage"`
-	RolloutSeconds int              `json:"rolloutSeconds"`
-	SmokeSeconds   int              `json:"smokeSeconds"`
-	Modules        []DeliveryModule `json:"modules"`
+	BaseImage      string `json:"baseImage"`
+	RolloutSeconds int    `json:"rolloutSeconds"`
+	SmokeSeconds   int    `json:"smokeSeconds"`
+	// SoakSeconds is the production soak window: after the first passing
+	// smoke round, every smoke round must keep passing and the module's
+	// pods must neither restart a container nor leave readiness for this
+	// long, or the release is rolled back. 0 (the default, omitted so
+	// manifests without it keep their canonical form and digest) certifies
+	// on the first passing round.
+	SoakSeconds int              `json:"soakSeconds,omitempty"`
+	Modules     []DeliveryModule `json:"modules"`
 }
 
 // DeliveryModule is one deliverable module: a tekton.modules entry built
@@ -57,6 +64,7 @@ const (
 	MaxDeliveryRolloutSeconds = 1800
 	MinDeliverySmokeSeconds   = 10
 	MaxDeliverySmokeSeconds   = 600
+	MaxDeliverySoakSeconds    = 900
 	MaxDeliveryModules        = 8
 	MaxDeliveryPaths          = 16
 	MaxDeliverySmoke          = 4
@@ -211,6 +219,7 @@ func (d Delivery) validate(m Manifest) error {
 		!baseRepository.MatchString(strings.TrimPrefix(strings.SplitN(d.BaseImage, "@", 2)[0], d.Registry+"/")) ||
 		d.RolloutSeconds < MinDeliveryRolloutSeconds || d.RolloutSeconds > MaxDeliveryRolloutSeconds ||
 		d.SmokeSeconds < MinDeliverySmokeSeconds || d.SmokeSeconds > MaxDeliverySmokeSeconds ||
+		d.SoakSeconds < 0 || d.SoakSeconds > MaxDeliverySoakSeconds ||
 		len(d.Modules) == 0 || len(d.Modules) > MaxDeliveryModules {
 		return ErrManifest
 	}
