@@ -1100,19 +1100,46 @@ following `metadata.continue`, at most 2000 pods) and deletes each
 finished pod of its claim-mounting tasks that names the work claim, with the
 pod's UID as a precondition. Only pods: the TaskRuns keep their status and
 results (the verifier reads the run, never pod logs), and deleting a TaskRun
-of the still running PipelineRun could make Tekton run it again. The
-resolve (fill) pod's logs go with it; the run's TaskRun status keeps each
-step's exit state. This is best effort: where the pod verbs are refused
-(HTTP 403, for example a catalog applied before the chart that grants
-them), seal still seals, logs the refusal, and the work claim goes when the
-run is collected, as before.
+of the still running PipelineRun could make Tekton run it again.
+
+The resolve (fill) pod logs disappear at seal: `kubectl logs` and the
+Tekton dashboard can no longer show them once seal ran. The TaskRun status
+and results stay (each step's exit code and termination reason, and the
+fill's result), until the run is collected an hour later. To keep a fill's
+log for an investigation, read it while the run is still before its seal
+task (for example `kubectl -n ai-sdlc-ci logs -f <fill pod> --all-containers`).
+
+A claim-mounting pod may still be running when seal starts. Tekton starts
+seal once the fill's steps ended, but stops the pod's service sidecars
+(the browser fills' browser and database) only afterwards, so the pod reads
+`Running` for up to about half a minute and then `Failed` or `Succeeded`
+(live 2026-12-08: steps ended 12:04:31, seal started 12:04:32, the
+`fill-2-browser` pod turned `Failed` at 12:05:03). The admission policy only
+admits deleting finished pods, so seal treats such a pod of its pipeline's
+claim-mounting tasks that names the work claim as pending: it lists again
+every 3 seconds, for at most 90 seconds, and deletes the pod (with its UID
+precondition) once it finished. A pod still running after 90 seconds is
+left alone and logged (`Still running after 90 seconds, left for a later
+prepare: <pod>`); seal still seals and deletes the work claim, which then
+goes when that pod ends and the next prepare of the key releases it (see
+below), or when the run is collected. Seal waits at most 120 seconds for the
+sealed claim to bind and these 90 seconds, well within the pipeline timeouts
+(15 minutes for an overlay run, 60 for a cache run).
+
+The release is best effort: where the pod verbs are refused (HTTP 403, for
+example a catalog applied before the chart that grants them), or the pod
+listing fails (another HTTP status, a lost connection or an unreadable
+response), seal still seals, logs the failure, and the work claim goes when
+the run is collected, as before. A pod deletion that fails is logged and the
+other pods are still released.
 
 prepare, when it finds its key's work claim `Terminating` (a work claim left
 by a seal from before this change, or one whose release was refused),
 releases the finished pods that name it the same way. When the sealed claim
 of the key exists it then ends as `sealed` at once (nothing needs the work
 claim). Otherwise it polls every 2 seconds for up to 300 seconds until the
-claim is gone and creates a fresh one. A claim still held after that (a pod that is not finished names it)
+claim is gone, releasing again on every poll (a pod that finished meanwhile
+goes at once), and creates a fresh one. A claim still held after that (a pod that is not finished names it)
 fails prepare with `the work claim deps-...-<key> is still being deleted
 after 300 seconds: a pod still references it`, never by reusing a claim that
 is being deleted. A later run of the key prepares again.
