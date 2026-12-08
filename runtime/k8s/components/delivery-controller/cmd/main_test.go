@@ -42,6 +42,8 @@ func TestLoadScopeInstallsTheBoundManifestAndClearsItOnRefusal(t *testing.T) {
 		}
 	}
 	policy := material.Policy
+	// Bootstrap material starts frozen; an activated runtime is not.
+	policy.Freeze = false
 	policy.ProjectSHA256 = manifest.Digest()
 	write(policy)
 	project.SetInstalled(nil)
@@ -59,6 +61,16 @@ func TestLoadScopeInstallsTheBoundManifestAndClearsItOnRefusal(t *testing.T) {
 	if !slices.Equal(installed.DependencyGlobs, manifest.DependencyKeyGlobs()) || len(installed.Tekton) != len(manifest.Tekton.Modules) {
 		t.Fatalf("refresh scope: %+v", installed)
 	}
+	if installed.Frozen {
+		t.Fatal("an unfrozen policy loaded as frozen")
+	}
+	// The policy freeze reaches the controller, which then claims nothing.
+	policy.Freeze = true
+	write(policy)
+	if installed, err = loadScope(policyPath, manifestPath); err != nil || !installed.Frozen {
+		t.Fatalf("frozen policy: %v %+v", err, installed.Frozen)
+	}
+	policy.Freeze = false
 	// A policy that binds another manifest is refused and clears the scope.
 	policy.ProjectSHA256 = "a" + manifest.Digest()[1:]
 	if manifest.Digest()[0] == 'a' {

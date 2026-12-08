@@ -43,6 +43,9 @@ type Installed struct {
 	// DependencyGlobs select the merges that need a dependency refresh
 	// (project.Manifest.DependencyKeyGlobs).
 	DependencyGlobs []string
+	// Frozen is the authority policy's freeze: while set, nothing is
+	// claimed (new merges are still recorded and their runs stay queued).
+	Frozen bool
 }
 
 // Settings are the controller's installation values (chart or installer),
@@ -184,6 +187,13 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 	}
 	if err := c.enqueue(ctx, inst); err != nil {
 		return "", ErrDeliveryFlow
+	}
+	// A frozen authority policy claims nothing, as intake observes nothing.
+	// The runs stay queued, never stopped, and recording new merges goes on,
+	// so a freeze longer than the delivery window loses no merge. A run
+	// claimed before the freeze is not interrupted by it.
+	if inst.Frozen {
+		return "delivery-policy-frozen", nil
 	}
 	// With the dependency refresh, nothing is claimed until the refresh can
 	// run: the fill Task in repository-manager mode and the manager's
