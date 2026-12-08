@@ -146,6 +146,9 @@ spec:
       script: |
         #!/bin/bash
         set -euo pipefail
+        # Byte-wise character classes: under a UTF-8 locale [A-Za-z] in grep
+        # and bash patterns can match non-ASCII letters.
+        export LC_ALL=C
         # Whole-value match: grep -x matches lines, so refuse a newline first.
         matches() { case "$1" in *"
         "*) return 1;; esac; printf '%s' "$1" | grep -Eqx "$2"; }

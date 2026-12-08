@@ -1279,7 +1279,10 @@ class OverlayTaskTests(unittest.TestCase):
             Path(bin_dir, 'mvn').chmod(0o755)
             result_path = Path(directory, 'result')
             env = {'OVERLAY_KEY': self.KEY if key is None else key, 'ARTIFACTS': artifacts, 'OVERLAY': str(overlay),
-                   'SETTINGS': directory + '/settings.xml', 'RESULT': str(result_path), 'HOME': str(home), 'TMPDIR': str(tmp)}
+                   'SETTINGS': directory + '/settings.xml', 'RESULT': str(result_path), 'HOME': str(home), 'TMPDIR': str(tmp),
+                   # A UTF-8 locale, where [A-Za-z] can match non-ASCII
+                   # letters unless the script pins LC_ALL=C.
+                   'LANG': 'en_US.UTF-8', 'LC_ALL': 'en_US.UTF-8'}
             # mktemp -d /tmp/... in the task: the stub environment maps /tmp to TMPDIR.
             script = text.replace('mktemp -d /tmp/', 'mktemp -d "$TMPDIR"/')
             self.assertNotIn(' /tmp/', script)
@@ -1302,6 +1305,10 @@ class OverlayTaskTests(unittest.TestCase):
             result, calls, summary, _, _, _ = self.resolve(artifacts)
             self.assertEqual(result.returncode, 2, (artifacts, result.stdout, result.stderr))
             self.assertEqual((calls, summary), ([], None), artifacts)
+        # Non-ASCII letters are refused under a UTF-8 locale too.
+        for artifacts in ('g\u00e9:a:1.0:jar', 'g:\u00e9:1.0:jar', 'g:a:1.0\u00e9:jar'):
+            result, calls, summary, _, _, _ = self.resolve(artifacts)
+            self.assertEqual((result.returncode, calls, summary), (2, [], None), artifacts)
         many = '\n'.join('g:a%d:1:jar' % i for i in range(33))
         self.assertEqual(self.resolve(many)[0].returncode, 2)
         self.assertEqual(self.resolve('\n'.join(many.split('\n')[:32]))[0].returncode, 0)
@@ -1334,14 +1341,23 @@ class OverlayTaskTests(unittest.TestCase):
         self.assertIn('set -euo pipefail', text)
         self.assertNotIn('onError', step('maven-dependency-overlay', 'resolve'), 'a failed resolution must stop before seal')
 
+    def require_java(self):
+        """The metadata reader runs on the real JDK. Skip only outside CI:
+        GitHub's ubuntu runners ship one, so a missing JDK there fails."""
+        if shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'):
+            return
+        if os.environ.get('CI'):
+            self.fail('the Quarkus extension metadata tests need a JDK on PATH in CI')
+        self.skipTest('the metadata reader needs a JDK')
+
     SERVER = 'io.quarkiverse.openapi.generator:quarkus-openapi-generator-server:2.25.0:jar'
     SERVER_DEPLOYMENT = 'io.quarkiverse.openapi.generator:quarkus-openapi-generator-server-deployment:2.25.0:jar'
     # As the 2.25.0 jar ships it: java.util.Properties escapes the colons.
     SERVER_PROPERTIES = ('#Generated\ndeployment-artifact=io.quarkiverse.openapi.generator\\:'
                          'quarkus-openapi-generator-server-deployment\\:2.25.0\nrequires-quarkus-version=[3.33,)\n')
 
-    @unittest.skipUnless(shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'), 'the metadata reader needs a JDK')
     def test_resolve_adds_the_deployment_artifact_of_a_quarkus_extension(self):
+        self.require_java()
         # #1080: quarkus-super-heroes #35 sealed an overlay with the runtime
         # jar only, and code generation failed offline on its deployment
         # artifact, which no POM names.
@@ -1363,8 +1379,8 @@ class OverlayTaskTests(unittest.TestCase):
         self.assertEqual((summary['artifacts'], summary['deploymentArtifacts'], summary['files']), (3, 1, 5))
         self.assertIn('deployment artifact ' + self.SERVER_DEPLOYMENT, result.stdout)
 
-    @unittest.skipUnless(shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'), 'the metadata reader needs a JDK')
     def test_resolve_adds_no_deployment_artifact_twice_or_for_other_artifacts(self):
+        self.require_java()
         # Requested already: resolved once. A jar without the metadata, or
         # with an empty value, and a BOM add nothing.
         result, calls, summary, marker, _, _ = self.resolve(
@@ -1388,15 +1404,16 @@ class OverlayTaskTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, (text, result.stderr))
             self.assertIn('-Dartifact=g:a-deployment:1.0:jar', calls[2], text)
 
-    @unittest.skipUnless(shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'), 'the metadata reader needs a JDK')
     def test_resolve_refuses_a_deployment_artifact_outside_the_release_grammar(self):
+        self.require_java()
         # The value comes from a downloaded jar: anything a requested
         # coordinate could not be fails the task before Maven sees it, so
         # seal never runs.
         for value in ('g\\:a-deployment\\:1.0-SNAPSHOT', 'g:a-deployment:1.0-20260101.101010-1', 'g:a-deployment:[1.0,)',
                       'g:a-deployment:${quarkus.version}', 'g:a-deployment', 'g:a-deployment:1.0:pom', '../x:a:1.0',
                       'g:a-deployment:1.0 -Dx=y', 'g:a-deployment:1.0\\u000ag:b-deployment:1.0',
-                      'g:a-deployment:1.0\\\n  :x', 'g:a-deployment:$(id)'):
+                      'g:a-deployment:1.0\\\n  :x', 'g:a-deployment:$(id)', 'g\u00e9:a-deployment:1.0',
+                      'g:a-d\u00e9ployment:1.0', 'g:a-deployment:1.0\u00e9', 'g:a-deployment:\uff11.0'):
             text = 'deployment-artifact=%s\n' % value
             result, calls, summary, marker, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': text})
             self.assertNotEqual(result.returncode, 0, value)
