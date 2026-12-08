@@ -80,6 +80,7 @@
         "deployment": "rest-villains",
         "container": "rest-villains",
         "port": 8084,
+        "nodePort": 30084,
         "smoke": ["/q/health/ready", "/api/villains/random"]
       }
     ]

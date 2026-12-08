@@ -21,6 +21,13 @@ ai_sdlc_install_flags:
   project-manifest: "{{ ai_sdlc_data_dir }}/quarkus.project.json"
   images: "{{ ai_sdlc_images_lock }}"
   flow-console: true
+  # No production-url. This flag set does not enable delivery, so the
+  # console shows no production link. If you add `delivery: true` (it also
+  # needs merge, tekton-ci and a manifest delivery section), leave
+  # production-url unset: the installer then derives it on every run from
+  # the control-plane node address and the manifest's
+  # delivery.modules[].nodePort (30084 for rest-villains), so it follows the
+  # address of a recreated cluster.
   tekton-ci: true
   dependency-proxy: maven
   generation-seconds: 900

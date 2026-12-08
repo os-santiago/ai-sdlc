@@ -74,6 +74,8 @@ jobs:
           python3 tools/verify_local_install.py --provider docker
           ./install.sh local --config "$RUNNER_TEMP/local-install.json" --timeout 10m
           ./install.sh status --config "$RUNNER_TEMP/local-install.json"
+          # Read-only doctor: every check ok or warn on the fresh installation.
+          ./install.sh doctor --cluster ai-sdlc
       - name: Verify original foundation resources through the Kubernetes API
         run: |
           python3 tools/verify_build_foundation_resources.py --cluster ai-sdlc \

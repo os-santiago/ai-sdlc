@@ -77,8 +77,14 @@ the pushed digest. It then waits for the rollouts and checks from the host,
 through the NodePort, `/q/health/ready` (`"UP"`), `/` (the Qute page) and the
 API probe (`/api/villains/random`, `/api/heroes/random`).
 
-URLs on the quarkus cluster: `http://10.89.0.86:30084/` (villains) and
-`http://10.89.0.86:30083/` (heroes).
+URLs on the quarkus cluster: `http://<control-plane address>:30084/`
+(villains) and `http://<control-plane address>:30083/` (heroes), for example
+`http://10.89.0.86:30084/`. The address changes when the cluster is
+recreated. The installer reads the current address with `--delivery
+--flow-console`, so `--production-url` does not have to be recorded. It
+takes the port from the manifest's `delivery.modules[].nodePort`, which must
+equal the module's `node_port` here (see
+[production link](delivery-controller.md#production-link)).
 
 ## Limits
 

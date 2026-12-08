@@ -1,0 +1,545 @@
+"""Read-only diagnosis of an existing local installation: ./install.sh doctor.
+
+The doctor inspects what `./install.sh local` recorded and what the cluster
+reports, and prints one JSON document of checks, each with a stable reason
+code and, when it is not ok, a remedy. It never changes the host or the
+cluster: every command passes a guard that admits only `kubectl get`,
+`kind get` and the container runtime's `info` and `stats`, and refuses any
+Secret, so no credential is ever read (docs/operations/doctor.md).
+The exit status is 1 when any check fails, otherwise 0.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+
+import host_resources
+import install
+import project_install
+import repository_manager_install
+import tekton_ci_install
+
+VERSION = 'ai-sdlc.doctor/v1'
+STATUSES = ('ok', 'warn', 'fail')
+VERIFIERS_NAMESPACE = 'ai-sdlc-verifiers'
+SEALED_LABEL = 'ai-sdlc.io/dependency-state'
+CONSOLE_DEPLOYMENT = install.CONSOLE_SERVICE
+PRODUCTION_URL_ENV = 'AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL'
+REQUEST_TIMEOUT = '20s'
+COMMAND_TIMEOUT = 60
+LOCAL_REMEDY = 'rerun ./install.sh local with the same options (docs/installation.md)'
+
+
+class NotReadOnly(ValueError):
+    """A command the doctor must never run."""
+
+
+PROVIDERS = ('docker', 'podman')
+# kubectl options that would redirect a read to another cluster, identity or
+# raw API path; the doctor injects its own --kubeconfig and --context once.
+REFUSED_KUBECTL_OPTIONS = ('--raw', '--kubeconfig', '--context', '--cluster', '--user', '--server', '-s', '--token',
+                           '--as', '--username', '--password', '--client-key', '--client-certificate',
+                           '--certificate-authority', '--insecure-skip-tls-verify')
+
+
+def readonly(run, kubectl_prefix, kind, provider):
+    """run, restricted to read-only commands: kubectl get (never a Secret, a
+    raw API path or another cluster or identity), kind get clusters and
+    kind get nodes, and the container runtime's info and stats."""
+    def guarded(args, **kwargs):
+        args = [str(a) for a in args]
+        if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
+            rest = args[len(kubectl_prefix):]
+            if not rest or rest[0] != 'get':
+                raise NotReadOnly('The doctor runs only kubectl get')
+            for token in rest[1:]:
+                if 'secret' in token.lower():
+                    raise NotReadOnly('The doctor never reads Secrets')
+                if token.split('=', 1)[0] in REFUSED_KUBECTL_OPTIONS:
+                    raise NotReadOnly('The doctor reads only through its own kubeconfig and context')
+        elif kind and (args == [str(kind), 'get', 'clusters']
+                       or (len(args) == 5 and args[:4] == [str(kind), 'get', 'nodes', '--name'])):
+            pass
+        elif provider in PROVIDERS and args[:1] == [provider] and args[1:2] in (['info'], ['stats']):
+            pass
+        else:
+            raise NotReadOnly('The doctor runs only read-only commands')
+        kwargs.setdefault('timeout', COMMAND_TIMEOUT)
+        return run(args, **kwargs)
+    return guarded
+
+
+def check(id, status, reason, detail, remedy=None):
+    assert status in STATUSES
+    return {'id': id, 'status': status, 'reason': reason, 'detail': detail, 'remedy': remedy}
+
+
+def failure_detail(error):
+    """A message that names no command line (paths and arguments stay out)."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return 'a read-only command timed out'
+    if isinstance(error, subprocess.CalledProcessError):
+        return 'a read-only command failed with exit status %d' % error.returncode
+    return str(error)
+
+
+def read_record(state):
+    try:
+        record = json.loads((state / 'installation.json').read_text())
+    except FileNotFoundError:
+        return None, 'missing'
+    except (OSError, ValueError):
+        return None, 'invalid'
+    return (record, None) if isinstance(record, dict) else (None, 'invalid')
+
+
+def record_check(record, problem, cluster):
+    if problem == 'missing':
+        return check('installation-record', 'fail', 'installation-record-missing',
+                     'no installation report for cluster ' + cluster,
+                     'install with ./install.sh local --cluster ' + cluster + ', or pass the --cluster you installed')
+    if problem == 'invalid' or record.get('cluster') != cluster:
+        return check('installation-record', 'fail', 'installation-record-invalid',
+                     'the installation report is unreadable or names another cluster', LOCAL_REMEDY)
+    return check('installation-record', 'ok', 'installation-recorded',
+                 {k: record.get(k) for k in ('platform', 'provider', 'mode', 'repository', 'environment')})
+
+
+TOOLS_LOCK = install.ROOT / 'tools/install-tools.lock.json'
+
+
+def tools_check(cache, lock_path=TOOLS_LOCK):
+    """The pinned cluster tools in the installer's cache, by digest; never downloaded."""
+    if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64'):
+        return check('host-tools', 'fail', 'platform-unsupported', 'this release supports Linux amd64',
+                     'use a Linux amd64 host'), {}
+    lock = json.loads(Path(lock_path).read_text())
+    binaries, missing, mismatched = {}, [], []
+    for name in install.CLUSTER_TOOLS:
+        entry = lock[name]
+        target = cache / (name + '-' + entry['version'])
+        if not target.is_file():
+            missing.append(name + ' ' + entry['version'])
+        elif install.digest(target.read_bytes()) != entry['binarySha256']:
+            mismatched.append(name + ' ' + entry['version'])
+        else:
+            binaries[name] = str(target)
+    versions = {name: lock[name]['version'] for name in install.CLUSTER_TOOLS}
+    if mismatched:
+        return check('host-tools', 'fail', 'tool-digest-mismatch',
+                     {'mismatched': mismatched, 'pinned': versions},
+                     'run ./install.sh tools to replace them with the verified pinned binaries'), binaries
+    if missing:
+        return check('host-tools', 'fail', 'tool-missing', {'missing': missing, 'pinned': versions},
+                     'run ./install.sh tools to fetch the verified pinned binaries'), binaries
+    return check('host-tools', 'ok', 'tools-pinned', {'pinned': versions}), binaries
+
+
+def runtime_check(run, provider):
+    if provider is not None and provider not in PROVIDERS:
+        return check('container-runtime', 'fail', 'container-runtime-unrecognized',
+                     'the recorded container runtime is neither docker nor podman', LOCAL_REMEDY), False
+    if not provider or not shutil.which(provider):
+        return check('container-runtime', 'fail', 'container-runtime-missing',
+                     'the recorded container runtime is not on PATH: ' + str(provider),
+                     'install or expose ' + str(provider or 'Docker or Podman') + ' and rerun'), False
+    result = run([provider, 'info'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if result.returncode != 0:
+        return check('container-runtime', 'fail', 'container-runtime-unavailable',
+                     provider + ' info failed', 'start the ' + provider + ' service or socket and rerun'), False
+    return check('container-runtime', 'ok', 'container-runtime-ready', {'provider': provider}), True
+
+
+def resources_check(record, observed, cluster_mib):
+    """The host now against the planning peak the installation recorded."""
+    estimate = ((record or {}).get('hostResources') or {}).get('estimate')
+    detail = {'host': {k: v for k, v in observed.items() if k != 'disk'},
+              'disk': {n: {'path': d['path'], 'freeGiB': d['freeGiB']} for n, d in observed['disk'].items()}}
+    if 'memTotalMiB' not in observed:
+        return check('host-resources', 'warn', 'host-memory-not-observed', detail,
+                     'the host memory cannot be read from /proc/meminfo')
+    if not isinstance(estimate, dict):
+        return check('host-resources', 'ok', 'host-resources-no-estimate', detail)
+    margin_gib = host_resources.policy()['diskMarginGiB']
+    available = observed['memAvailableMiB'] + (cluster_mib or 0)
+    detail.update(estimate={k: estimate.get(k) for k in ('memoryMiB', 'cpus', 'peakStation')},
+                  availableForClusterMiB=available, diskMarginGiB=margin_gib)
+    if cluster_mib is None:
+        detail['clusterMemory'] = 'not observed'
+    margin_mib = observed['memTotalMiB'] * host_resources.margin_percent(None) // 100
+    if estimate.get('memoryMiB', 0) + margin_mib > available:
+        return check('host-resources', 'warn', 'host-memory-short', detail,
+                     'free host memory or cap the sandbox nodes '
+                     '(docs/operations/kind-node-resources.md#host-resource-budget)')
+    low = sorted(n for n, d in observed['disk'].items() if d['freeGiB'] < margin_gib)
+    if low:
+        detail['lowDisk'] = low
+        return check('host-resources', 'warn', 'host-disk-low', detail,
+                     'free disk space on ' + ', '.join(observed['disk'][n]['path'] for n in low))
+    if estimate.get('cpus', 0) > observed['cpus']:
+        return check('host-resources', 'warn', 'host-cpus-short', detail,
+                     'work will be slower; use a host with more CPUs')
+    return check('host-resources', 'ok', 'host-resources-fit', detail)
+
+
+def get_json(run, kubectl, *args):
+    result = run(kubectl + ['get', *args, '-o', 'json'], capture_output=True, check=False)
+    if result.returncode != 0:
+        raise ValueError('the Kubernetes API did not answer a read-only request')
+    return json.loads(result.stdout) if result.stdout.strip() else {}
+
+
+def workload_ready(item):
+    """A Deployment or StatefulSet whose desired replicas are all ready and
+    available at the current generation; zero desired replicas count as ready."""
+    spec, status = item.get('spec', {}), item.get('status', {})
+    desired = spec.get('replicas', 1)
+    if desired == 0:
+        return True
+    available = status.get('availableReplicas', status.get('readyReplicas') if item.get('kind') == 'StatefulSet' else None)
+    return (status.get('observedGeneration') == item.get('metadata', {}).get('generation')
+            and status.get('readyReplicas') == desired and available == desired)
+
+
+def workloads_check(items, namespace):
+    if not items:
+        return check('runtime-workloads', 'fail', 'runtime-not-installed',
+                     'no Deployment or StatefulSet in ' + namespace, LOCAL_REMEDY)
+    unavailable = sorted(i['metadata']['name'] for i in items if not workload_ready(i))
+    scaled = sorted(i['metadata']['name'] for i in items if i.get('spec', {}).get('replicas', 1) == 0)
+    detail = {'namespace': namespace, 'workloads': len(items), **({'scaledToZero': scaled} if scaled else {})}
+    if unavailable:
+        detail['unavailable'] = unavailable
+        return check('runtime-workloads', 'fail', 'runtime-workloads-unavailable', detail,
+                     'inspect them with kubectl describe -n ' + namespace + ' and their pod events; then ' + LOCAL_REMEDY)
+    return check('runtime-workloads', 'ok', 'runtime-workloads-available', detail)
+
+
+def images_check(record, deployments):
+    """Each runtime component runs the digest of the recorded image lock."""
+    lock = (record or {}).get('images') or {}
+    repository = (lock.get('image') or {}).get('repository')
+    components = lock.get('components') or {}
+    if not repository or set(components) != set(install.COMPONENTS):
+        return check('runtime-images', 'warn', 'image-lock-not-recorded',
+                     'the installation report records no complete image lock', LOCAL_REMEDY)
+    drift = {}
+    for key, name in install.COMPONENT_NAMES.items():
+        expected = repository + '@' + components[key]['digest']
+        item = deployments.get('ai-sdlc-' + name)
+        if item is None:
+            drift[name] = 'absent'
+            continue
+        images = [c.get('image') for c in item.get('spec', {}).get('template', {}).get('spec', {}).get('containers', [])]
+        if expected not in images:
+            drift[name] = 'runs another image'
+    detail = {'imageTag': (lock.get('image') or {}).get('tag'), 'components': len(install.COMPONENT_NAMES)}
+    if drift:
+        detail['drift'] = drift
+        return check('runtime-images', 'fail', 'image-digest-drift', detail,
+                     'the cluster no longer runs the recorded image lock; ' + LOCAL_REMEDY)
+    return check('runtime-images', 'ok', 'image-digests-match', detail)
+
+
+def ready_endpoints(run, kubectl, namespace, service):
+    slices = get_json(run, kubectl, 'endpointslices', '-n', namespace, '-l', 'kubernetes.io/service-name=' + service)
+    return sum(1 for s in slices.get('items', []) for e in s.get('endpoints') or []
+               if (e.get('conditions') or {}).get('ready', True))
+
+
+def console_check(run, kubectl, record, deployments):
+    if not (record or {}).get('flowConsoleEnabled'):
+        return check('flow-console', 'ok', 'console-not-enabled', 'the flow console is not installed')
+    item = deployments.get(CONSOLE_DEPLOYMENT)
+    if item is None:
+        return check('flow-console', 'fail', 'console-missing', 'Deployment ' + CONSOLE_DEPLOYMENT + ' is absent',
+                     LOCAL_REMEDY + ' and --flow-console')
+    if not workload_ready(item):
+        return check('flow-console', 'fail', 'console-not-ready', 'Deployment ' + CONSOLE_DEPLOYMENT + ' is not available',
+                     'inspect kubectl describe deployment ' + CONSOLE_DEPLOYMENT + ' -n ' + install.NAMESPACE)
+    endpoints = ready_endpoints(run, kubectl, install.NAMESPACE, install.CONSOLE_SERVICE)
+    if not endpoints:
+        return check('flow-console', 'fail', 'console-no-endpoints',
+                     'Service ' + install.CONSOLE_SERVICE + ' has no ready endpoint in the cluster',
+                     'check the console pod readiness probe and Service selector')
+    return check('flow-console', 'ok', 'console-serving',
+                 {'service': install.NAMESPACE + '/' + install.CONSOLE_SERVICE, 'readyEndpoints': endpoints})
+
+
+def tekton_check(run, kubectl, record):
+    if not (record or {}).get('tektonCI'):
+        return check('tekton-ci', 'ok', 'tekton-not-enabled', 'Tekton CI is not installed')
+    observation = tekton_ci_install.observe(run, kubectl)
+    if observation['ready']:
+        return check('tekton-ci', 'ok', 'tekton-ready',
+                     {'release': observation['release'], 'pipelines': len(observation['pipelines']),
+                      'tasks': len(observation['tasks'])})
+    detail = {'release': observation['release'],
+              'unavailable': sorted(n for n, ready in observation['deployments'].items() if not ready),
+              'hardenedConfiguration': observation['hardenedConfiguration'],
+              'missingPipelines': sorted(set(tekton_ci_install.PIPELINES) - set(observation['pipelines'])),
+              'missingTasks': sorted(set(tekton_ci_install.TASKS) - set(observation['tasks']))}
+    return check('tekton-ci', 'fail', 'tekton-not-ready', detail, LOCAL_REMEDY + ' and --tekton-ci')
+
+
+def manager_check(run, kubectl, record):
+    mode = ((record or {}).get('repositoryManager') or {}).get('mode')
+    if mode is None:
+        return check('repository-manager', 'ok', 'repository-manager-not-enabled', 'no repository manager is configured')
+    contract = repository_manager_install.CI_NAMESPACE + '/' + repository_manager_install.SETTINGS
+    detail = {'mode': mode, 'consumerContract': contract}
+    if mode == 'nexus':
+        item = get_json(run, kubectl, 'deployment', repository_manager_install.SERVICE, '-n',
+                        repository_manager_install.NAMESPACE, '--ignore-not-found')
+        if not item:
+            return check('repository-manager', 'fail', 'repository-manager-missing', detail,
+                         LOCAL_REMEDY + ' and --repository-manager nexus')
+        if not workload_ready(item):
+            return check('repository-manager', 'fail', 'repository-manager-not-ready', detail,
+                         'inspect kubectl describe deployment ' + repository_manager_install.SERVICE + ' -n '
+                         + repository_manager_install.NAMESPACE)
+    published = run(kubectl + ['get', 'configmap', repository_manager_install.SETTINGS, '-n',
+                               repository_manager_install.CI_NAMESPACE, '--ignore-not-found', '-o', 'name'],
+                    capture_output=True, check=False)
+    if published.returncode != 0 or not published.stdout.strip():
+        return check('repository-manager', 'fail', 'repository-manager-contract-missing', detail, LOCAL_REMEDY)
+    return check('repository-manager', 'ok', 'repository-manager-ready', detail)
+
+
+def caches_check(run, kubectl, record):
+    """Sealed verifier dependency caches deps-<key>: names, labels and phase only."""
+    auto = bool(((record or {}).get('dependencyCacheAuto') or {}).get('enabled'))
+    claims = [c for c in get_json(run, kubectl, 'pvc', '-n', VERIFIERS_NAMESPACE).get('items', [])
+              if c['metadata']['name'].startswith('deps-') and not c['metadata']['name'].startswith('deps-fill-')]
+    if not auto and not claims:
+        return check('dependency-caches', 'ok', 'dependency-cache-not-enabled', 'no verifier dependency cache is used')
+    sealed = [c for c in claims if (c['metadata'].get('labels') or {}).get(SEALED_LABEL) == 'sealed'
+              and c.get('status', {}).get('phase') == 'Bound']
+    unsealed = sorted(c['metadata']['name'] for c in claims if c not in sealed)
+    detail = {'namespace': VERIFIERS_NAMESPACE, 'sealed': len(sealed), 'automatedFill': auto,
+              **({'unsealed': unsealed} if unsealed else {})}
+    if unsealed:
+        return check('dependency-caches', 'warn', 'dependency-cache-unsealed', detail,
+                     'a fill may still be running; otherwise delete the unsealed claim and let it refill '
+                     '(docs/operations/dependency-cache.md)')
+    if not sealed:
+        return check('dependency-caches', 'warn', 'dependency-cache-none-sealed', detail,
+                     'the first verification fills it with --dependency-cache-auto; otherwise seal one '
+                     '(docs/operations/dependency-cache.md)')
+    return check('dependency-caches', 'ok', 'dependency-cache-sealed', detail)
+
+
+def delivery_check(run, kubectl, record):
+    station = (record or {}).get('deliveryStation') or {}
+    if not station.get('enabled'):
+        return check('delivery', 'ok', 'delivery-not-enabled', 'the delivery station is not installed')
+    namespace = station.get('namespace') or record.get('environment')
+    if not isinstance(namespace, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', namespace):
+        return check('delivery', 'fail', 'delivery-namespace-unknown',
+                     'the installation report names no valid delivery namespace', LOCAL_REMEDY)
+    items = get_json(run, kubectl, 'deployments,statefulsets', '-n', namespace).get('items', [])
+    if not items:
+        return check('delivery', 'warn', 'production-not-deployed', {'namespace': namespace},
+                     'nothing is deployed to production yet; the first merged change deploys it')
+    unavailable = sorted(i['metadata']['name'] for i in items if not workload_ready(i))
+    detail = {'namespace': namespace, 'workloads': len(items)}
+    if unavailable:
+        detail['unavailable'] = unavailable
+        return check('delivery', 'fail', 'production-workloads-unavailable', detail,
+                     'inspect kubectl describe -n ' + namespace + ' and the delivery controller run records '
+                     '(docs/operations/delivery-controller.md)')
+    return check('delivery', 'ok', 'production-workloads-available', detail)
+
+
+def configured_production_url(item):
+    for container in (item or {}).get('spec', {}).get('template', {}).get('spec', {}).get('containers', []):
+        for variable in container.get('env') or []:
+            if variable.get('name') == PRODUCTION_URL_ENV and variable.get('value'):
+                return variable['value']
+    return None
+
+
+def production_url_check(run, kubectl, record, deployments, manifest, cluster):
+    """The flow console's production link: configured, derivable (the
+    installer's A6 rule), or not available, with its reason code."""
+    station = (record or {}).get('deliveryStation') or {}
+    if not station.get('enabled') or not record.get('flowConsoleEnabled'):
+        return check('production-url', 'ok', 'production-url-not-applicable',
+                     'the production link needs the delivery station and the flow console')
+    url = configured_production_url(deployments.get(CONSOLE_DEPLOYMENT))
+    if url is not None:
+        return check('production-url', 'ok', 'production-url-configured', {'url': url})
+    if manifest is None:
+        return check('production-url', 'warn', 'production-url-unset',
+                     'the console shows no production link; pass --project-manifest to check whether it can be derived',
+                     'declare delivery.modules[].nodePort in the project manifest, or pass --production-url, and '
+                     + LOCAL_REMEDY)
+    source, reason = install.production_url_source(record.get('platform'), manifest)
+    if reason:
+        return check('production-url', 'warn', reason, install.PRODUCTION_URL_REASONS[reason],
+                     'declare delivery.modules[].nodePort in the project manifest, or pass --production-url, and '
+                     + LOCAL_REMEDY)
+    derived = install.derived_production_url(install.control_plane_address(kubectl, cluster, run), source)
+    return check('production-url', 'warn', 'production-url-derivable', dict(source, url=derived),
+                 'the console was installed without it; ' + LOCAL_REMEDY + ' to configure it')
+
+
+def not_checked(ids, why):
+    return [check(i, 'warn', 'not-checked', why, 'resolve the failed check first') for i in ids]
+
+
+CLUSTER_CHECKS = ('nodes', 'runtime-workloads', 'runtime-images', 'flow-console', 'tekton-ci', 'repository-manager',
+                  'dependency-caches', 'delivery', 'production-url')
+
+
+def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host_resources.observe,
+             tools_lock=TOOLS_LOCK):
+    """The report for one installation; every command goes through readonly()."""
+    checks = []
+    record, problem = read_record(state)
+    checks.append(record_check(record, problem, cluster))
+    if checks[-1]['status'] != 'ok':
+        # Never inspect with another cluster's (or an unreadable) report.
+        record = None
+    try:
+        ownership = json.loads((state / 'ownership.json').read_text())
+    except (OSError, ValueError):
+        ownership = None
+    if not isinstance(ownership, dict) or ownership.get('cluster') != cluster:
+        ownership = None
+    tools_result, binaries = tools_check(cache, tools_lock)
+    checks.append(tools_result)
+    provider = (record or {}).get('provider') or (ownership or {}).get('provider')
+    if provider is None:
+        provider = next((p for p in ('docker', 'podman') if shutil.which(p)), None)
+    kubeconfig = state / 'kubeconfig'
+    kubectl = ([binaries['kubectl'], '--kubeconfig', kubeconfig, '--context', 'kind-' + cluster,
+                '--request-timeout', REQUEST_TIMEOUT] if 'kubectl' in binaries else None)
+    guarded = readonly(run, kubectl, binaries.get('kind'), provider)
+    runtime_result, runtime_ready = runtime_check(guarded, provider)
+    checks.append(runtime_result)
+
+    def attempt(id, function, *args):
+        try:
+            return function(*args)
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
+            if isinstance(error, NotReadOnly):
+                raise
+            return check(id, 'fail', 'check-error', failure_detail(error), 'rerun the doctor; report it if it persists')
+
+    env = dict(os.environ, KIND_EXPERIMENTAL_PROVIDER=provider or '')
+
+    def host():
+        storage = cluster_mib = None
+        if runtime_ready:
+            storage = install.container_storage(provider, guarded)
+            if 'kind' in binaries:
+                cluster_mib = install.cluster_memory(provider, binaries['kind'], cluster, env, guarded)
+        return resources_check(record, observe({'containerStorage': storage, 'state': state}), cluster_mib)
+    checks.append(attempt('host-resources', host))
+
+    if (record or {}).get('platform', 'kind') != 'kind':
+        checks.append(check('kind-cluster', 'warn', 'platform-not-supported',
+                            'the doctor inspects kind installations; this one is ' + str(record.get('platform')),
+                            'use ./install.sh status for this platform'))
+        checks += not_checked(CLUSTER_CHECKS, 'the platform is not inspected yet')
+        return report(cluster, checks, inspected=False)
+    cluster_result = attempt('kind-cluster', cluster_check, guarded, binaries, provider, runtime_ready, cluster,
+                             kubeconfig, kubectl, ownership, env)
+    checks.append(cluster_result)
+    if cluster_result['status'] != 'ok':
+        checks += not_checked(CLUSTER_CHECKS, 'the cluster could not be inspected')
+        return report(cluster, checks)
+    checks.append(attempt('nodes', nodes_check, guarded, kubectl))
+    workloads = None
+    try:
+        workloads = get_json(guarded, kubectl, 'deployments,statefulsets', '-n', install.NAMESPACE).get('items', [])
+    except (ValueError, subprocess.SubprocessError) as error:
+        checks.append(check('runtime-workloads', 'fail', 'check-error', failure_detail(error),
+                            'rerun the doctor; report it if it persists'))
+    if workloads is None:
+        checks += not_checked(CLUSTER_CHECKS[2:], 'the runtime namespace could not be read')
+        return report(cluster, checks)
+    deployments = {i['metadata']['name']: i for i in workloads if i.get('kind', 'Deployment') == 'Deployment'}
+    checks.append(workloads_check(workloads, install.NAMESPACE))
+    checks.append(images_check(record, deployments))
+    checks.append(attempt('flow-console', console_check, guarded, kubectl, record, deployments))
+    checks.append(attempt('tekton-ci', tekton_check, guarded, kubectl, record))
+    checks.append(attempt('repository-manager', manager_check, guarded, kubectl, record))
+    checks.append(attempt('dependency-caches', caches_check, guarded, kubectl, record))
+    checks.append(attempt('delivery', delivery_check, guarded, kubectl, record))
+    checks.append(attempt('production-url', production_url_check, guarded, kubectl, record, deployments, manifest,
+                          cluster))
+    return report(cluster, checks)
+
+
+def cluster_check(run, binaries, provider, runtime_ready, cluster, kubeconfig, kubectl, ownership, env):
+    if 'kind' not in binaries or kubectl is None or not runtime_ready:
+        return check('kind-cluster', 'fail', 'cluster-not-inspectable',
+                     'the pinned kind and kubectl and a ready container runtime are needed',
+                     'resolve the host-tools and container-runtime checks')
+    listed = run([binaries['kind'], 'get', 'clusters'], env=env, capture_output=True, check=False)
+    if listed.returncode != 0:
+        return check('kind-cluster', 'fail', 'cluster-unreachable', 'kind could not list clusters',
+                     'check the ' + provider + ' runtime')
+    if cluster not in listed.stdout.split():
+        return check('kind-cluster', 'fail', 'cluster-missing', 'kind has no cluster ' + cluster,
+                     'install with ./install.sh local --cluster ' + cluster)
+    if not kubeconfig.is_file():
+        return check('kind-cluster', 'fail', 'kubeconfig-missing', 'the installation kubeconfig is absent',
+                     LOCAL_REMEDY + ' (it exports the kubeconfig again)')
+    result = run(kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
+                 capture_output=True, check=False)
+    uid = result.stdout.strip() if result.returncode == 0 else ''
+    if not uid:
+        return check('kind-cluster', 'fail', 'cluster-unreachable', 'the Kubernetes API did not answer',
+                     'check the kind node containers with ' + provider + ' ps')
+    if ownership is None or ownership.get('clusterUID') != uid or ownership.get('cluster') != cluster:
+        return check('kind-cluster', 'fail', 'cluster-ownership-mismatch',
+                     'the cluster identity differs from its ownership record (recreated outside the installer?)',
+                     'use another --cluster; the installer refuses to adopt it')
+    return check('kind-cluster', 'ok', 'cluster-owned', {'cluster': cluster, 'provider': provider})
+
+
+def nodes_check(run, kubectl):
+    nodes = get_json(run, kubectl, 'nodes').get('items', [])
+    if not nodes:
+        return check('nodes', 'fail', 'nodes-not-ready', 'the cluster reports no node', LOCAL_REMEDY)
+    not_ready = sorted(n['metadata']['name'] for n in nodes
+                       if not any(c.get('type') == 'Ready' and c.get('status') == 'True'
+                                  for c in n.get('status', {}).get('conditions', [])))
+    if not_ready:
+        return check('nodes', 'fail', 'nodes-not-ready', {'nodes': len(nodes), 'notReady': not_ready},
+                     'inspect kubectl describe node and the node container logs')
+    return check('nodes', 'ok', 'nodes-ready', {'nodes': len(nodes)})
+
+
+def report(cluster, checks, inspected=True):
+    """healthy only when the installation was inspected and no check failed:
+    a platform the doctor cannot inspect is never reported healthy."""
+    counts = {s: sum(1 for c in checks if c['status'] == s) for s in STATUSES}
+    return {'version': VERSION, 'cluster': cluster, 'inspected': inspected,
+            'healthy': inspected and counts['fail'] == 0, 'summary': counts, 'checks': checks}
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='install.sh doctor', description=__doc__.splitlines()[0])
+    parser.add_argument('--cluster', default='ai-sdlc', help='The installed cluster to inspect (default ai-sdlc)')
+    parser.add_argument('--project-manifest', type=Path,
+                        help='The installed project manifest, to tell whether a missing production link can be derived')
+    parser.add_argument('--repository', help='The manifest repository (default: the installation report\'s)')
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,35}', args.cluster):
+        raise ValueError('Invalid cluster name')
+    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
+    manifest = None
+    if args.project_manifest is not None:
+        record, _ = read_record(state)
+        manifest = project_install.load(args.project_manifest, args.repository or (record or {}).get('repository'))
+    result = diagnose(args.cluster, state, install.tool_cache(), manifest=manifest)
+    print(json.dumps(result, indent=2))
+    return 0 if result['healthy'] else 1

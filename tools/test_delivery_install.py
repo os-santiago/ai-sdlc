@@ -87,7 +87,7 @@ class DeliveryOptionTests(unittest.TestCase):
                 tools.assert_not_called()
                 run.assert_not_called()
 
-    def plan(self, *options):
+    def plan(self, *options, manifest=EXAMPLE, errors=None):
         rendered, output = [], io.StringIO()
         def run(command, **kwargs):
             argv = [str(v) for v in command]
@@ -100,8 +100,8 @@ class DeliveryOptionTests(unittest.TestCase):
             rendered.append((values[-1], result.stdout if result else None))
             return result
         with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
-             contextlib.redirect_stdout(output):
-            self.assertEqual(install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), *options]), 0)
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors if errors is not None else io.StringIO()):
+            self.assertEqual(install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(manifest), *options]), 0)
         [(values, stdout)] = rendered
         return values, stdout, json.loads(output.getvalue())
 
@@ -182,11 +182,118 @@ class DeliveryOptionTests(unittest.TestCase):
                     install.main(base + options)
                 tools.assert_not_called()
 
+    def test_plan_derives_the_production_url_from_the_manifest_node_port(self):
+        # With the station and the console but no --production-url, the plan
+        # reports the derivation; it reads no cluster, so the address is a
+        # placeholder in the report and TEST-NET-1 in the preview render.
+        values, stdout, plan = self.plan('--flow-console', '--delivery')
+        self.assertEqual(plan['productionUrl'], {'source': 'derived', 'module': 'rest-villains', 'nodePort': 30084,
+                                                 'url': 'http://<control-plane address>:30084/'})
+        self.assertEqual(values['console'], {'enabled': True, 'outerLoop': True, 'productionUrl': 'http://192.0.2.1:30084/'})
+        if helm() is not None:
+            self.assertIn('http://192.0.2.1:30084/', stdout)
+        # An explicit flag always wins and is reported as such.
+        url = 'https://heroes.example.test/'
+        values, _, plan = self.plan('--flow-console', '--delivery', '--production-url', url)
+        self.assertEqual(plan['productionUrl'], {'source': 'flag', 'url': url})
+        self.assertEqual(values['console']['productionUrl'], url)
+        # Nothing links production without the console, and the console
+        # without the station derives nothing: the plan and values are unchanged.
+        for options in (('--delivery',), ('--flow-console',)):
+            values, _, plan = self.plan(*options)
+            with self.subTest(options=options):
+                self.assertNotIn('productionUrl', plan)
+                self.assertNotIn('productionUrl', values.get('console', {}))
+
+    def test_manifest_without_node_port_installs_without_a_link(self):
+        # Backward compatible: no nodePort and no flag is the console without
+        # a production link, as before, with a reason-coded warning.
+        manifest = json.loads(EXAMPLE.read_text())
+        module = {k: v for k, v in manifest['delivery']['modules'][0].items() if k != 'nodePort'}
+        with tempfile.TemporaryDirectory() as directory:
+            for name, extra in (('absent', {}), ('zero', {'nodePort': 0})):
+                path = Path(directory) / (name + '.json')
+                path.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], modules=[dict(module, **extra)]))))
+                errors = io.StringIO()
+                values, _, plan = self.plan('--flow-console', '--delivery', manifest=path, errors=errors)
+                with self.subTest(name=name):
+                    self.assertEqual(plan['productionUrl'], {'source': 'none', 'reason': 'production-url-no-node-port'})
+                    self.assertEqual(values['console'], {'enabled': True, 'outerLoop': True})
+                    self.assertIn('Warning: no production link (production-url-no-node-port)', errors.getvalue())
+                # The flag still sets the link without a nodePort.
+                values, _, plan = self.plan('--flow-console', '--delivery', '--production-url', 'https://h.example.test/', manifest=path)
+                self.assertEqual(plan['productionUrl'], {'source': 'flag', 'url': 'https://h.example.test/'})
+                self.assertEqual(values['console']['productionUrl'], 'https://h.example.test/')
+        # Delivery needs --tekton-ci, which is kind-only today; another
+        # platform derives nothing either, should that change.
+        for platform in ('openshift', 'konflux'):
+            with self.subTest(platform=platform):
+                self.assertEqual(install.production_url_source(platform, manifest), (None, 'production-url-not-kind'))
+        self.assertIn('production-url-not-kind', install.production_url_warning('production-url-not-kind'))
+        self.assertEqual(install.production_url_source('kind', manifest), ({'module': 'rest-villains', 'nodePort': 30084}, None))
+        # The first module that declares a NodePort, in declaration order.
+        second = dict(manifest['delivery']['modules'][0], name='rest-heroes', deployment='rest-heroes', nodePort=30083)
+        self.assertEqual(install.production_url_source('kind', dict(manifest, delivery=dict(manifest['delivery'], modules=[module, second]))),
+                         ({'module': 'rest-heroes', 'nodePort': 30083}, None))
+
+    def test_invalid_node_port_is_refused_before_tools(self):
+        manifest = json.loads(EXAMPLE.read_text())
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
+            for name, port in (('container-port', 8084), ('below', 29999), ('above', 32768), ('text', '30084'),
+                               ('boolean', True), ('false', False), ('negative', -1)):
+                module = dict(manifest['delivery']['modules'][0], nodePort=port)
+                path = Path(directory) / (name + '.json')
+                path.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], modules=[module]))))
+                argv = ['plan', *SCOPE, '--tekton-ci', '--delivery', '--flow-console', '--project-manifest', str(path)]
+                with self.subTest(port=port), self.assertRaisesRegex(ValueError, 'node port from 30000 to 32767'):
+                    install.main(argv)
+            # Every module is checked, not only the first that declares one,
+            # and the ports are distinct, as the migrator requires.
+            first = manifest['delivery']['modules'][0]
+            second = dict(first, name='rest-heroes', deployment='rest-heroes')
+            for name, ports, message in (('later-invalid', (30084, 8083), 'node port from 30000 to 32767'),
+                                         ('duplicate', (30084, 30084), 'must be distinct')):
+                modules = [dict(first, nodePort=ports[0]), dict(second, nodePort=ports[1])]
+                path = Path(directory) / (name + '.json')
+                path.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], modules=modules))))
+                argv = ['plan', *SCOPE, '--tekton-ci', '--delivery', '--flow-console', '--project-manifest', str(path)]
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                    install.main(argv)
+            # A module without one beside a module with one is fine.
+            self.assertEqual(install.project_install.delivery_node_port(dict(manifest, delivery=dict(
+                manifest['delivery'], modules=[dict(first, nodePort=0), dict(second, nodePort=30083)]))),
+                {'module': 'rest-heroes', 'nodePort': 30083})
+            tools.assert_not_called()
+            run.assert_not_called()
+
+    def test_control_plane_address_is_the_node_internal_ipv4(self):
+        calls = []
+        def fake(output, returncode=0):
+            def run(command, **kwargs):
+                calls.append([str(v) for v in command])
+                return subprocess.CompletedProcess(command, returncode, output)
+            return run
+        with patch.object(install, 'run', side_effect=fake('fd00::5 10.89.0.117')):
+            self.assertEqual(install.control_plane_address(['kubectl'], 'ai-sdlc-quarkus'), '10.89.0.117')
+        # Read-only: one get of the cluster's control-plane node.
+        self.assertEqual(calls[0][:4], ['kubectl', 'get', 'node', 'ai-sdlc-quarkus-control-plane'])
+        for output, returncode in (('', 0), ('fd00::5', 0), ('not-an-address', 0), ('10.89.0.117', 1)):
+            with self.subTest(output=output, returncode=returncode), \
+                 patch.object(install, 'run', side_effect=fake(output, returncode)), \
+                 self.assertRaisesRegex(ValueError, 'production-url-no-node-address'):
+                install.control_plane_address(['kubectl'], 'ai-sdlc-quarkus')
+        source = {'module': 'rest-villains', 'nodePort': 30084}
+        self.assertEqual(install.derived_production_url('10.89.0.117', source), 'http://10.89.0.117:30084/')
+        self.assertTrue(install.valid_production_url(install.derived_production_url(
+            install.PRODUCTION_ADDRESS_PLACEHOLDER, source)))
+
     def test_local_install_passes_the_namespace_and_sets_the_values_switch(self):
         class ChartApplied(Exception):
             pass
-        def local(*options, compile_error=None):
-            captured = {'events': []}
+        def local(*options, compile_error=None, node_address='10.89.0.117', captured=None):
+            captured = captured if captured is not None else {}
+            captured.update({'events': [], 'node_reads': 0})
             with tempfile.TemporaryDirectory() as directory:
                 state = Path(directory) / 'ai-sdlc' / 'delivery-fixture'
                 def run(command, **kwargs):
@@ -197,6 +304,9 @@ class DeliveryOptionTests(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, 0, '')
                     if argv[:3] == ['kind', 'export', 'kubeconfig']:
                         (state / 'kubeconfig').write_text('fixture only\n')
+                    if argv[0] == 'kubectl' and 'get' in argv and 'node' in argv:
+                        captured['node_reads'] += 1
+                        return subprocess.CompletedProcess(argv, 0, node_address)
                     if 'kube-system' in argv and 'jsonpath={.metadata.uid}' in argv:
                         return subprocess.CompletedProcess(argv, 0, 'fixture-uid')
                     if argv[0] == 'kubectl' and 'apply' in argv and json.loads(kwargs.get('input') or '{}').get('kind') == 'Namespace':
@@ -284,8 +394,38 @@ class DeliveryOptionTests(unittest.TestCase):
             shown = local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
                           '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'),
                           '--production-url', 'http://10.89.0.86:30084/')
+            derived = local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
+                            '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'))
+            # Without a nodePort (and without the flag) the console installs
+            # as before, without a link, and the node is not read.
+            manifest = json.loads(EXAMPLE.read_text())
+            module = {k: v for k, v in manifest['delivery']['modules'][0].items() if k != 'nodePort'}
+            bare = Path(pins) / 'bare.project.json'
+            bare.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], modules=[module]))))
+            unlinked = local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
+                             '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'),
+                             '--project-manifest', str(bare))
+            # A declared nodePort with an unreadable address is refused once
+            # the cluster is ours, before any namespace, Tekton, Secret,
+            # identity or chart effect.
+            partial = {}
+            with self.assertRaisesRegex(ValueError, 'production-url-no-node-address'):
+                local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
+                      '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'), node_address='',
+                      captured=partial)
+            self.assertEqual([e if isinstance(e, str) else e[0] for e in partial['events']], ['compile', 'kind-create'])
+            self.assertEqual(partial['node_reads'], 1)
         self.assertEqual(shown['values']['console'], {'enabled': True, 'digest': 'sha256:' + 'c' * 64,
                                                       'outerLoop': True, 'productionUrl': 'http://10.89.0.86:30084/'})
+        # The explicit flag wins: the node is not read.
+        self.assertEqual(shown['node_reads'], 0)
+        # Without the flag, the URL is derived from the control-plane node's
+        # current address and the manifest's NodePort on every install.
+        self.assertEqual(derived['values']['console'], {'enabled': True, 'digest': 'sha256:' + 'c' * 64,
+                                                        'outerLoop': True, 'productionUrl': 'http://10.89.0.117:30084/'})
+        self.assertEqual(derived['node_reads'], 1)
+        self.assertEqual(unlinked['values']['console'], {'enabled': True, 'digest': 'sha256:' + 'c' * 64, 'outerLoop': True})
+        self.assertEqual(unlinked['node_reads'], 0)
         # Without --delivery, a delivery pin is refused.
         with self.assertRaisesRegex(ValueError, '--delivery-images requires --delivery'):
             install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), '--delivery-images', 'x.json'])
@@ -307,6 +447,17 @@ class ProductionNamespaceTests(unittest.TestCase):
         # The same field manager as the role's server-side apply.
         apply = (self.ROLE / 'tasks/apply.yml').read_text()
         self.assertIn("'apply', '--server-side', '--field-manager', '" + install.PRODUCTION_FIELD_MANAGER + "'", apply)
+
+    def test_example_node_ports_equal_the_production_role(self):
+        # The derived production link reaches the role's NodePort only if the
+        # manifest declares the same one for each module it delivers.
+        import yaml
+        role = {m['name']: m['node_port'] for m in yaml.safe_load(
+            (self.ROLE / 'defaults/main.yml').read_text())['ai_sdlc_production_modules']}
+        modules = json.loads(EXAMPLE.read_text())['delivery']['modules']
+        self.assertTrue(modules)
+        for module in modules:
+            self.assertEqual(module['nodePort'], role[module['deployment']], module['name'])
 
     def test_apply_is_server_side_and_never_deletes(self):
         calls = []

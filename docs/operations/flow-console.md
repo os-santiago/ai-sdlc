@@ -681,7 +681,8 @@ the first attempt.
   prefixes; `head:ai-sdlc/issue-1-` does not match issue 14's branches), and
   to production when the console has `-production-url`
   (`AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL`, Helm `console.productionUrl`, installer
-  `--production-url`).
+  `--production-url`, derived on kind with `--delivery` from the manifest's
+  `nodePort`; see [production link](delivery-controller.md#production-link)).
   Without it no production link is shown. The URL grammar
   (`flowconsole.ProductionURLPattern`) is shared verbatim by the console,
   the chart's values schema and the page, so a value the chart admits never
