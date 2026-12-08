@@ -34,8 +34,49 @@
     return cause;
   }
   function stationLabel(station, t) { return STATIONS.indexOf(station) >= 0 ? t('fx.st.' + station) : station; }
+  // A duration in milliseconds, or a dash when undefined.
+  function dur(ms) {
+    if (ms === undefined || ms === null || !isFinite(ms)) return '–';
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    const s = ms / 1000;
+    if (s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + ' s';
+    const m = Math.floor(s / 60), rs = Math.round(s % 60);
+    if (m < 60) return m + ' min' + (rs ? ' ' + rs + ' s' : '');
+    const h = Math.floor(m / 60);
+    return h + ' h ' + (m % 60) + ' min';
+  }
+  const secs = (s) => (s === undefined || s === null ? null : s * 1000);
+  // Deployments per day: one decimal, per week below one a day, a dash
+  // when undefined.
+  function frequency(perDay, t) {
+    if (perDay === undefined || perDay === null || !isFinite(perDay)) return '–';
+    const one = (n) => String(Math.round(n * 10) / 10);
+    if (perDay > 0 && perDay < 1) return t('fx.dora.perweek', { n: one(perDay * 7) });
+    return t('fx.dora.perday', { n: one(perDay) });
+  }
+  // The delivery (DORA) tiles of /api/factory's dora block: label, value,
+  // note and help of each, with the "not enough data" state spelled out.
+  function doraTiles(d, t) {
+    d = d || {};
+    const tiles = [];
+    let note = d.deploymentFrequency === null || d.deploymentFrequency === undefined ? t('fx.dora.freq.none')
+      : t('fx.dora.freq.note', { n: d.deployments || 0, d: String(Math.round(Math.max(d.windowDays || 0, 1) * 10) / 10) });
+    tiles.push({ label: t('fx.dora.freq'), value: frequency(d.deploymentFrequency, t), note, help: t('fx.dora.freq.help') });
+    note = d.changeFailureRate === null || d.changeFailureRate === undefined ? t('fx.dora.cfr.none')
+      : t('fx.dora.cfr.note', { n: d.changeFailures || 0, m: d.productionChanges || 0 });
+    if (d.pendingChanges) note += t('fx.dora.pending', { n: d.pendingChanges });
+    tiles.push({ label: t('fx.dora.cfr'), value: pct(d.changeFailureRate), note, help: t('fx.dora.cfr.help') });
+    if (d.restored) note = t('fx.dora.mttr.note', { p90: dur(secs(d.mttrP90Seconds)), n: d.restored });
+    else note = d.openFailures ? t('fx.dora.mttr.unrestored') : t('fx.dora.mttr.none');
+    if (d.openFailures) note += t('fx.dora.mttr.open', { n: d.openFailures });
+    tiles.push({ label: t('fx.dora.mttr'), value: d.restored ? dur(secs(d.mttrP50Seconds)) : '–', note, help: t('fx.dora.mttr.help') });
+    note = d.leadChanges ? t('fx.dora.lead.note', { p90: dur(secs(d.leadTimeForChangesP90Seconds)), n: d.leadChanges }) : t('fx.dora.lead.none');
+    if (d.leadUnmeasured) note += t('fx.dora.lead.unmeasured', { n: d.leadUnmeasured });
+    tiles.push({ label: t('fx.dora.lead'), value: d.leadChanges ? dur(secs(d.leadTimeForChangesP50Seconds)) : '–', note, help: t('fx.dora.lead.help') });
+    return tiles;
+  }
 
-  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel };
+  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
   if (typeof document === 'undefined') return;
@@ -62,16 +103,6 @@
     for (const k in attrs) node.setAttribute(k, attrs[k]);
     if (parent) parent.appendChild(node);
     return node;
-  }
-  function dur(ms) {
-    if (ms === undefined || ms === null || !isFinite(ms)) return '–';
-    if (ms < 1000) return Math.round(ms) + ' ms';
-    const s = ms / 1000;
-    if (s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + ' s';
-    const m = Math.floor(s / 60), rs = Math.round(s % 60);
-    if (m < 60) return m + ' min' + (rs ? ' ' + rs + ' s' : '');
-    const h = Math.floor(m / 60);
-    return h + ' h ' + (m % 60) + ' min';
   }
   const pad = (n) => String(n).padStart(2, '0');
   function clock(iso) { const d = new Date(iso); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
@@ -115,6 +146,9 @@
     tile(box, t('fx.inprogress'), String(y.inProgress), t('fx.inprogress.note', { b: y.blocked, n: y.flows }), t('fx.inprogress.help'));
     tile(box, t('fx.lead'), dur(d.lots.leadP50Ms), d.lots.count ? t('fx.lead.note', { p90: dur(d.lots.leadP90Ms), n: d.lots.count }) : t('fx.lead.none'), t('fx.lead.help'));
     tile(box, t('fx.andon'), String(d.incidents.open), t('fx.andon.note', { n: d.incidents.total }), t('fx.andon.help'));
+    const dora = $('fx-dora');
+    dora.textContent = '';
+    for (const x of doraTiles(d.dora, t)) tile(dora, x.label, x.value, x.note, x.help);
     // Outcome bar: delivered, failed, in progress, with the counts as text.
     const bar = $('fx-outcomes');
     bar.textContent = '';
@@ -290,7 +324,7 @@
       }
       const dl = el('dl', 'fx-flow-detail', null, item);
       const row = (k, v) => { el('dt', null, k, dl); el('dd', null, v, dl); };
-      row(t('fx.d.path'), f.path.map((s) => stationLabel(s, t)).join(' → '));
+      row(t('fx.d.path'), (f.path || []).map((s) => stationLabel(s, t)).join(' → ') || '–');
       const route = root.FLOW_PROGRESS && root.FLOW_PROGRESS.laneRoute(f.lane);
       if (route) {
         el('dt', null, t('fx.d.progress'), dl);

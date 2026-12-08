@@ -425,5 +425,22 @@
     "open": 0,
     "items": []
   },
+  "dora": {
+    "windowDays": 0.03435502047453704,
+    "deployments": 0,
+    "deploymentFrequency": null,
+    "productionChanges": 0,
+    "changeFailures": 0,
+    "pendingChanges": 0,
+    "changeFailureRate": null,
+    "restored": 0,
+    "openFailures": 0,
+    "mttrP50Seconds": null,
+    "mttrP90Seconds": null,
+    "leadChanges": 0,
+    "leadUnmeasured": 0,
+    "leadTimeForChangesP50Seconds": null,
+    "leadTimeForChangesP90Seconds": null
+  },
   "outerLoop": false
 }
