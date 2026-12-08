@@ -482,17 +482,25 @@ const (
 
 // HarnessKind names why Decide counts a delta as a harness change: HarnessGlob
 // when any refused path is named by harnessGlobs, otherwise
-// HarnessDependencyKeyFile, or "" when no path is a harness change. It reads
-// the same rule as Decide and changes no decision.
+// HarnessDependencyKeyFile (also for accepted version updates that together
+// exceed project.MaxDependencyVersionChanges), or "" when no path is a
+// harness change. It reads the same rule as Decide and changes no decision.
 func HarnessKind(v project.Verification, changes []Change) string {
-	kind := ""
+	kind, updates := "", 0
 	for _, change := range changes {
-		if !v.MatchesHarness(change.Path) || versionUpdate(v, change) {
+		if !v.MatchesHarness(change.Path) {
+			continue
+		}
+		if versionUpdate(v, change) {
+			updates += len(change.DependencyVersions)
 			continue
 		}
 		if v.MatchesHarnessGlobs(change.Path) {
 			return HarnessGlob
 		}
+		kind = HarnessDependencyKeyFile
+	}
+	if kind == "" && updates > project.MaxDependencyVersionChanges {
 		kind = HarnessDependencyKeyFile
 	}
 	return kind

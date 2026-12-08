@@ -218,3 +218,24 @@ func TestPropertyVersionUpdateDeltaDecides(t *testing.T) {
 		}
 	}
 }
+
+func TestHarnessKindCoversTooManyVersionUpdates(t *testing.T) {
+	v := testPod().Verification
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml"}}
+	var changes []Change
+	for i := 0; i < 2; i++ {
+		path := fmt.Sprintf("m%d/pom.xml", i)
+		c := Change{Path: path, VersionOnly: true}
+		for j := 0; j < project.MaxDependencyVersionChanges/2+1; j++ {
+			c.DependencyVersions = append(c.DependencyVersions, project.DependencyVersionChange{Path: path, GroupID: "g", ArtifactID: fmt.Sprintf("a%d", j), From: "1", To: "2"})
+		}
+		changes = append(changes, c)
+	}
+	if HarnessKind(v, changes) != HarnessDependencyKeyFile || HarnessKind(v, changes[:1]) != "" {
+		t.Fatal(HarnessKind(v, changes), HarnessKind(v, changes[:1]))
+	}
+	decision := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(v.Repeat, candidate), Changes: changes})
+	if decision.Reason != "harness-changed" {
+		t.Fatal(decision.Reason)
+	}
+}
