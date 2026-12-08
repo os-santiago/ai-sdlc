@@ -162,10 +162,13 @@ verification and review then decide, exactly as for any candidate. A run that
 SCC ended on its time budget exits 26 and is exported the same way, when the
 claim still has room for the export and capture, and so is a run that SCC
 ended on its livelock detection (its exit 23). The launcher's kill at
-`maxSeconds` (124) and every other nonzero exit still stop before export. See
+`maxSeconds` (124) and every other nonzero exit still stop before export. A
+generation whose model call failed at the provider or its deadline is stopped
+by the controller (exit 27) and exported the same way when it holds a change. See
 [step-budget exit 25](executor-failure-diagnostics.md#step-budget-exit-25),
-[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26) and
-[livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23).
+[time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26),
+[livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23) and
+[model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27).
 
 The offline regression runs the actual SCC process from an immutable executor
 image against a deterministic loopback provider, with no credentials or external

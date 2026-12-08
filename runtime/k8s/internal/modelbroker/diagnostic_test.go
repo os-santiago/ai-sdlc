@@ -105,3 +105,22 @@ func TestPublicationGetsItsBoundWithinTheMailboxWindow(t *testing.T) {
 		t.Fatal("publication bound", deadline.Sub(started))
 	}
 }
+
+// Only a provider or deadline failure, where no response exists, may be
+// followed by ending the worker and exporting its workspace (#1054); every
+// publication step, where a response may have reached the worker, and every
+// authorization, reservation or storage stop may not.
+func TestModelFailureStageNamesOnlyCallsWithoutAResponse(t *testing.T) {
+	for _, stage := range []string{"provider", "deadline"} {
+		if !ModelFailureStage(stage) || SafeFailureStage(stage) != stage {
+			t.Fatal("salvageable stage", stage)
+		}
+	}
+	for _, stage := range []string{"", "unknown", "configuration", "provider-time", "reservation", "claim", "authorization-dispatch", "authorization-dispatch-authority",
+		"completion-commit", "response-envelope", "authorization-publication", "publication", "publication-expired", "publication-after-observation",
+		"publication-worker-exit-124", "acknowledgement", "reservation-budget-exhausted", "request-too-large"} {
+		if ModelFailureStage(stage) {
+			t.Fatal("stage salvaged", stage)
+		}
+	}
+}

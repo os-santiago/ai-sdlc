@@ -75,6 +75,15 @@ saturation 429.
 python3 tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
 ```
 
+`seconds` bounds a whole completion, the invalid-turn retry included. Keep it
+at or below the gateway's per-call budget (`upstream.seconds` in the
+installation, and the derived timeout its benchmark serves): the gateway ends
+the call at its own deadline, so a retry this service plans past it can never
+finish. With `"seconds": 300` behind a 250-second gateway budget, a first
+attempt refused after 71 seconds left its retry 179 seconds, not 229, and the
+call failed as `deadline` (issue #1054; see
+[upstream retries inside the gateway budget](../../docs/operations/executor-failure-diagnostics.md#upstream-retries-inside-the-gateway-budget)).
+
 Bind only to the kind bridge address. In the installation, select the `openai`
 adapter with `url: http://10.89.0.1:18090/v1/chat/completions`, `cidr:
 10.89.0.1/32`, `port: 18090` and the model alias.

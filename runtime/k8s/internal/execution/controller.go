@@ -358,12 +358,14 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 	stage = "execution"
 	dispatcher := modelbroker.Dispatcher{DB: db, Provider: provider, Mailbox: session, Authority: l}
 	var stoppedRequest *modelRequestStop
+	modelFailed := false
 	if err = driveGeneration(ctx, session, func(ctx context.Context) error { _, e := l.Authorize(ctx, scope); return e }, func(ctx context.Context, request modelmailbox.Envelope) error {
 		observed := controllerNow()
 		result, e := dispatcher.Deliver(ctx, scope.AllocationID, prepared.Profile(), request)
 		if e != nil || !result.HandoffConfirmed {
 			stage = "model-" + modelbroker.SafeFailureStage(result.FailureStage)
 			stoppedRequest = newModelRequestStop(request, observed, controllerNow())
+			modelFailed = errors.Is(e, modelbroker.ErrUncertain) && modelbroker.ModelFailureStage(result.FailureStage)
 			return ErrAuthority
 		}
 		return nil
@@ -374,6 +376,9 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 		}
 		if stoppedRequest != nil && strings.HasPrefix(stage, "model-") {
 			stoppedRequest.stop = ControllerError{stage}
+			if modelFailed {
+				return finishAfterModelFailure(ctx, db, l, sessionEnd{session}, *stoppedRequest, &stage)
+			}
 			return record, *stoppedRequest
 		}
 		return record, ControllerError{stage}
@@ -391,7 +396,22 @@ type generationEnd interface {
 	Trace(context.Context) (steptrace.Trace, bool)
 }
 
+// stoppableEnd is a generationEnd whose running worker can be stopped and
+// whose exit can be observed: the original executor session after a failed
+// model call (finishAfterModelFailure).
+type stoppableEnd interface {
+	generationEnd
+	StopWorker(context.Context) error
+	WorkerExit(context.Context) (code int32, exited bool, err error)
+}
+
 type sessionEnd struct{ session *podtransport.Session }
+
+func (e sessionEnd) StopWorker(ctx context.Context) error { return e.session.StopWorker(ctx) }
+
+func (e sessionEnd) WorkerExit(ctx context.Context) (int32, bool, error) {
+	return e.session.WorkerExit(ctx)
+}
 
 func (e sessionEnd) WorkerFailure(ctx context.Context) (string, string, int32, executor.SCCTermination, error) {
 	return e.session.WorkerFailure(ctx)
@@ -405,6 +425,64 @@ func (e sessionEnd) Trace(ctx context.Context) (steptrace.Trace, bool) {
 func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
 	exported, err := e.session.ExportCandidate(ctx)
 	return exported.Bytes(), exported.WorkerExitCode(), err
+}
+
+// modelFailureExit is the driven end of a generation the launcher stopped on
+// the controller's request after a model call failed (finishAfterModelFailure):
+// the worker exited with candidate.ModelFailureExitCode, and stop is the model
+// call stop that the run returns whenever the workspace is not captured.
+type modelFailureExit struct{ stop modelRequestStop }
+
+func (e modelFailureExit) Error() string { return e.stop.Error() }
+
+// modelFailureStopBound bounds the wait for the worker's exit after the stop:
+// the launcher polls for the marker every 100 ms, kills SCC's process group
+// and exits; the rest is the kubelet reporting the terminated container. A
+// variable only for tests.
+var modelFailureStopBound = 30 * time.Second
+
+// modelFailurePoll is the pause between worker exit observations after the
+// stop; a variable only for tests.
+var modelFailurePoll = 500 * time.Millisecond
+
+// finishAfterModelFailure follows a model call that failed at the provider or
+// its deadline (modelbroker.ModelFailureStage) instead of stopping at once
+// (#1054). The broker abandoned that call before any response existed, so
+// nothing is published to the worker for it, and the generation loop has
+// returned, so no other request is read or answered and no tool call runs.
+// The worker, still waiting for the failed call, is stopped (StopWorker), and
+// only an observed exit with the launcher's model-failure code goes on, to
+// finishGeneration: the observation is retained, the terminated worker's
+// workspace is exported and, when it differs from its base (for a repair, the
+// refused candidate), captured for the same independent verification and
+// review as any candidate. Every other outcome (the stop refused, no exit
+// within modelFailureStopBound or the claim, another exit code, an unchanged
+// workspace, no room for the capture) returns stop, the stop the run made
+// before #1054.
+func finishAfterModelFailure(ctx context.Context, db *store.DB, l *Lifecycle, end stoppableEnd, stop modelRequestStop, stage *string) (store.CandidateRecord, error) {
+	if end.StopWorker(ctx) != nil {
+		return store.CandidateRecord{}, stop
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, modelFailureStopBound)
+	defer cancel()
+	for {
+		// A failed observation is repeated within the bound; only the exit
+		// of the originally bound worker instance counts.
+		if code, exited, err := end.WorkerExit(waitCtx); err == nil && exited {
+			if code != candidate.ModelFailureExitCode {
+				return store.CandidateRecord{}, stop
+			}
+			break
+		}
+		timer := time.NewTimer(modelFailurePoll)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return store.CandidateRecord{}, stop
+		case <-timer.C:
+		}
+	}
+	return finishGeneration(ctx, db, l, end, modelFailureExit{stop}, stage)
 }
 
 // finishGeneration decides, after the original worker exited, whether its
@@ -428,16 +506,34 @@ func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
 // close to the claim's end, so its export is cut to keep the capture's own
 // bound (captureBound) before the claim, or the command, ends; when no room
 // is left it stops as capture-claim-lapsed without exporting.
+//
+// A worker the controller stopped after a failed model call (driven is a
+// modelFailureExit, from finishAfterModelFailure) goes the same way with the
+// launcher's model-failure code, which is exported only then: its export is
+// cut like a time-budget run's, and a missing observation, no room for the
+// capture or an unchanged workspace returns the model call stop instead.
 func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd, driven error, stage *string) (record store.CandidateRecord, err error) {
 	ended := int32(0)
+	// modelStop is set only for a worker the controller itself stopped after
+	// a failed model call (modelFailureExit): it is what the run returns when
+	// the workspace is not captured.
+	var modelStop error
 	if driven != nil {
 		var failure nonzeroWorkerExit
-		if !errors.As(driven, &failure) {
+		var modelFailed modelFailureExit
+		if errors.As(driven, &modelFailed) {
+			failure, modelStop = nonzeroWorkerExit{candidate.ModelFailureExitCode}, modelFailed.stop
+		} else if !errors.As(driven, &failure) {
 			return record, ControllerError{*stage}
 		}
 		uid, container, code, scc, observationErr := end.WorkerFailure(ctx)
 		recorded := observationErr == nil && code == failure.code && db.RecordExecutionFailure(ctx, l.durable, uid, container, code) == nil
-		if !candidate.ExportedExitCode(failure.code) || !recorded {
+		if modelStop != nil && !recorded {
+			return record, modelStop
+		}
+		// The model-failure code is exported only for the controller's own
+		// stop; a worker that exits with it otherwise stops as that exit.
+		if !(candidate.ExportedExitCode(failure.code) || modelStop != nil) || !recorded {
 			if observationErr != nil || code != failure.code {
 				scc = executor.SCCTermination{}
 			}
@@ -452,6 +548,12 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		deadline = effective
 	}
 	reserve := deadline.Add(-captureBound)
+	// A stopped generation can end anywhere in the claim: like a time-budget
+	// run its export keeps the capture's bound, and without room for it the
+	// run stops as before, without exporting.
+	if modelStop != nil && time.Until(reserve) < time.Second {
+		return record, modelStop
+	}
 	if ended == candidate.TimeBudgetExitCode && time.Until(reserve) < time.Second {
 		failure := captureFailure{reason: candidate.RefusalClaimLapsed}
 		l.stopped = true
@@ -466,7 +568,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	var exportErr error
 	if err = l.RunEffect(ctx, *stage, func(ctx context.Context, in EffectInput) (store.LifecycleResult, error) {
 		exportCtx := ctx
-		if ended == candidate.TimeBudgetExitCode {
+		if ended == candidate.TimeBudgetExitCode || modelStop != nil {
 			var cancel context.CancelFunc
 			exportCtx, cancel = context.WithDeadline(ctx, reserve)
 			defer cancel()
@@ -491,6 +593,11 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 			trace = &t
 		}
 		cancel()
+	}
+	// A stopped generation that left no change stops as the failed model
+	// call it is, as before.
+	if modelStop != nil && l.Unchanged(exported) {
+		return record, modelStop
 	}
 	if (ended == candidate.StepBudgetExitCode || ended == candidate.LivelockExitCode) && l.Unchanged(exported) {
 		failure := workerFailure{code: ended, recorded: true}

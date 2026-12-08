@@ -37,6 +37,12 @@ attempt, not an automatic replay.
    marker binding Pod UID, assignment digest and source-tree digest. It uses
    no-follow directory-relative access and non-replacing atomic publication.
    Repeated publication fails. The marker is synchronization, not authorization.
+   After a model call fails at the provider or its deadline, the controller can
+   run `/executor-control stop` the same way: it publishes `stop.json`, bound
+   to the Pod UID and assignment digest, and the launcher kills SCC's process
+   group and exits 27 ([model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)).
+   The generated tools can write the same volume, so a stop only ever ends
+   SCC's own run; the controller exports exit 27 only for its own stop.
 3. The PID-1 `/executor` waits at most 60 seconds. It verifies the bound assignment,
    profile, A-Dev policy and deterministic SCC configuration. It rechecks expiry
    after the marker, verifies the tree in its **own filesystem view**, and rejects
@@ -68,10 +74,12 @@ attempt, not an automatic replay.
    its own clocks (SCC exit 22 while both its monotonic and wall-clock readings
    are strictly below SCC's time budget is 25, at or after it 26), never from
    SCC's output or summary files, nor does SCC's livelock exit 23, which the
-   launcher passes through unchanged. See
+   launcher passes through unchanged, nor does its model-failure exit 27 after
+   the controller's stop. See
    [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
-   [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
-   and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
+   [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26),
+   [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23)
+   and [model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27).
 
 The canonical tree digest includes the source commit and every sorted UTF-8 path,
 Git executable mode, byte length and SHA-256 content digest. Its versioned binary

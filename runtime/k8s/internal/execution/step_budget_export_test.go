@@ -30,6 +30,24 @@ type fakeEnd struct {
 	// trace is the step trace the end reads; nil reads none.
 	trace  *steptrace.Trace
 	traces int
+	// The stop after a failed model call (#1054): stopErr refuses it,
+	// running keeps the worker from exiting, and exits counts observations.
+	stopErr      error
+	stops, exits int
+	running      bool
+}
+
+func (e *fakeEnd) StopWorker(context.Context) error {
+	e.stops++
+	return e.stopErr
+}
+
+func (e *fakeEnd) WorkerExit(context.Context) (int32, bool, error) {
+	e.exits++
+	if e.running {
+		return 0, false, nil
+	}
+	return e.code, true, nil
 }
 
 func (e *fakeEnd) Trace(context.Context) (steptrace.Trace, bool) {

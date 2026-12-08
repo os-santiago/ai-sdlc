@@ -23,6 +23,11 @@ Issue/model content cannot choose those capabilities. The sequence is:
    [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
    [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
    and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
+   After a model call that failed at the provider or its deadline, the
+   controller stops the worker (`/executor-control stop`) and exports and
+   captures its exit 27 the same way, only for its own stop and with the
+   failed call's durable ledger state; see
+   [model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27).
 6. Delete acknowledged resources using UID preconditions, including on failure.
 
 Completion is driven by the worker instance, not by a fixed call count, model
