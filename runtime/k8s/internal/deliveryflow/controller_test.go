@@ -265,6 +265,49 @@ func TestScopeRefusals(t *testing.T) {
 	}
 }
 
+// A frozen authority policy claims nothing, as intake observes nothing: a
+// queued run stays queued (never stopped or lost) across polls, a merge
+// found during the freeze is still recorded, and the next poll after the
+// policy is unfrozen delivers.
+func TestFrozenPolicyClaimsNothingUntilUnfrozen(t *testing.T) {
+	for name, queuedBefore := range map[string]bool{"queued before the freeze": true, "merged during the freeze": false} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.journal.addMerge("merge-"+strings.Repeat("a", 64), []string{"rest-villains/src/main/java/Villain.java"}, nil)
+			if queuedBefore {
+				if err := h.c.enqueue(context.Background(), h.installed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.installed.Frozen = true
+			for poll := 0; poll < 3; poll++ {
+				state, err := h.c.PollOnce(context.Background())
+				run := h.journal.run("rest-villains")
+				if err != nil || state != "delivery-policy-frozen" || run == nil || run.State != store.DeliveryQueued || run.Token != "" {
+					t.Fatal(poll, state, err, run)
+				}
+			}
+			if h.order() != "" || len(h.pipelines.created) != 0 || len(h.registry.calls) != 0 {
+				t.Fatal("a frozen policy sent an effect", h.order(), h.pipelines.created)
+			}
+			h.installed.Frozen = false
+			state, err := h.c.PollOnce(context.Background())
+			if run := h.journal.run("rest-villains"); err != nil || state != "delivery-succeeded" || run.State != store.DeliverySucceeded {
+				t.Fatal("the queued run is not delivered once unfrozen", state, err, run)
+			}
+		})
+	}
+	// The freeze is checked before the dependency-refresh readiness, so a
+	// frozen controller reads nothing from the cluster either.
+	h := newHarness(t)
+	h.c.Settings.DependencyRefresh = true
+	h.c.TaskEgress = func(context.Context) (string, error) { t.Fatal("frozen controller read the Task"); return "", nil }
+	h.installed.Frozen = true
+	if state, run := h.deliverVillains(t); state != "delivery-policy-frozen" || run == nil || run.State != store.DeliveryQueued {
+		t.Fatal(state, run)
+	}
+}
+
 func TestBuildOutcomes(t *testing.T) {
 	for name, c := range map[string]struct {
 		status func(name string) map[string]any
