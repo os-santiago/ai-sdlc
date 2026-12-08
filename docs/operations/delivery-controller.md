@@ -65,6 +65,44 @@ the progress bars count the four delivery milestones (11 instead of 7).
 `console.productionUrl`, the production link of the per-flow view; the
 installer checks it against the chart's grammar before any effect.
 
+### Production link
+
+With `--delivery` and `--flow-console` and without `--production-url`, the
+installer derives the link. It does not have to be recorded, so it cannot
+go stale when the cluster is recreated and the node address changes:
+
+- **Port:** the `nodePort` of the first `delivery.modules[]` entry, in
+  declaration order, that declares one
+  ([manifest field](project-manifest-installation.md#delivery)). The
+  quarkus example declares 30084 for `rest-villains`, which is the
+  production role's NodePort.
+- **Address:** the `InternalIP` of the kind node `<cluster>-control-plane`,
+  read-only with `kubectl get node` on every `local` run. kind sets it to
+  the node container's address on its network, which the host reaches.
+- **URL:** `http://<address>:<nodePort>/`, checked against the chart's
+  grammar and printed to standard error as `productionUrl`.
+
+`plan` reads no cluster. It reports `productionUrl` with `source`
+(`derived`), `module`, `nodePort` and `url` (with the address left as
+`<control-plane address>`), and renders its preview with the TEST-NET-1
+placeholder `192.0.2.1`. When `--production-url` is given, it always wins,
+the node is not read, and `plan` reports `{"source": "flag", "url": ...}`.
+
+When the link cannot be derived, the installer refuses with a reason code.
+Pass `--production-url` explicitly to proceed:
+
+| Reason code | When |
+|---|---|
+| `production-url-no-node-port` | No delivery module declares a `nodePort` (before any effect) |
+| `production-url-not-kind` | The target is not a kind cluster (before any effect; delivery needs `--tekton-ci`, which is kind-only today) |
+| `production-url-no-node-address` | `local` cannot read an IPv4 `InternalIP` on the control-plane node (after the cluster is ready, before the chart is applied) |
+
+A manifest whose `nodePort` is outside 30000–32767 or not an integer is
+refused before any effect, and the pinned migrator validates it again.
+Before this change, `--delivery --flow-console` without `--production-url`
+installed the console with no production link. It now needs a `nodePort`
+in the manifest or an explicit `--production-url`.
+
 The installer creates the database credential the same way as the flow
 console's:
 

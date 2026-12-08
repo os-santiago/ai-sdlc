@@ -38,6 +38,11 @@ Reference measurements on the sample repositories are in
   --images /tmp/ai-sdlc-images/images.lock.json --flow-console
 ```
 
+- **Production link.** With `--delivery` on kind, the console links
+  production at `http://<control-plane address>:<nodePort>/`. The installer
+  derives it from the manifest's `delivery.modules[].nodePort`, so you do not
+  pass `--production-url` (see
+  [production link](operations/delivery-controller.md#production-link)).
 - **Console image pin.** The installer reads `console-images.json` beside the
   image lock. Resolve both from a signed `containers` run on `main` before the
   first install (see [enable the console](operations/flow-console.md#with-the-installer)):

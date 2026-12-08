@@ -83,6 +83,55 @@ func TestDeliverySoakSecondsIsOmittedAtZeroAndBound(t *testing.T) {
 	}
 }
 
+// A module's node port of 0 (the default) is not encoded, so a delivery
+// section written before nodePort existed keeps its canonical bytes and
+// digest; a declared port is bound into the digest, must lie in the service
+// node port range and is unique across modules.
+func TestDeliveryNodePortIsOmittedAtZeroBoundAndUnique(t *testing.T) {
+	m := withDelivery()
+	if strings.Contains(string(m.Canonical()), "nodePort") {
+		t.Fatal("a zero node port is encoded")
+	}
+	explicit := strings.Replace(string(m.Canonical()), `"port":8084`, `"nodePort":0,"port":8084`, 1)
+	if parsed, err := ParseManifest([]byte(explicit)); err != nil || parsed.Digest() != m.Digest() {
+		t.Fatal("an explicit zero node port changed the digest", err)
+	}
+	declared := withDelivery()
+	declared.Delivery.Modules[0].NodePort = 30084
+	raw := declared.Canonical()
+	parsed, err := ParseManifest(raw)
+	if err != nil || !strings.Contains(string(raw), `"nodePort":30084`) || parsed.Delivery.Modules[0].NodePort != 30084 ||
+		declared.Digest() == m.Digest() {
+		t.Fatal("node port round trip", err)
+	}
+	if section, _ := parsed.DeliverySection(); section.Modules[0].NodePort != 30084 {
+		t.Fatal("the delivery section copy lost the node port")
+	}
+	for _, port := range []int{MinDeliveryNodePort, MaxDeliveryNodePort} {
+		bound := withDelivery()
+		bound.Delivery.Modules[0].NodePort = port
+		if err := parsesDelivery(t, bound); err != nil {
+			t.Fatalf("node port %d refused: %v", port, err)
+		}
+	}
+	for _, port := range []int{-1, 1, 8084, MinDeliveryNodePort - 1, MaxDeliveryNodePort + 1, 65536} {
+		bad := withDelivery()
+		bad.Delivery.Modules[0].NodePort = port
+		if err := parsesDelivery(t, bad); err == nil {
+			t.Fatalf("node port %d accepted", port)
+		}
+	}
+	both := withDelivery()
+	both.Delivery.Modules[0].NodePort, both.Delivery.Modules[1].NodePort = 30084, 30083
+	if err := parsesDelivery(t, both); err != nil {
+		t.Fatal("distinct node ports refused", err)
+	}
+	both.Delivery.Modules[1].NodePort = 30084
+	if err := parsesDelivery(t, both); err == nil {
+		t.Fatal("a node port shared by two modules accepted")
+	}
+}
+
 // An absent section leaves every existing manifest's canonical bytes and
 // digest unchanged: the same pinned digests as before the section existed.
 func TestAbsentDeliveryKeepsCanonicalFormAndDigest(t *testing.T) {
@@ -492,7 +541,8 @@ func TestQuarkusExampleDeclaresDelivery(t *testing.T) {
 		t.Fatalf("unexpected delivery example: %+v", d)
 	}
 	module, ok := d.Module("rest-villains")
-	if !ok || module.Port != 8084 || !slices.Contains(module.Smoke, "/q/health/ready") ||
+	// The production role exposes rest-villains on NodePort 30084.
+	if !ok || module.Port != 8084 || module.NodePort != 30084 || !slices.Contains(module.Smoke, "/q/health/ready") ||
 		len(d.SelectModules([]string{"rest-villains/src/main/java/A.java"})) != 1 {
 		t.Fatalf("unexpected delivery module: %+v", module)
 	}

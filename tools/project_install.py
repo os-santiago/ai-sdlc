@@ -116,6 +116,26 @@ def delivery_scope(manifest, environment):
     return {'namespace': delivery['namespace']}
 
 
+# The Kubernetes default service node port range (project.MinDeliveryNodePort
+# and project.MaxDeliveryNodePort).
+NODE_PORTS = range(30000, 32768)
+
+
+def delivery_node_port(manifest):
+    """The first delivery module, in declaration order, that declares the
+    NodePort its production Service listens on: {'module', 'nodePort'}, or
+    None when no module declares one. The pinned migrator validates the
+    field strictly; a malformed value is refused here before any effect."""
+    for module in (manifest.get('delivery') or {}).get('modules') or []:
+        port = module.get('nodePort') if isinstance(module, dict) else None
+        if port is None or port == 0:
+            continue
+        if type(port) is not int or port not in NODE_PORTS:
+            raise ValueError('The project manifest delivery.modules[].nodePort must be a node port from 30000 to 32767')
+        return {'module': module.get('name'), 'nodePort': port}
+    return None
+
+
 # The pinned in-cluster delivery registry (deploy/ansible production role,
 # runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime values delivery.registry).
 DELIVERY_REGISTRY = 'registry.ai-sdlc-delivery.svc.cluster.local:5000'
