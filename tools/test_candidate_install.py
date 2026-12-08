@@ -66,7 +66,7 @@ class CandidateInstallTests(unittest.TestCase):
                     with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                          patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
                          patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
-                         patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
+                         patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
                          patch.object(install, 'configure_identities') as identities, \
                          patch.object(candidate_install, 'model_credentials') as credentials:
                         expected = (PassedBudgetGate if allowed else subprocess.CalledProcessError if label == 'api-error'

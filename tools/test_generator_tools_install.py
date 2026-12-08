@@ -203,7 +203,7 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                  patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
                  patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
-                 patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
+                 patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
                  patch.object(install.kind_nodes, 'validate_options', return_value=None), \
                  patch.object(install, 'shadow_intake_config', return_value={}), \
                  patch.object(install, 'configure_identities', return_value=identities), \

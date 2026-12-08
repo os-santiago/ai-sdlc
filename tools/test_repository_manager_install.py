@@ -428,7 +428,7 @@ class LocalInstallTests(unittest.TestCase):
             with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                  patch.object(installer, 'tools', return_value={n: n for n in ('helm', 'kind', 'kubectl')}), \
                  patch.object(installer.shutil, 'which', return_value='/fixture/provider'), \
-                 patch.object(installer, 'host_prerequisites'), patch.object(installer, 'run', side_effect=run), \
+                 patch.object(installer, 'host_prerequisites'), patch.object(installer, 'resource_preflight', return_value=None), patch.object(installer, 'run', side_effect=run), \
                  patch.object(installer.kind_nodes, 'validate_options', return_value=None), \
                  patch.object(installer, 'configure_identities',
                               return_value={'authority': {'policyJSON': json.dumps({'repository': 'os-santiago/ai-sdlc'})}}), \

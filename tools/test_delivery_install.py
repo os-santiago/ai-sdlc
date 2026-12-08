@@ -118,8 +118,12 @@ class DeliveryOptionTests(unittest.TestCase):
         self.assertNotIn('deliveryStation', plain)
         self.assertNotIn('delivery', plain_values)
         self.assertEqual(json.loads(plain_values['authority']['policyJSON'])['environment'], 'ai-sdlc-production')
-        # Without the option the plan output is otherwise identical.
-        self.assertEqual({k: v for k, v in plan.items() if k != 'deliveryStation'}, plain)
+        # Without the option the plan output is otherwise identical, except
+        # that the host resource estimate counts the delivery station.
+        self.assertIn('delivery', [c['component'] for c in plan['resourceBudget']['estimate']['contributors']])
+        self.assertNotIn('delivery', [c['component'] for c in plain['resourceBudget']['estimate']['contributors']])
+        self.assertEqual({k: v for k, v in plan.items() if k not in ('deliveryStation', 'resourceBudget')},
+                         {k: v for k, v in plain.items() if k != 'resourceBudget'})
         if helm() is not None:
             # The switch adds only the delivery controller's documents.
             import yaml
@@ -219,6 +223,10 @@ class DeliveryOptionTests(unittest.TestCase):
                 tekton = patch.object(install.tekton_ci_install, 'install', side_effect=lambda *a, **k: captured['events'].append('tekton-ci') or {})
                 tekton.start()
                 self.addCleanup(tekton.stop)
+                # The host resource preflight has its own tests (test_host_resources_install).
+                preflight = patch.object(install, 'resource_preflight', return_value=None)
+                preflight.start()
+                self.addCleanup(preflight.stop)
                 with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                      patch.object(install.project_install, 'compile_installation', side_effect=compile_installation), \
                      patch.object(install, 'identity_material', side_effect=material), \

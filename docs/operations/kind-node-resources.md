@@ -15,6 +15,9 @@ it creates the cluster and reconciles them on every later run.
 | `--tekton-ci-candidate-pods N` | 1 | Tekton CI candidate-code (`build-test`) pods that may run at once (1 to 32). Requires `--tekton-ci`. |
 | `--tekton-ci-fetch-pods N` | 1 | Tekton CI fetch pods that may run at once (1 to 32). Requires `--tekton-ci`. |
 
+| `--resource-check MODE` | `enforce` for `local`, `warn` for `plan` | Host memory, CPU and disk preflight against the planning peak of the selected options: `enforce` refuses a new cluster the host cannot hold, `warn` reports it and continues, `off` skips it. See [host resource budget](#host-resource-budget). |
+| `--resource-margin PERCENT` | 5 | Memory kept free on top of the planning peak, in percent of the host's `MemTotal` (0 to 50). |
+
 `./install.sh plan` validates the same options and prints the resulting
 `nodeResources` and pid budget without touching a cluster. The report of
 `./install.sh local` records the observed values per node under
@@ -34,6 +37,108 @@ v2 host; a cgroup v1 host is refused before any change.
 `podman update` cannot remove a cap (`--memory 0` and `--cpus 0` leave it in
 place), so to lift one either pass a larger value (up to the host's memory or
 CPU count) or recreate the cluster.
+
+## Host resource budget
+
+A kind cluster shares the host kernel, and with no `--node-memory` cap
+nothing bounds what it takes from the host. On 2026-12-07 a recreate of the
+quarkus evaluation cluster was killed by a host out-of-memory condition in
+the middle of `./install.sh local`. At that moment the kind nodes, the
+in-cluster repository manager (about 2.1 GiB), full Maven dependency fills
+and verification pods were all running. The installer therefore compares
+the whole selected feature set with the host before it changes anything
+(issue #1056).
+
+**The model.** One committed table,
+[`runtime/k8s/deploy/local/resource-budget.json`](../../runtime/k8s/deploy/local/resource-budget.json),
+gives a planning peak per feature. `tools/host_resources.py` sums the rows
+the options select:
+
+| Row | Selected by | Memory | CPUs | Disk | Basis |
+| --- | --- | --- | --- | --- | --- |
+| kind control-plane node | always | 1.5 GiB | 1 | 4 GiB | estimate: system pods, containerd, node image |
+| runtime components and database | always | 3.5 GiB | 1 | 6 GiB | chart: component memory limits (3 GiB) plus 512 MiB for PostgreSQL |
+| kind worker nodes | `--workers N`, per worker | 512 MiB | 0 | 4 GiB | estimate: kubelet, containerd, offline runtime, images again |
+| sandboxed executors | candidate or verification | 4 GiB (6 GiB with a manifest `generation.toolchain`) | 1 | 2 GiB | chart: executor namespace quota |
+| independent reviewers | `--independent-review` | 2 GiB | 0.5 | 1 GiB | chart: reviewer namespace quota |
+| verification runs | verification | 2 GiB, or 3 x (memory + service memory) of the project manifest | 1 | 4 GiB | chart: verifier quota for the three concurrent runs |
+| Tekton Pipelines controllers | `--tekton-ci` | 512 MiB | 0.5 | 2 GiB | estimate |
+| Tekton CI candidate pods | per `--tekton-ci-candidate-pods` | 3 GiB | 0.5 | 0 | planning peak of a Maven step (request 2 GiB, limit 6 GiB) |
+| Tekton CI fetch pods | per `--tekton-ci-fetch-pods` | 3 GiB | 0.5 | 0 | planning peak of a full Maven dependency fill |
+| Tekton CI Maven caches | per `--tekton-ci-repository` | 0 | 0 | 10 GiB | estimate: cache, source claims, sealed caches |
+| browser pipelines | manifest `tekton.modules` with `browser: true` | 2 GiB | 0.5 | 4 GiB | estimate |
+| in-cluster repository manager | `--repository-manager nexus` | 2,112 MiB | 0.5 | 20 GiB | `repository_manager_install` memory constant (not repeated in the table); chart storage |
+| dependency proxy | `--dependency-proxy` | 128 MiB | 0.25 | 20 GiB | chart storage |
+| flow console | `--flow-console` | 256 MiB | 0.1 | 0 | chart limit |
+| delivery controller and production workload | `--delivery` | 1.25 GiB | 0.5 | 4 GiB | chart limit plus 1 GiB for the production deployment |
+| dependency overlay claims | `--dependency-overlay` | 0 | 0 | `--dependency-overlay-size` | its runs use the fetch quota, already counted |
+
+The values are planning figures, not measurements of one host. Rows taken
+from the chart (quotas, limits, storage sizes) are tied to it by
+`tools/test_host_resources_install.py`, so a chart change that moves them
+fails the tests until the table follows. The repository manager's memory is
+the constant its own check uses (`--node-memory` must hold it next to a node,
+and so must `MemTotal`), so it is counted once. With `--shared-storage`, the
+caches and overlay claims count against the shared host directory
+(`<state>/shared`); otherwise they count against the container storage.
+
+With `--node-memory`, memory on capped nodes counts at most the caps: the
+single node as a whole, or each worker (the control-plane stays uncapped).
+Past a cap the kernel kills pods inside that node, not processes on the
+host. When the capped load is above the caps, the installer prints a warning
+(`nodeMemoryCap.warning`) but does not refuse, because the host stays
+protected.
+
+**The check.** The installer reads the host:
+
+- `MemAvailable` and `MemTotal` from `/proc/meminfo`;
+- the CPUs the installer may run on;
+- the free space of the container storage root (`podman info` `GraphRoot`
+  or `docker info` `DockerRootDir`) and, with shared storage, of the state
+  directory.
+
+It finds a shortfall when:
+
+- the planning peak plus the margin (`--resource-margin`, 5% of `MemTotal`
+  by default) exceeds `MemAvailable`;
+- the CPU estimate exceeds the CPU count;
+- for a new cluster, the disk estimate of a filesystem plus 5 GiB exceeds
+  its free space. Paths on one filesystem share its free space.
+
+| Mode | New cluster with a shortfall | Existing cluster with a shortfall |
+| --- | --- | --- |
+| `enforce` (default for `local`) | Refused before any effect: before the throwaway container of the delivery manifest check, any `--configure-host` change and the kind cluster. | Warning only: the cluster already runs its workload, so refusing would not lower it. Disk is not counted. |
+| `warn` (default for `plan`) | Warning, the run continues | Warning |
+| `off` | No host read | No host read |
+
+The refusal names the largest contributors and the remedies that apply to
+the options:
+
+- stop other workloads on the host;
+- lower `--workers` or the Tekton CI pod quotas;
+- use an existing manager (`--repository-manager-url`) instead of
+  `--repository-manager nexus`;
+- cap the nodes with `--node-memory`;
+- for disk, free space or move the container storage;
+- or accept the risk with `--resource-check warn`.
+
+`./install.sh plan` prints the estimate as `resourceBudget` (rows, totals,
+mode and margin) and the comparison with the host on standard error. The
+JSON stays deterministic, so plans can be compared byte for byte. A plan
+reads no container runtime, so it checks memory, CPUs and the shared
+directory but not the container storage (`diskNotObserved`). Run
+`./install.sh plan --resource-check enforce` with the same options for a
+dry-run check that fails like `local` would. The report of `./install.sh
+local` records the observation and verdict under `hostResources`.
+
+The quarkus evaluation example
+(`deploy/ansible/local-evaluation/examples/quarkus.yml`, with two workers,
+shared storage, so two candidate and two fetch pods, and the rest-villains
+manifest) has a planning peak of 35.4 GiB of memory, 8 CPUs, 47 GiB of
+container storage and 10 GiB of shared caches. The 2026-12-07 recreate,
+with the repository manager added, plans 37.4 GiB. With the 5% margin of
+a 56 GiB host it needs about 40.2 GiB available, so the check refuses it on
+a host with less available memory than that, before any effect.
 
 ## Why
 

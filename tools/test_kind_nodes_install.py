@@ -98,7 +98,7 @@ class DesiredResourceTests(unittest.TestCase):
             self.assertIsNotNone(kind_nodes.validate_options(SimpleNamespace(command='plan', platform='kind', node_pids_limit=None,
                                                                              node_memory=None, node_cpus=None), Path(root)))
         with patch.object(install, 'tools', side_effect=AssertionError('no tool bootstrap')), \
-             patch.object(install, 'host_prerequisites', side_effect=AssertionError('no host change')), \
+             patch.object(install, 'host_prerequisites', side_effect=AssertionError('no host change')), patch.object(install, 'resource_preflight', return_value=None), \
              patch.object(kind_nodes, 'require_cgroup_v2', side_effect=ValueError('cgroup v1 host')), \
              self.assertRaisesRegex(ValueError, 'cgroup v1'):
             install.main(['local', '--configure-host'])
@@ -585,7 +585,7 @@ class InstallerWiringTests(unittest.TestCase):
             with patch.dict(os.environ, XDG_STATE_HOME=directory), \
                  patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
                  patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
-                 patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
+                 patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
                  patch.object(install, 'read_resource', return_value=policy), \
                  patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster), \
                  patch.object(offline_runtime, 'install', side_effect=AssertionError('nodes first')), extra:
