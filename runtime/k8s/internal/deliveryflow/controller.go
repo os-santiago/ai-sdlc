@@ -105,6 +105,8 @@ type Controller struct {
 	// with when; they are left out of the next polls for unverifiedRetry so
 	// they never hold back the merges after them.
 	unverified map[string]time.Time
+	// heldDetail is the last logged set of held modules.
+	heldDetail string
 }
 
 // unverifiedRetry is how long an unverifiable merge is left out.
@@ -204,16 +206,50 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 	if c.Settings.DependencyRefresh && !c.refreshReady(ctx) {
 		return "delivery-refresh-not-ready", nil
 	}
+	// The claim never takes a run of a module with a quarantine no operator
+	// cleared (the journal's own condition, so it is atomic with the claim):
+	// such runs stay queued while other modules deliver.
 	run, ok, err := c.Journal.ClaimDelivery(ctx, c.settings().Lease)
 	if err != nil {
 		return "", ErrDeliveryFlow
 	}
 	if !ok {
-		return "delivery-idle", nil
+		return c.held(ctx, inst)
 	}
 	state, err := c.deliver(ctx, inst, &run)
 	c.log("delivery-" + state + " module=" + run.Module + " revision=" + run.SourceSHA[:12])
 	return "delivery-" + state, err
+}
+
+// held reports a poll that claimed nothing: delivery-module-quarantined, with
+// one line per held module, when a quarantine holds queued runs, else
+// delivery-idle. A quarantine that holds no queued run is reported only by
+// the operator's list-quarantines (and the flow console andon).
+func (c *Controller) held(ctx context.Context, inst Installed) (string, error) {
+	quarantines, err := c.Journal.DeliveryQuarantines(ctx, inst.Repository)
+	if err != nil {
+		return "", ErrDeliveryFlow
+	}
+	state := "delivery-idle"
+	seen := map[string]bool{}
+	var lines []string
+	for _, q := range quarantines {
+		// The list is newest first within a module: the first names it.
+		if q.Held == 0 || seen[q.Module] {
+			continue
+		}
+		seen[q.Module] = true
+		state = "delivery-module-quarantined"
+		lines = append(lines, "delivery-module-quarantined module="+q.Module+" run="+q.RunID+" reason="+q.Reason+" held="+strconv.Itoa(q.Held))
+	}
+	// The state is reported every poll; the detail only when it changes.
+	if detail := strings.Join(lines, "\n"); detail != c.heldDetail {
+		c.heldDetail = detail
+		for _, line := range lines {
+			c.log(line)
+		}
+	}
+	return state, nil
 }
 
 // enqueue records the runs of every new verified merge of the repository.

@@ -156,7 +156,10 @@ poll does three things:
      one is recorded already superseded.
 3. **Claim and deliver** at most one run, oldest first. A module never has two
    claimed runs: a partial unique index enforces it, even under ties of
-   merge time. The scope is checked again at claim time.
+   merge time. A module with an uncleared quarantine has none either: its
+   runs stay queued until an operator clears it
+   ([quarantine hold](#quarantine-hold)). The scope is checked again at claim
+   time.
 
    **Authority freeze.** While the authority policy is frozen (`freeze:
    true`, for example `./install.sh local --profile maintenance`), the
@@ -325,6 +328,101 @@ Outcomes:
 
 The journal's primary key is (run, kind), so a second rollback of a run is
 refused.
+
+## Quarantine hold
+
+A run ends `quarantined` when production may be in a state nobody has
+confirmed:
+
+- `uncertain`: a claim lapsed after a `patch` or `rollback` intent, or the
+  patch outcome is unknown;
+- `rollback-uncertain`: the rollback was refused, lost or left uncertain;
+- `recovery-failed`: the rollback was applied but production still fails its
+  smoke checks (after a smoke or soak failure).
+
+Delivering the next merge of that module on top of such a Deployment would
+compound the problem, so the quarantine **holds the module**:
+
+- **Nothing is claimed for the module.** The claim itself
+  (`store.ClaimDelivery`) skips every queued run of a module with a blocking
+  quarantine, in the same statement that claims, so no poll can race it.
+  Nothing is built, released or patched for that module.
+- **Runs stay queued, never lost.** New merges of the module are still
+  recorded; the supersede rule still applies, so after the clear only the
+  newest queued run is delivered (it carries the older changes).
+- **Other modules continue.** Their runs are claimed and delivered as usual.
+- **Deterministic state.** A poll that claims nothing while a quarantine
+  holds queued runs returns `delivery-module-quarantined` (logged every poll
+  by the controller loop, like `delivery-policy-frozen`), and logs one line
+  per held module when the set of held modules changes:
+  `delivery-module-quarantined module=<m> run=<quarantined run> reason=<reason> held=<queued runs>`.
+  A quarantine that holds no queued run leaves the poll `delivery-idle`.
+- **Journal state, not process state.** The hold is computed from the
+  journal on every claim, so a restarted controller holds the same modules.
+
+A quarantine **blocks** its module until one of these follows it:
+
+- an operator's clear of that run, or of a later quarantined run of the same
+  module (a clear covers every quarantine of the module that finished at or
+  before the run it names);
+- a later `succeeded` run of the module. With the hold in place this cannot
+  happen after a quarantine; it only ends quarantines recorded before
+  migration 0064, so an upgrade does not hold a module that has delivered
+  successfully since.
+
+### Clear a quarantine
+
+Investigate first: compare the module's Deployment and pods with the
+quarantined run's effects (the flow console's lane, or
+`ReadDeliveryEffects`), restore a known image by hand if needed, and confirm
+the smoke paths answer. Then, from the delivery controller's own pod (its
+image has no shell; the command runs the controller binary with its own
+database identity, and prints no credential):
+
+```bash
+controller=$(kubectl -n ai-sdlc-runtime get deploy -l app.kubernetes.io/component=delivery-controller -o name)
+
+# The newest blocking quarantine of each held module.
+kubectl -n ai-sdlc-runtime exec "$controller" -- /component list-quarantines
+
+# Clear the newest quarantined run of the module.
+kubectl -n ai-sdlc-runtime exec "$controller" -- /component clear-quarantine \
+  --run delivery-<64 hex> --actor <operator> \
+  --note "rest-heroes back on the previous image, smoke paths answer 200"
+```
+
+`list-quarantines` prints `ai-sdlc.delivery-quarantines/v1` JSON: for each
+held module, its newest blocking quarantined run (the one to clear; it
+covers the older ones) with its merge, issue, revision, reason, cause,
+finish time and `held` (queued runs of the module).
+`clear-quarantine` prints `ai-sdlc.delivery-quarantine-clear/v1` JSON with
+`recorded`, `clearedAt` and `stillBlocked`. With `stillBlocked: false` the
+next poll claims the module again. `stillBlocked: true` means another
+quarantine of the module still holds it (for example, a clear repeated after
+a later delivery was quarantined again): run `list-quarantines` and clear
+the run it shows.
+
+- **Audited.** A clear is one immutable row of `delivery_quarantine_clears`
+  (migration 0064): the run, the actor (`[A-Za-z0-9][A-Za-z0-9._@-]{0,99}`),
+  the note (1 to 500 bytes, no control characters) and the database time.
+  No role may update or delete it. The `kubectl exec` itself is recorded by
+  the Kubernetes audit log and is limited by RBAC to whoever may exec into
+  the controller's pod.
+- **Idempotent.** Clearing the same run again records nothing
+  (`recorded: false`) and answers the first clear's time; `stillBlocked`
+  still reports the module's current state.
+- **The newest one.** A clear of a run while a later quarantine of the same
+  module still blocks it is refused: clear the newest run that
+  `list-quarantines` shows (it covers the older ones). A run that is not
+  quarantined is refused too.
+
+**Why a controller subcommand, not a GitHub label.** The delivery
+controller has no forge credential and reads no issue content by design;
+honoring a label would add GitHub reads and an actor check to its authority.
+A quarantine also belongs to a module, not to an issue. Like the migrator's
+operator subcommands (`hold-*-upgrade-fence`), the clear is an explicit
+command run by a cluster operator, with the component's existing identity:
+no new role, grant beyond the insert-only clear, Secret or RBAC rule.
 
 ## Dependency refresh
 
@@ -542,7 +640,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 (`tools/dependency_cache_install.py refresh`, see
 [dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
-## Journal (migrations 0052, 0062 and 0063)
+## Journal (migrations 0052, 0062, 0063 and 0064)
 
 `delivery_runs`:
 
@@ -582,10 +680,19 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   `not-sent`;
 - the release effect carries the release record.
 
+`delivery_quarantine_clears` (0064):
+
+- one immutable row per cleared quarantined run: `run_id`, `actor`, `note`
+  and `cleared_at` (the database time; not granted);
+- the INSERT policy admits only a run in state `quarantined`; no UPDATE or
+  DELETE grant exists for any role;
+- the flow console reads only `run_id` and `cleared_at`.
+
 The role `aisdlc_delivery_controller` exists only while `passwords.json`
 names it. Its grants (`store.deliveryPrivileges`):
 
-- Owns the journal through column grants and the 0052 row policies.
+- Owns the journal through column grants and the 0052 row policies, and
+  inserts quarantine clears (`run_id, actor, note`) under the 0064 policies.
 - Reads:
   - `merged_records` and `merge_requests`;
   - `id, candidate_id, repository, payload` of `publication_requests`;
@@ -653,6 +760,8 @@ revision, always 1, because nothing is retried.
 | `soak` (production-verify) | started, progressed | only with a soak window: the soak start, then its end; a failure is progressed with `soak-smoke-failed`, `soak-restart` or `soak-unready`. With a soak, the passing smoke step is progress only and the production-verify verdict follows the soak |
 | `verdict` (every stage reached) | completed, or failed with the diagnostic | the stage's outcome: `build-failed`, `build-timeout`, `image-push-failed`, `registry-unavailable`, `digest-mismatch`, `revision-mismatch`, `patch-precondition`, `patch-failed`, `smoke-failed`, `soak-smoke-failed`, `soak-restart`, `soak-unready` |
 | `rollback` (deploy) | started; then completed with `rolled-back`, or quarantined with `rollback-uncertain` or `recovery-failed` | after a failed rollout, smoke check or soak; attributes `rollback` and `reason` (the cause). A rollback reports only on this step, never on `rollout` |
+| `hold` (build) | blocked with `module-quarantined` | a queued run held by a quarantine of its module, at the later of its creation and the quarantine; like a stale wait, the event exists only while the run is held (the claim ends it) |
+| `quarantine` (the quarantined stage) | progressed with `quarantine-cleared` | an operator's clear of the quarantined run, at the clear time |
 
 The rules a consumer can rely on:
 
@@ -666,8 +775,11 @@ The rules a consumer can rely on:
   (`clock_timestamp()` of the run, effect and finish rows), or 1 ms after the
   module's previous event. No outer event is earlier than its merge, and no
   event uses the controller's clock.
-- **Blocks.** The controller emits no resumable block (an uncertain outcome
-  is a terminal quarantine), so it never needs a `retried` event.
+- **Blocks.** The only block is a held run (`hold`, `module-quarantined`).
+  It is not resumed by a `retried` event: the claim of the run ends it (the
+  event is no longer derived, and the run's later `pipeline` `started` ends
+  the block for a consumer that kept the event). An
+  uncertain outcome is a terminal quarantine.
 - **Stops.** A run stopped without a stage verdict is a `verdict` of the
   stage where it stopped:
   - kind `stopped-safely`: `superseded`, `environment-mismatch`,
@@ -770,6 +882,9 @@ push credential stays mounted only in the `oci-image-append` push step.
   cluster is a separate validation step.
 - **The release record is unsigned.**
 - One delivery at a time (one replica).
+- A quarantine holds its module until an operator clears it; nothing clears
+  it automatically. After an upgrade to 0064, a module whose newest
+  quarantine has no later succeeded run is held at once.
 - Managed Deployments must not use a HorizontalPodAutoscaler or any other
   writer of their spec: a scaling change bumps the generation, and the
   rollout check reports `rollout-failed` (then rolls back or quarantines).

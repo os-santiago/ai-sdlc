@@ -294,7 +294,7 @@ func TestDeliveryVerdictsForEveryStop(t *testing.T) {
 // outerFlowOf merges a delivered inner flow (issue, its work item) with the
 // outer events this package derives from journal runs on that lane, and
 // returns the factory flow with the outer loop configured.
-func outerFlowOf(t *testing.T, issue int, journal func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect)) FactoryFlow {
+func outerFlowOf(t *testing.T, issue int, journal func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect), extra ...func() []flowevent.Event) FactoryFlow {
 	t.Helper()
 	b := newFB(t, issue).admitted().stage(1, "execution", C(), "").delivered(1)
 	lane := func(r *store.FlowDelivery) {
@@ -305,6 +305,9 @@ func outerFlowOf(t *testing.T, issue int, journal func(base time.Time, lane func
 	}
 	runs, effects := journal(b.at.Add(time.Second), lane)
 	events := append(append([]flowevent.Event{}, b.events...), Derive(store.FlowJournal{ObservedAt: b.at.Add(time.Hour), Deliveries: runs, DeliveryEffects: effects}, DeriveOptions{})...)
+	for _, more := range extra {
+		events = append(events, more()...)
+	}
 	flowevent.Sort(events)
 	doc := FactoryFor(events, Status{}, events[len(events)-1].Time.Add(time.Minute), DeriveOptions{OuterLoop: true})
 	for _, f := range doc.Flows {
