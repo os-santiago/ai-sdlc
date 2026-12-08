@@ -186,7 +186,14 @@ func (d *deriver) emit(l link, stage, step, kind, diagnostic string, at time.Tim
 // emitAs is emit with the step used in the event id given separately, for a
 // step label that can change between reads of the same row.
 func (d *deriver) emitAs(idStep string, l link, stage, step, kind, diagnostic string, at time.Time, duration, latency int64, attributes map[string]string, key ...string) {
-	e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID(append([]string{stage, kind, idStep}, key...)...), Time: at.UTC(),
+	d.emitWithID(kind, idStep, l, stage, step, kind, diagnostic, at, duration, latency, attributes, key...)
+}
+
+// emitWithID is emitAs with the kind used in the event id given separately
+// too, for a kind that can change between reads of the same row (a
+// verification refusal whose stop record names already-satisfied).
+func (d *deriver) emitWithID(idKind, idStep string, l link, stage, step, kind, diagnostic string, at time.Time, duration, latency int64, attributes map[string]string, key ...string) {
+	e := flowevent.Event{Version: flowevent.Version, ID: flowevent.NewID(append([]string{stage, idKind, idStep}, key...)...), Time: at.UTC(),
 		Component: flowevent.ComponentOf(stage), Repository: l.repository, Issue: l.issue, WorkItem: l.workItem, Attempt: l.attempt,
 		Stage: stage, Step: name(step), Kind: kind, Work: flowevent.Classify(stage, name(step)), Diagnostic: name(diagnostic), DurationMs: duration, LatencyMs: latency, Attributes: attributes}
 	if e.Validate() == nil {
@@ -659,12 +666,20 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 			d.emit(l, stage, "verdict", flowevent.KindCompleted, "", at, ms(at.Sub(start)), 0, attrs("effects", strconv.Itoa(len(list))), key)
 		case r.State == "failed":
 			kind := flowevent.KindStoppedSafely
+			if verdictReasons[r.Reason] {
+				kind = flowevent.KindFailed
+			}
 			// A verification refused as already satisfied (decision 0067,
 			// issue #1100) is recorded as a refusal, but it names an
 			// outcome rather than a defect of the work: the requested
-			// behaviour already exists, so the flow stopped safely.
-			if verdictReasons[r.Reason] && !(stage == "verification" && r.Decision == project.AlreadySatisfied) {
-				kind = flowevent.KindFailed
+			// behaviour already exists, so the flow stopped safely. Its id
+			// keeps the refusal's kind: a read without the stop record (a
+			// partial journal) derives it as failed, and the first complete
+			// read revises that same event (Collector.Poll) instead of
+			// publishing a second, contradictory verdict.
+			idKind := kind
+			if stage == "verification" && kind == flowevent.KindFailed && r.Decision == project.AlreadySatisfied {
+				kind = flowevent.KindStoppedSafely
 			}
 			// A verification stop recorded since 0050 carries its own time
 			// (the refusal comes after the pods ran and were cleaned up, well
@@ -685,7 +700,7 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 					end = r.CreatedAt
 				}
 			}
-			d.emit(l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0,
+			d.emitWithID(idKind, "verdict", l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0,
 				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list))), key)
 			// An effect that was neither acknowledged nor sealed as not sent
 			// blocks the release manager: the same predicate as
