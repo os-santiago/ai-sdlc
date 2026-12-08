@@ -529,9 +529,9 @@ test it had never compiled, and verification found a compile error in it
 twice, once on the first attempt and once on the repair. Only verification
 gets the candidate overlay with the new release.
 
-So when a `maven-build-test` tool run reports `missingDependencies` and the
-candidate changes at least one `pom.xml` and some other file, the controller
-runs the same module once more within the same call. That second run (the
+So when a `maven-build-test` tool run reports `missingDependencies` with no
+compiler error (no compile signal at all) and the candidate changes at least
+one `pom.xml` and some other file, the controller runs the same module once more within the same call. That second run (the
 **base-dependency check**) uses the candidate without its `pom.xml` sections,
 so the generator's other changes (code and tests) build against the base
 revision's dependency versions. The result keeps the first run's summary and
@@ -546,8 +546,10 @@ Bounds:
 - **Window.** The check runs inside the call's own window and budget
   reservation. It counts as no extra call, and the generation's seconds
   budget is charged for it. It starts only with at least 60 seconds
-  (`BaseDependencyMinSeconds`) of the window left. It stops 5 seconds
-  before the window ends, so the answer still reaches the generator. A
+  (`BaseDependencyMinSeconds`) of the window left. It stops 15 seconds
+  before the window ends (on top of the dispatch's own 10-second margin), so
+  the cancellation of an unfinished run, its journal entry and the answer
+  still fit. A
   check that does not finish is cancelled, and the result says
   `"skipped": "unfinished"`.
 - **Journal.** It is journaled as its own run (its own request digest,

@@ -110,6 +110,7 @@ func TestBaseDependencyCheckOnlyWhenItCanHelp(t *testing.T) {
 	}
 	for name, tc := range map[string]struct{ summary, diff string }{
 		"resolved dependencies": {failingSummary, pomSection + testSection},
+		"compiler errors too":   {strings.Replace(testCompileSummary, `"missingDependencies":false`, `"missingDependencies":true`, 1), pomSection + testSection},
 		"no pom change":         {missingSummary, testSection},
 		"only the pom change":   {missingSummary, pomSection},
 	} {

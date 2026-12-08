@@ -315,8 +315,8 @@ execution controller (worker) ──pods/exec read-tool──┘
   either case (#988).
 - **Base-dependency check.** A `maven-build-test` run of a candidate that
   changes `pom.xml` files usually stops at dependency resolution
-  (`missingDependencies`). The Tekton CI cache holds only the base branch's
-  dependencies, and the candidate overlay is verification's. When that
+  (`missingDependencies`) with no compiler error. The Tekton CI cache holds
+  only the base branch's dependencies, and the candidate overlay is verification's. When that
   happens and the candidate also changes other files, the controller runs the
   module once more within the same call. That run uses the candidate without
   its `pom.xml` sections, against the base dependency versions, and the

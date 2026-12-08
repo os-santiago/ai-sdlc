@@ -21,11 +21,16 @@ const MaxJournaledRuns = 8
 const BaseDependencyMinSeconds = 60
 
 // baseDependencyMinimum is BaseDependencyMinSeconds, and baseDependencyMargin
-// is kept from the call's window after a base-dependency check, for its
-// journal entry and the answer (variables for tests).
+// is kept from the call's window after a base-dependency check, for the
+// cancellation of an unfinished run, its journal entry and the answer
+// (variables for tests). Those cleanups have their own bound (cleanupTimeout)
+// but normally take well under a second; the margin, on top of the
+// dispatch's own (execution toolAnswerMargin), keeps the call's answer in
+// its window unless the API or the journal is degraded, as for the call's
+// own run.
 var (
 	baseDependencyMinimum = BaseDependencyMinSeconds * time.Second
-	baseDependencyMargin  = 5 * time.Second
+	baseDependencyMargin  = 15 * time.Second
 )
 
 // Reasons a base-dependency check did not produce a result.
@@ -38,7 +43,8 @@ const (
 
 // BaseDependencyCheck is the second run of a maven-build-test call whose
 // candidate changes pom.xml files and whose own run stopped at dependency
-// resolution (MavenSummary.MissingDependencies): the tool's offline cache is
+// resolution (MavenSummary.MissingDependencies) without any compiler error,
+// so it gave no compile signal: the tool's offline cache is
 // filled from the base revision, so a release the candidate moves to is
 // usually not in it, and the run could not compile anything. The check runs
 // the same module with the candidate minus its pom.xml sections, against the

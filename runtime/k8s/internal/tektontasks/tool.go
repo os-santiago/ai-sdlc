@@ -267,7 +267,7 @@ func InvokeRebasedTool(ctx context.Context, cluster Cluster, journal ToolJournal
 		Passed: run.passed, Summary: json.RawMessage(run.outcome.Summary)}
 	if request.Pipeline == project.TektonMavenBuildTest {
 		result.Goal, result.Services, result.MavenArgs, result.Browser = MavenGoal, request.Services, request.MavenArgs, request.Browser
-		if run.maven.MissingDependencies && !run.passed {
+		if run.maven.MissingDependencies && !run.passed && len(run.maven.CompilerErrors) == 0 {
 			result.BaseDependencies = baseDependencyCheck(runCtx, cluster, journal, budget, request, call.Digest(), revision, runtimeClass, poll)
 		}
 	}
