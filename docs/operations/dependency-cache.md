@@ -443,6 +443,13 @@ through the manager (pass no `--maven-mirror-url`). The refresh covers
 delivery modules only; fill `tekton.modules` entries that only `build_test`
 builds the same way.
 
+When the local evaluation playbooks restore the Tekton CI cache from a
+backup, they top it up with this fill before seeding the verifier cache from
+it, through the repository manager when one is installed
+([fill after a restore](local-evaluation-automation.md#tekton-cache-fill-after-a-restore)).
+The seed copies the Tekton cache as it is, so it runs only after that fill
+completed; sealing is final.
+
 ### The verifier cache: one operator command
 
 ```bash

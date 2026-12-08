@@ -55,9 +55,11 @@ type journalOuterEvent struct {
 //     revision, modules (the selected module names, sorted and joined by
 //     ":", at most 64 characters) and moduleCount; every later event carries revision and module, and image
 //     once the module's image exists;
-//   - progress steps pipeline, push, patch, rollout and smoke, kind started
-//     or progressed (a failed rollout or smoke check is progressed with its
-//     diagnostic); nothing is started after a stop (no retry exists);
+//   - progress steps pipeline, push, patch, rollout, smoke and soak, kind
+//     started or progressed (a failed rollout, smoke check or soak is
+//     progressed with its diagnostic); nothing is started after a stop (no
+//     retry exists); with a soak window, production-verify's verdict follows
+//     the soak, not the first passing smoke round;
 //   - each stage a module reaches ends with step verdict, completed or failed
 //     with its closed diagnostic;
 //   - a rollback is step rollback of stage deploy (started, then completed
@@ -245,16 +247,34 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 			}
 		}
 	}
+	// With a soak window (a soak effect), the first passing smoke round is
+	// progress only: the soak's end decides production-verify.
+	soak, soaked := effects[store.EffectSoak]
 	if e, ok := effects[store.EffectSmoke]; ok {
 		add(stageProductionVerify, "smoke", flowevent.KindStarted, "", e.CreatedAt, 0, "image", image)
 		if at, duration, done := completed(e); done {
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
 				add(stageProductionVerify, "smoke", flowevent.KindProgressed, "", at, duration, "image", image)
-				verdict(stageProductionVerify, flowevent.KindCompleted, "", at, duration, "image", image)
+				if !soaked {
+					verdict(stageProductionVerify, flowevent.KindCompleted, "", at, duration, "image", image)
+				}
 			case store.OutcomeFailed:
 				add(stageProductionVerify, "smoke", flowevent.KindProgressed, e.Diagnostic, at, duration, "image", image)
 				verdict(stageProductionVerify, flowevent.KindFailed, e.Diagnostic, at, duration, "image", image)
+			}
+		}
+	}
+	if soaked {
+		add(stageProductionVerify, "soak", flowevent.KindStarted, "", soak.CreatedAt, 0, "image", image)
+		if at, duration, done := completed(soak); done {
+			switch soak.Outcome {
+			case store.OutcomeSucceeded:
+				add(stageProductionVerify, "soak", flowevent.KindProgressed, "", at, duration, "image", image)
+				verdict(stageProductionVerify, flowevent.KindCompleted, "", at, duration, "image", image)
+			case store.OutcomeFailed:
+				add(stageProductionVerify, "soak", flowevent.KindProgressed, soak.Diagnostic, at, duration, "image", image)
+				verdict(stageProductionVerify, flowevent.KindFailed, soak.Diagnostic, at, duration, "image", image)
 			}
 		}
 	}

@@ -5,8 +5,9 @@
 // ai-sdlc-maven-image, verifies the pushed image in the pinned delivery
 // registry, records an unsigned release, patches the module's production
 // Deployment conditionally, verifies the rollout by pod image digest, runs
-// HTTP smoke checks, and rolls back at most once when the rollout or the
-// smoke checks fail. No model is involved and no issue content is read.
+// HTTP smoke checks (and, with delivery.soakSeconds, keeps them and the
+// pods' restart and readiness state for a soak window), and rolls back at
+// most once when the rollout, the smoke checks or the soak fail. No model is involved and no issue content is read.
 //
 // Every effect is journaled (store, migration 0052) as an intent under the
 // run's live claim before it is sent, and completed once with its outcome.
@@ -85,11 +86,16 @@ type Deployment struct {
 type PodContainer struct {
 	Name, ImageID string
 	Ready         bool
+	// RestartCount is the container's restart count; the production soak
+	// fails when it grows.
+	RestartCount int32
 }
 
 // Pod is one pod selected by a Deployment.
 type Pod struct {
-	Name        string
+	Name string
+	// UID tells a pod from a later one under the same name.
+	UID         string
 	Ready       bool
 	Terminating bool
 	Containers  []PodContainer
