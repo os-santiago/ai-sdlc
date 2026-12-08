@@ -376,7 +376,11 @@ The controller handles it like the [livelock exit 23](#livelock-exit-23): it
 retains the observation (code 28) first, exports and captures with every bound
 of a clean exit (the store accepts a code-28 export receipt only with the
 code-28 row for the same Pod), and stops as `worker-exit workerExitCode=28`
-if the workspace holds no change. A captured candidate is logged as
+if the workspace holds no change. A salvaged exit 28 can end near the claim's
+end (a continuation cut by the run's own time, then the snapshot restore), so
+its export is cut to keep the capture's own bound like a time-budget run's,
+and without room for it the run stops as `capture-claim-lapsed` without
+exporting. A captured candidate is logged as
 `candidate reconciliation: candidate-captured generationEnded=unbuilt-final-edit
 trace=...`, and the flow console's `execution/candidate` event carries
 `generationEnded=unbuilt-final-edit` and `exitCode` 28. Verification and

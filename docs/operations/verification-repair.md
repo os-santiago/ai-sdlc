@@ -639,14 +639,25 @@ model-failure exits of the first SCC run are returned as before, and a
 continuation's own budget, livelock or stop exit maps the same way (SCC ended
 between steps, so the workspace holds the continuation's completed steps).
 Before each continuation the launcher keeps the finished candidate as a Git
-tree object in the generation's Git directory (written from a private index,
-ignored files included, with the generation's pinned Git environment). A
+tree object in the generation's Git directory, written from a private index
+that starts from the baseline commit, like the candidate the tools send:
+ignored build output (`target/`) is neither kept nor removed, so the snapshot
+stays small. The continuation's time budget is measured again after the
+snapshot. A
 continuation that fails in any other way (for example a provider error, or a
 kill when the run's own time ran out) gets that candidate restored exactly
 and exported, labeled `unbuilt-final-edit`, so half of a fix never replaces
 the finished change. A restore that fails exports the workspace as it is. When
 the candidate cannot be diffed (over 768 KiB) the check cannot tell, and the
 clean exit stands.
+
+Every git call of the tools server and the launcher on the workspace passes
+`--attr-source` with the empty tree and `core.attributesFile=/dev/null`, so no
+filter, textconv or diff driver the generator names in `.gitattributes` runs,
+and forces the `a/` and `b/` diff prefixes, so every section header stays
+readable. The Git directory's own configuration is still read; a generation
+with a shell can write it, which is why a failed restore only exports the
+workspace as it is.
 
 Trust: the build record and SCC's summary (`tool_calls_total`, used to size a
 continuation) live in the generation's state directory, outside the

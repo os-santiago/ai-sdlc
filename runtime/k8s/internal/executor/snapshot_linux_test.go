@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sort"
 	"testing"
 	"time"
 )
@@ -40,7 +39,7 @@ func readTreeFiles(t *testing.T, repo string) map[string]string {
 
 // A continuation that fails gets the finished candidate back exactly
 // (issue #1097): changed files rewritten, deleted files recreated, new
-// files (ignored ones too) removed.
+// files removed; ignored build output is left alone.
 func TestSnapshotRestoresTheFinishedCandidateExactly(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/git"); err != nil {
 		t.Fatal("real Git required for the snapshot test")
@@ -88,17 +87,12 @@ func TestSnapshotRestoresTheFinishedCandidateExactly(t *testing.T) {
 	if err := restoreWorkspace(ctx, parent, tree); err != nil {
 		t.Fatal(err)
 	}
+	// Ignored build output is neither kept nor removed (it is not part of
+	// the candidate); everything else is exactly the finished candidate.
+	want["target/new.log"] = "x\n"
 	got := readTreeFiles(t, repo)
 	if len(got) != len(want) {
-		keys := func(m map[string]string) []string {
-			var k []string
-			for key := range m {
-				k = append(k, key)
-			}
-			sort.Strings(k)
-			return k
-		}
-		t.Fatal(keys(got), keys(want))
+		t.Fatal(got, want)
 	}
 	for name, body := range want {
 		if got[name] != body {
@@ -110,5 +104,53 @@ func TestSnapshotRestoresTheFinishedCandidateExactly(t *testing.T) {
 	}
 	if restoreWorkspace(ctx, parent, "not-a-tree") == nil {
 		t.Fatal("restored an invalid tree id")
+	}
+}
+
+// A filter driver the generator names in .gitattributes, with its command in
+// the Git directory's configuration, never runs in the launcher's snapshot.
+func TestSnapshotRunsNoGeneratorFilter(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repository")
+	for _, dir := range []string{repo, filepath.Join(parent, "tmp")} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := os.WriteFile(filepath.Join(repo, "a.java"), []byte("class A {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeBaseline(ctx, parent, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(parent, "filter-ran")
+	config, err := os.OpenFile(filepath.Join(parent, "git", "config"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = config.WriteString("[filter \"x\"]\n\tclean = touch " + marker + "; cat\n\tsmudge = touch " + marker + "; cat\n")
+	_ = config.Close()
+	for name, body := range map[string]string{".gitattributes": "* filter=x\n", "a.java": "class A { int x; }\n", "b.java": "class B {}\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree, err := snapshotWorkspace(ctx, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.java"), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreWorkspace(ctx, parent, tree); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("a generator filter ran", err)
+	}
+	if body, _ := os.ReadFile(filepath.Join(repo, "a.java")); string(body) != "class A { int x; }\n" {
+		t.Fatal(string(body))
 	}
 }

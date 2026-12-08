@@ -555,7 +555,11 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	if modelStop != nil && time.Until(reserve) < time.Second {
 		return record, modelStop
 	}
-	if ended == candidate.TimeBudgetExitCode && time.Until(reserve) < time.Second {
+	// An unbuilt-final-edit exit can also end near the claim's end: a
+	// build-check continuation cut by the run's own time is salvaged after
+	// its snapshot is restored (issue #1097), so it is bounded the same way.
+	cut := ended == candidate.TimeBudgetExitCode || ended == candidate.UnbuiltFinalEditExitCode
+	if cut && time.Until(reserve) < time.Second {
 		failure := captureFailure{reason: candidate.RefusalClaimLapsed}
 		l.stopped = true
 		stopRefusedCapture(db, l.durable.Claim, failure.reason)
@@ -569,7 +573,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	var exportErr error
 	if err = l.RunEffect(ctx, *stage, func(ctx context.Context, in EffectInput) (store.LifecycleResult, error) {
 		exportCtx := ctx
-		if ended == candidate.TimeBudgetExitCode || modelStop != nil {
+		if cut || modelStop != nil {
 			var cancel context.CancelFunc
 			exportCtx, cancel = context.WithDeadline(ctx, reserve)
 			defer cancel()

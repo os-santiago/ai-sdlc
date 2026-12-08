@@ -17,6 +17,19 @@ import (
 // committed changes stay in the candidate diff.
 const BaselineRef = "refs/ai-sdlc/baseline"
 
+// EmptyTree is Git's empty tree object. Passed as --attr-source, it makes Git
+// read no .gitattributes from the repository, so no filter, textconv or diff
+// driver a generator names there (with a command it set in the Git
+// directory's configuration) runs in a trusted process's git call.
+const EmptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// GitHardening are the leading git options of every trusted git call on a
+// generation's workspace: no hooks, no fsmonitor, no attributes from the
+// repository (EmptyTree), and diffs that always name both sides a/ and b/
+// (SectionPath).
+var GitHardening = []string{"--attr-source=" + EmptyTree, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+	"-c", "core.attributesFile=/dev/null", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"}
+
 // MaxDiffBytes bounds a candidate diff (the catalog's apply-candidate limit).
 const MaxDiffBytes = 768 * 1024
 
@@ -32,11 +45,10 @@ func GitCandidate(gitPath, gitDir, repository, scratch string) Candidate {
 		defer cancel()
 		index := filepath.Join(scratch, "ai-sdlc-tool-index")
 		defer os.Remove(index)
-		env := append(os.Environ(), "GIT_INDEX_FILE="+index, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
-			"GIT_DIR="+gitDir, "GIT_WORK_TREE="+repository)
+		env := append(os.Environ(), "GIT_INDEX_FILE="+index, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1",
+			"GIT_TERMINAL_PROMPT=0", "GIT_DIR="+gitDir, "GIT_WORK_TREE="+repository)
 		git := func(args ...string) ([]byte, error) {
-			command := exec.CommandContext(ctx, gitPath, append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-				"-c", "core.quotePath=false"}, args...)...)
+			command := exec.CommandContext(ctx, gitPath, append(append(append([]string{}, GitHardening...), "-c", "core.quotePath=false"), args...)...)
 			command.Dir, command.Env = repository, env
 			var out bytes.Buffer
 			command.Stdout = &limitedBuffer{buffer: &out, limit: MaxDiffBytes + 1}
@@ -49,7 +61,7 @@ func GitCandidate(gitPath, gitDir, repository, scratch string) Candidate {
 		if _, err := git("add", "-A", "--", "."); err != nil {
 			return "", errors.New("cannot stage the candidate")
 		}
-		diff, err := git("diff", "--cached", "--no-color", "--no-ext-diff", "--no-renames", BaselineRef)
+		diff, err := git("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", BaselineRef)
 		if err != nil && len(diff) <= MaxDiffBytes {
 			return "", errors.New("cannot diff the candidate")
 		}

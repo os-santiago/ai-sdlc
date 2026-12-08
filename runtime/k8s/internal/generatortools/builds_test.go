@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -234,5 +235,52 @@ func TestServerRecordsEachRelayedCall(t *testing.T) {
 	unknown := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nope","arguments":{"target":"rest-villains"}}}` + "\n"
 	if ServeRecorded(context.Background(), strings.NewReader(call+unknown), &out, spec, candidate, broken, func(r BuildRecord) { records = append(records, r) }) != nil || len(records) != 0 {
 		t.Fatal("recorded a call without a run", records)
+	}
+}
+
+// A filter or diff driver, or diff prefix settings, that a generator writes
+// into the repository's attributes and configuration change nothing in the
+// candidate diff (issue #1097): no driver runs and every section header
+// names a/ and b/, so the build check can read each path.
+func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	repo, scratch := t.TempDir(), t.TempDir()
+	run := func(args ...string) {
+		command := exec.Command(git, args...)
+		command.Dir = repo
+		command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch)
+		if out, err := command.CombinedOutput(); err != nil {
+			t.Fatal(args, string(out))
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A {}\n"), 0o644)
+	run("init", "-q", "--initial-branch=ai-sdlc-baseline")
+	run("add", "-A")
+	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
+	run("update-ref", BaselineRef, "HEAD")
+	marker := filepath.Join(scratch, "driver-ran")
+	for _, kv := range [][2]string{{"filter.x.clean", "touch " + marker + "; cat"}, {"diff.x.textconv", "touch " + marker + "; cat"},
+		{"diff.noprefix", "true"}, {"diff.mnemonicPrefix", "true"}} {
+		run("config", kv[0], kv[1])
+	}
+	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* filter=x diff=x\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A { int x; }\n"), 0o644)
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	if err != nil || !strings.Contains(diff, "+class A { int x; }") {
+		t.Fatal(err, diff)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("a generator driver ran", err)
+	}
+	for header := range SectionDigests(diff) {
+		if _, ok := SectionPath(header); !ok {
+			t.Fatal("unreadable section header", header)
+		}
+	}
+	if !strings.Contains(diff, "diff --git a/A.java b/A.java") {
+		t.Fatal(diff)
 	}
 }

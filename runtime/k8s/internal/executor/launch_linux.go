@@ -397,7 +397,10 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Sto
 			return end
 		}
 		finished, err := snapshotWorkspace(runCtx, WorkspaceDirectory)
-		if err != nil || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
+		// The snapshot takes time of its own: the continuation's budget is
+		// measured again after it.
+		plan, fits = buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
+		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
 			end.unbuilt = true
 			return end
 		}

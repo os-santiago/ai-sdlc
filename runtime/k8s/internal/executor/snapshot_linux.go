@@ -10,16 +10,26 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 )
 
 // The build check keeps the finished candidate before each continuation
 // (issue #1097): a continuation edits the same workspace, so one that fails
 // on its own could otherwise leave half of a fix, or no change at all, where
 // the earlier run's finished change was. The snapshot is a Git tree object in
-// the generation's Git directory, written from a private index; restoring it
-// makes the repository's files exactly that tree again. Git runs with the
-// generation's pinned environment (GitEnvironment: no hooks, no fsmonitor,
-// no ssh command) and never reads a .git the generator planted.
+// the generation's Git directory, written from a private index that starts
+// from the baseline commit; restoring it makes those files exactly that tree
+// again. Like the candidate the tools send (generatortools.GitCandidate), it
+// holds the baseline's files and every changed or new file Git does not
+// ignore: ignored build output (target/) is neither kept nor removed, so the
+// snapshot stays small. Git runs with GitEnvironment (no hooks, no fsmonitor,
+// no ssh command; it never reads a .git the generator planted) and
+// generatortools.GitHardening (no attributes from the repository, so no
+// filter driver runs). The Git directory's own configuration is still read,
+// and a generation with a shell can write it: with every attribute ignored
+// it can name no filter or diff driver, but a snapshot is only as intact as
+// that directory, and a failed restore exports the workspace as it is.
 
 // snapshotBound bounds one snapshot or restore.
 const snapshotBound = 60 * time.Second
@@ -34,8 +44,8 @@ var errSnapshot = errors.New("workspace snapshot failed")
 // standard output.
 func workspaceGit(ctx context.Context, parent, index string, args ...string) (string, error) {
 	env := append([]string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_INDEX_FILE=" + index}, GitEnvironment(parent)...)
-	command := exec.CommandContext(ctx, "/usr/bin/git", append([]string{"-c", "core.autocrlf=false"}, args...)...)
+		"GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "LC_ALL=C", "GIT_INDEX_FILE=" + index}, GitEnvironment(parent)...)
+	command := exec.CommandContext(ctx, "/usr/bin/git", append(append(append([]string{}, generatortools.GitHardening...), "-c", "core.autocrlf=false"), args...)...)
 	command.Dir, command.Env = filepath.Join(parent, "repository"), env
 	var out bytes.Buffer
 	command.Stdout = &limitedWriter{buffer: &out, limit: 4096}
@@ -56,13 +66,18 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// stageWorkspace stages every file of the repository, ignored ones included
-// (as the baseline does), into a fresh private index.
+// stageWorkspace stages the repository into a fresh private index that
+// starts from the baseline commit: baseline files (ignored ones included, as
+// the baseline tracks them) and every changed or new file Git does not
+// ignore.
 func stageWorkspace(ctx context.Context, parent, index string) error {
 	if err := os.Remove(index); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errSnapshot
 	}
-	if _, err := workspaceGit(ctx, parent, index, "add", "--force", "--all", "--", "."); err != nil {
+	if _, err := workspaceGit(ctx, parent, index, "read-tree", generatortools.BaselineRef); err != nil {
+		return errSnapshot
+	}
+	if _, err := workspaceGit(ctx, parent, index, "add", "--all", "--", "."); err != nil {
 		return errSnapshot
 	}
 	return nil
