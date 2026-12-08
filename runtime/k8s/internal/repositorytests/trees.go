@@ -43,6 +43,11 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 			// delta.Apply checked the base file against c.Before, and files
 			// is read before this path's own cross-tree update below.
 			change.DependencyVersions, change.VersionOnly = project.DependencyVersionChanges(c.Path, base.Data, c.After.Data)
+			// A changed property must not reach another file of the
+			// candidate (a module POM inheriting it, a filtered resource).
+			if change.VersionOnly && !project.PropertyReferencesIsolated(c.Path, change.DependencyVersions, candidateFiles(result)) {
+				change.DependencyVersions, change.VersionOnly = nil, false
+			}
 		}
 		changes = append(changes, change)
 		// A version update is not a test file (Decide), so the cross tree
@@ -62,6 +67,15 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		return Trees{}, ErrWorkload
 	}
 	return Trees{Baseline: source, Cross: cross, Candidate: result, Changes: changes}, nil
+}
+
+// candidateFiles is a tree's files in the form the project package reads.
+func candidateFiles(tree workspacebundle.Bundle) []project.DependencyFile {
+	files := make([]project.DependencyFile, 0, len(tree.Files))
+	for _, f := range tree.Files {
+		files = append(files, project.DependencyFile{Path: f.Path, Data: f.Data})
+	}
+	return files
 }
 
 // Tree selects the tree a run imports.

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -85,5 +87,35 @@ func TestRefusalDetailIsBoundedAndOnlyForSecrets(t *testing.T) {
 	}
 	if got := DiagnosticStage(DecisionError{Reason: "candidate-analysis"}); got != "refused-candidate-analysis" {
 		t.Fatal(got)
+	}
+}
+
+// A harness-changed refusal names its bounded kind in the stop log, so an
+// unaccepted dependency key file change (issue #1073) is not mistaken for a
+// changed harness glob; any other value names nothing.
+func TestStopDetailNamesTheHarnessKind(t *testing.T) {
+	for harness, want := range map[string]string{
+		repositorytests.HarnessDependencyKeyFile: "harness=dependency-key-file",
+		repositorytests.HarnessGlob:              "harness=harness-glob",
+		"":                                       "",
+		"pom.xml":                                "",
+	} {
+		err := fmt.Errorf("wrapped: %w", DecisionError{Reason: "harness-changed", Harness: harness})
+		if got := StopDetail(err); got != want {
+			t.Fatalf("%q: %q", harness, got)
+		}
+	}
+	if got := StopDetail(DecisionError{Reason: "regression", Harness: repositorytests.HarnessGlob}); got != "" {
+		t.Fatal(got)
+	}
+	// compareRuns records the kind of the refused change.
+	lines := map[string]repositorytests.Run{repositorytests.RunBaseline: {ExitCode: 0}, repositorytests.RunCross: {ExitCode: 1}, repositorytests.RunCandidate: {ExitCode: 1}}
+	collect := func(run string) ([]repositorytests.Run, []byte, error) {
+		return []repositorytests.Run{lines[run]}, lines[run].Encode(), nil
+	}
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"src/test/**"}, Dependencies: &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml"}}}
+	_, _, err := compareRuns(v, []repositorytests.Change{{Path: "m/pom.xml"}, {Path: "src/test/A.java"}}, collect, func() error { return nil }, func(string) {})
+	if DiagnosticStage(err) != "refused-harness-changed" || StopDetail(err) != "harness=dependency-key-file" {
+		t.Fatal(DiagnosticStage(err), StopDetail(err))
 	}
 }
