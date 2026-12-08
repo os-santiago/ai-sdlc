@@ -58,3 +58,14 @@ test('causes stay contract values except the two that say none was recorded', ()
   assert.strictEqual(factory.stationLabel('repair', t), 'Reparación');
   assert.strictEqual(factory.stationLabel('nope', t), 'nope');
 });
+
+test('the modules a quarantine holds are named in both languages, and nothing when none is held', () => {
+  for (const lang of ['en', 'es']) {
+    const t = translator(lang);
+    assert.strictEqual(factory.blockedSummary(undefined, t), '');
+    assert.strictEqual(factory.blockedSummary([], t), '');
+    const line = factory.blockedSummary([{ module: 'rest-heroes' }, { module: 'rest-villains' }], t);
+    assert.ok(line.includes('rest-heroes, rest-villains') && line.includes('(2)'), line);
+    assert.ok(t('fx.blocking', { m: 'rest-heroes' }).includes('rest-heroes'));
+  }
+});

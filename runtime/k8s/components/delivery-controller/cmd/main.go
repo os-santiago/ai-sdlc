@@ -6,7 +6,9 @@
 // (and, with a repository manager, the maven-dependencies refresh of a merge
 // that changed dependency key files),
 // reads only the pinned delivery registry, and patches only the manifest's
-// Deployments in the authority policy's environment.
+// Deployments in the authority policy's environment. A module with a
+// quarantined run is held until an operator clears it with the
+// clear-quarantine subcommand (quarantine.go).
 package main
 
 import (
@@ -238,7 +240,33 @@ func run() error {
 		Consumes: []string{"merged-records"}, Produces: []string{"ai-sdlc.delivery-release/v1"}}, ready)
 }
 
+// runOperator runs an operator subcommand (quarantine.go) with the pod's own
+// database credential and installed scope.
+func runOperator(args []string) error {
+	if os.Getenv("DATABASE_URL") == "" {
+		return errors.New("dedicated delivery database credential required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return errors.New("delivery database unavailable")
+	}
+	defer db.Close()
+	repository := func() (string, error) {
+		inst, err := load()
+		return inst.Repository, err
+	}
+	return operate(ctx, args, db, repository, os.Stdout)
+}
+
 func main() {
+	if operatorCommand(os.Args[1:]) {
+		if err := runOperator(os.Args[1:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}

@@ -81,13 +81,16 @@ var flowConsoleColumns = map[string][]string{
 	// the release record are never granted.
 	"delivery_runs":    {"id", "merge_id", "module", "repository", "issue_number", "source_sha", "merged_at", "state", "stage", "reason", "cause", "created_at", "updated_at", "finished_at"},
 	"delivery_effects": {"run_id", "kind", "image", "outcome", "diagnostic", "created_at", "completed_at"},
+	// Delivery quarantine clears (0064): which quarantined run was cleared
+	// and when. The operator's name and note are never granted.
+	"delivery_quarantine_clears": {"run_id", "cleared_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -264,6 +267,17 @@ type FlowDelivery struct {
 	State, Stage, Reason, Cause string
 	CreatedAt, UpdatedAt        time.Time
 	FinishedAt                  *time.Time
+	// HeldSince is set on a queued run whose module has a quarantine that
+	// still blocks it (0064): the finish time of the newest such quarantine.
+	// It is read only when the console holds the quarantine clear grants.
+	HeldSince *time.Time
+}
+
+// FlowDeliveryClear is an operator's clear of a quarantined delivery run
+// (0064): which run and when, never who or why.
+type FlowDeliveryClear struct {
+	Run       string
+	ClearedAt time.Time
 }
 
 // FlowDeliveryEffect is one effect of a delivery run: its kind, outcome,
@@ -325,6 +339,9 @@ type FlowJournal struct {
 	// when the console holds their grants.
 	Deliveries      []FlowDelivery
 	DeliveryEffects []FlowDeliveryEffect
+	// DeliveryClears are the quarantine clears of the listed runs (0064),
+	// read only when the console holds their grant.
+	DeliveryClears []FlowDeliveryClear
 	// Partial says an optional journal (flowConsoleOptionalTables) was not
 	// readable with the console's current grants and was skipped.
 	Partial bool
@@ -404,7 +421,7 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 		r.verificationStops(&j)
 	}
 	if readable["delivery_runs"] && readable["delivery_effects"] {
-		r.deliveries(&j)
+		r.deliveries(&j, readable["delivery_quarantine_clears"])
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
@@ -747,18 +764,25 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 
 // deliveries reads the delivery journal: runs created since the window
 // start, on the merged candidate's lane when the merge chain is readable.
-func (r *flowReader) deliveries(j *FlowJournal) {
+// With the quarantine clears readable, it also reads whether a queued run is
+// held by a quarantine of its module (the claim's own condition) and the
+// clears of the listed runs.
+func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
+	held := `NULL::timestamptz`
+	if clears {
+		held = `CASE WHEN d.state='queued' THEN (SELECT max(b.finished_at) FROM delivery_runs b WHERE b.repository=d.repository AND b.module=d.module AND ` + blockingQuarantine + `) END`
+	}
 	r.query(`SELECT d.id,d.merge_id,d.merged_at,COALESCE(x.work_item_uuid::text,''),COALESCE(x.attempt,0),d.repository,d.issue_number,d.module,d.source_sha,d.state,d.stage,d.reason,d.cause,
- d.created_at,d.updated_at,d.finished_at
+ d.created_at,d.updated_at,d.finished_at,`+held+`
  FROM delivery_runs d LEFT JOIN merge_requests m ON m.id=d.merge_id LEFT JOIN publication_requests p ON p.id=m.publication_id
  LEFT JOIN execution_requests x ON x.id=p.candidate_id WHERE d.created_at>=$1 ORDER BY d.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowDelivery
-		var finished sql.NullTime
+		var finished, heldSince sql.NullTime
 		if err := rows.Scan(&v.ID, &v.MergeID, &v.MergedAt, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Module, &v.Revision, &v.State, &v.Stage, &v.Reason, &v.Cause,
-			&v.CreatedAt, &v.UpdatedAt, &finished); err != nil {
+			&v.CreatedAt, &v.UpdatedAt, &finished, &heldSince); err != nil {
 			return err
 		}
-		v.CreatedAt, v.UpdatedAt, v.FinishedAt, v.MergedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC(), timePtr(finished), v.MergedAt.UTC()
+		v.CreatedAt, v.UpdatedAt, v.FinishedAt, v.MergedAt, v.HeldSince = v.CreatedAt.UTC(), v.UpdatedAt.UTC(), timePtr(finished), v.MergedAt.UTC(), timePtr(heldSince)
 		j.Deliveries = append(j.Deliveries, v)
 		return nil
 	})
@@ -771,6 +795,19 @@ func (r *flowReader) deliveries(j *FlowJournal) {
 		}
 		v.CreatedAt, v.CompletedAt = v.CreatedAt.UTC(), timePtr(completed)
 		j.DeliveryEffects = append(j.DeliveryEffects, v)
+		return nil
+	})
+	if !clears {
+		return
+	}
+	r.query(`SELECT c.run_id,c.cleared_at FROM delivery_quarantine_clears c JOIN delivery_runs d ON d.id=c.run_id
+ WHERE d.created_at>=$1 ORDER BY c.cleared_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowDeliveryClear
+		if err := rows.Scan(&v.Run, &v.ClearedAt); err != nil {
+			return err
+		}
+		v.ClearedAt = v.ClearedAt.UTC()
+		j.DeliveryClears = append(j.DeliveryClears, v)
 		return nil
 	})
 }

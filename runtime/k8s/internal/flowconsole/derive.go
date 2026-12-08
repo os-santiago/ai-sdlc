@@ -57,6 +57,8 @@ type deriver struct {
 	stale  time.Duration
 	issues map[string]store.FlowWorkItem
 	out    []flowevent.Event
+	// cleared maps a quarantined delivery run to its operator clear (0064).
+	cleared map[string]time.Time
 }
 
 // Derive maps one journal read to flow events. It is pure and deterministic:
@@ -78,7 +80,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
-	d.deliveries(j.Deliveries, j.DeliveryEffects)
+	d.deliveries(j.Deliveries, j.DeliveryEffects, j.DeliveryClears)
 	// Admissions last: a rejection is labelled from the work events above.
 	d.admissions(j.Admissions, d.mergedIssues(j.Merges), d.workTransitions())
 	flowevent.Sort(d.out)

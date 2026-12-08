@@ -276,10 +276,26 @@ type FactoryDelivery struct {
 // admission labels) or a retained merge of the flow came at or after it;
 // Open counts the others. Items list open incidents first, newest first
 // within each group, then the bound applies; Total and Open are not bounded.
+// Blocked lists the delivery modules a quarantine holds (no new claim until
+// an operator clears it), by repository and module, and is absent when none
+// is held; it is not bounded by the item list.
 type FactoryIncidents struct {
-	Total int               `json:"total"`
-	Open  int               `json:"open"`
-	Items []FactoryIncident `json:"items"`
+	Total   int                    `json:"total"`
+	Open    int                    `json:"open"`
+	Items   []FactoryIncident      `json:"items"`
+	Blocked []FactoryBlockedModule `json:"blocked,omitempty"`
+}
+
+// FactoryBlockedModule is one delivery module a quarantine holds: since the
+// newest quarantine of the module that no clear, later claim or later
+// production verification followed, which Incident names.
+type FactoryBlockedModule struct {
+	Repository string    `json:"repository"`
+	Module     string    `json:"module"`
+	Since      time.Time `json:"since"`
+	Incident   string    `json:"incident"`
+	Lane       string    `json:"lane"`
+	Issue      int       `json:"issue,omitempty"`
 }
 
 // FactoryIncident is one andon signal.
@@ -294,6 +310,12 @@ type FactoryIncident struct {
 	Diagnostic string     `json:"diagnostic"`
 	Resolved   bool       `json:"resolved"`
 	ResolvedAt *time.Time `json:"resolvedAt,omitempty"`
+	// Module is the delivery module of an outer-loop incident.
+	Module string `json:"module,omitempty"`
+	// Blocking marks a delivery quarantine that holds its module: the
+	// delivery controller claims no run of the module until an operator
+	// clears it (docs/operations/delivery-controller.md#quarantine-hold).
+	Blocking bool `json:"blocking,omitempty"`
 }
 
 // stationOf maps an event to its station. A child attempt's start
@@ -1899,8 +1921,39 @@ func lots(deliveries []FactoryDelivery, leads []int64, w FactoryWindow) FactoryL
 	return out
 }
 
+// moduleKey names a delivery module of a repository.
+func moduleKey(e flowevent.Event) string {
+	return e.Repository + "\x00" + e.Attributes[AttributeModule]
+}
+
+// unblocks reports an outer event after which a module's earlier quarantine
+// no longer holds it: an operator's clear (which always names the module's
+// newest quarantine), a later claim (a build pipeline started) or a later
+// passed production verification.
+func unblocks(e flowevent.Event) bool {
+	switch {
+	case e.Step == outerStepQuarantine && e.Diagnostic == DiagnosticQuarantineCleared:
+		return true
+	case e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted:
+		return true
+	case e.Stage == StageProductionVerify && e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
+		return true
+	}
+	return false
+}
+
 func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncidents {
 	out := FactoryIncidents{Items: []FactoryIncident{}}
+	// The newest unblocking event of each module, across lanes.
+	unblocked := map[string]time.Time{}
+	for _, k := range lanes {
+		for _, e := range byLane[k] {
+			if outerStage(e.Stage) && e.Attributes[AttributeModule] != "" && unblocks(e) && e.Time.After(unblocked[moduleKey(e)]) {
+				unblocked[moduleKey(e)] = e.Time
+			}
+		}
+	}
+	blocked := map[string]*FactoryBlockedModule{}
 	for _, k := range lanes {
 		lane := byLane[k]
 		ctx := newLaneContext(lane)
@@ -1953,6 +2006,15 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			if !at.IsZero() {
 				item.Resolved, item.ResolvedAt = true, &at
 			}
+			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
+				item.Module = e.Attributes[AttributeModule]
+				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {
+					item.Blocking = true
+					if b := blocked[moduleKey(e)]; b == nil || e.Time.After(b.Since) {
+						blocked[moduleKey(e)] = &FactoryBlockedModule{Repository: e.Repository, Module: item.Module, Since: e.Time, Incident: e.ID, Lane: k, Issue: e.Issue}
+					}
+				}
+			}
 			out.Total++
 			if !item.Resolved {
 				out.Open++
@@ -1973,5 +2035,15 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 	if len(out.Items) > MaxFactoryIncidents {
 		out.Items = out.Items[:MaxFactoryIncidents]
 	}
+	for _, b := range blocked {
+		out.Blocked = append(out.Blocked, *b)
+	}
+	sort.Slice(out.Blocked, func(i, j int) bool {
+		a, b := out.Blocked[i], out.Blocked[j]
+		if a.Repository != b.Repository {
+			return a.Repository < b.Repository
+		}
+		return a.Module < b.Module
+	})
 	return out
 }

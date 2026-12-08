@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -43,6 +44,13 @@ var (
 	// read and verified from its publication lineage. The controller stops
 	// such a delivery; it never treats an unknown change as "every module".
 	ErrDeliveryChangedPaths = errors.New("merged change has no verified changed paths")
+	// ErrDeliveryNotQuarantined refuses a quarantine clear that names no
+	// quarantined run.
+	ErrDeliveryNotQuarantined = errors.New("delivery run is not quarantined")
+	// ErrDeliveryLaterQuarantine refuses a clear of a quarantined run while a
+	// later quarantine of the same module blocks it: the operator clears the
+	// newest one, which covers the older ones.
+	ErrDeliveryLaterQuarantine = errors.New("a later quarantine of the module blocks it")
 )
 
 // Delivery run states, stages, effect kinds, outcomes and reasons (0052, 0062, 0063).
@@ -152,7 +160,8 @@ func sanitize(err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, ErrDeliveryClaimLost), errors.Is(err, ErrDeliveryEffectRecorded), errors.Is(err, ErrDeliveryChangedPaths), errors.Is(err, ErrDeliveryUnverified):
+	case errors.Is(err, ErrDeliveryClaimLost), errors.Is(err, ErrDeliveryEffectRecorded), errors.Is(err, ErrDeliveryChangedPaths), errors.Is(err, ErrDeliveryUnverified),
+		errors.Is(err, ErrDeliveryNotQuarantined), errors.Is(err, ErrDeliveryLaterQuarantine):
 		return err
 	default:
 		return ErrDelivery
@@ -411,7 +420,9 @@ func validLease(lease time.Duration) bool { return lease >= time.Second && lease
 // ClaimDelivery claims the oldest queued run exactly once: it moves from
 // queued to claimed under a fresh token, and no two callers receive the same
 // run. A run whose module has another claimed run (an active delivery, or a
-// lapsed claim recovery has not stopped yet) waits.
+// lapsed claim recovery has not stopped yet) waits, and so does a run whose
+// module has a blocking quarantine (0064): it stays queued until an operator
+// clears the quarantine. Runs of other modules are claimed as before.
 func (db *DB) ClaimDelivery(ctx context.Context, lease time.Duration) (DeliveryRun, bool, error) {
 	if !validLease(lease) {
 		return DeliveryRun{}, false, ErrDelivery
@@ -428,6 +439,7 @@ func (db *DB) ClaimDelivery(ctx context.Context, lease time.Duration) (DeliveryR
 		row := tx.QueryRowContext(ctx, `UPDATE delivery_runs SET state='claimed',claim_token=$1,claim_until=clock_timestamp()+make_interval(secs=>$2),updated_at=clock_timestamp()
  WHERE id=(SELECT q.id FROM delivery_runs q WHERE q.state='queued'
    AND NOT EXISTS(SELECT 1 FROM delivery_runs c WHERE c.repository=q.repository AND c.module=q.module AND c.state='claimed')
+   AND NOT EXISTS(SELECT 1 FROM delivery_runs b WHERE b.repository=q.repository AND b.module=q.module AND `+blockingQuarantine+`)
    ORDER BY q.merged_at,q.id LIMIT 1 FOR UPDATE SKIP LOCKED) AND state='queued'
  RETURNING id,merge_id,module,repository,issue_number,source_sha,merge_record_sha256,merged_at,state,stage,reason,cause,claim_token::text,claim_until`,
 			token, lease.Seconds())
@@ -710,4 +722,141 @@ func (db *DB) ReadDeliveryRun(ctx context.Context, runID string) (DeliveryRunSta
 		return DeliveryRunState{}, ErrDelivery
 	}
 	return s, nil
+}
+
+// blockingQuarantine is the condition, over a delivery_runs row aliased b, of
+// a quarantine that still blocks its module (0064): the run is quarantined,
+// no clear covers it (a clear of a run of the same repository and module
+// that finished at or after it), and no run of the module succeeded after it
+// (a later delivery proved production again, which can only be a quarantine
+// recorded before 0064 existed).
+const blockingQuarantine = `b.state='quarantined'
+ AND NOT EXISTS(SELECT 1 FROM delivery_runs s WHERE s.repository=b.repository AND s.module=b.module AND s.state='succeeded' AND s.finished_at>b.finished_at)
+ AND NOT EXISTS(SELECT 1 FROM delivery_quarantine_clears cl JOIN delivery_runs x ON x.id=cl.run_id
+   WHERE x.repository=b.repository AND x.module=b.module AND x.finished_at>=b.finished_at)`
+
+// maxDeliveryQuarantines bounds the blocking quarantines one read lists.
+const maxDeliveryQuarantines = 100
+
+// DeliveryQuarantine is one quarantined run that still blocks its module.
+type DeliveryQuarantine struct {
+	RunID, MergeID, Module string
+	IssueNumber            int
+	SourceSHA, Reason      string
+	Cause                  string
+	FinishedAt             time.Time
+	// Held counts the module's queued runs the quarantine holds.
+	Held int
+}
+
+// DeliveryQuarantines lists the quarantined runs of repository that still
+// block their module, by module and then newest first, at most
+// maxDeliveryQuarantines. Read-only.
+func (db *DB) DeliveryQuarantines(ctx context.Context, repository string) ([]DeliveryQuarantine, error) {
+	if !deliveryRepo.MatchString(repository) {
+		return nil, ErrDelivery
+	}
+	var out []DeliveryQuarantine
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT b.id,b.merge_id,b.module,b.issue_number,b.source_sha,b.reason,b.cause,b.finished_at,
+ (SELECT count(*) FROM delivery_runs h WHERE h.repository=b.repository AND h.module=b.module AND h.state='queued')
+ FROM delivery_runs b WHERE b.repository=$1 AND `+blockingQuarantine+`
+ ORDER BY b.module,b.finished_at DESC,b.id LIMIT $2`, repository, maxDeliveryQuarantines)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var q DeliveryQuarantine
+			if err := rows.Scan(&q.RunID, &q.MergeID, &q.Module, &q.IssueNumber, &q.SourceSHA, &q.Reason, &q.Cause, &q.FinishedAt, &q.Held); err != nil {
+				return err
+			}
+			q.FinishedAt = q.FinishedAt.UTC()
+			out = append(out, q)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, ErrDelivery
+	}
+	return out, nil
+}
+
+var (
+	deliveryActor = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,99}$`)
+	// deliveryNote is printable text: no control character (0064 refuses
+	// [[:cntrl:]] too).
+	deliveryNote = regexp.MustCompile(`^[^\x00-\x1f\x7f-\x{9f}]{1,500}$`)
+)
+
+// DeliveryQuarantineClear is the recorded clear of one quarantined run.
+type DeliveryQuarantineClear struct {
+	RunID, Repository, Module string
+	// Recorded is false when the run was already cleared: the clear is
+	// idempotent and the first one stands (actor, note and time).
+	Recorded  bool
+	ClearedAt time.Time
+	// Blocked reports a quarantine of the module that still blocks it (one
+	// that finished after the cleared run).
+	Blocked bool
+}
+
+// ClearDeliveryQuarantine records an operator's clear of one quarantined run:
+// who cleared it and why, at the database time. The clear covers every
+// quarantine of the run's repository and module that finished at or before
+// it, so the next claim may take the module's queued runs again. Clearing a
+// run twice records nothing more (Recorded false); a run that is not
+// quarantined is refused with ErrDeliveryNotQuarantined, and a run with a
+// later quarantine of its module that still blocks it with
+// ErrDeliveryLaterQuarantine (the newest is cleared, so a clear never leaves
+// its module blocked by a quarantine the operator did not name).
+func (db *DB) ClearDeliveryQuarantine(ctx context.Context, runID, actor, note string) (DeliveryQuarantineClear, error) {
+	if !deliveryRunID.MatchString(runID) || !deliveryActor.MatchString(actor) || len(note) > 500 || !utf8.ValidString(note) || !deliveryNote.MatchString(note) {
+		return DeliveryQuarantineClear{}, ErrDelivery
+	}
+	out := DeliveryQuarantineClear{RunID: runID}
+	err := db.deliveryTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var state string
+		// A finished run is immutable, so it needs no lock; two concurrent
+		// clears of one run meet on the primary key (the second records
+		// nothing).
+		err := tx.QueryRowContext(ctx, `SELECT state,repository,module FROM delivery_runs WHERE id=$1`, runID).Scan(&state, &out.Repository, &out.Module)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && state != DeliveryQuarantined) {
+			return ErrDeliveryNotQuarantined
+		}
+		if err != nil {
+			return err
+		}
+		var recorded, later bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_quarantine_clears WHERE run_id=$1),
+ EXISTS(SELECT 1 FROM delivery_runs r, delivery_runs b WHERE r.id=$1 AND b.repository=r.repository AND b.module=r.module AND b.finished_at>r.finished_at AND `+blockingQuarantine+`)`,
+			runID).Scan(&recorded, &later); err != nil {
+			return err
+		}
+		if !recorded && later {
+			return ErrDeliveryLaterQuarantine
+		}
+		err = tx.QueryRowContext(ctx, `INSERT INTO delivery_quarantine_clears(run_id,actor,note) VALUES($1,$2,$3) ON CONFLICT (run_id) DO NOTHING RETURNING cleared_at`,
+			runID, actor, note).Scan(&out.ClearedAt)
+		switch {
+		case err == nil:
+			out.Recorded = true
+		case errors.Is(err, sql.ErrNoRows):
+			if err := tx.QueryRowContext(ctx, `SELECT cleared_at FROM delivery_quarantine_clears WHERE run_id=$1`, runID).Scan(&out.ClearedAt); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM delivery_runs b WHERE b.repository=$1 AND b.module=$2 AND `+blockingQuarantine+`)`,
+			out.Repository, out.Module).Scan(&out.Blocked)
+	})
+	if errors.Is(err, ErrDeliveryNotQuarantined) || errors.Is(err, ErrDeliveryLaterQuarantine) {
+		return DeliveryQuarantineClear{}, err
+	}
+	if err != nil {
+		return DeliveryQuarantineClear{}, ErrDelivery
+	}
+	out.ClearedAt = out.ClearedAt.UTC()
+	return out, nil
 }

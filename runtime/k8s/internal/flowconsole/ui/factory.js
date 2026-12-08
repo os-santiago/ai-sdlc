@@ -34,8 +34,14 @@
     return cause;
   }
   function stationLabel(station, t) { return STATIONS.indexOf(station) >= 0 ? t('fx.st.' + station) : station; }
+  // The delivery modules a quarantine holds (incidents.blocked, absent when
+  // none): one line naming them, or '' when none is held.
+  function blockedSummary(blocked, t) {
+    const names = (blocked || []).map((b) => b.module);
+    return names.length ? t('fx.blocked', { n: names.length, m: names.join(', ') }) : '';
+  }
 
-  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel };
+  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, blockedSummary };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
   if (typeof document === 'undefined') return;
@@ -242,12 +248,16 @@
     list.textContent = '';
     $('fx-incidents-empty').hidden = d.incidents.items.length > 0;
     $('fx-incidents-count').textContent = t('fx.andon.count', { o: d.incidents.open, n: d.incidents.total });
+    const held = blockedSummary(d.incidents.blocked, t);
+    $('fx-blocked').textContent = held;
+    $('fx-blocked').hidden = !held;
     for (const i of d.incidents.items) {
       const li = el('li', i.resolved ? 'resolved' : 'open', null, list);
       el('span', 'time', stamp(i.time), li);
       el('span', 'chip ' + (i.resolved ? 'delivered' : 'failed'), i.resolved ? t('fx.resolved') : t('fx.open'), li);
       el('span', 'fx-inc-what', laneName(i.lane, i.issue) + (i.attempt ? ' · ' + t('fx.attempt', { n: i.attempt }) : '') + ' · ' + stationLabel(i.station, t), li).title = i.lane;
-      el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic, li);
+      el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic + (i.module ? ' · ' + i.module : ''), li);
+      if (i.blocking) el('span', 'fx-inc-note fx-inc-blocking', t('fx.blocking', { m: i.module }), li);
       if (i.resolved && i.resolvedAt) el('span', 'fx-inc-note', t('fx.resolved.at', { t: stamp(i.resolvedAt) }), li);
     }
   }
