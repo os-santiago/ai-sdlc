@@ -170,3 +170,51 @@ func TestVersionUpdateDeltaDecides(t *testing.T) {
 		}
 	}
 }
+
+// A property version update (issue #1073) decides like a literal one, unless
+// the property reaches another file of the candidate tree; a refused key
+// file is reported as a dependency key file, not a harness glob.
+func TestPropertyVersionUpdateDeltaDecides(t *testing.T) {
+	const pom = "<project>\n  <properties>\n    <commons-text.version>%s</commons-text.version>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>org.apache.commons</groupId>\n      <artifactId>commons-text</artifactId>\n      <version>${commons-text.version}</version>\n    </dependency>\n  </dependencies>\n</project>\n"
+	file := func(path, data string) workspacebundle.File {
+		return workspacebundle.File{Path: path, Mode: 0o644, Data: []byte(data)}
+	}
+	v := testPod().Verification
+	v.Result.JUnitPath = "report.xml"
+	v.HarnessGlobs = []string{"pom.xml"}
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml"}}
+	inherit := "<project><dependencies><dependency><groupId>a</groupId><artifactId>b</artifactId><version>${commons-text.version}</version></dependency></dependencies></project>\n"
+	for label, tc := range map[string]struct {
+		path, candidatePOM string
+		extra              []workspacebundle.File
+		want, kind         string
+	}{
+		"property bump":         {"m/pom.xml", fmt.Sprintf(pom, "1.10.0"), nil, "", ""},
+		"child inherits it":     {"m/pom.xml", fmt.Sprintf(pom, "1.10.0"), []workspacebundle.File{file("m/c/pom.xml", inherit)}, "harness-changed", HarnessDependencyKeyFile},
+		"property to a range":   {"m/pom.xml", fmt.Sprintf(pom, "[1.10.0,)"), nil, "harness-changed", HarnessDependencyKeyFile},
+		"root pom harness glob": {"pom.xml", fmt.Sprintf(pom, "1.10.0"), nil, "harness-changed", HarnessGlob},
+	} {
+		baseFiles := append([]workspacebundle.File{file(tc.path, fmt.Sprintf(pom, "1.9")), file("m/text.go", "package m\n")}, tc.extra...)
+		base := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: baseFiles}
+		result := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: base.SourceSHA, Files: append([]workspacebundle.File{
+			file(tc.path, tc.candidatePOM), file("m/text.go", "package m\n"), file("m/text_test.go", "package m\n")}, tc.extra...)}
+		d, err := delta.Build(base, result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trees, err := BuildTrees(base, d, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: trees.Changes})
+		if decision.Reason != tc.want || decision.Passed != (tc.want == "") || HarnessKind(v, trees.Changes) != tc.kind {
+			t.Fatal(label, decision.Reason, HarnessKind(v, trees.Changes))
+		}
+		if tc.want == "" {
+			got := decision.Summary.DependencyVersionChanges
+			if len(got) != 1 || got[0] != (project.DependencyVersionChange{Path: "m/pom.xml", GroupID: "org.apache.commons", ArtifactID: "commons-text", From: "1.9", To: "1.10.0", Property: "commons-text.version"}) {
+				t.Fatal("summary", got)
+			}
+		}
+	}
+}

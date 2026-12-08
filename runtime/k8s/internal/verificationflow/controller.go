@@ -53,6 +53,10 @@ type DecisionError struct {
 	// Secret is set only for the "candidate-secret" refusal. It names the
 	// rule and path class, never the matched text or the path.
 	Secret secretscan.Finding
+	// Harness is set only for the "harness-changed" refusal: the bounded
+	// kind of the refused change (repositorytests.HarnessKind), for the
+	// stop log.
+	Harness string
 	// Diagnostics are the failed runs' operator-only output excerpts, already
 	// sanitized again here. They are only logged (OperatorDiagnostics): never
 	// stored, bound into a proof or passed to a model or reviewer.

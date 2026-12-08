@@ -409,6 +409,7 @@ const maxDependencyVersionText = 4096
 
 // dependencyVersionList renders a summary's dependency version changes as
 // "path group:artifact old -> new" (or "-> removed, managed version applies"),
+// naming the property of a property version update,
 // in summary order. The fields are bounded to a conservative character set
 // by the verifier; the text is bounded by maxDependencyVersionText, so the
 // review body keeps its room (the decision the proof binds keeps the whole
@@ -431,6 +432,9 @@ func dependencyVersionList(changes []project.DependencyVersionChange) string {
 		to := c.To
 		if to == "" {
 			to = "removed, managed version applies"
+		}
+		if c.Property != "" {
+			section += " via property " + c.Property
 		}
 		part := fmt.Sprintf("%s %s:%s%s %s -> %s", c.Path, c.GroupID, c.ArtifactID, section, c.From, to)
 		parts, size = append(parts, part), size+len(part)

@@ -31,8 +31,9 @@ const Recipe = "repository-tests/v1"
 // rule did not change it: it applies only to manifests with analysis, whose
 // new manifest digest the signed authority revision already binds. v2 adds
 // the compile-failure rule (see CompileErrors); v3 accepts a dependency
-// version update of a pom.xml (see Change.VersionOnly).
-const RulesVersion = "decide/v3"
+// version update of a pom.xml (see Change.VersionOnly); v4 also accepts a
+// property version update of a pom.xml (project.PropertyReferencesIsolated).
+const RulesVersion = "decide/v4"
 
 // Bounds of one runner result line.
 const (
@@ -466,6 +467,35 @@ func Decide(v project.Verification, e Evidence) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// Kinds of a harness change (HarnessKind), for the operator's stop log.
+const (
+	// HarnessGlob: a path one of the manifest's harnessGlobs names.
+	HarnessGlob = "harness-glob"
+	// HarnessDependencyKeyFile: a dependency key file (only the dependency
+	// key globs make it harness) whose change is not an accepted dependency
+	// version update, for example a POM change other than a literal or
+	// property version update, or one whose property reaches another file.
+	HarnessDependencyKeyFile = "dependency-key-file"
+)
+
+// HarnessKind names why Decide counts a delta as a harness change: HarnessGlob
+// when any refused path is named by harnessGlobs, otherwise
+// HarnessDependencyKeyFile, or "" when no path is a harness change. It reads
+// the same rule as Decide and changes no decision.
+func HarnessKind(v project.Verification, changes []Change) string {
+	kind := ""
+	for _, change := range changes {
+		if !v.MatchesHarness(change.Path) || versionUpdate(v, change) {
+			continue
+		}
+		if v.MatchesHarnessGlobs(change.Path) {
+			return HarnessGlob
+		}
+		kind = HarnessDependencyKeyFile
+	}
+	return kind
 }
 
 // versionUpdate reports whether a change is a dependency version update the

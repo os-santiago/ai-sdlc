@@ -171,7 +171,10 @@ verifier settings and rendered pods.
 - Files matching `keyGlobs` are harness files. A candidate that changes one
   is refused (`harness-changed`), whatever `harnessGlobs` says. There is one
   exception: a `pom.xml` change limited to
-  [dependency version updates](#dependency-version-updates).
+  [dependency version updates](#dependency-version-updates), literal or
+  through a version property. The stop line names the kind:
+  `refused-harness-changed harness=dependency-key-file` or
+  `harness=harness-glob`.
 - `overlayPath` (optional) is where the candidate run mounts its sealed
   dependency overlay. It has the same rules as `cachePath`, and neither path
   can be the other or under it.
@@ -713,10 +716,20 @@ parameters default to the previous behaviour.
 
 A candidate that only moves declared dependencies to other releases, or drops
 a pinned version so the managed (BOM) version applies, is accepted by the
-verifier (issue #1036). The exact grammar is in
-[dependency version updates](../architecture/generic-inner-loop.md#dependency-version-updates).
-Any other change to a key file is still refused as `harness-changed`. To use
-it:
+verifier (issue #1036). Since `decide/v4` (issue #1073), the same is true
+when the dependency reads its version from a property
+(`<version>${openapi-generator-server.version}</version>`) and the candidate
+changes only that property's value in `<properties>`. The property must be
+read only by dependency versions of that POM, and by no other file of the
+tree, except a sibling POM that defines its own value. The exact grammar is
+in
+[dependency version updates](../architecture/generic-inner-loop.md#dependency-version-updates)
+and [property version updates](../architecture/generic-inner-loop.md#property-version-updates).
+Any other change to a key file is still refused as `harness-changed`. The
+stop line then reads
+`refused-harness-changed harness=dependency-key-file`. Such a candidate gets
+no overlay, so its offline Maven excerpt (`Cannot access central in offline
+mode`) is a consequence of the refusal, not its cause. To use it:
 
 - `publication.allow` must include the POMs, for example
   `rest-villains/pom.xml` (or `**/pom.xml`). Otherwise verification refuses
@@ -1112,11 +1125,12 @@ review and easy to get wrong. The flow is:
      versions). Each name is validated against the base lockfile.
    - It publishes the bounded change and the diff digest. The adapter makes
      exactly that diff (`package.json`, `package-lock.json`) the candidate.
-   - For Maven, the equivalent is a `<version>`-only change to a `pom.xml`.
+   - For Maven, the equivalent is a `<version>`-only change to a `pom.xml`,
+     or a change to the version property that a dependency reads.
 2. **Verification of such a candidate.** For Maven, this is implemented as
    described in [dependency version updates](#dependency-version-updates): a
-   `pom.xml` change limited to `<version>` updates of declared dependencies
-   is accepted, and the new releases come from a sealed, per-candidate
+   `pom.xml` change limited to `<version>` updates of declared dependencies,
+   or to the value of a property that only those versions read, is accepted, and the new releases come from a sealed, per-candidate
    overlay ([candidate overlays](#candidate-overlays) fills it). Any other change to a key file stays
    `harness-changed`. npm key files (`package.json`, `package-lock.json`) are
    still refused as `harness-changed`. They are verified by the Tekton test

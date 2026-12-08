@@ -116,6 +116,10 @@ func TestDependencyVersionUpdatesAreAccepted(t *testing.T) {
 			replaceOnce(t, basePOM, "<version>3.2.5</version>", "<version>3.2.<!-- pinned -->5</version>"),
 			[]DependencyVersionChange{},
 		},
+		"bom property value": {
+			replaceOnce(t, basePOM, "<quarkus.version>3.15.1</quarkus.version>", "<quarkus.version>3.15.2</quarkus.version>"),
+			[]DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "io.quarkus.platform", ArtifactID: "quarkus-bom", Managed: true, BOM: true, From: "3.15.1", To: "3.15.2", Property: "quarkus.version"}},
+		},
 		"no declaration": {
 			replaceOnce(t, basePOM, `<?xml version="1.0" encoding="UTF-8"?>`+"\n", ""),
 			[]DependencyVersionChange{},
@@ -146,7 +150,6 @@ func TestOtherKeyFileChangesAreNotVersionUpdates(t *testing.T) {
 		"version pinned where managed": replaceOnce(t, basePOM, "<artifactId>quarkus-junit5</artifactId>", "<artifactId>quarkus-junit5</artifactId><version>3.15.1</version>"),
 		"plugin version":               replaceOnce(t, basePOM, "<version>3.2.5</version>", "<version>3.5.0</version>"),
 		"project version":              replaceOnce(t, basePOM, "<version>1.0.0-SNAPSHOT</version>", "<version>1.0.1-SNAPSHOT</version>"),
-		"property value":               replaceOnce(t, basePOM, "<quarkus.version>3.15.1</quarkus.version>", "<quarkus.version>3.15.2</quarkus.version>"),
 		"property introduced":          replaceOnce(t, basePOM, "<version>1.9</version>", "<version>${commons.version}</version>"),
 		"snapshot":                     replaceOnce(t, basePOM, "<version>1.9</version>", "<version>1.10.0-SNAPSHOT</version>"),
 		"lower-case snapshot":          replaceOnce(t, basePOM, "<version>1.9</version>", "<version>1.10.0-snapshot</version>"),

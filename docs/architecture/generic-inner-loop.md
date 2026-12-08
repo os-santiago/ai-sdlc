@@ -199,8 +199,10 @@ unprefixed. The accepted grammar is:
 - the trees are identical except inside the dependency elements at
   `project/dependencies/dependency` and
   `project/dependencyManagement/dependencies/dependency`, in the project's
-  namespace. Profiles, plugins, extensions, the parent, properties and the
-  project's own coordinates are not included;
+  namespace, and the property values a
+  [property version update](#property-version-updates) changes. Profiles,
+  plugins, extensions, the parent, any other property and the project's own
+  coordinates are not included;
 - such a dependency keeps its attributes and every child other than
   `version`, in order and unchanged. Its `groupId`, `artifactId`, `type`,
   `classifier`, `scope`, `optional` and `exclusions` cannot change, so only a
@@ -214,7 +216,8 @@ unprefixed. The accepted grammar is:
 `groupId` or `artifactId` value split by a comment or CDATA section is
 refused. So no property, no
   range and no list;
-- at most 32 changed dependencies in the whole candidate.
+- at most 32 changed dependencies in the whole candidate (a property counts
+  once per dependency that reads it).
 
 A file either side cannot read this way is not a version update: not UTF-8, a
 `DOCTYPE` or any other directive (so no entity can be declared, and strict
@@ -225,9 +228,48 @@ leading XML declaration, a comment holding `--`, an `xml:space` attribute
 none, adding or removing a dependency, and any change to `.mvn/**`, the
 wrapper scripts or an npm key file stay `harness-changed`.
 
+<a id="property-version-updates"></a>
+*Property version updates* (`decide/v4`, issue #1073). The standard Maven way
+to bump a version, and the one Dependabot and Renovate use, is to declare
+`<version>${name}</version>` on the dependency and change only the value of
+`<name>` in the project's `<properties>`. Such a change is accepted when all
+of these hold:
+
+- every changed child of `project/properties` is an unprefixed leaf, without
+  attributes, whose value is read in one piece. Its base value is coordinate
+  text and its new value is a literal release, as above. The `properties`
+  element keeps its attributes and every other child, so no property is
+  added, removed, renamed or reordered;
+- the name is a plain property name (letters, digits, `_`, `.`, `-`; at most
+  128) outside Maven's reserved namespaces: `project.`, `pom.`, `parent.`,
+  `env.`, `settings.`, `maven.`, `java.`, `user.`, `os.`, `line.`, `file.`,
+  `path.`, and `basedir`, `version`, `groupId`, `artifactId`. Plugins read
+  `maven.*` names, such as `maven.compiler.release`, as parameters;
+- in both the base and the candidate POM, the property is defined exactly
+  once, in `project/properties`, so a profile cannot redefine it. Every
+  occurrence of `${name}`, in any text or attribute, is the whole value of
+  the `version` leaf of a dependency at one of the two dependency paths
+  above, so no plugin, parent, profile, repository, other property or build
+  setting reads it. The candidate reads it from at least one such
+  dependency;
+- no other file of the candidate tree mentions `${name}` or `@name@`
+  (`project.PropertyReferencesIsolated`), because a child module inherits
+  the property and a filtered resource can read it. One exception: another
+  `pom.xml` that defines the same property in its own `project/properties`
+  (a sibling module with its own value) is allowed, because its own value
+  overrides an inherited one.
+
+Each dependency that reads the property is recorded as a version change from
+the property's base value to its new value, with `property` set to its name.
+The overlay therefore resolves exactly those coordinates through the
+repository manager, and the reviewer sees each one
+(`pom.xml g:a via property name 1.9 -> 1.10.0`). A property read by a plugin
+version stays harness, like a literal plugin version.
+
 The decision summary lists every change as `dependencyVersionChanges`
-(`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, and `to`, which
-is empty for a removal). `bom` marks a managed dependency with scope
+(`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, `to`, which
+is empty for a removal, and `property` for a property version update; it is
+omitted otherwise, so literal changes and their digests are unchanged). `bom` marks a managed dependency with scope
 `import`: moving it moves every version the BOM manages, and the reviewer's
 note says so. The field is omitted otherwise, so other summaries and their
 digests are unchanged. The reviewer gets an optional note (at most about
@@ -244,15 +286,28 @@ the candidate run, which is refused as `candidate-failed`.
 *Gaming.* The update changes only which release of an already declared
 artifact Maven resolves, from read-only volumes that a trusted stage filled.
 Candidate code never resolves anything with network access. A plugin or
-parent version, a property, a repository, a new dependency or a scope change
-could change what the build runs or reaches, so each one stays harness.
+parent version, a property that anything but a dependency version reads, a
+repository, a new dependency or a scope change could change what the build
+runs or reaches, so each one stays harness. A property version update grants
+nothing a literal update of the same dependencies would not: the property
+reaches only those `version` leaves, in this POM and in no other file.
 Reading both sides strictly guards against a parser differential: a file that
 is valid for Maven but that `encoding/xml` reads otherwise is refused, never
 reinterpreted.
 
-*Upgrade.* The rule changes the decision rules, so `RulesVersion` is now
-`decide/v3`. Commands signed under `decide/v2` no longer verify. Drain the
-inner loop first, as for any rules-version bump. The runner is unchanged.
+*Upgrade.* The rule changes the decision rules, so `RulesVersion` was
+`decide/v3`; the property version update makes it `decide/v4`. Commands
+signed under an older rules version no longer verify. Drain the inner loop
+first, as for any rules-version bump. The runner is unchanged.
+
+*Operator log.* A `harness-changed` refusal names its kind in the stop line:
+`refused-harness-changed harness=dependency-key-file` when the refused
+change is to a file only `keyGlobs` make harness (a POM change that is not an
+accepted dependency version update, or one whose property reaches another
+file), and `harness=harness-glob` when a `harnessGlobs` path changed. Such a
+candidate gets no overlay, so the operator-only excerpt that follows often
+shows Maven failing offline (`Cannot access central in offline mode`). That
+is a consequence of the refusal, not its cause.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

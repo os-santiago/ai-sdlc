@@ -21,7 +21,8 @@ import (
 // The accepted grammar, between the base and the candidate pom.xml, read as
 // XML trees with comments and whitespace-only text ignored:
 //
-//   - the trees are identical except inside dependency elements at
+//   - the trees are identical except inside the project's properties (see
+//     the last item) and inside dependency elements at
 //     project/dependencies/dependency or
 //     project/dependencyManagement/dependencies/dependency (in the project's
 //     namespace; profiles, plugins, extensions and the parent are not
@@ -31,7 +32,10 @@ import (
 //     classifier, scope, optional and exclusions are unchanged);
 //   - the base declares exactly one version child, a leaf; the candidate
 //     declares the same leaf with a literal release version
-//     (ReleaseVersion), or none.
+//     (ReleaseVersion), or none;
+//   - or, outside dependencies, only the value of a project property that
+//     is read as such a dependency version and nowhere else changes, to a
+//     literal release (a property version update, pomproperties.go).
 //
 // A file either side cannot read this way (not UTF-8, a DOCTYPE, entity or
 // other directive, a processing instruction other than the leading XML
@@ -53,6 +57,11 @@ type DependencyVersionChange struct {
 	BOM  bool   `json:"bom,omitempty"`
 	From string `json:"from"`
 	To   string `json:"to"`
+	// Property names the project property the candidate changes when the
+	// dependency's version is "${Property}" on both sides (a property
+	// version update, see pomproperties.go). It is omitted otherwise, so
+	// literal changes and their digests are unchanged.
+	Property string `json:"property,omitempty"`
 }
 
 // Bounds of a version update.
@@ -99,7 +108,7 @@ func ReleaseVersion(v string) bool {
 func ValidDependencyVersionChange(d DependencyVersionChange) bool {
 	return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && coordinateText.MatchString(d.GroupID) &&
 		coordinateText.MatchString(d.ArtifactID) && coordinateText.MatchString(d.From) && d.From != d.To && (!d.BOM || d.Managed) &&
-		(d.To == "" || ReleaseVersion(d.To))
+		(d.To == "" || ReleaseVersion(d.To)) && (d.Property == "" || (d.To != "" && versionProperty(d.Property)))
 }
 
 // VersionUpdatable reports whether a changed path may be a version update:
@@ -127,6 +136,7 @@ func DependencyVersionChanges(file string, base, candidate []byte) ([]Dependency
 		return nil, false
 	}
 	changes := []DependencyVersionChange{}
+	var properties []propertyChange
 	if !a.isProject() || a.name != b.name || !sameAttrs(a.attrs, b.attrs) || len(a.children) != len(b.children) {
 		return nil, false
 	}
@@ -138,6 +148,13 @@ func DependencyVersionChanges(file string, base, candidate []byte) ([]Dependency
 			section = "dependencies"
 		case x.element(a.name.Space, "dependencyManagement"):
 			section = "dependencyManagement"
+		case x.element(a.name.Space, "properties"):
+			changed, ok := compareProperties(x, y)
+			if !ok {
+				return nil, false
+			}
+			properties = append(properties, changed...)
+			continue
 		default:
 			if !sameNode(x, y) {
 				return nil, false
@@ -147,6 +164,9 @@ func DependencyVersionChanges(file string, base, candidate []byte) ([]Dependency
 		if !compareSection(file, a.name.Space, section, x, y, &changes) {
 			return nil, false
 		}
+	}
+	if len(properties) > 0 && !propertyVersionChanges(file, a, b, properties, &changes) {
+		return nil, false
 	}
 	if len(changes) > MaxDependencyVersionChanges {
 		return nil, false
@@ -235,23 +255,32 @@ func compareDependency(file, space string, managed bool, a, b *pomNode, changes 
 	if !ok {
 		return false
 	}
-	bom := false
-	if managed {
-		// An import (Maven requires type pom with it) moves every version
-		// the BOM manages, so the reviewer is told. A scope that cannot be
-		// read in one piece is not a version update.
-		for _, c := range restA {
-			if c.element(space, "scope") {
-				scope, ok := leafText(c)
-				if !ok {
-					return false
-				}
-				bom = bom || scope == "import"
-			}
-		}
+	bom, ok := importScope(space, managed, restA)
+	if !ok {
+		return false
 	}
 	*changes = append(*changes, DependencyVersionChange{Path: file, GroupID: group, ArtifactID: artifact, Managed: managed, BOM: bom, From: from, To: to})
 	return len(*changes) <= MaxDependencyVersionChanges
+}
+
+// importScope reports whether a managed dependency is a bill-of-materials
+// import: an import (Maven requires type pom with it) moves every version the
+// BOM manages, so the reviewer is told. A scope that cannot be read in one
+// piece is not a version update (ok false).
+func importScope(space string, managed bool, children []*pomNode) (bom, ok bool) {
+	if !managed {
+		return false, true
+	}
+	for _, c := range children {
+		if c.element(space, "scope") {
+			scope, ok := leafText(c)
+			if !ok {
+				return false, false
+			}
+			bom = bom || scope == "import"
+		}
+	}
+	return bom, true
 }
 
 // splitVersion separates a dependency's version elements from its other
