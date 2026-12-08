@@ -53,6 +53,14 @@ type DeliveryModule struct {
 	Container  string   `json:"container"`
 	// Port is the container port the smoke checks reach.
 	Port int `json:"port"`
+	// NodePort is the node port (MinDeliveryNodePort to MaxDeliveryNodePort)
+	// on which the production Service exposes the module outside the
+	// cluster, for example the production role's NodePort on a local kind
+	// evaluation; the installer derives the flow console's production link
+	// from it. It grants nothing and the controller does not read it. 0 (the
+	// default, omitted so manifests without it keep their canonical form and
+	// digest) declares none.
+	NodePort int `json:"nodePort,omitempty"`
 	// Smoke are absolute request paths (no host, query or fragment) that
 	// must answer 200 after a rollout.
 	Smoke []string `json:"smoke"`
@@ -69,6 +77,9 @@ const (
 	MaxDeliveryPaths          = 16
 	MaxDeliverySmoke          = 4
 	MaxDeliverySmokeBytes     = 256
+	// The Kubernetes default service node port range.
+	MinDeliveryNodePort = 30000
+	MaxDeliveryNodePort = 32767
 )
 
 var (
@@ -223,12 +234,16 @@ func (d Delivery) validate(m Manifest) error {
 		len(d.Modules) == 0 || len(d.Modules) > MaxDeliveryModules {
 		return ErrManifest
 	}
-	names, deployments := map[string]bool{}, map[string]bool{}
+	names, deployments, nodePorts := map[string]bool{}, map[string]bool{}, map[int]bool{}
 	for _, module := range d.Modules {
-		if err := module.validate(m); err != nil || names[module.Name] || deployments[module.Deployment] {
+		if err := module.validate(m); err != nil || names[module.Name] || deployments[module.Deployment] ||
+			(module.NodePort != 0 && nodePorts[module.NodePort]) {
 			return ErrManifest
 		}
 		names[module.Name], deployments[module.Deployment] = true, true
+		if module.NodePort != 0 {
+			nodePorts[module.NodePort] = true
+		}
 	}
 	return nil
 }
@@ -239,6 +254,7 @@ func (module DeliveryModule) validate(m Manifest) error {
 	// switches); it also names an image repository, hence a DNS label.
 	if m.Tekton == nil || !dnsLabel.MatchString(module.Name) || !dnsLabel.MatchString(module.Deployment) ||
 		!dnsLabel.MatchString(module.Container) || module.Port < 1 || module.Port > 65535 ||
+		(module.NodePort != 0 && (module.NodePort < MinDeliveryNodePort || module.NodePort > MaxDeliveryNodePort)) ||
 		len(module.Paths) == 0 || len(module.Paths) > MaxDeliveryPaths ||
 		len(module.Smoke) == 0 || len(module.Smoke) > MaxDeliverySmoke {
 		return ErrManifest

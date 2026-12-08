@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import base64
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -246,17 +247,77 @@ def valid_production_url(value):
     return value != '' and re.fullmatch(rule['pattern'], value) is not None and len(value) <= rule['maxLength']
 
 
-def console_options(args, delivery):
+def console_options(args, delivery, production_url=None):
     """Flow console values beyond enabling it: the progress bars count the
     outer loop exactly when the delivery station runs, and the production
-    link is shown only when given. Without either the values, and so the
-    render, are unchanged."""
+    link is shown only when given or derived (production_url). Without
+    either the values, and so the render, are unchanged."""
     options = {}
     if delivery:
         options['outerLoop'] = True
-    if args.production_url is not None:
-        options['productionUrl'] = args.production_url
+    url = args.production_url if args.production_url is not None else production_url
+    if url is not None:
+        options['productionUrl'] = url
     return options
+
+
+# The plan reads no cluster: a derived production URL renders with this
+# placeholder (TEST-NET-1) and reports the address as unknown.
+PRODUCTION_ADDRESS_PLACEHOLDER = '192.0.2.1'
+
+
+def production_url_source(target_platform, project_manifest):
+    """Where a derived production URL comes from, when --delivery and
+    --flow-console are set without --production-url: (source, None) with the
+    first delivery module that declares a NodePort, reached on the kind
+    control-plane node's address; or (None, reason) when nothing can be
+    derived, and the console then shows no production link, as before. An
+    invalid nodePort is refused; an explicit --production-url always takes
+    precedence."""
+    source = project_install.delivery_node_port(project_manifest)
+    if source is None:
+        return None, 'production-url-no-node-port'
+    if target_platform != 'kind':
+        return None, 'production-url-not-kind'
+    return source, None
+
+
+PRODUCTION_URL_REASONS = {
+    'production-url-no-node-port': 'no project manifest delivery.modules[] entry declares a nodePort',
+    'production-url-not-kind': 'only a kind cluster exposes production on its node address',
+}
+
+
+def production_url_warning(reason):
+    return ('Warning: no production link (' + reason + '): ' + PRODUCTION_URL_REASONS[reason]
+            + '; declare the production Service NodePort as delivery.modules[].nodePort or pass --production-url')
+
+
+def derived_production_url(address, source):
+    """http://<address>:<nodePort>/, admitted only by the chart's grammar."""
+    url = 'http://' + address + ':' + str(source['nodePort']) + '/'
+    if not valid_production_url(url):
+        raise ValueError('Cannot derive --production-url (production-url-no-node-address): the control-plane '
+                         'address is not usable in a URL; pass --production-url explicitly')
+    return url
+
+
+def control_plane_address(kubectl, cluster):
+    """The InternalIP of the kind control-plane node (read-only), as an IPv4
+    address; kind sets it to the node container's address on its network,
+    which the host reaches. Refused when it cannot be read."""
+    result = run(kubectl + ['get', 'node', cluster + '-control-plane', '--ignore-not-found', '-o',
+                            'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}'],
+                 capture_output=True, check=False)
+    addresses = (result.stdout or '').split() if result.returncode == 0 else []
+    for address in addresses:
+        try:
+            if isinstance(ipaddress.ip_address(address), ipaddress.IPv4Address):
+                return address
+        except ValueError:
+            continue
+    raise ValueError('Cannot derive --production-url (production-url-no-node-address): no IPv4 InternalIP on node '
+                     + cluster + '-control-plane; pass --production-url explicitly')
 
 
 def delivery_images(path, lock):
@@ -671,7 +732,7 @@ def _main(argv, stack):
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--delivery-images', type=Path, help='Reviewed delivery-images.json from tools/install_images.py --include-delivery; default: beside the image lock')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
-    parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console')
+    parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console. With --delivery on kind and unset, derived as http://<control-plane address>:<nodePort>/ from the first project manifest delivery module that declares a nodePort')
     parser.add_argument('--dependency-proxy', help='Deploy the in-cluster dependency proxy for maven, npm or maven,npm (docs/operations/dependency-cache.md); omitting it on a later install removes it')
     parser.add_argument('--repository-manager', help='Deploy the in-cluster repository manager: nexus (Sonatype Nexus Repository Community Edition in ai-sdlc-dependencies, the single controlled egress to Maven Central; docs/operations/repository-manager.md); requires --repository-manager-accept-terms; omitting it on a later install removes it and its cache')
     parser.add_argument('--repository-manager-url', help='Use an existing Nexus or Artifactory Maven group instead of the in-cluster manager (https:// URL ending in /, for example https://nexus.example.com/repository/maven-public/); published to consumers in ai-sdlc-ci/ai-sdlc-maven-settings')
@@ -845,6 +906,14 @@ def _main(argv, stack):
             raise ValueError('Delivery acts on merged changes: --delivery requires --merge')
         if not args.tekton_ci:
             raise ValueError('Delivery builds with the reviewed Tekton catalog: --delivery requires --tekton-ci')
+    # Derived when the console links production and none was given; refused
+    # before any effect when it cannot be.
+    production_source = production_reason = None
+    if delivery and args.flow_console and args.production_url is None:
+        production_source, production_reason = production_url_source(args.platform, project_manifest)
+        if production_reason:
+            # Backward compatible: the console installs without a link.
+            print(production_url_warning(production_reason), file=sys.stderr)
     if getattr(args, 'admission_feedback', None) and not args.publication:
         raise ValueError('Admission feedback requires publication')
     if getattr(args, 'admission_feedback', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
@@ -1027,7 +1096,9 @@ def _main(argv, stack):
                     preview_values.setdefault('candidate', {})['apiServerCIDRs'] = ['192.0.2.1/32']
             if args.flow_console:
                 preview_values['console'] = {'enabled': True}
-                preview_values['console'].update(console_options(args, delivery))
+                preview_values['console'].update(console_options(
+                    args, delivery, derived_production_url(PRODUCTION_ADDRESS_PLACEHOLDER, production_source)
+                    if production_source else None))
                 if console_digest is not None:
                     preview_values['console']['digest'] = console_digest
             json.dump(preview_values, preview); preview.flush()
@@ -1079,6 +1150,14 @@ def _main(argv, stack):
                           'buildEnabled': build_bundle is not None,
                           # Only with the option: default output is unchanged.
                           **({'flowConsoleEnabled': True} if args.flow_console else {}),
+                          # Only when the console links production.
+                          **({'productionUrl': {'source': 'derived', **production_source,
+                                                'url': 'http://<control-plane address>:%d/' % production_source['nodePort']}}
+                             if production_source else
+                             {'productionUrl': {'source': 'flag', 'url': args.production_url}}
+                             if args.production_url is not None else
+                             {'productionUrl': {'source': 'none', 'reason': production_reason}}
+                             if production_reason else {}),
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
@@ -1187,6 +1266,16 @@ def _main(argv, stack):
             konflux_runtime_install.verify_cluster(run, kubectl, state, args.cluster, provider, cluster_uid)
         else:
             check_ownership(marker, args.cluster, provider, cluster_uid)
+
+    # The derived production link, read on every install once the cluster is
+    # known to be ours: the address changes when the cluster is recreated,
+    # so a recorded URL would go stale. Read before any namespace, Secret or
+    # identity is configured, so an unreadable address refuses first.
+    production_url = None
+    if production_source and args.command == 'local':
+        production_url = derived_production_url(control_plane_address(kubectl, args.cluster), production_source)
+        print(json.dumps({'productionUrl': {'source': 'derived', **production_source, 'url': production_url}}),
+              file=sys.stderr)
 
     nodes = None
 
@@ -1379,7 +1468,8 @@ def _main(argv, stack):
             public_values['delivery']['dependencyRefresh'] = True
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
-        public_values['console'] = {'enabled': True, 'digest': console_digest, **console_options(args, delivery)}
+        public_values['console'] = {'enabled': True, 'digest': console_digest,
+                                    **console_options(args, delivery, production_url)}
     if intake_values is not None:
         public_values['intake'] = intake_values
     if args.profile in ('candidate', 'verification'):

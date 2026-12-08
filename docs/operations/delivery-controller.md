@@ -65,6 +65,45 @@ the progress bars count the four delivery milestones (11 instead of 7).
 `console.productionUrl`, the production link of the per-flow view; the
 installer checks it against the chart's grammar before any effect.
 
+### Production link
+
+With `--delivery` and `--flow-console` and without `--production-url`, the
+installer derives the link. It does not have to be recorded, so it cannot
+go stale when the cluster is recreated and the node address changes:
+
+- **Port:** the `nodePort` of the first `delivery.modules[]` entry, in
+  declaration order, that declares one
+  ([manifest field](project-manifest-installation.md#delivery)). The
+  quarkus example declares 30084 for `rest-villains`, which is the
+  production role's NodePort.
+- **Address:** the `InternalIP` of the kind node `<cluster>-control-plane`,
+  read-only with `kubectl get node` on every `local` run, right after the
+  cluster's ownership is checked. kind sets it to
+  the node container's address on its network, which the host reaches.
+- **URL:** `http://<address>:<nodePort>/`, checked against the chart's
+  grammar and printed to standard error as `productionUrl`.
+
+`plan` reads no cluster. It reports `productionUrl` with `source`
+(`derived`), `module`, `nodePort` and `url` (with the address left as
+`<control-plane address>`), and renders its preview with the TEST-NET-1
+placeholder `192.0.2.1`. When `--production-url` is given, it always wins,
+the node is not read, and `plan` reports `{"source": "flag", "url": ...}`.
+
+When no link is derived, the console installs exactly as before, without a
+production link. The installer prints a warning with the reason code to
+standard error, and `plan` reports `{"source": "none", "reason": ...}`. To
+get a link, declare a `nodePort` or pass `--production-url`:
+
+| Reason code | When | Effect |
+|---|---|---|
+| `production-url-no-node-port` | No delivery module declares a `nodePort` | Warning; no link |
+| `production-url-not-kind` | The target is not a kind cluster (delivery needs `--tekton-ci`, which is kind-only today) | Warning; no link |
+| `production-url-no-node-address` | A `nodePort` is declared, but `local` cannot read an IPv4 `InternalIP` on the control-plane node | Refused once the cluster exists and its ownership is checked, before any namespace, Tekton, Secret, identity or chart change |
+
+Every module's `nodePort` is checked before any effect, also by `plan`. A
+value outside 30000–32767, one that is not an integer, or one that two
+modules share is refused. The pinned migrator also validates it.
+
 The installer creates the database credential the same way as the flow
 console's:
 

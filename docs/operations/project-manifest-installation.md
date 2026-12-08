@@ -561,7 +561,8 @@ it with `--delivery` (see [Install](#2-install)). Images older than this
 section refuse a manifest that sets it, so install the manifest with it only
 on images that include it, and remove it before rolling back. The same holds
 for `soakSeconds` on its own: images before it (migration 0063) refuse a
-manifest that sets it.
+manifest that sets it, and for `modules[].nodePort`: images before it refuse
+a manifest that sets it.
 
 [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)
 declares one module:
@@ -576,6 +577,7 @@ declares one module:
   "modules": [{"name": "rest-villains",
                "paths": ["rest-villains/src/main/java/**", "rest-villains/src/test/java/**"],
                "deployment": "rest-villains", "container": "rest-villains", "port": 8084,
+               "nodePort": 30084,
                "smoke": ["/q/health/ready", "/api/villains/random"]}]
 }
 ```
@@ -596,6 +598,7 @@ digest of the base image you pushed to the registry.
 | `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**`. A glob that a `publication.deny` pattern or the always-denied repository automation (`.github/**`, `**/.gitmodules`, `**/.gitattributes`, `**/CODEOWNERS`) fully covers is refused: it could never select its module |
 | `modules[].deployment`, `modules[].container` | DNS labels: the Deployment in `namespace` and the container whose image is replaced |
 | `modules[].port` | The container port the smoke checks reach: 1–65535 |
+| `modules[].nodePort` | Optional, 30000–32767 (the Kubernetes service node port range), distinct across modules (default 0, omitted from the canonical form). The NodePort on which the production Service exposes the module outside the cluster, for example the [production role](production-delivery.md)'s 30084 for `rest-villains`. It grants nothing and the delivery controller does not read it: with `--delivery` and `--flow-console` on kind, the installer derives the console's production link from the first module that declares one (see [production link](delivery-controller.md#production-link)) |
 | `modules[].smoke` | 1–4 distinct absolute request paths of at most 256 bytes, in canonical form (no `.` or `..` segments, `//` or trailing `/`), from `A-Z a-z 0-9 . _ ~ / -`: no host, query, fragment or percent-encoding. Each must answer 200 after a rollout |
 
 A merge delivers every module with a `paths` glob matching one of its changed
