@@ -88,20 +88,19 @@ go stale when the cluster is recreated and the node address changes:
 placeholder `192.0.2.1`. When `--production-url` is given, it always wins,
 the node is not read, and `plan` reports `{"source": "flag", "url": ...}`.
 
-When the link cannot be derived, the installer refuses with a reason code.
-Pass `--production-url` explicitly to proceed:
+When no link is derived, the console installs exactly as before, without a
+production link. The installer prints a warning with the reason code to
+standard error, and `plan` reports `{"source": "none", "reason": ...}`. To
+get a link, declare a `nodePort` or pass `--production-url`:
 
-| Reason code | When |
-|---|---|
-| `production-url-no-node-port` | No delivery module declares a `nodePort` (before any effect) |
-| `production-url-not-kind` | The target is not a kind cluster (before any effect; delivery needs `--tekton-ci`, which is kind-only today) |
-| `production-url-no-node-address` | `local` cannot read an IPv4 `InternalIP` on the control-plane node (after the cluster is ready, before the chart is applied) |
+| Reason code | When | Effect |
+|---|---|---|
+| `production-url-no-node-port` | No delivery module declares a `nodePort` | Warning; no link |
+| `production-url-not-kind` | The target is not a kind cluster (delivery needs `--tekton-ci`, which is kind-only today) | Warning; no link |
+| `production-url-no-node-address` | A `nodePort` is declared, but `local` cannot read an IPv4 `InternalIP` on the control-plane node | Refused after the cluster is ready, before the chart is applied |
 
-A manifest whose `nodePort` is outside 30000–32767 or not an integer is
-refused before any effect, and the pinned migrator validates it again.
-Before this change, `--delivery --flow-console` without `--production-url`
-installed the console with no production link. It now needs a `nodePort`
-in the manifest or an explicit `--production-url`.
+A `nodePort` outside 30000–32767, or one that is not an integer, is refused
+before any effect. The pinned migrator also validates it.
 
 The installer creates the database credential the same way as the flow
 console's:

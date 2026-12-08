@@ -268,20 +268,29 @@ PRODUCTION_ADDRESS_PLACEHOLDER = '192.0.2.1'
 
 def production_url_source(platform, project_manifest):
     """Where a derived production URL comes from, when --delivery and
-    --flow-console are set without --production-url: the first delivery
-    module that declares a NodePort, reached on the kind control-plane
-    node's address. Refused, with a reason code, when it cannot be derived;
-    an explicit --production-url always takes precedence."""
-    remedy = '; pass --production-url explicitly'
-    if platform != 'kind':
-        raise ValueError('Cannot derive --production-url (production-url-not-kind): only a kind cluster exposes '
-                         'production on its node address' + remedy)
+    --flow-console are set without --production-url: (source, None) with the
+    first delivery module that declares a NodePort, reached on the kind
+    control-plane node's address; or (None, reason) when nothing can be
+    derived, and the console then shows no production link, as before. An
+    invalid nodePort is refused; an explicit --production-url always takes
+    precedence."""
     source = project_install.delivery_node_port(project_manifest)
     if source is None:
-        raise ValueError('Cannot derive --production-url (production-url-no-node-port): no project manifest '
-                         'delivery.modules[] entry declares a nodePort' + remedy + ', or declare the NodePort of the '
-                         'production Service')
-    return source
+        return None, 'production-url-no-node-port'
+    if platform != 'kind':
+        return None, 'production-url-not-kind'
+    return source, None
+
+
+PRODUCTION_URL_REASONS = {
+    'production-url-no-node-port': 'no project manifest delivery.modules[] entry declares a nodePort',
+    'production-url-not-kind': 'only a kind cluster exposes production on its node address',
+}
+
+
+def production_url_warning(reason):
+    return ('Warning: no production link (' + reason + '): ' + PRODUCTION_URL_REASONS[reason]
+            + '; declare the production Service NodePort as delivery.modules[].nodePort or pass --production-url')
 
 
 def derived_production_url(address, source):
@@ -899,9 +908,12 @@ def _main(argv, stack):
             raise ValueError('Delivery builds with the reviewed Tekton catalog: --delivery requires --tekton-ci')
     # Derived when the console links production and none was given; refused
     # before any effect when it cannot be.
-    production_source = None
+    production_source = production_reason = None
     if delivery and args.flow_console and args.production_url is None:
-        production_source = production_url_source(args.platform, project_manifest)
+        production_source, production_reason = production_url_source(args.platform, project_manifest)
+        if production_reason:
+            # Backward compatible: the console installs without a link.
+            print(production_url_warning(production_reason), file=sys.stderr)
     if getattr(args, 'admission_feedback', None) and not args.publication:
         raise ValueError('Admission feedback requires publication')
     if getattr(args, 'admission_feedback', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
@@ -1143,7 +1155,9 @@ def _main(argv, stack):
                                                 'url': 'http://<control-plane address>:%d/' % production_source['nodePort']}}
                              if production_source else
                              {'productionUrl': {'source': 'flag', 'url': args.production_url}}
-                             if args.production_url is not None else {}),
+                             if args.production_url is not None else
+                             {'productionUrl': {'source': 'none', 'reason': production_reason}}
+                             if production_reason else {}),
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
