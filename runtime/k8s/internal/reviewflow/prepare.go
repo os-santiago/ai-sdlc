@@ -377,6 +377,9 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
+	if d.Reason == repositorytests.DependencyMaintenance && s.DependencyMaintenance {
+		text += " This verification passed in dependency maintenance mode (an installation policy), not by a failing test: no test fails on the base code. It passed only because every non-test change is a dependency version update whose releases were resolved into a sealed overlay, and the whole test suite, including any changed test, passes on the base code and on the candidate. That shows the tested behaviour is unchanged, not that the update is the one requested or safe: judge whether the version changes match the issue, and request changes for anything else."
+	}
 	if s.Weak {
 		text += " This is a weak result (no per-test report): it shows only that the changed tests fail on the base code. Judge whether they test the requested behaviour, rather than failing for another reason."
 	}

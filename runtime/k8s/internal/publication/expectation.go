@@ -91,10 +91,16 @@ func ExpectBranch(repository, branch, commit, source string) (Expectation, error
 // ExpectPullRequest describes the pull request from branch at commit whose
 // body carries the plan digest.
 func ExpectPullRequest(repository string, issue int, branch, commit, planDigest, source string) (Expectation, error) {
-	if issue < 1 || issue > 2147483647 || !pilotBranch.MatchString(branch) || !workspacebundle.ValidSourceSHA(commit) || !workspacebundle.ValidDigest(planDigest) {
+	return ExpectPullRequestWith(repository, issue, branch, commit, planDigest, source, "")
+}
+
+// ExpectPullRequestWith is ExpectPullRequest for a command with a
+// verification mode (Command.VerificationMode), which the body names.
+func ExpectPullRequestWith(repository string, issue int, branch, commit, planDigest, source, mode string) (Expectation, error) {
+	if issue < 1 || issue > 2147483647 || !pilotBranch.MatchString(branch) || !workspacebundle.ValidSourceSHA(commit) || !workspacebundle.ValidDigest(planDigest) || !ValidVerificationMode(mode) {
 		return Expectation{}, ErrPublication
 	}
-	x, e := expectation(EffectPullRequest, repository, source, pullRequestBody(repository, issue, CommitMessage(issue), branch, planDigest))
+	x, e := expectation(EffectPullRequest, repository, source, pullRequestBody(repository, issue, CommitMessage(issue), branch, planDigest, mode))
 	x.SHA, x.Branch, x.PlanDigest = commit, branch, planDigest
 	return x, e
 }

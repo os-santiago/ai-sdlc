@@ -81,3 +81,18 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+// A dependency maintenance pass tells the reviewer it passed in that mode,
+// without a failing test; any other decision reads as before.
+func TestReviewerIsToldOfADependencyMaintenancePass(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Reason: repositorytests.DependencyMaintenance,
+		Summary: repositorytests.Summary{TestReport: true, CandidateRuns: 2, ChangedTestFiles: []string{}, DependencyMaintenance: true}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "passed in dependency maintenance mode") || !strings.Contains(text, "no test fails on the base code") {
+		t.Fatal(text)
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "maintenance") {
+		t.Fatal(text)
+	}
+}

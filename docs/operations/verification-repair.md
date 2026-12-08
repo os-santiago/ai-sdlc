@@ -176,6 +176,17 @@ ends. `no-failing-test` is decided from one cross run; a test that
 passes on the base code by chance (a flaky test) can therefore make a
 correct candidate pay for one repair round, which the same rules bound.
 
+**Dependency maintenance.** With the installation's
+[dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
+enabled (`--verification-dependency-maintenance`), a candidate whose every
+non-test change is an accepted dependency version update, with a mounted
+overlay and the whole suite passing on the base code and on the candidate,
+passes as `dependency-maintenance` instead of ending in a missing-tests
+refusal. So it needs no repair round. A candidate that misses any of the
+rule's conditions is refused, and repaired, exactly as above. The repair
+feedback still asks for a failing test, which a routine upgrade cannot write:
+for such work, enable the rule rather than rely on the repair.
+
 ## Publication scope refusals
 
 Publication writes only files the bound manifest's `publication` section

@@ -380,7 +380,7 @@ func (r *Reconciler) expect(ctx context.Context, c store.PublicationReconciliati
 		if branch.Branch != publication.BranchName(cmd) || branch.SHA != receipt(1).SHA {
 			return x, Unplanned
 		}
-		x, e = publication.ExpectPullRequest(cmd.Repository, cmd.IssueNumber, branch.Branch, branch.SHA, c.PlanDigest, cmd.SourceSHA)
+		x, e = publication.ExpectPullRequestWith(cmd.Repository, cmd.IssueNumber, branch.Branch, branch.SHA, c.PlanDigest, cmd.SourceSHA, cmd.VerificationMode)
 	default:
 		return x, Unplanned
 	}

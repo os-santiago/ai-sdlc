@@ -85,6 +85,47 @@ func TestExpectationsMatchWriterJournalDigests(t *testing.T) {
 	}
 }
 
+// A dependency maintenance pass is named in the pull request body, and its
+// expectation re-derives the exact journaled request; a plan and a command
+// without a mode keep their bytes, digest and ID.
+func TestPullRequestNamesADependencyMaintenancePass(t *testing.T) {
+	p := writerPlan()
+	p.VerificationMode = "dependency-maintenance"
+	source, commit, planDigest := strings.Repeat("d", 40), strings.Repeat("e", 40), strings.Repeat("f", 64)
+	var fenced []string
+	var body string
+	w, _ := writerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var request pullRequestRequest
+		json.NewDecoder(r.Body).Decode(&request)
+		body = request.Body
+		w.WriteHeader(503)
+	})
+	w.CreatePullRequest(context.Background(), func(_ context.Context, digest string) error { fenced = append(fenced, digest); return nil }, p, source, commit, planDigest)
+	pr, e := ExpectPullRequestWith(p.Repository, 1581, p.Branch, commit, planDigest, source, p.VerificationMode)
+	if e != nil || len(fenced) != 1 || pr.RequestDigest != fenced[0] || !strings.Contains(body, "Verification mode: dependency maintenance") {
+		t.Fatal("maintenance pull request", e, body)
+	}
+	plain, _ := ExpectPullRequest(p.Repository, 1581, p.Branch, commit, planDigest, source)
+	if plain.RequestDigest == pr.RequestDigest || strings.Contains(pullRequestBody(p.Repository, 1581, "t", p.Branch, planDigest, "").Body, "maintenance") {
+		t.Fatal("a pull request without a mode changed")
+	}
+	if _, e := ExpectPullRequestWith(p.Repository, 1581, p.Branch, commit, planDigest, source, "relaxed"); e == nil {
+		t.Fatal("unknown mode accepted")
+	}
+	q := writerPlan()
+	raw, _ := json.Marshal(q)
+	if strings.Contains(string(raw), "VerificationMode") {
+		t.Fatal("a plan without a mode changed its bytes", string(raw))
+	}
+	c := Command{Version: Version}
+	if raw, _ := json.Marshal(c); strings.Contains(string(raw), "verificationMode") {
+		t.Fatal("a command without a mode changed its bytes", string(raw))
+	}
+	if !ValidVerificationMode("") || !ValidVerificationMode("dependency-maintenance") || ValidVerificationMode("no-failing-test") {
+		t.Fatal("modes")
+	}
+}
+
 // The planned commit SHA must be Git's own object identity for that commit.
 func TestPlannedCommitSHAIsGitObjectIdentity(t *testing.T) {
 	if _, e := exec.LookPath("git"); e != nil {

@@ -79,6 +79,7 @@ verifier logs for operators; see
 | `regression` | With a report, a test that passed on the baseline no longer passes |
 | `baseline-failing` | Without a report, the baseline fails |
 | `no-failing-test` | No test passes on the candidate and either fails explicitly on the base code or, by the compile-failure rule, could not compile there |
+| `dependency-maintenance` | Not a refusal: the candidate passed by the [dependency maintenance rule](#dependency-maintenance), an installation policy that is off by default |
 | `candidate-analysis` | With the optional `verification.analysis`, an analysis command that passes on the baseline fails on the candidate |
 
 Before any run, the verifier also refuses a candidate whose added lines hold
@@ -353,6 +354,101 @@ updates of the same candidate still do). So the operator-only excerpt that
 follows often shows Maven failing offline on the refused change's release
 (`Cannot access central in offline mode`). That is a consequence of the
 refusal, not its cause.
+
+<a id="dependency-maintenance"></a>
+### Dependency maintenance (`decide/v5`, issue #1088)
+
+A routine dependency upgrade ("upgrade X to 2.25.0", the change Dependabot or
+Renovate proposes) is accepted by "behaviour unchanged". By design, it cannot
+produce a test that fails on the base code and passes on the candidate. Under
+the rules above, such a candidate always ends `no-failing-test` (or
+`no-test-change`) even when it compiles and every test passes. This was
+observed live on a property bump of `quarkus-openapi-generator-server` in
+`rest-villains`. A vulnerability fix can still pass the normal way, because
+its regression test asserts the safe version.
+
+The **dependency maintenance rule** lets such a candidate pass. It is off by
+default and is **installation policy only**: the installer's
+`--verification-dependency-maintenance` (chart value
+`verificationDependencyMaintenance.enabled`, rendered as
+`AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE=true` for the verifier container
+only). The project manifest cannot enable it, so a repository can never relax
+its own gate. The chart and installer require verification mode and
+independent review. With the rule on, the candidate passes with the reason
+`dependency-maintenance` only where `Decide` would refuse it with
+`no-test-change` or `no-failing-test`, and only when all of these hold:
+
+1. every non-test change is an accepted dependency version update (literal
+   or property, `Change.VersionOnly`, the same rule as above), with no other
+   source change, added or deleted non-test file, or harness change;
+2. at least one dependency version changes (the summary's
+   `dependencyVersionChanges` is not empty), and the candidate runs mounted
+   the sealed [candidate overlay](../operations/dependency-cache.md#candidate-overlays)
+   resolved from those changes' coordinates. A candidate whose new release
+   needed no overlay is refused as before;
+3. the manifest declares a JUnit report. The baseline exits zero, every
+   candidate repetition agrees and exits zero, and the candidate's report
+   lists at least one passing test and no regression: the whole configured
+   suite passes offline on the base code and on the candidate. The same
+   repeat and cross rules apply;
+4. the cross run (the base code with the candidate's test files) exits zero,
+   so any test the candidate adds or changes compiles and passes on the base
+   code too, which is what "behaviour unchanged" means;
+5. the changed test files fit the summary (64). The version changes fit the
+   existing bound (32); a larger update already is `harness-changed`.
+
+Every earlier refusal applies unchanged and in the same order
+(`incomplete-evidence`, `invalid-delta`, `harness-changed`, `test-deleted`,
+`uncertain`, `candidate-failed`, `no-cross-report`, `regression`), and so does
+the analysis rule (`candidate-analysis`). The one difference is a candidate
+that changes no test file and qualifies under conditions 1 and 2. Its runs are
+evaluated instead of being refused at once with `no-test-change`, so a broken
+upgrade reads `candidate-failed` and a regression reads `regression`. If it
+then misses a condition, the refusal is `no-test-change` as before. A
+candidate without a changed test never passes by the normal fail-to-pass rule,
+even when a base failure happens to turn green.
+
+**What the decision says.** A maintenance pass is `{"passed":true,
+"reason":"dependency-maintenance"}`, with `"dependencyMaintenance":true` in its
+summary. The behavior proof binds both, and they must agree
+(`verificationflow.ValidBehaviorProof`). The rule shows up in these places:
+
+- the operator log: `verification reconciliation: behavior-verified
+  dependency-maintenance`;
+- the independent reviewer's input: it is told this verification passed in
+  dependency maintenance mode, without a failing test. That shows the tested
+  behaviour is unchanged, not that the update is the one requested or safe,
+  and the reviewer must judge the listed version changes;
+- the signed publication command (`verificationMode`, omitted otherwise, so
+  other commands keep their bytes and IDs);
+- the pull request body: `Verification mode: dependency maintenance
+  (installation policy). ...`.
+
+A decision without the rule encodes exactly as before. The flow console's
+verification verdict does not name the mode yet: the journal it reads keeps a
+passed verification's reason empty by schema. Follow-up work tracks this.
+
+**Security argument.** The rule accepts no change that a test could observe
+other than the version update itself. The version-update grammar admits
+nothing but the release of a declared dependency, and its coordinates are
+re-derived by the verifier from the base and candidate POMs, never taken from
+the candidate. The overlay holds only those coordinates' releases, resolved
+by the trusted stage through the repository manager. The base code must pass
+the candidate's own tests, so a test cannot carry new behaviour in. The full
+suite must still pass offline, so a broken or missing release fails the
+candidate run. The rule trusts the manifest's `testGlobs` to name only test files, as the
+fail-to-pass rule already does: a manifest whose test globs match production
+sources would let those sources count as tests. The project manifest is bound
+by the installation's authority policy, and the publication scope still
+limits what can be written. What remains is the judgement that this is the
+update the issue asked for and that the release is trustworthy. Fail-to-pass could not
+show that either for an upgrade. The reviewer, told of the mode, and the
+operator who enabled the policy keep that judgement.
+
+**Upgrade.** The rule changes the decision rules, so `RulesVersion` is
+`decide/v5`. Commands signed under `decide/v4` no longer verify. Drain the
+inner loop first, as for any rules-version bump. With the policy off,
+`decide/v5` decides exactly as `decide/v4`.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

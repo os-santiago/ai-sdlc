@@ -185,6 +185,14 @@ func main() {
 	if err != nil {
 		log.Fatal("invalid dependency cache automation configuration")
 	}
+	// The dependency maintenance verification rule
+	// (docs/architecture/generic-inner-loop.md#dependency-maintenance) is
+	// installation policy, never the repository's manifest; off unless the
+	// chart enables it.
+	maintenance, err := verificationflow.ParseDependencyMaintenance(os.Getenv)
+	if err != nil {
+		log.Fatal("invalid dependency maintenance configuration")
+	}
 	stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 		config, _, err := execution.LoadRuntime(os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"))
 		if err != nil {
@@ -198,7 +206,7 @@ func main() {
 		// Recheck the complete installation config, including pinned images, before every effect.
 		sealed, _ := json.Marshal(config)
 		r := verificationflow.Runtime{DB: c.DB, Load: newLoader(workspacebundle.Digest(sealed)), Client: client, Image: config.Placement.WorkerImage, MailboxImage: config.Placement.MailboxImage, RuntimeClass: config.Placement.SandboxRuntimeClass(), Source: source,
-			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair, DependencyOverlay: overlays, DependencyCacheAuto: caches}
+			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair, DependencyOverlay: overlays, DependencyCacheAuto: caches, DependencyMaintenance: maintenance}
 		var reviewPoll queuePoll
 		if reviewEnabled {
 			review := reviewflow.Runtime{DB: c.DB, Policy: r.Load, Load: loadReview, Client: client, Source: source}

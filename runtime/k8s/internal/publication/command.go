@@ -10,6 +10,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -47,6 +48,17 @@ type Command struct {
 	// fast-forwards the round's pull request branch instead ("republish").
 	// Omitted when nil, so every other command keeps its bytes and ID.
 	ExternalReview *externalreview.Reference `json:"externalReview,omitempty"`
+	// VerificationMode names the rule the behavior proof passed by when it
+	// is not a test failing on the base code: repositorytests.
+	// DependencyMaintenance, copied from the proof's decision by the
+	// release manager (verificationflow.PassMode), so the pull request says
+	// so. Omitted when empty, so every other command keeps its bytes and ID.
+	VerificationMode string `json:"verificationMode,omitempty"`
+}
+
+// ValidVerificationMode reports whether mode is a Command.VerificationMode.
+func ValidVerificationMode(mode string) bool {
+	return mode == "" || mode == repositorytests.DependencyMaintenance
 }
 
 func (c Command) ID() string {
@@ -66,6 +78,9 @@ func Verify(p authority.Policy, receipt authority.Receipt, raw []byte, now time.
 		if !workspacebundle.ValidDigest(digest) {
 			return Command{}, ErrPublication
 		}
+	}
+	if !ValidVerificationMode(c.VerificationMode) {
+		return Command{}, ErrPublication
 	}
 	if c.ExternalReview != nil && (!c.ExternalReview.Valid() || c.ExternalReview.StartCandidateID == c.CandidateID || c.ExternalReview.BaseSHA != c.SourceSHA || c.ExpiresAt > c.ExternalReview.DeadlineAt) {
 		return Command{}, ErrPublication

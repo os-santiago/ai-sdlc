@@ -28,6 +28,11 @@ func TestPersistedPublicationProofBindings(t *testing.T) {
 	if e != nil || c.ExpiresAt != v.ExpiresAt || c.IndependentReviewSHA256 != authority.Digest(r.Proof) {
 		t.Fatal("valid proof denied")
 	}
+	// A proof that did not pass by the dependency maintenance rule names no
+	// verification mode, so the command keeps its bytes and ID.
+	if raw, _ := json.Marshal(c); c.VerificationMode != "" || strings.Contains(string(raw), "verificationMode") {
+		t.Fatal("verification mode on a plain proof", string(raw))
+	}
 	cases := map[string]func(*verification.Command, *store.PassedReview, *ReviewPolicy){
 		"different source": func(v *verification.Command, r *store.PassedReview, p *ReviewPolicy) {
 			v.SourceSHA = strings.Repeat("b", 40)

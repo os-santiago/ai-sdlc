@@ -19,6 +19,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -240,8 +241,17 @@ type pullRequestRequest struct {
 func proofMarker(proofDigest string) string {
 	return "Publication proof SHA-256: `" + proofDigest + "`."
 }
-func pullRequestBody(repository string, issue int, title, branch, proofDigest string) pullRequestRequest {
-	return pullRequestRequest{Title: title, Body: IssueReference(repository, issue) + "\n\nAI-SDLC verified candidate.\n" + proofMarker(proofDigest) + "\nIt merges only after the repository's required checks pass.\n", Head: branch, Base: "main"}
+
+// maintenanceNote is the pull request body line of a dependency
+// maintenance pass (Command.VerificationMode).
+const maintenanceNote = "Verification mode: dependency maintenance (installation policy). No test fails on the base code: every non-test change is a dependency version update, and the whole test suite passes on the base code and on the candidate. Review the version changes.\n"
+
+func pullRequestBody(repository string, issue int, title, branch, proofDigest, mode string) pullRequestRequest {
+	note := ""
+	if mode == repositorytests.DependencyMaintenance {
+		note = maintenanceNote
+	}
+	return pullRequestRequest{Title: title, Body: IssueReference(repository, issue) + "\n\nAI-SDLC verified candidate.\n" + note + proofMarker(proofDigest) + "\nIt merges only after the repository's required checks pass.\n", Head: branch, Base: "main"}
 }
 
 // CreateCommit uses the plan's recorded identity, not the current
@@ -296,10 +306,10 @@ type PublishedPullRequest struct {
 
 func (w *Writer) CreatePullRequest(ctx context.Context, fence WriteFence, p TreePlan, sourceSHA, commit, proofDigest string) (PublishedPullRequest, error) {
 	number, e := w.validatePlan(p)
-	if e != nil || !workspacebundle.ValidSourceSHA(sourceSHA) || !workspacebundle.ValidSourceSHA(commit) || !workspacebundle.ValidDigest(proofDigest) {
+	if e != nil || !workspacebundle.ValidSourceSHA(sourceSHA) || !workspacebundle.ValidSourceSHA(commit) || !workspacebundle.ValidDigest(proofDigest) || !ValidVerificationMode(p.VerificationMode) {
 		return PublishedPullRequest{}, ErrPublication
 	}
-	value := pullRequestBody(w.repository, number, p.CommitMessage, p.Branch, proofDigest)
+	value := pullRequestBody(w.repository, number, p.CommitMessage, p.Branch, proofDigest, p.VerificationMode)
 	type end struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`

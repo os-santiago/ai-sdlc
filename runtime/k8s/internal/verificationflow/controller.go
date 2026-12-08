@@ -88,7 +88,10 @@ func ValidBehaviorProof(b BehaviorProof, c verification.Command) bool {
 		workspacebundle.ValidDigest(b.CandidateResultSHA256) && b.ToolchainImage != "":
 		keys = []string{"config", "baseline", "tests", "candidate"}
 		var d repositorytests.Decision
-		if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || d.Reason != "" {
+		// A dependency maintenance pass (repositorytests.DecideWith) names
+		// its rule both in the reason and in the summary.
+		if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || !repositorytests.PassedReason(d.Reason) ||
+			(d.Reason == repositorytests.DependencyMaintenance) != d.Summary.DependencyMaintenance {
 			return false
 		}
 	default:
@@ -105,6 +108,19 @@ func ValidBehaviorProof(b BehaviorProof, c verification.Command) bool {
 	return true
 }
 
+// PassMode is the named rule a passed behavior proof passed by, other than
+// a test failing on the base code: repositorytests.DependencyMaintenance
+// for a dependency maintenance pass, "" otherwise (also for a proof that
+// does not decode). Consumers check ValidBehaviorProof first.
+func PassMode(b BehaviorProof) string {
+	var d repositorytests.Decision
+	if b.Version != BehaviorProofV2 || authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed ||
+		d.Reason != repositorytests.DependencyMaintenance || !d.Summary.DependencyMaintenance {
+		return ""
+	}
+	return d.Reason
+}
+
 // Run consumes only an already signed durable inbox identifier. It never
 // accepts arbitrary commands, adopts claims, invokes a model, or publishes code.
 // Its pods run in the default sandbox RuntimeClass.
@@ -118,7 +134,7 @@ func Run(ctx context.Context, db *store.DB, load PolicyLoader, id string, client
 // observed that class's admission adds to each pod.
 // It reads source anonymously; Runtime.PollOnce uses the installation's reader.
 func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission) (proof BehaviorProof, err error) {
-	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false, nil, nil)
+	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false, nil, nil, repositorytests.Policy{})
 }
 
 // runWithMailbox fetches the pinned source with reader: anonymously, or with
@@ -133,8 +149,9 @@ func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 // sealed overlay before its run, within a bounded wait. With caches (the
 // automated cache refresh enabled), a base key without a sealed cache gets
 // it filled from the pinned base revision and sealed, within a bounded wait,
-// instead of stopping at once.
-func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool, overlays *OverlayResolution, caches *CacheFill) (proof BehaviorProof, err error) {
+// instead of stopping at once. policy is the installation's verification
+// policy (repositorytests.DecideWith): the zero value decides as before.
+func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool, overlays *OverlayResolution, caches *CacheFill, policy repositorytests.Policy) (proof BehaviorProof, err error) {
 	if db == nil || load == nil || client == nil {
 		return proof, ControllerError{"configuration"}
 	}
@@ -489,7 +506,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 		}
 		stage = "results"
-		decision, logs, e := compareRuns(v, trees.Changes, func(run string) ([]repositorytests.Run, []byte, error) {
+		decision, logs, e := compareRunsWith(v, trees.Changes, policy, overlay != "", func(run string) ([]repositorytests.Run, []byte, error) {
 			kind := repositorytests.LedgerKind(run)
 			if renew() != nil || fence() != nil {
 				return nil, nil, verification.ErrVerification

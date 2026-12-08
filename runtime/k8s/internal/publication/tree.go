@@ -39,6 +39,10 @@ type TreePlan struct {
 	// commit a publication creates keeps the identity it was planned with
 	// even if the installation is reconfigured while it is in flight.
 	CommitIdentity project.CommitIdentity
+	// VerificationMode is the command's (Command.VerificationMode): the pull
+	// request body names a dependency maintenance pass. Omitted when empty,
+	// so every other plan keeps its digest.
+	VerificationMode string `json:",omitempty"`
 }
 
 // ErrManifestUnbound is PrepareTree's refusal when the manifest installed in
@@ -59,7 +63,7 @@ var ErrManifestUnbound = fmt.Errorf("%w: project manifest not bound", ErrPublica
 // the bound manifest); a delta outside the manifest's publication policy is a
 // ScopeError (CheckScope).
 func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle, delta []byte) (TreePlan, error) {
-	if c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
+	if c.SourceSHA != source.SourceSHA || c.IssueNumber < 1 || !ValidVerificationMode(c.VerificationMode) || !candidateID.MatchString(c.CandidateID) || workspacebundle.Digest(delta) != c.DeltaSHA256 {
 		return TreePlan{}, ErrPublication
 	}
 	// Whether a manifest repository is supported at all depends on the
@@ -109,7 +113,7 @@ func PrepareTree(c Command, projectSHA256 string, source workspacebundle.Bundle,
 	// Keep the tested public VPS release workflow out of the local-kind pilot.
 	// No model or issue text can remove the explicit release-skip marker.
 	return TreePlan{Repository: c.Repository, Request: TreeRequest{base, entries}, ExpectedTreeSHA: expected,
-		Branch: BranchName(c), CommitMessage: CommitMessage(c.IssueNumber), CommitIdentity: manifest.Publication.Identity()}, nil
+		Branch: BranchName(c), CommitMessage: CommitMessage(c.IssueNumber), CommitIdentity: manifest.Publication.Identity(), VerificationMode: c.VerificationMode}, nil
 }
 
 // BranchName is the only branch a command may publish to. It is derived from

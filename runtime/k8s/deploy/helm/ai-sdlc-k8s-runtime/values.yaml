@@ -435,6 +435,18 @@ verificationFailureSummary:
 verificationRepair:
   enabled: false
 
+# Dependency maintenance verification (docs/architecture/generic-inner-loop.md#dependency-maintenance):
+# let a repository-tests candidate pass without a test that fails on the
+# base code when every non-test change is an accepted dependency version
+# update with a sealed overlay and the whole test suite passes on the base
+# code and on the candidate. The decision carries the reason
+# "dependency-maintenance", which the reviewer and the pull request body
+# name. Off by default; installation policy only (a repository manifest
+# cannot enable it). Requires verification mode and independent review (the
+# installer's --verification-dependency-maintenance).
+verificationDependencyMaintenance:
+  enabled: false
+
 merge:
   enabled: false
   configJSON: ""
