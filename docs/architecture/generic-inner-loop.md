@@ -284,7 +284,9 @@ of these hold:
     because its own value overrides an inherited one. A child module that
     reads the inherited value is refused;
   - any other file must not mention the name inside a `${...}` expression
-    or as `@name@`. This is a byte search, as resource filtering with the
+    or as `@name@`, in its content or in its path, because
+    `fileNameFiltering` also interpolates resource file names. This is a
+    byte search, as resource filtering with the
     default delimiters reads the file. It does not see custom filter
     delimiters, a name split across lines or escapes, or character
     references in a filtered XML resource. Resource directories are usually

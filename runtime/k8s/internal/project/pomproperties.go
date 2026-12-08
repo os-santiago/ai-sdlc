@@ -252,7 +252,8 @@ func walkPOM(n *pomNode, chain []*pomNode, visit func(n *pomNode, chain []*pomNo
 //     in its own project/properties, which overrides an inherited value
 //     (a sibling module with its own value).
 //   - Any other file must not mention the name inside a "${...}" expression
-//     or as "@name@". This is a byte search, as resource filtering with the
+//     or as "@name@", in its content or its path (fileNameFiltering
+//     interpolates resource file names). This is a byte search, as resource filtering with the
 //     default delimiters reads the file; it does not see custom filter
 //     delimiters, a name split across lines or escapes, or character
 //     references in a filtered XML resource. Resource directories are
@@ -300,7 +301,8 @@ func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, 
 				}
 				continue
 			}
-			if filtered.Match(f.Data) {
+			// fileNameFiltering also interpolates resource file names.
+			if filtered.Match(f.Data) || filtered.MatchString(f.Path) {
 				return false
 			}
 		}

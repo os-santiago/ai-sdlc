@@ -169,6 +169,8 @@ func TestPropertyReferencesIsolated(t *testing.T) {
 		"child via project.properties":    {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte(strings.Replace(strings.Replace(propertyPOM, serverProperty, "", 1), "${openapi-generator-server.version}", "${project.properties(openapi-generator-server.version)}", 2))}}, false},
 		"unrelated child pom":             {[]DependencyFile{own, {Path: "rest-villains/child/pom.xml", Data: []byte("<project><artifactId>c</artifactId></project>")}}, true},
 		"resource via project.properties": {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/v.txt", Data: []byte("v=${project.properties.openapi-generator-server.version}\n")}}, false},
+		"filtered file name":              {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/@openapi-generator-server.version@.properties", Data: []byte("a=b\n")}}, false},
+		"filtered directory name":         {[]DependencyFile{own, {Path: "rest-villains/src/main/resources/${openapi-generator-server.version}/a.txt", Data: []byte("a=b\n")}}, false},
 		"readme mention":                  {[]DependencyFile{own, {Path: "README.md", Data: []byte("bump openapi-generator-server.version\n")}}, true},
 		"unreadable pom":                  {[]DependencyFile{own, {Path: "x/pom.xml", Data: []byte("<!DOCTYPE x>${openapi-generator-server.version}")}}, false},
 	} {
