@@ -91,6 +91,31 @@
       register: ai_sdlc_dependency_dir
       when: not ansible_check_mode
 
+    # The seed copies the Tekton cache as it is, and sealing is final: it runs
+    # only after the Tekton fill (tekton.yml runs first and removes its marker
+    # when every module filled) and never from a half-restored copy.
+    - name: Look for an unfinished Tekton cache to seed from
+      ansible.builtin.stat:
+        path: "{{ ai_sdlc_tekton_dir.directory }}/{{ item }}"
+        follow: false
+      register: ai_sdlc_dependency_seed_markers
+      loop: ["{{ ai_sdlc_tekton_fill_marker }}", "{{ ai_sdlc_cache_restore_marker }}"]
+      when:
+        - not ansible_check_mode
+        - ai_sdlc_dependency_cache_backup == ''
+        - ai_sdlc_dependency_cache_seed_from_tekton | bool
+        - ai_sdlc_tekton_dir.directory is defined
+
+    - name: Refuse to seed from an unfinished Tekton cache
+      ansible.builtin.assert:
+        that: ai_sdlc_dependency_seed_markers.results | selectattr('stat', 'defined') | selectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          {{ ai_sdlc_tekton_dir.directory | default('') }} holds a Tekton cache fill or restore that did not finish;
+          rerun with the Tekton fill enabled (ai_sdlc_tekton_fill_after_restore, or ai_sdlc_tekton_cache_fill) so it
+          completes before the dependency cache is seeded from it.
+        quiet: true
+      when: ai_sdlc_dependency_seed_markers.results is defined
+
     - name: Restore the dependency cache
       ansible.builtin.include_tasks: restore.yml
       vars:

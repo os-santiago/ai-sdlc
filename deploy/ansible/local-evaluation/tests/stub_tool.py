@@ -236,6 +236,13 @@ def python3(s):
         builds.append(ARGS)
         save(s)
         digest = s.get('imageDigests', {}).get(module, 'sha256:' + '%064x' % len(builds))
+        # A passing maven-dependencies fill writes the scenario's files (for
+        # example into the Tekton cache directory), as the PipelineRun would.
+        if ARGS[1:2] == ['maven-dependencies'] and s.get('buildExit', 0) == 0:
+            for path, content in s.get('fillWrites', {}).items():
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, 'w') as handle:
+                    handle.write(content)
         print(json.dumps({'passed': s.get('buildPasses', True), 'commit': option('--revision'),
                           'image': 'registry.ai-sdlc-delivery.svc.cluster.local:5000/' + s.get('imageModule', module) + '@' + digest}))
         sys.exit(s.get('buildExit', 0 if s.get('buildPasses', True) else 1))

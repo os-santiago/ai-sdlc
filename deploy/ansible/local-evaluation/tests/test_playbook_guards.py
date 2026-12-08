@@ -66,6 +66,12 @@ class PlaybookGuards(unittest.TestCase):
         installer.write_text('#!/bin/sh\necho "$@" >> "$STUB_INSTALL_LOG"\necho installer-output\n'
                              'if [ -n "$STUB_INSTALL_SLEEP" ]; then sleep "$STUB_INSTALL_SLEEP"; fi\n')
         installer.chmod(0o755)
+        # Tekton CI catalog the cache fill reads: two supported modules (one
+        # with browser tests) and one pending module it must skip.
+        (self.source / 'catalog.json').write_text(json.dumps({'version': 1, 'repository': REPOSITORY, 'modules': {
+            'rest-villains': {'status': 'supported', 'browser': True},
+            'rest-heroes': {'status': 'supported'},
+            'event-statistics': {'status': 'pending', 'note': 'not yet'}}}))
         self.maas = self.tmp / 'maas.json'
         self.maas.write_text(json.dumps({'port': 1, 'environmentValues': {'X': 'path-only'},
                                          'allowedClients': ['10.89.0.1', '10.89.0.9']}))
@@ -110,7 +116,8 @@ class PlaybookGuards(unittest.TestCase):
                   'ai_sdlc_tekton_cache_owner': str(os.getuid()), 'ai_sdlc_tekton_cache_group': str(os.getgid()),
                   'ai_sdlc_dependency_cache_owner': str(os.getuid()),
                   'ai_sdlc_dependency_cache_group': str(os.getgid()),
-                  'ai_sdlc_install_flags': {'repository': REPOSITORY}}
+                  'ai_sdlc_install_flags': {'repository': REPOSITORY},
+                  'ai_sdlc_tekton_project': 'catalog.json'}
         values.update(variables)
         (self.tmp / 'vars.json').write_text(json.dumps(values))
         (self.tmp / 'scenario.json').write_text(json.dumps(self.scenario))
@@ -387,6 +394,92 @@ class PlaybookGuards(unittest.TestCase):
         backup = self.backup({'repository/org/a.jar': 'jar'})
         self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup)), 0, self.output[-3000:])
         self.assertEqual(sorted(p.name for p in path.iterdir()), ['repository'])
+
+    def fills(self):
+        return [c['argv'] for c in self.called('python3', 'tools/tekton_ci_run.py', 'maven-dependencies')]
+
+    def seed_variables(self):
+        return {'ai_sdlc_dependency_cache': True, 'ai_sdlc_dependency_cache_manifest': 'm.json',
+                'ai_sdlc_dependency_cache_source': str(self.tmp), 'ai_sdlc_dependency_cache_revision': 'b' * 40,
+                'ai_sdlc_dependency_cache_seed_from_tekton': True}
+
+    def test_a_restored_cache_is_filled_before_the_dependency_cache_is_seeded(self):
+        tekton = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        deps = self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')
+        # A backup taken before the -browser pipelines: the fill adds the rest.
+        backup = self.backup({'repository/org/a.jar': 'jar'})
+        self.scenario['fillWrites'] = {str(tekton / 'repository/org/browser.jar'): 'browser'}
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                           **self.seed_variables()), 0, self.output[-3000:])
+        fills = self.fills()
+        self.assertEqual([argv[argv.index('--module') + 1] for argv in fills], ['rest-villains', 'rest-heroes'])
+        for argv in fills:
+            self.assertEqual(argv[argv.index('--resolution') + 1], 'verify')
+            self.assertEqual(argv[argv.index('--project') + 1], 'catalog.json')
+            self.assertNotIn('--maven-mirror-url', argv)
+        self.assertFalse((tekton / '.ai-sdlc-fill-pending').exists())
+        # The seed copied the filled cache, so it ran after the fill.
+        self.assertEqual((deps / 'org/a.jar').read_text(), 'jar')
+        self.assertEqual((deps / 'org/browser.jar').read_text(), 'browser')
+        order = [i for i, c in enumerate(self.calls) if c['tool'] == 'python3']
+        kinds = [self.calls[i]['argv'][:2] for i in order]
+        self.assertLess(max(i for i, k in enumerate(kinds) if k == ['tools/tekton_ci_run.py', 'maven-dependencies']),
+                        kinds.index(['tools/dependency_cache_install.py', 'prepare']))
+        self.assertEqual(len(self.called('python3', 'tools/dependency_cache_install.py', 'seal')), 1)
+        # A cache already restored and filled is left alone.
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup)), 0, self.output[-3000:])
+        self.assertEqual(self.fills(), [])
+
+    def test_an_interrupted_fill_after_a_restore_reruns_and_blocks_the_seed(self):
+        tekton = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')
+        backup = self.backup({'repository/org/a.jar': 'jar'})
+        self.scenario['buildExit'] = 1
+        self.assertNotEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                              **self.seed_variables()), 0, self.output[-3000:])
+        self.assertTrue((tekton / '.ai-sdlc-fill-pending').exists())
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'prepare'), [])
+        # Disabled, the pending fill is left and the seed is refused.
+        self.assert_failed('caches.yml', 'holds a Tekton cache fill or restore that did not finish',
+                           ai_sdlc_tekton_cache_backup=str(backup), ai_sdlc_tekton_fill_after_restore=False,
+                           **self.seed_variables())
+        self.assertEqual(self.fills(), [])
+        self.assertEqual(self.called('python3', 'tools/dependency_cache_install.py', 'seal'), [])
+        # The next run fills the restored cache (not restored again), with
+        # the listed modules and resolution, then seeds and seals.
+        self.scenario['buildExit'] = 0
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                           ai_sdlc_tekton_fill_modules=['rest-heroes'],
+                                           ai_sdlc_tekton_fill_resolution='no-tests', **self.seed_variables()),
+                         0, self.output[-3000:])
+        fills = self.fills()
+        self.assertEqual([argv[argv.index('--module') + 1] for argv in fills], ['rest-heroes'])
+        self.assertEqual(fills[0][fills[0].index('--resolution') + 1], 'no-tests')
+        self.assertFalse((tekton / '.ai-sdlc-fill-pending').exists())
+        self.assertEqual(len(self.called('python3', 'tools/dependency_cache_install.py', 'seal')), 1)
+
+    def test_a_restore_without_the_fill_uses_the_backup_as_is(self):
+        tekton = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        backup = self.backup({'repository/org/a.jar': 'jar'})
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_backup=str(backup),
+                                           ai_sdlc_tekton_fill_after_restore=False, ai_sdlc_tekton_project=''),
+                         0, self.output[-3000:])
+        self.assertEqual(self.fills(), [])
+        self.assertEqual(sorted(p.name for p in tekton.iterdir()), ['repository'])
+
+    def test_a_restore_to_top_up_requires_the_catalog(self):
+        self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        self.assert_failed('caches.yml', 'ai_sdlc_tekton_fill_after_restore=false',
+                           ai_sdlc_tekton_cache_backup=str(self.backup({'repository/a': 'x'})), ai_sdlc_tekton_project='')
+
+    def test_an_empty_cache_without_a_backup_is_filled_once(self):
+        tekton = self.claim('ai-sdlc-ci', TEKTON_CLAIM, 'pvc-t')
+        self.scenario['fillWrites'] = {str(tekton / 'repository/org/a.jar'): 'jar'}
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_fill=True), 0, self.output[-3000:])
+        self.assertEqual(len(self.fills()), 2)
+        self.assertFalse((tekton / '.ai-sdlc-fill-pending').exists())
+        self.assertEqual(self.run_playbook('caches.yml', ai_sdlc_tekton_cache_fill=True), 0, self.output[-3000:])
+        self.assertEqual(self.fills(), [])
 
     def test_a_partly_restored_dependency_cache_is_never_sealed(self):
         path = self.claim('ai-sdlc-ci', DEPS_CLAIM, 'pvc-d')

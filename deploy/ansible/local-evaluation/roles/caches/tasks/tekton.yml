@@ -26,6 +26,11 @@
     wait_seconds: "{{ ai_sdlc_cache_bind_seconds }}"
   register: ai_sdlc_tekton_dir
 
+# A backup can predate a pipeline variant or a module (#1009: a backup taken
+# before the -browser pipelines lacked the browser fill), so a restore marks
+# the cache as due for a fill (ai_sdlc_tekton_fill_marker, written inside the
+# restore, before the copy) and the fill below tops it up. The marker is
+# removed only after every module filled, so an interrupted fill reruns.
 - name: Restore the Tekton cache from its backup
   ansible.builtin.include_tasks: restore.yml
   vars:
@@ -34,39 +39,105 @@
     cache_empty: "{{ ai_sdlc_tekton_dir.empty }}"
     cache_owner: "{{ ai_sdlc_tekton_cache_owner }}"
     cache_group: "{{ ai_sdlc_tekton_cache_group }}"
+    cache_pending_marker: "{{ ai_sdlc_tekton_fill_marker if ai_sdlc_tekton_fill_after_restore | bool else '' }}"
   when: ai_sdlc_tekton_cache_backup != ''
 
+- name: Look for a pending Tekton cache fill
+  ansible.builtin.stat:
+    path: "{{ ai_sdlc_tekton_dir.directory }}/{{ ai_sdlc_tekton_fill_marker }}"
+    follow: false
+  register: ai_sdlc_tekton_fill_pending
+
+# Without a backup: a first fill of an empty cache (opt-in), or one an
+# earlier run started and did not finish. With a backup: the top-up after a
+# restore (opt-out with ai_sdlc_tekton_fill_after_restore=false).
+- name: Decide the Tekton cache fill
+  ansible.builtin.set_fact:
+    ai_sdlc_tekton_fill_first: >-
+      {{ ai_sdlc_tekton_cache_backup == '' and ai_sdlc_tekton_cache_fill | bool and ai_sdlc_tekton_dir.empty }}
+    ai_sdlc_tekton_fill_due: >-
+      {{ (ai_sdlc_tekton_cache_backup == '' and ai_sdlc_tekton_cache_fill | bool
+          and (ai_sdlc_tekton_dir.empty or ai_sdlc_tekton_fill_pending.stat.exists))
+         or (ai_sdlc_tekton_cache_backup != '' and ai_sdlc_tekton_fill_after_restore | bool
+             and ai_sdlc_tekton_fill_pending.stat.exists) }}
+
+- name: Report a pending fill this run leaves alone
+  ansible.builtin.debug:
+    msg: >-
+      {{ ai_sdlc_tekton_dir.directory }} holds {{ ai_sdlc_tekton_fill_marker }} but its fill is disabled; the
+      dependency cache will not be seeded from it until a fill completes.
+  when: ai_sdlc_tekton_fill_pending.stat.exists and not ai_sdlc_tekton_fill_due | bool
+
 - name: Fill the Tekton cache through the reviewed pipeline
-  when:
-    - ai_sdlc_tekton_cache_backup == ''
-    - ai_sdlc_tekton_cache_fill | bool
-    - ai_sdlc_tekton_dir.empty
+  when: ai_sdlc_tekton_fill_due | bool
   block:
-    - name: Require the catalog and its modules
+    - name: Require the catalog
       ansible.builtin.assert:
         that:
           - ai_sdlc_tekton_project != ''
           - ai_sdlc_tekton_fill_modules is sequence and ai_sdlc_tekton_fill_modules is not string
-          - ai_sdlc_tekton_fill_modules | length > 0
-        fail_msg: Set ai_sdlc_tekton_project and ai_sdlc_tekton_fill_modules (catalog modules, for example [rest-villains]).
+          - ai_sdlc_tekton_fill_resolution in ['verify', 'no-tests']
+        fail_msg: >-
+          Set ai_sdlc_tekton_project (the Tekton CI catalog) and, optionally, ai_sdlc_tekton_fill_modules
+          (a list; empty: the catalog's supported modules) and ai_sdlc_tekton_fill_resolution (verify or no-tests).
+          To restore a backup without topping it up, set ai_sdlc_tekton_fill_after_restore=false.
         quiet: true
+
+    - name: Read the catalog
+      ansible.builtin.slurp:
+        src: "{{ ai_sdlc_tekton_project if ai_sdlc_tekton_project is abs else ai_sdlc_run_dir ~ '/' ~ ai_sdlc_tekton_project }}"
+      register: ai_sdlc_tekton_catalog
+      when: ai_sdlc_tekton_fill_modules | length == 0
+
+    # tekton_ci_run.py refuses pending modules and unverified ones without
+    # --allow-unverified, so the default is the supported modules.
+    - name: Choose the modules to fill
+      ansible.builtin.set_fact:
+        ai_sdlc_tekton_fill_targets: >-
+          {{ ai_sdlc_tekton_fill_modules if ai_sdlc_tekton_fill_modules | length > 0 else
+             ((ai_sdlc_tekton_catalog.content | b64decode | from_json).modules | dict2items
+              | selectattr('value.status', 'equalto', 'supported') | map(attribute='key') | list) }}
+
+    - name: Require a module to fill
+      ansible.builtin.assert:
+        that: ai_sdlc_tekton_fill_targets | length > 0
+        fail_msg: "{{ ai_sdlc_tekton_project }} has no supported module; set ai_sdlc_tekton_fill_modules."
+        quiet: true
+
+    # Present until every module filled, so a fill that stops is run again.
+    - name: Mark the fill as pending
+      ansible.builtin.copy:
+        content: "fill pending\n"
+        dest: "{{ ai_sdlc_tekton_dir.directory }}/{{ ai_sdlc_tekton_fill_marker }}"
+        mode: "0644"
+        follow: false
+      when: ai_sdlc_tekton_fill_first | bool
 
     # The catalog has no root module; maven-dependencies fills per module.
     # For a catalog module with "browser": true the tool runs two fills, the
     # plain pipeline then the -browser one, because maven-image packages in the
     # Maven image and build-test runs in the Playwright image (--wait is
-    # required for that and always passed here).
+    # required for that and always passed here). The fill is incremental: on
+    # a restored cache it only downloads what the backup lacks. With a
+    # repository manager installed the Task resolves through it (leave
+    # ai_sdlc_tekton_maven_mirror_url empty: that mode refuses a mirror URL).
     - name: Run maven-dependencies per module
       ansible.builtin.command:
         argv: >-
           {{ ['python3', 'tools/tekton_ci_run.py', 'maven-dependencies', '--cluster', ai_sdlc_cluster,
               '--project', ai_sdlc_tekton_project, '--repository', ai_sdlc_tekton_repository,
-              '--module', item, '--wait', ai_sdlc_tekton_fill_wait_seconds | string]
+              '--module', item, '--resolution', ai_sdlc_tekton_fill_resolution,
+              '--wait', ai_sdlc_tekton_fill_wait_seconds | string]
              + (['--maven-mirror-url', ai_sdlc_tekton_maven_mirror_url] if ai_sdlc_tekton_maven_mirror_url else []) }}
         chdir: "{{ ai_sdlc_run_dir }}"
       environment: "{{ ai_sdlc_environment }}"
       changed_when: true
-      loop: "{{ ai_sdlc_tekton_fill_modules }}"
+      loop: "{{ ai_sdlc_tekton_fill_targets }}"
+
+    - name: Mark the fill as complete
+      ansible.builtin.file:
+        path: "{{ ai_sdlc_tekton_dir.directory }}/{{ ai_sdlc_tekton_fill_marker }}"
+        state: absent
 
 - name: Report the Tekton cache
   ansible.builtin.debug:
