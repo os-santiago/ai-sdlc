@@ -761,8 +761,10 @@ enumerated counts, for example `n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2` (migration
 0056). It never carries a path, argument, result or model text. The same
 event carries `generationEnded` when the generation did not exit cleanly but
 its workspace was still exported: `step-budget` (exit 25), `time-budget`
-(exit 26), `livelock` (SCC's exit 23) or `model-failure` (exit 27, a worker the
-controller stopped after a failed model call), derived from the retained
+(exit 26), `livelock` (SCC's exit 23), `model-failure` (exit 27, a worker the
+controller stopped after a failed model call) or `unbuilt-final-edit` (exit 28,
+a clean generation whose last edit no passing `build_test` run covered,
+[build check](verification-repair.md#build-before-finishing-build-check)), derived from the retained
 worker-exit observation ([executor failure diagnostics](executor-failure-diagnostics.md#livelock-exit-23),
 [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)).
 

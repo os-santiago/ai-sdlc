@@ -104,7 +104,7 @@ func TestToolDispatchRunsEachCallOnceInOrder(t *testing.T) {
 	if rewritten.poll(context.Background()) == nil {
 		t.Fatal("rewritten sequence accepted")
 	}
-	if len(toolPayload(strings.Repeat("x", 64*1024))) > modelmailbox.MaxToolResponseBytes {
+	if len(toolPayload(strings.Repeat("x", 64*1024), true)) > modelmailbox.MaxToolResponseBytes {
 		t.Fatal("payload bound")
 	}
 }
@@ -389,5 +389,46 @@ func TestGeneratorToolsHookRefusesCallsTheAssignmentDoesNotOffer(t *testing.T) {
 		if answer.Status != 403 {
 			t.Fatal("status", answer.Sequence, answer.Status, string(answer.Payload))
 		}
+	}
+}
+
+// The tool response carries the controller's passed verdict outside the
+// untrusted text, for the in-sandbox build record (issue #1097): set only for
+// a run that passed, or whose base-dependency check passed.
+func TestToolResponseCarriesTheTrustedPassedVerdict(t *testing.T) {
+	cases := []struct {
+		run  ToolRunner
+		want bool
+	}{
+		{okRun, true},
+		{func(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+			return tektontasks.ToolResult{Passed: false, Summary: json.RawMessage(`{"passed":true}`)}, nil
+		}, false},
+		{func(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+			return tektontasks.ToolResult{Summary: json.RawMessage(`{}`), BaseDependencies: &tektontasks.BaseDependencyCheck{Passed: true}}, nil
+		}, true},
+		{func(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+			return tektontasks.ToolResult{Summary: json.RawMessage(`{}`), BaseDependencies: &tektontasks.BaseDependencyCheck{Skipped: tektontasks.BaseDependencySkippedTime}}, nil
+		}, false},
+		{func(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+			return tektontasks.ToolResult{Passed: true}, tektontasks.ErrDeadline
+		}, false},
+	}
+	for i, c := range cases {
+		session := &fakeToolSession{requests: []modelmailbox.Envelope{toolRequest(1, `{"tool":"a","target":"c","diff":""}`)}}
+		d := &toolDispatch{session: session, run: c.run}
+		if err := d.poll(context.Background()); err != nil || len(session.published) != 1 {
+			t.Fatal(i, err)
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(session.published[0].Payload, &payload) != nil || payload["text"] == nil {
+			t.Fatal(i, string(session.published[0].Payload))
+		}
+		if _, got := payload["passed"]; got != c.want || (c.want && string(payload["passed"]) != "true") {
+			t.Fatal(i, string(session.published[0].Payload))
+		}
+	}
+	if raw := toolPayload(strings.Repeat("x", 64*1024), true); !strings.Contains(string(raw), `"passed":true`) {
+		t.Fatal("trimmed payload lost passed")
 	}
 }

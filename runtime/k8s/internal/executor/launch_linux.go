@@ -278,13 +278,15 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	started := time.Now()
 	tail := &stderrTail{}
-	sccCtx, stopSCC := context.WithCancel(runCtx)
-	defer stopSCC()
-	// A generation can be stopped by the controller after a failed model
-	// call (#1054): the watch kills SCC's process group through sccCtx.
-	stopped := watchStop(sccCtx, p, Stop{StopVersion, start.PodUID, assignmentDigest}, stopSCC)
-	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
-	byStop := stopped()
+	stop := Stop{StopVersion, start.PodUID, assignmentDigest}
+	end := runGeneration(runCtx, p, stop, env, args, tail)
+	// The build check (issue #1097): a clean exit with an unbuilt final edit
+	// continues while the generation's budgets allow, and is labeled
+	// otherwise. Every other exit of the first run is returned as before.
+	if end.err == nil && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
+		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
+	}
+	label, err, byStop := end.label, end.err, end.byStop
 	// SCC's original termination, for the operator log only (issue #1030):
 	// the exit codes below collapse most of it to 1 or 124. Written on every
 	// end, so a record SCC or its tools wrote is overwritten; a successful
@@ -302,12 +304,21 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		if p.Version == ReviewProfileVersion && VerifySource(WorkspaceDirectory, a) != nil {
 			return 1
 		}
+		if end.unbuilt {
+			return UnbuiltFinalEditExitCode
+		}
 		return 0
 	}
 	// SCC killed on the controller's stop, before its own time ran out: the
 	// generation ended on a failed model call, not on an error of its own.
 	if stoppedOnRequest(byStop, err, runCtx.Err() != nil) {
 		return ModelFailureExitCode
+	}
+	// A continuation that failed on its own, or that the run's own time
+	// cut, exports the earlier run's finished change, restored from its
+	// snapshot, as unbuilt (continuationExit).
+	if end.salvage {
+		return UnbuiltFinalEditExitCode
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
@@ -328,6 +339,112 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 124
 	}
 	return 1
+}
+
+// sccRun is how one SCC run, or a generation with its continuations, ended.
+type sccRun struct {
+	label  string
+	byStop bool
+	err    error
+	// unbuilt: the generation ended cleanly with an unbuilt final edit.
+	unbuilt bool
+	// salvage: a continuation failed on its own (continuationExit).
+	salvage bool
+}
+
+// runGeneration runs SCC once with args. A generation can be stopped by the
+// controller after a failed model call (#1054): the watch kills SCC's process
+// group.
+func runGeneration(runCtx context.Context, p Profile, stop Stop, env, args []string, tail *stderrTail) sccRun {
+	sccCtx, stopSCC := context.WithCancel(runCtx)
+	defer stopSCC()
+	stopped := watchStop(sccCtx, p, stop, stopSCC)
+	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
+	return sccRun{label: label, byStop: stopped(), err: err}
+}
+
+// buildChecked runs the build check after a clean SCC exit (build_check.go):
+// while the final candidate holds an unbuilt final edit and buildNudge
+// allows, SCC runs again with the original prompt and BuildCheckNote, its
+// summary of the earlier run moved aside so the tools server of the new run
+// waits for the new summary. The finished candidate is kept as a snapshot
+// first (snapshotWorkspace); a continuation that fails on its own, or that
+// the run's own time cuts (runCtx), gets that candidate restored, within the
+// launcher's own bound (ctx), and is salvaged. It returns the last run's end,
+// unbuilt when the generation still ends cleanly with such an edit.
+func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Stop, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
+	diff := generatortools.GitCandidate("/usr/bin/git", WorkspaceDirectory+"/git", WorkspaceDirectory+"/repository", WorkspaceDirectory+"/tmp")
+	summary := SummaryFile(WorkspaceDirectory)
+	usedSteps, readable := 0, true
+	for n := 0; ; n++ {
+		steps, ok := summarySteps(summary)
+		usedSteps, readable = usedSteps+steps, readable && ok
+		records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(WorkspaceDirectory))
+		current, diffErr := diff(runCtx)
+		if errors.Is(diffErr, generatortools.ErrGitAttributes) {
+			// The generation planted Git attributes the check cannot
+			// trust: it cannot tell, and labels rather than continues.
+			end.unbuilt = true
+			return end
+		}
+		modules, err := unbuiltModules(*a.Tools, current, diffErr, records)
+		if err != nil || len(modules) == 0 {
+			return end
+		}
+		plan, fits := buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
+		if !readable || !fits {
+			end.unbuilt = true
+			return end
+		}
+		original, err := os.ReadFile(prompt)
+		continued := fmt.Sprintf("%s/run/prompt-build-check-%d.md", WorkspaceDirectory, n+1)
+		if err != nil || os.WriteFile(continued, append(original, BuildCheckNote(modules)...), 0600) != nil {
+			end.unbuilt = true
+			return end
+		}
+		finished, err := snapshotWorkspace(runCtx, WorkspaceDirectory)
+		// The snapshot takes time of its own: the continuation's budget is
+		// measured again after it.
+		plan, fits = buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
+		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
+			end.unbuilt = true
+			return end
+		}
+		end = runGeneration(runCtx, p, stop, env, continuationArguments(p, continued, plan), tail)
+		if end.err != nil {
+			code := -1
+			var exit *exec.ExitError
+			if errors.As(end.err, &exit) {
+				code = exit.ExitCode()
+			}
+			clean, salvage := continuationExit(code)
+			if !clean {
+				end.salvage = salvage && !end.byStop
+				if end.salvage {
+					// Best effort: a restore that fails exports the
+					// workspace as it is, which verification decides.
+					_ = restoreWorkspace(ctx, WorkspaceDirectory, finished)
+				}
+				return end
+			}
+			end.err = nil
+		}
+	}
+}
+
+// continuationArguments are sccArguments for a continuation: its prompt and
+// the step and time budget buildNudge allowed.
+func continuationArguments(p Profile, prompt string, plan nudgePlan) []string {
+	args := sccArguments(p, prompt, WorkspaceDirectory)
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--max-seconds":
+			args[i+1] = strconv.Itoa(plan.Seconds)
+		case "--max-steps":
+			args[i+1] = strconv.Itoa(plan.Steps)
+		}
+	}
+	return args
 }
 
 // stoppedOnRequest reports a run that ended because the launcher killed SCC on

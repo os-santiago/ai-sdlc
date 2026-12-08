@@ -113,11 +113,21 @@ const MaxRequestBytes = 800 * 1024
 // MaxMessageBytes bounds one JSON-RPC line from SCC.
 const MaxMessageBytes = 64 * 1024
 
+// Recorder receives the build record line of each relayed tool call
+// (BuildRecord); nil records nothing.
+type Recorder func(BuildRecord)
+
 // Serve answers SCC until in closes or ctx ends. It returns when ctx ends
 // even while it waits for SCC's next line: SCC keeps this server's stdin open
 // until SCC itself exits, so the end of the generation (WatchDone) must be able
 // to stop it without SCC's help.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, spec Spec, candidate Candidate, relay Relay) error {
+	return ServeRecorded(ctx, in, out, spec, candidate, relay, nil)
+}
+
+// ServeRecorded is Serve that also hands each relayed call's build record to
+// record (issue #1097).
+func ServeRecorded(ctx context.Context, in io.Reader, out io.Writer, spec Spec, candidate Candidate, relay Relay, record Recorder) error {
 	if err := spec.Validate(); err != nil {
 		return err
 	}
@@ -160,7 +170,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, spec Spec, candidat
 		if len(request.ID) == 0 {
 			continue // notifications such as notifications/initialized
 		}
-		if err := encoder.Encode(handle(ctx, spec, candidate, relay, request)); err != nil {
+		if err := encoder.Encode(handle(ctx, spec, candidate, relay, record, request)); err != nil {
 			return err
 		}
 	}
@@ -178,7 +188,7 @@ func toolText(id json.RawMessage, text string, isError bool) map[string]any {
 	return rpcResult(id, map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}, "isError": isError})
 }
 
-func handle(ctx context.Context, spec Spec, candidate Candidate, relay Relay, request rpcRequest) map[string]any {
+func handle(ctx context.Context, spec Spec, candidate Candidate, relay Relay, record Recorder, request rpcRequest) map[string]any {
 	switch request.Method {
 	case "initialize":
 		return rpcResult(request.ID, map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}},
@@ -192,12 +202,12 @@ func handle(ctx context.Context, spec Spec, candidate Candidate, relay Relay, re
 		}
 		return rpcResult(request.ID, map[string]any{"tools": tools})
 	case "tools/call":
-		return call(ctx, spec, candidate, relay, request)
+		return call(ctx, spec, candidate, relay, record, request)
 	}
 	return rpcError(request.ID, -32601, "method not found")
 }
 
-func call(ctx context.Context, spec Spec, candidate Candidate, relay Relay, request rpcRequest) map[string]any {
+func call(ctx context.Context, spec Spec, candidate Candidate, relay Relay, record Recorder, request rpcRequest) map[string]any {
 	var params struct {
 		Name      string `json:"name"`
 		Arguments struct {
@@ -251,13 +261,19 @@ func call(ctx context.Context, spec Spec, candidate Candidate, relay Relay, requ
 		return toolText(request.ID, "tool run unavailable", true)
 	}
 	var reply struct {
-		Text  string `json:"text"`
-		Error struct {
+		Text string `json:"text"`
+		// Passed is the controller's verdict on the run, outside the
+		// untrusted text (execution toolPayload).
+		Passed bool `json:"passed"`
+		Error  struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(answer, &reply) != nil || reply.Text == "" {
-		reply.Text = mailboxRefusal(status, reply.Error.Message)
+		reply.Text, reply.Passed = mailboxRefusal(status, reply.Error.Message), false
+	}
+	if record != nil {
+		record(BuildRecord{Target: params.Arguments.Target, Status: status, Passed: status == 200 && reply.Passed, Sections: SectionDigests(diff)})
 	}
 	return toolText(request.ID, reply.Text, status != 200)
 }

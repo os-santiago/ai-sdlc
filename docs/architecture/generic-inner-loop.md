@@ -53,6 +53,14 @@ The sandboxed verifier runs the manifest's command on three trees:
 | cross | base revision plus only the candidate's test files | the new tests must fail on the old code |
 | candidate | candidate revision, repeated | the change passes, consistently |
 
+Before a candidate reaches verification, a generator offered CI tools must
+have built its last edit: after SCC's clean exit the executor launcher
+compares the candidate with the passing `build_test` runs of the attempt and,
+within the generation's budgets, asks the generator to build the modules it
+changed since, or labels the candidate `unbuilt-final-edit` (issue #1097,
+[build before finishing](../operations/verification-repair.md#build-before-finishing-build-check)).
+Verification still decides every candidate.
+
 The runner gives the command only fixed variables (PATH, HOME, TMPDIR,
 LC_ALL, TZ, CI) plus the manifest's reviewed `env`, and never uses its
 output as evidence. It

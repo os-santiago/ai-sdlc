@@ -20,8 +20,10 @@ type CandidateRecord struct {
 	// candidate.GenerationEndedStepBudget when the generator ended on its
 	// tool-step budget, candidate.GenerationEndedTimeBudget when it ended
 	// on its time budget, candidate.GenerationEndedLivelock when SCC ended
-	// it on its livelock detection and candidate.GenerationEndedModelFailure
-	// when the launcher stopped it after a failed model call. It is derived from the durable export receipt and the
+	// it on its livelock detection, candidate.GenerationEndedModelFailure
+	// when the launcher stopped it after a failed model call and
+	// candidate.GenerationEndedUnbuiltFinalEdit when it finished with an
+	// edit no passing build_test covered (issue #1097). It is derived from the durable export receipt and the
 	// retained worker-exit observation, for evaluation only.
 	GenerationEnded string
 	// Trace is the stored generation step trace (steptrace.Record.Encode),
@@ -111,8 +113,9 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
 			}
 			result.GenerationEnded = candidate.GenerationEnded(*receipt.ExitCode)
 			modelFailure = true
-		case candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode:
-			// A budget exit (step or time) or a livelock exit is captured only with its
+		case candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode, candidate.UnbuiltFinalEditExitCode:
+			// A budget exit (step or time), a livelock exit or an
+			// unbuilt-final-edit exit is captured only with its
 			// worker-exit observation already retained for the same Pod and
 			// code, so the durable diagnostic always marks the candidate.
 			var observed bool

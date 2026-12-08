@@ -126,16 +126,17 @@ failed at the provider or its deadline; it ends SCC's run and grants nothing
 before and after `/workspace-transfer export`. The exit code must remain the
 same. It returns bounded, decoded candidate bytes through a copying accessor.
 Nonzero worker exits are retained for diagnostics, never accepted as successful
-software. Three nonzero codes are exported and captured for verification: the
-launcher's step-budget exit 25 and time-budget exit 26, and SCC's livelock
-exit 23, only after the
+software. Four nonzero codes are exported and captured for verification: the
+launcher's step-budget exit 25, time-budget exit 26 and unbuilt-final-edit
+exit 28, and SCC's livelock exit 23, only after the
 controller has retained the worker-exit observation for the same Pod and code
 and only when the workspace holds a change, through the same capture bounds as
 exit zero. They are not success either: the same independent verification and
 review decide. See
 [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
-[time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
-and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
+[time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26),
+[livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23)
+and [unbuilt-final-edit exit 28](../operations/executor-failure-diagnostics.md#unbuilt-final-edit-exit-28).
 The launcher's model-failure exit 27 is exported the same way only after the
 controller's own `StopWorker`, with the failed call's durable ledger state
 ([model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)). A valid bundle and zero exit still require independent validation,

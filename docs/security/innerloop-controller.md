@@ -28,6 +28,10 @@ Issue/model content cannot choose those capabilities. The sequence is:
    captures its exit 27 the same way, only for its own stop and with the
    failed call's durable ledger state; see
    [model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27).
+   The launcher's unbuilt-final-edit exit 28 (a clean generation whose last
+   edit no passing `build_test` run covered) is exported and captured like
+   exit 23; see
+   [unbuilt-final-edit exit 28](../operations/executor-failure-diagnostics.md#unbuilt-final-edit-exit-28).
 6. Delete acknowledged resources using UID preconditions, including on failure.
 
 Completion is driven by the worker instance, not by a fixed call count, model

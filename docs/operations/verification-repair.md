@@ -507,6 +507,7 @@ differences are:
 | Resources | Up to 4 CPU and 6 GiB for Maven | `verification.cpu` and `verification.memory` (2 CPU, 3 GiB) |
 | Workspace | A Tekton volume claim | An `emptyDir` |
 | Repeats | One run per call | `verification.repeat` runs, each on a fresh copy |
+| Last edit | Must be covered by a passing run before the generation finishes, or the launcher asks for one ([build check](#build-before-finishing-build-check)) | Builds whatever the candidate holds |
 | Dependencies | The Tekton CI cache, filled from the base branch: a release that a candidate's `pom.xml` moves to is usually missing, so the run stops at dependency resolution (`missingDependencies`); the [base-dependency check](#dependency-upgrades-and-build_test) then builds the other changes | The base cache plus the candidate's sealed [overlay](dependency-cache.md#candidate-overlays), with the new releases |
 
 Full parity is not possible generically: the catalog task is reviewed with a
@@ -581,6 +582,116 @@ Bounds:
 There is no flag: the check runs only in the case above, where the tool
 gave no compile signal at all. A follow-up could let `build_test` mount the
 candidate's overlay itself.
+
+### Build before finishing (build check)
+
+Issue #1097 (quarkus-super-heroes #41, 2026-12-08). Attempt 1 called
+`build_test` once (about 14:57Z, passed), then edited `Villain.java` so it no
+longer compiled (`static methods cannot be annotated with @Override`), and
+finished. Verification refused the candidate as `candidate-failed` at 15:07Z,
+and the repair attempt was spent on a compile error the tool would have
+caught.
+
+So, when generator tools are offered, the executor launcher checks a clean
+SCC exit before the candidate is exported. The check is deterministic and
+makes no model call of its own:
+
+1. **Build record.** The in-sandbox tools server appends one line per relayed
+   call to `/workspaces/run/tool-builds.jsonl`: the target, the answer's
+   status, the controller's `passed` verdict and the SHA-256 of each file
+   section of the candidate diff the call ran on. The controller sends
+   `passed` beside the result text, outside the untrusted output: the run
+   passed, or its [base-dependency check](#dependency-upgrades-and-build_test)
+   passed. The model never sees it.
+2. **Comparison.** The launcher diffs the final workspace the same way and
+   groups each changed path under the most specific declared target that
+   contains it (paths outside every target are ignored; a module whose
+   changes are only `.md`, `.adoc` or `.rst` files outside any `src`
+   directory needs no build; plain text and anything under `src` can be a
+   resource a build reads). A module has an **unbuilt final edit** when no
+   passing run on its own target exists, or when its file sections differ
+   from those of the last such passing run. A run on a parent target or on `.`
+   does not count for a module below it: its reviewed Maven arguments can be
+   non-recursive (`-N`), and the record holds no proof of what it compiled. A
+   run that failed, timed out or was refused does not count either.
+3. **Continuation.** If modules have an unbuilt final edit and the
+   generation still has budget, the launcher starts SCC once more on the same
+   workspace, with the original prompt followed by a fixed note naming the
+   modules ("your last edits to these declared modules were not built ... run
+   build_test on each of these modules now"). The module names are reviewed
+   manifest targets, never generator text. A continuation needs a tool call
+   left, at least 3 steps after one model call reserved for each earlier run's
+   final answer (so the model call ledger still ends it on its step budget),
+   and time for one tool window and one model call window before SCC's own
+   time budget ends. At most 2 continuations run per generation
+   (`executor.MaxBuildNudges`), so a generator that keeps editing after its
+   last build cannot loop. A continuation that changes nothing (SCC's exit 10)
+   counts as clean: the workspace holds the earlier run's change.
+4. **Label.** When no continuation fits, or the last one still ends with an
+   unbuilt final edit, the launcher exits with its own code 28. The controller
+   exports and captures the candidate as before and labels it
+   `generationEnded=unbuilt-final-edit`
+   ([exit 28](executor-failure-diagnostics.md#unbuilt-final-edit-exit-28)).
+   Verification and review decide as for any candidate.
+
+Every other end is unchanged: the step-budget, time-budget, livelock and
+model-failure exits of the first SCC run are returned as before, and a
+continuation's own budget, livelock or stop exit maps the same way (SCC ended
+between steps, so the workspace holds the continuation's completed steps).
+Before each continuation the launcher keeps the finished candidate as an
+inventory in its own memory: every path of the repository (regular files and
+links, never a `.git` entry) with its mode and Git blob id, plus the content
+of each file that differs from the baseline commit (at most 32 MiB, or no
+continuation starts). A restore removes every path the inventory lacks,
+whatever the ignore rules say by then, and rewrites every listed file that
+changed, from the kept content or the baseline blob (`git cat-file`, which runs
+no filter). Nothing is staged or checked out, so no Git attribute or filter
+applies. Any ignored file that predates the snapshot and is not in the baseline
+(normally build output such as `target/`, but also an ignored source file the
+first run wrote) is never opened, kept or restored, so the snapshot stays
+small. A continuation's in-place change to such a file survives the restore
+and can reach the export; only a link or directory put at its path is
+removed. The restore is therefore exact for every other path, not for these. Only a file of its baseline size is hashed (in chunks, within the
+snapshot's deadline); any other file is read only when its size fits what is
+left of the 32 MiB, and a larger one refuses the snapshot from its size alone
+(the candidate is labeled). A restore treats a file of another size as
+changed without reading it. The repository's top-level `.git` gitfile is
+recorded and put back if a continuation replaces it. Every snapshot and
+restore operation goes through an `os.Root` on the repository (a repository
+path that is not a real directory is refused), files are opened non-blocking
+and checked to be regular after the open, and only the repository's top-level
+`.git` entry is skipped: a nested `.git` a continuation creates is removed
+like any new path.
+The continuation's time budget is measured again after the snapshot. A
+continuation that fails in any other way (for example a provider error, or a
+kill when the run's own time ran out) gets that candidate restored exactly
+and exported, labeled `unbuilt-final-edit`, so half of a fix never replaces
+the finished change. A restore that fails exports the workspace as it is. When
+the candidate cannot be diffed (over 768 KiB) the check cannot tell, and the
+clean exit stands.
+
+Every git call of the tools server and the launcher on the workspace passes
+`--attr-source` with the empty tree and `core.attributesFile=/dev/null`, so no
+filter, textconv or diff driver the generator names in `.gitattributes` runs,
+and forces the `a/` and `b/` diff prefixes, so every section header stays
+readable. Git always reads the Git directory's `info/attributes`, which the
+baseline's empty template never creates: while a generation has written one,
+the candidate diff is refused (`generatortools.ErrGitAttributes`), and the
+build check labels the candidate `unbuilt-final-edit` instead of continuing.
+
+Trust: the build record and SCC's summary (`tool_calls_total`, used to size a
+continuation) live in the generation's state directory, outside the
+repository the file tools reach, but a generation with a shell runs as the
+same user and could rewrite them. Doing so can only skip a continuation, start
+one the model call ledger then ends, or change the label: no bound,
+verification, review or gate reads either file. Tool output stays untrusted
+data, and the candidate bounds are those of every tool call.
+
+There is no flag: the check runs only on installations with generator tools
+(`--generation-tool-calls`), within each generation's own step, time and tool
+budgets. It needs the worker image and the controller of this change
+together: an older controller sends no `passed` member, so every edit would
+look unbuilt, and an older controller does not export exit 28.
 
 ### Offline missing artifacts
 

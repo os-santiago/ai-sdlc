@@ -117,7 +117,11 @@ release.
   A time-budget candidate logs `generationEnded=time-budget` the same way, and
   a livelock candidate (SCC's exit 23) `generationEnded=livelock`, and a
   candidate exported after a failed model call (exit 27)
-  `generationEnded=model-failure`.
+  `generationEnded=model-failure`. A clean generation whose last edit no
+  passing `build_test` run covered (exit 28,
+  [build check](verification-repair.md#build-before-finishing-build-check))
+  logs `generationEnded=unbuilt-final-edit`; its trace includes the steps of
+  any continuation the build check started (SCC appends to one audit log).
   A step-budget or livelock run that left no change, and so was not captured, adds
   `trace=...` to its `stopped safely: worker-exit` line. So does a generation
   whose capture was refused, for example

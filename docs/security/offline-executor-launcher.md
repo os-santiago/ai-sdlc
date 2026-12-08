@@ -62,7 +62,23 @@ attempt, not an automatic replay.
    code or signal to the worker's termination message for the controller's
    operator log only, as untrusted text
    ([SCC termination record](../operations/executor-failure-diagnostics.md#scc-termination-record)).
-6. The launcher exits immediately after SCC. **An external observer must verify
+   With generator tools, a clean SCC exit whose final candidate holds an
+   unbuilt final edit can start SCC again, at most twice, with the same
+   environment and configuration, the reviewed prompt followed by a fixed note
+   naming reviewed manifest targets, and a smaller step and time budget within
+   the first run's
+   ([build check](../operations/verification-repair.md#build-before-finishing-build-check)).
+   The build record and SCC's summary it reads are untrusted: they can only
+   skip or start a continuation or change the label, never a bound. Before a
+   continuation the launcher keeps an inventory of the finished files in its
+   own memory (paths, modes, blob ids and the content that differs from the
+   baseline) and attempts to restore it when the continuation fails on its
+   own or is killed at the run's end: new paths are removed whatever the
+   ignore rules say, and no Git attribute or filter applies. The restore is
+   best effort: if it fails, the launcher still exits 28 and the workspace is
+   exported as it is, which can include the continuation's partial edits;
+   verification decides. Ignored files outside the baseline are not restored.
+6. The launcher exits immediately after its last SCC run. **An external observer must verify
    that the worker container with the assigned Pod UID terminated before export.**
    Child exit, summary files and start markers cannot prove this. A detached child
    may have its own process group; container termination is the final boundary.
@@ -75,11 +91,13 @@ attempt, not an automatic replay.
    are strictly below SCC's time budget is 25, at or after it 26), never from
    SCC's output or summary files, nor does SCC's livelock exit 23, which the
    launcher passes through unchanged, nor does its model-failure exit 27 after
-   the controller's stop. See
+   the controller's stop, nor does its unbuilt-final-edit exit 28 after the
+   build check. See
    [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
    [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26),
-   [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23)
-   and [model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27).
+   [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23),
+   [model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)
+   and [unbuilt-final-edit exit 28](../operations/executor-failure-diagnostics.md#unbuilt-final-edit-exit-28).
 
 The canonical tree digest includes the source commit and every sorted UTF-8 path,
 Git executable mode, byte length and SHA-256 content digest. Its versioned binary

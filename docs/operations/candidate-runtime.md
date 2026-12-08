@@ -169,6 +169,10 @@ by the controller (exit 27) and exported the same way when it holds a change. Se
 [time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26),
 [livelock exit 23](executor-failure-diagnostics.md#livelock-exit-23) and
 [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27).
+With generator tools, a clean generation whose last edit no passing
+`build_test` run covered exits 28 when it had no budget left to build it, and
+is exported the same way
+([unbuilt-final-edit exit 28](executor-failure-diagnostics.md#unbuilt-final-edit-exit-28)).
 
 The offline regression runs the actual SCC process from an immutable executor
 image against a deterministic loopback provider, with no credentials or external

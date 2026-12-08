@@ -178,6 +178,12 @@ arguments it used. See
 [CI tools and verification](../operations/verification-repair.md#ci-tools-and-verification)
 for the differences and the note on test-order dependence.
 
+After SCC's clean exit, the launcher compares the final candidate with the
+tools server's build record and asks the generator to build modules whose last
+edit no passing run covered, within the generation's budgets, or labels the
+candidate `unbuilt-final-edit`: see
+[build before finishing](../operations/verification-repair.md#build-before-finishing-build-check).
+
 ### Constraints
 
 The generator (SCC) runs in the executor pod: no network, no service-account

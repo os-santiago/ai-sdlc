@@ -1,10 +1,11 @@
 # Executor failure diagnostics
 
 A nonzero exit from the original executor stops the attempt before candidate
-export, with three exceptions: the [step-budget exit](#step-budget-exit-25),
-the [time-budget exit](#time-budget-exit-26) and the
-[livelock exit](#livelock-exit-23), whose change is exported for independent
-verification and review. A fourth code, the
+export, with four exceptions: the [step-budget exit](#step-budget-exit-25),
+the [time-budget exit](#time-budget-exit-26), the
+[livelock exit](#livelock-exit-23) and the
+[unbuilt-final-edit exit](#unbuilt-final-edit-exit-28), whose change is
+exported for independent verification and review. A fourth code, the
 [model-failure exit 27](#model-failure-exit-27), is exported only when the
 controller itself stopped the worker after a failed model call. The controller
 reobserves that same Pod and container instance, including the termination
@@ -17,9 +18,11 @@ observations retain the original timestamp; contradictory observations reject.
 No failure observation grants a candidate, retry, claim renewal or release.
 One observation is also a precondition: a candidate after the
 [step-budget exit](#step-budget-exit-25), the
-[time-budget exit](#time-budget-exit-26) or the
-[livelock exit](#livelock-exit-23) is captured only when its code-25, code-26
-or code-23 row exists for the same request and Pod, and a candidate after the
+[time-budget exit](#time-budget-exit-26), the
+[livelock exit](#livelock-exit-23) or the
+[unbuilt-final-edit exit](#unbuilt-final-edit-exit-28) is captured only when
+its code-25, code-26, code-23 or code-28 row exists for the same request and
+Pod, and a candidate after the
 [model-failure exit](#model-failure-exit-27) only with its code-27 row and the
 failed call's durable ledger state. The row still grants nothing by itself;
 the comment in migration 0034 predates this and migrations are not edited.
@@ -351,6 +354,42 @@ generation was cut short, so verification and independent review decide.
 The stop needs the worker and mailbox images of this change together: the
 mailbox image's helper writes the marker and the worker image's launcher
 honors it. With either one older, a model-provider failure stops as before.
+This changes no configuration: the execution configuration, its digest and
+every compiled workload are unchanged.
+
+#### Unbuilt-final-edit exit 28
+
+Issue #1097. With generator tools offered, the launcher runs the
+[build check](verification-repair.md#build-before-finishing-build-check) after
+SCC's clean exit: a declared module whose files changed after its last passing
+`build_test` run, or that no passing run covered, has an unbuilt final edit.
+While the generation's step, time and tool budgets allow, SCC runs again (at
+most twice) with a fixed note asking for those builds. Exit 28 is what remains:
+SCC finished cleanly, the final candidate still holds an unbuilt final edit,
+and no continuation fits (or the last one also ended that way). A
+continuation that failed on its own, or was killed when the run's own time ran
+out, also exits 28, after the launcher tried to restore the finished
+candidate it kept before that continuation. The restore is best effort: if
+it fails, the workspace is exported as it is, which can include the
+continuation's partial edits, and verification decides. It is the launcher's own code, outside SCC's
+documented codes.
+
+The controller handles it like the [livelock exit 23](#livelock-exit-23): it
+retains the observation (code 28) first, exports and captures with every bound
+of a clean exit (the store accepts a code-28 export receipt only with the
+code-28 row for the same Pod), and stops as `worker-exit workerExitCode=28`
+if the workspace holds no change. A salvaged exit 28 can end near the claim's
+end (a continuation cut by the run's own time, then the snapshot restore), so
+its export is cut to keep the capture's own bound like a time-budget run's,
+and without room for it the run stops as `capture-claim-lapsed` without
+exporting. A captured candidate is logged as
+`candidate reconciliation: candidate-captured generationEnded=unbuilt-final-edit
+trace=...`, and the flow console's `execution/candidate` event carries
+`generationEnded=unbuilt-final-edit` and `exitCode` 28. Verification and
+independent review decide as for any candidate; the label only tells the
+operator that the generator's last edit was not built by its CI tool.
+
+The code needs the worker image and the controller of this change together.
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
 
@@ -784,7 +823,7 @@ accepts the same created state as waiting.
 
 ## Candidate export stops
 
-After the generator's worker exits (exit 0, the step-budget, time-budget or livelock exit, or the model-failure exit after the controller's own stop), the
+After the generator's worker exits (exit 0, the step-budget, time-budget, livelock or unbuilt-final-edit exit, or the model-failure exit after the controller's own stop), the
 controller exports its workspace. A failed export used to stop as a bare
 `export`. It now names the step:
 
