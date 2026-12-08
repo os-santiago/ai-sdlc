@@ -490,6 +490,7 @@ differences are:
 | Resources | Up to 4 CPU and 6 GiB for Maven | `verification.cpu` and `verification.memory` (2 CPU, 3 GiB) |
 | Workspace | A Tekton volume claim | An `emptyDir` |
 | Repeats | One run per call | `verification.repeat` runs, each on a fresh copy |
+| Dependencies | The Tekton CI cache, filled from the base branch: a release that a candidate's `pom.xml` moves to is usually missing, so the run stops at dependency resolution (`missingDependencies`); the [base-dependency check](#dependency-upgrades-and-build_test) then builds the other changes | The base cache plus the candidate's sealed [overlay](dependency-cache.md#candidate-overlays), with the new releases |
 
 Full parity is not possible generically: the catalog task is reviewed with a
 fixed set of named sidecars and no manifest-supplied images or environment,
@@ -516,6 +517,53 @@ see [enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)),
 verification, and its result says `"browser": true`. The remaining
 differences above (goal, services, environment, order) still apply, and
 verification still decides.
+
+### Dependency upgrades and build_test
+
+The CI tool's offline cache holds what the base branch resolves. For a
+dependency upgrade (issue #1084, quarkus-super-heroes #35: a
+`quarkus-openapi-generator-server` bump plus a new test), each `build_test` run
+stopped at dependency resolution in under 40 seconds
+(`missingDependencies: true`, no compiler errors). The generator submitted a
+test it had never compiled, and verification found a compile error in it
+twice, once on the first attempt and once on the repair. Only verification
+gets the candidate overlay with the new release.
+
+So when a `maven-build-test` tool run reports `missingDependencies` with no
+compiler error (no compile signal at all) and the candidate changes at least
+one `pom.xml` and some other file, the controller runs the same module once
+more within the same call. That second run (the **base-dependency check**) uses the candidate without its `pom.xml` sections,
+so the generator's other changes (code and tests) build against the base
+revision's dependency versions. The result keeps the first run's summary and
+adds `baseDependencies` (its PipelineRun, tree, `passed` and summary), after a
+fixed trusted line (`tektontasks.BaseDependencyNote`). That line says the
+check's compiler errors and failing tests are in the other changes, unless
+they come from an API that only the new release provides, and that
+verification decides. No model call and no new tool are involved.
+
+Bounds:
+
+- **Window.** The check runs inside the call's own window and budget
+  reservation. It counts as no extra call, and the generation's seconds
+  budget is charged for it. It starts only with at least 60 seconds
+  (`BaseDependencyMinSeconds`) of the window left. It stops 15 seconds
+  before the window ends (on top of the dispatch's own 10-second margin), so
+  the cancellation of an unfinished run, its journal entry and the answer
+  still fit. A
+  check that does not finish is cancelled, and the result says
+  `"skipped": "unfinished"`.
+- **Journal.** It is journaled as its own run (its own request digest,
+  derived from the call's), and only while the journal (8 runs per model
+  allocation) still holds every call of the budget: with
+  `--generation-tool-calls N`, at most `8 - N` checks per generation.
+  Otherwise the result says `"skipped": "journal-full"`.
+- **Sandbox.** The same catalog pipeline, admission rules, offline sandbox
+  and candidate bounds apply. The candidate is a subset of the call's
+  candidate, so nothing new reaches the CI namespace.
+
+There is no flag: the check runs only in the case above, where the tool
+gave no compile signal at all. A follow-up could let `build_test` mount the
+candidate's overlay itself.
 
 ### Test order
 
