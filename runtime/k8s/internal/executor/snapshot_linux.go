@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -297,6 +298,9 @@ func openRegular(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
 // hashChunk is how much hashFile reads between context checks.
 const hashChunk = 1 << 20
 
+// hashBuffers reuses hashFile's read buffer across files and walks.
+var hashBuffers = sync.Pool{New: func() any { b := make([]byte, hashChunk); return &b }}
+
 // hashFile streams an open regular file of size bytes into its Git blob id,
 // in chunks, checking ctx between them; it never holds the content. It is
 // called only for a file whose size equals a known one (the baseline's or
@@ -304,7 +308,9 @@ const hashChunk = 1 << 20
 func hashFile(ctx context.Context, f *os.File, size int64) (string, error) {
 	h := sha1.New()
 	h.Write([]byte("blob " + strconv.FormatInt(size, 10) + "\x00"))
-	buffer := make([]byte, hashChunk)
+	pooled := hashBuffers.Get().(*[]byte)
+	defer hashBuffers.Put(pooled)
+	buffer := *pooled
 	var n int64
 	for {
 		if ctx.Err() != nil {
@@ -475,7 +481,18 @@ func restoreWorkspace(ctx context.Context, parent string, s *workspaceSnapshot) 
 			return errSnapshot
 		}
 		e := s.entries[rel]
-		if e.ignored || unchanged(ctx, root, rel, e) {
+		if e.ignored {
+			// Ignored output keeps its content, but only as a regular
+			// file: anything a continuation put in its place (a link the
+			// export refuses, a directory) is removed.
+			if info, err := root.Lstat(rel); err == nil && !info.Mode().IsRegular() {
+				if root.RemoveAll(rel) != nil {
+					return errSnapshot
+				}
+			}
+			continue
+		}
+		if unchanged(ctx, root, rel, e) {
 			continue
 		}
 		if err := restoreEntry(ctx, parent, root, rel, e); err != nil {

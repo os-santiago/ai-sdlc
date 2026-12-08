@@ -326,6 +326,9 @@ func TestSnapshotHandlesHugeSparseFilesPromptly(t *testing.T) {
 	if _, err := snapshotWorkspace(ctx, f.parent); err == nil {
 		t.Fatal("kept a 64 GiB file")
 	}
+	if ctx.Err() != nil {
+		t.Fatal("snapshot stopped by the deadline, not the size cap", ctx.Err())
+	}
 	if took := time.Since(started); took > 5*time.Second {
 		t.Fatal("snapshot read the huge files", took)
 	}
@@ -371,5 +374,56 @@ func TestSnapshotRestoresTheTopLevelGitfile(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(gitfile); string(got) != string(original) {
 		t.Fatal(string(got))
+	}
+}
+
+// Hashing reuses one buffer instead of allocating per file.
+func TestSnapshotHashingReusesItsBuffer(t *testing.T) {
+	files := map[string]string{}
+	for i := 0; i < 256; i++ {
+		files[filepath.Join("m", "f"+string(rune('a'+i%26))+string(rune('a'+i/26))+".java")] = "class X {}\n"
+	}
+	f := newSnapshotFixture(t, files)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	s, err := snapshotWorkspace(f.ctx, f.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreWorkspace(f.ctx, f.parent, s); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 64<<20 {
+		t.Fatal("hashing 512 small files allocated", got)
+	}
+}
+
+// An ignored output file that a continuation replaces with a link (which the
+// export refuses) or a directory is removed; a regular one is left as it is.
+func TestSnapshotRestoreRemovesANonRegularIgnoredPath(t *testing.T) {
+	f := newSnapshotFixture(t, map[string]string{".gitignore": "target/\n", "a.txt": "a\n"})
+	f.write("target/result.log", "built\n")
+	f.write("target/other.log", "built\n")
+	s, err := snapshotWorkspace(f.ctx, f.parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f.repo, "target/result.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(f.repo, "target/result.log")); err != nil {
+		t.Fatal(err)
+	}
+	f.write("target/other.log", "changed in place\n")
+	if err := restoreWorkspace(f.ctx, f.parent, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "target/result.log")); !os.IsNotExist(err) {
+		t.Fatal("a link kept at an ignored path", err)
+	}
+	if body, _ := os.ReadFile(filepath.Join(f.repo, "target/other.log")); string(body) != "changed in place\n" {
+		t.Fatal("ignored regular output was touched", string(body))
 	}
 }

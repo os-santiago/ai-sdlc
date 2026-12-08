@@ -646,9 +646,12 @@ continuation starts). A restore removes every path the inventory lacks,
 whatever the ignore rules say by then, and rewrites every listed file that
 changed, from the kept content or the baseline blob (`git cat-file`, which runs
 no filter). Nothing is staged or checked out, so no Git attribute or filter
-applies. Ignored build output that predates the snapshot and is not in the
-baseline (`target/`) is never opened, kept or restored, so the snapshot stays
-small. Only a file of its baseline size is hashed (in chunks, within the
+applies. Any ignored file that predates the snapshot and is not in the baseline
+(normally build output such as `target/`, but also an ignored source file the
+first run wrote) is never opened, kept or restored, so the snapshot stays
+small. A continuation's in-place change to such a file survives the restore
+and can reach the export; only a link or directory put at its path is
+removed. The restore is therefore exact for every other path, not for these. Only a file of its baseline size is hashed (in chunks, within the
 snapshot's deadline); any other file is read only when its size fits what is
 left of the 32 MiB, and a larger one refuses the snapshot from its size alone
 (the candidate is labeled). A restore treats a file of another size as

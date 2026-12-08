@@ -72,9 +72,12 @@ attempt, not an automatic replay.
    skip or start a continuation or change the label, never a bound. Before a
    continuation the launcher keeps an inventory of the finished files in its
    own memory (paths, modes, blob ids and the content that differs from the
-   baseline) and restores it when the continuation fails on its own or is
-   killed at the run's end: new paths are removed whatever the ignore rules
-   say, and no Git attribute or filter applies.
+   baseline) and attempts to restore it when the continuation fails on its
+   own or is killed at the run's end: new paths are removed whatever the
+   ignore rules say, and no Git attribute or filter applies. The restore is
+   best effort: if it fails, the launcher still exits 28 and the workspace is
+   exported as it is, which can include the continuation's partial edits;
+   verification decides. Ignored files outside the baseline are not restored.
 6. The launcher exits immediately after its last SCC run. **An external observer must verify
    that the worker container with the assigned Pod UID terminated before export.**
    Child exit, summary files and start markers cannot prove this. A detached child
