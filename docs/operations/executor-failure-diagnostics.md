@@ -4,7 +4,9 @@ A nonzero exit from the original executor stops the attempt before candidate
 export, with three exceptions: the [step-budget exit](#step-budget-exit-25),
 the [time-budget exit](#time-budget-exit-26) and the
 [livelock exit](#livelock-exit-23), whose change is exported for independent
-verification and review. The controller
+verification and review. A fourth code, the
+[model-failure exit 27](#model-failure-exit-27), is exported only when the
+controller itself stopped the worker after a failed model call. The controller
 reobserves that same Pod and container instance, including the termination
 container ID and zero restarts. Within the original live claim it appends the
 bounded exit code to `execution_failures`, then cleans up.
@@ -17,7 +19,9 @@ One observation is also a precondition: a candidate after the
 [step-budget exit](#step-budget-exit-25), the
 [time-budget exit](#time-budget-exit-26) or the
 [livelock exit](#livelock-exit-23) is captured only when its code-25, code-26
-or code-23 row exists for the same request and Pod. The row still grants nothing by itself;
+or code-23 row exists for the same request and Pod, and a candidate after the
+[model-failure exit](#model-failure-exit-27) only with its code-27 row and the
+failed call's durable ledger state. The row still grants nothing by itself;
 the comment in migration 0034 predates this and migrations are not edited.
 
 `workerExitCode` is the observed launcher exit code. The launcher can collapse
@@ -278,6 +282,78 @@ for any other candidate. A livelock without a change is still a stop.
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
 
+#### Model-failure exit 27
+
+Issue #1054 (quarkus-super-heroes issue 33, bug-fix scenario, 2026-12-08): after
+about 21 minutes and 15 answered model calls, call 16 hit the gateway's
+deadline and the generation stopped:
+
+```text
+candidate reconciliation stopped safely: model-provider ... request=16 requestHeldSeconds=250 requestWindowLeftSeconds=49
+gateway: {"event": "model-call", "outcome": "failed", "seconds": 250.0, "budgetSeconds": 250, "reason": "deadline"}
+```
+
+The workspace already held the generation's edits, and they were lost. A model
+call that fails at the provider is still a stop of that call: the broker
+abandons it (`model_calls` state `ambiguous`, or `stopped` when it was never
+dispatched) and stops the ledger on its uncertain outcome, as before. What
+changed is what follows when the failure is `model-provider` (a gateway
+deadline, or a backend failure after the gateway's own
+[retry](model-gateway-adapters.md#transient-upstream-failures)) or
+`model-deadline` (no time left to dispatch the call):
+
+1. **Nothing can still answer the call.** The broker abandoned it before any
+   response existed, so nothing is, or ever will be, published to the worker
+   for it, and the generation loop has returned, so no other request is read
+   or answered and no tool call runs. Every other model stop (authorization,
+   reservation, storage, and every publication step, where a response may
+   already have reached the worker) still stops at once.
+2. **The worker is stopped.** The controller runs the fixed helper
+   `/executor-control stop <pod-uid> <assignment-sha256>`, which links the
+   stop marker `stop.json` (`ai-sdlc.executor-stop/v1`, bound to the Pod and
+   the assignment) into the workspace volume. The launcher watches for it
+   while SCC runs, kills SCC's process group (SCC was blocked on the failed
+   call, between steps) and exits with its own code 27. The controller waits
+   for that exit for at most 30 seconds, observing only the originally bound
+   worker instance.
+3. **The observation is retained** in `execution_failures` (code 27).
+4. **The workspace is exported** from the terminated worker, with every bound
+   of a clean exit, its export cut to keep the capture's own bound like a
+   time-budget run's. The ledger stopped on the uncertain call proves the
+   lifecycle for that export and capture only while the code-27 row exists for
+   the request and Pod.
+5. **The change is captured** when the workspace differs from its source tree
+   (for a repair, from the rejected candidate's tree). The store accepts a
+   code-27 export receipt only with the code-27 row for the same Pod, a ledger
+   stopped as `uncertain-outcome` and nothing else, and exactly one call not
+   handed off: the allocation's last call, abandoned. The failed call counts
+   in `modelCalls`. The capture seals the ledger as `candidate-captured`, so
+   verification, review and a repair follow as for any candidate.
+
+Every other outcome stops as the model call did before #1054, with its
+`model-provider` or `model-deadline` stop and its request diagnostics: the
+stop helper refused (for example an older mailbox image), no exit within the
+30 seconds (an older worker image, which ignores the marker), another exit
+code, an observation that could not be retained, no room left in the claim
+for the capture, or a workspace without a change. A failed export or a refused
+capture is named as for any export or capture.
+
+A worker that exits with code 27 without the controller's stop (the generated
+tools can write the same volume) is not exported: it stops as
+`worker-exit workerExitCode=27`. The marker only ever ends SCC's own run.
+
+A captured model-failure candidate is logged as `candidate reconciliation:
+candidate-captured generationEnded=model-failure trace=...`, and the flow
+console's `execution/candidate` event carries `generationEnded=model-failure`
+and `exitCode` 27. It is the same unvalidated data as any other candidate: the
+generation was cut short, so verification and independent review decide.
+
+The stop needs the worker and mailbox images of this change together: the
+mailbox image's helper writes the marker and the worker image's launcher
+honors it. With either one older, a model-provider failure stops as before.
+This changes no configuration: the execution configuration, its digest and
+every compiled workload are unchanged.
+
 #### Telling a time-out from a step-budget stop
 
 Exit 25 is a step-budget stop. Exit 26 is a time-out, or a step-budget stop
@@ -343,11 +419,32 @@ timeout in the generator's model path ends after the one that decides it:
 | SCC attempt and connect timeouts | `W + 15` | `executor.SCCToolConfiguration` and `SC_PROVIDER_CONNECT_TIMEOUT_MS` |
 
 SCC therefore never abandons, and retries, a call that the broker may still
-complete; such a call ends at the broker or the mailbox first. SCC makes one
+complete; such a call ends at the broker or the mailbox first. A call that
+ends at the broker with a provider failure or deadline no longer ends the
+generation's work: see [model-failure exit 27](#model-failure-exit-27). SCC makes one
 model call at a time and ends a run (exit 0 included) only after its last call
 returned, so a zero exit with one of its calls still in flight does not occur.
 A test checks the SCC end of the chain for every window
 (`TestSCCOutwaitsTheMailboxWindowForEveryCallWindow`).
+
+### Upstream retries inside the gateway budget
+
+The chain ends at the gateway's `budgetSeconds`, but an upstream can run its
+own timeout and retry behind it, which the chain does not see. In #1054 the
+local evaluation model service (`tools/local_model_service`, `"seconds": 300`)
+answered call 16's first attempt with an invalid turn after 71 seconds and
+retried within its own 300 seconds, while the gateway gave the whole call 250
+seconds: the retry had at most 179 seconds, not the 229 the service planned
+for, and the gateway ended the call as `deadline`. An upstream whose own budget
+exceeds the gateway's cannot complete a late retry; the gateway's deadline
+always wins. Keep an upstream's total time per call (its first attempt and any
+retry together) at or below the gateway's per-call budget (`upstream.seconds`,
+and the derived timeout the benchmark serves): for the local model service,
+set `seconds` no higher than that budget. The broker sends its remaining wait
+to the gateway (`X-AI-SDLC-Call-Seconds`), but the gateway does not pass a
+deadline on to an `openai` upstream, so the upstream's own setting is what
+bounds it. Since #1054 such a late failure no longer loses the generation's
+edits, but the call, and the rest of the generation, are still lost.
 
 ## Model authorization stops
 
@@ -687,7 +784,7 @@ accepts the same created state as waiting.
 
 ## Candidate export stops
 
-After the generator's worker exits (exit 0, or the step-budget, time-budget or livelock exit), the
+After the generator's worker exits (exit 0, the step-budget, time-budget or livelock exit, or the model-failure exit after the controller's own stop), the
 controller exports its workspace. A failed export used to stop as a bare
 `export`. It now names the step:
 

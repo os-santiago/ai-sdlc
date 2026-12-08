@@ -1,7 +1,8 @@
 /*
  * flow-console-factory.test.js — node --test coverage for the flow console's
  * factory view helpers (runtime/k8s/internal/flowconsole/ui/factory.js): rate
- * formatting and the labels of categories, causes and stations. The figures
+ * formatting, the labels of categories, causes and stations, and the delivery
+ * (DORA) tiles with their not-enough-data states. The figures
  * themselves are computed and tested on the server
  * (internal/flowconsole/factory.go).
  */
@@ -68,4 +69,64 @@ test('the modules a quarantine holds are named in both languages, and nothing wh
     assert.ok(line.includes('rest-heroes, rest-villains') && line.includes('(2)'), line);
     assert.ok(t('fx.blocking', { m: 'rest-heroes' }).includes('rest-heroes'));
   }
+});
+
+test('deployment frequency reads per day, per week below one a day, and a dash without data', () => {
+  const t = translator('en');
+  assert.strictEqual(factory.frequency(1.5, t), '1.5 / day');
+  assert.strictEqual(factory.frequency(0, t), '0 / day');
+  assert.strictEqual(factory.frequency(1 / 7, t), '1 / week');
+  assert.strictEqual(factory.frequency(null, t), '–');
+  assert.strictEqual(translator('es')('fx.dora.perday', { n: 2 }), '2 / día');
+});
+
+// The dora block of TestDORAFiguresFromTheDeliveryJournal
+// (internal/flowconsole/dora_test.go).
+const fixtureDora = {
+  windowDays: 2, deployments: 3, deploymentFrequency: 1.5, productionChanges: 6, changeFailures: 3, pendingChanges: 1, changeFailureRate: 0.5,
+  restored: 1, openFailures: 2, mttrP50Seconds: 7190, mttrP90Seconds: 7190, leadChanges: 2, leadUnmeasured: 1,
+  leadTimeForChangesP50Seconds: 110, leadTimeForChangesP90Seconds: 650,
+};
+
+test('the DORA tiles show the server figures with their counts', () => {
+  const t = translator('en');
+  const tiles = factory.doraTiles(fixtureDora, t);
+  assert.deepStrictEqual(tiles.map((x) => x.label), ['Deployment frequency', 'Change failure rate', 'Time to restore p50', 'Lead time to production p50']);
+  assert.deepStrictEqual(tiles.map((x) => x.value), ['1.5 / day', '50%', '1 h 59 min', '1 min 50 s']);
+  assert.deepStrictEqual(tiles.map((x) => x.note), ['3 production-verified in 2 days', '3 failed of 6 production changes · 1 in progress',
+    'p90 1 h 59 min · 1 restored · 2 open', 'p90 10 min 50 s · 2 changes · 1 merged before the window']);
+  for (const x of tiles) assert.ok(x.help.length > 20, x.label);
+});
+
+test('the DORA tiles say when there is not enough data, in both languages', () => {
+  for (const lang of ['en', 'es']) {
+    const t = translator(lang);
+    // No outer-loop event at all (the server's nulls), or no dora block.
+    for (const d of [{ windowDays: 0, deployments: 0, deploymentFrequency: null, productionChanges: 0, changeFailures: 0, pendingChanges: 0, changeFailureRate: null,
+      restored: 0, openFailures: 0, mttrP50Seconds: null, mttrP90Seconds: null, leadChanges: 0, leadUnmeasured: 0, leadTimeForChangesP50Seconds: null, leadTimeForChangesP90Seconds: null }, undefined]) {
+      const tiles = factory.doraTiles(d, t);
+      assert.deepStrictEqual(tiles.map((x) => x.value), ['–', '–', '–', '–']);
+      assert.deepStrictEqual(tiles.map((x) => x.note), [t('fx.dora.freq.none'), t('fx.dora.cfr.none'), t('fx.dora.mttr.none'), t('fx.dora.lead.none')]);
+    }
+    // Failures, none restored: no time to restore, and the open failures said.
+    const open = factory.doraTiles({ deploymentFrequency: 1, deployments: 1, windowDays: 1, productionChanges: 2, changeFailures: 1, changeFailureRate: 0.5, restored: 0, openFailures: 1, mttrP50Seconds: null, leadChanges: 0 }, t);
+    assert.strictEqual(open[2].value, '–');
+    assert.strictEqual(open[2].note, t('fx.dora.mttr.unrestored') + t('fx.dora.mttr.open.one'));
+    assert.strictEqual(open[0].note, t('fx.dora.freq.note.one', { n: 1 }));
+    assert.strictEqual(open[2].note.endsWith(t('fx.dora.mttr.open.one')), true);
+    // No failure at all: a zero rate and no open failure.
+    const clean = factory.doraTiles({ deploymentFrequency: 2, deployments: 2, windowDays: 1, productionChanges: 2, changeFailures: 0, changeFailureRate: 0, restored: 0, openFailures: 0, leadChanges: 0, leadUnmeasured: 2 }, t);
+    assert.strictEqual(clean[1].value, '0%');
+    assert.strictEqual(clean[2].note, t('fx.dora.mttr.none'));
+    assert.strictEqual(clean[3].note, t('fx.dora.lead.none') + t('fx.dora.lead.unmeasured', { n: 2 }));
+  }
+});
+
+test('a count of one reads in the singular in both languages', () => {
+  const one = { windowDays: 1, deployments: 1, deploymentFrequency: 1, productionChanges: 1, changeFailures: 1, changeFailureRate: 1, restored: 1, openFailures: 1,
+    mttrP50Seconds: 60, mttrP90Seconds: 60, leadChanges: 1, leadTimeForChangesP50Seconds: 30, leadTimeForChangesP90Seconds: 30 };
+  assert.deepStrictEqual(factory.doraTiles(one, translator('en')).map((x) => x.note), ['1 production-verified in 1 day', '1 failed of 1 production change',
+    'p90 1 min · 1 restored · 1 open', 'p90 30 s · 1 change']);
+  assert.deepStrictEqual(factory.doraTiles(one, translator('es')).map((x) => x.note), ['1 verificados en producción en 1 día', '1 fallidos de 1 cambio en producción',
+    'p90 1 min · 1 restaurado · 1 abierto', 'p90 30 s · 1 cambio']);
 });

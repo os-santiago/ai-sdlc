@@ -528,10 +528,12 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 }
 
 // generationEnded is a captured candidate's generation end marker
-// (candidate.GenerationEnded: step-budget, time-budget or livelock) derived
-// from its retained worker-exit observation, or "" (omitted) for a clean
-// exit. A captured candidate carries an observed exit code only when that
-// code is one the controller exports (candidate.ExportedExitCode).
+// (candidate.GenerationEnded: step-budget, time-budget, livelock or
+// model-failure) derived from its retained worker-exit observation, or ""
+// (omitted) for a clean exit. A captured candidate carries an observed exit
+// code only when that code is one the controller exports
+// (candidate.ExportedExitCode, or the model-failure code of a worker the
+// controller stopped after a failed model call).
 func generationEnded(code *int) string {
 	if code == nil || *code < 1 || *code > 255 {
 		return ""

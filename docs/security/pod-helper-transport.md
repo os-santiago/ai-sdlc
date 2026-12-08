@@ -117,6 +117,10 @@ expected file count and bundle digest. `Start` invokes `/executor-control start`
 with the assignment digest, source tree and Pod UID; the helper exclusively
 creates the start marker, while the launcher independently validates its input.
 A successful marker acknowledgement is not proof of successful SCC execution.
+`StopWorker` invokes `/executor-control stop` with the Pod UID and assignment
+digest after observing the original instances, once, only after a model call
+failed at the provider or its deadline; it ends SCC's run and grants nothing
+([model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)).
 
 `ExportCandidate` requires the original worker instance to have terminated both
 before and after `/workspace-transfer export`. The exit code must remain the
@@ -131,7 +135,10 @@ exit zero. They are not success either: the same independent verification and
 review decide. See
 [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
 [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
-and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23). A valid bundle and zero exit still require independent validation,
+and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
+The launcher's model-failure exit 27 is exported the same way only after the
+controller's own `StopWorker`, with the failed call's durable ledger state
+([model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)). A valid bundle and zero exit still require independent validation,
 review and release policy. A new session cannot bind an already terminated
 worker; durable recovery/reconciliation is not implemented by this library.
 

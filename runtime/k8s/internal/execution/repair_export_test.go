@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -249,4 +250,15 @@ func FinishExportedExitForTest(t *testing.T, l *Lifecycle, pod string, exported 
 	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: code, raw: exported}
 	stage := "execution"
 	return finishGeneration(context.Background(), l.db, l, end, nonzeroWorkerExit{code}, &stage)
+}
+
+// FinishModelFailureForTest ends l's generation the way a failed model call
+// does since #1054: the controller stops the worker, which exits with the
+// launcher's model-failure code on pod, and finishAfterModelFailure exports
+// and captures it. The model call stop names request sequence.
+func FinishModelFailureForTest(t *testing.T, l *Lifecycle, pod string, exported []byte, sequence uint64) (store.CandidateRecord, error) {
+	t.Helper()
+	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.ModelFailureExitCode, raw: exported}
+	stage := "model-provider"
+	return finishAfterModelFailure(context.Background(), l.db, l, end, modelRequestStop{stop: ControllerError{stage}, sequence: sequence, held: 250 * time.Second, windowLeft: 49 * time.Second}, &stage)
 }

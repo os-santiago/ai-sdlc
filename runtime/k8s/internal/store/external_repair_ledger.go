@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 )
 
@@ -39,7 +40,8 @@ func (db *DB) ReadExternalRepairPreparation(ctx context.Context, request string,
  WHERE x.child_request_id=$1 AND x.expires_at>clock_timestamp() AND b.expires_at=x.expires_at AND x.expires_at<=rr.deadline_at
  AND rr.state='planned' AND rr.deadline_at>clock_timestamp() AND rr.handoff_id IS NOT NULL
  AND startr.attempt=x.attempt-1 AND startr.state='stopped' AND startr.stop_reason='candidate-captured' AND w.status='running'
- AND (b.state IN ('reserved','active') OR (b.state='stopped' AND b.stop_reason='candidate-captured'))`, request).Scan(
+ AND (b.state IN ('reserved','active') OR (b.state='stopped' AND b.stop_reason='candidate-captured')
+ OR (b.state='stopped' AND b.stop_reason='uncertain-outcome' AND EXISTS(SELECT 1 FROM execution_failures ef WHERE ef.request_id=x.child_request_id AND ef.exit_code=$2)))`, request, candidate.ModelFailureExitCode).Scan(
 		&round, &start, &child, &attempt, &lineage, &lineageDigest, &items, &feedbackDigest) != nil || !bytes.Equal(child, payload) ||
 		authority.Digest(lineage) != lineageDigest {
 		return deny()

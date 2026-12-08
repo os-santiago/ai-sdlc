@@ -54,6 +54,18 @@ func ExportedExitCode(code int32) bool {
 	return BudgetExitCode(code) || code == LivelockExitCode
 }
 
+// ModelFailureExitCode is the executor launcher's exit code for a generation
+// it stopped on the controller's request (executor.Stop) after the model call
+// SCC was waiting for failed at the provider or its deadline (#1054). SCC was
+// blocked on that call, which no response ever answers, so the workspace holds
+// what its completed tool steps wrote; the launcher kills SCC's process group
+// before it exits. It is the launcher's own code, outside SCC's documented
+// codes and apart from the budget codes. Unlike ExportedExitCode it is not
+// exported on its own: the controller exports it only when it requested the
+// stop itself, after that model call failed, and the store captures it only
+// with that failed call's durable state (store.CaptureLifecycleCandidate).
+const ModelFailureExitCode = 27
+
 // NoChangeExitCode is SCC's exit code for a run that ended cleanly without
 // mutating the workspace (engine.SCCNoChanges). The executor reports it as a
 // nonzero worker exit, so the attempt stops before export.
@@ -73,8 +85,12 @@ const GenerationEndedTimeBudget = "time-budget"
 // its livelock detection (LivelockExitCode).
 const GenerationEndedLivelock = "livelock"
 
+// GenerationEndedModelFailure is the same marker for a generation the
+// launcher stopped after its model call failed (ModelFailureExitCode).
+const GenerationEndedModelFailure = "model-failure"
+
 // GenerationEnded is the marker of an exported nonzero exit code
-// (ExportedExitCode), or "" for any other.
+// (ExportedExitCode, or ModelFailureExitCode), or "" for any other.
 func GenerationEnded(code int32) string {
 	switch code {
 	case StepBudgetExitCode:
@@ -83,6 +99,8 @@ func GenerationEnded(code int32) string {
 		return GenerationEndedTimeBudget
 	case LivelockExitCode:
 		return GenerationEndedLivelock
+	case ModelFailureExitCode:
+		return GenerationEndedModelFailure
 	}
 	return ""
 }

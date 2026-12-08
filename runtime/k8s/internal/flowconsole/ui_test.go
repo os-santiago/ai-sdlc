@@ -99,13 +99,14 @@ func TestUIFactoryViewKnowsEveryStation(t *testing.T) {
 				t.Error("station without a name", s)
 			}
 		}
-		for _, key := range []string{"fx.cat.refused", "fx.cat.stopped", "fx.cat.quarantined", "fx.cat.unclassified", "fx.cause.not-recorded", "fx.def.rates", "view.factory"} {
+		for _, key := range []string{"fx.cat.refused", "fx.cat.stopped", "fx.cat.quarantined", "fx.cat.unclassified", "fx.cause.not-recorded", "fx.def.rates", "fx.def.dora", "fx.dora.title", "fx.dora.mttr.unrestored", "view.factory"} {
 			if !strings.Contains(table, "'"+key+"':") {
 				t.Error("missing string", key)
 			}
 		}
 	}
-	if !strings.Contains(page, `<script src="factory.js"></script>`) || !strings.Contains(page, `data-view="factory"`) || !strings.Contains(js, "'api/factory'") {
+	if !strings.Contains(page, `<script src="factory.js"></script>`) || !strings.Contains(page, `data-view="factory"`) || !strings.Contains(js, "'api/factory'") ||
+		!strings.Contains(page, `id="fx-dora"`) || !strings.Contains(js, "doraTiles(d.dora, t)") {
 		t.Fatal("factory view not wired")
 	}
 	if strings.Count(page, "<script") != 5 || regexp.MustCompile(`\son[a-z]+=`).MatchString(page) {
