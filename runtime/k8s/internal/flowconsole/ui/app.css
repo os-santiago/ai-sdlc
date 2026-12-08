@@ -370,6 +370,7 @@ body[data-view="factory"] > .timeline, body[data-view="factory"] > .legend { dis
 .fx-window { margin: 3px 0 0; font-size: 12.5px; }
 .fx-error { color: var(--bad-text); margin: 4px 0 0; font-size: 13px; }
 .fx-tiles .tile { cursor: help; }
+.fx-dora-title { padding: 0 24px 4px; margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
 .fx-outcomes-row { display: flex; align-items: center; gap: 14px; padding: 0 24px 12px; }
 .fx-outcomes { flex: 0 0 38%; display: flex; gap: 2px; height: 12px; border-radius: 6px; overflow: hidden; background: var(--surface-2); }
 .fx-seg { display: block; min-width: 3px; }
@@ -429,6 +430,8 @@ body[data-view="factory"] > .timeline, body[data-view="factory"] > .legend { dis
 .fx-defs summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
 .fx-defs ul { margin: 8px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; }
 @media (max-width: 1400px) { .fx-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.fx-tiles.fx-dora { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1100px) { .fx-tiles.fx-dora { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 1100px) { .fx-grid { grid-template-columns: minmax(0, 1fr); } .fx-outcomes { flex-basis: 50%; } }
 /* Progress bars (progress.js): one segment per configured milestone. The
    state is a colour plus a texture (blocked is hatched, failed and stopped

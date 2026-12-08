@@ -305,6 +305,47 @@ func TestWorkspaceStartUsesOnlyBoundMarker(t *testing.T) {
 		})
 	}
 }
+
+// The stop helper (#1054) is bound to the Pod and the assignment, runs only
+// on the originally observed instances and is never replayed; a helper that
+// writes output or exits nonzero fails the stop.
+func TestWorkspaceStopUsesOnlyBoundMarker(t *testing.T) {
+	for _, kind := range []string{"success", "stdout", "no-status", "replaced-before", "exited-before"} {
+		t.Run(kind, func(t *testing.T) {
+			b, pod, _ := workspaceBinding(t)
+			session, calls := workspaceSession(t, b, pod, func(p *core.Pod, n int32) {
+				if n == 2 && kind == "replaced-before" {
+					p.UID = "33333333-3333-4333-8333-333333333333"
+				}
+				if n == 2 && kind == "exited-before" {
+					p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1}}
+				}
+			}, func(r *http.Request, conn *websocket.Conn) {
+				expected := []string{"/executor-control", "stop", b.PodUID, modelmailbox.Digest(b.Assignment)}
+				if !reflect.DeepEqual(r.URL.Query()["command"], expected) || r.URL.Query().Get("stdin") != "" {
+					t.Error("unbound stop helper")
+				}
+				var out []byte
+				if kind == "stdout" {
+					out = []byte("unexpected")
+				}
+				workspaceReply(conn, out, kind != "no-status")
+			})
+			err := session.StopWorker(context.Background())
+			if (kind == "success" || kind == "exited-before") != (err == nil) {
+				t.Fatalf("unexpected stop result %v", err)
+			}
+			want := int32(1)
+			if kind == "replaced-before" {
+				want = 0
+			}
+			if calls.Load() != want {
+				t.Fatal("stop transport replayed or ran on a replaced pod", calls.Load())
+			}
+		})
+	}
+}
+
 func TestCandidateExportRequiresStableTerminationAndBoundedBundle(t *testing.T) {
 	for _, kind := range []string{"success", "nonzero-exit", "still-running", "revived-after", "changed-exit-after", "replaced-after", "wrong-source", "malformed", "oversized", "no-status"} {
 		t.Run(kind, func(t *testing.T) {

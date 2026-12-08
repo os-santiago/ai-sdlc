@@ -76,7 +76,9 @@ func TestGeneratingMilestoneShowsTheTraceSummary(t *testing.T) {
 
 // A captured candidate whose generation was exported after a nonzero exit
 // names how it ended (#1023): generationEnded=livelock for SCC's exit 23,
-// step-budget for 25, time-budget for 26. A clean exit carries none.
+// step-budget for 25, time-budget for 26, and model-failure for 27, a
+// generation the launcher stopped after a failed model call (#1054). A clean
+// exit carries none.
 func TestCandidateEventNamesHowItsGenerationEnded(t *testing.T) {
 	base := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
 	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b"
@@ -86,13 +88,13 @@ func TestCandidateEventNamesHowItsGenerationEnded(t *testing.T) {
 		return store.FlowExecution{ID: id, FlowLink: store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}, State: "stopped", StopReason: "candidate-captured",
 			CreatedAt: base, UpdatedAt: captured, ExpiresAt: base.Add(time.Hour), Changes: &changes, ModelCalls: &calls, CandidateAt: &captured, ExitCode: code}
 	}
-	codes := map[string]int{"execution-livelock": 23, "execution-step": 25, "execution-time": 26}
+	codes := map[string]int{"execution-livelock": 23, "execution-step": 25, "execution-time": 26, "execution-model-failure": 27}
 	j := store.FlowJournal{ObservedAt: base.Add(time.Hour), Executions: []store.FlowExecution{execution("execution-clean", nil)}}
 	for id := range codes {
 		code := codes[id]
 		j.Executions = append(j.Executions, execution(id, &code))
 	}
-	want := map[string]string{"23": "livelock", "25": "step-budget", "26": "time-budget", "": ""}
+	want := map[string]string{"23": "livelock", "25": "step-budget", "26": "time-budget", "27": "model-failure", "": ""}
 	seen := 0
 	for _, e := range Derive(j, DeriveOptions{}) {
 		if e.Stage == "execution" && e.Step == "candidate" {
@@ -105,7 +107,7 @@ func TestCandidateEventNamesHowItsGenerationEnded(t *testing.T) {
 			seen++
 		}
 	}
-	if seen != 4 {
+	if seen != 5 {
 		t.Fatal("candidate events", seen)
 	}
 }

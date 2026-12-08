@@ -942,6 +942,26 @@ func TestConnectedRepairChildEndedOnALivelockWithoutAChangeStops(t *testing.T) {
 	}
 }
 
+// A repair child whose last model call failed at the provider after it
+// changed the refused candidate (#1054) is stopped, exported and captured
+// with the model-failure marker, its failed call counted, instead of losing
+// the repair's edits.
+func TestConnectedRepairChildAfterAFailedModelCallIsCaptured(t *testing.T) {
+	record, e := connectedRepairChildEndedOn(t, candidate.ModelFailureExitCode, true)
+	if e != nil || record.GenerationEnded != candidate.GenerationEndedModelFailure {
+		t.Fatal("repair child not captured after its failed model call", e, record.GenerationEnded)
+	}
+}
+
+// A repair child whose model call failed without changing the refused
+// candidate stops as the model call did before, with no candidate.
+func TestConnectedRepairChildAfterAFailedModelCallWithoutAChangeStops(t *testing.T) {
+	record, e := connectedRepairChildEndedOn(t, candidate.ModelFailureExitCode, false)
+	if _, _, _, ok := execution.ModelRequestDiagnostic(e); !ok || execution.DiagnosticStage(e) != "model-provider" || record.RequestID != "" {
+		t.Fatal("unchanged repair child continued after its failed model call", e, record.RequestID)
+	}
+}
+
 // connectedRepairChildEndedOn runs a repair child that spends its whole
 // clamped allowance and ends with code, its workspace changed from the
 // refused candidate or not, through the controller's finishGeneration. A
@@ -1010,6 +1030,14 @@ func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.C
 		if decision, e := f.Worker.ClaimModelCall(ctx, ref); e != nil || !decision.Invoke {
 			t.Fatal("child dispatch", e)
 		}
+		if code == candidate.ModelFailureExitCode && sequence == steps+1 {
+			// The last call fails at the provider: the broker abandons it,
+			// which stops the child's allowance on its uncertain outcome.
+			if stopped, e := f.Worker.StopModelCall(ctx, ref); e != nil || stopped.Reason != "ambiguous" {
+				t.Fatal("failed child call", stopped.Reason, e)
+			}
+			continue
+		}
 		response := []byte(`{"choices":[{"message":{"role":"assistant","content":"step"}}]}`)
 		if _, e = f.Worker.FinishModelCall(ctx, ref, 200, response); e != nil {
 			t.Fatal(e)
@@ -1029,7 +1057,12 @@ func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.C
 	if e != nil {
 		t.Fatal(e)
 	}
-	record, e := execution.FinishExportedExitForTest(t, l, pod, exported, code)
+	var record store.CandidateRecord
+	if code == candidate.ModelFailureExitCode {
+		record, e = execution.FinishModelFailureForTest(t, l, pod, exported, uint64(steps+1))
+	} else {
+		record, e = execution.FinishExportedExitForTest(t, l, pod, exported, code)
+	}
 	if e == nil && record.ModelCalls != steps+1 {
 		t.Fatal("repair child calls", record.ModelCalls, steps+1)
 	}

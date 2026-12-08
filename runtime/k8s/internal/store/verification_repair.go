@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 )
@@ -300,7 +301,8 @@ func (db *DB) ReadVerificationRepairPreparation(ctx context.Context, request str
  JOIN work_items w ON w.uuid=r.work_item_uuid
  WHERE r.child_request_id=$1 AND r.parent_review_id IS NULL AND r.expires_at>clock_timestamp() AND b.expires_at=r.expires_at
  AND original.attempt=1 AND original.state='stopped' AND original.stop_reason='candidate-captured' AND w.status='running'
- AND (b.state IN ('reserved','active') OR (b.state='stopped' AND b.stop_reason='candidate-captured'))`, request).Scan(&parent, &verification, &failure, &reason, &child, &summary, &digest, &calls) != nil ||
+ AND (b.state IN ('reserved','active') OR (b.state='stopped' AND b.stop_reason='candidate-captured')
+ OR (b.state='stopped' AND b.stop_reason='uncertain-outcome' AND EXISTS(SELECT 1 FROM execution_failures ef WHERE ef.request_id=r.child_request_id AND ef.exit_code=$2)))`, request, candidate.ModelFailureExitCode).Scan(&parent, &verification, &failure, &reason, &child, &summary, &digest, &calls) != nil ||
 		!bytes.Equal(child, payload) || len(summary) < 1 || len(summary) > MaxVerificationRepairSummaryBytes || authority.Digest(summary) != digest || !repairFeedback(reason, summary) {
 		return deny()
 	}

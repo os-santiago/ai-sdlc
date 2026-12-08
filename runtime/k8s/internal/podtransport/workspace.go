@@ -141,6 +141,36 @@ func (s *Session) Start(ctx context.Context) error {
 	return err
 }
 
+// StopWorker asks the launcher to stop the running generation (#1054): the
+// fixed helper publishes the stop marker bound to this Pod and assignment
+// (executor.Stop), and the launcher kills SCC's process group and exits with
+// executor.ModelFailureExitCode. The controller calls it only after the model
+// call SCC is waiting for failed, when no response will ever answer it. It
+// observes the originally bound instances first and is never repeated; the
+// caller still has to observe the worker's exit, and a worker that has already
+// exited only makes the helper's marker unused.
+func (s *Session) StopWorker(ctx context.Context) error {
+	if s == nil {
+		return ErrTransport
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := s.observe(withReadReserve(ctx, readAttemptBound+time.Second), true); err != nil {
+		return err
+	}
+	raw, code, err := s.exchangeFixed(ctx, helperOperation{
+		command:     []string{"/executor-control", "stop", s.identity.PodUID, s.assignmentDigest},
+		outputLimit: 0, frames: 1024, timeout: 5 * time.Second,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	if code != 0 || len(raw) != 0 {
+		return ErrTransport
+	}
+	return nil
+}
+
 // ExportCandidate requires the same terminated worker before and after the
 // bounded export. It accepts nonzero exits for diagnostic inspection; callers
 // must independently evaluate exit status, content, tests and policy.
