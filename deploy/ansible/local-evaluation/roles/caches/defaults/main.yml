@@ -23,10 +23,22 @@ ai_sdlc_tekton_cache_repository: ""
 # repository/); restored when the claim directory is empty.
 ai_sdlc_tekton_cache_backup: ""
 # Without a backup, fill the empty cache with tekton_ci_run.py
-# maven-dependencies, once per catalog module in ai_sdlc_tekton_fill_modules
-# (needs ai_sdlc_tekton_project).
+# maven-dependencies, once per catalog module (needs ai_sdlc_tekton_project).
 ai_sdlc_tekton_cache_fill: false
+# After restoring the backup, top it up with the same incremental fill, so a
+# backup that predates a pipeline variant (the -browser fill) or a module is
+# completed before the dependency cache is seeded from it (#1009). Needs
+# ai_sdlc_tekton_project; set false to use the backup as is.
+ai_sdlc_tekton_fill_after_restore: true
+# Modules to fill; empty: the catalog's supported modules.
 ai_sdlc_tekton_fill_modules: []
+# maven-dependencies resolution: verify (runs the base head's tests, failures
+# ignored; the most complete) or no-tests (faster, runs no test; test-time
+# artifacts are resolved explicitly, see docs/operations/dependency-cache.md).
+ai_sdlc_tekton_fill_resolution: verify
+# Hidden file in the cache directory while a fill is due; the dependency
+# cache is never seeded from a Tekton cache that holds it.
+ai_sdlc_tekton_fill_marker: .ai-sdlc-fill-pending
 # Tekton CI catalog, relative to the checkout.
 ai_sdlc_tekton_project: ""
 ai_sdlc_tekton_maven_mirror_url: ""

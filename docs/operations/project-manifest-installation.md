@@ -559,7 +559,9 @@ the policy binds (a reinstall, as for any [rotation](#rotation)). The section
 grants nothing by itself: the station runs only when the installation enables
 it with `--delivery` (see [Install](#2-install)). Images older than this
 section refuse a manifest that sets it, so install the manifest with it only
-on images that include it, and remove it before rolling back.
+on images that include it, and remove it before rolling back. The same holds
+for `soakSeconds` on its own: images before it (migration 0063) refuse a
+manifest that sets it.
 
 [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)
 declares one module:
@@ -588,6 +590,7 @@ digest of the base image you pushed to the registry.
 | `baseImage` | The runtime base image in `registry` (it starts with `registry/`), pinned by `@sha256:` digest. Each repository path component starts and ends with a lowercase letter or digit, separated only by `.`, `_`, `__` or dashes (OCI distribution) |
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
+| `soakSeconds` | Optional, 0–900 (default 0, omitted from the canonical form). After the first passing smoke round, how long every smoke round must keep passing and the module's pods must neither restart a container nor leave readiness; any failure rolls the release back (`soak-smoke-failed`, `soak-restart`, `soak-unready`). 0 certifies on the first passing round. See [soak window](delivery-controller.md#soak-window) |
 | `modules` | 1–8 modules, with distinct names and distinct Deployments |
 | `modules[].name` | A `tekton.modules` entry (the Maven module the reviewed catalog builds) that is also a DNS label: it names the module's image repository. A manifest with `delivery` therefore needs a `tekton` section |
 | `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**`. A glob that a `publication.deny` pattern or the always-denied repository automation (`.github/**`, `**/.gitmodules`, `**/.gitattributes`, `**/CODEOWNERS`) fully covers is refused: it could never select its module |

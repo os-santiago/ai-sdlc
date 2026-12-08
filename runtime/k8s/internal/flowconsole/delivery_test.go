@@ -457,3 +457,50 @@ func TestCarrierIsARunThatEnteredTheQueue(t *testing.T) {
 		t.Fatal("the claimed, stopped run is not the carrier", revisions)
 	}
 }
+
+// With a soak window, the first passing smoke round is progress only:
+// production-verify is reached when the soak ends, and a failed soak stops
+// the run like a failed smoke check (its rollback stops it at deployed).
+func TestSoakDecidesProductionVerify(t *testing.T) {
+	soakRun := func(state, reason, cause string, kinds ...string) func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+		return func(base time.Time, lane func(*store.FlowDelivery)) ([]store.FlowDelivery, []store.FlowDeliveryEffect) {
+			run, effects := deliveryRun(base, 0, "rest-villains", villainsSHA, villainsImg, state, store.StageProductionVerify, reason, cause, kinds...)
+			if state == store.DeliveryClaimed {
+				// The soak is still running: its intent is open.
+				effects[len(effects)-1].CompletedAt, effects[len(effects)-1].Outcome = nil, ""
+			}
+			lane(&run)
+			return []store.FlowDelivery{run}, effects
+		}
+	}
+	verified := func(f FactoryFlow) bool { return milestoneOf(t, f, MilestoneProductionVerified).State == MilestoneReached }
+	until := []string{store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke}
+	soaking := outerFlowOf(t, 81, soakRun(store.DeliveryClaimed, "", "", append(until, store.EffectSoak)...))
+	if verified(soaking) || soaking.Progress.StoppedAt != "" || soaking.Progress.Reached != 10 {
+		t.Fatal("a soaking release is production verified", bar(soaking), soaking.Progress)
+	}
+	soaked := outerFlowOf(t, 82, soakRun(store.DeliverySucceeded, "", "", append(until, store.EffectSoak)...))
+	if !verified(soaked) || soaked.Progress.Reached != 11 {
+		t.Fatal("a soaked release is not production verified", bar(soaked), soaked.Progress)
+	}
+	for _, cause := range []string{"soak-smoke-failed", "soak-restart", "soak-unready"} {
+		f := outerFlowOf(t, 83, soakRun(store.DeliveryFailed, "rolled-back", cause, append(until, "soak:"+cause, store.EffectRollback, store.EffectRecovery)...))
+		if verified(f) || f.Progress.StoppedAt != MilestoneDeployed || f.Progress.Cause != "rolled-back" || bar(f) != "rrrrrrrrrfp" {
+			t.Fatal("a failed soak", cause, bar(f), f.Progress)
+		}
+	}
+	// The events: smoke progressed without a verdict, then the soak step
+	// and its verdict (failed with the soak diagnostic).
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	run, effects := deliveryRun(base, 84, "rest-villains", villainsSHA, villainsImg, store.DeliveryFailed, store.StageProductionVerify, "rolled-back", "soak-restart",
+		append(until, "soak:soak-restart", store.EffectRollback, store.EffectRecovery)...)
+	var steps []string
+	for _, e := range Derive(store.FlowJournal{ObservedAt: base.Add(time.Hour), Deliveries: []store.FlowDelivery{run}, DeliveryEffects: effects}, DeriveOptions{}) {
+		if e.Stage == "production-verify" {
+			steps = append(steps, e.Step+"/"+e.Kind+"/"+e.Diagnostic)
+		}
+	}
+	if strings.Join(steps, ",") != "smoke/started/,smoke/progressed/,soak/started/,soak/progressed/soak-restart,verdict/failed/soak-restart" {
+		t.Fatal("soak events", steps)
+	}
+}

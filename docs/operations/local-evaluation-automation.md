@@ -28,7 +28,7 @@ Cluster work that fits Tekton stays in the [Tekton CI](tekton-ci.md) catalog.
 | `images.yml` | Run mode (default): waits for the `containers` run of `ai_sdlc_revision` on `main`, then writes its image lock with `install_images.py` (skipped when the lock exists). Release-lock mode (`ai_sdlc_images_mode=release-lock`): uses the lock at `ai_sdlc_images_lock` as is, after checking that it and its console pin name `ai_sdlc_revision` |
 | `cluster.yml` | Creates the cluster or upgrades it in place (`ai_sdlc_cluster_action=install`), or deletes and recreates it (`recreate`). Runs `./install.sh local` with `ai_sdlc_install_flags`, or `eval_repos.py install` with a per-run manifest (`ai_sdlc_eval_manifest`) |
 | `allowlist.yml` | Adds the cluster's node addresses to `allowedClients` in the model service configuration, optionally prunes stale ones, and restarts the unit when the list changed |
-| `caches.yml` | Restores or fills the Tekton Maven cache, then restores and seals the verification dependency cache |
+| `caches.yml` | Restores the Tekton Maven cache and tops it up with the per-module fill (or fills an empty one), then restores or seeds and seals the verification dependency cache |
 | `rearm.yml` | Removes and re-adds the intake label on chosen issues (opt-in) |
 | `measure.yml` | Reads outcomes from the runtime database (read-only) and writes a JSON and a Markdown report |
 | `corpus.yml` | Creates this run's repository for one corpus role with `eval_repos.py create` (or reuses the one this run recorded), then seeds the role's corpus issues with `seed.py` |
@@ -112,14 +112,18 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_allowlist_prune`, `ai_sdlc_allowlist_prune_network` | `false`, empty | Prune addresses inside this CIDR that no kind node (of any cluster), keep entry, network gateway or new address uses. Needs discovery (`ai_sdlc_allowlist_discover`, the default) |
 | `ai_sdlc_cache_restore_force` | `false` | Replace a non-empty cache directory with the backup |
 | `ai_sdlc_tekton_cache_owner`, `ai_sdlc_dependency_cache_owner` (and `_group`) | `65532`, `1000` | Owners of restored files: the Tekton Maven steps' user, the verification pods' user |
-| `ai_sdlc_tekton_fill_modules` | `[]` | Catalog modules `maven-dependencies` fills, one run each |
+| `ai_sdlc_tekton_project` | empty | Tekton CI catalog the fill runs against (relative to the checkout, or absolute) |
+| `ai_sdlc_tekton_fill_modules` | `[]` | Catalog modules `maven-dependencies` fills, one call each (two PipelineRuns for a `browser` module). Empty: the catalog's `supported` modules |
 | `ai_sdlc_tekton_cache_backup` | empty | Copy of the Tekton cache, restored into an empty cache directory |
-| `ai_sdlc_tekton_cache_fill`, `ai_sdlc_tekton_project` | `false`, empty | Without a backup, fill the cache with `tekton_ci_run.py maven-dependencies` and this catalog, once per module in `ai_sdlc_tekton_fill_modules` |
+| `ai_sdlc_tekton_fill_after_restore` | `true` | After restoring the backup, top it up with the incremental fill (needs `ai_sdlc_tekton_project`); `false` uses the backup as is |
+| `ai_sdlc_tekton_cache_fill` | `false` | Without a backup, fill an empty cache with `tekton_ci_run.py maven-dependencies` |
+| `ai_sdlc_tekton_fill_resolution` | `verify` | `maven-dependencies` resolution: `verify` (runs the base head's tests, failures ignored) or `no-tests` (see [fill after a restore](#tekton-cache-fill-after-a-restore)) |
+| `ai_sdlc_tekton_maven_mirror_url` | empty | Maven proxy for the fill. Leave empty with a repository manager installed: the Task then resolves through the manager and refuses a mirror URL |
 | `ai_sdlc_dependency_cache` | `false` | Prepare, restore and seal `deps-<key>` |
 | `ai_sdlc_dependency_cache_manifest`, `ai_sdlc_dependency_cache_source` | empty | Project manifest and a local clone of the project |
 | `ai_sdlc_dependency_cache_revision` | `origin/main` of the clone | Base revision of the key |
 | `ai_sdlc_dependency_cache_backup` | empty | Copy of a filled dependency cache |
-| `ai_sdlc_dependency_cache_seed_from_tekton` | `false` | Without a backup, seed it from the Tekton cache's `repository/` |
+| `ai_sdlc_dependency_cache_seed_from_tekton` | `false` | Without a backup, seed it from the Tekton cache's `repository/`, after the Tekton fill; refused while that cache has a pending fill or restore |
 | `ai_sdlc_dependency_cache_storage_class`, `ai_sdlc_dependency_cache_access_mode` | `ai-sdlc-shared`, `ReadWriteMany` | Work claim class and access mode |
 | `ai_sdlc_rearm` | `false` | Opt-in for `rearm.yml` and the re-arm step of `site.yml` |
 | `ai_sdlc_rearm_repository`, `ai_sdlc_rearm_issues`, `ai_sdlc_rearm_label` | empty, `[]`, `ai-sdlc:shadow` | Issues to re-arm |
@@ -130,6 +134,49 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
 | `ai_sdlc_eval_cell`, `ai_sdlc_eval_attempts`, `ai_sdlc_eval_timeout_minutes`, `ai_sdlc_eval_settle_minutes` | required, `2`, `15`, `5` | `run_battery.py` model label and budget |
 | `ai_sdlc_site_images`, `ai_sdlc_site_cluster`, `ai_sdlc_site_caches` | `true` | Stages `site.yml` runs |
 | `ai_sdlc_site_allowlist` | `false` | Opt-in: allowlist the nodes in the host model service from `site.yml`. It is specific to a host that runs `ai-sdlc-local-maas` |
+
+## Tekton cache fill after a restore
+
+A backup of the Tekton Maven cache can predate a pipeline variant or a
+module: a backup taken before the `-browser` pipelines lacks what the browser
+fill adds, and every generator `build_test` on a browser module then reports
+`missingDependencies` (#1009). So `caches.yml` restores the backup and then
+runs the same incremental fill as on an empty cache, `tekton_ci_run.py
+maven-dependencies` once per module (for a module with `"browser": true` the
+plain and the `-browser` PipelineRun). On a warm cache it only downloads what
+the backup lacks. It runs once per restore, not on every run: a cache that is
+already filled and was not restored is left alone.
+
+- **Order.** The Tekton cache is restored and filled before the dependency
+  cache is prepared, so `ai_sdlc_dependency_cache_seed_from_tekton` seeds
+  (and then seals) the filled content.
+- **Preflight.** The catalog, the modules and the resolution are checked
+  before the restore, so a run that cannot fill fails without changing the
+  cache (and without leaving a pending fill behind).
+- **Repository manager.** With one installed, the `maven-dependencies` Task
+  resolves through it (the installer applies the Task in that mode); leave
+  `ai_sdlc_tekton_maven_mirror_url` empty, because that mode refuses a mirror
+  URL. When the URL is set, the preflight reads the Task's
+  `ai-sdlc.io/ci-egress` label and refuses `repository-manager` before the
+  restore. Without one, the fill goes through the dependency proxy or upstream as
+  the installed Task allows.
+- **Resolution.** `verify` (the default) runs the base head's tests in the
+  fill, failures ignored, so artifacts that a plugin resolves lazily at test
+  time are fetched too. `no-tests` is faster and runs no test, but its
+  explicit test-time resolution covers surefire and the Quarkus offline set
+  only (see [dependency refresh](delivery-controller.md#dependency-refresh));
+  use it when the fill time matters more than that coverage.
+- **Backup.** Once filled, the cache is more complete than its backup. A
+  later restore of the same backup is topped up again, so refreshing the copy
+  is optional. To refresh it, copy the claim directory's content (with
+  `repository/`) back to `ai_sdlc_tekton_cache_backup` only after the fill
+  completed (the directory holds no `.ai-sdlc-fill-pending` and no
+  `.ai-sdlc-restore-incomplete`) and while no CI run uses the cache.
+- **Opt-out.** `ai_sdlc_tekton_fill_after_restore: false` restores the backup
+  as is (no catalog needed). If an earlier run left a top-up pending, the
+  opt-out run removes the marker with a warning and seeds the dependency
+  cache from the restored backup as is; set `ai_sdlc_cache_restore_force=true`
+  to restore the backup again.
 
 ## Safety
 
@@ -177,6 +224,12 @@ All inputs share the `ai_sdlc_` prefix. Shared ones are in
     system);
   - `cp` replaces entries instead of opening them;
   - `chown` changes links themselves, never their targets.
+- **Tekton fill.** A restore writes `.ai-sdlc-fill-pending` into the cache
+  directory before copying, and the fill removes it only after every module
+  filled, so a run that stops in between fills again on the next run (the
+  restore itself is not repeated). A first fill without a backup uses the
+  same marker. The dependency cache is never seeded from a Tekton cache that
+  holds this marker or the restore marker.
 - **Sealing.** The dependency cache is sealed only when it is not empty. A
   sealed cache is never prepared or restored again, but `seal` still runs to
   finish an interrupted hand-over. A seal that stopped after the hand-over
@@ -275,7 +328,8 @@ and the flow console's factory and work documents on `repository#issue`; see
   while it runs. If the playbook is killed, the installer keeps running; its
   log is the path printed by the playbook, and the cluster lock keeps a rerun
   from starting a second installer until it ends.
-- The dependency work claim is filled from a backup or from the Tekton cache.
+- The dependency work claim is filled from a backup or from the Tekton cache
+  (after the Tekton fill).
   Filling it with a dedicated `maven-dependencies` run is the manual
   procedure in [dependency cache](dependency-cache.md#3-ai-sdlc-verification-with-a-sealed-cache).
 - Model upstream files, project manifests and cache backups are prepared by
@@ -306,6 +360,13 @@ It also runs the tests in `tests/`:
   - caches: shared storage required, a claim bound elsewhere, a directory
     symbolic link, restore once, forced restore over planted links, never
     sealing an empty cache, and leaving a sealed one alone;
+  - the Tekton fill: after a restore and before the dependency seed (the
+    seed holds what the fill added), per supported module of the catalog,
+    rerun after an interrupted fill without restoring again, the seed refused
+    while a fill is pending, the opt-out (also over a pending top-up), the
+    catalog checked before the restore and the opt-out rerun after it, a
+    mirror URL refused with a repository manager, and the first fill of an
+    empty cache without a backup;
   - the re-arm opt-in, the hidden `gh` session, the `site.yml` gates, and the
     allowlist left off by default;
   - the evaluation playbooks: one repository creation and an idempotent

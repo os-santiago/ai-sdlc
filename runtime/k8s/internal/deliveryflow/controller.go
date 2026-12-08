@@ -785,23 +785,149 @@ func podsRun(pods []Pod, container, digest string, replicas int32) bool {
 func (c *Controller) smoke(ctx context.Context, run *store.DeliveryRun, namespace string, module project.DeliveryModule, seconds int) (string, error) {
 	s := c.settings()
 	deadline := c.now().Add(time.Duration(seconds) * time.Second)
-	base := "http://" + module.Deployment + "." + namespace + ".svc.cluster.local:" + strconv.Itoa(module.Port)
 	for {
-		passed := true
-		for _, path := range module.Smoke {
-			request, cancel := context.WithTimeout(ctx, 5*time.Second)
-			status, err := c.Prober.Get(request, base+path)
-			cancel()
-			if err != nil || status != 200 {
-				passed = false
-				break
-			}
-		}
-		if passed {
+		if c.smokeRound(ctx, namespace, module) {
 			return "", nil
 		}
 		if !c.now().Before(deadline) {
 			return "smoke-failed", nil
+		}
+		if c.sleep(ctx, s.Poll) != nil || c.renew(ctx, run) != nil {
+			return "", errClaimLost
+		}
+	}
+}
+
+// smokeRound requests every smoke path once through the module's Service
+// DNS name and reports whether every request answered 200.
+func (c *Controller) smokeRound(ctx context.Context, namespace string, module project.DeliveryModule) bool {
+	base := "http://" + module.Deployment + "." + namespace + ".svc.cluster.local:" + strconv.Itoa(module.Port)
+	for _, path := range module.Smoke {
+		request, cancel := context.WithTimeout(ctx, 5*time.Second)
+		status, err := c.Prober.Get(request, base+path)
+		cancel()
+		if err != nil || status != 200 {
+			return false
+		}
+	}
+	return true
+}
+
+// Soak diagnostics: the failure a soak rollback answers.
+const (
+	SoakSmokeFailed = "soak-smoke-failed"
+	SoakRestart     = "soak-restart"
+	SoakUnready     = "soak-unready"
+)
+
+// soakObservationGrace is how many poll intervals past the soak window the
+// controller keeps trying to read the module's pods when the read at the
+// end of the window failed; without a pod observation at or after the end
+// the soak is not certified.
+const soakObservationGrace = 3
+
+// podWatch is what the soak remembers of one pod, by UID (or name when the
+// API server reported none): the container restart counts when it was first
+// seen, and whether it was ever seen ready.
+type podWatch struct {
+	restarts map[string]int32
+	ready    bool
+}
+
+// soakWatch follows the module's pods through the soak window.
+type soakWatch map[string]*podWatch
+
+// observe compares one pod list with what the soak saw before. A container
+// whose restart count grew since its pod was first seen is soak-restart; a
+// pod that was seen ready and is now not ready, terminating or gone is
+// soak-unready. A pod first seen not ready (one that is still starting) is
+// followed until it becomes ready; its restart counts are its baseline.
+func (w soakWatch) observe(pods []Pod) string {
+	present := map[string]bool{}
+	diagnostic := ""
+	for _, pod := range pods {
+		key := pod.UID
+		if key == "" {
+			key = "name/" + pod.Name
+		}
+		present[key] = true
+		seen := w[key]
+		if seen == nil {
+			seen = &podWatch{restarts: map[string]int32{}}
+			for _, status := range pod.Containers {
+				seen.restarts[status.Name] = status.RestartCount
+			}
+			w[key] = seen
+		}
+		for _, status := range pod.Containers {
+			baseline, ok := seen.restarts[status.Name]
+			if !ok {
+				seen.restarts[status.Name] = status.RestartCount
+				continue
+			}
+			if status.RestartCount > baseline {
+				return SoakRestart
+			}
+		}
+		switch {
+		case pod.Ready && !pod.Terminating:
+			seen.ready = true
+		case seen.ready:
+			diagnostic = SoakUnready
+		}
+	}
+	for key, seen := range w {
+		if seen.ready && !present[key] {
+			diagnostic = SoakUnready
+		}
+	}
+	return diagnostic
+}
+
+// soak keeps production under observation for seconds after the first
+// passing smoke round (delivery.soakSeconds): on every round the module's
+// pods must show no container restart and no ready pod that left readiness,
+// and every smoke path must answer 200. It returns "" once the window has
+// passed with a pod observation at or after its end, or soak-restart,
+// soak-unready or soak-smoke-failed at the first failing round (a pod read
+// that keeps failing past the window is soak-unready: readiness was not
+// confirmed); errClaimLost aborts.
+func (c *Controller) soak(ctx context.Context, run *store.DeliveryRun, namespace string, module project.DeliveryModule, seconds int) (string, error) {
+	s := c.settings()
+	deadline := c.now().Add(time.Duration(seconds) * time.Second)
+	grace := deadline.Add(soakObservationGrace * s.Poll)
+	watch := soakWatch{}
+	var selector map[string]string
+	for {
+		observed := false
+		if selector == nil {
+			call, cancel := bounded(ctx)
+			d, err := c.Cluster.GetDeployment(call, namespace, module.Deployment)
+			cancel()
+			if err == nil && len(d.Selector) > 0 {
+				selector = d.Selector
+			}
+		}
+		if selector != nil {
+			call, cancel := bounded(ctx)
+			pods, err := c.Cluster.ListPods(call, namespace, selector)
+			cancel()
+			if err == nil {
+				if diagnostic := watch.observe(pods); diagnostic != "" {
+					return diagnostic, nil
+				}
+				observed = true
+			}
+		}
+		if !c.smokeRound(ctx, namespace, module) {
+			return SoakSmokeFailed, nil
+		}
+		now := c.now()
+		if observed && !now.Before(deadline) {
+			return "", nil
+		}
+		if !now.Before(grace) {
+			return SoakUnready, nil
 		}
 		if c.sleep(ctx, s.Poll) != nil || c.renew(ctx, run) != nil {
 			return "", errClaimLost
@@ -902,6 +1028,26 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	}
 	if c.complete(ctx, run, store.EffectSmoke, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}) != nil {
 		return "claim-lost", ErrDeliveryFlow
+	}
+	if seconds := inst.Delivery.SoakSeconds; seconds > 0 {
+		// The soak window: its intent is the soak start, its outcome the
+		// soak end. Any failure takes the same bounded rollback.
+		if err := c.Journal.BeginDeliveryEffect(ctx, run, store.EffectSoak, store.DeliveryIntent{}); err != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		diagnostic, err = c.soak(ctx, run, namespace, module, seconds)
+		if err != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		if diagnostic != "" {
+			if c.complete(ctx, run, store.EffectSoak, failed(diagnostic)) != nil {
+				return "claim-lost", ErrDeliveryFlow
+			}
+			return c.rollback(ctx, inst, module, run, o, released, diagnostic)
+		}
+		if c.complete(ctx, run, store.EffectSoak, store.DeliveryOutcome{Outcome: store.OutcomeSucceeded}) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
 	}
 	return c.finish(ctx, run, store.DeliverySucceeded, "", "")
 }
