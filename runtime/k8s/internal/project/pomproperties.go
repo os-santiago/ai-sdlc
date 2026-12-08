@@ -1,7 +1,6 @@
 package project
 
 import (
-	"bytes"
 	"path"
 	"regexp"
 	"strings"
@@ -55,7 +54,7 @@ var (
 	// plugins read as parameters (maven.compiler.release, for example), so
 	// changing one could change the build rather than a dependency.
 	reservedPropertyPrefixes = []string{"project.", "pom.", "parent.", "env.", "settings.", "maven.", "java.", "user.", "os.", "line.", "file.", "path.",
-		"surefire.", "failsafe.", "jacoco.", "sonar."}
+		"surefire.", "failsafe.", "jacoco.", "sonar.", "quarkus.", "kotlin."}
 	reservedPropertyNames = map[string]bool{"basedir": true, "project": true, "pom": true, "settings": true, "env": true, "version": true, "groupId": true, "artifactId": true}
 )
 
@@ -121,9 +120,11 @@ func propertyVersionChanges(file string, a, b *pomNode, properties []propertyCha
 			return false
 		}
 		for _, u := range users {
-			rest, _ := splitVersion("", u.dependency)
+			// As in the literal grammar: exactly one version child, and
+			// exactly one groupId and artifactId (coordinates).
+			rest, versions := splitVersion("", u.dependency)
 			group, artifact, ok := coordinates("", rest)
-			if !ok {
+			if !ok || len(versions) != 1 {
 				return false
 			}
 			bom, ok := importScope("", u.managed, rest)
@@ -230,18 +231,34 @@ func walkPOM(n *pomNode, chain []*pomNode, visit func(n *pomNode, chain []*pomNo
 
 // PropertyReferencesIsolated reports whether the properties that the
 // recorded changes of the pom.xml at file move are read by no other file of
-// tree (the candidate tree): a module POM could inherit them and a filtered
-// resource could read them. Changes without a property need nothing.
+// tree (the candidate tree): a module POM could inherit them, a parent POM's
+// inherited build, pluginManagement or profiles are interpolated with the
+// child's properties in Maven's effective model, and a filtered resource
+// could read them. Changes without a property need nothing (true, without
+// reading any file).
 //
-//   - Another pom.xml is read as XML, as Maven reads it (so a character
-//     reference such as "${a&#46;version}" is seen decoded), whenever its
-//     bytes mention the name or hold a character reference. When any text,
-//     attribute or element name other than its own definition mentions the
-//     name, it must define the property itself in its own
-//     project/properties, which overrides an inherited value. A POM that
-//     cannot be read this way refuses the update.
+//   - Every pom.xml of the tree must be readable as XML the way the literal
+//     grammar reads it (UTF-8 only); otherwise the update is refused. Text,
+//     attributes and element names are read decoded (so a character
+//     reference such as "${a&#46;version}" is seen as Maven sees it).
+//   - The POM's parent chain must resolve inside the tree (pomAncestors);
+//     a parent outside the tree, such as spring-boot-starter-parent, could
+//     read the property in its pluginManagement and cannot be checked.
+//     An in-tree ancestor must not mention the name at all, even when it
+//     defines the property itself, because the child's value overrides it
+//     in what the ancestor's inherited build reads.
+//   - Any other POM that mentions the name (in any text, attribute or
+//     element name other than its own definition) must define the property
+//     in its own project/properties, which overrides an inherited value
+//     (a sibling module with its own value).
 //   - Any other file must not mention the name inside a "${...}" expression
-//     or as "@name@" (resource filtering reads the bytes as they are).
+//     or as "@name@". This is a byte search, as resource filtering with the
+//     default delimiters reads the file; it does not see custom filter
+//     delimiters, a name split across lines or escapes, or character
+//     references in a filtered XML resource. Resource directories are
+//     normally harness globs (src/main/resources/application*, test
+//     resources) in the manifest, so a candidate change there is refused
+//     anyway.
 func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, tree []DependencyFile) bool {
 	names := map[string]bool{}
 	for _, c := range changes {
@@ -249,14 +266,36 @@ func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, 
 			names[c.Property] = true
 		}
 	}
+	if len(names) == 0 {
+		return true
+	}
+	poms := map[string]*pomNode{}
+	for _, f := range tree {
+		if path.Base(f.Path) != "pom.xml" {
+			continue
+		}
+		root, err := parsePOM(f.Data)
+		if err != nil || !root.isProject() {
+			return false
+		}
+		poms[f.Path] = root
+	}
+	ancestors, ok := pomAncestors(file, poms)
+	if !ok {
+		return false
+	}
 	for name := range names {
 		filtered := regexp.MustCompile(`\$\{[^}]*` + regexp.QuoteMeta(name) + `|@` + regexp.QuoteMeta(name) + `@`)
 		for _, f := range tree {
 			if f.Path == file {
 				continue
 			}
-			if path.Base(f.Path) == "pom.xml" {
-				if (bytes.Contains(f.Data, []byte(name)) || bytes.Contains(f.Data, []byte("&#"))) && !pomIsolated(f.Data, name) {
+			if root, ok := poms[f.Path]; ok {
+				mentioned, defined := pomMentions(root, name)
+				if ancestors[f.Path] && (mentioned || defined) {
+					return false
+				}
+				if mentioned && !defined {
 					return false
 				}
 				continue
@@ -269,14 +308,147 @@ func PropertyReferencesIsolated(file string, changes []DependencyVersionChange, 
 	return true
 }
 
-// pomIsolated reports whether another POM does not read name from an
-// inherited value: it does not mention it, or defines it itself.
-func pomIsolated(raw []byte, name string) bool {
-	root, err := parsePOM(raw)
-	if err != nil || !root.isProject() {
-		return false
+// maxPOMAncestors bounds a parent chain.
+const maxPOMAncestors = 32
+
+// pomAncestors returns the in-tree ancestors of the POM at file (its parent,
+// the parent's parent, and so on), ok false when one cannot be resolved
+// inside the tree the way Maven resolves it locally: a parent element
+// without relativePath means "../pom.xml"; an empty relativePath means the
+// repository; a relativePath naming a directory means its pom.xml. The POM
+// found must carry the parent's groupId, artifactId and version (its own or
+// inherited from its parent), otherwise Maven takes the parent from the
+// repository. A chain that loops or is longer than maxPOMAncestors is
+// refused too.
+func pomAncestors(file string, poms map[string]*pomNode) (map[string]bool, bool) {
+	ancestors := map[string]bool{}
+	current := file
+	for depth := 0; ; depth++ {
+		root, ok := poms[current]
+		if !ok || depth > maxPOMAncestors {
+			return nil, false
+		}
+		ref, has, ok := pomParent(root)
+		if !ok {
+			return nil, false
+		}
+		if !has {
+			return ancestors, true
+		}
+		if ref.relativePath == "" {
+			return nil, false
+		}
+		next := path.Join(path.Dir(current), ref.relativePath)
+		if path.Base(next) != "pom.xml" {
+			next = path.Join(next, "pom.xml")
+		}
+		parent, ok := poms[next]
+		if cleanPath(next) != nil || !ok || next == file || ancestors[next] {
+			return nil, false
+		}
+		group, artifact, version, ok := pomCoordinates(parent)
+		if !ok || group != ref.groupID || artifact != ref.artifactID || version != ref.version {
+			return nil, false
+		}
+		ancestors[next] = true
+		current = next
 	}
-	mentioned, defined := false, false
+}
+
+// parentRef is a project's parent element.
+type parentRef struct{ groupID, artifactID, version, relativePath string }
+
+// pomParent reads a project's parent element: has false without one, ok
+// false when it is not one parent of leaves with exactly one groupId,
+// artifactId and version and at most one relativePath.
+func pomParent(root *pomNode) (parentRef, bool, bool) {
+	var parent *pomNode
+	for _, c := range root.children {
+		if c.element("", "parent") {
+			if parent != nil {
+				return parentRef{}, false, false
+			}
+			parent = c
+		}
+	}
+	if parent == nil {
+		return parentRef{}, false, true
+	}
+	ref := parentRef{relativePath: "../pom.xml"}
+	counts := map[string]int{}
+	for _, c := range parent.children {
+		if c.isText() {
+			return parentRef{}, true, false
+		}
+		value, ok := leafText(c)
+		if !ok || c.name.Space != "" {
+			return parentRef{}, true, false
+		}
+		counts[c.name.Local]++
+		switch c.name.Local {
+		case "groupId":
+			ref.groupID = value
+		case "artifactId":
+			ref.artifactID = value
+		case "version":
+			ref.version = value
+		case "relativePath":
+			ref.relativePath = value
+		}
+	}
+	if counts["groupId"] != 1 || counts["artifactId"] != 1 || counts["version"] != 1 || counts["relativePath"] > 1 {
+		return parentRef{}, true, false
+	}
+	return ref, true, true
+}
+
+// pomCoordinates returns a project's groupId, artifactId and version, the
+// groupId and version inherited from its parent element when absent.
+func pomCoordinates(root *pomNode) (group, artifact, version string, ok bool) {
+	counts := map[string]int{}
+	for _, c := range root.children {
+		if c.isText() || c.name.Space != "" {
+			continue
+		}
+		switch c.name.Local {
+		case "groupId", "artifactId", "version":
+			value, ok := leafText(c)
+			if !ok {
+				return "", "", "", false
+			}
+			counts[c.name.Local]++
+			switch c.name.Local {
+			case "groupId":
+				group = value
+			case "artifactId":
+				artifact = value
+			case "version":
+				version = value
+			}
+		}
+	}
+	if counts["groupId"] > 1 || counts["artifactId"] != 1 || counts["version"] > 1 {
+		return "", "", "", false
+	}
+	if group == "" || version == "" {
+		ref, has, ok := pomParent(root)
+		if !ok || !has {
+			return "", "", "", false
+		}
+		if group == "" {
+			group = ref.groupID
+		}
+		if version == "" {
+			version = ref.version
+		}
+	}
+	return group, artifact, version, group != "" && version != ""
+}
+
+// pomMentions reports whether a POM mentions name in any text, attribute or
+// element name other than a definition in its own project/properties
+// (mentioned), and whether it has that definition (defined).
+func pomMentions(root *pomNode, name string) (mentioned, defined bool) {
 	walkPOM(root, nil, func(n *pomNode, chain []*pomNode) bool {
 		if n.isText() {
 			mentioned = mentioned || strings.Contains(n.text, name)
@@ -294,5 +466,5 @@ func pomIsolated(raw []byte, name string) bool {
 		}
 		return true
 	})
-	return !mentioned || defined
+	return mentioned, defined
 }

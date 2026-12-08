@@ -245,7 +245,8 @@ of these hold:
   `_version` or `Version` (`fooVersion`). It must also be outside Maven's and
   common plugins' reserved namespaces: `project.`, `pom.`, `parent.`, `env.`,
   `settings.`, `maven.`, `java.`, `user.`, `os.`, `line.`, `file.`, `path.`,
-  `surefire.`, `failsafe.`, `jacoco.`, `sonar.`, and `basedir`, `version`,
+  `surefire.`, `failsafe.`, `jacoco.`, `sonar.`, `quarkus.`, `kotlin.`, and
+  `basedir`, `version`,
   `groupId`, `artifactId`. Plugins read some project properties by name, with
   no `${...}` in the POM (Surefire reads `surefire.rerunFailingTestsCount`,
   for example). No list can enumerate those names, but a property that is
@@ -259,15 +260,38 @@ of these hold:
   So another expression such as `${project.properties(name)}` is refused,
   and no plugin, parent, profile, repository, other property or build setting
   reads it. The candidate reads it from at least one such dependency;
+- the referencing dependency has exactly one `version` child and exactly one
+  `groupId` and `artifactId`, as in the literal grammar;
 - no other file of the candidate tree reads it
-  (`project.PropertyReferencesIsolated`), because a child module inherits
-  the property and a filtered resource can read it. Every other `pom.xml`
-  whose bytes mention the name or hold a character reference is read as XML.
-  If any text, attribute or element name in it mentions the name, it must
-  define the property in its own `project/properties`: a sibling module with
-  its own value is allowed, because its own value overrides an inherited
-  one. A POM that cannot be read this way refuses the update. Any other file
-  must not mention the name inside a `${...}` expression or as `@name@`.
+  (`project.PropertyReferencesIsolated`):
+  - every `pom.xml` of the tree is read as XML, UTF-8 only, with the same
+    strict reader; one that cannot be read refuses the update;
+  - **the parent chain must resolve inside the tree.** In Maven's effective
+    model, a parent's inherited `build`, `pluginManagement` and profiles are
+    interpolated with the child's properties, so the child's value reaches
+    them. The POM's `parent` is followed the way Maven resolves it locally:
+    no `relativePath` means `../pom.xml`, and a directory means its
+    `pom.xml`. The POM found must carry the parent's `groupId`,
+    `artifactId` and `version`. An empty `relativePath`, a path outside the
+    tree, a missing POM or different coordinates mean a parent from the
+    repository (for example `spring-boot-starter-parent`, whose
+    `pluginManagement` reads `${flyway.version}` and similar properties).
+    That parent cannot be checked, so the update is refused. Every in-tree
+    ancestor must not mention the name at all, not even to define it;
+  - any other `pom.xml` that mentions the name (in any text, attribute or
+    element name, decoded) must define the property in its own
+    `project/properties`. A sibling module with its own value is allowed,
+    because its own value overrides an inherited one. A child module that
+    reads the inherited value is refused;
+  - any other file must not mention the name inside a `${...}` expression
+    or as `@name@`. This is a byte search, as resource filtering with the
+    default delimiters reads the file. It does not see custom filter
+    delimiters, a name split across lines or escapes, or character
+    references in a filtered XML resource. Resource directories are usually
+    `harnessGlobs` (`**/src/main/resources/application*`,
+    `**/src/test/resources/**`), so a candidate change there is refused
+    anyway, but an existing file with such a reference in a non-harness path
+    is not detected.
 
 Each dependency that reads the property is recorded as a version change from
 the property's base value to its new value, with `property` set to its name.
@@ -299,8 +323,15 @@ Candidate code never resolves anything with network access. A plugin or
 parent version, a property that anything but a dependency version reads, a
 repository, a new dependency or a scope change could change what the build
 runs or reaches, so each one stays harness. A property version update grants
-nothing a literal update of the same dependencies would not: the property
-reaches only those `version` leaves, in this POM and in no other file.
+nothing a literal update of the same dependencies would not, within what
+can be checked. In this POM, the property reaches only those `version`
+leaves. No in-tree ancestor's inherited build mentions it, and the update is
+refused when an ancestor lies outside the tree. No other POM reads the
+inherited value. The residual risks are a plugin that reads a
+version-named, non-reserved property by name without any `${...}`, and a
+filtered resource that the byte search above cannot see; the
+rules in the list above narrow both, but no POM-level check can enumerate
+every plugin parameter.
 Reading both sides strictly guards against a parser differential: a file that
 is valid for Maven but that `encoding/xml` reads otherwise is refused, never
 reinterpreted.

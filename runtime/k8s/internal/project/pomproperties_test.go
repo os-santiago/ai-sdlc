@@ -1,6 +1,7 @@
 package project
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -118,6 +119,9 @@ func TestOtherPropertyChangesAreNotVersionUpdates(t *testing.T) {
 		"read through project.properties": replaceOnce(t, bumped, "<version>${surefire-plugin.version}</version>", "<version>${project.properties(openapi-generator-server.version)}</version>"),
 		"read through a char reference":   replaceOnce(t, bumped, "<version>${surefire-plugin.version}</version>", "<version>${openapi-generator-server&#46;version}</version>"),
 		"mentioned in a plugin setting":   replaceOnce(t, bumped, "<artifactId>maven-surefire-plugin</artifactId>", "<artifactId>maven-surefire-plugin</artifactId><configuration><argLine>-Dv=openapi-generator-server.version</argLine></configuration>"),
+		"two version children":            replaceOnce(t, bumped, "<version>${openapi-generator-server.version}</version>\n    </dependency>\n    <dependency>\n      <groupId>org.apache.commons", "<version>${openapi-generator-server.version}</version><version>${openapi-generator-server.version}</version>\n    </dependency>\n    <dependency>\n      <groupId>org.apache.commons"),
+		"duplicate artifactId":            replaceOnce(t, bumped, "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <version>", "<artifactId>quarkus-openapi-generator-server</artifactId><artifactId>x</artifactId>\n      <version>"),
+		"not utf-8":                       replaceOnce(t, bumped, "<artifactId>rest-villains</artifactId>", "<artifactId>rest-villains\xff</artifactId>"),
 		"dependency changed too":          replaceOnce(t, bumped, "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <version>", "<artifactId>quarkus-openapi-generator-server</artifactId>\n      <scope>test</scope>\n      <version>"),
 	} {
 		if got, ok := propertyChanges(t, candidate); ok {
@@ -128,8 +132,8 @@ func TestOtherPropertyChangesAreNotVersionUpdates(t *testing.T) {
 
 func TestVersionProperty(t *testing.T) {
 	for name, want := range map[string]bool{
-		"openapi-generator-server.version": true, "quarkus.platform.version": true, "commons_text_version": true, "commonsTextVersion": true,
-		"commons_text": false, "surefire.rerunFailingTestsCount": false, "surefire.version": false, "jacoco.version": false, "skipTests": false, "versions": false,
+		"openapi-generator-server.version": true, "commons_text_version": true, "commonsTextVersion": true,
+		"commons_text": false, "quarkus.platform.version": false, "kotlin.version": false, "surefire.rerunFailingTestsCount": false, "surefire.version": false, "jacoco.version": false, "skipTests": false, "versions": false,
 		"project.version": false, "maven.compiler.release": false, "env.HOME": false, "settings.localRepository": false,
 		"basedir": false, "version": false, "": false, ".x": false, "a b": false, "a${b}": false,
 	} {
@@ -175,6 +179,80 @@ func TestPropertyReferencesIsolated(t *testing.T) {
 	// Literal changes need nothing.
 	literal := []DependencyVersionChange{{Path: own.Path, GroupID: "g", ArtifactID: "a", From: "1", To: "2"}}
 	if !PropertyReferencesIsolated(own.Path, literal, []DependencyFile{own, {Path: "x.txt", Data: []byte("${a}")}}) {
+		t.Fatal("literal change refused")
+	}
+}
+
+// The audit probes of #1074: a parent's inherited build reads the child's
+// property in Maven's effective model, and a parent outside the tree cannot
+// be checked at all.
+func TestPropertyUpdatesRespectTheParentChain(t *testing.T) {
+	const parentPOM = `<project><groupId>io.example</groupId><artifactId>root</artifactId><version>1.0</version>
+  <properties><lombok.version>1.18.30</lombok.version></properties>
+  <build><pluginManagement><plugins><plugin><artifactId>maven-surefire-plugin</artifactId><version>${lombok.version}</version>
+    <configuration><argLine>-javaagent:lombok-${lombok.version}.jar</argLine></configuration></plugin></plugins></pluginManagement></build>
+</project>`
+	const childPOM = `<project>%s<artifactId>m</artifactId>
+  <properties><lombok.version>%s</lombok.version></properties>
+  <dependencies><dependency><groupId>org.projectlombok</groupId><artifactId>lombok</artifactId><version>${lombok.version}</version></dependency></dependencies>
+</project>`
+	inTree := "<parent><groupId>io.example</groupId><artifactId>root</artifactId><version>1.0</version><relativePath>../pom.xml</relativePath></parent>"
+	child := func(parent string) (string, string) {
+		return fmt.Sprintf(childPOM, parent, "1.18.30"), fmt.Sprintf(childPOM, parent, "1.18.34")
+	}
+	cleanParent := "<project><groupId>io.example</groupId><artifactId>root</artifactId><version>1.0</version><modules><module>m</module></modules></project>"
+	for label, tc := range map[string]struct {
+		parent string // the m/pom.xml parent element
+		root   string // pom.xml, or "" for none
+		want   bool
+	}{
+		"no parent":                       {"", parentPOM, true},
+		"in-tree parent reads it":         {inTree, parentPOM, false},
+		"in-tree parent, default path":    {strings.Replace(inTree, "<relativePath>../pom.xml</relativePath>", "", 1), parentPOM, false},
+		"in-tree parent, directory path":  {strings.Replace(inTree, "../pom.xml", "..", 1), parentPOM, false},
+		"in-tree parent only defines it":  {inTree, strings.Replace(cleanParent, "<modules>", "<properties><lombok.version>1</lombok.version></properties><modules>", 1), false},
+		"in-tree parent never mentions":   {inTree, cleanParent, true},
+		"external parent":                 {"<parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.3.0</version><relativePath/></parent>", cleanParent, false},
+		"external parent, default path":   {"<parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.3.0</version></parent>", cleanParent, false},
+		"parent path outside the tree":    {strings.Replace(inTree, "../pom.xml", "../../pom.xml", 1), cleanParent, false},
+		"parent coordinates do not match": {strings.Replace(inTree, "<version>1.0</version>", "<version>2.0</version>", 1), cleanParent, false},
+		"parent missing":                  {inTree, "", false},
+	} {
+		base, candidate := child(tc.parent)
+		changes, ok := DependencyVersionChanges("m/pom.xml", []byte(base), []byte(candidate))
+		if !ok || len(changes) != 1 || changes[0].Property != "lombok.version" {
+			t.Fatal(label, changes, ok)
+		}
+		tree := []DependencyFile{{Path: "m/pom.xml", Data: []byte(candidate)}}
+		if tc.root != "" {
+			tree = append(tree, DependencyFile{Path: "pom.xml", Data: []byte(tc.root)})
+		}
+		if got := PropertyReferencesIsolated("m/pom.xml", changes, tree); got != tc.want {
+			t.Error(label, got)
+		}
+	}
+	// Two levels: the grandparent reads it.
+	base, candidate := child(inTree)
+	changes, _ := DependencyVersionChanges("m/pom.xml", []byte(base), []byte(candidate))
+	_ = base
+	mid := "<project><parent><groupId>io.example</groupId><artifactId>top</artifactId><version>1.0</version><relativePath>top</relativePath></parent><artifactId>root</artifactId></project>"
+	top := strings.Replace(parentPOM, "<artifactId>root</artifactId>", "<artifactId>top</artifactId>", 1)
+	tree := []DependencyFile{{Path: "m/pom.xml", Data: []byte(candidate)}, {Path: "pom.xml", Data: []byte(mid)}, {Path: "top/pom.xml", Data: []byte(top)}}
+	if PropertyReferencesIsolated("m/pom.xml", changes, tree) {
+		t.Fatal("grandparent read accepted")
+	}
+	tree[2].Data = []byte(strings.Replace(cleanParent, "<artifactId>root</artifactId>", "<artifactId>top</artifactId>", 1))
+	if !PropertyReferencesIsolated("m/pom.xml", changes, tree) {
+		t.Fatal("clean chain refused")
+	}
+	// Every POM of the tree must be readable (UTF-8 only), even one that
+	// does not mention the name in its bytes.
+	tree = append(tree, DependencyFile{Path: "other/pom.xml", Data: []byte("<?xml version=\"1.0\" encoding=\"UTF-16\"?><project/>")})
+	if PropertyReferencesIsolated("m/pom.xml", changes, tree) {
+		t.Fatal("unreadable pom accepted")
+	}
+	// Literal changes read no file.
+	if !PropertyReferencesIsolated("m/pom.xml", []DependencyVersionChange{{Path: "m/pom.xml", GroupID: "g", ArtifactID: "a", From: "1", To: "2"}}, tree) {
 		t.Fatal("literal change refused")
 	}
 }

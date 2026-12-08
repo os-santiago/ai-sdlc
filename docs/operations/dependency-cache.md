@@ -722,7 +722,10 @@ when the dependency reads its version from a property
 changes only that property's value in `<properties>`. The property must be
 named as a version (`foo.version`, `fooVersion`) and read only by dependency
 versions of that POM. No other file of the tree may read it, except a
-sibling POM that defines its own value. The exact grammar is
+sibling POM that defines its own value. The POM's parent chain must resolve
+inside the tree, and no ancestor may mention the property: a parent from the
+repository (such as `spring-boot-starter-parent`) refuses property updates,
+so bump a literal `<version>` there instead. The exact grammar is
 in
 [dependency version updates](../architecture/generic-inner-loop.md#dependency-version-updates)
 and [property version updates](../architecture/generic-inner-loop.md#property-version-updates).

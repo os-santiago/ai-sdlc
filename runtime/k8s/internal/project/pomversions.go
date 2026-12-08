@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // A dependency version update is the one change to a dependency key file the
@@ -404,7 +405,7 @@ func sameAttrs(a, b []xml.Attr) bool {
 // bound to, so it is not to the comparison either. The project and its
 // sections must be unprefixed.
 func parsePOM(raw []byte) (*pomNode, error) {
-	if len(raw) == 0 || len(raw) > maxPOMBytes || bytes.IndexByte(raw, 0) >= 0 {
+	if len(raw) == 0 || len(raw) > maxPOMBytes || bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
 		return nil, errNotVersionUpdate
 	}
 	d := xml.NewDecoder(bytes.NewReader(raw))
