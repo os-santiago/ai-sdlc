@@ -785,6 +785,10 @@ func (v Verification) MatchesHarness(file string) bool {
 	return v.matchesHarnessGlobs(file) || v.MatchesDependencies(file)
 }
 
+// MatchesHarnessGlobs reports whether one of the manifest's own harness
+// globs (not only the dependency key globs) matches a path.
+func (v Verification) MatchesHarnessGlobs(file string) bool { return v.matchesHarnessGlobs(file) }
+
 // matchesHarnessGlobs reports whether one of the manifest's own harness globs
 // matches a path.
 func (v Verification) matchesHarnessGlobs(file string) bool {

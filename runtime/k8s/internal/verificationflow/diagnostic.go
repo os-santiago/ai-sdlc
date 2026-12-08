@@ -124,6 +124,20 @@ func RefusalDetail(err error) string {
 	return "rule=" + refused.Secret.Rule + " class=" + refused.Secret.PathClass
 }
 
+// harnessDetail is the bounded detail of a harness-changed refusal, for
+// example "harness=dependency-key-file", or "" for any other error.
+func harnessDetail(err error) string {
+	var refused DecisionError
+	if !errors.As(err, &refused) || refused.Reason != "harness-changed" {
+		return ""
+	}
+	switch refused.Harness {
+	case repositorytests.HarnessGlob, repositorytests.HarnessDependencyKeyFile:
+		return "harness=" + refused.Harness
+	}
+	return ""
+}
+
 // testsStop is a repository-tests run stop (a ControllerError) with the
 // container role and condition of the observation that failed (see
 // podtransport.TestsDetail). It unwraps to the ControllerError, so the stop,
@@ -162,7 +176,8 @@ func testsDetailOf(err error) string {
 }
 
 // StopDetail is the bounded detail the stop log appends to the stage: a
-// secret refusal's rule and path class (RefusalDetail), or, for a stage
+// secret refusal's rule and path class (RefusalDetail), a harness-changed
+// refusal's kind (harnessDetail), or, for a stage
 // ending in observe-container, observe-service or observe-phase (also after a failed
 // cleanup), the container role and condition, for example "tests:oom-killed"
 // in "tests-observe-container tests:oom-killed", or with the runner's own
@@ -171,6 +186,9 @@ func testsDetailOf(err error) string {
 // code is accepted only when it exactly matches the enumeration).
 func StopDetail(err error) string {
 	if detail := RefusalDetail(err); detail != "" {
+		return detail
+	}
+	if detail := harnessDetail(err); detail != "" {
 		return detail
 	}
 	stage := DiagnosticStage(err)
@@ -232,6 +250,12 @@ func compareRuns(v project.Verification, changes []repositorytests.Change, colle
 			return decision, nil, ControllerError{"authority"}
 		}
 		refused := decisionRefusal(decision.Reason, v, results)
+		if decision.Reason == "harness-changed" {
+			// The log names which kind of harness change it was: a
+			// dependency key file whose change is not an accepted version
+			// update reads very differently from a changed harness glob.
+			refused.Harness = repositorytests.HarnessKind(v, changes)
+		}
 		// Only a candidate failure (every repetition agreed on the exit code
 		// and test statuses, or Decide would have said uncertain) carries a
 		// failure summary, and only one its runner was asked for and that is

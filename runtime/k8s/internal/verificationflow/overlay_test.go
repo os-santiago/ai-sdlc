@@ -252,3 +252,27 @@ func TestParseOverlayResolution(t *testing.T) {
 		}
 	}
 }
+
+// A property version update (issue #1073) requests the overlay of every
+// dependency that reads the property, like a literal one.
+func TestOverlayRequestCoversPropertyVersionUpdates(t *testing.T) {
+	v := overlayVerification()
+	base := strings.Replace(overlayBasePOM, "<version>1.9</version>", "<version>${commons-text.version}</version>", 1)
+	base = strings.Replace(base, "<dependencies>", "<properties>\n    <commons-text.version>1.9</commons-text.version>\n  </properties>\n  <dependencies>", 1)
+	source := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("c", 40),
+		Files: []workspacebundle.File{{Path: "pom.xml", Mode: 0o644, Data: []byte(base)}}}
+	candidate := source
+	candidate.Files = []workspacebundle.File{{Path: "pom.xml", Mode: 0o644, Data: []byte(strings.Replace(base, ">1.9<", ">1.10.0<", 1))}}
+	d, err := delta.Build(source, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := repositorytests.BuildTrees(source, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, ok := overlayRequest(overlayResolution(), v, trees)
+	if !ok || request.Artifacts != "org.apache.commons:commons-text:1.10.0:jar" {
+		t.Fatal(request, ok)
+	}
+}

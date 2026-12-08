@@ -64,6 +64,10 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 	if bom != "pom.xml io.quarkus.platform:quarkus-bom (BOM import in dependencyManagement: moves all versions it manages) 3.15.1 -> 3.15.2" {
 		t.Fatal(bom)
 	}
+	property := dependencyVersionList([]project.DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "io.quarkiverse.openapi.generator", ArtifactID: "quarkus-openapi-generator-server", From: "2.24.0", To: "2.25.0", Property: "openapi-generator-server.version"}})
+	if property != "rest-villains/pom.xml io.quarkiverse.openapi.generator:quarkus-openapi-generator-server via property openapi-generator-server.version 2.24.0 -> 2.25.0" {
+		t.Fatal(property)
+	}
 	many := make([]project.DependencyVersionChange, project.MaxDependencyVersionChanges)
 	for i := range many {
 		many[i] = changes[0]
