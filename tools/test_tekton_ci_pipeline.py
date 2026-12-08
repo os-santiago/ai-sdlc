@@ -1239,9 +1239,10 @@ class OverlayTaskTests(unittest.TestCase):
 
         The stub writes each resolved artifact at its Maven layout path; a
         jar is a real zip, with META-INF/quarkus-extension.properties when
-        extensions maps its coordinate to the file's text, and not a zip at
-        all when its coordinate is in corrupt. jar is a stub that extracts
-        the named entries the way jar xf does."""
+        extensions maps its coordinate to the file's text (or with the
+        entries of a name-to-text mapping), and not a zip at all when its
+        coordinate is in corrupt. The task's metadata reader runs on the
+        real JDK."""
         text = step('maven-dependency-overlay', 'resolve')['script']
         with tempfile.TemporaryDirectory() as directory:
             bin_dir, overlay, home, tmp = (Path(directory, n) for n in ('bin', 'overlay', 'home', 'tmp'))
@@ -1269,19 +1270,13 @@ class OverlayTaskTests(unittest.TestCase):
                 'else:\n'
                 '    with zipfile.ZipFile(path, "w") as z:\n'
                 '        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\\n")\n'
-                '        if art in stub["extensions"]:\n'
-                '            z.writestr("META-INF/quarkus-extension.properties", stub["extensions"][art])\n'
+                '        entries = stub["extensions"].get(art, {})\n'
+                '        if isinstance(entries, str):\n'
+                '            entries = {"META-INF/quarkus-extension.properties": entries}\n'
+                '        for name, data in entries.items():\n'
+                '            z.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)\n'
                 'sys.exit(1 if art == stub["fail_on"] else 0)\n' % str(Path(directory, 'stub.json')))
-            Path(bin_dir, 'jar').write_text(
-                '#!/usr/bin/python3 -I\n'
-                'import sys, zipfile\n'
-                'assert sys.argv[1] == "xf", sys.argv\n'
-                'with zipfile.ZipFile(sys.argv[2]) as z:\n'
-                '    for name in sys.argv[3:]:\n'
-                '        if name in z.namelist():\n'
-                '            z.extract(name)\n')
-            for name in ('mvn', 'jar'):
-                Path(bin_dir, name).chmod(0o755)
+            Path(bin_dir, 'mvn').chmod(0o755)
             result_path = Path(directory, 'result')
             env = {'OVERLAY_KEY': self.KEY if key is None else key, 'ARTIFACTS': artifacts, 'OVERLAY': str(overlay),
                    'SETTINGS': directory + '/settings.xml', 'RESULT': str(result_path), 'HOME': str(home), 'TMPDIR': str(tmp)}
@@ -1345,6 +1340,7 @@ class OverlayTaskTests(unittest.TestCase):
     SERVER_PROPERTIES = ('#Generated\ndeployment-artifact=io.quarkiverse.openapi.generator\\:'
                          'quarkus-openapi-generator-server-deployment\\:2.25.0\nrequires-quarkus-version=[3.33,)\n')
 
+    @unittest.skipUnless(shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'), 'the metadata reader needs a JDK')
     def test_resolve_adds_the_deployment_artifact_of_a_quarkus_extension(self):
         # #1080: quarkus-super-heroes #35 sealed an overlay with the runtime
         # jar only, and code generation failed offline on its deployment
@@ -1367,6 +1363,7 @@ class OverlayTaskTests(unittest.TestCase):
         self.assertEqual((summary['artifacts'], summary['deploymentArtifacts'], summary['files']), (3, 1, 5))
         self.assertIn('deployment artifact ' + self.SERVER_DEPLOYMENT, result.stdout)
 
+    @unittest.skipUnless(shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'), 'the metadata reader needs a JDK')
     def test_resolve_adds_no_deployment_artifact_twice_or_for_other_artifacts(self):
         # Requested already: resolved once. A jar without the metadata, or
         # with an empty value, and a BOM add nothing.
@@ -1382,24 +1379,40 @@ class OverlayTaskTests(unittest.TestCase):
         result, calls, summary, marker, _, _ = self.resolve(
             self.SERVER + '\n' + other, extensions={self.SERVER: self.SERVER_PROPERTIES, other: self.SERVER_PROPERTIES})
         self.assertEqual((result.returncode, len(calls), summary['deploymentArtifacts']), (0, 6, 1), result.stderr)
-        # The " = " and ":" separators of java.util.Properties.
-        for text in ('deployment-artifact = g\\:a-deployment\\:1.0\n', '  deployment-artifact:g:a-deployment:1.0\r\n'):
+        # Every separator and escape of java.util.Properties, as the Quarkus
+        # bootstrap reads the file; a repeated key keeps the last value.
+        for text in ('deployment-artifact = g\\:a-deployment\\:1.0\n', '  deployment-artifact:g:a-deployment:1.0\r\n',
+                     'deployment-artifact g:a-deployment:1.0\n', 'deployment-artifact=g:a-deploy\\\n    ment:1.0\n',
+                     'deployment-artifact=g:x:1.0\ndeployment-artifact=g:a-deployment:1.0\n'):
             result, calls, summary, _, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': text})
             self.assertEqual(result.returncode, 0, (text, result.stderr))
             self.assertIn('-Dartifact=g:a-deployment:1.0:jar', calls[2], text)
 
+    @unittest.skipUnless(shutil.which('java', path='/usr/local/bin:/usr/bin:/bin'), 'the metadata reader needs a JDK')
     def test_resolve_refuses_a_deployment_artifact_outside_the_release_grammar(self):
         # The value comes from a downloaded jar: anything a requested
         # coordinate could not be fails the task before Maven sees it, so
         # seal never runs.
         for value in ('g\\:a-deployment\\:1.0-SNAPSHOT', 'g:a-deployment:1.0-20260101.101010-1', 'g:a-deployment:[1.0,)',
                       'g:a-deployment:${quarkus.version}', 'g:a-deployment', 'g:a-deployment:1.0:pom', '../x:a:1.0',
-                      'g:a-deployment:1.0 -Dx=y', 'g:a-deployment:1.0\ndeployment-artifact=g:b-deployment:1.0',
+                      'g:a-deployment:1.0 -Dx=y', 'g:a-deployment:1.0\\u000ag:b-deployment:1.0',
                       'g:a-deployment:1.0\\\n  :x', 'g:a-deployment:$(id)'):
             text = 'deployment-artifact=%s\n' % value
             result, calls, summary, marker, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': text})
             self.assertNotEqual(result.returncode, 0, value)
             self.assertEqual((len(calls), summary, marker), (2, None, None), value)
+        # Only the exact entry is read: jar xf would also extract an entry
+        # the name is a prefix of.
+        result, calls, summary, _, _, _ = self.resolve('g:a:1.0:jar', extensions={'g:a:1.0:jar': {
+            'META-INF/quarkus-extension.properties.bak': 'deployment-artifact=g:bak:1.0\n',
+            'META-INF/quarkus-extension.properties/x': 'deployment-artifact=g:dir:1.0\n'}})
+        self.assertEqual((result.returncode, len(calls), summary['deploymentArtifacts']), (0, 2, 0), result.stderr)
+        # A highly compressible entry is read up to the bound, never in full.
+        result, calls, summary, _, _, _ = self.resolve(
+            'g:a:1.0:jar', extensions={'g:a:1.0:jar': 'deployment-artifact=g:d:1.0\n' + '#' * (64 << 20)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('oversized extension metadata', result.stderr)
+        self.assertEqual((len(calls), summary), (2, None))
         # Oversized metadata and an unreadable jar fail the same way.
         result, calls, summary, _, _, _ = self.resolve(
             'g:a:1.0:jar', extensions={'g:a:1.0:jar': 'x=' + 'y' * 70000 + '\ndeployment-artifact=g:d:1.0\n'})

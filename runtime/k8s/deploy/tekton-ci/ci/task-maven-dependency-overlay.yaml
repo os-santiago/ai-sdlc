@@ -11,7 +11,7 @@
 # maven-dependency-plugin; dependency:get downloads artifacts and never runs
 # them. A requested jar that is a Quarkus extension also brings its
 # deployment artifact, named in the jar's META-INF/quarkus-extension.properties
-# (read, never run) and checked against the same grammar. The claim's root becomes the local repository, so the candidate run
+# (read by the JDK, never run) and checked against the same grammar. The claim's root becomes the local repository, so the candidate run
 # reads it as a second read-only tail
 # (-Dmaven.repo.local.tail=<cachePath>,<overlayPath>). It holds the resolved
 # closure of the coordinates and the plugin's own artifacts, not a difference
@@ -202,10 +202,47 @@ spec:
         # requested jar that declares one, the deployment artifact is
         # resolved the same way. A deployment artifact depends on the
         # deployment artifacts of the extensions its runtime jar depends on,
-        # so its closure covers those. Only that one entry is extracted (a
-        # fixed name, in a fresh directory) and only read, never run; the
-        # value passes the same release grammar as a requested coordinate,
-        # so at most one more coordinate per requested one (64 in all).
+        # so its closure covers those. Only that one entry is read: the JDK
+        # reads the exact entry name (ZipFile.getEntry, not jar xf, which
+        # selects by prefix), at most 64 KiB of it, into memory, parses it
+        # with java.util.Properties as the Quarkus bootstrap does (every
+        # separator and escape) and prints the value; nothing from the jar is
+        # extracted or run. The value passes the same release grammar as a
+        # requested coordinate, so at most one more coordinate per requested
+        # one (64 in all).
+        reader="$(mktemp -d /tmp/extension.XXXXXX)/QuarkusExtension.java"
+        cat > "$reader" <<'JAVA'
+        import java.io.ByteArrayInputStream;
+        import java.io.InputStream;
+        import java.util.Properties;
+        import java.util.zip.ZipEntry;
+        import java.util.zip.ZipFile;
+
+        public class QuarkusExtension {
+            public static void main(String[] args) throws Exception {
+                try (ZipFile jar = new ZipFile(args[0])) {
+                    ZipEntry entry = jar.getEntry("META-INF/quarkus-extension.properties");
+                    if (entry == null || entry.isDirectory()) {
+                        return;
+                    }
+                    byte[] bytes;
+                    try (InputStream in = jar.getInputStream(entry)) {
+                        bytes = in.readNBytes(65537);
+                    }
+                    if (bytes.length > 65536) {
+                        System.err.println("oversized extension metadata");
+                        System.exit(3);
+                    }
+                    Properties properties = new Properties();
+                    properties.load(new ByteArrayInputStream(bytes));
+                    String value = properties.getProperty("deployment-artifact");
+                    if (value != null) {
+                        System.out.print(value);
+                    }
+                }
+            }
+        }
+        JAVA
         deployments=''
         dcount=0
         while IFS= read -r line; do
@@ -217,17 +254,10 @@ spec:
           version="${rest%%:*}"
           jarfile="$OVERLAY/${group//.//}/$artifact/$version/$artifact-$version.jar"
           [ -f "$jarfile" ] || { echo "No jar for $line: no extension metadata to read"; continue; }
-          entry="$(mktemp -d /tmp/extension.XXXXXX)"
-          (cd "$entry" && jar xf "$jarfile" META-INF/quarkus-extension.properties) \
-            || { echo "cannot read the jar of $line" >&2; exit 1; }
-          properties="$entry/META-INF/quarkus-extension.properties"
-          [ -f "$properties" ] || continue
-          [ "$(wc -c < "$properties")" -le 65536 ] || { echo "oversized extension metadata in $line" >&2; exit 1; }
-          # java.util.Properties escapes the colons; any other escape,
-          # continuation or repeated key fails the grammar below.
-          value="$(sed -n -E 's/^[[:space:]]*deployment-artifact[[:space:]]*[=:][[:space:]]*//p' "$properties" | tr -d '\r')"
+          value="$(java -Xmx256m "$reader" "$jarfile")" \
+            || { echo "cannot read the extension metadata of $line" >&2; exit 1; }
           [ -n "$value" ] || continue
-          deployment="${value//\\:/:}:jar"
+          deployment="$value:jar"
           release_coordinate "$deployment" || { echo "invalid deployment artifact in $line" >&2; exit 1; }
           case "$seen" in *$'\n'"$deployment"$'\n'*) continue;; esac
           seen="$seen$deployment"$'\n'

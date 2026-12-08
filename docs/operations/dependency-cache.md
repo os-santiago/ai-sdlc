@@ -903,15 +903,19 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    `quarkus:generate-code` and `build`. Without it in the overlay, the
    offline candidate fails with `Failed to collect dependencies of
    ...-deployment:jar:<version>`. So, after the requested coordinates, the
-   step reads that one entry from each requested jar (`jar xf <jar>
-   META-INF/quarkus-extension.properties` in a fresh directory: extracted
-   by its fixed name and only read, never run), unescapes the `\:`
-   separators and resolves the value as `groupId:artifactId:version:jar`
-   with the same command. The value must pass the requested coordinates'
-   release grammar (no SNAPSHOT, range, property or option; one value per
-   file; a file of at most 64 KiB); anything else, or a jar that is not a
-   readable zip, fails the task before Maven sees it, so seal never runs. A
-   deployment artifact already requested or already added is resolved once.
+   step reads that one entry from each requested jar with a small JDK
+   program the task writes itself (`java QuarkusExtension.java <jar>`): it
+   opens the exact entry name (`ZipFile.getEntry`; `jar xf` would also
+   extract entries the name is a prefix of), reads at most 64 KiB of it into
+   memory, parses it with `java.util.Properties` as the Quarkus bootstrap
+   does (every separator and escape, the last of a repeated key) and prints
+   `deployment-artifact`. Nothing from the jar is extracted or run. The step
+   resolves the value as `groupId:artifactId:version:jar` with the same
+   command. The value must pass the requested coordinates' release grammar
+   (no SNAPSHOT, range, property, option or line break); anything else, an
+   entry over 64 KiB or a jar that is not a readable zip fails the task
+   before Maven sees it, so seal never runs. A deployment artifact already
+   requested or already added is resolved once.
    That is at most one more coordinate per requested one, through the same
    repository manager, into the same claim. A deployment artifact depends on
    the deployment artifacts of the extensions its runtime jar depends on, so
