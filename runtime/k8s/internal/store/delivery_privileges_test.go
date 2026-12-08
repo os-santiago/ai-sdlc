@@ -185,10 +185,13 @@ func TestDeliveryOneClaimIndex(t *testing.T) {
 	}
 }
 
-var goldenDeliveryTables = []string{"delivery_approvals.SELECT", "delivery_effects.SELECT", "delivery_quarantine_clears.SELECT", "delivery_runs.SELECT", "merged_records.SELECT", "schema_migrations.SELECT"}
+var goldenDeliveryTables = []string{"delivery_approvals.SELECT", "delivery_drill_uses.SELECT", "delivery_drills.SELECT", "delivery_effects.SELECT", "delivery_quarantine_clears.SELECT", "delivery_runs.SELECT", "merged_records.SELECT", "schema_migrations.SELECT"}
 
 var goldenDeliveryColumns = []string{
 	"delivery_approvals.actor.INSERT", "delivery_approvals.image.INSERT", "delivery_approvals.note.INSERT", "delivery_approvals.run_id.INSERT",
+	"delivery_drill_uses.drill_id.INSERT", "delivery_drill_uses.run_id.INSERT",
+	"delivery_drills.actor.INSERT", "delivery_drills.expires_at.INSERT", "delivery_drills.id.INSERT", "delivery_drills.kind.INSERT", "delivery_drills.module.INSERT",
+	"delivery_drills.note.INSERT", "delivery_drills.repository.INSERT",
 	"delivery_effects.completed_at.UPDATE", "delivery_effects.diagnostic.UPDATE", "delivery_effects.image.INSERT", "delivery_effects.image.UPDATE",
 	"delivery_effects.kind.INSERT", "delivery_effects.outcome.UPDATE", "delivery_effects.previous_image.INSERT", "delivery_effects.record.UPDATE",
 	"delivery_effects.record_sha256.UPDATE", "delivery_effects.resource_name.INSERT", "delivery_effects.resource_name.UPDATE",

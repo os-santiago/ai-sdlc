@@ -424,6 +424,22 @@ tooltips and the *Definitions* panel).
     revisions whose merge is not in the window. This differs from the
     *Lead time* tile, which ends at the merge.
 
+  - *Failure drills* (`drills`, `drillsRolledBack`): a production change
+    with an event of an operator's
+    [failure drill](delivery-controller.md#failure-drill) (step `drill`,
+    the `production-verify` verdict failed `drill-smoke-failed`, or a
+    rollback with attribute `reason` `drill-smoke-failed`) is **excluded**
+    from deployment frequency, the change failure rate (numerator and
+    denominator), `pendingChanges` and the time to restore: its real smoke
+    checks passed and the injected failure is not a failure of the change.
+    `drills` counts those changes and `drillsRolledBack` the ones whose
+    rollback completed `rolled-back`. Both are absent when zero; the change
+    failure rate tile says how many drills it left out. A drill whose
+    rollback **failed** (the rollback step `quarantined`:
+    `rollback-uncertain`, `recovery-failed`) is a real production incident:
+    it is not excluded, it counts as a change failure from that failed
+    rollback, and it is restored or open like any other failure.
+
   Percentiles are nearest-rank, in whole seconds (rounded down).
 
   Two deliberate deviations from the DORA definitions: the change failure
@@ -474,6 +490,18 @@ tooltips and the *Definitions* panel).
   `module-quarantined`) while it is held; its claim ends it. The page shows
   the held modules above the incident list and marks the blocking
   quarantine.
+- **Failure drills.** An operator's
+  [failure drill](delivery-controller.md#failure-drill) is an incident on
+  its lane by design: the `drill` step (kind `progressed`, diagnostic
+  `drill-smoke-failed`, stage `production-verify`, with its `module`) is
+  listed with `drill: true` and is resolved by the rollback that starts
+  right after it, and the page labels it as a failure drill. A drill whose
+  real rollback failed (the rollback's `quarantined` incident,
+  `rollback-uncertain` or `recovery-failed`, with attribute `reason`
+  `drill-smoke-failed`) is a real production incident: its incidents carry
+  `drillRollbackFailed: true` instead of `drill`, the page says it is a real
+  failed rollback during a drill, and it blocks its module like any
+  quarantine. A real failure is never labelled as injected.
 - **Runs awaiting a production approval.** With the delivery controller's
   optional [approval gate](delivery-controller.md#approval-gate), a run
   that released its image waits before its patch for an operator's approval:
@@ -590,7 +618,7 @@ console implements it in `internal/flowconsole/factory.go` (the constants
 | step `plan`, kind `started`, stage `build` | **Run start (module plan), required**, emitted once per revision before any module event. It needs no `module`, and it carries:<br>- `revision`;<br>- `attributes.modules`: the selected module names, sorted, unique and joined by `:` (for example `rest-heroes:rest-villains`). A comma cannot be used: attribute values match `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`. A list longer than 64 characters is therefore an error, and the controller must not emit it;<br>- `attributes.moduleCount`: the number of names in the list.<br>The console expects exactly these modules: a module that has not emitted yet keeps every outer milestone from being reached. **There is no fallback.** If the plan is missing, empty or invalid (a bad name, a trailing `:`, an unsorted or repeated name), its count is missing or does not match, or it is dropped by the component filter, the plan is unknown: no outer milestone is reached, Built shows blocked with diagnostic `module-plan-unknown`, and the bar reads *module plan unknown* (`progress.planUnknown`). A real stop of a module still shows. |
 | step `verdict`, kind `completed` | The module reached the stage's milestone. Only a verdict reaches a milestone. While the module is stopped or blocked, a completed verdict changes nothing (a later stage's, or a late one of an earlier stage). Only a named retry since the stop, at its stage or an earlier one, lets verdicts count again. |
 | step `verdict`, kind `failed` or `stopped-safely` | The module stopped at the stage. The cause is the diagnostic, else the `reason` or `status` attribute. Only a verdict stops a milestone. |
-| progress steps: `pipeline`, `push` (build), `patch`, `rollout` (deploy), `smoke` and `soak` (production-verify), and `approval` (deploy) other than its block | Progress only. A progress step never reaches, stops or clears a milestone, even when it failed or waits. |
+| progress steps: `pipeline`, `push` (build), `patch`, `rollout` (deploy), `smoke`, `soak` and `drill` (production-verify), and `approval` (deploy) other than its block | Progress only. A progress step never reaches, stops or clears a milestone, even when it failed or waits. |
 | **Retry**: kind `retried` at a stage, or step `pipeline` kind `started` at `build` with an `attempt` above all the module's earlier events | Restarts that stage and the stages after it. It clears a stop or block only when it is at or before the stopped stage. No other `started` or `waiting` event clears a stop or a block: a smoke wait, a build cleanup or a rollout during a rollback changes nothing. |
 | step `rollback` (stage `deploy`) | A rollback of the module's deploy. While it runs (`started`, `progressed`, `waiting`), deployed is `blocked` with diagnostic `rollback`. Once ended, it stops at deployed, with cause `rolled-back` for kind `completed` or `stopped-safely` or diagnostic `rolled-back`, or with the event's own diagnostic (`rollback-uncertain`, `recovery-failed`, ...) for kind `failed` or `quarantined` or diagnostic `rollback-uncertain`. Deployed and production-verified are then not reached, even after full production. |
 | kind `stopped-safely`, diagnostic `superseded` | Ends a run that a newer revision replaced. It is **neither a stop nor progress**. A real failure or stop of another module in the same run wins: the bar shows that stop, not *superseded*. |
@@ -723,7 +751,7 @@ Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
 `production-verify` are owned by component `delivery-controller`, and the
 attributes are `module`, `revision`, `image`, `rollout` and `rollback`. The
 console derives these events from the delivery journal (migrations 0052,
-0064 and 0065). Their
+0064, 0065 and 0066). Their
 steps, kinds and diagnostics are pinned in
 [delivery-controller.md](delivery-controller.md#flow-events).
 
@@ -1256,6 +1284,16 @@ ready.
   granted nothing on `delivery_approvals`. `/api/factory` only gains the
   optional `incidents.awaitingApproval`. With the gate off (the default)
   nothing changes.
+- **Migration `0066_delivery_drills.sql`** adds the delivery controller's
+  failure drills (issue #1094): the effect kind `drill`, the diagnostic and
+  rollback cause `drill-smoke-failed`, and the empty `delivery_drills` and
+  `delivery_drill_uses` tables. The console needs no new grant: it reads a
+  drill from the `drill` effect and the run's cause (never who armed it or
+  why), and is granted nothing on the drill tables. `/api/factory` only
+  gains the optional `incidents.items[].drill` and `.drillRollbackFailed`,
+  `dora.drills` and
+  `dora.drillsRolledBack`, so the eval-report fixtures are unchanged. Until
+  an operator arms a drill nothing changes.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

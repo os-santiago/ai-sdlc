@@ -16,7 +16,7 @@ var ErrBootstrapInspection = errors.New("initial installation requires an empty,
 var bootstrapTables = []string{
 	"admission_feedback", "admission_heads", "admissions", "attempts", "authorized_inbox", "authorized_nonces", "authorized_outbox",
 	"build_cleanups", "build_contexts", "build_effects", "build_handoffs", "build_observations", "build_plans", "build_requests", "build_slots", "built_records",
-	"completion_handoffs", "delivery_approvals", "delivery_effects", "delivery_quarantine_clears", "delivery_runs",
+	"completion_handoffs", "delivery_approvals", "delivery_drill_uses", "delivery_drills", "delivery_effects", "delivery_quarantine_clears", "delivery_runs",
 	"deployment_browser_cleanups", "deployment_browser_evidence", "deployment_browser_intents", "deployment_browser_pods", "deployment_browser_sends",
 	"deployment_handoffs", "deployment_health", "deployment_intents", "deployment_receipts", "deployment_requests", "deployment_sends",
 	"execution_candidates", "execution_effects", "execution_failures", "execution_lifecycles", "execution_models", "execution_repairs", "execution_requests",

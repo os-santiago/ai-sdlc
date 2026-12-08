@@ -38,6 +38,17 @@ import (
 //     with nearest-rank MTTRP50Seconds and MTTRP90Seconds (null without
 //     samples); OpenFailures counts failures without a later verification
 //     in the window, excluded from the percentiles.
+//   - Failure drills: a production change with an event of an operator's
+//     failure drill (drillEvent: the drill step, its failed verdict, or a
+//     rollback answering it) is excluded from Deployments, ProductionChanges,
+//     PendingChanges, ChangeFailures and the time to restore, unless it was
+//     quarantined: the injected failure is no failure of the change.
+//     Drills counts those changes and DrillsRolledBack the ones whose
+//     rollback ended rolled-back; both are absent when zero. A drilled
+//     change that was quarantined (rollback-uncertain, recovery-failed, or
+//     a run recovered as uncertain) is a real production incident: it counts
+//     as a change failure from that quarantine event, restored or open like
+//     any other.
 //   - Lead time for changes: per merged issue (lane) and revision, from the
 //     lane's newest merge verdict completed at or before the revision's
 //     first event on the lane to the moment every module of the revision
@@ -61,6 +72,8 @@ type FactoryDORA struct {
 	LeadUnmeasured               int      `json:"leadUnmeasured"`
 	LeadTimeForChangesP50Seconds *int64   `json:"leadTimeForChangesP50Seconds"`
 	LeadTimeForChangesP90Seconds *int64   `json:"leadTimeForChangesP90Seconds"`
+	Drills                       int      `json:"drills,omitempty"`
+	DrillsRolledBack             int      `json:"drillsRolledBack,omitempty"`
 }
 
 // productionChange is one module of one revision after its patch was sent.
@@ -69,6 +82,12 @@ type productionChange struct {
 	sent     bool   // the production patch was sent
 	failed   *time.Time
 	verified *time.Time
+	// drill and rolledBack: an operator's failure drill, and whether its
+	// rollback ended rolled-back; rollbackFailed is when the change was
+	// first quarantined (a failed or uncertain rollback, or a run recovered
+	// as uncertain): for a drill, a real incident.
+	drill, rolledBack bool
+	rollbackFailed    *time.Time
 }
 
 func (c *productionChange) ended() bool { return c.failed != nil || c.verified != nil }
@@ -145,6 +164,16 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 			continue
 		}
 		c.sent = true
+		if drillEvent(e) {
+			c.drill = true
+		}
+		if e.Step == OuterStepRollback && e.Diagnostic == DiagnosticRolledBack {
+			c.rolledBack = true
+		}
+		if e.Kind == flowevent.KindQuarantined && c.rollbackFailed == nil {
+			failedAt := e.Time
+			c.rollbackFailed = &failedAt
+		}
 		at := e.Time
 		switch {
 		case changeFailure(e):
@@ -164,6 +193,17 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		c := changes[k]
 		if !c.sent {
 			continue
+		}
+		if c.drill && c.rollbackFailed == nil {
+			out.Drills++
+			if c.rolledBack {
+				out.DrillsRolledBack++
+			}
+			continue
+		}
+		if c.drill {
+			// The drill's failure was injected; the failed rollback is real.
+			c.failed = c.rollbackFailed
 		}
 		if c.verified != nil {
 			out.Deployments++

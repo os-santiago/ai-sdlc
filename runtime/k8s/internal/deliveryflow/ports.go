@@ -11,7 +11,9 @@
 // with a quarantined run is held (no claim) until an operator clears the
 // quarantine. With the installation's optional approval gate, a released run
 // waits before its patch, holding no claim, until an operator approves it
-// or its deadline passes. No model is involved and no issue content is read.
+// or its deadline passes. An operator's armed failure drill turns the next
+// passing smoke check of its module into a recorded drill failure that takes
+// the same rollback. No model is involved and no issue content is read.
 //
 // Every effect is journaled (store, migration 0052) as an intent under the
 // run's live claim before it is sent, and completed once with its outcome.
@@ -51,6 +53,11 @@ type Journal interface {
 	ResumeDelivery(ctx context.Context, lease, timeout time.Duration) (store.DeliveryRun, bool, error)
 	// DeliveryApprovals lists the runs held for approval.
 	DeliveryApprovals(ctx context.Context, repository string) ([]store.DeliveryApprovalHold, error)
+	// InjectDeliveryDrill consumes an operator's armed failure drill of the
+	// live run's module once its real smoke checks passed, recording the
+	// drill's use and a failed drill effect (drill-smoke-failed) in one
+	// transaction; false with nothing written when no drill is armed.
+	InjectDeliveryDrill(ctx context.Context, run *store.DeliveryRun) (string, bool, error)
 }
 
 // Pipelines creates and reads PipelineRuns in the CI namespace; the
