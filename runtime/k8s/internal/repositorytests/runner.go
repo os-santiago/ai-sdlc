@@ -138,6 +138,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	}
 	if code != 0 && r.Locate {
 		result.CompileErrors = failure.compileErrors()
+		result.MissingDependencies = failure.missingDependencies()
 	}
 	return result, nil
 }

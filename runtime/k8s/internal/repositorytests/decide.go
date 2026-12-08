@@ -36,8 +36,28 @@ const Recipe = "repository-tests/v1"
 // property version update of a pom.xml (project.PropertyReferencesIsolated);
 // v5 adds the dependency maintenance rule (see DecideWith), which applies
 // only when the installation enables it (Policy) and otherwise decides
-// exactly as v4.
-const RulesVersion = "decide/v5"
+// exactly as v4; v6 adds the missing-dependency rule (see
+// CandidateDependenciesUnavailable), which stops a candidate run that failed
+// only because the offline cache lacks an artifact its dependency version
+// update needs instead of refusing it as "candidate-failed".
+const RulesVersion = "decide/v6"
+
+// CandidateDependenciesUnavailable is the reason of a decision that neither
+// passes nor refuses the candidate: its runs failed only because the offline
+// cache (the base cache and its overlay) lacks an artifact the candidate's
+// dependency version update needs (issue #1082). It is an infrastructure
+// outcome: the verifier stops safely, the candidate is not repairable (a
+// repair generation cannot add an artifact to the sealed overlay), and the
+// work can be retried once an operator or the trusted resolution stage
+// completes the overlay. See Decide for when it applies.
+const CandidateDependenciesUnavailable = "candidate-dependencies-unavailable"
+
+// InfrastructureReason reports whether a non-pass decision reason is an
+// infrastructure outcome rather than a refusal of the candidate: the
+// verifier then stops safely without recording a refusal.
+func InfrastructureReason(reason string) bool {
+	return reason == CandidateDependenciesUnavailable
+}
 
 // DependencyMaintenance is the reason of a decision that passed by the
 // dependency maintenance rule (see DecideWith) rather than by a test that
@@ -108,6 +128,15 @@ type Run struct {
 	// report has a case with a class: each such case's ClassKey by its test
 	// identity. The compile-failure rule reads the candidate's.
 	Classes map[string]string `json:"classes,omitempty"`
+	// MissingDependencies is set only on a failed run of a runner given
+	// LocateArgument whose output named an artifact missing from the
+	// offline cache (MissingDependencyMarkers) and no sign of a compiler
+	// error (issue #1082). Like CompileErrors it is evidence, read from
+	// untrusted output: Decide reads only the candidate runs', and only to
+	// tell an infrastructure stop (CandidateDependenciesUnavailable) from a
+	// repairable candidate failure. Its documentation explains why a forged
+	// line grants no acceptance power.
+	MissingDependencies bool `json:"missingDependencies,omitempty"`
 }
 
 // classKey is a 16-hex digest of a slash-separated class path. Names are
@@ -202,6 +231,9 @@ func ParseRun(raw []byte) (Run, error) {
 		return Run{}, ErrResult
 	}
 	if r.CompileErrors != nil && (r.ExitCode == 0 || !validCompileErrors(*r.CompileErrors)) {
+		return Run{}, ErrResult
+	}
+	if r.MissingDependencies && r.ExitCode == 0 {
 		return Run{}, ErrResult
 	}
 	if len(r.Classes) > MaxTests {
@@ -315,6 +347,9 @@ type Summary struct {
 //	"test-deleted": the candidate deletes or renames a test file;
 //	"no-test-change": the candidate changes no test file;
 //	"uncertain": candidate runs disagree (flaky or nondeterministic);
+//	"candidate-dependencies-unavailable": the candidate runs exit non-zero
+//	only because the offline cache lacks an artifact (the missing-dependency
+//	rule below); an infrastructure stop, not a refusal;
 //	"candidate-failed": a candidate run exits non-zero;
 //	"no-cross-report": with a report, the candidate run produced none, or
 //	the cross run produced none and the compile-failure rule does not apply;
@@ -365,6 +400,37 @@ type Summary struct {
 // their module did not compile (they are in the baseline report). What the
 // rule cannot show is that the tests check the requested behaviour; the
 // summary marks it for the reviewer.
+//
+// The missing-dependency rule (decide/v6, issue #1082) names a failed
+// candidate "candidate-dependencies-unavailable" instead of
+// "candidate-failed" when all of these hold:
+//
+//   - the manifest declares a JUnit report;
+//   - the baseline exits zero: the base cache resolves the base tree;
+//   - the delta carries at least one accepted dependency version update
+//     (Change.VersionOnly, not a harness change): only a POM change makes the
+//     candidate resolve anything the baseline did not;
+//   - every candidate run exits non-zero, not by a timeout (124) or a
+//     command that could not run (125), with Run.MissingDependencies set
+//     (its output named an artifact missing from the offline cache and no
+//     sign of a compiler error);
+//   - no test in the candidate's report fails: a test that ran and failed
+//     is a candidate failure whatever else the output says.
+//
+// Gaming: the candidate's code runs in the candidate run and can print a
+// missing-dependency line, so the rule must not let a real failure escape.
+// It cannot make anything pass: both reasons stop the work and the candidate
+// is never delivered; a retry runs the same candidate again and stops the
+// same way. A forged line only trades the candidate's own repair attempt for
+// a safe stop the operator sees, with the run's operator-only excerpt. To
+// get there a candidate with a real failure must also keep every failing
+// test out of the report (a test that fails is reported) and change a
+// dependency version, a reviewed POM change. The opposite error, a genuine
+// missing artifact classified "candidate-failed" (for example on a line the
+// output capture cut, or next to a compiler error), only spends the repair
+// as before. Without a report nothing tells a test that ran from one that
+// did not, so the rule does not apply (such a refusal is not repairable
+// anyway: repair requires a report).
 //
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
@@ -499,6 +565,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		}
 	}
 	if first.ExitCode != 0 {
+		if dependenciesUnavailable(e, report, len(s.DependencyVersionChanges) > 0) {
+			return result(false, CandidateDependenciesUnavailable)
+		}
 		return result(false, "candidate-failed")
 	}
 	if report {
@@ -635,6 +704,28 @@ func compileFailure(cross Run, tests map[string]bool) []string {
 		}
 	}
 	return append([]string{}, c.Files...)
+}
+
+// dependenciesUnavailable reports whether the missing-dependency rule (see
+// Decide) applies to a failed candidate: with a report, a passing baseline
+// and an accepted dependency version update (update), every candidate run
+// failed with Run.MissingDependencies, not by a timeout or a command that
+// could not run, and none reports a failing test.
+func dependenciesUnavailable(e Evidence, report, update bool) bool {
+	if !report || !update || e.Baseline.ExitCode != 0 {
+		return false
+	}
+	for _, run := range e.Candidate {
+		if run.ExitCode == 0 || run.ExitCode == 124 || run.ExitCode == 125 || !run.MissingDependencies {
+			return false
+		}
+		for _, status := range run.Tests {
+			if status == Fail {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // completeAnalysis reports whether the runs carry exactly the analysis

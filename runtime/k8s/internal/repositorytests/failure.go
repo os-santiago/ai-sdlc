@@ -91,9 +91,32 @@ var (
 	compilerCap = regexp.MustCompile(`too many errors|only showing the first`)
 )
 
-// missingDependency is Maven's offline resolution failure for an artifact
-// absent from the sealed cache.
-const missingDependency = "has not been downloaded from it before"
+// MissingDependencyMarkers are the output phrases of an offline resolution
+// failure for an artifact absent from the sealed cache: Maven's resolver
+// ("... in offline mode and the artifact ... has not been downloaded from it
+// before") and the Quarkus bootstrap's, which resolves an extension's
+// deployment artifact at build time ("Failed to collect dependencies of
+// ...: either its POM could not be resolved from the available Maven
+// repositories ...", issue #1082). The CI tool's maven tasks
+// (deploy/tekton-ci/ci/task-maven-build-test.yaml and
+// task-maven-dependencies.yaml) grep the same fixed strings for their
+// missingDependencies, and a test holds them equal, so build_test and
+// verification agree on what a missing dependency is.
+var MissingDependencyMarkers = []string{
+	"has not been downloaded from it before",
+	"could not be resolved from the available Maven repositories",
+}
+
+// missingDependencyLine reports whether an output line carries one of
+// MissingDependencyMarkers.
+func missingDependencyLine(text string) bool {
+	for _, marker := range MissingDependencyMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 // ValidFailureSummary checks a summary's shape: bounded, sorted, unique and
 // charset-restricted entries without a credential-shaped part, and non-nil
@@ -169,6 +192,11 @@ type failureCollector struct {
 	seen      map[SourceLocation]bool // by position (failuresummary.Position)
 	missing   bool
 	truncated bool
+	// unresolved records a missing-dependency line, cut or not, and
+	// compiler any sign of a compiler error (a named location, a cap, an
+	// error line the patterns miss): MissingDependencies reads both.
+	unresolved bool
+	compiler   bool
 	// files and filesTruncated build CompileErrors, only when locate is set.
 	locate         bool
 	files          map[string]bool
@@ -185,7 +213,8 @@ func newFailureCollector(workspace string, literals []string) *failureCollector 
 // location comes first, but is kept out of the FailureSummary: its message
 // is gone.
 func (f *failureCollector) line(text string, cut bool) {
-	if strings.Contains(text, missingDependency) {
+	if missingDependencyLine(text) {
+		f.unresolved = true
 		if !cut {
 			f.missing = true
 		} else if f.locate {
@@ -201,14 +230,15 @@ func (f *failureCollector) line(text string, cut bool) {
 	if f.locate && (compilerCap.MatchString(text) || strings.LastIndex(text, "[ERROR]") > 0) {
 		// A cap hides errors; an "[ERROR]" glued after other output can be
 		// a real error line the patterns, anchored at the line start, miss.
-		f.filesTruncated = true
+		f.filesTruncated, f.compiler = true, true
 	}
 	if m == nil {
 		if f.locate && (errorMarker.MatchString(text) && sourceRef.MatchString(text) || goNearMiss.MatchString(text)) {
-			f.filesTruncated = true
+			f.filesTruncated, f.compiler = true, true
 		}
 		return
 	}
+	f.compiler = true
 	name, inside := f.relative(m[1])
 	if f.locate {
 		f.file(name, inside)
@@ -284,6 +314,16 @@ func (f *failureCollector) compileErrors() *CompileErrors {
 	}
 	sort.Strings(c.Files)
 	return c
+}
+
+// missingDependencies reports whether a failed run's output named an
+// artifact missing from the offline cache (MissingDependencyMarkers) and no
+// sign of a compiler error at all: the same condition under which the CI
+// tool's build_test runs its base-dependency check (MavenSummary
+// .MissingDependencies without a compiler error). See Run.MissingDependencies
+// for its trust boundary.
+func (f *failureCollector) missingDependencies() bool {
+	return f.unresolved && !f.compiler && len(f.files) == 0
 }
 
 // relative names a compiler path: relative to the repository root when it is

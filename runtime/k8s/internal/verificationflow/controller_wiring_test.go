@@ -97,6 +97,19 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 			set, ok := n.Body.List[0].(*ast.AssignStmt)
 			if ok && set.Tok == token.ASSIGN && len(set.Lhs) == 1 && isIdent(set.Lhs[0], "reason") && isString(set.Rhs[0], "comparison-failed") {
 				stopped++
+				// An infrastructure decision (issue #1082) is no refusal.
+				infrastructure := false
+				ast.Inspect(cond.Y, func(m ast.Node) bool {
+					if call, ok := m.(*ast.CallExpr); ok {
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "refused") && sel.Sel.Name == "Infrastructure" {
+							infrastructure = true
+						}
+					}
+					return true
+				})
+				if !infrastructure {
+					t.Error("an infrastructure decision must not set the reason to comparison-failed")
+				}
 			} else {
 				t.Error("a DecisionError must set the reason to comparison-failed")
 			}

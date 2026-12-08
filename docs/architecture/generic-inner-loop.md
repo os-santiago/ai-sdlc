@@ -74,6 +74,7 @@ verifier logs for operators; see
 | `test-deleted` | A test file was deleted or renamed |
 | `no-test-change` | No test file was changed |
 | `uncertain` | Candidate runs disagree |
+| `candidate-dependencies-unavailable` | Not a refusal: the candidate runs failed only because the offline cache lacks an artifact the candidate's dependency version update needs ([missing-dependency rule](#missing-dependency-rule-decidev6-issue-1082)). The verifier stops safely; the candidate is not repaired |
 | `candidate-failed` | The candidate fails |
 | `no-cross-report` | With a report, the candidate run produced none, or the cross run produced none and the compile-failure rule does not apply |
 | `regression` | With a report, a test that passed on the baseline no longer passes |
@@ -318,7 +319,10 @@ POM. The other rules still apply: the candidate
 needs a changed test that fails on the base code, and its runs stay offline.
 A release that is missing from the base cache and from the candidate's
 [overlay](../operations/dependency-cache.md#dependency-version-updates) fails
-the candidate run, which is refused as `candidate-failed`.
+the candidate run. When the run fails only at dependency resolution, the
+verifier stops with `candidate-dependencies-unavailable`
+([missing-dependency rule](#missing-dependency-rule-decidev6-issue-1082));
+otherwise it refuses the candidate as `candidate-failed`.
 
 *Gaming.* The update changes only which release of an already declared
 artifact Maven resolves, from read-only volumes that a trusted stage filled.
@@ -462,6 +466,88 @@ the mode, and the operator who enabled the policy keep that judgement.
 `decide/v5`. Commands signed under `decide/v4` no longer verify. Drain the
 inner loop first, as for any rules-version bump. With the policy off,
 `decide/v5` decides exactly as `decide/v4`.
+
+### Missing-dependency rule (`decide/v6`, issue #1082)
+
+A dependency version update can need an artifact that neither the base cache
+nor the candidate's overlay holds. For example, a Quarkus extension's
+`-deployment` artifact is resolved by the Quarkus bootstrap at build time, and
+no POM names it. The offline candidate run then fails before any test runs.
+Before `decide/v6` that failure was refused as `candidate-failed`, so
+[verification repair](../operations/verification-repair.md) spent the
+issue's single repair on a failure no generation can fix (quarkus-super-heroes
+#35: the repair failed the same way).
+
+The candidate is now named `candidate-dependencies-unavailable`, instead of
+`candidate-failed`, when all of these hold:
+
+1. the manifest declares a JUnit report (`verification.result.junitPath`);
+2. the baseline exits zero, so the base cache resolves the base tree;
+3. the delta carries at least one accepted
+   [dependency version update](#dependency-version-updates). Only a POM
+   change makes the candidate resolve anything the baseline did not;
+4. every candidate repetition exits non-zero, but not with 124 (timeout) or
+   125 (a command that could not run). Its output must name an artifact
+   missing from the offline cache and show no sign of a compiler error. The
+   runner reports this as the result's `missingDependencies`, read from the
+   same fixed strings that the CI tool's `maven-build-test` and
+   `maven-dependencies` tasks grep for their `missingDependencies`. A test
+   holds the two sets equal, so build_test and verification agree. The
+   strings are Maven's `has not been downloaded from it before` and the
+   Quarkus bootstrap's `could not be resolved from the available Maven
+   repositories`;
+5. no test in the candidate's report fails. Tests of another module that
+   resolved and passed do not matter.
+
+The outcome is an infrastructure stop, not a refusal:
+
+- the verifier stops the verification as `uncertain`, like
+  `dependencies-unavailable` before the runs, and records no decision, no
+  failure record and no refusal fact. Verification repair therefore never
+  sees it, and the issue keeps its repair;
+- the operator log shows the reason, followed by the failed runs' sanitized,
+  operator-only excerpts, which name the missing artifact. The metric
+  `ai_sdlc_stops_total` uses the same stage:
+
+  ```text
+  verification reconciliation stopped safely: candidate-dependencies-unavailable
+  verification diagnostic (operator only, untrusted repository output): run=candidate repetition=1 exitCode=1 output="..."
+  ```
+
+- the flow console shows the verification as stopped safely (`uncertain`).
+  The verification stop record carries a decision only for a refusal, as for
+  every other stage stop;
+- the work can be retried after the overlay is completed. Today that means
+  an operator or the trusted resolution stage resolves the missing artifact
+  ([candidate overlays](../operations/dependency-cache.md#candidate-overlays)).
+  A retry runs the same candidate again and verifies it normally.
+
+*Gaming.* The candidate's code runs in the candidate run, so it can print a
+missing-dependency line. The rule cannot make anything pass: both outcomes
+stop the work and the candidate is never delivered. A retry before the
+overlay changes stops the same way. A forged line only trades the
+candidate's own repair attempt for a safe stop that the operator sees,
+together with the run's excerpt. To get there, a candidate with a real failure
+must also keep every failing test out of the report (a test that fails is
+reported) and change a dependency version, which is a reviewed POM change.
+The opposite error is a genuine missing artifact classified as
+`candidate-failed`, for example when the output capture cut the line before
+the marker or a compiler error appears next to it. That error only spends the
+repair, as before. Without a report, nothing tells a test that ran from one
+that did not, so the rule does not apply. Such a refusal is not repairable
+anyway, because repair requires a report. Of the two errors, the rule
+therefore prefers the one that cannot hide a failure behind a pass: it falls
+back to `candidate-failed` whenever the evidence is incomplete.
+
+**Upgrade.** The rule changes the decision rules, so `RulesVersion` is
+`decide/v6`. Commands signed under `decide/v5` no longer verify, so drain the
+inner loop first. The runner's result gains `missingDependencies`, so the
+verifier and mailbox images must come from the same revision, as they already
+must. No schema, chart value or installer option changes. The CI tool's maven
+tasks also count the Quarkus form as `missingDependencies` once they are
+reinstalled, so build_test runs its
+[base-dependency check](../operations/verification-repair.md#dependency-upgrades-and-build_test) for that failure
+too.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

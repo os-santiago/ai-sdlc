@@ -801,8 +801,13 @@ A new release that is not in it has to come from a **candidate overlay**:
 - **Without one** (no `overlayPath`, no sealed claim, or a claim the verifier
   cannot read), an empty, read-only directory is mounted at `overlayPath`.
   Nothing stops: the candidate runs offline with the base cache only. A
-  release that is missing from it fails the run, and the candidate is
-  refused as `candidate-failed`. That is the safe side.
+  release that is missing from it fails the run. Since `decide/v6`, a run
+  that fails only at dependency resolution stops with
+  `candidate-dependencies-unavailable`
+  ([missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082)).
+  That is an infrastructure stop that is not repaired and can be retried
+  once the overlay holds the artifact. Any other failure is refused as
+  `candidate-failed`. Both are the safe side.
 
 The verifier only reads (`get`) the overlay claim with the permission it
 already has for caches. It never creates, writes or deletes one. Candidate
@@ -971,8 +976,10 @@ verifier (ai-sdlc-runtime)            ai-sdlc-ci                                
    for the CI fetch pod), and never
    so long that the runs' own deadline plus two minutes would outlive the
    command. Without a sealed overlay the candidate runs without one: a
-   release missing from the base cache fails offline and the candidate is
-   refused as `candidate-failed`. That is the safe side; no stop is added.
+   release missing from the base cache fails offline, and the candidate run
+   stops with `candidate-dependencies-unavailable` or is refused as
+   `candidate-failed` (see above). That is the safe side; no stop is added
+   before the runs.
 
 ### Trust and least privilege
 
