@@ -380,10 +380,14 @@ tooltips and the *Definitions* panel).
   `production-verify`; see [Progress bar](#progress-bar)). No model, no
   sampling and no journal column beyond what the timeline reads. A
   *production change* is one module of one revision (repository, attributes
-  `module` and `revision`) with an event at stage `deploy` or
-  `production-verify`, that is, whose production patch was sent. A
-  superseded run's lane repeats the events of the run that carries it; a
-  change is counted once.
+  `module` and `revision`, the 12-hex merge commit; events without a valid
+  revision are ignored) whose production patch was sent: its `patch` step
+  progressed or failed (an API rejection was sent), or a later step
+  (`rollout`, `smoke`, `soak`, `rollback`, any `production-verify` event)
+  followed. A patch intent alone, and a patch the controller refused before
+  sending it (`patch-precondition`, for example a Deployment already on the
+  image), are not production changes. A superseded run's lane repeats the
+  events of the run that carries it; a change is counted once.
   - *Deployment frequency* (`deploymentFrequency`, per day) = production
     changes whose `production-verify` verdict completed (`deployments`) /
     the window's days from its first event to the read time

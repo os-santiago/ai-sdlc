@@ -14,8 +14,9 @@ import (
 // docs/operations/flow-console.md (Factory view, Delivery metrics).
 //
 // A production change is one module of one revision (repository, attribute
-// module, attribute revision) with an event at stage deploy or
-// production-verify, that is, whose production patch was sent. A superseded
+// module, attribute revision of 12 hex characters) whose production patch
+// was sent (patchSent); a patch refused before sending (patch-precondition)
+// is not one. Events without a valid revision are ignored. A superseded
 // run's lane repeats its carrier's events; a change is counted once.
 //
 //   - Deployments: production changes whose production-verify verdict
@@ -63,6 +64,7 @@ type FactoryDORA struct {
 // productionChange is one module of one revision after its patch was sent.
 type productionChange struct {
 	module   string // repository/module
+	sent     bool   // the production patch was sent
 	failed   *time.Time
 	verified *time.Time
 	stopped  bool
@@ -78,6 +80,27 @@ func changeFailure(e flowevent.Event) bool {
 // productionVerified reports a production-verify verdict completed.
 func productionVerified(e flowevent.Event) bool {
 	return e.Stage == StageProductionVerify && e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted
+}
+
+// DiagnosticPatchPrecondition is the patch the delivery controller refused
+// before sending it (for example a Deployment already on the image).
+const DiagnosticPatchPrecondition = "patch-precondition"
+
+// patchSent reports an event that shows a module's production patch was
+// sent: the patch progressed (acknowledged), a rollout, smoke, soak or
+// rollback step, any production-verify event, or a deploy stop other than
+// a patch refused before sending (a patch the API server rejected was
+// sent). A patch intent alone (patch started) is not.
+func patchSent(e flowevent.Event) bool {
+	switch {
+	case e.Stage == StageProductionVerify:
+		return true
+	case e.Step == "patch":
+		return e.Kind == flowevent.KindProgressed || (e.Kind == flowevent.KindFailed && e.Diagnostic != DiagnosticPatchPrecondition)
+	case e.Step == OuterStepVerdict:
+		return e.Kind != flowevent.KindCompleted && e.Diagnostic != DiagnosticPatchPrecondition
+	}
+	return true
 }
 
 func changeKey(e flowevent.Event) string {
@@ -101,7 +124,7 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 			continue
 		}
 		module := e.Attributes[AttributeModule]
-		if module == "" {
+		if module == "" || !revisionPattern.MatchString(e.Attributes[AttributeRevision]) {
 			continue
 		}
 		k := changeKey(e)
@@ -111,6 +134,10 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 			changes[k] = c
 			order = append(order, k)
 		}
+		if !c.sent && !patchSent(e) {
+			continue
+		}
+		c.sent = true
 		at := e.Time
 		switch {
 		case changeFailure(e):
@@ -133,6 +160,9 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 	var restores []int64
 	for _, k := range order {
 		c := changes[k]
+		if !c.sent {
+			continue
+		}
 		if c.verified != nil {
 			out.Deployments++
 		}
@@ -178,7 +208,7 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		for i := range events {
 			e := &events[i]
 			r := e.Attributes[AttributeRevision]
-			if !outerStage(e.Stage) || r == "" {
+			if !outerStage(e.Stage) || !revisionPattern.MatchString(r) {
 				continue
 			}
 			v := revisions[r]

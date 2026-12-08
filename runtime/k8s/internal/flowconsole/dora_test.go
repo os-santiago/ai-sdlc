@@ -210,3 +210,35 @@ func TestDORAWithoutData(t *testing.T) {
 		t.Fatal("no failures", d)
 	}
 }
+
+// A patch the controller refused before sending it (patch-precondition) is
+// not a production change, and an outer event without a valid revision
+// counts nowhere.
+func TestDORACountsOnlySentPatches(t *testing.T) {
+	refused, effects := deliveryRun(doraBase, 90, "rest-heroes", strings.Repeat("9", 40), villainsImg, store.DeliveryFailed, store.StageDeploy, "patch-precondition", "",
+		store.EffectPipelineRun, store.EffectRelease, "patch:patch-precondition")
+	events := Derive(store.FlowJournal{ObservedAt: doraBase.Add(time.Hour), Deliveries: []store.FlowDelivery{refused}, DeliveryEffects: effects}, DeriveOptions{})
+	var steps []string
+	for _, e := range events {
+		if e.Stage == StageDeploy {
+			steps = append(steps, e.Step+"/"+e.Kind+"/"+e.Diagnostic)
+		}
+	}
+	if strings.Join(steps, ",") != "patch/started/,verdict/failed/patch-precondition" {
+		t.Fatal("refused patch events", steps)
+	}
+	d := Factory(events, Status{}, doraBase.Add(time.Hour)).DORA
+	if d.ProductionChanges != 0 || d.ChangeFailures != 0 || d.PendingChanges != 0 || d.ChangeFailureRate != nil || d.DeploymentFrequency == nil || *d.DeploymentFrequency != 0 {
+		t.Fatal("a refused patch is a production change", d)
+	}
+	// A verified event without a revision (valid for the contract) is not a
+	// deployment.
+	bare := flowevent.Event{Version: flowevent.Version, ID: "0123456789abcdef01234567", Time: doraBase, Component: "delivery-controller", Repository: "example/app", Issue: 91,
+		Stage: StageProductionVerify, Step: OuterStepVerdict, Kind: flowevent.KindCompleted, Work: flowevent.WorkAutomated, Attributes: map[string]string{AttributeModule: "rest-api"}}
+	if err := bare.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if d := Factory([]flowevent.Event{bare}, Status{}, doraBase.Add(time.Hour)).DORA; d.Deployments != 0 || d.ProductionChanges != 0 || d.LeadUnmeasured != 0 {
+		t.Fatal("an event without a revision counted", d)
+	}
+}
