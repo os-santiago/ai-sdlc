@@ -23,6 +23,11 @@ closed.
 
 The feature is **off by default**.
 
+A candidate run that fails only because the offline cache lacks an artifact
+its dependency version update needs is not a candidate failure. It is not
+repaired, because no generation can add an artifact to the sealed overlay
+([below](#offline-missing-artifacts), #1082).
+
 ## Enabling it
 
 New installations opt in with `--verification-repair` on `install.py plan` or
@@ -576,6 +581,44 @@ Bounds:
 There is no flag: the check runs only in the case above, where the tool
 gave no compile signal at all. A follow-up could let `build_test` mount the
 candidate's overlay itself.
+
+### Offline missing artifacts
+
+Issue #1082. Verification's overlay holds only the releases of the
+coordinates a candidate's version changes name. Some builds resolve more. A
+Quarkus extension's `-deployment` artifact, for example, is resolved by the
+Quarkus bootstrap and named by no POM. In quarkus-super-heroes #35, the
+candidate run failed offline in `quarkus:generate-code` with `Failed to collect
+dependencies of ...-deployment:jar:2.25.0: either its POM could not be
+resolved from the available Maven repositories ...`. The verifier refused it
+as `candidate-failed`, the factory spent its single repair (16 minutes), and
+the repair failed the same way.
+
+Since `decide/v6` the verifier stops such a candidate with
+`candidate-dependencies-unavailable`
+([missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082)).
+The rule requires a JUnit report, a passing baseline, an accepted dependency
+version update, and every candidate repetition failing (not by timeout) with a
+missing-dependency line and no sign of a compiler error. No test in the
+candidate's report may fail. The stop:
+
+- is an `uncertain` verification stop, not a refusal: no decision, failure
+  record or refusal fact is recorded, so no repair decision is made and the
+  issue keeps its one repair;
+- logs `verification reconciliation stopped safely:
+  candidate-dependencies-unavailable`, followed by the operator-only excerpts
+  that name the missing artifact;
+- can be retried once the overlay holds the artifact. An operator, or the
+  trusted resolution stage once it resolves Quarkus deployment artifacts,
+  completes it.
+
+Verification and `build_test` read the same fixed strings
+(`repositorytests.MissingDependencyMarkers`, grepped by the
+`maven-build-test` and `maven-dependencies` tasks for their
+`missingDependencies`). A test keeps the two sets equal. A candidate cannot
+use the rule to pass: a printed marker can at most turn its own repairable
+failure into a safe stop. A failing test, a compiler error or an incomplete
+capture keeps `candidate-failed`.
 
 ### Test order
 

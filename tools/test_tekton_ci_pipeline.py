@@ -819,6 +819,14 @@ class ScriptTests(unittest.TestCase):
                                                            {'test': 'org.a.ATests.quo"te', 'type': '', 'message': 'x'},
                                                            {'test': 'org.b.BIT.it', 'type': '', 'message': 'boom'}],
                                        'missingDependencies': True, 'truncated': False})
+            # The Quarkus bootstrap's form, for an extension's deployment
+            # artifact (issue #1082), counts the same.
+            log.write_text(
+                '[ERROR] Failed to execute goal io.quarkus.platform:quarkus-maven-plugin:3.40.1:generate-code (default) on project app: '
+                'Failed to collect dependencies of io.q:x-deployment:jar:2.25.0: either its POM could not be resolved from the available '
+                'Maven repositories or the artifact does not have any dependencies\n')
+            self.assertEqual(execute(text, env).returncode, 0)
+            self.assertTrue(json.loads(Path(directory, 'result').read_text())['missingDependencies'])
             log.write_text('[INFO] ok\n')
             code.write_text('0')
             self.assertEqual(execute(text, env).returncode, 0)

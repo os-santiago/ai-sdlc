@@ -48,6 +48,10 @@ func DiagnosticStage(err error) string {
 	// fault: name it, with its reason only when that is a known constant.
 	var refused DecisionError
 	if errors.As(err, &refused) {
+		if refused.Infrastructure() {
+			// Not a verdict: the reason names what the operator must fix.
+			return refused.Reason
+		}
 		if refusalReason(refused.Reason) {
 			return "refused-" + refused.Reason
 		}

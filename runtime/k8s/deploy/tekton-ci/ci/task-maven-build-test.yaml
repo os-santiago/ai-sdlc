@@ -450,7 +450,7 @@ spec:
         compile="$(grep -E '^\[ERROR\] .*\.(java|kt|scala):\[[0-9]+(,[0-9]+)?\]' /tmp/maven.log 2>/dev/null \
           | sed -e 's/^\[ERROR\] //' -e "s#$SOURCE/##" -E -e 's#^[^ ]*/([^/ ]+\.(java|kt|scala):)#\1#' | awk '!seen[$0]++' | head -n 5 || true)"
         missing=false
-        if grep -q 'has not been downloaded from it before' /tmp/maven.log 2>/dev/null; then missing=true; fi
+        if grep -q -F -e 'has not been downloaded from it before' -e 'could not be resolved from the available Maven repositories' /tmp/maven.log 2>/dev/null; then missing=true; fi
         module="$MODULE"
         matches "$module" '[A-Za-z0-9_./-]{1,200}' || module=invalid
         # failureMessages is present only when it holds an entry.

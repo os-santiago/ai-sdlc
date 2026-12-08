@@ -940,6 +940,12 @@ created: `dependencies-key` (the base tree's dependency key could not be
 computed) and `dependencies-unavailable` (the verifier namespace has no
 sealed, bound cache claim `deps-<key>` for the base revision). Fill and seal
 the cache for that revision; see [the dependency cache](dependency-cache.md).
+After the runs, `candidate-dependencies-unavailable` (issue #1082) means the
+candidate's runs failed only because the offline cache and its overlay lack
+an artifact that the candidate's dependency version update needs. The
+diagnostic lines that follow name it. The stop is not a refusal and is not
+repaired; complete the overlay, then retry. See the
+[missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082).
 
 ### The runner's own failure
 

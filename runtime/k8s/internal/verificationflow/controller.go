@@ -47,7 +47,10 @@ const (
 
 // DecisionError is a verified refusal of the candidate: the repository-tests
 // rules decided after their runs completed, or the candidate baseline refused
-// it before any run. The reason is the decision, not an uncertainty.
+// it before any run. The reason is the decision, not an uncertainty. An
+// infrastructure decision (Infrastructure) is the one exception: the rules
+// decided that the runs could not judge the candidate, so it is stopped, not
+// refused.
 type DecisionError struct {
 	Reason string
 	// Secret is set only for the "candidate-secret" refusal. It names the
@@ -69,10 +72,22 @@ type DecisionError struct {
 	CandidateResultSHA256 string
 }
 
+// Infrastructure reports whether the decision is an infrastructure outcome
+// (repositorytests.InfrastructureReason, for example
+// candidate-dependencies-unavailable) rather than a refusal of the
+// candidate: the verifier stops safely as uncertain and logs the reason and
+// the failed runs' operator-only excerpts.
+func (e DecisionError) Infrastructure() bool { return repositorytests.InfrastructureReason(e.Reason) }
+
 // SecretRefusal is the reason of a candidate that adds a credential.
 const SecretRefusal = "candidate-secret"
 
-func (e DecisionError) Error() string { return "verification refused: " + e.Reason }
+func (e DecisionError) Error() string {
+	if e.Infrastructure() {
+		return "verification stopped: " + e.Reason
+	}
+	return "verification refused: " + e.Reason
+}
 
 // ValidBehaviorProof checks the shape every consumer requires of a passed
 // behavior proof for the command.
@@ -236,7 +251,10 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			var refused DecisionError
 			// A refusal is recorded only while the claim is still valid; the
 			// cleanup above may have outlived it.
-			if errors.As(err, &refused) && db.CheckVerificationClaim(stopCtx, claim) == nil {
+			// An infrastructure decision (repositorytests.InfrastructureReason)
+			// is no refusal: it stops as uncertain, without a decision, a
+			// failure record or a repair, like a stop before the runs.
+			if errors.As(err, &refused) && (!refused.Infrastructure() && db.CheckVerificationClaim(stopCtx, claim) == nil) {
 				reason = "comparison-failed"
 			}
 			// A failure summary is recorded with the refusal or not at all;
