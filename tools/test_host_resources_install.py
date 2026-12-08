@@ -27,11 +27,13 @@ QUARKUS_MANIFEST = install.ROOT / 'examples/quarkus-super-heroes-rest-villains.p
 MIB = 1024 ** 2
 Usage = namedtuple('Usage', 'total used free')
 # The quarkus example's planning peak (examples/quarkus.yml with the example
-# manifest): control-plane node 1536 + runtime 3584 + 2 workers x 512 +
-# executors 4096 + reviewers 2048 + three verification runs x (3Gi + 512Mi)
-# 10752 + Tekton controllers 512 + 2 candidate and 2 fetch pods x 3072 +
-# dependency proxy 128 + flow console 256.
-QUARKUS_MIB = 36224
+# manifest examples/quarkus-super-heroes-rest-villains.project.json): the
+# always-on rows, control-plane node 1536 + runtime 3584 + 2 workers x 512 +
+# Tekton controllers 512 + dependency proxy 128 + flow console 256 = 7040,
+# plus the largest station, Tekton CI with 2 candidate and 2 fetch pods x
+# 3072 = 12288 (verification: 3 x (3Gi + 512Mi) = 10752; executors and
+# reviewers: 6144).
+QUARKUS_MIB = 19328
 
 
 def meminfo(directory, total_gib, available_gib):
@@ -187,8 +189,9 @@ class CheckTests(unittest.TestCase):
             old.write_text('MemTotal: 1048576 kB\nMemFree: 1000 kB\n')
             self.assertEqual(host_resources.observe({}, meminfo=old, cpu_count=1)['memAvailableMiB'], 1024)
             old.write_text('nothing\n')
-            with self.assertRaisesRegex(ValueError, 'Cannot read the host memory'):
-                host_resources.observe({}, meminfo=old, cpu_count=1)
+            self.assertEqual(host_resources.observe({}, meminfo=old, cpu_count=1)['memory'], 'not observed')
+            self.assertEqual(host_resources.observe({}, meminfo=Path(directory) / 'absent', cpu_count=1)['memory'],
+                             'not observed')
 
     def test_an_undersized_host_is_refused_with_its_contributors_and_remedies(self):
         chosen = host_resources.selection(profile='verification', workers=2, tekton_quotas={'candidate': 2, 'fetch': 2},
@@ -198,8 +201,8 @@ class CheckTests(unittest.TestCase):
         message = str(refused.exception)
         for text in ('memory: about', 'largest: Tekton CI candidate pods 6.0 GiB', 'has 20.0 GiB available of 32.0 GiB',
                      'stop other workloads', 'lower --workers', 'lower --tekton-ci-candidate-pods',
-                     '--repository-manager-url instead of --repository-manager nexus', '--node-memory',
-                     '--resource-check warn', 'Nothing was changed'):
+                     '--repository-manager-url instead of --repository-manager nexus',
+                     'set --node-memory, the real protection', '--resource-check warn', 'Nothing was changed'):
             self.assertIn(text, message)
 
     def test_a_sized_host_fits(self):
@@ -220,21 +223,54 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((report['verdict'], stderr), ('skipped', ''))
         self.assertNotIn('host', report)
 
-    def test_a_reinstall_only_warns(self):
+    def test_a_reinstall_credits_the_running_cluster(self):
         chosen = host_resources.selection(profile='verification', workers=2, tekton_quotas={'candidate': 2, 'fetch': 2})
-        report, stderr = self.run_check(chosen, self.host(total=16, available=8, free=1), creating=False)
-        self.assertEqual(report['verdict'], 'exceeds')
-        self.assertIn('not enforced: the cluster already exists', stderr)
+        estimated = host_resources.estimate(chosen)
+        host = self.host(total=32, available=13, free=1)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            # The running cluster's 8 GiB already hold part of the workload.
+            report = host_resources.check(chosen, estimated, host, 'enforce', 5, False, None, 8 * 1024)
+        self.assertEqual((report['verdict'], report['clusterMemoryMiB'], report['availableForClusterMiB']),
+                         ('fits', 8192, 21504))
+        self.assertEqual(stderr.getvalue(), '')
+        # Without a reading the reinstall warns, and is never refused.
+        with contextlib.redirect_stderr(stderr):
+            report = host_resources.check(chosen, estimated, host, 'enforce', 5, False)
+        self.assertEqual((report['verdict'], report['clusterMemory']), ('exceeds', 'not observed'))
+        self.assertIn('not enforced: the cluster already exists', stderr.getvalue())
         # Disk counts only for a new cluster.
         self.assertFalse(any(s.startswith('disk') for s in report['shortfalls']))
 
-    def test_cpu_and_disk_shortfalls_are_refused(self):
+    def test_stats_usage_is_parsed(self):
+        for text, mib in (('4.064GB / 58.56GB', 4.064e9 / MIB), ('1.2GiB / 31GiB', 1.2 * 1024), ('512MiB / 2GiB', 512),
+                          ('480.4MB / 58.56GB', 480.4e6 / MIB), ('900kB / 1GB', 900e3 / MIB), ('12B / 1GB', 12 / MIB)):
+            with self.subTest(text=text):
+                self.assertAlmostEqual(host_resources.parse_usage(text), mib)
+        for text in ('', '--', 'n/a / 1GB', '1.2 parsecs'):
+            self.assertIsNone(host_resources.parse_usage(text))
+
+    def test_cpus_only_warn_and_disk_refuses(self):
         chosen = host_resources.selection(profile='verification', tekton_quotas={'candidate': 1, 'fetch': 1},
                                           tekton_repositories=1)
-        with self.assertRaisesRegex(ValueError, 'CPUs: the selected options need at least 6, the host has 2.*fewer features'):
-            self.run_check(chosen, self.host(cpus=2))
+        report, stderr = self.run_check(chosen, self.host(cpus=2))
+        self.assertEqual(report['verdict'], 'fits')
+        self.assertIn('plan 4 CPUs and the host has 2', stderr)
+        self.assertIn('this never refuses', stderr)
         with self.assertRaisesRegex(ValueError, r'disk: the new cluster needs about 28 GiB plus a 5 GiB margin on .* 20.0 GiB free.*free space there'):
             self.run_check(chosen, self.host(free=20))
+
+    def test_unobserved_memory_warns_or_refuses_with_enforce(self):
+        chosen = host_resources.selection()
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_resources.observe({}, meminfo=Path(directory) / 'absent', cpu_count=4)
+        report, stderr = self.run_check(chosen, host, mode='warn')
+        self.assertEqual(report['verdict'], 'exceeds')
+        self.assertEqual(report['host']['memory'], 'not observed')
+        self.assertIn('cannot be observed', stderr)
+        with self.assertRaisesRegex(ValueError, 'cannot be observed.*Linux host with /proc/meminfo'):
+            self.run_check(chosen, host)
+        self.assertIn('host memory not observed', host_resources.summary(report))
 
     def test_paths_on_one_filesystem_share_its_free_space(self):
         chosen = host_resources.selection(workers=1, tekton_quotas={'candidate': 1, 'fetch': 1}, tekton_repositories=1,
@@ -250,8 +286,10 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(report['verdict'], 'fits')
 
     def test_mode_and_margin_options(self):
-        self.assertEqual(host_resources.resolve_mode(None, 'local'), 'enforce')
+        # warn by default for both commands until the figures are calibrated.
+        self.assertEqual(host_resources.resolve_mode(None, 'local'), 'warn')
         self.assertEqual(host_resources.resolve_mode(None, 'plan'), 'warn')
+        self.assertEqual(host_resources.resolve_mode('enforce', 'local'), 'enforce')
         self.assertEqual(host_resources.margin_percent(None), 5)
         self.assertEqual(host_resources.margin_percent(0), 0)
         for value in (-1, 51, True, '5'):
@@ -260,9 +298,9 @@ class CheckTests(unittest.TestCase):
 
 
 class InstallerPreflightTests(unittest.TestCase):
-    """./install.sh local refuses before any effect; plan reports the estimate."""
+    """./install.sh local checks before any effect; plan reports the estimate."""
 
-    def local(self, directory, argv, total=64, available=48, clusters='', cpus=16, free=500):
+    def local(self, directory, argv, total=64, available=48, clusters='', cpus=16, free=500, stats=None):
         calls, stderr, stdout = [], io.StringIO(), io.StringIO()
 
         class Stop(Exception):
@@ -277,6 +315,12 @@ class InstallerPreflightTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, '/var/lib/containers/storage\n' if '--format' in command else '', '')
             if command[1:3] == ['get', 'clusters']:
                 return subprocess.CompletedProcess(command, 0, clusters, '')
+            if command[1:3] == ['get', 'nodes']:
+                return subprocess.CompletedProcess(command, 0, 'ai-sdlc-control-plane\nai-sdlc-worker\n', '')
+            if command[:2] == ['podman', 'stats']:
+                # Read-only: the node containers' current memory use.
+                self.assertEqual(command[-2:], ['ai-sdlc-control-plane', 'ai-sdlc-worker'])
+                return subprocess.CompletedProcess(command, 0 if stats else 125, stats or '', '')
             raise AssertionError('unexpected effect: %s' % command)
 
         def host_prerequisites(*args):
@@ -303,11 +347,13 @@ class InstallerPreflightTests(unittest.TestCase):
                 'prerequisites': prerequisites.call_count, 'observed': observed.call_count}
 
     ARGV = ['--profile', 'verification', '--tekton-ci', '--workers', '2']
+    ENFORCE = ARGV + ['--resource-check', 'enforce']
 
-    def test_an_undersized_host_is_refused_before_any_effect(self):
+    def test_enforce_refuses_an_undersized_host_before_any_effect(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.local(directory, self.ARGV, total=16, available=10)
-        self.assertRegex(str(result['error']), 'cannot hold this installation.*lower --workers.*Nothing was changed')
+            result = self.local(directory, self.ENFORCE, total=16, available=10)
+        self.assertRegex(str(result['error']),
+                         'cannot hold this installation.*set --node-memory.*lower --workers.*Nothing was changed')
         # Only reads ran: the chart preview, the runtime's info and the
         # cluster list; no host change, throwaway container or cluster.
         self.assertEqual([' '.join(c[:2]) for c in result['calls']],
@@ -316,16 +362,17 @@ class InstallerPreflightTests(unittest.TestCase):
 
     def test_a_sized_host_proceeds(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.local(directory, self.ARGV)
+            result = self.local(directory, self.ENFORCE)
         self.assertTrue(result['reached'])
         self.assertEqual(result['observed'], 1)
         self.assertNotIn('Warning', result['stderr'])
 
-    def test_warn_proceeds_with_a_warning(self):
+    def test_the_default_warns_and_proceeds(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.local(directory, self.ARGV + ['--resource-check', 'warn'], total=16, available=10)
+            result = self.local(directory, self.ARGV, total=16, available=10)
         self.assertTrue(result['reached'])
         self.assertIn('Warning: The host cannot hold this installation', result['stderr'])
+        self.assertIn('not enforced: --resource-check warn', result['stderr'])
 
     def test_off_reads_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -334,17 +381,23 @@ class InstallerPreflightTests(unittest.TestCase):
         self.assertEqual(result['observed'], 0)
         self.assertNotIn(['kind', 'get', 'clusters'], result['calls'])
 
-    def test_a_reinstall_warns_instead_of_refusing(self):
+    def test_a_reinstall_credits_the_running_nodes(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.local(directory, self.ARGV, total=16, available=10, clusters='ai-sdlc\n')
-        self.assertTrue(result['reached'])
-        self.assertIn('not enforced: the cluster already exists', result['stderr'])
+            # 10 GiB free plus the 5.2 GB the nodes use now hold the 12.5 GiB peak.
+            credited = self.local(directory, self.ENFORCE, total=16, available=10, clusters='ai-sdlc\n',
+                                  stats='4.064GB / 58.56GB\n1.164GB / 58.56GB\n')
+            unread = self.local(directory, self.ENFORCE, total=16, available=10, clusters='ai-sdlc\n')
+        self.assertTrue(credited['reached'])
+        self.assertNotIn('Warning', credited['stderr'])
+        # Without a reading: a warning, never a refusal.
+        self.assertTrue(unread['reached'])
+        self.assertIn('not enforced: the cluster already exists', unread['stderr'])
 
     def test_a_larger_margin_can_refuse_a_host_that_fits(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.assertTrue(self.local(directory, self.ARGV, total=40, available=26)['reached'])
-            result = self.local(directory, self.ARGV + ['--resource-margin', '30'], total=40, available=26)
-        self.assertIn('plus a 12.0 GiB safety margin', str(result['error']))
+            self.assertTrue(self.local(directory, self.ENFORCE, total=40, available=26)['reached'])
+            result = self.local(directory, self.ENFORCE + ['--resource-margin', '40'], total=40, available=26)
+        self.assertIn('plus a 16.0 GiB safety margin', str(result['error']))
 
     def test_options_are_refused_outside_their_scope(self):
         invalid = [(['status', '--resource-check', 'warn'], 'plan or local on the kind platform'),
@@ -372,14 +425,14 @@ class InstallerPreflightTests(unittest.TestCase):
                 self.assertEqual(install.main(['plan', *argv]), 0)
         return json.loads(stdout.getvalue()), stderr.getvalue()
 
-    def quarkus_argv(self, extra=()):
+    def quarkus_argv(self, extra=(), manifest=QUARKUS_MANIFEST):
         flags = quarkus_flags()
         # Credentials, the model service and the generation budget do not
         # change the resource estimate; the plan cannot read the host's files.
         ignored = {'codex-auth-file', 'model-upstream', 'project-manifest', 'images', 'generation-seconds',
                    'generation-steps', 'generation-answer-tokens', 'generation-tool-calls', 'generation-tool-seconds',
                    'timeout'}
-        argv = ['--project-manifest', str(QUARKUS_MANIFEST)]
+        argv = ['--project-manifest', str(manifest)]
         for name, value in flags.items():
             if name in ignored:
                 continue
@@ -393,26 +446,49 @@ class InstallerPreflightTests(unittest.TestCase):
         plan, stderr = self.plan(self.quarkus_argv())
         budget = plan['resourceBudget']
         self.assertEqual((budget['check'], budget['memoryMarginPercent']), ('warn', 5))
-        self.assertEqual(budget['estimate']['memoryMiB'], QUARKUS_MIB)
-        self.assertEqual(budget['estimate']['cpus'], 8)
-        self.assertEqual(budget['estimate']['diskGiB'], {'containerStorage': 47, 'caches': 10})
-        self.assertEqual(budget['estimate']['contributors'][0]['component'], 'verificationRuns')
-        self.assertIn('Host resources: planning peak 35.4 GiB of memory', stderr)
+        estimate = budget['estimate']
+        self.assertEqual(estimate['memoryMiB'], QUARKUS_MIB)
+        self.assertEqual(estimate['peakStation'], 'ci')
+        self.assertEqual(estimate['stations'], {'verification': {'memoryMiB': 10752, 'cpus': 1},
+                                                'ci': {'memoryMiB': 12288, 'cpus': 2.0},
+                                                'execution': {'memoryMiB': 6144, 'cpus': 1.5}})
+        self.assertEqual(estimate['cpus'], 5)
+        self.assertEqual(estimate['diskGiB'], {'containerStorage': 47, 'caches': 10})
+        rows = {c['component']: c for c in estimate['contributors']}
+        self.assertFalse(rows['verificationRuns']['counted'])
+        self.assertTrue(rows['tektonCandidatePod']['counted'])
+        self.assertEqual(rows['verificationRuns']['source'], 'quota')
+        self.assertIn('Host resources: planning peak 18.9 GiB of memory', stderr)
+        self.assertIn('largest station: ci', stderr)
         self.assertIn(': fits', stderr)
         # The plan stays deterministic: no host observation in its output.
         self.assertNotIn('host', budget)
 
-    def test_the_quarkus_example_with_nexus_is_refused_by_the_dry_run_check(self):
-        # The 2026-12-07 recreate: the example plus the in-cluster manager on
-        # a host with 39 GiB free.
-        argv = self.quarkus_argv(['--repository-manager', 'nexus', '--repository-manager-accept-terms'])
-        plan, stderr = self.plan(argv, total=56, available=39)
-        self.assertEqual(plan['resourceBudget']['estimate']['memoryMiB'], QUARKUS_MIB + 2112)
-        self.assertIn('Warning: The host cannot hold this installation', stderr)
-        with self.assertRaisesRegex(ValueError, '--repository-manager-url instead of --repository-manager nexus'):
-            self.plan(argv + ['--resource-check', 'enforce'], total=56, available=39)
-        # Without the manager the same host holds the example.
-        self.plan(self.quarkus_argv(['--resource-check', 'enforce']), total=56, available=39)
+    def test_the_real_shaped_quarkus_configuration_with_nexus_fits_a_54_gib_host(self):
+        # The operating quarkus environment: the example flags plus the
+        # in-cluster manager, and a manifest like the one it runs (two
+        # PostgreSQL services per verification run, browser CI modules).
+        manifest = json.loads(QUARKUS_MANIFEST.read_text())
+        heroes = dict(manifest['verification']['services'][0], name='heroes-db', port=5433,
+                      env=dict(manifest['verification']['services'][0]['env'], POSTGRES_DB='heroes_database'))
+        manifest['verification']['services'].append(heroes)
+        manifest['tekton']['modules']['rest-villains']['browser'] = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'quarkus.project.json'
+            path.write_text(json.dumps(manifest))
+            argv = self.quarkus_argv(['--repository-manager', 'nexus', '--repository-manager-accept-terms',
+                                      '--resource-check', 'enforce'], manifest=path)
+            plan, stderr = self.plan(argv, total=54, available=40)
+            # An undersized host still gets the remedies, the manager among them.
+            _, small = self.plan(argv[:-2], total=32, available=16)
+        estimate = plan['resourceBudget']['estimate']
+        # Always-on 7040 + manager 2112, plus the CI station 12288 + browser 2048
+        # (verification: 3 x (3Gi + 2 x 512Mi) = 12288).
+        self.assertEqual(estimate['memoryMiB'], 7040 + 2112 + 12288 + 2048)
+        self.assertEqual(estimate['stations']['verification']['memoryMiB'], 12288)
+        self.assertIn(': fits', stderr)
+        self.assertNotIn('Warning: The host cannot hold', stderr)
+        self.assertIn('--repository-manager-url instead of --repository-manager nexus', small)
 
 
 if __name__ == '__main__':

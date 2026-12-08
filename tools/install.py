@@ -691,7 +691,7 @@ def _main(argv, stack):
     parser.add_argument('--node-memory', help='Optional memory cap of each kind node that runs sandboxed pods (the single node, or each worker), for example 12g; off by default; kind only')
     parser.add_argument('--node-cpus', help='Optional CPU cap of each kind node that runs sandboxed pods (the single node, or each worker), for example 8 or 6.5; off by default; kind only')
     parser.add_argument('--console-images', type=Path, help='Reviewed console-images.json from tools/install_images.py --include-console; default: beside the image lock')
-    parser.add_argument('--resource-check', choices=['enforce', 'warn', 'off'], help='Host memory, CPU and disk preflight against the planning peak of the selected options (docs/operations/kind-node-resources.md#host-resource-budget): enforce refuses a new cluster the host cannot hold before any effect, warn reports it, off skips it; default enforce for local and warn for plan (plan --resource-check enforce is the dry-run check); kind only')
+    parser.add_argument('--resource-check', choices=['enforce', 'warn', 'off'], help='Host memory, CPU and disk preflight against the planning peak of the selected options (docs/operations/kind-node-resources.md#host-resource-budget): warn (default) reports a shortfall and continues, enforce refuses a new cluster whose memory or disk the host cannot hold before any effect (opt-in until the figures are calibrated; plan --resource-check enforce is the dry-run check), off skips it; CPUs only warn; kind only')
     parser.add_argument('--resource-margin', type=int, help='Memory kept free on top of the planning peak, in percent of the host memory (0-50, default 5); requires the check')
     parser.add_argument('--generation-seconds', type=int, help='Generation time budget in seconds (600-1800, default 600); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-64, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
@@ -1521,9 +1521,26 @@ def container_storage(provider):
     return Path(root) if root.startswith('/') else None
 
 
+def cluster_memory(provider, kind, cluster, env):
+    """MiB the running cluster's node containers use now, read-only from
+    `stats`; None when it cannot be read."""
+    names = run([kind, 'get', 'nodes', '--name', cluster], env=env, capture_output=True, check=False)
+    names = [n for n in names.stdout.split() if n.startswith(cluster + '-')] if names.returncode == 0 else []
+    if not names:
+        return None
+    result = run([provider, 'stats', '--no-stream', '--format', '{{.MemUsage}}', *names],
+                 capture_output=True, check=False, timeout=60)
+    lines = [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+    used = [host_resources.parse_usage(line) for line in lines]
+    if len(used) != len(names) or None in used:
+        return None
+    return int(sum(used))
+
+
 def resource_preflight(provider, kind, cluster, state, resources, mode, margin):
-    """The host resource check of local: enforced for a new cluster, a
-    warning on a reinstall (docs/operations/kind-node-resources.md)."""
+    """The host resource check of local: before any effect; with enforce it
+    refuses only a new cluster. A reinstall credits the memory the running
+    cluster uses now (docs/operations/kind-node-resources.md)."""
     if mode == 'off':
         return host_resources.check(resources['selection'], resources['estimate'], None, mode, margin)
     env = dict(os.environ, KIND_EXPERIMENTAL_PROVIDER=provider)
@@ -1531,8 +1548,9 @@ def resource_preflight(provider, kind, cluster, state, resources, mode, margin):
     shared = resources['selection']['sharedStorage']
     host = host_resources.observe({'containerStorage': container_storage(provider),
                                    'caches': state / 'shared' if shared else None})
+    used = None if creating else cluster_memory(provider, kind, cluster, env)
     return host_resources.check(resources['selection'], resources['estimate'], host, mode, margin, creating,
-                                resources['nodeMemory'])
+                                resources['nodeMemory'], used)
 
 
 def previous_repository_manager(state):

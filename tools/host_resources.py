@@ -8,15 +8,19 @@ manager, full Maven dependency fills and verification pods at once).
 
 The committed budget table (runtime/k8s/deploy/local/resource-budget.json)
 gives a planning peak of memory, CPUs and disk for every feature the options
-select. ``estimate`` sums the selected rows; ``observe`` reads the host
-(/proc/meminfo, the CPU count, free disk); ``check`` compares the two and
-refuses, warns or does nothing (--resource-check enforce|warn|off). See
+select, with the source of each number (limit, quota, estimate, measured or
+option). The always-on rows (nodes, runtime, controllers and services) are
+summed; of the work stations (a verification triple, the Tekton CI pods, a
+generation with its review) only the largest counts, because they are not all
+at their peak at once. ``estimate`` builds that figure, ``observe`` reads the
+host, ``check`` compares the two (--resource-check warn|enforce|off). See
 docs/operations/kind-node-resources.md#host-resource-budget.
 """
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -27,22 +31,28 @@ POLICY = ROOT / 'runtime/k8s/deploy/local/resource-budget.json'
 MODES = ('enforce', 'warn', 'off')
 MIB = 1024 ** 2
 GIB = 1024 ** 3
-FIELDS = {'label', 'node', 'disk', 'memoryMiB', 'cpus', 'diskGiB', 'basis'}
+FIELDS = {'label', 'node', 'disk', 'station', 'source', 'memoryMiB', 'cpus', 'diskGiB', 'basis'}
+SOURCES = ('limit', 'quota', 'estimate', 'measured', 'option')
+STATIONS = ('verification', 'ci', 'execution')
 COMPONENTS = ('controlPlaneNode', 'runtime', 'workerNode', 'sandboxExecution', 'independentReview', 'verificationRuns',
               'tektonControllers', 'tektonCandidatePod', 'tektonFetchPod', 'tektonCache', 'browserPipelines',
               'repositoryManager', 'dependencyProxy', 'flowConsole', 'delivery', 'dependencyOverlay')
 # The repository manager's memory is the constant its own budget check uses
 # (repository_manager_install.memory_budget): one number, never repeated.
 REPOSITORY_MANAGER_MIB = repository_manager_install.MEMORY_MIB + repository_manager_install.SIDECAR_MIB
+NODE_MEMORY_ADVICE = ('--node-memory caps the sandbox nodes, so pods past the cap are killed inside the node '
+                      'instead of host processes')
 
 
 def policy():
     value = json.loads(POLICY.read_text())
     components = value.get('components')
     if (value.get('version') != 1
-            or set(value) != {'version', 'memoryMarginPercent', 'diskMarginGiB', 'components'}
+            or set(value) != {'version', 'memoryMarginPercent', 'diskMarginGiB', 'stations', 'components'}
             or type(value['memoryMarginPercent']) is not int or not 0 <= value['memoryMarginPercent'] <= 50
             or type(value['diskMarginGiB']) is not int or not 0 <= value['diskMarginGiB'] <= 100
+            or not isinstance(value['stations'], dict) or tuple(value['stations']) != STATIONS
+            or not all(isinstance(v, str) for v in value['stations'].values())
             or not isinstance(components, dict) or tuple(components) != COMPONENTS):
         raise ValueError('Unsupported host resource budget policy')
     for name, row in components.items():
@@ -51,17 +61,19 @@ def policy():
         numbers = [row.get(key) for key in expected if key in ('memoryMiB', 'toolchainMemoryMiB', 'cpus', 'diskGiB')]
         if (set(row) != expected or row['node'] not in ('controlPlane', 'sandbox')
                 or row['disk'] not in ('containerStorage', 'caches')
+                or row['station'] not in (None,) + STATIONS or row['source'] not in SOURCES
+                or (row['station'] is not None and row['node'] != 'sandbox')
                 or not isinstance(row['label'], str) or not isinstance(row['basis'], str)
                 or any(type(n) not in (int, float) or isinstance(n, bool) or n < 0 for n in numbers)):
             raise ValueError('Invalid host resource budget row: ' + name)
     return value
 
 
-def resolve_mode(mode, command):
-    """enforce by default for local, warn for plan (a plan is often reviewed
-    on another machine; plan --resource-check enforce is the dry-run check)."""
+def resolve_mode(mode, command=None):
+    """warn by default for plan and local until the planning figures are
+    calibrated against measured peaks; enforce is opt-in."""
     if mode is None:
-        return 'enforce' if command == 'local' else 'warn'
+        return 'warn'
     if mode not in MODES:
         raise ValueError('--resource-check takes enforce, warn or off')
     return mode
@@ -128,14 +140,17 @@ def selection(profile='maintenance', independent_review=False, workers=0, tekton
 
 
 def estimate(chosen, node_memory=None):
-    """Planning peak of the selected rows. Memory on nodes that --node-memory
-    caps counts at most the caps: past them the node's own pods are killed,
-    not the host's processes. Disk splits into the container storage (node
-    images and node-local volumes) and the shared cache directory when the
-    cluster has shared storage."""
+    """Planning peak of the selected rows: every always-on row plus the
+    largest work station (by memory). Memory on nodes that --node-memory caps
+    counts at most the caps: past them the node's own pods are killed, not
+    the host's processes. Disk sums every row (images and claims persist) and
+    splits into the container storage and, with shared storage, the shared
+    cache directory."""
     table = policy()['components']
-    contributors, memory = [], {'controlPlane': 0, 'sandbox': 0}
-    cpus, disk = 0.0, {'containerStorage': 0, 'caches': 0}
+    rows, cpus_always = [], 0.0
+    memory = {'controlPlane': 0, 'sandbox': 0}
+    stations = {name: {'memoryMiB': 0, 'cpus': 0.0} for name in STATIONS}
+    disk = {'containerStorage': 0, 'caches': 0}
     for name in COMPONENTS:
         count = chosen['counts'][name]
         if not count:
@@ -143,15 +158,27 @@ def estimate(chosen, node_memory=None):
         row = dict(table[name], **chosen['overrides'].get(name, {}))
         row_memory = REPOSITORY_MANAGER_MIB if name == 'repositoryManager' else row['memoryMiB']
         entry = {'component': name, 'label': row['label'], 'count': count, 'memoryMiB': row_memory * count,
-                 'cpus': round(row['cpus'] * count, 2), 'diskGiB': row['diskGiB'] * count}
-        contributors.append(entry)
-        memory[row['node']] += entry['memoryMiB']
-        cpus += row['cpus'] * count
+                 'cpus': round(row['cpus'] * count, 2), 'diskGiB': row['diskGiB'] * count,
+                 'station': row['station'], 'source': row['source']}
+        rows.append(entry)
+        if row['station'] is None:
+            memory[row['node']] += entry['memoryMiB']
+            cpus_always += row['cpus'] * count
+        else:
+            stations[row['station']]['memoryMiB'] += entry['memoryMiB']
+            stations[row['station']]['cpus'] += row['cpus'] * count
         location = 'caches' if row['disk'] == 'caches' and chosen['sharedStorage'] else 'containerStorage'
         disk[location] += entry['diskGiB']
+    active = {name: s for name, s in stations.items() if s['memoryMiB'] or s['cpus']}
+    peak = max(active, key=lambda name: (active[name]['memoryMiB'], -STATIONS.index(name))) if active else None
+    for entry in rows:
+        entry['counted'] = entry['station'] is None or entry['station'] == peak
+    memory['sandbox'] += stations[peak]['memoryMiB'] if peak else 0
     total = memory['controlPlane'] + memory['sandbox']
-    result = {'memoryMiB': total, 'cpus': math.ceil(round(cpus, 2)), 'diskGiB': disk,
-              'contributors': sorted(contributors, key=lambda c: (-c['memoryMiB'], c['component']))}
+    result = {'memoryMiB': total, 'cpus': math.ceil(round(cpus_always + (stations[peak]['cpus'] if peak else 0), 2)),
+              'diskGiB': disk, 'peakStation': peak,
+              'stations': {name: {'memoryMiB': s['memoryMiB'], 'cpus': round(s['cpus'], 2)} for name, s in active.items()},
+              'contributors': sorted(rows, key=lambda c: (not c['counted'], -c['memoryMiB'], c['component']))}
     if node_memory is not None:
         cap_mib = node_memory // MIB
         workers = chosen['workers']
@@ -173,14 +200,17 @@ def estimate(chosen, node_memory=None):
 
 
 def read_meminfo(path=Path('/proc/meminfo')):
+    """MemTotal and MemAvailable in bytes, or None when the file is missing
+    or unreadable (a non-Linux host)."""
     values = {}
-    for line in Path(path).read_text().splitlines():
-        name, _, rest = line.partition(':')
-        if name in ('MemTotal', 'MemAvailable') and rest.split():
-            values[name] = int(rest.split()[0]) * 1024
-    if 'MemTotal' not in values:
-        raise ValueError('Cannot read the host memory from ' + str(path))
-    return values
+    try:
+        for line in Path(path).read_text().splitlines():
+            name, _, rest = line.partition(':')
+            if name in ('MemTotal', 'MemAvailable') and rest.split():
+                values[name] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError):
+        return None
+    return values if 'MemTotal' in values else None
 
 
 def _existing(path):
@@ -192,8 +222,8 @@ def _existing(path):
 
 def observe(paths, meminfo=Path('/proc/meminfo'), cpu_count=None, disk_usage=shutil.disk_usage):
     """The host's memory, CPUs and free disk on each named path (the nearest
-    existing ancestor of a path that does not exist yet). A None path is
-    reported as not observed."""
+    existing ancestor of a path that does not exist yet). A None path, or
+    memory without /proc/meminfo, is reported as not observed."""
     memory = read_meminfo(meminfo)
     if cpu_count is None:
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
@@ -204,10 +234,27 @@ def observe(paths, meminfo=Path('/proc/meminfo'), cpu_count=None, disk_usage=shu
         existing = _existing(path)
         disks[name] = {'path': str(path), 'freeGiB': round(disk_usage(existing).free / GIB, 1),
                        'device': os.stat(existing).st_dev}
-    return {'memTotalMiB': memory['MemTotal'] // MIB,
-            # Kernels before 3.14 lack MemAvailable; MemTotal is then the bound.
-            'memAvailableMiB': memory.get('MemAvailable', memory['MemTotal']) // MIB,
-            'cpus': cpu_count, 'disk': disks}
+    host = {'cpus': cpu_count, 'disk': disks}
+    if memory is None:
+        host['memory'] = 'not observed'
+    else:
+        host['memTotalMiB'] = memory['MemTotal'] // MIB
+        # Kernels before 3.14 lack MemAvailable; MemTotal is then the bound.
+        host['memAvailableMiB'] = memory.get('MemAvailable', memory['MemTotal']) // MIB
+    return host
+
+
+UNITS = {'b': 1, 'kb': 1000, 'kib': 1024, 'mb': 1000 ** 2, 'mib': MIB, 'gb': 1000 ** 3, 'gib': GIB,
+         'tb': 1000 ** 4, 'tib': 1024 ** 4}
+
+
+def parse_usage(text):
+    """The used part of a `podman stats`/`docker stats` MemUsage cell
+    ("1.2GiB / 31GiB", "4.064GB / 58.56GB") in MiB, or None."""
+    match = re.fullmatch(r'\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGtT]i?[bB]|[bB])\s*(/.*)?', text or '')
+    if not match:
+        return None
+    return float(match.group(1)) * UNITS[match.group(2).lower()] / MIB
 
 
 def _gib(mib):
@@ -219,6 +266,9 @@ def remedies(chosen, kinds, node_memory=None):
     counts = chosen['counts']
     result = []
     if 'memory' in kinds:
+        if node_memory is None:
+            result.append('set --node-memory, the real protection against a host out-of-memory kill ('
+                          + NODE_MEMORY_ADVICE + ')')
         result.append('stop other workloads on the host to free memory')
         if chosen['workers']:
             result.append('lower --workers (each worker adds its node and, with shared storage, one more of each '
@@ -228,57 +278,71 @@ def remedies(chosen, kinds, node_memory=None):
         if counts['repositoryManager']:
             result.append('use an existing manager with --repository-manager-url instead of --repository-manager '
                           'nexus (%d MiB in the cluster)' % REPOSITORY_MANAGER_MIB)
-        if node_memory is None:
-            result.append('cap the sandbox nodes with --node-memory, so the cluster cannot take more than the caps '
-                          'from the host')
-    if 'cpu' in kinds:
-        result.append('use a host with more CPUs, or select fewer features')
     if 'disk' in kinds:
         result.append('free space there (for example unused container images) or move the container storage to a '
                       'larger filesystem')
-    result.append('or accept the risk with --resource-check warn')
+    if 'observation' in kinds:
+        result.append('run on a Linux host with /proc/meminfo, or use --resource-check warn or off')
     return result
 
 
-def check(chosen, estimated, host, mode, margin, creating=True, node_memory=None):
-    """Compare the estimate with the host. Returns the report; raises
-    ValueError when mode is enforce, the run creates the cluster and the host
-    is short. A reinstall only warns: the cluster already runs its workload,
-    so refusing would not lower it. Disk counts only for a new cluster, whose
-    images and volumes do not exist yet."""
+def check(chosen, estimated, host, mode, margin, creating=True, node_memory=None, cluster_memory_mib=None):
+    """Compare the estimate with the host and return the report.
+
+    Memory and disk shortfalls warn; with enforce they refuse a run that
+    creates the cluster (ValueError). A CPU shortfall only warns: too few CPUs
+    slow the work down but kill nothing. On a reinstall the memory the
+    running cluster uses now (cluster_memory_mib, read from its node
+    containers) is credited to the available memory, since the estimate
+    already includes that workload; disk counts only for a new cluster, and a
+    reinstall is never refused. Host memory that cannot be observed (no
+    /proc/meminfo) is reported; enforce then refuses."""
     report = {'mode': mode, 'estimate': {'memoryMiB': estimated['memoryMiB'], 'cpus': estimated['cpus'],
-                                         'diskGiB': estimated['diskGiB']}}
+                                         'diskGiB': estimated['diskGiB'], 'peakStation': estimated['peakStation']}}
     if mode == 'off':
         report['verdict'] = 'skipped'
         return report
-    margin_mib = host['memTotalMiB'] * margin // 100
     public_host = dict(host, disk={name: {k: v for k, v in d.items() if k != 'device'} for name, d in host['disk'].items()})
-    report.update(host=public_host, memoryMarginMiB=margin_mib, diskMarginGiB=policy()['diskMarginGiB'],
-                  newCluster=creating)
+    report.update(host=public_host, diskMarginGiB=policy()['diskMarginGiB'], newCluster=creating)
+    notes = []
     if 'nodeMemoryCap' in estimated:
         report['nodeMemoryCap'] = estimated['nodeMemoryCap']
         if 'warning' in estimated['nodeMemoryCap']:
-            print('Warning: ' + estimated['nodeMemoryCap']['warning'], file=sys.stderr)
+            notes.append(estimated['nodeMemoryCap']['warning'])
     unobserved = sorted(set(estimated['diskGiB']) - set(host['disk']))
     if unobserved:
         # plan reads no container runtime; local reads its storage root.
         report['diskNotObserved'] = unobserved
     shortfalls, kinds = [], set()
-    need = estimated['memoryMiB'] + margin_mib
-    if need > host['memAvailableMiB']:
-        largest = ', '.join('%s %s' % (c['label'], _gib(c['memoryMiB']))
-                            for c in estimated['contributors'][:4] if c['memoryMiB'])
-        capped = (' (capped by --node-memory from %s)' % _gib(estimated['nodeMemoryCap']['uncappedMemoryMiB'])
-                  if 'nodeMemoryCap' in estimated else '')
-        kinds.add('memory')
-        shortfalls.append('memory: about %s at the planning peak%s (largest: %s) plus a %s safety margin, but the host '
-                          'has %s available of %s'
-                          % (_gib(estimated['memoryMiB']), capped, largest, _gib(margin_mib),
-                             _gib(host['memAvailableMiB']), _gib(host['memTotalMiB'])))
+    if 'memTotalMiB' not in host:
+        kinds.add('observation')
+        shortfalls.append('memory: the host memory cannot be observed (no readable /proc/meminfo)')
+    else:
+        margin_mib = host['memTotalMiB'] * margin // 100
+        report['memoryMarginMiB'] = margin_mib
+        available = host['memAvailableMiB']
+        credit = ''
+        if not creating:
+            if cluster_memory_mib is None:
+                report['clusterMemory'] = 'not observed'
+            else:
+                report['clusterMemoryMiB'] = cluster_memory_mib
+                available += cluster_memory_mib
+                credit = ' (including the %s the running cluster uses now)' % _gib(cluster_memory_mib)
+        report['availableForClusterMiB'] = available
+        if estimated['memoryMiB'] + margin_mib > available:
+            counted = [c for c in estimated['contributors'] if c['counted'] and c['memoryMiB']]
+            largest = ', '.join('%s %s' % (c['label'], _gib(c['memoryMiB'])) for c in counted[:4])
+            capped = (' (capped by --node-memory from %s)' % _gib(estimated['nodeMemoryCap']['uncappedMemoryMiB'])
+                      if 'nodeMemoryCap' in estimated else '')
+            kinds.add('memory')
+            shortfalls.append('memory: about %s at the planning peak%s (largest: %s) plus a %s safety margin, but '
+                              'the host has %s available%s of %s'
+                              % (_gib(estimated['memoryMiB']), capped, largest, _gib(margin_mib), _gib(available),
+                                 credit, _gib(host['memTotalMiB'])))
     if estimated['cpus'] > host['cpus']:
-        kinds.add('cpu')
-        shortfalls.append('CPUs: the selected options need at least %d, the host has %d'
-                          % (estimated['cpus'], host['cpus']))
+        notes.append('the selected options plan %d CPUs and the host has %d: work will be slower; this never refuses'
+                     % (estimated['cpus'], host['cpus']))
     if creating:
         # Paths on one filesystem share its free space.
         devices = {}
@@ -295,6 +359,10 @@ def check(chosen, estimated, host, mode, margin, creating=True, node_memory=None
                 shortfalls.append('disk: the new cluster needs about %d GiB plus a %d GiB margin on %s, which has '
                                   '%.1f GiB free' % (entry['need'], report['diskMarginGiB'], ' and '.join(entry['paths']),
                                                      entry['free']))
+    if notes:
+        report['notes'] = notes
+        for note in notes:
+            print('Warning: ' + note, file=sys.stderr)
     report['verdict'] = 'exceeds' if shortfalls else 'fits'
     if not shortfalls:
         return report
@@ -304,8 +372,9 @@ def check(chosen, estimated, host, mode, margin, creating=True, node_memory=None
                + '. Remedies: ' + '; '.join(report['remedies'])
                + '. See docs/operations/kind-node-resources.md#host-resource-budget')
     if mode == 'enforce' and creating:
-        raise ValueError(message + '. Nothing was changed.')
-    report['warning'] = message if creating else message + ' (not enforced: the cluster already exists)'
+        raise ValueError(message + '. Nothing was changed; rerun with --resource-check warn to accept the risk.')
+    report['warning'] = message + (' (not enforced: --resource-check %s)' % mode if creating
+                                   else ' (not enforced: the cluster already exists)')
     print('Warning: ' + report['warning'], file=sys.stderr)
     return report
 
@@ -314,7 +383,10 @@ def summary(report):
     """One line for the plan's standard error."""
     if report['verdict'] == 'skipped':
         return 'Host resources: check off'
-    host = report['host']
-    return ('Host resources: planning peak %s of memory (+%s margin), %d CPUs; host %s available of %s, %d CPUs: %s'
-            % (_gib(report['estimate']['memoryMiB']), _gib(report['memoryMarginMiB']), report['estimate']['cpus'],
-               _gib(host['memAvailableMiB']), _gib(host['memTotalMiB']), host['cpus'], report['verdict']))
+    host, estimate = report['host'], report['estimate']
+    memory = ('host memory not observed' if 'memTotalMiB' not in host
+              else 'host %s available of %s' % (_gib(host['memAvailableMiB']), _gib(host['memTotalMiB'])))
+    margin = ' (+%s margin)' % _gib(report['memoryMarginMiB']) if 'memoryMarginMiB' in report else ''
+    return ('Host resources: planning peak %s of memory%s (largest station: %s), %d CPUs; %s, %d CPUs: %s'
+            % (_gib(estimate['memoryMiB']), margin, estimate['peakStation'] or 'none', estimate['cpus'], memory,
+               host['cpus'], report['verdict']))
