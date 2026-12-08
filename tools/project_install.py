@@ -124,16 +124,23 @@ NODE_PORTS = range(30000, 32768)
 def delivery_node_port(manifest):
     """The first delivery module, in declaration order, that declares the
     NodePort its production Service listens on: {'module', 'nodePort'}, or
-    None when no module declares one. The pinned migrator validates the
-    field strictly; a malformed value is refused here before any effect."""
+    None when no module declares one. Every module's nodePort is checked as
+    the pinned migrator checks it (absent or 0, else an integer node port,
+    distinct across modules), so plan refuses a malformed one before any
+    effect."""
+    first, seen = None, set()
     for module in (manifest.get('delivery') or {}).get('modules') or []:
         port = module.get('nodePort') if isinstance(module, dict) else None
-        if port is None or port == 0:
+        if port is None or (type(port) is int and port == 0):
             continue
         if type(port) is not int or port not in NODE_PORTS:
             raise ValueError('The project manifest delivery.modules[].nodePort must be a node port from 30000 to 32767')
-        return {'module': module.get('name'), 'nodePort': port}
-    return None
+        if port in seen:
+            raise ValueError('The project manifest delivery.modules[].nodePort values must be distinct')
+        seen.add(port)
+        if first is None:
+            first = {'module': module.get('name'), 'nodePort': port}
+    return first
 
 
 # The pinned in-cluster delivery registry (deploy/ansible production role,

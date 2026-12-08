@@ -10,11 +10,13 @@ ai_sdlc_delete_shared_dir: true
 # ./install.sh local flags: name (without --) -> value. true adds the bare
 # flag, false or null omits it, a list repeats it. --cluster and --provider
 # come from ai_sdlc_cluster and ai_sdlc_provider. Values are paths, never
-# credentials. See examples/quarkus.yml for a recorded flag set. With
-# delivery and flow-console, leave production-url unset on kind: the
-# installer derives it on every run from the control-plane node address and
-# the project manifest's delivery.modules[].nodePort, so a recreated cluster
-# never keeps a stale address.
+# credentials. See examples/quarkus.yml for a recorded flag set. When the
+# flags set both delivery and flow-console, leave production-url unset on
+# kind: the installer derives it on every run from the control-plane node
+# address and the project manifest's delivery.modules[].nodePort, so a
+# recreated cluster never keeps a stale address. Without delivery nothing is
+# derived, and the console shows a production link only when production-url
+# is set.
 ai_sdlc_install_flags: {}
 # Filled per-run evaluation manifest (tools/evaluation/eval_repos.py create).
 # When set, the installer runs through eval_repos.py install, which takes

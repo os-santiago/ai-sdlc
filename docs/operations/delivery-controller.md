@@ -77,7 +77,8 @@ go stale when the cluster is recreated and the node address changes:
   quarkus example declares 30084 for `rest-villains`, which is the
   production role's NodePort.
 - **Address:** the `InternalIP` of the kind node `<cluster>-control-plane`,
-  read-only with `kubectl get node` on every `local` run. kind sets it to
+  read-only with `kubectl get node` on every `local` run, right after the
+  cluster's ownership is checked. kind sets it to
   the node container's address on its network, which the host reaches.
 - **URL:** `http://<address>:<nodePort>/`, checked against the chart's
   grammar and printed to standard error as `productionUrl`.
@@ -97,10 +98,11 @@ get a link, declare a `nodePort` or pass `--production-url`:
 |---|---|---|
 | `production-url-no-node-port` | No delivery module declares a `nodePort` | Warning; no link |
 | `production-url-not-kind` | The target is not a kind cluster (delivery needs `--tekton-ci`, which is kind-only today) | Warning; no link |
-| `production-url-no-node-address` | A `nodePort` is declared, but `local` cannot read an IPv4 `InternalIP` on the control-plane node | Refused after the cluster is ready, before the chart is applied |
+| `production-url-no-node-address` | A `nodePort` is declared, but `local` cannot read an IPv4 `InternalIP` on the control-plane node | Refused once the cluster exists and its ownership is checked, before any namespace, Tekton, Secret, identity or chart change |
 
-A `nodePort` outside 30000–32767, or one that is not an integer, is refused
-before any effect. The pinned migrator also validates it.
+Every module's `nodePort` is checked before any effect, also by `plan`. A
+value outside 30000–32767, one that is not an integer, or one that two
+modules share is refused. The pinned migrator also validates it.
 
 The installer creates the database credential the same way as the flow
 console's:

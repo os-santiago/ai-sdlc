@@ -241,13 +241,29 @@ class DeliveryOptionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
             for name, port in (('container-port', 8084), ('below', 29999), ('above', 32768), ('text', '30084'),
-                               ('boolean', True), ('negative', -1)):
+                               ('boolean', True), ('false', False), ('negative', -1)):
                 module = dict(manifest['delivery']['modules'][0], nodePort=port)
                 path = Path(directory) / (name + '.json')
                 path.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], modules=[module]))))
                 argv = ['plan', *SCOPE, '--tekton-ci', '--delivery', '--flow-console', '--project-manifest', str(path)]
                 with self.subTest(port=port), self.assertRaisesRegex(ValueError, 'node port from 30000 to 32767'):
                     install.main(argv)
+            # Every module is checked, not only the first that declares one,
+            # and the ports are distinct, as the migrator requires.
+            first = manifest['delivery']['modules'][0]
+            second = dict(first, name='rest-heroes', deployment='rest-heroes')
+            for name, ports, message in (('later-invalid', (30084, 8083), 'node port from 30000 to 32767'),
+                                         ('duplicate', (30084, 30084), 'must be distinct')):
+                modules = [dict(first, nodePort=ports[0]), dict(second, nodePort=ports[1])]
+                path = Path(directory) / (name + '.json')
+                path.write_text(json.dumps(dict(manifest, delivery=dict(manifest['delivery'], modules=modules))))
+                argv = ['plan', *SCOPE, '--tekton-ci', '--delivery', '--flow-console', '--project-manifest', str(path)]
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                    install.main(argv)
+            # A module without one beside a module with one is fine.
+            self.assertEqual(install.project_install.delivery_node_port(dict(manifest, delivery=dict(
+                manifest['delivery'], modules=[dict(first, nodePort=0), dict(second, nodePort=30083)]))),
+                {'module': 'rest-heroes', 'nodePort': 30083})
             tools.assert_not_called()
             run.assert_not_called()
 
@@ -275,8 +291,9 @@ class DeliveryOptionTests(unittest.TestCase):
     def test_local_install_passes_the_namespace_and_sets_the_values_switch(self):
         class ChartApplied(Exception):
             pass
-        def local(*options, compile_error=None, node_address='10.89.0.117'):
-            captured = {'events': [], 'node_reads': 0}
+        def local(*options, compile_error=None, node_address='10.89.0.117', captured=None):
+            captured = captured if captured is not None else {}
+            captured.update({'events': [], 'node_reads': 0})
             with tempfile.TemporaryDirectory() as directory:
                 state = Path(directory) / 'ai-sdlc' / 'delivery-fixture'
                 def run(command, **kwargs):
@@ -388,11 +405,16 @@ class DeliveryOptionTests(unittest.TestCase):
             unlinked = local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
                              '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'),
                              '--project-manifest', str(bare))
-            # A declared nodePort with an unreadable address is refused
-            # before the chart is applied.
+            # A declared nodePort with an unreadable address is refused once
+            # the cluster is ours, before any namespace, Tekton, Secret,
+            # identity or chart effect.
+            partial = {}
             with self.assertRaisesRegex(ValueError, 'production-url-no-node-address'):
                 local('--delivery', '--delivery-images', str(Path(pins) / 'delivery-images.json'),
-                      '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'), node_address='')
+                      '--flow-console', '--console-images', str(Path(pins) / 'console-images.json'), node_address='',
+                      captured=partial)
+            self.assertEqual([e if isinstance(e, str) else e[0] for e in partial['events']], ['compile', 'kind-create'])
+            self.assertEqual(partial['node_reads'], 1)
         self.assertEqual(shown['values']['console'], {'enabled': True, 'digest': 'sha256:' + 'c' * 64,
                                                       'outerLoop': True, 'productionUrl': 'http://10.89.0.86:30084/'})
         # The explicit flag wins: the node is not read.

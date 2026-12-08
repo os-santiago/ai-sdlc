@@ -266,7 +266,7 @@ def console_options(args, delivery, production_url=None):
 PRODUCTION_ADDRESS_PLACEHOLDER = '192.0.2.1'
 
 
-def production_url_source(platform, project_manifest):
+def production_url_source(target_platform, project_manifest):
     """Where a derived production URL comes from, when --delivery and
     --flow-console are set without --production-url: (source, None) with the
     first delivery module that declares a NodePort, reached on the kind
@@ -277,7 +277,7 @@ def production_url_source(platform, project_manifest):
     source = project_install.delivery_node_port(project_manifest)
     if source is None:
         return None, 'production-url-no-node-port'
-    if platform != 'kind':
+    if target_platform != 'kind':
         return None, 'production-url-not-kind'
     return source, None
 
@@ -1267,6 +1267,16 @@ def _main(argv, stack):
         else:
             check_ownership(marker, args.cluster, provider, cluster_uid)
 
+    # The derived production link, read on every install once the cluster is
+    # known to be ours: the address changes when the cluster is recreated,
+    # so a recorded URL would go stale. Read before any namespace, Secret or
+    # identity is configured, so an unreadable address refuses first.
+    production_url = None
+    if production_source and args.command == 'local':
+        production_url = derived_production_url(control_plane_address(kubectl, args.cluster), production_source)
+        print(json.dumps({'productionUrl': {'source': 'derived', **production_source, 'url': production_url}}),
+              file=sys.stderr)
+
     nodes = None
 
     def reconcile_nodes():
@@ -1458,13 +1468,6 @@ def _main(argv, stack):
             public_values['delivery']['dependencyRefresh'] = True
     if args.flow_console:
         # Values name the image only; the credential stays in its Secret.
-        production_url = None
-        if production_source:
-            # Read on every install: the address changes when the cluster is
-            # recreated, so a recorded URL would go stale.
-            production_url = derived_production_url(control_plane_address(kubectl, args.cluster), production_source)
-            print(json.dumps({'productionUrl': {'source': 'derived', **production_source, 'url': production_url}}),
-                  file=sys.stderr)
         public_values['console'] = {'enabled': True, 'digest': console_digest,
                                     **console_options(args, delivery, production_url)}
     if intake_values is not None:
