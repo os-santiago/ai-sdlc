@@ -313,6 +313,18 @@ execution controller (worker) ──pods/exec read-tool──┘
   function of that call and the two prepared trees. First attempts send the
   generator's diff unchanged, and `npm-lock-update` takes no candidate in
   either case (#988).
+- **Base-dependency check.** A `maven-build-test` run of a candidate that
+  changes `pom.xml` files usually stops at dependency resolution
+  (`missingDependencies`). The Tekton CI cache holds only the base branch's
+  dependencies, and the candidate overlay is verification's. When that
+  happens and the candidate also changes other files, the controller runs the
+  module once more within the same call. That run uses the candidate without
+  its `pom.xml` sections, against the base dependency versions, and the
+  result carries it as `baseDependencies` after a fixed trusted note. The
+  check stays within the call's window (it needs at least 60 s left) and its
+  budget reservation. It is journaled as its own run, and only while the
+  8-run journal still holds every call of the budget (#1084; see
+  [dependency upgrades and build_test](../operations/verification-repair.md#dependency-upgrades-and-build_test)).
 - **Mailbox route.** `POST /v1/ai-sdlc/tools` exists only when the mailbox is
   started with `--tool-calls` and `--tool-wait-seconds` (from the profile).
   It accepts one call at a time, at most the budgeted number, a body of at
