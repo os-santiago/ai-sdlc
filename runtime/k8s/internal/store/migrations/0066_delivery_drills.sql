@@ -61,7 +61,9 @@ CREATE TABLE delivery_drills (
     kind text NOT NULL CHECK (kind = 'smoke'),
     actor text NOT NULL CHECK (actor ~ '^[A-Za-z0-9][A-Za-z0-9._@-]{0,99}$'),
     note text NOT NULL CHECK (octet_length(note) BETWEEN 1 AND 500 AND note !~ '[[:cntrl:]]'),
-    armed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- The arming statement's start: store.ArmDeliveryDrill computes
+    -- expires_at from the same instant, so the maximum expiry is exact.
+    armed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
     expires_at timestamptz NOT NULL,
     CHECK (expires_at > armed_at AND expires_at - armed_at <= interval '7 days')
 );

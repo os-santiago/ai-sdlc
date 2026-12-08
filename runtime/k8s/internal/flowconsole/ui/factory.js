@@ -309,6 +309,7 @@
       el('span', 'fx-inc-diag', i.kind + ' · ' + i.diagnostic + (i.module ? ' · ' + i.module : ''), li);
       if (i.blocking) el('span', 'fx-inc-note fx-inc-blocking', t('fx.blocking', { m: i.module }), li);
       if (i.drill) el('span', 'fx-inc-note fx-inc-drill', t('fx.drill'), li);
+      if (i.drillRollbackFailed) el('span', 'fx-inc-note fx-inc-blocking', t('fx.drill.failed'), li);
       if (i.resolved && i.resolvedAt) el('span', 'fx-inc-note', t('fx.resolved.at', { t: stamp(i.resolvedAt) }), li);
     }
   }

@@ -41,12 +41,13 @@ import (
 //   - Failure drills: a production change with an event of an operator's
 //     failure drill (drillEvent: the drill step, its failed verdict, or a
 //     rollback answering it) is excluded from Deployments, ProductionChanges,
-//     PendingChanges, ChangeFailures and the time to restore: the injected
-//     failure is no failure of the change, and the change is never verified.
+//     PendingChanges, ChangeFailures and the time to restore, unless its
+//     rollback failed: the injected failure is no failure of the change.
 //     Drills counts those changes and DrillsRolledBack the ones whose
-//     rollback ended rolled-back (a drill whose rollback failed is a
-//     quarantine incident, labelled drill, in the andon); both are absent
-//     when zero.
+//     rollback ended rolled-back; both are absent when zero. A drill whose
+//     rollback failed (quarantined: rollback-uncertain, recovery-failed) is a
+//     real production incident: it counts as a change failure from that
+//     rollback event, restored or open like any other.
 //   - Lead time for changes: per merged issue (lane) and revision, from the
 //     lane's newest merge verdict completed at or before the revision's
 //     first event on the lane to the moment every module of the revision
@@ -81,8 +82,10 @@ type productionChange struct {
 	failed   *time.Time
 	verified *time.Time
 	// drill and rolledBack: an operator's failure drill, and whether its
-	// rollback ended rolled-back.
+	// rollback ended rolled-back; rollbackFailed is when its rollback
+	// failed (a real incident).
 	drill, rolledBack bool
+	rollbackFailed    *time.Time
 }
 
 func (c *productionChange) ended() bool { return c.failed != nil || c.verified != nil }
@@ -165,6 +168,10 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		if e.Step == OuterStepRollback && e.Diagnostic == DiagnosticRolledBack {
 			c.rolledBack = true
 		}
+		if e.Step == OuterStepRollback && e.Kind == flowevent.KindQuarantined && c.rollbackFailed == nil {
+			failedAt := e.Time
+			c.rollbackFailed = &failedAt
+		}
 		at := e.Time
 		switch {
 		case changeFailure(e):
@@ -185,12 +192,16 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		if !c.sent {
 			continue
 		}
-		if c.drill {
+		if c.drill && c.rollbackFailed == nil {
 			out.Drills++
 			if c.rolledBack {
 				out.DrillsRolledBack++
 			}
 			continue
+		}
+		if c.drill {
+			// The drill's failure was injected; the failed rollback is real.
+			c.failed = c.rollbackFailed
 		}
 		if c.verified != nil {
 			out.Deployments++

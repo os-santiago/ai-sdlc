@@ -80,25 +80,69 @@ func TestDrillIsLabelledAndExcludedFromDORA(t *testing.T) {
 	}
 }
 
-// A drill whose rollback is not verified quarantines its module: the
-// quarantine is a blocking incident labelled drill, still no change failure.
-func TestDrillWithAFailedRecoveryIsABlockingDrillIncident(t *testing.T) {
+// A drill whose rollback is not verified is a real production incident
+// found by the drill: the quarantine blocks its module and is labelled as a
+// failed rollback during a drill (never as an injected failure), and the
+// change counts as a change failure from the failed rollback, open until a
+// later verification.
+const laterSHA = "1b2c3d4e5f60718293a4b5c6d7e8f9012345678a"
+
+func TestDrillWithAFailedRecoveryIsARealIncident(t *testing.T) {
 	base := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
 	events := Derive(drillJournal(base, store.DeliveryQuarantined, "recovery-failed", store.EffectRecovery+":smoke-failed"), DeriveOptions{})
 	doc := FactoryFor(events, Status{}, base.Add(4*time.Hour), DeriveOptions{OuterLoop: true})
-	var quarantine *FactoryIncident
+	var quarantine, drill *FactoryIncident
 	for i, item := range doc.Incidents.Items {
-		if item.Kind == flowevent.KindQuarantined && item.Module == "rest-villains" {
+		if item.Module != "rest-villains" {
+			continue
+		}
+		switch {
+		case item.Kind == flowevent.KindQuarantined:
 			quarantine = &doc.Incidents.Items[i]
+		case item.Diagnostic == DiagnosticDrillSmokeFailed:
+			drill = &doc.Incidents.Items[i]
 		}
 	}
-	if quarantine == nil || !quarantine.Drill || !quarantine.Blocking || quarantine.Resolved {
+	if quarantine == nil || quarantine.Drill || !quarantine.DrillRollbackFailed || !quarantine.Blocking || quarantine.Resolved {
 		t.Fatal("drill quarantine", quarantine)
+	}
+	if drill == nil || drill.Drill || !drill.DrillRollbackFailed {
+		t.Fatal("drill step incident", drill)
+	}
+	for _, item := range doc.Incidents.Items {
+		if item.Drill {
+			t.Fatal("an incident of a failed drill rollback labelled as injected", item)
+		}
 	}
 	if len(doc.Incidents.Blocked) != 1 || doc.Incidents.Blocked[0].Module != "rest-villains" {
 		t.Fatal("blocked", doc.Incidents.Blocked)
 	}
-	if d := doc.DORA; d.Drills != 1 || d.DrillsRolledBack != 0 || d.ChangeFailures != 1 || d.ProductionChanges != 1 {
+	if d := doc.DORA; d.Drills != 0 || d.DrillsRolledBack != 0 || d.ChangeFailures != 2 || d.ProductionChanges != 2 || d.OpenFailures != 2 {
 		t.Fatal("dora", d)
+	}
+	// Restored by a later verification of the module (another revision), from the failed
+	// rollback (not from the injected failure).
+	j := drillJournal(base, store.DeliveryQuarantined, "recovery-failed", store.EffectRecovery+":smoke-failed")
+	later, laterEffects := deliveryRun(base.Add(time.Hour), 72, "rest-villains", laterSHA, villainsImg, store.DeliverySucceeded, store.StageProductionVerify, "", "",
+		store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke)
+	later.WorkItem = j.Deliveries[0].WorkItem
+	laterRuns := []store.FlowDelivery{later}
+	j.Deliveries, j.DeliveryEffects = append(j.Deliveries, laterRuns...), append(j.DeliveryEffects, laterEffects...)
+	events = Derive(j, DeriveOptions{})
+	var failedAt, verifiedAt time.Time
+	for _, e := range events {
+		if e.Attributes["module"] != "rest-villains" {
+			continue
+		}
+		if e.Step == OuterStepRollback && e.Kind == flowevent.KindQuarantined && e.Attributes["revision"] == short(villainsSHA) {
+			failedAt = e.Time
+		}
+		if productionVerified(e) && e.Attributes["revision"] == short(laterSHA) {
+			verifiedAt = e.Time
+		}
+	}
+	d := FactoryFor(events, Status{}, base.Add(4*time.Hour), DeriveOptions{OuterLoop: true}).DORA
+	if failedAt.IsZero() || verifiedAt.IsZero() || d.Restored != 1 || d.MTTRP50Seconds == nil || *d.MTTRP50Seconds != int64(verifiedAt.Sub(failedAt)/time.Second) {
+		t.Fatal("time to restore", d.Restored, d.MTTRP50Seconds, failedAt, verifiedAt)
 	}
 }

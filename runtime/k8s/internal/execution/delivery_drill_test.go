@@ -107,6 +107,17 @@ func TestDeliveryDrillRollsBackToTheVerifiedPreviousImage(t *testing.T) {
 			t.Fatal("drill accepted", bad, err)
 		}
 	}
+	// The maximum expiry is admitted exactly, every time (armed_at and the
+	// expiry come from one instant).
+	for i := 0; i < 20; i++ {
+		max, err := d.delivery.ArmDeliveryDrill(ctx, repo, "boundary-"+string(rune('a'+i)), store.DrillKindSmoke, "sre", "max", store.MaxDrillExpiry)
+		if err != nil || !max.Recorded || max.ExpiresAt.Sub(max.ArmedAt) != store.MaxDrillExpiry {
+			t.Fatal("maximum expiry", i, max, err)
+		}
+	}
+	if _, err := d.delivery.ArmDeliveryDrill(ctx, repo, "boundary-z", store.DrillKindSmoke, "sre", "max", store.MaxDrillExpiry+time.Second); !errors.Is(err, store.ErrDeliveryDrillRefused) {
+		t.Fatal("past the maximum expiry", err)
+	}
 	armed, err := d.delivery.ArmDeliveryDrill(ctx, repo, "rest-villains", store.DrillKindSmoke, "sre-oncall", "quarterly rollback drill", time.Hour)
 	if err != nil || !armed.Recorded || armed.State != store.DrillArmed || armed.Actor != "sre-oncall" || armed.ExpiresAt.Sub(armed.ArmedAt) != time.Hour {
 		t.Fatal("arm", armed, err)

@@ -141,6 +141,7 @@ test('changes failed by a failure drill are said to be left out of the change fa
     const two = factory.doraTiles({ ...base, drills: 2 }, t)[1].note;
     assert.ok(two.endsWith(t('fx.dora.drills', { n: 2 })) && two.includes('2') && !two.includes('fx.dora'), two);
     assert.ok(t('fx.drill') !== 'fx.drill' && t('fx.dora.cfr.help').length > 20);
+    assert.ok(t('fx.drill.failed') !== 'fx.drill.failed' && t('fx.drill.failed') !== t('fx.drill'));
   }
 });
 

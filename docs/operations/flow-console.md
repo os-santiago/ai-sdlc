@@ -434,7 +434,11 @@ tooltips and the *Definitions* panel).
     checks passed and the injected failure is not a failure of the change.
     `drills` counts those changes and `drillsRolledBack` the ones whose
     rollback completed `rolled-back`. Both are absent when zero; the change
-    failure rate tile says how many drills it left out.
+    failure rate tile says how many drills it left out. A drill whose
+    rollback **failed** (the rollback step `quarantined`:
+    `rollback-uncertain`, `recovery-failed`) is a real production incident:
+    it is not excluded, it counts as a change failure from that failed
+    rollback, and it is restored or open like any other failure.
 
   Percentiles are nearest-rank, in whole seconds (rounded down).
 
@@ -491,11 +495,13 @@ tooltips and the *Definitions* panel).
   its lane by design: the `drill` step (kind `progressed`, diagnostic
   `drill-smoke-failed`, stage `production-verify`, with its `module`) is
   listed with `drill: true` and is resolved by the rollback that starts
-  right after it. A drill whose rollback failed is the rollback's
-  `quarantined` incident (`rollback-uncertain` or `recovery-failed`, with
-  attribute `reason` `drill-smoke-failed`), also `drill: true`, and it
-  blocks its module like any quarantine. The page labels these incidents
-  as failure drills. A real failure is never labelled as a drill.
+  right after it, and the page labels it as a failure drill. A drill whose
+  real rollback failed (the rollback's `quarantined` incident,
+  `rollback-uncertain` or `recovery-failed`, with attribute `reason`
+  `drill-smoke-failed`) is a real production incident: its incidents carry
+  `drillRollbackFailed: true` instead of `drill`, the page says it is a real
+  failed rollback during a drill, and it blocks its module like any
+  quarantine. A real failure is never labelled as injected.
 - **Runs awaiting a production approval.** With the delivery controller's
   optional [approval gate](delivery-controller.md#approval-gate), a run
   that released its image waits before its patch for an operator's approval:
@@ -1284,7 +1290,8 @@ ready.
   `delivery_drill_uses` tables. The console needs no new grant: it reads a
   drill from the `drill` effect and the run's cause (never who armed it or
   why), and is granted nothing on the drill tables. `/api/factory` only
-  gains the optional `incidents.items[].drill`, `dora.drills` and
+  gains the optional `incidents.items[].drill` and `.drillRollbackFailed`,
+  `dora.drills` and
   `dora.drillsRolledBack`, so the eval-report fixtures are unchanged. Until
   an operator arms a drill nothing changes.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the

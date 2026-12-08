@@ -103,7 +103,9 @@ func (db *DB) ArmDeliveryDrill(ctx context.Context, repository, module, kind, ac
 			return err
 		}
 		id := NewID()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_drills(id,repository,module,kind,actor,note,expires_at) VALUES($1::uuid,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(secs=>$7))`,
+		// armed_at defaults to statement_timestamp(): the expiry is computed
+		// from the same instant, so the maximum is admitted exactly.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_drills(id,repository,module,kind,actor,note,expires_at) VALUES($1::uuid,$2,$3,$4,$5,$6,statement_timestamp()+make_interval(secs=>$7))`,
 			id, repository, module, kind, actor, note, expiry.Seconds()); err != nil {
 			return err
 		}

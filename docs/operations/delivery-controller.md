@@ -706,11 +706,15 @@ controller would not deploy, and it cannot stop a real failure from being
 recorded. The actor and note are stated, not verified; the API server's
 audit log records the exec.
 
-**DORA.** A drilled change is not a change failure: the flow console leaves
-it out of the change failure rate, the deployment count and the time to
-restore, and counts it separately (`dora.drills`, `dora.drillsRolledBack`).
-A drill whose rollback failed is a quarantine incident labelled as a drill
-on the andon, and holds its module like any other quarantine.
+**DORA.** A drilled change whose rollback did not fail is not a change
+failure: the flow console leaves it out of the change failure rate, the
+deployment count and the time to restore, and counts it separately
+(`dora.drills`, `dora.drillsRolledBack`). A drill whose rollback failed
+(`rollback-uncertain`, `recovery-failed`) is a real production incident: it
+counts as a change failure from the failed rollback (restored or open like
+any other), the andon labels it as a real failed rollback during a drill
+(`drillRollbackFailed`), never as an injected failure, and it holds its
+module like any other quarantine.
 
 ## Dependency refresh
 
@@ -1008,7 +1012,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 `delivery_drills` and `delivery_drill_uses` (0066):
 
 - one immutable row per armed drill: `id`, `repository`, `module`, `kind`
-  (`smoke`), `actor`, `note`, `armed_at` (the database time; not granted)
+  (`smoke`), `actor`, `note`, `armed_at` (the arming statement's database time; not granted)
   and `expires_at` (after `armed_at`, at most 7 days later). The INSERT
   policy refuses an expiry in the past and a second armed (unused,
   unexpired) drill of the module;

@@ -323,10 +323,14 @@ type FactoryIncident struct {
 	// delivery controller claims no run of the module until an operator
 	// clears it (docs/operations/delivery-controller.md#quarantine-hold).
 	Blocking bool `json:"blocking,omitempty"`
-	// Drill marks an incident of an operator's failure drill: the injected
-	// drill failure itself, or a rollback answering it that did not end
-	// rolled back (docs/operations/delivery-controller.md#failure-drill).
+	// Drill marks an incident of an operator's failure drill whose rollback
+	// did not fail: the injected drill failure itself
+	// (docs/operations/delivery-controller.md#failure-drill).
 	Drill bool `json:"drill,omitempty"`
+	// DrillRollbackFailed marks an incident of a failure drill whose real
+	// rollback failed (rollback-uncertain, recovery-failed): a real
+	// production incident found by the drill, never labelled as injected.
+	DrillRollbackFailed bool `json:"drillRollbackFailed,omitempty"`
 }
 
 // stationOf maps an event to its station. A child attempt's start
@@ -1989,6 +1993,15 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 	}
+	// The changes (module and revision) whose drill rollback failed.
+	drillFailed := map[string]bool{}
+	for _, k := range lanes {
+		for _, e := range byLane[k] {
+			if drillEvent(e) && e.Step == OuterStepRollback && e.Kind == flowevent.KindQuarantined {
+				drillFailed[changeKey(e)] = true
+			}
+		}
+	}
 	blocked := map[string]*FactoryBlockedModule{}
 	waiting := map[string]*FactoryBlockedModule{}
 	for _, k := range lanes {
@@ -2045,7 +2058,9 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
 				item.Module = e.Attributes[AttributeModule]
-				item.Drill = drillEvent(e)
+				if drillEvent(e) {
+					item.Drill, item.DrillRollbackFailed = !drillFailed[changeKey(e)], drillFailed[changeKey(e)]
+				}
 				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {
 					item.Blocking = true
 					if b := blocked[moduleKey(e)]; b == nil || e.Time.After(b.Since) {
