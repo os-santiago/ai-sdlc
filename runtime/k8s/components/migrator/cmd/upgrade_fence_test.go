@@ -78,6 +78,8 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
  DROP TRIGGER delivery_effect_drill ON public.delivery_effects;
  DROP FUNCTION public.delivery_effect_drill();
  DROP POLICY delivery_drill_writer ON public.delivery_drills;
+ DROP TRIGGER delivery_drill_one_armed ON public.delivery_drills;
+ DROP FUNCTION public.delivery_drill_one_armed();
  DROP TABLE public.delivery_drill_uses;
  DROP TABLE public.delivery_drills;
  ALTER TABLE public.delivery_effects DROP CONSTRAINT delivery_effects_drill_check;

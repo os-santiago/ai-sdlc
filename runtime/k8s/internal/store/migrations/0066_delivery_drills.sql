@@ -28,7 +28,7 @@
 -- drilled run never succeeds.
 --
 -- This is not only a relaxation: it adds two tables with their owner
--- policies and two triggers, plus (through role provisioning, only when the
+-- policies and three triggers, plus (through role provisioning, only when the
 -- installation enables delivery) the delivery controller's insert-only
 -- grants (store.DeliveryDrillMigrations). The flow console is granted
 -- nothing new: it reads the drill from the effect and the run cause it
@@ -100,6 +100,22 @@ CREATE POLICY delivery_drill_writer ON delivery_drills FOR INSERT
     WITH CHECK (current_user = 'aisdlc_delivery_controller' AND expires_at > clock_timestamp()
         AND NOT EXISTS (SELECT 1 FROM delivery_drills a WHERE a.repository = delivery_drills.repository AND a.module = delivery_drills.module
             AND a.expires_at > clock_timestamp() AND NOT EXISTS (SELECT 1 FROM delivery_drill_uses u WHERE u.drill_id = a.id)));
+
+-- Arming is serialized per repository and module (a transaction advisory
+-- lock, the key store.ArmDeliveryDrill also takes), and a second armed drill
+-- of the module is refused after the lock, from a fresh snapshot: the row
+-- policy alone cannot see a concurrent uncommitted insert.
+CREATE FUNCTION delivery_drill_one_armed() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('ai-sdlc.delivery-drill/' || NEW.repository || '/' || NEW.module, 0));
+    IF EXISTS (SELECT 1 FROM public.delivery_drills a WHERE a.repository = NEW.repository AND a.module = NEW.module AND a.id <> NEW.id
+        AND a.expires_at > clock_timestamp() AND NOT EXISTS (SELECT 1 FROM public.delivery_drill_uses u WHERE u.drill_id = a.id)) THEN
+        RAISE EXCEPTION 'a delivery drill of the module is already armed';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER delivery_drill_one_armed BEFORE INSERT ON delivery_drills FOR EACH ROW EXECUTE FUNCTION delivery_drill_one_armed();
+REVOKE ALL ON FUNCTION delivery_drill_one_armed() FROM PUBLIC;
 
 -- A drill effect exists only for a run that used a drill.
 CREATE FUNCTION delivery_effect_drill() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$

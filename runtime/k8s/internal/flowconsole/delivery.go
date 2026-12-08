@@ -343,7 +343,11 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 			switch e.Outcome {
 			case store.OutcomeSucceeded:
 				add(stageProductionVerify, "smoke", flowevent.KindProgressed, "", at, duration, "image", image)
-				if !soaked && !drilled {
+				// Only a succeeded run is verified: between the passing
+				// smoke round and the run's end the controller may still
+				// record a soak or an operator's drill, and a consumer that
+				// kept an early completed verdict would keep it.
+				if !soaked && !drilled && r.State == store.DeliverySucceeded {
 					verdict(stageProductionVerify, flowevent.KindCompleted, "", at, duration, "image", image)
 				}
 			case store.OutcomeFailed:
@@ -408,7 +412,11 @@ func runEvents(r store.FlowDelivery, effects map[string]store.FlowDeliveryEffect
 	if flowevent.ComponentOf(stage) != "delivery-controller" {
 		stage = stageBuild
 	}
-	if stopped[stage] {
+	// A quarantined run always ends with its quarantine verdict, even after
+	// a stage verdict (a run recovered as uncertain after a failed smoke
+	// check or a drill, before its rollback started), so the module is held
+	// on the andon.
+	if stopped[stage] && r.State != store.DeliveryQuarantined {
 		return out
 	}
 	kind := map[string]string{store.DeliveryFailed: flowevent.KindFailed, store.DeliveryStopped: flowevent.KindStoppedSafely,

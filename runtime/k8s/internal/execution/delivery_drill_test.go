@@ -431,3 +431,42 @@ func TestDeliveryDrillSurvivesARestartAndIsConsumedOnce(t *testing.T) {
 		t.Fatal("a smoke check carried the drill diagnostic")
 	}
 }
+
+// Two writers arming the same module at once (direct inserts, as the
+// controller's grants allow, without the subcommand's lock): the journal
+// admits exactly one armed drill.
+func TestDeliveryDrillConcurrentArmingAdmitsOne(t *testing.T) {
+	d := newDeliveryFixture(t)
+	ctx := context.Background()
+	other := d.reopenDelivery(t)
+	insert := `INSERT INTO delivery_drills(id,repository,module,kind,actor,note,expires_at) VALUES($1::uuid,$2,'rest-villains','smoke','sre','race',clock_timestamp()+interval '1 hour')`
+	tx, err := d.delivery.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, insert, store.NewID(), d.source.Repository); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := other.Pool.ExecContext(ctx, insert, store.NewID(), d.source.Repository)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		tx.Rollback()
+		t.Fatal("the second arming did not wait for the first", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err == nil {
+		t.Fatal("two drills of the module were armed")
+	}
+	drills, err := d.delivery.DeliveryDrills(ctx, d.source.Repository)
+	if err != nil || len(drills) != 1 || drills[0].State != store.DrillArmed {
+		t.Fatal("drills", drills, err)
+	}
+}

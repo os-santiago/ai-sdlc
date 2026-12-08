@@ -694,8 +694,10 @@ The drill's evidence:
 - the flow console lane (`drill` step, rollback, deploy verdict), its andon
   incident labelled as a drill, and the factory's DORA block (`drills`,
   `drillsRolledBack`; see [flow-console.md](flow-console.md#factory-view));
-- the Deployment itself: `kubectl -n <production namespace> get deploy <module> -o jsonpath='{.spec.template.spec.containers[*].image}'`
-  shows the previous image by digest again.
+- the Deployment itself: `kubectl -n <production namespace> get deploy <deployment> -o jsonpath='{.spec.template.spec.containers[*].image}'`,
+  with the module's `deployment` and namespace from the manifest's
+  `delivery` section (not the module name), shows the previous image by
+  digest again.
 
 **Who may arm a drill (threat model).** As for approvals, whoever can
 `kubectl exec` into the controller's pod (or holds its database credential)
@@ -1014,8 +1016,10 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 - one immutable row per armed drill: `id`, `repository`, `module`, `kind`
   (`smoke`), `actor`, `note`, `armed_at` (the arming statement's database time; not granted)
   and `expires_at` (after `armed_at`, at most 7 days later). The INSERT
-  policy refuses an expiry in the past and a second armed (unused,
-  unexpired) drill of the module;
+  policy refuses an expiry in the past, and a trigger
+  (`delivery_drill_one_armed`) serializes arming per module with a
+  transaction advisory lock and refuses a second armed (unused, unexpired)
+  drill of the module, so concurrent inserts cannot both pass;
 - one immutable row per use: `drill_id` (primary key: used once), `run_id`
   (unique: one drill per run) and `used_at`. The INSERT policy admits only a
   live claimed run of the drill's repository and module at
@@ -1063,7 +1067,7 @@ the run lifecycle function and the run progress and effect policies, so it
 is not a relaxation, but no existing row changes meaning. A run held for
 approval sent nothing and holds no claim, so, like a queued run, it does not
 block an upgrade. 0066 is admitted by its own reviewed list
-(`DeliveryDrillMigrations`): it adds two tables, a check and two triggers and
+(`DeliveryDrillMigrations`): it adds two tables, a check and three triggers and
 replaces no function or policy; an armed drill is not work (it changes
 nothing until a claimed run, which the fence refuses, uses it).
 

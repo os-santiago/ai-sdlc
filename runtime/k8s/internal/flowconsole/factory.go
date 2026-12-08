@@ -327,9 +327,10 @@ type FactoryIncident struct {
 	// did not fail: the injected drill failure itself
 	// (docs/operations/delivery-controller.md#failure-drill).
 	Drill bool `json:"drill,omitempty"`
-	// DrillRollbackFailed marks an incident of a failure drill whose real
-	// rollback failed (rollback-uncertain, recovery-failed): a real
-	// production incident found by the drill, never labelled as injected.
+	// DrillRollbackFailed marks an incident of a failure drill whose run
+	// ended quarantined (rollback-uncertain, recovery-failed, or recovered
+	// as uncertain): a real production incident found by the drill, never
+	// labelled as injected.
 	DrillRollbackFailed bool `json:"drillRollbackFailed,omitempty"`
 }
 
@@ -1993,11 +1994,20 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 	}
-	// The changes (module and revision) whose drill rollback failed.
-	drillFailed := map[string]bool{}
+	// The drilled changes (module and revision), and those of them that
+	// ended quarantined (a failed or uncertain rollback, or a run recovered
+	// as uncertain), whatever reason the quarantine carries.
+	drilled, drillFailed := map[string]bool{}, map[string]bool{}
 	for _, k := range lanes {
 		for _, e := range byLane[k] {
-			if drillEvent(e) && e.Step == OuterStepRollback && e.Kind == flowevent.KindQuarantined {
+			if drillEvent(e) {
+				drilled[changeKey(e)] = true
+			}
+		}
+	}
+	for _, k := range lanes {
+		for _, e := range byLane[k] {
+			if outerStage(e.Stage) && e.Kind == flowevent.KindQuarantined && drilled[changeKey(e)] {
 				drillFailed[changeKey(e)] = true
 			}
 		}
@@ -2058,7 +2068,7 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
 				item.Module = e.Attributes[AttributeModule]
-				if drillEvent(e) {
+				if drilled[changeKey(e)] {
 					item.Drill, item.DrillRollbackFailed = !drillFailed[changeKey(e)], drillFailed[changeKey(e)]
 				}
 				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {

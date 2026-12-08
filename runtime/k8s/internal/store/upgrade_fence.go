@@ -350,7 +350,7 @@ var DeliveryApprovalMigrations = []string{"0065_delivery_approvals.sql"}
 // operator's failure drill (issue #1094): the effect kind drill, the
 // diagnostic and run cause drill-smoke-failed, the delivery_drills record
 // (an armed one-shot drill) and the delivery_drill_uses record (its one use
-// by a run) with their owner policies, and two triggers that bind the drill
+// by a run) with their owner policies, and three triggers that serialize arming and bind the drill
 // effect and cause to a use, plus (through role provisioning, only when the
 // installation enables delivery) the delivery controller's insert-only
 // grants. The configuration fence admits a source missing it by the same

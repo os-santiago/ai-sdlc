@@ -146,3 +146,68 @@ func TestDrillWithAFailedRecoveryIsARealIncident(t *testing.T) {
 		t.Fatal("time to restore", d.Restored, d.MTTRP50Seconds, failedAt, verifiedAt)
 	}
 }
+
+// While a run is still claimed after its passing smoke round (the drill or
+// soak may still follow), production-verify is not completed yet.
+func TestPassingSmokeOfAClaimedRunIsNotYetVerified(t *testing.T) {
+	base := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	j := drillJournal(base, store.DeliveryFailed, "rolled-back", store.EffectRecovery)
+	run, effects := deliveryRun(base, 72, "rest-villains", laterSHA, villainsImg, store.DeliveryClaimed, store.StageProductionVerify, "", "",
+		store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke)
+	run.WorkItem = j.Deliveries[0].WorkItem
+	j.Deliveries, j.DeliveryEffects = []store.FlowDelivery{run}, effects
+	for _, e := range Derive(j, DeriveOptions{}) {
+		if productionVerified(e) {
+			t.Fatal("a claimed run was production verified", e)
+		}
+	}
+	j.Deliveries[0].State = store.DeliverySucceeded
+	finished := effects[len(effects)-1].CompletedAt.Add(time.Second)
+	j.Deliveries[0].FinishedAt = &finished
+	verified := false
+	for _, e := range Derive(j, DeriveOptions{}) {
+		verified = verified || productionVerified(e)
+	}
+	if !verified {
+		t.Fatal("a succeeded run was not production verified")
+	}
+}
+
+// A drilled run whose claim lapsed (before or during its rollback) is
+// recovered as uncertain: its quarantine is a blocking incident labelled as
+// a real failed rollback during a drill, and a change failure.
+func TestDrilledRunRecoveredAsUncertainIsARealIncident(t *testing.T) {
+	base := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	for name, kinds := range map[string][]string{
+		"before the rollback": {store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke,
+			store.EffectDrill + ":" + store.DrillSmokeFailed},
+		"during the rollback": {store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout, store.EffectSmoke,
+			store.EffectDrill + ":" + store.DrillSmokeFailed, store.EffectRollback},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := drillJournal(base, store.DeliveryFailed, "rolled-back", store.EffectRecovery)
+			run, effects := deliveryRun(base, 72, "rest-villains", laterSHA, villainsImg, store.DeliveryQuarantined, store.StageProductionVerify, "uncertain", "", kinds...)
+			if kinds[len(kinds)-1] == store.EffectRollback {
+				effects[len(effects)-1].Outcome, effects[len(effects)-1].CompletedAt = "", nil
+			}
+			run.WorkItem = j.Deliveries[0].WorkItem
+			j.Deliveries, j.DeliveryEffects = []store.FlowDelivery{run}, effects
+			doc := FactoryFor(Derive(j, DeriveOptions{}), Status{}, base.Add(4*time.Hour), DeriveOptions{OuterLoop: true})
+			var quarantine *FactoryIncident
+			for i, item := range doc.Incidents.Items {
+				if item.Kind == flowevent.KindQuarantined {
+					quarantine = &doc.Incidents.Items[i]
+				}
+				if item.Drill {
+					t.Fatal("labelled as injected", item)
+				}
+			}
+			if quarantine == nil || !quarantine.Blocking || !quarantine.DrillRollbackFailed || len(doc.Incidents.Blocked) != 1 {
+				t.Fatal("quarantine", quarantine, doc.Incidents.Blocked)
+			}
+			if d := doc.DORA; d.Drills != 0 || d.ChangeFailures != 1 || d.ProductionChanges != 1 {
+				t.Fatal("dora", d)
+			}
+		})
+	}
+}

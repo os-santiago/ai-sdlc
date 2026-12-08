@@ -41,13 +41,14 @@ import (
 //   - Failure drills: a production change with an event of an operator's
 //     failure drill (drillEvent: the drill step, its failed verdict, or a
 //     rollback answering it) is excluded from Deployments, ProductionChanges,
-//     PendingChanges, ChangeFailures and the time to restore, unless its
-//     rollback failed: the injected failure is no failure of the change.
+//     PendingChanges, ChangeFailures and the time to restore, unless it was
+//     quarantined: the injected failure is no failure of the change.
 //     Drills counts those changes and DrillsRolledBack the ones whose
-//     rollback ended rolled-back; both are absent when zero. A drill whose
-//     rollback failed (quarantined: rollback-uncertain, recovery-failed) is a
-//     real production incident: it counts as a change failure from that
-//     rollback event, restored or open like any other.
+//     rollback ended rolled-back; both are absent when zero. A drilled
+//     change that was quarantined (rollback-uncertain, recovery-failed, or
+//     a run recovered as uncertain) is a real production incident: it counts
+//     as a change failure from that quarantine event, restored or open like
+//     any other.
 //   - Lead time for changes: per merged issue (lane) and revision, from the
 //     lane's newest merge verdict completed at or before the revision's
 //     first event on the lane to the moment every module of the revision
@@ -82,8 +83,9 @@ type productionChange struct {
 	failed   *time.Time
 	verified *time.Time
 	// drill and rolledBack: an operator's failure drill, and whether its
-	// rollback ended rolled-back; rollbackFailed is when its rollback
-	// failed (a real incident).
+	// rollback ended rolled-back; rollbackFailed is when the change was
+	// first quarantined (a failed or uncertain rollback, or a run recovered
+	// as uncertain): for a drill, a real incident.
 	drill, rolledBack bool
 	rollbackFailed    *time.Time
 }
@@ -168,7 +170,7 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		if e.Step == OuterStepRollback && e.Diagnostic == DiagnosticRolledBack {
 			c.rolledBack = true
 		}
-		if e.Step == OuterStepRollback && e.Kind == flowevent.KindQuarantined && c.rollbackFailed == nil {
+		if e.Kind == flowevent.KindQuarantined && c.rollbackFailed == nil {
 			failedAt := e.Time
 			c.rollbackFailed = &failedAt
 		}

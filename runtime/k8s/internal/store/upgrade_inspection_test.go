@@ -222,7 +222,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.delivery_drills') IS NULL
  AND to_regclass('public.delivery_drill_uses') IS NULL
  AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='delivery_effects_drill_check')
- AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE proname IN ('delivery_effect_drill','delivery_run_drill'))
+ AND NOT EXISTS(SELECT 1 FROM pg_proc WHERE proname IN ('delivery_effect_drill','delivery_run_drill','delivery_drill_one_armed'))
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_effects_kind_check') NOT LIKE '%drill%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_runs_cause_check') NOT LIKE '%drill%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
