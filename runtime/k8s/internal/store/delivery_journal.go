@@ -51,16 +51,26 @@ var (
 	// later quarantine of the same module blocks it: the operator clears the
 	// newest one, which covers the older ones.
 	ErrDeliveryLaterQuarantine = errors.New("a later quarantine of the module blocks it")
+	// ErrDeliveryNotAwaitingApproval refuses an approval of a run that is
+	// not held for one (never held, already resumed, superseded or expired).
+	ErrDeliveryNotAwaitingApproval = errors.New("delivery run is not awaiting approval")
+	// ErrDeliveryApprovalExpired refuses an approval of a hold whose
+	// deadline has passed: the controller stops it safely.
+	ErrDeliveryApprovalExpired = errors.New("delivery approval deadline passed")
 )
 
-// Delivery run states, stages, effect kinds, outcomes and reasons (0052, 0062, 0063).
+// Delivery run states, stages, effect kinds, outcomes and reasons (0052, 0062, 0063, 0065).
 const (
-	DeliveryQueued      = "queued"
-	DeliveryClaimed     = "claimed"
-	DeliverySucceeded   = "succeeded"
-	DeliveryFailed      = "failed"
-	DeliveryStopped     = "stopped"
-	DeliveryQuarantined = "quarantined"
+	DeliveryQueued  = "queued"
+	DeliveryClaimed = "claimed"
+	// DeliveryAwaitingApproval is a run held before its production patch
+	// until an operator approves it (0065): open, at stage deploy, with no
+	// claim.
+	DeliveryAwaitingApproval = "awaiting-approval"
+	DeliverySucceeded        = "succeeded"
+	DeliveryFailed           = "failed"
+	DeliveryStopped          = "stopped"
+	DeliveryQuarantined      = "quarantined"
 
 	StageBuild            = "build"
 	StageRelease          = "release"
@@ -83,6 +93,14 @@ const (
 	// smoke round (delivery.soakSeconds): its intent marks the soak start
 	// and its outcome the soak end (0063).
 	EffectSoak = "soak"
+	// EffectApproval is the approval hold before the production patch
+	// (0065): its intent names the released image and marks the hold start,
+	// its outcome is succeeded (approved) or failed approval-expired.
+	EffectApproval = "approval"
+
+	// ApprovalExpired is the run reason and effect diagnostic of a hold that
+	// no approval answered before the deadline.
+	ApprovalExpired = "approval-expired"
 
 	OutcomeSucceeded = "succeeded"
 	OutcomeFailed    = "failed"
@@ -92,7 +110,7 @@ const (
 // DeliveryReasons is the closed reason vocabulary of a finished run.
 var DeliveryReasons = []string{"superseded", "environment-mismatch", "registry-mismatch", "no-changed-paths", "module-plan-too-long", "module-unknown", "module-unselected", "source-unverified", "deployment-unavailable", "expired",
 	"uncertain", "build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch", "patch-precondition",
-	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed", "dependency-refresh-failed", "dependency-refresh-timeout"}
+	"patch-failed", "rolled-back", "rollback-uncertain", "recovery-failed", "dependency-refresh-failed", "dependency-refresh-timeout", ApprovalExpired}
 
 // DeliveryCauses are the failures a rollback answered.
 var DeliveryCauses = []string{"rollout-timeout", "rollout-failed", "smoke-failed", "soak-smoke-failed", "soak-restart", "soak-unready"}
@@ -100,7 +118,7 @@ var DeliveryCauses = []string{"rollout-timeout", "rollout-failed", "smoke-failed
 // DeliveryEffectDiagnostics is the closed diagnostic vocabulary of a failed effect.
 var DeliveryEffectDiagnostics = []string{"build-failed", "build-timeout", "image-push-failed", "registry-unavailable", "digest-mismatch", "revision-mismatch",
 	"patch-precondition", "patch-failed", "rollout-timeout", "rollout-failed", "smoke-failed", "dependency-refresh-failed", "dependency-refresh-timeout",
-	"soak-smoke-failed", "soak-restart", "soak-unready"}
+	"soak-smoke-failed", "soak-restart", "soak-unready", ApprovalExpired}
 
 // preClaimStops are the reasons a run may be recorded already stopped,
 // before any claim or effect.
@@ -114,7 +132,7 @@ var (
 	deliveryUID       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	deliveryRepo      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 	deliveryStages    = []string{StageBuild, StageRelease, StageDeploy, StageProductionVerify}
-	deliveryKinds     = []string{EffectPipelineRun, EffectRelease, EffectPatch, EffectRollout, EffectSmoke, EffectRollback, EffectRecovery, EffectDependencyRefresh, EffectDependencyRefreshBrowser, EffectSoak}
+	deliveryKinds     = []string{EffectPipelineRun, EffectRelease, EffectPatch, EffectRollout, EffectSmoke, EffectRollback, EffectRecovery, EffectDependencyRefresh, EffectDependencyRefreshBrowser, EffectSoak, EffectApproval}
 	deliveryOutcomes  = []string{OutcomeSucceeded, OutcomeFailed, OutcomeNotSent}
 	deliveryTerminals = []string{DeliverySucceeded, DeliveryFailed, DeliveryStopped, DeliveryQuarantined}
 )
@@ -161,7 +179,7 @@ func sanitize(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrDeliveryClaimLost), errors.Is(err, ErrDeliveryEffectRecorded), errors.Is(err, ErrDeliveryChangedPaths), errors.Is(err, ErrDeliveryUnverified),
-		errors.Is(err, ErrDeliveryNotQuarantined), errors.Is(err, ErrDeliveryLaterQuarantine):
+		errors.Is(err, ErrDeliveryNotQuarantined), errors.Is(err, ErrDeliveryLaterQuarantine), errors.Is(err, ErrDeliveryNotAwaitingApproval), errors.Is(err, ErrDeliveryApprovalExpired):
 		return err
 	default:
 		return ErrDelivery
@@ -313,8 +331,8 @@ type DeliveryPlan struct {
 }
 
 // EnqueueDelivery records the runs of one verified merge in one transaction,
-// serialized with every other enqueue. A queued run stops the queued runs of
-// the same module from older merges (superseded); a run whose module already
+// serialized with every other enqueue. A queued run stops the queued and
+// approval-held runs of the same module from older merges (superseded); a run whose module already
 // has a run of a newer merge is recorded stopped (superseded) instead. A
 // merge that already has runs is refused, so each (merge, module) is
 // recorded once.
@@ -365,8 +383,11 @@ func (db *DB) EnqueueDelivery(ctx context.Context, source MergedBuildSource, pla
 				return err
 			}
 			if state == DeliveryQueued {
+				// A run held for approval (0065) is superseded like a queued
+				// one: the newer run carries its change and is approved on
+				// its own.
 				if _, err := tx.ExecContext(ctx, `UPDATE delivery_runs SET state='stopped',reason='superseded',finished_at=clock_timestamp(),updated_at=clock_timestamp()
- WHERE repository=$1 AND module=$2 AND state='queued' AND merged_at<$3`, source.Repository, plan.Module, source.MergedAt); err != nil {
+ WHERE repository=$1 AND module=$2 AND state IN ('queued','awaiting-approval') AND merged_at<$3`, source.Repository, plan.Module, source.MergedAt); err != nil {
 					return err
 				}
 			}
@@ -413,7 +434,15 @@ type DeliveryRun struct {
 	State, Stage, Reason, Cause     string
 	Token                           string
 	ClaimUntil                      time.Time
+	// Approval is set on a run ResumeDelivery claimed from its approval
+	// hold (0065): ApprovalApproved or ApprovalExpired; Image is the
+	// released image the hold named.
+	Approval string
+	Image    string
 }
+
+// ApprovalApproved is DeliveryRun.Approval of a run resumed with an approval.
+const ApprovalApproved = "approved"
 
 func validLease(lease time.Duration) bool { return lease >= time.Second && lease <= 30*time.Minute }
 

@@ -8,7 +8,9 @@
 // reads only the pinned delivery registry, and patches only the manifest's
 // Deployments in the authority policy's environment. A module with a
 // quarantined run is held until an operator clears it with the
-// clear-quarantine subcommand (quarantine.go).
+// clear-quarantine subcommand (quarantine.go). With the optional approval
+// gate, a released run waits before its patch until an operator approves it
+// with the approve-delivery subcommand (approval.go).
 package main
 
 import (
@@ -138,6 +140,17 @@ func settings() (deliveryflow.Settings, error) {
 	default:
 		return s, errors.New("invalid AI_SDLC_DELIVERY_DEPENDENCY_REFRESH")
 	}
+	// The chart sets it only with delivery.approval.required.
+	switch os.Getenv("AI_SDLC_DELIVERY_APPROVAL") {
+	case "", "false":
+	case "true":
+		s.ApprovalRequired = true
+	default:
+		return s, errors.New("invalid AI_SDLC_DELIVERY_APPROVAL")
+	}
+	if s.ApprovalTimeout, err = approvalTimeout(); err != nil {
+		return s, err
+	}
 	return s, nil
 }
 
@@ -240,8 +253,8 @@ func run() error {
 		Consumes: []string{"merged-records"}, Produces: []string{"ai-sdlc.delivery-release/v1"}}, ready)
 }
 
-// runOperator runs an operator subcommand (quarantine.go) with the pod's own
-// database credential and installed scope.
+// runOperator runs an operator subcommand (quarantine.go, approval.go) with
+// the pod's own database credential and installed scope.
 func runOperator(args []string) error {
 	if os.Getenv("DATABASE_URL") == "" {
 		return errors.New("dedicated delivery database credential required")
@@ -257,11 +270,18 @@ func runOperator(args []string) error {
 		inst, err := load()
 		return inst.Repository, err
 	}
+	if approvalCommand(args) {
+		timeout, err := approvalTimeout()
+		if err != nil {
+			return err
+		}
+		return operateApproval(ctx, args, db, repository, timeout, os.Stdout)
+	}
 	return operate(ctx, args, db, repository, os.Stdout)
 }
 
 func main() {
-	if operatorCommand(os.Args[1:]) {
+	if operatorCommand(os.Args[1:]) || approvalCommand(os.Args[1:]) {
 		if err := runOperator(os.Args[1:]); err != nil {
 			log.Fatal(err)
 		}

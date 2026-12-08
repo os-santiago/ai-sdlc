@@ -1482,6 +1482,29 @@ class ProjectManifestChartTests(unittest.TestCase):
         for bad in ('yes', 1):
             self.assertNotEqual(self.render_values(self.delivery_values({'enabled': True, 'dependencyRefresh': bad})).returncode, 0)
 
+    def test_delivery_approval_gate_is_an_opt_in_controller_setting(self):
+        import yaml
+        def env(delivery):
+            rendered = self.render_values(self.delivery_values(delivery))
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            docs = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+            controller = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')
+            return {e['name']: e.get('value') for e in controller['spec']['template']['spec']['containers'][0]['env']}, docs
+        off, off_docs = env({'enabled': True})
+        self.assertFalse({'AI_SDLC_DELIVERY_APPROVAL', 'AI_SDLC_DELIVERY_APPROVAL_TIMEOUT'} & set(off))
+        # An explicit off renders exactly the default documents.
+        explicit_off, explicit_docs = env({'enabled': True, 'approval': {'required': False, 'timeoutHours': 4}})
+        self.assertEqual(explicit_docs, off_docs)
+        on, on_docs = env({'enabled': True, 'approval': {'required': True}})
+        self.assertEqual((on['AI_SDLC_DELIVERY_APPROVAL'], on['AI_SDLC_DELIVERY_APPROVAL_TIMEOUT']), ('true', '24h'))
+        timed, _ = env({'enabled': True, 'approval': {'required': True, 'timeoutHours': 4}})
+        self.assertEqual(timed['AI_SDLC_DELIVERY_APPROVAL_TIMEOUT'], '4h')
+        # The gate adds no authority: the same documents besides the two variables.
+        strip = lambda docs: [d for d in docs if not (d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')]
+        self.assertEqual(strip(on_docs), strip(off_docs))
+        for bad in ({'required': 'yes'}, {'required': True, 'timeoutHours': 0}, {'required': True, 'timeoutHours': 169}, {'required': True, 'other': 1}):
+            self.assertNotEqual(self.render_values(self.delivery_values({'enabled': True, 'approval': bad})).returncode, 0, bad)
+
     def test_delivery_controller_refuses_an_unpinned_registry_and_missing_prerequisites(self):
         values = self.delivery_values
         foreign = dict(self.DELIVERY_SECTION, registry='registry.example.net:5000', baseImage='registry.example.net:5000/base@sha256:' + 'f' * 64)

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -96,6 +97,33 @@ func TestSettingsReadTheDependencyRefreshSwitch(t *testing.T) {
 	}
 	for _, bad := range []string{"1", "yes", "TRUE"} {
 		t.Setenv("AI_SDLC_DELIVERY_DEPENDENCY_REFRESH", bad)
+		if _, err := settings(); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
+
+func TestSettingsReadTheApprovalGate(t *testing.T) {
+	t.Setenv("AI_SDLC_DELIVERY_REGISTRY", "registry.ai-sdlc-delivery.svc.cluster.local:5000")
+	// Off by default, with the default deadline (held runs still expire).
+	s, err := settings()
+	if err != nil || s.ApprovalRequired || s.ApprovalTimeout != 24*time.Hour {
+		t.Fatal(s.ApprovalRequired, s.ApprovalTimeout, err)
+	}
+	t.Setenv("AI_SDLC_DELIVERY_APPROVAL", "true")
+	t.Setenv("AI_SDLC_DELIVERY_APPROVAL_TIMEOUT", "4h")
+	if s, err = settings(); err != nil || !s.ApprovalRequired || s.ApprovalTimeout != 4*time.Hour {
+		t.Fatal(s.ApprovalRequired, s.ApprovalTimeout, err)
+	}
+	for _, bad := range []string{"30s", "169h", "soon"} {
+		t.Setenv("AI_SDLC_DELIVERY_APPROVAL_TIMEOUT", bad)
+		if _, err := settings(); err == nil {
+			t.Fatal("accepted timeout", bad)
+		}
+	}
+	t.Setenv("AI_SDLC_DELIVERY_APPROVAL_TIMEOUT", "")
+	for _, bad := range []string{"1", "yes", "TRUE"} {
+		t.Setenv("AI_SDLC_DELIVERY_APPROVAL", bad)
 		if _, err := settings(); err == nil {
 			t.Fatal("accepted", bad)
 		}

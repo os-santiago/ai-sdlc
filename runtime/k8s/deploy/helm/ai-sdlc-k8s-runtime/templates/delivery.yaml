@@ -328,6 +328,12 @@ spec:
             {{- if .Values.delivery.dependencyRefresh }}
             - {name: AI_SDLC_DELIVERY_DEPENDENCY_REFRESH, value: "true"}
             {{- end }}
+            {{- with .Values.delivery.approval }}
+            {{- if .required }}
+            - {name: AI_SDLC_DELIVERY_APPROVAL, value: "true"}
+            - {name: AI_SDLC_DELIVERY_APPROVAL_TIMEOUT, value: {{ printf "%dh" (int (default 24 .timeoutHours)) | quote }}}
+            {{- end }}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: {{ .Values.delivery.databaseSecret }}, key: uri}

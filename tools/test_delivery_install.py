@@ -152,6 +152,30 @@ class DeliveryOptionTests(unittest.TestCase):
         if helm() is not None:
             self.assertNotIn('AI_SDLC_DELIVERY_DEPENDENCY_REFRESH', stdout)
 
+    def test_approval_gate_is_set_only_with_its_option(self):
+        values, stdout, plan = self.plan('--delivery', '--delivery-approval')
+        self.assertEqual(values['delivery']['approval'], {'required': True})
+        self.assertEqual(plan['deliveryStation'], {'enabled': True, 'namespace': 'ai-sdlc-production', 'approval': {'required': True}})
+        values, stdout, plan = self.plan('--delivery', '--delivery-approval', '--delivery-approval-timeout-hours', '4')
+        self.assertEqual(values['delivery']['approval'], {'required': True, 'timeoutHours': 4})
+        if helm() is not None:
+            self.assertIn('AI_SDLC_DELIVERY_APPROVAL_TIMEOUT', stdout)
+        values, stdout, plan = self.plan('--delivery')
+        self.assertNotIn('approval', values['delivery'])
+        self.assertNotIn('approval', plan['deliveryStation'])
+        if helm() is not None:
+            self.assertNotIn('AI_SDLC_DELIVERY_APPROVAL', stdout)
+        full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE)]
+        with patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
+            for argv, message in ((full + ['--delivery-approval'], '--delivery-approval requires --delivery'),
+                                  (full + ['--delivery', '--delivery-approval-timeout-hours', '4'], 'requires --delivery-approval'),
+                                  (full + ['--delivery', '--delivery-approval', '--delivery-approval-timeout-hours', '0'], '1 to 168'),
+                                  (full + ['--delivery', '--delivery-approval', '--delivery-approval-timeout-hours', '169'], '1 to 168')):
+                with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, message):
+                    install.main(argv)
+            tools.assert_not_called()
+            run.assert_not_called()
+
     def test_console_counts_the_outer_loop_only_with_the_station(self):
         values, stdout, _ = self.plan('--flow-console')
         self.assertEqual(values['console'], {'enabled': True})

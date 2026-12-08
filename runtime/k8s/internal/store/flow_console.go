@@ -769,12 +769,14 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 // made within the window, and the quarantined runs those decide even when
 // they were created before the window.
 func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
-	held, scope := `NULL::timestamptz`, `d.created_at>=$1`
+	// A run held for approval (0065) is read even when it was created
+	// before the window: it still waits.
+	held, scope := `NULL::timestamptz`, `(d.created_at>=$1 OR d.state='awaiting-approval')`
 	if clears {
 		// Also the runs outside the window that decide a run of it: the
 		// blocking quarantine of a module whose queued run is in the window,
 		// and a quarantined run cleared within the window.
-		scope = `(d.created_at>=$1 OR (d.state='quarantined' AND (EXISTS(SELECT 1 FROM delivery_quarantine_clears c WHERE c.run_id=d.id AND c.cleared_at>=$1)
+		scope = `(d.created_at>=$1 OR d.state='awaiting-approval' OR (d.state='quarantined' AND (EXISTS(SELECT 1 FROM delivery_quarantine_clears c WHERE c.run_id=d.id AND c.cleared_at>=$1)
  OR (EXISTS(SELECT 1 FROM delivery_runs h WHERE h.repository=d.repository AND h.module=d.module AND h.state='queued' AND h.created_at>=$1)
  AND d.id IN (SELECT b.id FROM delivery_runs b WHERE b.repository=d.repository AND b.module=d.module AND ` + blockingQuarantine + `)))))`
 		held = `CASE WHEN d.state='queued' THEN (SELECT max(b.finished_at) FROM delivery_runs b WHERE b.repository=d.repository AND b.module=d.module AND ` + blockingQuarantine + `) END`

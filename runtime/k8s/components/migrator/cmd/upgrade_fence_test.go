@@ -62,13 +62,83 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 64 {
+	if count < 34 || count > 65 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 64 || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 65 || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 65 {
+		// Reverse 0065: the 0052 run lifecycle, policies and open-run check,
+		// and the 0064 kind, diagnostic and reason checks, without the
+		// approval gate.
+		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY delivery_run_progress ON public.delivery_runs;
+ DROP POLICY delivery_effect_intent ON public.delivery_effects;
+ DROP POLICY delivery_effect_outcome ON public.delivery_effects;
+ DROP TABLE public.delivery_approvals;
+ CREATE POLICY delivery_run_progress ON delivery_runs FOR UPDATE
+    USING (current_user = 'aisdlc_delivery_controller' AND state IN ('queued', 'claimed'))
+    WITH CHECK (current_user = 'aisdlc_delivery_controller');
+ CREATE POLICY delivery_effect_intent ON delivery_effects FOR INSERT
+    WITH CHECK (current_user = 'aisdlc_delivery_controller' AND outcome = '' AND completed_at IS NULL
+        AND EXISTS (SELECT 1 FROM delivery_runs r WHERE r.id = run_id AND r.state = 'claimed' AND r.claim_until > clock_timestamp()));
+ CREATE POLICY delivery_effect_outcome ON delivery_effects FOR UPDATE
+    USING (current_user = 'aisdlc_delivery_controller' AND completed_at IS NULL)
+    WITH CHECK (current_user = 'aisdlc_delivery_controller'
+        AND EXISTS (SELECT 1 FROM delivery_runs r WHERE r.id = run_id AND r.state = 'claimed' AND r.claim_until > clock_timestamp()));
+ CREATE OR REPLACE FUNCTION public.delivery_run_transition() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF NEW.id <> OLD.id OR NEW.merge_id <> OLD.merge_id OR NEW.module <> OLD.module OR NEW.repository <> OLD.repository
+        OR NEW.issue_number <> OLD.issue_number OR NEW.source_sha <> OLD.source_sha OR NEW.merge_record_sha256 <> OLD.merge_record_sha256
+        OR NEW.merged_at <> OLD.merged_at OR NEW.created_at <> OLD.created_at THEN
+        RAISE EXCEPTION 'delivery run identity is immutable';
+    END IF;
+    IF OLD.state NOT IN ('queued', 'claimed') THEN
+        RAISE EXCEPTION 'a finished delivery run is immutable';
+    END IF;
+    IF OLD.state = 'queued' AND NEW.state NOT IN ('queued', 'claimed', 'stopped') THEN
+        RAISE EXCEPTION 'a queued delivery run is claimed or stopped';
+    END IF;
+    IF OLD.state = 'claimed' THEN
+        IF NEW.state = 'queued' THEN
+            RAISE EXCEPTION 'a claimed delivery run never returns to the queue';
+        END IF;
+        IF NEW.claim_token IS DISTINCT FROM OLD.claim_token THEN
+            RAISE EXCEPTION 'a delivery claim keeps its token';
+        END IF;
+        IF OLD.claim_until <= clock_timestamp() AND NEW.state NOT IN ('stopped', 'quarantined') THEN
+            RAISE EXCEPTION 'a lapsed delivery claim only ends';
+        END IF;
+    END IF;
+    IF NEW.state = 'succeeded' AND NOT EXISTS (SELECT 1 FROM public.delivery_effects e WHERE e.run_id = NEW.id AND e.kind = 'smoke' AND e.outcome = 'succeeded') THEN
+        RAISE EXCEPTION 'a delivery run succeeds only after its smoke checks';
+    END IF;
+    RETURN NEW;
+END $$;
+ ALTER TABLE public.delivery_effects DROP CONSTRAINT delivery_effects_approval_check;
+ ALTER TABLE public.delivery_runs DROP CONSTRAINT delivery_runs_hold_check;
+ ALTER TABLE public.delivery_runs DROP CONSTRAINT delivery_runs_open_check;
+ ALTER TABLE public.delivery_runs ADD CONSTRAINT delivery_runs_check3 CHECK ((state IN ('queued', 'claimed')) = (finished_at IS NULL));
+ ALTER TABLE public.delivery_runs DROP CONSTRAINT delivery_runs_state_check;
+ ALTER TABLE public.delivery_runs ADD CONSTRAINT delivery_runs_state_check CHECK (state IN ('queued', 'claimed', 'succeeded', 'failed', 'stopped', 'quarantined'));
+ ALTER TABLE public.delivery_runs DROP CONSTRAINT delivery_runs_reason_check;
+ ALTER TABLE public.delivery_runs ADD CONSTRAINT delivery_runs_reason_check CHECK (reason IN ('', 'superseded', 'environment-mismatch', 'registry-mismatch', 'no-changed-paths',
+  'module-plan-too-long', 'module-unknown', 'module-unselected', 'source-unverified', 'deployment-unavailable', 'expired',
+  'uncertain', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch', 'revision-mismatch',
+  'patch-precondition', 'patch-failed', 'rolled-back', 'rollback-uncertain', 'recovery-failed', 'dependency-refresh-failed', 'dependency-refresh-timeout'));
+ ALTER TABLE public.delivery_effects DROP CONSTRAINT delivery_effects_kind_check;
+ ALTER TABLE public.delivery_effects ADD CONSTRAINT delivery_effects_kind_check CHECK (kind IN ('pipeline-run', 'release', 'patch', 'rollout', 'smoke', 'rollback', 'recovery',
+  'dependency-refresh', 'dependency-refresh-browser', 'soak'));
+ ALTER TABLE public.delivery_effects DROP CONSTRAINT delivery_effects_diagnostic_check;
+ ALTER TABLE public.delivery_effects ADD CONSTRAINT delivery_effects_diagnostic_check CHECK (diagnostic IN ('', 'build-failed', 'build-timeout', 'image-push-failed', 'registry-unavailable', 'digest-mismatch',
+  'revision-mismatch', 'patch-precondition', 'patch-failed', 'rollout-timeout', 'rollout-failed', 'smoke-failed', 'dependency-refresh-failed', 'dependency-refresh-timeout',
+  'soak-smoke-failed', 'soak-restart', 'soak-unready'));
+ DELETE FROM public.schema_migrations WHERE filename='0065_delivery_approvals.sql'`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:64]
 	}
 	if count < 64 {
 		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.delivery_quarantine_clears; DELETE FROM public.schema_migrations WHERE filename='0064_delivery_quarantine_clears.sql'`); err != nil {
@@ -809,8 +879,9 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (64), a source
-// missing only the delivery quarantine clears (63), a source missing the
+// The configuration protocol admits the current catalog (65), a source
+// missing only the delivery approvals (64), a source missing the delivery
+// quarantine clears too (63), a source missing the
 // delivery production soak relaxation too (62), a source
 // missing the delivery dependency refresh relaxation too (61), a source
 // missing the publication lookup retry relaxation too (60), a source
@@ -820,7 +891,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65} {
 		db, name, connection, catalog := upgradeProtocolFixture(t, count)
 		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
 		if err != nil {

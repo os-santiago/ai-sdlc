@@ -399,6 +399,15 @@ delivery:
   # then resolves through the manager only
   # (docs/operations/delivery-controller.md#dependency-refresh).
   dependencyRefresh: false
+  # Optional approval gate before the production patch (off by default; the
+  # installer sets it with --delivery-approval): a run that built and
+  # released its image waits, holding no claim and patching nothing, until
+  # an operator approves it with the controller's approve-delivery
+  # subcommand, or is stopped safely after timeoutHours
+  # (docs/operations/delivery-controller.md#approval-gate).
+  approval:
+    required: false
+    timeoutHours: 24
   # Kubernetes API egress of the controller; empty uses
   # candidate.apiServerCIDRs (set by the installer).
   apiServerCIDRs: []

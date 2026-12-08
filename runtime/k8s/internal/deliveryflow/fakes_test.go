@@ -61,6 +61,11 @@ type memoryJournal struct {
 	// 0064); quarantineErr fails DeliveryQuarantines.
 	cleared       map[string]bool
 	quarantineErr error
+	// Approval holds (0065): when each run was held, which an operator
+	// approved, and the clock that decides a hold's deadline.
+	heldAt   map[string]time.Time
+	approved map[string]bool
+	now      func() time.Time
 }
 
 func newJournal() *memoryJournal {
@@ -275,6 +280,84 @@ func (m *memoryJournal) DeliveryQuarantines(ctx context.Context, repository stri
 		}
 	}
 	return out, nil
+}
+
+func (m *memoryJournal) HoldDelivery(ctx context.Context, run *store.DeliveryRun) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.find(run, "hold")
+	if err != nil {
+		return err
+	}
+	if _, ok := m.effects[run.ID][store.EffectApproval]; !ok || r.Stage != store.StageDeploy {
+		return store.ErrDelivery
+	}
+	if m.heldAt == nil {
+		m.heldAt = map[string]time.Time{}
+	}
+	m.heldAt[run.ID] = m.now()
+	r.State, r.Token = store.DeliveryAwaitingApproval, ""
+	run.State, run.Token = r.State, ""
+	m.order = append(m.order, "hold")
+	return nil
+}
+
+func (m *memoryJournal) ResumeDelivery(ctx context.Context, lease, timeout time.Duration) (store.DeliveryRun, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.runs {
+		if r.State != store.DeliveryAwaitingApproval || m.blocked(r.Repository, r.Module) {
+			continue
+		}
+		approval := store.ApprovalExpired
+		switch {
+		case m.approved[r.ID]:
+			approval = store.ApprovalApproved
+		case m.now().Sub(m.heldAt[r.ID]) < timeout:
+			continue
+		}
+		r.State, r.Token = store.DeliveryClaimed, fmt.Sprintf("00000000-0000-4000-8000-%012d", len(m.order))
+		resumed := *r
+		resumed.Approval, resumed.Image = approval, m.intents[r.ID][store.EffectApproval].Image
+		return resumed, true, nil
+	}
+	return store.DeliveryRun{}, false, nil
+}
+
+func (m *memoryJournal) DeliveryApprovals(ctx context.Context, repository string) ([]store.DeliveryApprovalHold, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []store.DeliveryApprovalHold
+	for _, r := range m.runs {
+		if r.Repository != repository || r.State != store.DeliveryAwaitingApproval {
+			continue
+		}
+		h := store.DeliveryApprovalHold{RunID: r.ID, MergeID: r.MergeID, Module: r.Module, IssueNumber: r.IssueNumber, SourceSHA: r.SourceSHA,
+			Image: m.intents[r.ID][store.EffectApproval].Image, Since: m.heldAt[r.ID]}
+		if m.approved[r.ID] {
+			at := m.heldAt[r.ID]
+			h.ApprovedAt = &at
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
+// approve records an operator's approval of a held run, idempotently; it
+// reports whether the run was held.
+func (m *memoryJournal) approve(runID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.approved == nil {
+		m.approved = map[string]bool{}
+	}
+	for _, r := range m.runs {
+		if r.ID == runID && (r.State == store.DeliveryAwaitingApproval || m.approved[runID]) {
+			m.approved[runID] = true
+			return true
+		}
+	}
+	return false
 }
 
 // clear records an operator's clear of a quarantined run, idempotently.

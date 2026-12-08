@@ -71,6 +71,16 @@ test('the modules a quarantine holds are named in both languages, and nothing wh
   }
 });
 
+test('the runs awaiting a production approval are named in both languages, and nothing when none waits', () => {
+  for (const lang of ['en', 'es']) {
+    const t = translator(lang);
+    assert.strictEqual(factory.awaitingSummary(undefined, t), '');
+    assert.strictEqual(factory.awaitingSummary([], t), '');
+    const line = factory.awaitingSummary([{ module: 'rest-villains' }], t);
+    assert.ok(line.includes('rest-villains') && line.includes('(1)') && line !== 'fx.awaiting', line);
+  }
+});
+
 test('deployment frequency reads per day, per week below one a day, and a dash without data', () => {
   const t = translator('en');
   assert.strictEqual(factory.frequency(1.5, t), '1.5 / day');
