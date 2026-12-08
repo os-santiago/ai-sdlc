@@ -68,6 +68,8 @@ type FactoryDocument struct {
 	Bottleneck *FactoryBottleneck `json:"bottleneck,omitempty"`
 	Lots       FactoryLots        `json:"lots"`
 	Incidents  FactoryIncidents   `json:"incidents"`
+	// DORA are the delivery figures after the merge (outer loop).
+	DORA FactoryDORA `json:"dora"`
 	// OuterLoop says whether the flows' progress bars count the delivery
 	// milestones after merged (DeriveOptions.OuterLoop).
 	OuterLoop bool `json:"outerLoop"`
@@ -1652,6 +1654,7 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 	doc.Bottleneck = bottleneck(doc.Stations)
 	doc.Lots = lots(doc.Lots.Deliveries, leads, doc.Window)
 	doc.Incidents = incidents(byLane, lanes)
+	doc.DORA = dora(list, byLane, lanes, doc.Window)
 	if len(flows) > MaxFactoryFlows {
 		flows = flows[:MaxFactoryFlows]
 	}

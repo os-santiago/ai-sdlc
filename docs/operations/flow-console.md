@@ -374,6 +374,73 @@ tooltips and the *Definitions* panel).
   the first event after the previous delivery that starts or resumes work,
   such as the new admission, not the new intake observation), or its own
   work item's first event.
+- **Delivery to production (DORA).** The `dora` block of `/api/factory`
+  and the second row of tiles, computed only from the delivery
+  controller's outer-loop events in the window (stages `deploy` and
+  `production-verify`; see [Progress bar](#progress-bar)). No model, no
+  sampling and no journal column beyond what the timeline reads. A
+  *production change* is one module of one revision (repository, attributes
+  `module` and `revision`, the 12-hex merge commit; events without a valid
+  revision are ignored) whose production patch was sent: its `patch` step
+  progressed or failed (an API rejection was sent), or a later step
+  (`rollout`, `smoke`, `soak`, `rollback`, any `production-verify` event)
+  followed. A patch intent alone, and a patch the controller refused before
+  sending it (`patch-precondition`, for example a Deployment already on the
+  image), are not production changes. A superseded run's lane repeats the
+  events of the run that carries it; a change is counted once.
+  - *Deployment frequency* (`deploymentFrequency`, per day) = production
+    changes whose `production-verify` verdict completed (`deployments`) /
+    the window's days from its first event to the read time
+    (`windowDays`), at least one, so a short window is never extrapolated.
+    `null` (and `windowDays` 0) when the window holds no outer-loop event
+    at all (the outer loop is not delivering, or not readable).
+  - *Change failure rate* (`changeFailureRate`) = `changeFailures` /
+    `productionChanges`. A change failure is a production change with a
+    `failed` or `quarantined` event or a `rollback` step after its patch: a
+    failed patch, rollout, smoke or soak verdict (`soak-smoke-failed`,
+    `soak-restart`, `soak-unready`), a rollback (`rolled-back`,
+    `rollback-uncertain`, `recovery-failed`) or a quarantined run.
+    `productionChanges` counts the changes that ended (verified or failed);
+    changes still running are `pendingChanges` and in neither. A run
+    stopped safely at deploy (`deployment-unavailable`, `expired`) never
+    sent its patch (the store quarantines a run whose patch may have been
+    sent), so it is no production change. `null` when no change ended.
+  - *Time to restore* (`mttrP50Seconds`, `mttrP90Seconds`): for each change
+    failure, from its first failure event to the next `production-verify`
+    verdict completed of the same repository and module (any revision).
+    `restored` counts these samples. A failure with no later verification
+    in the window is *open* (`openFailures`): it is left out of the
+    percentiles and stated next to them, so the median is never shortened
+    by a failure that is still unresolved. `null` without a restored
+    failure; the tile says whether nothing failed or nothing was restored.
+  - *Lead time to production* (`leadTimeForChangesP50Seconds`,
+    `leadTimeForChangesP90Seconds`), per merged issue (lane) and revision:
+    from the lane's newest merge verdict completed at or before the
+    revision's first event on the lane to the moment every module of the
+    revision (its run-start plan, else the modules seen) passed
+    `production-verify`, none failing. A superseded issue's change is
+    measured from its own merge to the carrying run's verification.
+    `leadChanges` counts the samples; `leadUnmeasured` the verified
+    revisions whose merge is not in the window. This differs from the
+    *Lead time* tile, which ends at the merge.
+
+  Percentiles are nearest-rank, in whole seconds (rounded down).
+
+  Two deliberate deviations from the DORA definitions: the change failure
+  rate's denominator is the changes that *ended* (not every deployment,
+  so running changes neither dilute nor inflate it), and time to restore
+  ends at the next production-verified release of the module (which
+  includes its smoke checks and soak window), not at the rollback's
+  completion.
+
+  ![Delivery tiles on the DORA fixture](flow-console-factory-dora.png)
+
+  The DORA fixture (`components/flow-console/fixtures/delivery-dora.jsonl`,
+  replayed with `-fixture ... -outer-loop`), light theme at 1280 px; in
+  Spanish: [flow-console-factory-dora-es.png](flow-console-factory-dora-es.png).
+  When there is not enough data, each tile shows a dash and says why (no
+  outer-loop event, no change ended, nothing failed, no failure restored
+  yet, or no verified change whose merge is in the window).
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
   blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
   stops whose diagnostic is uncertain, the execution capture stops that point
@@ -410,6 +477,12 @@ tooltips and the *Definitions* panel).
   the committed live fixture, show `reason-not-recorded`.
 - An outbox whose delivery attempts were exhausted has no flow event, so it
   is not an incident here.
+- The delivery figures cover the window only: a failure restored after the
+  window ends stays open, a change merged before the window has no lead
+  time, and the window's first event (often a planning event) sets the
+  deployment frequency's denominator. A change failure that only failed its
+  production verification while the previous release kept serving is still
+  a change failure (the change did not reach production verified).
 - The document lists at most 1,000 flows, 500 incidents and 1,000 deliveries
   (newest first); every count, rate and percentile covers all retained
   events.
