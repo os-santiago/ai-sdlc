@@ -763,9 +763,15 @@ with every such test also passing on the base code. The stop:
   verification outcomes on the issue.
 
 A candidate with any non-test change keeps the repairable `no-failing-test`.
-A generator that writes only passing tests to escape a repair gains nothing:
-the candidate is refused either way, and the work stops one repair round
-earlier.
+
+The decision is evidence, not proof. For a test-only candidate the cross
+tree is identical to the candidate tree, so the condition that the new tests
+pass on the base code holds whenever the candidate is green; it only filters
+flakiness. Trivially true or unrelated tests, a renamed test class, or one
+trivial new test next to `@Disabled` ones also qualify. Such a candidate
+costs at most the one repair and is never delivered: it is refused either
+way. The operator's confirmation, before the issue is closed, is the real
+safeguard. A reviewer confirmation gate is a planned follow-up.
 
 ### Test order
 

@@ -586,6 +586,13 @@ The candidate is now named `already-satisfied`, instead of
    new test skipped or missing there proves nothing, so the refusal stays
    `no-failing-test`.
 
+Condition 4 is not a safeguard. For a test-only candidate,
+`BuildTrees` makes the cross tree identical to the candidate tree (the base
+revision plus the candidate's test files, which is the whole delta). So
+"every new test also passes on the base code" holds whenever the candidate
+run is green; it only filters a flaky or nondeterministic difference between
+the two runs.
+
 Any other `no-failing-test` refusal stands. In particular, a candidate with
 a non-test change keeps it: the change did something its tests do not
 show, and the repair's fixed feedback asks for the missing failing test.
@@ -620,21 +627,28 @@ The outcome is a refusal that names an outcome rather than a defect:
   generator missed what was asked. A later outcome comment would reuse
   admission feedback's fixed-template, off-by-default design.
 
-The name states what the evidence shows, not a proof that the issue is
-satisfied: the rules cannot tell whether the new tests check the requested
-behaviour.
+**`already-satisfied` is evidence, not proof.** The rules cannot tell
+whether the new tests check the requested behaviour. All of these also
+qualify:
+
+- a generator that writes trivially true or unrelated tests;
+- a candidate that only renames a test class: its tests are new by identity;
+- one trivial new test next to `@Disabled` ones: a skipped test is neither
+  required nor counted.
+
+The real safeguard is the operator's confirmation, before the issue is
+closed, that the behaviour exists. A reviewer confirmation gate (the
+independent reviewer judging the issue against the base code before the
+stop is named) is a planned follow-up.
 
 *Gaming.* The rule passes nothing: both `already-satisfied` and
 `no-failing-test` refuse the candidate, so it is never delivered. A
 generator that writes only passing tests, to escape a repair or because it
-did not find the work, trades its own repair for a safe stop that the
-operator log and the flow console name. That is harmless for the factory
-(the work stops either way), and the cost is bounded to the one repair the
-issue would otherwise have had. The opposite error is the real cost: a
-missing behaviour whose generator wrote only tests of existing behaviour is
-named already satisfied instead of being repaired once. The rule therefore
-requires new tests that pass on the base code, the requester or operator
-confirms the outcome, and the work can be requested again.
+did not find the work, costs at most the one repair the issue would
+otherwise have had, and the safe stop is named in the operator log and the
+flow console. The real cost of a wrong name is that a missing behaviour is
+stopped as already satisfied instead of being repaired once. The
+operator's confirmation catches that, and the work can be requested again.
 
 **Upgrade.** The rule changes the decision rules, so `RulesVersion` is
 `decide/v7`. Commands signed under `decide/v6` no longer verify, so drain the

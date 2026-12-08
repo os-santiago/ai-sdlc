@@ -52,9 +52,9 @@ const RulesVersion = "decide/v7"
 // work safely with this decision; it is not repairable (a repair generation
 // cannot add behaviour the base already has, and its fixed missing-tests
 // feedback would ask for a test that fails where nothing is missing). See
-// DecideWith for when it applies. The name states what the evidence shows,
-// not a proof that the issue is satisfied: the requester or operator
-// confirms it.
+// DecideWith for when it applies. The decision is evidence, not proof that
+// the issue is satisfied: trivially true or unrelated tests get it too, so
+// the operator confirms it.
 const AlreadySatisfied = project.AlreadySatisfied
 
 // CandidateDependenciesUnavailable is the reason of a decision that neither
@@ -464,19 +464,29 @@ type Summary struct {
 //     test also passes on the base code: it is in the cross report with
 //     status pass (a test skipped or missing there proves nothing).
 //
+// For a test-only candidate BuildTrees makes the cross tree identical to the
+// candidate tree, so the last condition holds whenever the candidate run is
+// green: it only filters a flaky or nondeterministic difference between the
+// two runs. It is no safeguard that the tests check the requested behaviour.
+//
 // Any other "no-failing-test" refusal stands, in particular one with a
 // non-test change: the change then did something the tests do not show, and
 // the repair's fixed feedback asks for the missing failing test.
 //
+// The decision is evidence, not proof. A generator that writes trivially
+// true or unrelated tests also gets it, and so does one that only renames a
+// test class (its tests are new by identity) or adds one trivial test next
+// to disabled ones (a skipped test is neither required nor counted).
+//
 // Gaming: the rule passes nothing. Both reasons refuse the candidate, so it
 // is never delivered. A generator that writes only passing tests (to escape
-// a repair, or because it did not find the work) trades its own repair for
-// a safe stop that the operator and the flow console name. The cost of a
-// wrong name is the opposite error: a missing behaviour whose generator
-// wrote only tests of existing behaviour is stopped as already satisfied
-// instead of being repaired once. The rule therefore requires new tests
-// that pass on the base code, and the stop is never treated as proof that
-// the issue is satisfied; the work can be asked for again.
+// a repair, or because it did not find the work) costs at most the one
+// repair the issue would otherwise have had, and the safe stop is named for
+// the operator and in the flow console. The cost of a wrong name is that a
+// missing behaviour is stopped as already satisfied instead of being
+// repaired once. The real safeguard is the operator's confirmation before
+// the issue is closed; a reviewer confirmation gate is a planned follow-up.
+// The work can be asked for again.
 //
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
