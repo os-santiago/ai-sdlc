@@ -531,8 +531,8 @@ gets the candidate overlay with the new release.
 
 So when a `maven-build-test` tool run reports `missingDependencies` with no
 compiler error (no compile signal at all) and the candidate changes at least
-one `pom.xml` and some other file, the controller runs the same module once more within the same call. That second run (the
-**base-dependency check**) uses the candidate without its `pom.xml` sections,
+one `pom.xml` and some other file, the controller runs the same module once
+more within the same call. That second run (the **base-dependency check**) uses the candidate without its `pom.xml` sections,
 so the generator's other changes (code and tests) build against the base
 revision's dependency versions. The result keeps the first run's summary and
 adds `baseDependencies` (its PipelineRun, tree, `passed` and summary), after a
