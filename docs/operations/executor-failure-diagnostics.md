@@ -500,7 +500,8 @@ steps:
 | `snapshot-stale` | The issue evidence is unchanged, but the intake poll watermark or the issue's observation is older than the evidence window (twice `pollSeconds`, at most 300 s) |
 
 Intake records the poll watermark only after a complete scan. One incomplete
-scan (`intake scan incomplete; cursor retained`: a GitHub error, rate limit,
+scan (`intake scan incomplete at <step>; cursor retained`, see
+[intake backoff](intake-backoff.md): a GitHub error, rate limit,
 an issue that changed while it was read, or the 90-second scan bound) keeps
 the previous watermark. The next scan starts after a backoff of 2^failures ×
 30 seconds (60 seconds after one failure, whatever `pollSeconds` is; a

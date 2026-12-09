@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,5 +169,64 @@ func TestRedirectRateLimitOversizeAndMalformedFailClosed(t *testing.T) {
 	}
 	if destinationCalls != 0 {
 		t.Fatal("credential forwarded on redirect")
+	}
+}
+
+type failingTransport struct{ err error }
+
+func (f failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: f.err}
+}
+
+// A non-API failure unwraps to a typed class whose text names no URL, query
+// or credential, so intake can say why a scan stopped (#1108).
+func TestNonAPIFailuresAreClassifiedWithoutTheRequest(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	for _, tc := range []struct {
+		name  string
+		setup func(*Client)
+		body  string
+		want  error
+	}{
+		{"connection-refused", func(c *Client) { c.base = closedURL }, "", ErrTransport},
+		{"dns", func(c *Client) {
+			c.http.Transport = failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}}}
+		}, "", ErrDNS},
+		{"dial", func(c *Client) {
+			c.http.Transport = failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("network is unreachable")}}
+		}, "", ErrTransport},
+		{"oversize", nil, strings.Repeat("x", 2*1024*1024+1), ErrBound},
+		{"malformed", nil, `{"broken":`, ErrInvalidResponse},
+		{"invalid-snapshot", nil, `{"id":7,"number":3}`, ErrInvalidResponse},
+		{"pr", nil, strings.TrimSuffix(issueJSON(), "}") + `,"pull_request":{"url":"ignored"}}`, ErrInvalidResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := serverClient(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, tc.body) })
+			if tc.setup != nil {
+				tc.setup(c)
+			}
+			_, err := c.Issue(context.Background(), 3)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error %v is not %v", err, tc.want)
+			}
+			for _, leak := range []string{"http", "127.0.0.1", "api.github.com", "example/project", fixtureCredential().Token} {
+				if strings.Contains(err.Error(), leak) {
+					t.Fatalf("classified error %q names %q", err, leak)
+				}
+			}
+		})
+	}
+	// A page that exceeds its bound is a bound failure, not a decode failure.
+	c := serverClient(t, func(w http.ResponseWriter, r *http.Request) {
+		issues := make([]json.RawMessage, 101)
+		for i := range issues {
+			issues[i] = json.RawMessage(issueJSON())
+		}
+		json.NewEncoder(w).Encode(issues)
+	})
+	if _, err := c.Issues(context.Background(), time.Time{}, 1); !errors.Is(err, ErrBound) {
+		t.Fatalf("oversized page: %v", err)
 	}
 }
