@@ -15,7 +15,7 @@ like any other model service. No agent CLI, provider credential or wrapper
 code enters the cluster or its images.
 
 ```
-ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p (no tools)  -->  provider
+ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p (no native tools)  -->  provider
   worker/verifier gateways (openai adapter)   10.89.0.1:18090     per call, isolated        host credentials
 ```
 
@@ -44,16 +44,37 @@ ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p 
 
 Each call runs `claude -p` in a fresh empty directory with a minimal
 environment:
-- no native tools (`--tools ""`);
+- no native tools (`--tools ""`); the model can neither read files nor run
+  commands;
 - no session, settings, hooks, MCP servers, slash commands or CLAUDE.md;
-- the model has no tool at all, so it cannot attempt native calls. Its answer
-  must start with one JSON turn (`content`, `requested_actions`), validated
+- structured output (`--json-schema`, on by default): the schema, built per
+  call, describes one turn: `content` and at most eight `requested_actions`
+  whose `action` is one of the offered names. The CLI gives the model a single
+  internal tool that only returns that object; it reads nothing and runs
+  nothing. The turn is taken from the CLI's `structured_output` and validated
   strictly and by the same completion contract as the gateways (tool
-  allowlist, object arguments and size bounds). Text after that object, such
-  as a continuation the model imagined, is ignored. A plain answer with no
-  structure is a content-only (final) turn. Any other structured-looking
-  answer, or one that ends by announcing an action it never requested, is
-  retried once within the call's time budget and then answered with 502.
+  allowlist, object arguments and size bounds). If the model never produces a
+  valid structured output (`error_max_structured_output_retries`), its text
+  is parsed as below; it is an invalid turn, not a backend failure;
+- text answers (structured output off, or the fallback above) must hold one
+  JSON turn: either at the start (after an optional opening fence; text after
+  the object, such as a continuation the model imagined, is ignored) or as
+  the only ```` ```json ```` fenced block, whose surrounding prose or stray
+  markup is ignored. Several fenced JSON blocks, a block that is not exactly
+  one strict JSON object, turn-looking JSON or another fence outside the
+  block, or text imitating this call's transcript markers are refused. A
+  plain answer with no structure is a content-only (final) turn. Any other
+  structured-looking answer, or one that ends by announcing an action it
+  never requested, is retried once within the call's time budget and then
+  answered with 502. Every refused answer is logged as `"valid": false`.
+
+Why structured output: models trained to call tools may write tool-call
+markup they cannot use. After the switch to `claude-sonnet-5-5`, half the
+completions of one run were refused: the model wrote prose, `<invoke ...>`
+or `<invoke_placeholder>` lines and then a fenced JSON turn, or markup only
+(issue #1104). With `--tools ""` alone, the model had no tool to answer
+through. Set `"structuredOutput": false` in the configuration to return to
+text-only answers.
 
 The agent's system messages go in the system prompt. Transcript turn headers
 carry a random per-call marker, so text inside files or tool results cannot
@@ -74,6 +95,9 @@ saturation 429.
 ```bash
 python3 tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
 ```
+
+`structuredOutput` (boolean, default `true`) asks the CLI for the turn as
+structured output; `false` keeps text answers only.
 
 `seconds` bounds a whole completion, the invalid-turn retry included. Keep it
 at or below the gateway's per-call budget (`upstream.seconds` in the
