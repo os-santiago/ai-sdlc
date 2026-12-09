@@ -76,26 +76,36 @@ installation defects that are now fixed or designed. See the
 
 One command installs a local evaluation environment (kind cluster, runtime,
 flow console and your repository) after checking the host, showing the plan
-and asking for confirmation:
+and asking for confirmation. It fetches one pinned, verified commit of
+AI-SDLC and runs `./install.sh quickstart` from it, with no sudo. Take
+`COMMIT` from the release notes or `main`:
 
 ```bash
-git clone https://github.com/os-santiago/ai-sdlc.git
-cd ai-sdlc
-./install.sh quickstart
+curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
+# or
+git clone https://github.com/os-santiago/ai-sdlc.git && cd ai-sdlc && ./install.sh quickstart
 ```
 
-It prompts for the cluster, repository, profile, model upstream and project
-manifest (or reads them from a reviewed `quickstart.json` with `--yes` for
-CI), handles the merge rule ID for you, waits until the doctor reports the
-runtime ready and prints how to open the console (`./install.sh console`) and
-file the first issue. See **[Quickstart in one command](docs/quickstart.md)**.
+Once a release attaches a stamped `get.sh` (none does yet), its asset needs
+no options: `curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart`.
+
+It prompts for the cluster, profile, repository, model preset, project
+manifest and release (or reads them from a reviewed `quickstart.json` with
+`--yes` for CI), resolves the signed image lock, handles the merge rule ID,
+waits until the doctor reports the runtime ready and prints how to open the
+console (`./install.sh console`) and file the first issue. No repository at
+hand? `./install.sh sample-target --owner YOU` copies a small sample with its
+manifest, and `./install.sh first-issue` prints a ready first issue (both are
+dry runs unless `--yes`). See **[Quickstart in one command](docs/quickstart.md)**
+for the prerequisites, what each prompt means, the bootstrap's trust chain,
+troubleshooting and uninstall.
 
 Then label an issue in your repository and watch it become a merged pull
 request in the read-only flow console: **[TL;DR](docs/try-it.md)** (five steps)
 or the **[detailed guide](docs/try-it-detailed.md)** (what each stage does, how
 to read the console, and what to do when it stops).
 
-## Manual installation (local, kind)
+## Manual installation (advanced)
 
 `./install.sh quickstart` drives these same commands. To run them yourself, on
 Linux amd64 with Python 3.11+ and Docker or Podman:

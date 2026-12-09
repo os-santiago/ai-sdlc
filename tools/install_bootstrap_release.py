@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Stamp the pinned bootstrap (get.sh) for a release and write its checksum.
+
+Maintainer step for a release (docs/quickstart.md#publishing-the-bootstrap):
+
+    python3 tools/install_bootstrap_release.py --tag v0.1.0-alpha.3 \
+        --commit FULL_COMMIT_SHA --output /tmp/ai-sdlc-bootstrap
+
+It checks that the tag names exactly that commit in this checkout (fetch the
+tags first), copies get.sh with PINNED_REF and PINNED_COMMIT filled in, writes
+SHA256SUMS for it and prints the release-notes lines. Attach both files to the
+release (gh release upload TAG DIR/get.sh DIR/SHA256SUMS). Nothing is
+uploaded by this tool.
+
+The stamped copy then runs with no arguments besides the installer's:
+
+    curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / 'get.sh'
+SHA = re.compile(r'[0-9a-f]{40}')
+# The tags get.sh accepts (is_tag) and install_images_auto resolves.
+TAG = re.compile(r'v[0-9][0-9A-Za-z.+-]{0,63}')
+REPOSITORY = 'os-santiago/ai-sdlc'
+PLACEHOLDERS = {'ref': "PINNED_REF=''", 'commit': "PINNED_COMMIT=''"}
+
+
+def tag_commit(repo, tag, runner=subprocess.run):
+    """The commit the tag names in the local checkout, or None."""
+    result = runner(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', 'refs/tags/' + tag + '^{commit}'],
+                    capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL)
+    value = result.stdout.strip()
+    return value if result.returncode == 0 and SHA.fullmatch(value) else None
+
+
+def stamp(text, tag, commit):
+    """get.sh with the two pins filled in; refuses a source without exactly one empty slot each."""
+    if not TAG.fullmatch(tag or ''):
+        raise ValueError('Not a release tag (vX.Y.Z...): %r' % (tag,))
+    if not SHA.fullmatch(commit or ''):
+        raise ValueError('The commit must be a full 40-hex lowercase SHA')
+    for placeholder in PLACEHOLDERS.values():
+        if text.count('\n' + placeholder + '\n') != 1:
+            raise ValueError('get.sh must hold exactly one empty line ' + placeholder + ' (already stamped?)')
+    text = text.replace('\n' + PLACEHOLDERS['ref'] + '\n', "\nPINNED_REF='%s'\n" % tag, 1)
+    return text.replace('\n' + PLACEHOLDERS['commit'] + '\n', "\nPINNED_COMMIT='%s'\n" % commit, 1)
+
+
+def release_notes(tag, commit, digest):
+    base = 'https://github.com/%s' % REPOSITORY
+    return '\n'.join([
+        '### One-line bootstrap',
+        '',
+        '```bash',
+        'curl -fsSL %s/releases/download/%s/get.sh | bash -s -- quickstart' % (base, tag),
+        '```',
+        '',
+        'It fetches `%s` and refuses unless it is commit `%s`.' % (tag, commit),
+        'Equivalent without the release asset (the script and the source both addressed by the commit):',
+        '',
+        '```bash',
+        'curl -fsSL https://raw.githubusercontent.com/%s/%s/get.sh | bash -s -- --ref %s quickstart'
+        % (REPOSITORY, commit, commit),
+        '```',
+        '',
+        '`get.sh` SHA-256: `%s` (also in `SHA256SUMS`).' % digest,
+        ''])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--tag', required=True, help='Release tag (vX.Y.Z...)')
+    parser.add_argument('--commit', required=True, help='Full commit SHA the tag names')
+    parser.add_argument('--output', type=Path, required=True, help='New or empty directory for get.sh and SHA256SUMS')
+    parser.add_argument('--repo', type=Path, default=ROOT, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    try:
+        text = (args.repo / 'get.sh').read_text()
+        stamped = stamp(text, args.tag, args.commit)
+        found = tag_commit(args.repo, args.tag)
+        if found is None:
+            raise ValueError('Tag %s is not in %s; run git fetch --tags first' % (args.tag, args.repo))
+        if found != args.commit:
+            raise ValueError('Tag %s names %s, not %s' % (args.tag, found, args.commit))
+        if args.output.exists() and (not args.output.is_dir() or any(args.output.iterdir())):
+            raise ValueError('%s must be a new or empty directory' % args.output)
+        args.output.mkdir(parents=True, exist_ok=True)
+        target = args.output / 'get.sh'
+        target.write_text(stamped)
+        target.chmod(0o755)
+        digest = hashlib.sha256(stamped.encode()).hexdigest()
+        (args.output / 'SHA256SUMS').write_text('%s  get.sh\n' % digest)
+    except (OSError, ValueError) as error:
+        print('install_bootstrap_release: ' + str(error), file=sys.stderr)
+        return 1
+    print(release_notes(args.tag, args.commit, digest))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

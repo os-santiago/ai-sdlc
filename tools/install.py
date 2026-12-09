@@ -723,6 +723,12 @@ def _main(argv, stack):
         # Proposed project manifest from a checkout (epic #1113 Q5).
         import install_init_manifest
         return install_init_manifest.main(selected[1:])
+    if selected and selected[0] in ('sample-target', 'first-issue'):
+        # A known-good first target and a first issue; dry runs unless --yes
+        # (docs/sample-target.md, epic #1113 Q7).
+        import install_sample_target
+        entry = install_sample_target.main_sample if selected[0] == 'sample-target' else install_sample_target.main_first_issue
+        return entry(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.
