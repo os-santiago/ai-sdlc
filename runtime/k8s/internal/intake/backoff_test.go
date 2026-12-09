@@ -30,6 +30,10 @@ func TestResetBackoffMakesTheCursorDueAndJournalsIt(t *testing.T) {
 	if failures, delay, ok := ScanBackoff(err); !ok || failures != 1 || delay != time.Minute {
 		t.Fatal("persisted backoff not reported", failures, delay, ok)
 	}
+	// While the cursor backs off, a poll scans nothing and says so.
+	if n, scanned, err := f.poller.Poll(ctx, time.Now()); err != nil || scanned || n != 0 {
+		t.Fatal("backed-off poll scanned", n, scanned, err)
+	}
 	var failures int
 	var next time.Time
 	if err := f.admin.Pool.QueryRow(`SELECT failures,next_poll FROM intake_cursors`).Scan(&failures, &next); err != nil || failures != 1 || !next.After(time.Now()) {
@@ -75,8 +79,8 @@ func TestResetBackoffMakesTheCursorDueAndJournalsIt(t *testing.T) {
 	}
 	// The next scan is an ordinary scan.
 	f.source.failure = nil
-	if n, err := f.poller.PollOnce(ctx, time.Now()); err != nil || n != 1 {
-		t.Fatal("scan after reset", n, err)
+	if n, scanned, err := f.poller.Poll(ctx, time.Now()); err != nil || !scanned || n != 1 {
+		t.Fatal("scan after reset", n, scanned, err)
 	}
 	// The intake may not rewrite or remove a reset.
 	for _, statement := range []string{`UPDATE intake_backoff_resets SET note='rewritten'`, `DELETE FROM intake_backoff_resets`} {

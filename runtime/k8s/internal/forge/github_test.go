@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -172,6 +173,17 @@ func TestRedirectRateLimitOversizeAndMalformedFailClosed(t *testing.T) {
 	}
 }
 
+// truncatedBody answers 200 with a body whose read fails midway.
+type truncatedBody struct{}
+
+func (truncatedBody) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(io.MultiReader(strings.NewReader(`{"id":`), errReader{})), Request: r}, nil
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset by peer") }
+
 type failingTransport struct{ err error }
 
 func (f failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -198,6 +210,7 @@ func TestNonAPIFailuresAreClassifiedWithoutTheRequest(t *testing.T) {
 			c.http.Transport = failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("network is unreachable")}}
 		}, "", ErrTransport},
 		{"oversize", nil, strings.Repeat("x", 2*1024*1024+1), ErrBound},
+		{"body-cut-short", func(c *Client) { c.http.Transport = truncatedBody{} }, "", ErrTransport},
 		{"malformed", nil, `{"broken":`, ErrInvalidResponse},
 		{"invalid-snapshot", nil, `{"id":7,"number":3}`, ErrInvalidResponse},
 		{"pr", nil, strings.TrimSuffix(issueJSON(), "}") + `,"pull_request":{"url":"ignored"}}`, ErrInvalidResponse},

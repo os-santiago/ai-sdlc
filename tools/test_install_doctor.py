@@ -314,6 +314,9 @@ class DoctorTests(unittest.TestCase):
                                             'failures': 6, 'nextScanIn': '32m0s'})
         self.assertIn('cluster-egress', cursor['remedy'])
         self.assertIn('/component reset-backoff --actor', cursor['remedy'])
+        # The reset targets this installation, never the default context.
+        self.assertIn('kubectl --kubeconfig ' + str(self.state / 'kubeconfig') + ' --context kind-' + CLUSTER + ' -n ',
+                      cursor['remedy'])
         self.assertReadOnly()
         # A complete scan after the failures ends the backoff.
         self.cluster['intakeLog'] = backing_off + prefix % (57, 57) + 'intake scan complete; backoff cleared\n'

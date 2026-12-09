@@ -51,7 +51,11 @@ shell: the command runs the intake binary with its own database identity and
 prints no credential.
 
 ```bash
-kubectl -n ai-sdlc-runtime exec deploy/ai-sdlc-intake -- /component reset-backoff \
+# Select the installation's own cluster: the installer does not change your
+# default kubectl context (the doctor's remedy prints this command filled in).
+cluster=ai-sdlc-quarkus
+kubectl --kubeconfig "${XDG_STATE_HOME:-$HOME/.local/state}/ai-sdlc/$cluster/kubeconfig" --context "kind-$cluster" \
+  -n ai-sdlc-runtime exec deploy/ai-sdlc-intake -- /component reset-backoff \
   --actor <operator> --note "kind egress restored with podman network reload"
 ```
 
@@ -85,8 +89,11 @@ touch the watermark, any recorded revision or GitHub.
   bytes, no control characters), the failure count and next poll it replaced,
   and the database time. It is written in the same transaction as the cursor
   update. Only the intake role may insert or read it, and no role may update
-  or delete it. The `kubectl exec` itself is recorded by the Kubernetes audit
-  log, and RBAC limits it to whoever may exec into the intake pod.
+  or delete it. This row is the journal the command guarantees. RBAC limits
+  the `kubectl exec` to whoever may exec into the intake pod. The cluster
+  records the exec itself only when API server auditing is enabled with a
+  policy that covers `pods/exec`. The local kind installation does not enable
+  auditing, so there only the row records the reset.
 
 ## Upgrade impact
 

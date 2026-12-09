@@ -84,19 +84,33 @@ func (p Poller) reserve(ctx context.Context, now time.Time) (*lease, error) {
 // excluding old issues displaced by concurrent edits or deletions. Watermark
 // records successful scan time; it is deliberately not a filter on issue age.
 func (p Poller) PollOnce(ctx context.Context, now time.Time) (int, error) {
+	count, _, err := p.Poll(ctx, now)
+	return count, err
+}
+
+// Poll is PollOnce that also reports whether a scan ran: scanned is false
+// when the cursor was not due (backing off, or leased by another replica),
+// so a caller never reads a skipped poll as a complete scan.
+func (p Poller) Poll(ctx context.Context, now time.Time) (count int, scanned bool, err error) {
 	if _, _, err := p.current(); err != nil {
-		return 0, scanFailure("authority", err)
+		return 0, false, scanFailure("authority", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	reserved, err := p.reserve(ctx, now)
 	if err != nil {
-		return 0, scanFailure("cursor-reserve", err)
+		return 0, false, scanFailure("cursor-reserve", err)
 	}
 	if reserved == nil {
-		return 0, nil
+		return 0, false, nil
 	}
-	count, scanErr := p.scan(ctx, *reserved)
+	count, err = p.finish(ctx, *reserved, now)
+	return count, true, err
+}
+
+// finish scans under a reserved lease and persists the cursor's outcome.
+func (p Poller) finish(ctx context.Context, reserved lease, now time.Time) (int, error) {
+	count, scanErr := p.scan(ctx, reserved)
 	// The forge client and the store replace a context error with their own
 	// text, so the scan bound is read from the scan's context itself.
 	if scanErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {

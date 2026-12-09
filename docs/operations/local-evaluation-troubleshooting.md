@@ -51,7 +51,11 @@ intake scan now instead of waiting out its backoff, which can be up to 32
 minutes ([reset the backoff](intake-backoff.md#reset-the-backoff)):
 
 ```bash
-kubectl -n ai-sdlc-runtime exec deploy/ai-sdlc-intake -- /component reset-backoff \
+# Select the installation's own cluster: the installer does not change your
+# default kubectl context (the doctor's remedy prints this command filled in).
+cluster=ai-sdlc-quarkus
+kubectl --kubeconfig "${XDG_STATE_HOME:-$HOME/.local/state}/ai-sdlc/$cluster/kubeconfig" --context "kind-$cluster" \
+  -n ai-sdlc-runtime exec deploy/ai-sdlc-intake -- /component reset-backoff \
   --actor <operator> --note "kind egress restored with podman network reload"
 ```
 

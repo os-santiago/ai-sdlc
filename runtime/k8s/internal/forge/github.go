@@ -154,7 +154,11 @@ func (c *Client) get(ctx context.Context, suffix string, query url.Values, out a
 		return &APIError{Status: response.StatusCode, RetryAfter: delay}
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
-	if err != nil || len(raw) > 2*1024*1024 {
+	// A body read cut short is a transport failure, not an exceeded bound.
+	if err != nil {
+		return transportClass(err)
+	}
+	if len(raw) > 2*1024*1024 {
 		return ErrBound
 	}
 	if json.Unmarshal(raw, out) != nil {

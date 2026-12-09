@@ -90,10 +90,15 @@ func main() {
 				return
 			}
 			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority}
-			n, err := poller.PollOnce(ctx, time.Now())
+			n, scanned, err := poller.Poll(ctx, time.Now())
 			if err != nil {
 				failing = true
 				log.Print(scanIncompleteLine(err))
+				return
+			}
+			// A poll whose cursor was not due scanned nothing: the backoff
+			// continues, so it never clears failing.
+			if !scanned {
 				return
 			}
 			if failing {

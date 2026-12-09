@@ -563,11 +563,16 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
 INTAKE_INCOMPLETE = re.compile(r'intake scan incomplete at ([a-z0-9-]{1,80}); cursor retained'
                                r'(?: \(failures ([0-9]{1,2}), next scan in ([0-9hms.]{1,20})\))?$')
 INTAKE_CLEARED = 'intake scan complete; backoff cleared'
-RESET_COMMAND = ('kubectl -n ' + install.NAMESPACE + ' exec deploy/' + INTAKE_DEPLOYMENT
-                 + ' -- /component reset-backoff --actor <you> --note "<why the cause is fixed>"')
 
 
-def intake_cursor_check(run, kubectl, deployments):
+def reset_command(kubeconfig, cluster):
+    """The reset, bound to this installation's kubeconfig and context (the
+    operator's default context may select another cluster)."""
+    return ('kubectl --kubeconfig ' + str(kubeconfig) + ' --context kind-' + cluster + ' -n ' + install.NAMESPACE
+            + ' exec deploy/' + INTAKE_DEPLOYMENT + ' -- /component reset-backoff --actor <you> --note "<why the cause is fixed>"')
+
+
+def intake_cursor_check(run, kubectl, deployments, kubeconfig, cluster):
     """The intake cursor's backoff, read from the intake's own newest log
     lines (the doctor never execs into a pod or reads the database)."""
     item = deployments.get(INTAKE_DEPLOYMENT)
@@ -598,7 +603,8 @@ def intake_cursor_check(run, kubectl, deployments):
     cause = ('the cluster has no egress to GitHub (see the cluster-egress check); '
              if re.search(r'-(dns|transport)(-timeout)?$', match.group(1)) else '')
     return check('intake-cursor', 'warn', 'intake-backing-off', detail,
-                 cause + 'fix the cause the step names, then make the next scan due now with: ' + RESET_COMMAND
+                 cause + 'fix the cause the step names, then make the next scan due now with: '
+                 + reset_command(kubeconfig, cluster)
                  + ' (docs/operations/intake-backoff.md)')
 
 
@@ -735,7 +741,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     checks.append(attempt('delivery', delivery_check, guarded, kubectl, record))
     checks.append(attempt('production-url', production_url_check, guarded, kubectl, record, deployments, manifest,
                           cluster))
-    checks.append(attempt('intake-cursor', intake_cursor_check, guarded, kubectl, deployments))
+    checks.append(attempt('intake-cursor', intake_cursor_check, guarded, kubectl, deployments, kubeconfig, cluster))
     return report(cluster, checks)
 
 
