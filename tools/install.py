@@ -26,6 +26,7 @@ import urllib.request
 import github_client
 import network_probe
 import install_config
+import install_container_run
 import project_install
 import github_merge_policy
 import konflux_runtime_install
@@ -414,9 +415,9 @@ def remove_console_credential(kubectl, cluster_uid, installer=None):
 def identity_material(provider, image, repository, environment):
     # Disable the container log driver: private bootstrap stdout must exist only
     # in this captured pipe, never the host journal or container log files.
-    result = run([provider, 'run', '--rm', '--network=none', '--log-driver=none',
-                  image, 'bootstrap-identities', '--repository', repository,
-                  '--environment', environment], capture_output=True)
+    result = install_container_run.run(run, [provider, 'run', '--rm', '--network=none', '--log-driver=none',
+                                             image, 'bootstrap-identities', '--repository', repository,
+                                             '--environment', environment], capture_output=True)
     if len(result.stdout) > 128 * 1024:
         raise ValueError('Identity bootstrap exceeded its output bound')
     return json.loads(result.stdout)
@@ -574,8 +575,8 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
         raise ValueError('Installed authority binds a project manifest; supply it with --project-manifest')
     # Validate all key pairs and policy before creating any of this bootstrap's
     # resources. Neither subprocess output nor private input is printed.
-    api.run([provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
-         'validate-bootstrap'], input=json.dumps(material), capture_output=True)
+    install_container_run.run(api.run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
+                                        'validate-bootstrap'], input=json.dumps(material), capture_output=True)
     outer_policy = None
     if build:
         outer_policy = dict(material['policy'], autonomy='auto-deploy',
