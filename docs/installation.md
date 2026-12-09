@@ -411,9 +411,19 @@ continue retrying pods after the installer exits with failure.
   digest exists. Never put the publishing robot token in the image values.
 - **Database startup failure:** inspect PVC/storage and the database Secret;
   components refuse to silently switch to stateless operation.
-- **Helm timeout:** inspect the dedicated context's pods/events and rerun
-  after resolving the cause. A failed install exits nonzero and retains
-  diagnostic state instead of deleting the cluster or data.
+- **Helm timeout:** the installer prints the containers that are not ready,
+  with their waiting and termination reasons, read from
+  `kubectl get pods`. Resolve the cause and rerun. A failed install exits nonzero
+  and keeps its diagnostic state instead of deleting the cluster or data.
+- **Model upstream unavailable (`model-upstream-unavailable`):** with
+  `--model-upstream`, `./install.sh local` probes the model service once from
+  the host before any cluster change. It refuses when the upstream does not
+  answer, for example HTTP 502 from a retired model. A rollout whose model
+  gateways fail their startup benchmark is named the same way. Fix the
+  upstream or select another model. On a host that cannot reach an upstream
+  the cluster can, pass `--skip-model-probe`. See
+  [model upstream availability](operations/model-gateway-adapters.md#model-upstream-availability)
+  and the doctor's [`model-upstream`](operations/doctor.md#model-upstream) check.
 
 Chart 0.2 changes the previous single-pod layout to separate Deployments and
 Services. Existing 0.1 adopters must review a rendered diff and preserve

@@ -649,6 +649,22 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertNotIn('AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD', cli.stdout)
 
+    def test_model_gateways_report_their_exit_reason_as_the_termination_message(self):
+        # #1103: kubectl describe and the installer's rollout failure report
+        # read the gateway's one-line exit reason (or an older image's last
+        # log lines) for both adapters.
+        review = {'enabled': True, 'configJSON': '{}'}
+        upstream = {'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'm', 'cidr': '10.89.0.1/32', 'port': 18090}
+        for values in ({'modelGateway': {'adapter': 'openai', 'upstream': upstream}, 'review': review}, {'review': review}):
+            rendered, docs = self.sandbox_docs(values)
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            gateways = {d['metadata']['name']: c for d in docs if d['kind'] == 'Deployment'
+                        for c in d['spec']['template']['spec']['containers'] if c['name'] == 'model-gateway'}
+            self.assertEqual(set(gateways), {'ai-sdlc-worker', 'ai-sdlc-verifier'})
+            for name, container in gateways.items():
+                self.assertEqual(container.get('terminationMessagePolicy'), 'FallbackToLogsOnError', name)
+            self.assertEqual(rendered.stdout.count('terminationMessagePolicy'), 2)
+
     def test_https_model_upstream_uses_the_public_443_rule_unless_one_private_address_is_set(self):
         # #918: HTTPS to a DNS name. Without a CIDR no upstream rule renders:
         # the worker and verifier keep only the existing public TCP 443 rule.

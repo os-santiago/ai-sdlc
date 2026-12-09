@@ -107,6 +107,8 @@ class FakeRun:
             return completed(args, 'configmap/ai-sdlc-maven-settings\n' if self.cluster['settings'] else '')
         if verb[1] == 'pvc':
             return completed(args, json.dumps({'items': self.cluster['pvcs']}))
+        if verb[1] == 'pods':
+            return completed(args, json.dumps({'items': self.cluster.get('pods', [])}))
         raise AssertionError('unexpected read: ' + ' '.join(verb))
 
 
@@ -156,11 +158,11 @@ class DoctorTests(unittest.TestCase):
         self.tekton = tekton.start()
         self.addCleanup(tekton.stop)
 
-    def diagnose(self, observe=None, manifest=None):
+    def diagnose(self, observe=None, manifest=None, model_probe=None):
         (self.state / 'installation.json').write_text(json.dumps(self.record))
         self.run = FakeRun(self.cluster)
         report = install_doctor.diagnose(CLUSTER, self.state, self.cache, run=self.run, manifest=manifest,
-                                         observe=observe or host(), tools_lock=self.lock)
+                                         observe=observe or host(), tools_lock=self.lock, model_probe=model_probe)
         return report, {c['id']: c for c in report['checks']}
 
     def assertReadOnly(self):
@@ -182,7 +184,7 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(report['healthy'])
         self.assertEqual(list(checks), ['installation-record', 'host-tools', 'container-runtime', 'host-resources',
                                         'kind-cluster', 'nodes', 'runtime-workloads', 'runtime-images',
-                                        'flow-console', 'tekton-ci', 'repository-manager', 'dependency-caches',
+                                        'model-upstream', 'flow-console', 'tekton-ci', 'repository-manager', 'dependency-caches',
                                         'delivery', 'production-url'])
         for item in report['checks']:
             self.assertEqual(set(item), {'id', 'status', 'reason', 'detail', 'remedy'})
@@ -190,6 +192,7 @@ class DoctorTests(unittest.TestCase):
             self.assertIsNone(item['remedy'])
         self.assertEqual(checks['production-url']['detail'], {'url': 'http://10.89.0.2:30084/'})
         self.assertEqual(checks['dependency-caches']['detail']['sealed'], 1)
+        self.assertEqual(checks['model-upstream']['reason'], 'model-gateway-not-installed')
         self.assertEqual(checks['host-resources']['detail']['availableForClusterMiB'], 40 * 1024 + 2048)
         self.assertReadOnly()
         # Tekton readiness comes from the shared observer, through the guard.
@@ -425,6 +428,96 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(report['summary']['fail'], 0)
         self.assertEqual(checks['kind-cluster']['reason'], 'platform-not-supported')
         self.assertEqual(checks['delivery']['reason'], 'not-checked')
+
+    def with_gateways(self, credential=False, pods=()):
+        """The worker and verifier Deployments carry a model-gateway
+        container configured for an OpenAI-compatible upstream."""
+        env = [{'name': 'AI_SDLC_MODEL_ADAPTER', 'value': 'openai'},
+               {'name': 'AI_SDLC_MODEL_UPSTREAM_URL', 'value': 'http://10.89.0.1:18090/v1/chat/completions'},
+               {'name': 'AI_SDLC_MODEL_UPSTREAM_MODEL', 'value': 'claude-sonnet'},
+               {'name': 'AI_SDLC_MODEL_UPSTREAM_SECONDS', 'value': '300'},
+               {'name': 'CODEX_WRAPPER_TOKEN', 'valueFrom': {'secretKeyRef': {'name': 'ai-sdlc-model-client', 'key': 'token'}}}]
+        if credential:
+            env.append({'name': 'AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE', 'value': '/var/run/ai-sdlc/model-upstream/credential'})
+        for item in self.cluster[install.NAMESPACE]:
+            if item['metadata']['name'] == 'ai-sdlc-worker':
+                item['spec']['template']['spec']['containers'].append({'name': 'model-gateway', 'image': 'x', 'env': env})
+        self.cluster['pods'] = list(pods)
+
+    def test_model_upstream_unavailable_is_named_from_pod_status(self):
+        from test_install_model_probe import NEW_MESSAGE, OLD_LOGS, gateway_pod
+        for message in (NEW_MESSAGE, OLD_LOGS):
+            with self.subTest(message=message[:30]):
+                self.cluster = healthy_cluster()
+                self.with_gateways(pods=[gateway_pod('ai-sdlc-worker-1', message=message)])
+                report, checks = self.diagnose()
+                item = checks['model-upstream']
+                self.assertEqual((item['status'], item['reason']), ('fail', 'model-upstream-unavailable'))
+                self.assertEqual(item['detail']['url'], 'http://10.89.0.1:18090/v1/chat/completions')
+                self.assertEqual(item['detail']['model'], 'claude-sonnet')
+                self.assertIn('model unavailable', item['detail']['containers'][0]['terminated']['message'])
+                self.assertFalse(report['healthy'])
+                self.assertReadOnly()
+                self.assertIn('pods', [c[c.index('get') + 1] for c in self.run.calls if 'get' in c])
+
+    def test_model_gateway_states(self):
+        from test_install_model_probe import gateway_pod
+        slow = ('model-benchmark-failed: model too slow for the installation ceiling (600s > 300s) after 5 startup '
+                'benchmark attempts')
+        for pods, status, reason in (
+                ([gateway_pod('w', message=slow)], 'fail', 'model-benchmark-failed'),
+                ([gateway_pod('w', waiting='ImagePullBackOff', restarts=0)], 'fail', 'model-gateway-not-ready'),
+                ([gateway_pod('w', ready=True, waiting=None, restarts=1, message='model-upstream-unavailable: x')],
+                 'warn', 'model-gateway-restarted'),
+                ([gateway_pod('w', ready=True, waiting=None, restarts=0)], 'ok', 'model-gateway-running')):
+            with self.subTest(reason=reason):
+                self.cluster = healthy_cluster()
+                self.with_gateways(pods=pods)
+                _, checks = self.diagnose()
+                self.assertEqual((checks['model-upstream']['status'], checks['model-upstream']['reason']),
+                                 (status, reason))
+
+    def test_the_opt_in_host_probe(self):
+        from test_install_model_probe import gateway_pod
+        healthy = [gateway_pod('w', ready=True, waiting=None, restarts=0)]
+        sent = []
+
+        def answer(result):
+            def probe(target, credential):
+                sent.append((target, credential))
+                return result
+            return probe
+        unavailable = {'status': 'unavailable', 'errorClass': 'http-status', 'httpStatus': 502, 'message': 'retired'}
+        for result, status, reason in (({'status': 'reachable', 'httpStatus': 200}, 'ok', 'model-upstream-reachable'),
+                                       (unavailable, 'fail', 'model-upstream-unavailable')):
+            with self.subTest(reason=reason):
+                self.cluster = healthy_cluster()
+                self.with_gateways(pods=healthy)
+                _, checks = self.diagnose(model_probe={'credential_file': None, 'probe': answer(result)})
+                self.assertEqual((checks['model-upstream']['status'], checks['model-upstream']['reason']), (status, reason))
+                self.assertEqual(checks['model-upstream']['detail']['hostProbe'], result)
+        # A reachable model clears an earlier restart; without the probe it warns.
+        self.cluster = healthy_cluster()
+        self.with_gateways(pods=[gateway_pod('w', ready=True, waiting=None, restarts=8, message='Error')])
+        _, checks = self.diagnose(model_probe={'credential_file': None,
+                                               'probe': answer({'status': 'reachable', 'httpStatus': 200})})
+        self.assertEqual(checks['model-upstream']['reason'], 'model-upstream-reachable')
+        self.assertEqual(checks['model-upstream']['detail']['containers'][0]['restarts'], 8)
+        self.assertEqual(sent[0], ({'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'claude-sonnet',
+                                    'seconds': 300}, None))
+        # A credential only in the cluster Secret is never read: the probe is skipped.
+        self.cluster = healthy_cluster()
+        self.with_gateways(credential=True, pods=healthy)
+        sent.clear()
+        _, checks = self.diagnose(model_probe={'credential_file': None, 'probe': answer(unavailable)})
+        self.assertEqual((checks['model-upstream']['status'], checks['model-upstream']['reason']),
+                         ('warn', 'model-upstream-credential-unavailable'))
+        self.assertEqual(sent, [])
+        self.assertReadOnly()
+
+    def test_the_model_credential_option_requires_the_probe(self):
+        with self.assertRaisesRegex(ValueError, '--probe-model-upstream'):
+            install.main(['doctor', '--cluster', CLUSTER, '--model-credential-file', '/nonexistent'])
 
     def test_main_prints_json_and_exits_nonzero_on_a_failed_check(self):
         healthy = install_doctor.report(CLUSTER, [install_doctor.check('x', 'warn', 'r', 'd', 'fix')])

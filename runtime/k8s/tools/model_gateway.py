@@ -312,6 +312,8 @@ class GatewayServer(ThreadingMixIn, HTTPServer):
         self.adapter = adapter
         self.tools = tools
         self.profile = None
+        # The last startup benchmark failure, for the termination message.
+        self.benchmark_failure = None
         self.model_slot = threading.BoundedSemaphore(1)
         super().__init__(address, handler)
 
@@ -367,7 +369,11 @@ def run_benchmark(server, prompt_tokens, completion_tokens, attempts=ATTEMPTS, p
         try:
             profile = benchmark(server.adapter, server.adapter.seconds, prompt_tokens, completion_tokens)
         except BenchmarkFailed as failure:
-            print(json.dumps({"event": "model-benchmark-failed", "attempt": attempt + 1, "reason": str(failure)}), flush=True)
+            server.benchmark_failure = failure
+            event = {"event": "model-benchmark-failed", "attempt": attempt + 1, "reason": str(failure)}
+            if failure.upstream:
+                event["upstream"] = failure.upstream
+            print(json.dumps(event), flush=True)
             if attempt + 1 < attempts:
                 # Randomized backoff: gateways sharing one upstream start
                 # together and would otherwise measure each other's load.
@@ -378,6 +384,35 @@ def run_benchmark(server, prompt_tokens, completion_tokens, attempts=ATTEMPTS, p
         server.profile = profile
         return profile
     return None
+
+
+# Where Kubernetes reads a container's termination message (the default
+# terminationMessagePath); the chart also sets FallbackToLogsOnError.
+TERMINATION_LOG = "/dev/termination-log"
+UNAVAILABLE_REASON = "model-upstream-unavailable"
+BENCHMARK_REASON = "model-benchmark-failed"
+
+
+def termination_message(failure, attempts=ATTEMPTS):
+    """One bounded line naming why the gateway never became ready (issue
+    #1103), shown by ``kubectl describe pod`` and the installer's rollout
+    failure report: ``model-upstream-unavailable`` when the model could not
+    be called (with the upstream's failure class), otherwise
+    ``model-benchmark-failed`` with the benchmark's reason. Never request or
+    response content, credentials or headers."""
+    if failure is None:
+        return BENCHMARK_REASON + ": the startup benchmark did not complete"
+    reason = UNAVAILABLE_REASON if str(failure) == "model unavailable" else BENCHMARK_REASON
+    detail = str(failure) + (" (" + failure.upstream + ")" if getattr(failure, "upstream", None) else "")
+    return (reason + ": " + detail + " after %d startup benchmark attempts" % attempts)[:512]
+
+
+def write_termination(message, path=TERMINATION_LOG):
+    try:
+        with open(path, "w") as log:
+            log.write(message)
+    except OSError:
+        pass  # outside Kubernetes: the events on standard output remain
 
 
 def main():
@@ -392,7 +427,12 @@ def main():
     server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if run_benchmark(server, prompt_tokens, completion_tokens, stagger=stagger) is None:
-        # Never ready with an unmeasured model; the restart is the signal.
+        # Never ready with an unmeasured model; the restart is the signal,
+        # and the termination message names the reason.
+        message = termination_message(server.benchmark_failure)
+        print(json.dumps({"event": "model-gateway-exit", "reason": message.split(":", 1)[0], "message": message}),
+              flush=True)
+        write_termination(message)
         server.shutdown()
         sys.exit(1)
     threading.Event().wait()

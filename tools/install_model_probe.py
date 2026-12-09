@@ -1,0 +1,342 @@
+"""Detect an unavailable or retired model upstream (issue #1103).
+
+Three read-only views of the same question, "can the gateways call the
+configured model?":
+
+- ``probe``: one bounded completion request from the host to the reviewed
+  OpenAI-compatible upstream, shaped like the gateway benchmark's minimal
+  latency call (one user message, ``max_tokens`` 1, temperature 0), before
+  ``./install.sh local`` changes anything, and on request from the doctor.
+  Only a credential the operator passed to this process (--model-credential-file)
+  is sent; a credential that exists only in the cluster is never read.
+- ``gateway_states``: the model gateway containers' state in pod status (the
+  termination message the gateway writes when its startup benchmark fails,
+  or, from an older image, its last log lines through FallbackToLogsOnError).
+- ``rollout_failure``: after ``helm upgrade --wait`` fails, the failing pods'
+  waiting and termination reasons, read with ``kubectl get pods``.
+
+Every result names a stable reason and a bounded error class; no request or
+response content beyond a sanitized, truncated upstream error message, and
+never a credential, header or Secret value.
+"""
+import http.client
+import json
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+REASON = 'model-upstream-unavailable'
+BENCHMARK_REASON = 'model-benchmark-failed'
+CREDENTIAL_UNAVAILABLE = 'model-upstream-credential-unavailable'
+GATEWAY_CONTAINER = 'model-gateway'
+# A short window: one 1-token answer, never the gateway's full call window.
+PROBE_SECONDS = 30
+BODY_LIMIT = 8192
+MESSAGE_LIMIT = 160
+SKIP_FLAG = '--skip-model-probe'
+DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
+
+
+def probe_request(model):
+    """The gateway benchmark's minimal latency probe (model_benchmark.latency_probe),
+    non-streaming, for the configured model."""
+    return {'model': model, 'messages': [{'role': 'user', 'content': 'Run ' + secrets.token_hex(16)
+                                          + '. Reply with the single word OK.'}],
+            'max_tokens': 1, 'temperature': 0, 'stream': False}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _opener():
+    # Like the gateway: no proxy and no redirects, system TLS trust.
+    return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+
+
+_SECRET_LIKE = re.compile(r'(?i)(bearer\s+)\S+|\b(sk|key|token)-[A-Za-z0-9_-]{8,}\b')
+
+
+def sanitize(text, credential=None, limit=MESSAGE_LIMIT):
+    """One line of printable ASCII, the credential and token-like words
+    redacted, at most limit characters."""
+    if not isinstance(text, str):
+        return ''
+    if credential:
+        text = text.replace(credential, '[redacted]')
+    text = _SECRET_LIKE.sub(lambda m: (m.group(1) or '') + '[redacted]', text)
+    text = ' '.join(''.join(c if 0x20 <= ord(c) < 0x7f else ' ' for c in text).split())
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
+def upstream_message(body, credential=None):
+    """The upstream's own error message from an error body: OpenAI's
+    error.message, a plain error or detail string, otherwise the text."""
+    text = body.decode('utf-8', 'replace') if isinstance(body, bytes) else str(body or '')
+    try:
+        document = json.loads(text)
+    except ValueError:
+        document = None
+    if isinstance(document, dict):
+        error = document.get('error')
+        for value in ((error or {}).get('message') if isinstance(error, dict) else error,
+                      document.get('message'), document.get('detail')):
+            if isinstance(value, str) and value.strip():
+                return sanitize(value, credential)
+    return sanitize(text, credential)
+
+
+def _result(status, error_class=None, seconds=None, **extra):
+    result = {'status': status}
+    if error_class:
+        result['errorClass'] = error_class
+    if seconds is not None:
+        result['seconds'] = round(seconds, 1)
+    result.update({k: v for k, v in extra.items() if v not in (None, '')})
+    return result
+
+
+def _connection_class(error):
+    reason = getattr(error, 'reason', error)
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return 'timeout'
+    if isinstance(reason, ConnectionRefusedError):
+        return 'connection-refused'
+    if isinstance(reason, socket.gaierror):
+        return 'name-resolution'
+    if isinstance(reason, (ssl.SSLError, ssl.CertificateError)):
+        return 'tls'
+    return 'connection-failed'
+
+
+def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=time.monotonic):
+    """One completion request to upstream ({'url', 'model', 'seconds', ...}
+    from the reviewed modelGateway values) within min(seconds, the upstream's
+    window). Returns {'status': 'reachable'} with the HTTP status, or
+    {'status': 'unavailable', 'errorClass': ...} where errorClass is
+    http-status (with httpStatus and the upstream's sanitized message),
+    timeout, connection-refused, name-resolution, tls, connection-failed or
+    invalid-response. Never raises for an upstream failure."""
+    limit = max(1, min(int(seconds), int(upstream.get('seconds') or seconds)))
+    headers = {'Content-Type': 'application/json'}
+    if credential:
+        headers['Authorization'] = 'Bearer ' + credential
+    request = urllib.request.Request(upstream['url'], data=json.dumps(probe_request(upstream['model'])).encode(),
+                                     method='POST', headers=headers)
+    started = clock()
+    try:
+        with (opener or _opener()).open(request, timeout=limit) as response:
+            status = response.status
+            body = response.read(BODY_LIMIT + 1)
+    except urllib.error.HTTPError as error:
+        try:
+            body = error.read(BODY_LIMIT)
+        except (OSError, http.client.HTTPException):
+            body = b''
+        finally:
+            error.close()
+        return _result('unavailable', 'http-status', clock() - started, httpStatus=error.code,
+                       message=upstream_message(body, credential))
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+        return _result('unavailable', _connection_class(error), clock() - started)
+    elapsed = clock() - started
+    if status != 200:
+        return _result('unavailable', 'http-status', elapsed, httpStatus=status)
+    try:
+        answer = json.loads(body[:BODY_LIMIT])
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
+        return _result('unavailable', 'invalid-response', elapsed, httpStatus=status)
+    return _result('reachable', None, elapsed, httpStatus=status)
+
+
+def describe(result):
+    """One line for people: the error class, the HTTP status and message."""
+    parts = [result.get('errorClass', result['status'])]
+    if 'httpStatus' in result:
+        parts.append('HTTP %d' % result['httpStatus'])
+    if result.get('message'):
+        parts.append(result['message'])
+    return ': '.join(parts)
+
+
+def target(gateway_values):
+    """The probe target and credential need of the reviewed modelGateway
+    values: (upstream, needs_credential)."""
+    upstream = (gateway_values or {}).get('upstream') or {}
+    return upstream, bool(upstream.get('credentialSecret'))
+
+
+def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=None):
+    """The installer's check before any cluster effect. Returns the public
+    report for installation.json; raises ValueError naming REASON when the
+    upstream does not answer. credential_file is the operator's
+    --model-credential-file (read with read_credential, never printed)."""
+    upstream, needs_credential = target(gateway_values)
+    base = {'url': upstream.get('url'), 'model': upstream.get('model')}
+    if skip:
+        return dict(base, result='skipped', reason='probe-skipped-by-operator')
+    credential = None
+    if needs_credential:
+        if credential_file is None:
+            # The token exists only in the cluster Secret: never read it.
+            return dict(base, result='skipped', reason=CREDENTIAL_UNAVAILABLE)
+        credential = read_credential(credential_file)
+    result = (probe_fn or probe)(upstream, credential)
+    if result['status'] != 'reachable':
+        raise ValueError('Model upstream unavailable (' + REASON + '): ' + describe(result)
+                         + '; the model gateways would fail their startup benchmark and the rollout would time out. '
+                         'Fix the upstream or select another model (' + DOCS + '), or pass ' + SKIP_FLAG
+                         + ' when this host cannot reach an upstream the cluster can')
+    return dict(base, result='reachable', **{k: result[k] for k in ('httpStatus', 'seconds') if k in result})
+
+
+def plan_report(gateway_values, skip):
+    """What local will check, without any network access."""
+    upstream, needs_credential = target(gateway_values)
+    report = {'url': upstream.get('url'), 'model': upstream.get('model')}
+    if skip:
+        return dict(report, probe='skipped', reason='probe-skipped-by-operator')
+    report.update(probe='before-chart', seconds=min(PROBE_SECONDS, int(upstream.get('seconds') or PROBE_SECONDS)))
+    if needs_credential:
+        # plan takes no credential: local sends --model-credential-file, and
+        # without it skips the probe (CREDENTIAL_UNAVAILABLE).
+        report['credential'] = 'model-credential-file'
+    return report
+
+
+def credential_warning(report):
+    if report.get('reason') == CREDENTIAL_UNAVAILABLE:
+        return ('Warning: model upstream not probed (' + CREDENTIAL_UNAVAILABLE + '): its credential is only in the '
+                'cluster Secret, which the installer does not read; pass --model-credential-file to probe it')
+    return None
+
+
+def _terminated(status):
+    for key in ('state', 'lastState'):
+        terminated = (status.get(key) or {}).get('terminated')
+        if terminated:
+            return key, terminated
+    return None, None
+
+
+def classify(message):
+    """The reason a gateway termination message names: REASON (the model
+    could not be called), BENCHMARK_REASON (any other benchmark failure), or
+    None. Accepts the line the gateway writes and, from an image without it,
+    the benchmark's JSON log events."""
+    if not isinstance(message, str):
+        return None
+    if message.startswith(REASON) or '"reason": "model unavailable"' in message:
+        return REASON
+    if message.startswith(BENCHMARK_REASON) or '"model-benchmark-failed"' in message:
+        return BENCHMARK_REASON
+    return None
+
+
+def _gateway_message(message, classified):
+    """The line to show: the gateway's own line, or for old-image logs the
+    last benchmark failure event's reason and upstream class."""
+    if not isinstance(message, str):
+        return None
+    if message.startswith((REASON, BENCHMARK_REASON)):
+        return sanitize(message.splitlines()[0], limit=240)
+    for line in reversed(message.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('event') == 'model-benchmark-failed':
+            detail = sanitize(str(event.get('reason', '')), limit=120)
+            upstream = sanitize(str(event.get('upstream', '')), limit=60)
+            return (classified or BENCHMARK_REASON) + ': ' + detail + (' (' + upstream + ')' if upstream else '')
+    return None
+
+
+def container_states(pods, gateway_only=False):
+    """Containers that are not ready, or are gateways that restarted, with
+    their waiting reason, restarts and last termination (reason, exit code;
+    the message only for a model gateway, whose output is bounded events)."""
+    states = []
+    for pod in pods:
+        name = pod.get('metadata', {}).get('name')
+        labels = pod.get('metadata', {}).get('labels') or {}
+        status = pod.get('status') or {}
+        for status_key in ('initContainerStatuses', 'containerStatuses'):
+            for item in status.get(status_key) or []:
+                gateway = item.get('name') == GATEWAY_CONTAINER
+                if gateway_only and not gateway:
+                    continue
+                if item.get('ready') and not (gateway and item.get('restartCount')):
+                    continue
+                if status_key == 'initContainerStatuses' and ((item.get('state') or {}).get('terminated') or {}).get('exitCode') == 0:
+                    continue
+                entry = {'pod': name, 'container': item.get('name'), 'ready': bool(item.get('ready')),
+                         'restarts': item.get('restartCount', 0)}
+                component = labels.get('app.kubernetes.io/component') or labels.get('app.kubernetes.io/name')
+                if component:
+                    entry['component'] = component
+                waiting = (item.get('state') or {}).get('waiting')
+                if waiting and waiting.get('reason'):
+                    entry['waiting'] = sanitize(waiting['reason'], limit=60)
+                when, terminated = _terminated(item)
+                if terminated:
+                    entry['terminated'] = {'reason': sanitize(terminated.get('reason', ''), limit=60),
+                                           'exitCode': terminated.get('exitCode')}
+                    if gateway:
+                        classified = classify(terminated.get('message'))
+                        line = _gateway_message(terminated.get('message'), classified)
+                        if classified:
+                            entry['reason'] = classified
+                        if line:
+                            entry['terminated']['message'] = line
+                states.append(entry)
+    return states
+
+
+def gateway_states(pods):
+    return container_states(pods, gateway_only=True)
+
+
+def rollout_failure(run, kubectl, namespace):
+    """After a failed rollout: the failing pods' states (read-only) and the
+    named reason when a gateway's startup benchmark is the cause. Returns
+    (states, reason); never raises."""
+    try:
+        result = run(kubectl + ['get', 'pods', '-n', namespace, '-o', 'json'], capture_output=True, check=False,
+                     timeout=60)
+        pods = json.loads(result.stdout).get('items', []) if result.returncode == 0 and result.stdout.strip() else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return [], None
+    states = container_states(pods)
+    reasons = {s.get('reason') for s in states}
+    reason = REASON if REASON in reasons else BENCHMARK_REASON if BENCHMARK_REASON in reasons else None
+    return states, reason
+
+
+def rollout_summary(states, reason):
+    """Lines for standard error naming each failing container."""
+    lines = []
+    for state in states:
+        parts = [state['pod'] + '/' + state['container'], 'restarts=%s' % state.get('restarts', 0)]
+        if state.get('waiting'):
+            parts.append('waiting=' + state['waiting'])
+        terminated = state.get('terminated')
+        if terminated:
+            parts.append('terminated=%s(exit %s)' % (terminated.get('reason') or 'unknown', terminated.get('exitCode')))
+            if terminated.get('message'):
+                parts.append(terminated['message'])
+        lines.append('  ' + ' '.join(parts))
+    if reason == REASON:
+        lines.append('The model gateways cannot call the configured model (' + REASON + '): fix the upstream or select '
+                     'another model (' + DOCS + '), then rerun ./install.sh local')
+    elif reason == BENCHMARK_REASON:
+        lines.append('A model gateway failed its startup benchmark (' + BENCHMARK_REASON + '); see ' + DOCS)
+    return lines

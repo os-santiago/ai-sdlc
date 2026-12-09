@@ -1,4 +1,6 @@
 """Model adapters, startup benchmark and gateway keep one loopback contract."""
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -1410,6 +1412,57 @@ class RealUpstreamTests(unittest.TestCase):
         self.assertTrue(profile["toolCall"])
         self.assertLessEqual(profile["timeoutSeconds"], adapter.seconds)
 
+
+
+class UnavailableUpstreamTests(UpstreamCase):
+    """A retired or unreachable model upstream (issue #1103): the benchmark
+    names the upstream's failure class and the gateway's exit names the
+    reason in its termination message."""
+
+    def adapter(self):
+        return adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "claude-sonnet", 30, "")
+
+    def test_an_upstream_502_names_its_status_in_the_event_and_the_termination_message(self):
+        FakeUpstream.reply = (502, {"error": {"message": "model retired"}}, {})
+        with self.assertRaises(model_benchmark.BenchmarkFailed) as failed:
+            model_benchmark.benchmark(self.adapter(), 30)
+        self.assertEqual((str(failed.exception), failed.exception.upstream), ("model unavailable", "upstream HTTP 502"))
+        server = model_gateway.GatewayServer(("127.0.0.1", 0), model_gateway.GatewayHandler, self.adapter())
+        self.addCleanup(server.server_close)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertIsNone(model_gateway.run_benchmark(server, 16384, 4096, attempts=2, pause=0))
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events, [{"event": "model-benchmark-failed", "attempt": n, "reason": "model unavailable",
+                                   "upstream": "upstream HTTP 502"} for n in (1, 2)])
+        message = model_gateway.termination_message(server.benchmark_failure, 2)
+        self.assertEqual(message, "model-upstream-unavailable: model unavailable (upstream HTTP 502) "
+                                  "after 2 startup benchmark attempts")
+        self.assertNotIn("retired", message)
+
+    def test_a_refused_connection_and_other_benchmark_failures(self):
+        import socket
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        adapter = adapters.OpenAIAdapter("http://127.0.0.1:%d/v1/chat/completions" % port, "claude-sonnet", 30, "")
+        with self.assertRaises(model_benchmark.BenchmarkFailed) as failed:
+            model_benchmark.benchmark(adapter, 30)
+        self.assertEqual(failed.exception.upstream, "upstream connection failed")
+        slow = model_benchmark.BenchmarkFailed("model too slow for the installation ceiling (600s > 300s)")
+        self.assertEqual(model_gateway.termination_message(slow),
+                         "model-benchmark-failed: model too slow for the installation ceiling (600s > 300s) "
+                         "after 5 startup benchmark attempts")
+        self.assertTrue(model_gateway.termination_message(None).startswith("model-benchmark-failed: "))
+
+    def test_the_termination_message_is_written_where_kubernetes_reads_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "termination-log")
+            model_gateway.write_termination("model-upstream-unavailable: x", path)
+            with open(path) as log:
+                self.assertEqual(log.read(), "model-upstream-unavailable: x")
+            # Outside Kubernetes the file may not be writable: never an error.
+            model_gateway.write_termination("x", os.path.join(directory, "missing", "log"))
 
 if __name__ == "__main__":
     unittest.main()
