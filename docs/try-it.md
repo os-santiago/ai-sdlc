@@ -4,7 +4,9 @@ You need an installation with delivery enabled for your repository and the flow
 console. The [detailed guide](try-it-detailed.md) explains each step.
 
 1. **Install** with delivery and the console (once per repository; see the
-   [adoption guide](adoption.md) for the manifest and model endpoint). First
+   [adoption guide](adoption.md) for the manifest and model endpoint).
+   `./install.sh quickstart` does this step, including the merge rule ID, in
+   one guided command ([quickstart](quickstart.md)). By hand: first
    resolve the image pins, including the console's, from a signed `containers`
    run on `main` (see [enable the console](operations/flow-console.md#with-the-installer);
    use a new `--output` directory each time):
@@ -26,7 +28,7 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
      --images /tmp/ai-sdlc-images/images.lock.json --flow-console
    ```
 
-2. **Open the console:**
+2. **Open the console** with `./install.sh console --cluster my-eval`, or by hand:
 
    ```bash
    kubectl --kubeconfig ~/.local/state/ai-sdlc/my-eval/kubeconfig \

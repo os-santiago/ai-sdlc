@@ -17,6 +17,10 @@ Start here:
   fresh per-run repositories and clusters and writes the joined report, from
   one configuration file.
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
+- [Quickstart in one command](quickstart.md): `./install.sh quickstart`
+  checks the host, writes a reviewed configuration, plans, installs, records
+  the merge rule ID and prints the next steps; `./install.sh console` and
+  `./install.sh uninstall` reach and remove an installation.
 - [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
   read-only JSON health report of a local installation with stable reason codes.
 - [Local evaluation troubleshooting](operations/local-evaluation-troubleshooting.md):

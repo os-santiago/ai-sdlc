@@ -74,14 +74,31 @@ installation defects that are now fixed or designed. See the
 
 ## Try it: one issue, end to end
 
-Label an issue in your repository and watch it become a merged pull request in
-the read-only flow console: **[TL;DR](docs/try-it.md)** (five steps) or the
-**[detailed guide](docs/try-it-detailed.md)** (what each stage does, how to read
-the console, and what to do when it stops).
+One command installs a local evaluation environment (kind cluster, runtime,
+flow console and your repository) after checking the host, showing the plan
+and asking for confirmation:
 
-## Quickstart (local, kind)
+```bash
+git clone https://github.com/os-santiago/ai-sdlc.git
+cd ai-sdlc
+./install.sh quickstart
+```
 
-On Linux amd64 with Python 3.11+ and Docker or Podman:
+It prompts for the cluster, repository, profile, model upstream and project
+manifest (or reads them from a reviewed `quickstart.json` with `--yes` for
+CI), handles the merge rule ID for you, waits until the doctor reports the
+runtime ready and prints how to open the console (`./install.sh console`) and
+file the first issue. See **[Quickstart in one command](docs/quickstart.md)**.
+
+Then label an issue in your repository and watch it become a merged pull
+request in the read-only flow console: **[TL;DR](docs/try-it.md)** (five steps)
+or the **[detailed guide](docs/try-it-detailed.md)** (what each stage does, how
+to read the console, and what to do when it stops).
+
+## Manual installation (local, kind)
+
+`./install.sh quickstart` drives these same commands. To run them yourself, on
+Linux amd64 with Python 3.11+ and Docker or Podman:
 
 ```bash
 git clone https://github.com/os-santiago/ai-sdlc.git

@@ -107,6 +107,17 @@ def host_prerequisites(configure=False, proc_root=Path('/proc/sys/fs/inotify')):
 CLUSTER_TOOLS = ('kind', 'helm', 'kubectl')
 
 
+CLUSTER_NAME = re.compile(r'[a-z][a-z0-9-]{0,35}')
+
+
+def state_dir(cluster):
+    """The installer's local state of one named cluster (kubeconfig,
+    ownership record, installation report, merge receipt)."""
+    if not CLUSTER_NAME.fullmatch(cluster or ''):
+        raise ValueError('Invalid cluster name: use 1-36 lowercase letters, digits or hyphens, starting with a letter')
+    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / cluster
+
+
 def tool_cache():
     return Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'ai-sdlc/tools'
 
@@ -686,6 +697,20 @@ def _main(argv, stack):
     if selected and selected[0] == 'supply-chain':
         import supply_chain_install
         return supply_chain_install.main(selected[1:])
+    if selected and selected[0] == 'quickstart':
+        # The guided first install (docs/quickstart.md): prerequisites,
+        # reviewed configuration, plan, local, doctor, next steps.
+        import install_quickstart
+        return install_quickstart.main(selected[1:])
+    if selected and selected[0] == 'console':
+        # Port-forward the flow console of one installation (docs/quickstart.md#console).
+        import install_console
+        return install_console.main(selected[1:])
+    if selected and selected[0] == 'uninstall':
+        # Delete one installer-owned kind cluster and its local state;
+        # a dry run unless --yes (docs/quickstart.md#uninstall).
+        import install_uninstall
+        return install_uninstall.main(selected[1:])
     if selected and selected[0] == 'doctor':
         # Read-only diagnosis of an existing installation (docs/operations/doctor.md).
         import install_doctor
