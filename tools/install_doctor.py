@@ -3,9 +3,11 @@
 The doctor inspects what `./install.sh local` recorded and what the cluster
 reports, and prints one JSON document of checks, each with a stable reason
 code and, when it is not ok, a remedy. It never changes the host or the
-cluster: every command passes a guard that admits only `kubectl get`,
-`kind get` and the container runtime's `info` and `stats`, and refuses any
-Secret, so no cluster credential is ever read (docs/operations/doctor.md).
+cluster: every command passes a guard that admits only `kubectl get`, one
+argument-pinned `kubectl logs` of the intake, `kind get`, the container
+runtime's `info` and `stats`, and two argument-pinned egress probes (getent
+and curl) in the cluster's own node containers, and refuses any Secret, so no
+cluster credential is ever read (docs/operations/doctor.md).
 Only the opt-in --probe-model-upstream sends one bounded completion request
 to the model upstream, with the operator's --model-credential-file if any.
 The exit status is 1 when any check fails, otherwise 0.
@@ -49,14 +51,42 @@ REFUSED_KUBECTL_OPTIONS = ('--raw', '--kubeconfig', '--context', '--cluster', '-
                            '--certificate-authority', '--insecure-skip-tls-verify')
 
 
-def readonly(run, kubectl_prefix, kind, provider):
+# The intake's own log, read for the intake-cursor check: the newest lines of
+# one fixed Deployment in the runtime namespace, never another workload's log
+# (the intake logs bounded scan steps only, never a URL, credential or issue
+# content).
+INTAKE_DEPLOYMENT = 'ai-sdlc-intake'
+INTAKE_LOG_TAIL = 300
+INTAKE_LOG_READ = ('logs', '-n', install.NAMESPACE, '--tail=%d' % INTAKE_LOG_TAIL, '--timestamps',
+                   'deployment/' + INTAKE_DEPLOYMENT)
+# The cluster-egress probes, run in each of the cluster's own kind node
+# containers: resolve the forge's API host, then one bounded HTTPS request to
+# a public, unauthenticated endpoint whose body is discarded. Nothing else
+# may run through the runtime's exec.
+EGRESS_HOST = 'api.github.com'
+EGRESS_URL = 'https://api.github.com/zen'
+EGRESS_DNS = ('getent', 'hosts', EGRESS_HOST)
+EGRESS_HTTPS = ('curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', EGRESS_URL)
+
+
+def node_container(cluster, name):
+    """True for a kind node container name of this cluster only."""
+    return bool(cluster) and re.fullmatch(re.escape(cluster) + r'-(control-plane|worker[0-9]{0,2})', name) is not None
+
+
+def readonly(run, kubectl_prefix, kind, provider, cluster=None):
     """run, restricted to read-only commands: kubectl get (never a Secret, a
-    raw API path or another cluster or identity), kind get clusters and
-    kind get nodes, and the container runtime's info and stats."""
+    raw API path or another cluster or identity), the pinned intake log read,
+    kind get clusters and kind get nodes, the container runtime's info and
+    stats, and, with cluster, the two pinned egress probes in that cluster's
+    node containers."""
     def guarded(args, **kwargs):
         args = [str(a) for a in args]
         if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
             rest = args[len(kubectl_prefix):]
+            if tuple(rest) == INTAKE_LOG_READ:
+                kwargs.setdefault('timeout', COMMAND_TIMEOUT)
+                return run(args, **kwargs)
             if not rest or rest[0] != 'get':
                 raise NotReadOnly('The doctor runs only kubectl get')
             for token in rest[1:]:
@@ -68,6 +98,9 @@ def readonly(run, kubectl_prefix, kind, provider):
                        or (len(args) == 5 and args[:4] == [str(kind), 'get', 'nodes', '--name'])):
             pass
         elif provider in PROVIDERS and args[:1] == [provider] and args[1:2] in (['info'], ['stats']):
+            pass
+        elif (provider in PROVIDERS and len(args) > 3 and args[:2] == [provider, 'exec']
+              and node_container(cluster, args[2]) and tuple(args[3:]) in (EGRESS_DNS, EGRESS_HTTPS)):
             pass
         else:
             raise NotReadOnly('The doctor runs only read-only commands')
@@ -527,12 +560,100 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
     return check('model-upstream', 'ok', 'model-gateway-running', detail)
 
 
+INTAKE_INCOMPLETE = re.compile(r'intake scan incomplete at ([a-z0-9-]{1,80}); cursor retained'
+                               r'(?: \(failures ([0-9]{1,2}), next scan in ([0-9hms.]{1,20})\))?$')
+INTAKE_CLEARED = 'intake scan complete; backoff cleared'
+
+
+def reset_command(kubeconfig, cluster):
+    """The reset, bound to this installation's kubeconfig and context (the
+    operator's default context may select another cluster)."""
+    return ('kubectl --kubeconfig ' + str(kubeconfig) + ' --context kind-' + cluster + ' -n ' + install.NAMESPACE
+            + ' exec deploy/' + INTAKE_DEPLOYMENT + ' -- /component reset-backoff --actor <you> --note "<why the cause is fixed>"')
+
+
+def intake_cursor_check(run, kubectl, deployments, kubeconfig, cluster):
+    """The intake cursor's backoff, read from the intake's own newest log
+    lines (the doctor never execs into a pod or reads the database)."""
+    item = deployments.get(INTAKE_DEPLOYMENT)
+    if item is None:
+        return check('intake-cursor', 'warn', 'intake-not-installed', 'the intake Deployment is absent', LOCAL_REMEDY)
+    if not item.get('spec', {}).get('replicas', 1):
+        return check('intake-cursor', 'ok', 'intake-inactive', 'the intake is scaled to zero')
+    result = run(kubectl + list(INTAKE_LOG_READ), capture_output=True, check=False)
+    if result.returncode != 0:
+        return check('intake-cursor', 'warn', 'intake-log-unavailable', 'the intake log could not be read',
+                     'check the intake pod with kubectl -n ' + install.NAMESPACE + ' get pods')
+    latest = None
+    for line in result.stdout.splitlines():
+        stamp, _, message = line.partition(' ')
+        if message.endswith(INTAKE_CLEARED):
+            latest = None
+            continue
+        match = INTAKE_INCOMPLETE.search(message)
+        if match:
+            latest = (stamp, match)
+    if latest is None:
+        return check('intake-cursor', 'ok', 'intake-scanning',
+                     'no incomplete scan since the newest complete one in the last %d log lines' % INTAKE_LOG_TAIL)
+    stamp, match = latest
+    detail = {'step': match.group(1), 'lastIncompleteScanAt': stamp}
+    if match.group(2) is not None:
+        detail.update(failures=int(match.group(2)), nextScanIn=match.group(3))
+    cause = ('the cluster has no egress to GitHub (see the cluster-egress check); '
+             if re.search(r'-(dns|transport)(-timeout)?$', match.group(1)) else '')
+    return check('intake-cursor', 'warn', 'intake-backing-off', detail,
+                 cause + 'fix the cause the step names, then make the next scan due now with: '
+                 + reset_command(kubeconfig, cluster)
+                 + ' (docs/operations/intake-backoff.md)')
+
+
+def egress_remedy(provider, nodes):
+    if provider == 'podman':
+        return ('restore the kind network\'s forwarding rules with: sudo podman network reload ' + ' '.join(nodes)
+                + '; a firewalld reload (for example on a VPN connect) drops them: add the kind network\'s bridge '
+                '(podman network inspect kind) to a firewalld zone, e.g. sudo firewall-cmd --permanent '
+                '--zone=trusted --add-interface=<bridge> && sudo firewall-cmd --reload '
+                '(docs/operations/local-evaluation-troubleshooting.md)')
+    return ('restore the kind network\'s forwarding rules by restarting the Docker daemon, and check the host '
+            'firewall and VPN (docs/operations/local-evaluation-troubleshooting.md)')
+
+
+def cluster_egress_check(run, kind, provider, cluster, env):
+    """DNS and HTTPS from each kind node container to the forge's API host:
+    a host firewall reload can leave the host online and the nodes cut off."""
+    listed = run([kind, 'get', 'nodes', '--name', cluster], env=env, capture_output=True, check=False)
+    nodes = sorted(n for n in listed.stdout.split() if node_container(cluster, n)) if listed.returncode == 0 else []
+    if not nodes:
+        return check('cluster-egress', 'warn', 'egress-not-checked', 'kind listed no node container of the cluster',
+                     'check the kind node containers with ' + provider + ' ps')
+    dns_failed, blocked = [], []
+    for node in nodes:
+        resolved = run([provider, 'exec', node, *EGRESS_DNS], capture_output=True, check=False)
+        if resolved.returncode != 0 or not resolved.stdout.strip():
+            dns_failed.append(node)
+            continue
+        answered = run([provider, 'exec', node, *EGRESS_HTTPS], capture_output=True, check=False)
+        code = answered.stdout.strip()
+        # Any HTTP answer (even a rate limit) proves egress; 000 is none.
+        if answered.returncode != 0 or not re.fullmatch(r'[1-5][0-9]{2}', code):
+            blocked.append(node)
+    detail = {'host': EGRESS_HOST, 'nodes': nodes}
+    if dns_failed:
+        return check('cluster-egress', 'fail', 'egress-dns-failed', dict(detail, dnsFailed=dns_failed, blocked=blocked),
+                     egress_remedy(provider, nodes))
+    if blocked:
+        return check('cluster-egress', 'fail', 'egress-blocked', dict(detail, blocked=blocked),
+                     egress_remedy(provider, nodes))
+    return check('cluster-egress', 'ok', 'egress-ok', detail)
+
+
 def not_checked(ids, why):
     return [check(i, 'warn', 'not-checked', why, 'resolve the failed check first') for i in ids]
 
 
-CLUSTER_CHECKS = ('nodes', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
-                  'repository-manager', 'dependency-caches', 'delivery', 'production-url')
+CLUSTER_CHECKS = ('nodes', 'cluster-egress', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
+                  'repository-manager', 'dependency-caches', 'delivery', 'production-url', 'intake-cursor')
 
 
 def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host_resources.observe,
@@ -558,7 +679,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     kubeconfig = state / 'kubeconfig'
     kubectl = ([binaries['kubectl'], '--kubeconfig', kubeconfig, '--context', 'kind-' + cluster,
                 '--request-timeout', REQUEST_TIMEOUT] if 'kubectl' in binaries else None)
-    guarded = readonly(run, kubectl, binaries.get('kind'), provider)
+    guarded = readonly(run, kubectl, binaries.get('kind'), provider, cluster)
     runtime_result, runtime_ready = runtime_check(guarded, provider)
     checks.append(runtime_result)
 
@@ -594,6 +715,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
         checks += not_checked(CLUSTER_CHECKS, 'the cluster could not be inspected')
         return report(cluster, checks)
     checks.append(attempt('nodes', nodes_check, guarded, kubectl))
+    checks.append(attempt('cluster-egress', cluster_egress_check, guarded, binaries['kind'], provider, cluster, env))
     workloads = None
     try:
         workloads = get_json(guarded, kubectl, 'deployments,statefulsets', '-n', install.NAMESPACE).get('items', [])
@@ -601,7 +723,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
         checks.append(check('runtime-workloads', 'fail', 'check-error', failure_detail(error),
                             'rerun the doctor; report it if it persists'))
     if workloads is None:
-        checks += not_checked(CLUSTER_CHECKS[2:], 'the runtime namespace could not be read')
+        checks += not_checked(CLUSTER_CHECKS[3:], 'the runtime namespace could not be read')
         return report(cluster, checks)
     deployments = {i['metadata']['name']: i for i in workloads if i.get('kind', 'Deployment') == 'Deployment'}
     checks.append(workloads_check(workloads, install.NAMESPACE))
@@ -619,6 +741,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     checks.append(attempt('delivery', delivery_check, guarded, kubectl, record))
     checks.append(attempt('production-url', production_url_check, guarded, kubectl, record, deployments, manifest,
                           cluster))
+    checks.append(attempt('intake-cursor', intake_cursor_check, guarded, kubectl, deployments, kubeconfig, cluster))
     return report(cluster, checks)
 
 
