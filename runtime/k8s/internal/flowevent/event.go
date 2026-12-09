@@ -156,6 +156,11 @@ var attributeKeys = map[string]bool{
 	// clean exit: step-budget, time-budget, livelock, model-failure or
 	// unbuilt-final-edit.
 	"generationEnded": true,
+	// v3: the delivery run an outer-loop module event belongs to, as the
+	// first 12 hex characters of its id's hash: it tells apart the runs of
+	// one module and revision (a drilled run and a later delivery of the
+	// same revision).
+	"run": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

@@ -256,7 +256,13 @@ STUB_PG_DUMP = r'''#!/bin/sh
 printf '%s\n' "$@" > "$STUB_LOG.argv"
 printf '%s' "${PGPASSWORD-<unset>}" > "$STUB_LOG.password"
 [ -z "${STUB_DUMP_FAIL:-}" ] || exit 1
-[ -z "${STUB_SLEEP:-}" ] || sleep "$STUB_SLEEP"
+# Replaces the volume lock with another run's, as removing it by hand while
+# the run holds it and starting another run would.
+if [ -n "${STUB_STEAL_LOCK:-}" ]; then
+  rm -rf -- "$STUB_STEAL_LOCK"
+  mkdir "$STUB_STEAL_LOCK"
+  echo other-run > "$STUB_STEAL_LOCK/owner"
+fi
 # Holds the owner until the test opens the gate (bounded at 60 seconds).
 if [ -n "${STUB_GATE:-}" ]; then
   waited=0
@@ -296,15 +302,23 @@ printf '%s' "${PGPASSWORD-<unset>}" > "$STUB_LOG.restore-password"
 '''
 
 STUB_RM = r'''#!/bin/sh
-# Runs the real rm, then recreates $STUB_RM_RECREATE once after removing it,
-# as another run's mkdir would.
+# Runs the real rm. The first time an argument matches the glob
+# $STUB_RM_TRIGGER, it then creates the lock $STUB_RM_RECREATE, owned by
+# another run when $STUB_RM_OWNER is set, as another run's mkdir and claim
+# would right after the lock was removed.
 %s "$@"
 status=$?
 for arg in "$@"; do
-  if [ "$arg" = "${STUB_RM_RECREATE:-}" ] && [ ! -e "$STUB_LOG.rm-done" ]; then
-    mkdir "$arg"
-    : > "$STUB_LOG.rm-done"
-  fi
+  # shellcheck disable=SC2254
+  case "$arg" in
+    $STUB_RM_TRIGGER)
+      if [ ! -e "$STUB_LOG.rm-done" ]; then
+        mkdir "$STUB_RM_RECREATE"
+        [ -z "${STUB_RM_OWNER:-}" ] || echo "$STUB_RM_OWNER" > "$STUB_RM_RECREATE/owner"
+        : > "$STUB_LOG.rm-done"
+      fi
+      ;;
+  esac
 done
 exit $status
 '''
@@ -314,22 +328,6 @@ STUB_MKDIR_NOT_EXCLUSIVE = r'''#!/bin/sh
 # same directory: it reports success when the directory already exists.
 for arg in "$@"; do last="$arg"; done
 %s "$@" 2> /dev/null || [ -d "$last" ]
-'''
-
-STUB_MV_LOSES_LOCK = r'''#!/bin/sh
-# Before the run records its deadline, another run removes its lock and
-# takes the volume, as a reclaim that read a wrong deadline would.
-for arg in "$@"; do
-  case "$arg" in
-    */deadline.tmp)
-      lock="${arg%%/deadline.tmp}"
-      %s -rf -- "$lock"
-      mkdir "$lock"
-      echo other-run > "$lock/owner"
-      ;;
-  esac
-done
-exec %s "$@"
 '''
 
 STUB_FAIL_FULL = r'''#!/bin/sh
@@ -358,6 +356,8 @@ echo "${STUB_SESSIONS:-0}"
 
 COMPLETE = 'PGDMP fake archive\nEND\n'
 LOCK = '.ai-sdlc-backup.lock'
+REMOVING = '.ai-sdlc-backup.removing-*'
+OWNER_TOKEN = re.compile(r'^until-([0-9]+)-[0-9a-f]{16}$')
 RECLAIM = '.ai-sdlc-backup.reclaim'
 
 
@@ -589,18 +589,29 @@ class BackupScriptTests(unittest.TestCase):
         lock = self.dir / LOCK
         now = int(time.time())
 
-        # (recorded deadline or None for a legacy lock, lock age in seconds, reclaimed?)
-        cases = [(now - 400, 0, True),          # past its deadline and the 300 s margin
-                 (now - 100, 0, False),         # past its deadline, within the margin
-                 (now + 7200, 2 * 86400, False),  # an old lock whose owner has a long deadline
-                 ('garbage', 2 * 86400, True),  # unreadable deadline: legacy rule, a day old
-                 (None, 2 * 86400, True),       # legacy lock, older than a day
-                 (None, 7200, False)]           # legacy lock, younger than a day
-        for deadline, age, reclaimed in cases:
-            with self.subTest(deadline=deadline, age=age):
+        def token(deadline):
+            return 'until-%s-0123456789abcdef' % deadline
+
+        # (owner file or None, an older script's deadline file or None, lock age in seconds, reclaimed?)
+        cases = [(token(now - 400), None, 0, True),           # past its deadline and the 300 s margin
+                 (token(now - 100), None, 0, False),          # past its deadline, within the margin
+                 (token(now + 7200), None, 2 * 86400, False),  # an old lock whose owner has a long deadline
+                 (token(now + 7200), now - 400, 0, False),    # the owner's token wins over a deadline file
+                 (token('x'), None, 2 * 86400, True),         # unreadable token: legacy rule, a day old
+                 (token('x'), None, 7200, False),
+                 (None, now - 400, 0, True),                  # an older script's deadline file
+                 (None, now - 100, 0, False),
+                 ('1700000000.0123456789abcdef', now + 7200, 2 * 86400, False),  # an older script's token
+                 (None, 'garbage', 2 * 86400, True),          # unreadable deadline: legacy rule, a day old
+                 (None, None, 2 * 86400, True),               # legacy lock, older than a day
+                 (None, None, 7200, False)]                   # legacy lock, younger than a day
+        for owner, deadline, age, reclaimed in cases:
+            with self.subTest(owner=owner, deadline=deadline, age=age):
                 for old in self.dir.iterdir():
                     old.unlink()
                 lock.mkdir()
+                if owner is not None:
+                    (lock / 'owner').write_text('%s\n' % owner)
                 if deadline is not None:
                     (lock / 'deadline').write_text('%s\n' % deadline)
                 stamp = now - age
@@ -610,12 +621,12 @@ class BackupScriptTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
                     self.assertFalse(lock.exists())
+                    self.assertEqual(list(self.dir.glob(REMOVING)), [])
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('holds the volume lock', result.stderr)
                     self.assertTrue(lock.is_dir())
                     shutil.rmtree(lock)
-
 
     def test_a_stale_lock_is_reclaimed_by_one_run_at_a_time(self):
         """Reclaiming is serialised: a run that cannot take the reclaim lock leaves the stale lock alone."""
@@ -644,7 +655,7 @@ class BackupScriptTests(unittest.TestCase):
         stub = self.bin / 'rm'
         stub.write_text(STUB_RM % shutil.which('rm'))
         stub.chmod(0o755)
-        result = self.run_backup(STUB_RM_RECREATE=str(lock))
+        result = self.run_backup(STUB_RM_TRIGGER='*/' + REMOVING, STUB_RM_RECREATE=str(lock))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
         self.assertIn('holds the volume lock', result.stderr)
@@ -688,14 +699,31 @@ class BackupScriptTests(unittest.TestCase):
         self.assertTrue((lock / 'deadline').exists())
         self.assertIsNone(self.stub_log('.argv'))
 
-    def test_a_run_that_loses_its_lock_fails_cleanly_and_leaves_the_new_owners_lock(self):
+    def test_a_run_that_loses_its_lock_leaves_the_new_owners_lock(self):
         lock = self.dir / LOCK
-        self.install_stub('mv', STUB_MV_LOSES_LOCK % (shutil.which('rm'), shutil.which('mv')))
-        result = self.run_backup()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(result.stderr, 'backup: another backup or restore holds the volume lock\n')
+        result = self.run_backup(STUB_STEAL_LOCK=str(lock))
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((lock / 'owner').read_text(), 'other-run\n', "the new owner's lock was removed")
-        self.assertIsNone(self.stub_log('.argv'))
+        self.assertEqual(list(self.dir.glob(REMOVING)), [])
+
+    def test_a_lock_taken_while_the_released_one_is_removed_is_kept(self):
+        """Release renames the lock before removing it, so another run's new lock survives."""
+        lock = self.dir / LOCK
+        self.install_stub('rm', STUB_RM % shutil.which('rm'))
+        result = self.run_backup(STUB_RM_TRIGGER='*/' + REMOVING, STUB_RM_RECREATE=str(lock), STUB_RM_OWNER='other-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(self.stub_log('.rm-done'), 'the released lock was not renamed before its removal')
+        self.assertEqual((lock / 'owner').read_text(), 'other-run\n', "the new owner's lock was removed")
+        self.assertEqual(list(self.dir.glob(REMOVING)), [])
+
+    def test_the_owner_removes_a_lock_left_half_removed_by_a_killed_run(self):
+        leftover = self.dir / '.ai-sdlc-backup.removing-0123456789abcdef'
+        leftover.mkdir()
+        (leftover / 'owner').write_text('until-1-0123456789abcdef\n')
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(leftover.exists())
+        self.assertFalse((self.dir / LOCK).exists())
 
     def assert_volume_untouched(self):
         self.assertFalse((self.dir / LOCK).exists(), 'the lock was left behind')
@@ -729,14 +757,27 @@ class BackupScriptTests(unittest.TestCase):
         self.assertIn('cannot read a random lock token', result.stderr)
         self.assert_volume_untouched()
 
-    def test_a_deadline_that_cannot_be_recorded_is_reported_and_releases_the_lock(self):
-        self.install_stub('mv', STUB_FAIL_FULL % {'name': 'mv', 'real': shutil.which('mv')})
-        result = self.run_backup(STUB_FULL_PATTERN='*/deadline')
+    def test_a_lock_that_cannot_be_created_is_reported_as_such(self):
+        """A mkdir that fails for a reason other than an existing lock is not reported as a held lock."""
+        self.install_stub('mkdir', STUB_FAIL_FULL % {'name': 'mkdir', 'real': shutil.which('mkdir')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/' + LOCK)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('cannot record the lock deadline', result.stderr)
+        self.assertIn('cannot create the volume lock', result.stderr)
         self.assertIn('No space left on device', result.stderr)
         self.assertNotIn('holds the volume lock', result.stderr)
+        self.assertNotIn('removing a lock', result.stdout)
         self.assert_volume_untouched()
+        # The same after a stale lock was removed: the volume is free, not held.
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'owner').write_text('until-%d-0123456789abcdef\n' % (int(time.time()) - 400))
+        result = self.run_backup(STUB_FULL_PATTERN='*/' + LOCK)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("removing a lock whose owner's deadline has passed", result.stdout)
+        self.assertIn('cannot create the volume lock', result.stderr)
+        self.assertNotIn('holds the volume lock', result.stderr)
+        self.assert_volume_untouched()
+        self.assertEqual(list(self.dir.glob(REMOVING)), [])
 
     def test_concurrent_runs_never_share_the_volume_when_mkdir_is_not_exclusive(self):
         """Every run's mkdir succeeds, as with uutils mkdir: only one run owns the volume."""
@@ -782,38 +823,66 @@ class BackupScriptTests(unittest.TestCase):
         self.assertEqual(len(self.dumps()), 1)
         self.assertFalse(lock.exists())
 
+    def start_gated_owner(self, extra=None):
+        """Starts one run that holds the volume in pg_dump until the gate opens,
+        and returns it once its owner file is in place."""
+        gate = Path(str(self.log) + '.gate')
+        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', dict({'STUB_GATE': str(gate)}, **(extra or {})))
+        run = subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, start_new_session=True)
+        limit = time.time() + 10
+        while self.stub_log('.argv') is None and run.poll() is None and time.time() < limit:
+            time.sleep(0.05)
+        self.assertIsNotNone(self.stub_log('.argv'), 'the owner did not reach pg_dump')
+        return run, gate
+
     def test_the_lock_records_the_owners_deadline_and_every_exit_releases_it(self):
         lock = self.dir / LOCK
-        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5',
-                               {'STUB_SLEEP': '2', 'BACKUP_LOCK_STALE_SECONDS': '900'})
         started = int(time.time())
-        run = subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline_file = lock / 'deadline'
-        limit = time.time() + 10
-        while not deadline_file.exists() and time.time() < limit:
-            time.sleep(0.05)
-        recorded = int(deadline_file.read_text())
+        run, gate = self.start_gated_owner({'BACKUP_LOCK_STALE_SECONDS': '900'})
+        match = OWNER_TOKEN.match((lock / 'owner').read_text().strip())
+        self.assertIsNotNone(match, (lock / 'owner').read_text())
+        recorded = int(match.group(1))
         self.assertTrue(started + 900 <= recorded <= int(time.time()) + 900, recorded)
+        self.assertFalse((lock / 'deadline').exists())
+        gate.touch()
         _, err = run.communicate(timeout=60)
         self.assertEqual(run.returncode, 0, err)
         self.assertFalse(lock.exists())
+        self.assertEqual(list(self.dir.glob(REMOVING)), [])
         failed = self.run_backup(STUB_DUMP_FAIL='1')
         self.assertNotEqual(failed.returncode, 0)
         self.assertFalse(lock.exists())
 
+    def test_a_killed_owner_leaves_a_lock_that_carries_its_deadline(self):
+        """The deadline is part of the claim: no kill leaves an owned lock without one."""
+        lock = self.dir / LOCK
+        run, gate = self.start_gated_owner({'BACKUP_LOCK_STALE_SECONDS': '900'})
+        os.killpg(run.pid, 9)
+        run.communicate(timeout=60)
+        gate.touch()
+        self.assertIsNotNone(OWNER_TOKEN.match((lock / 'owner').read_text().strip()))
+        refused = self.run_backup()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('holds the volume lock', refused.stderr)
+        self.assertNotIn('removing a lock', refused.stdout)
+
     def test_concurrent_runs_never_share_the_volume(self):
-        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '3'})
-        first = subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.time() + 10
-        while not (self.dir / LOCK).exists() and time.time() < deadline:
-            time.sleep(0.05)
-        second = subprocess.run([SHELL, '-c', SCRIPT.read_text()], env=dict(env, STUB_SLEEP=''),
-                                capture_output=True, text=True, timeout=60)
-        out, err = first.communicate(timeout=60)
-        self.assertEqual(first.returncode, 0, err)
-        self.assertNotEqual(second.returncode, 0)
-        self.assertIn('holds the volume lock', second.stderr)
-        self.assertEqual(len(self.dumps()), 1)
+        run, gate = self.start_gated_owner()
+        try:
+            second = self.run_backup()
+            restore_name = 'ai-sdlc-20260101T000000Z.dump'
+            (self.dir / restore_name).write_text(COMPLETE)
+            restore = self.run_backup(RESTORE_FILE=restore_name)
+        finally:
+            gate.touch()
+        _, err = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, 0, err)
+        for refused in (second, restore):
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stderr, 'backup: another backup or restore holds the volume lock\n')
+        self.assertIsNone(self.stub_log('.restore'))
+        self.assertEqual(len(self.dumps()), 2)  # the owner's backup and the restore file
         self.assertFalse((self.dir / LOCK).exists())
 
     def test_restore_replaces_the_database_in_one_transaction_only_when_no_component_is_connected(self):

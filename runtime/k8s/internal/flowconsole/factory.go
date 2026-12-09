@@ -323,8 +323,9 @@ type FactoryIncident struct {
 	// delivery controller claims no run of the module until an operator
 	// clears it (docs/operations/delivery-controller.md#quarantine-hold).
 	Blocking bool `json:"blocking,omitempty"`
-	// Drill marks an incident of an operator's failure drill whose rollback
-	// did not fail: the injected drill failure itself
+	// Drill marks an incident of the run of an operator's failure drill
+	// (same module, revision and run) whose rollback did not fail: the
+	// injected drill failure itself
 	// (docs/operations/delivery-controller.md#failure-drill).
 	Drill bool `json:"drill,omitempty"`
 	// DrillRollbackFailed marks an incident of a failure drill whose run
@@ -889,6 +890,7 @@ const (
 	DiagnosticSuperseded        = "superseded"
 	AttributeModule             = "module"
 	AttributeRevision           = "revision"
+	AttributeRun                = "run"
 	AttributeModules            = "modules"
 	AttributeModuleCount        = "moduleCount"
 	// AttributeTrace is a captured candidate's step trace counts.
@@ -1996,21 +1998,22 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 	}
-	// The drilled changes (module and revision), and those of them that
+	// The drilled runs (module, revision and run), and those of them that
 	// ended quarantined (a failed or uncertain rollback, or a run recovered
-	// as uncertain), whatever reason the quarantine carries.
+	// as uncertain), whatever reason the quarantine carries. Keyed by run: a
+	// later run of the same revision that fails for real is no drill.
 	drilled, drillFailed := map[string]bool{}, map[string]bool{}
 	for _, k := range lanes {
 		for _, e := range byLane[k] {
 			if drillEvent(e) {
-				drilled[changeKey(e)] = true
+				drilled[deliveryRunKey(e)] = true
 			}
 		}
 	}
 	for _, k := range lanes {
 		for _, e := range byLane[k] {
-			if outerStage(e.Stage) && e.Kind == flowevent.KindQuarantined && drilled[changeKey(e)] {
-				drillFailed[changeKey(e)] = true
+			if outerStage(e.Stage) && e.Kind == flowevent.KindQuarantined && drilled[deliveryRunKey(e)] {
+				drillFailed[deliveryRunKey(e)] = true
 			}
 		}
 	}
@@ -2070,8 +2073,8 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
 				item.Module = e.Attributes[AttributeModule]
-				if drilled[changeKey(e)] {
-					item.Drill, item.DrillRollbackFailed = !drillFailed[changeKey(e)], drillFailed[changeKey(e)]
+				if r := deliveryRunKey(e); drilled[r] {
+					item.Drill, item.DrillRollbackFailed = !drillFailed[r], drillFailed[r]
 				}
 				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {
 					item.Blocking = true

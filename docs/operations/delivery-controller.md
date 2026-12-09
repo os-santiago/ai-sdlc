@@ -1085,9 +1085,13 @@ Every event:
 - is on the merged issue's lane (repository and issue, with the merged
   candidate's work item and attempt when readable);
 - carries the attribute `revision`, the first 12 hex characters of the merge
-  commit, which identifies the delivery run;
-- carries `module` (except the run start), and `image`, the released
-  digest's first 12 hex characters, once the module's image exists.
+  commit, which identifies the delivered change;
+- carries `module` and `run` (except the run start), and `image`, the
+  released digest's first 12 hex characters, once the module's image
+  exists. `run` is the module's delivery run, the first 12 hex characters
+  of the hash in its id (`delivery-<hash>`): it tells apart two runs of the
+  same module and revision, for example a drilled run and a later delivery
+  of the same revision.
 
 **Run start.** Each run (one merge's revision) starts with stage `build`,
 step `plan`, kind `started`. It carries `revision`, `modules` (the run's

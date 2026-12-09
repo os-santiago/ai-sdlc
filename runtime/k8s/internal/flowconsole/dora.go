@@ -48,7 +48,9 @@ import (
 //     change that was quarantined (rollback-uncertain, recovery-failed, or
 //     a run recovered as uncertain) is a real production incident: it counts
 //     as a change failure from that quarantine event, restored or open like
-//     any other.
+//     any other. So is a failure of another run of the same change (the
+//     revision delivered again, told apart by the run attribute): the
+//     change counts as a change failure from the earlier of the two.
 //   - Lead time for changes: per merged issue (lane) and revision, from the
 //     lane's newest merge verdict completed at or before the revision's
 //     first event on the lane to the moment every module of the revision
@@ -85,9 +87,14 @@ type productionChange struct {
 	// drill and rolledBack: an operator's failure drill, and whether its
 	// rollback ended rolled-back; rollbackFailed is when the change was
 	// first quarantined (a failed or uncertain rollback, or a run recovered
-	// as uncertain): for a drill, a real incident.
+	// as uncertain): for a drill, a real incident. drillRuns are the drilled
+	// runs (their run attribute); otherFailed is the first failure of
+	// another run of the change (the same revision delivered again): a real
+	// failure, never part of the drill.
 	drill, rolledBack bool
 	rollbackFailed    *time.Time
+	drillRuns         map[string]bool
+	otherFailed       *time.Time
 }
 
 func (c *productionChange) ended() bool { return c.failed != nil || c.verified != nil }
@@ -133,6 +140,13 @@ func changeKey(e flowevent.Event) string {
 	return e.Repository + "/" + e.Attributes[AttributeModule] + "@" + e.Attributes[AttributeRevision]
 }
 
+// deliveryRunKey identifies one delivery run of a change: its module,
+// revision and run. Events without a run attribute (recordings from before
+// it) share their change's key.
+func deliveryRunKey(e flowevent.Event) string {
+	return changeKey(e) + "#" + e.Attributes[AttributeRun]
+}
+
 // dora computes the delivery figures over the sorted events, grouped by lane,
 // for the window w.
 func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []string, w FactoryWindow) FactoryDORA {
@@ -164,8 +178,13 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 			continue
 		}
 		c.sent = true
+		run := e.Attributes[AttributeRun]
 		if drillEvent(e) {
 			c.drill = true
+			if c.drillRuns == nil {
+				c.drillRuns = map[string]bool{}
+			}
+			c.drillRuns[run] = true
 		}
 		if e.Step == OuterStepRollback && e.Diagnostic == DiagnosticRolledBack {
 			c.rolledBack = true
@@ -179,6 +198,9 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		case changeFailure(e):
 			if c.failed == nil {
 				c.failed = &at
+			}
+			if !c.drillRuns[run] && c.otherFailed == nil {
+				c.otherFailed = &at
 			}
 		case productionVerified(e):
 			if c.verified == nil {
@@ -194,7 +216,7 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 		if !c.sent {
 			continue
 		}
-		if c.drill && c.rollbackFailed == nil {
+		if c.drill && c.rollbackFailed == nil && c.otherFailed == nil {
 			out.Drills++
 			if c.rolledBack {
 				out.DrillsRolledBack++
@@ -202,8 +224,12 @@ func dora(list []flowevent.Event, byLane map[string][]flowevent.Event, lanes []s
 			continue
 		}
 		if c.drill {
-			// The drill's failure was injected; the failed rollback is real.
+			// The drill's failure was injected; a failed rollback, or a
+			// failure of another run of the change, is real.
 			c.failed = c.rollbackFailed
+			if c.otherFailed != nil && (c.failed == nil || c.otherFailed.Before(*c.failed)) {
+				c.failed = c.otherFailed
+			}
 		}
 		if c.verified != nil {
 			out.Deployments++
