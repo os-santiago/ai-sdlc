@@ -97,8 +97,8 @@ def describe_sample(sample, repository, manifest, visibility):
     return [
         'Sample target: a copy of %s at %s (commit %s) as %s (%s).' % (sample['source'], BASELINE, sample['commit'],
                                                                         repository, visibility),
-        '  1. ' + quoted(['git', 'clone', '--quiet', '--branch', BASELINE, '--single-branch', '--no-tags', source, 'DIR'])
-        + '   (refused unless HEAD is ' + sample['commit'] + ')',
+        '  1. ' + quoted(['git', '-C', 'DIR', 'fetch', '--quiet', '--no-tags', source, 'refs/tags/' + BASELINE])
+        + ' into a new repository DIR   (refused unless the tag names commit ' + sample['commit'] + ')',
         '  2. ' + quoted(['gh', 'repo', 'create', repository, '--' + visibility, '--source', 'DIR', '--remote', 'origin',
                           '--push']) + '   (main = the baseline)',
         '  3. check that main is the baseline commit and that GitHub Actions are enabled (the `test` check)',
@@ -132,15 +132,18 @@ def create_sample(args, runner=run):
         raise ValueError('%s already exists; choose another --name or --owner (nothing was changed)' % repository)
     with tempfile.TemporaryDirectory(prefix='ai-sdlc-sample-') as work:
         checkout = Path(work) / 'sample'
-        runner(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.detachedHead=false', 'clone', '--quiet', '--branch', BASELINE, '--single-branch',
-                '--no-tags', 'https://github.com/%s.git' % sample['source'], str(checkout)])
-        git = ['git', '-C', str(checkout)]
-        head = runner(git + ['rev-parse', 'HEAD'], capture_output=True).stdout.strip()
+        # Fetch the annotated tag into an empty repository and check out the
+        # commit it names (^{commit}): `git clone --branch TAG` of an
+        # annotated tag warns "refs/tags/eval-v1 ... is not a commit!" (#1126).
+        runner(['git', 'init', '--quiet', '--initial-branch=main', str(checkout)])
+        git = ['git', '-C', str(checkout), '-c', 'core.hooksPath=/dev/null', '-c', 'advice.detachedHead=false']
+        runner(git + ['fetch', '--quiet', '--no-tags', 'https://github.com/%s.git' % sample['source'],
+                      'refs/tags/' + BASELINE])
+        head = runner(git + ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], capture_output=True).stdout.strip()
         if head != sample['commit']:
             raise ValueError('%s %s is %s, not the pinned %s; nothing was created' % (sample['source'], BASELINE, head,
                                                                                     sample['commit']))
-        runner(git + ['checkout', '--quiet', '-B', 'main'])
-        runner(git + ['remote', 'remove', 'origin'])
+        runner(git + ['checkout', '--quiet', '-B', 'main', head])
         runner(['gh', 'repo', 'create', repository, '--' + visibility, '--source', str(checkout), '--remote', 'origin',
                 '--push', '--description', 'AI-SDLC sample target (copy of %s at %s)' % (sample['source'], BASELINE)])
     try:

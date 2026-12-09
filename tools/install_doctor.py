@@ -553,6 +553,10 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
         # A target the review did not install is drift, not a missing input.
         return check('model-upstream', 'fail' if hosted['reason'] in (TARGET_MISMATCH, TARGET_UNSAFE) else 'warn',
                      hosted['reason'], detail, SKIP_REMEDIES.get(hosted['reason']))
+    if states and all(s.get('recovered') for s in states):
+        # Every restarted gateway is ready (its benchmark passed) and started
+        # after its last exit: information, not a warning (#1126).
+        return check('model-upstream', 'ok', 'model-gateway-recovered', detail)
     if states:
         # Running again after an earlier exit: it may still be benchmarking.
         return check('model-upstream', 'warn', 'model-gateway-restarted', detail,

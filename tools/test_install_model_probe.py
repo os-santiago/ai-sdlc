@@ -5,6 +5,7 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 import socket
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import install
+import install_model_bridge
 import install_model_probe as probe
 
 CREDENTIAL = 'fixture-not-a-real-token-0123456789'
@@ -332,10 +334,10 @@ class InstallerTests(unittest.TestCase):
         self.upstream.write_text(json.dumps(UPSTREAM))
         self.calls = []
 
-    def run_main(self, command, *extra, probe_result=None):
+    def run_main(self, command, *extra, probe_result=None, bridge_up=True, network=''):
         def run(args, **kwargs):
             self.calls.append([str(a) for a in args])
-            return subprocess.CompletedProcess(args, 0, '', '')
+            return subprocess.CompletedProcess(args, 0, network if 'network' in args else '', '')
 
         def fake_probe(upstream, credential=None, *args, **kwargs):
             if probe_result is None:
@@ -347,6 +349,8 @@ class InstallerTests(unittest.TestCase):
                 patch.object(install.host_resources, 'observe', return_value={'cpus': 16, 'memTotalMiB': 65536,
                                                                               'memAvailableMiB': 60000, 'disk': {}}), \
                 patch.object(probe, 'probe', side_effect=fake_probe), \
+                patch.object(install_model_bridge, 'address_present', return_value=bridge_up), \
+                patch.object(install.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             result = install.main([command, '--profile', 'candidate', '--model-upstream', str(self.upstream), *extra])
         return result, stdout.getvalue(), stderr.getvalue()
@@ -367,6 +371,29 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(self.calls)
         self.assertEqual({c[0] for c in self.calls}, {'helm'})
         self.assertTrue(all(c[1] == 'template' for c in self.calls))
+
+    def test_a_down_kind_bridge_is_named_before_the_probe_and_any_cluster_effect(self):
+        network = json.dumps([{'name': 'kind', 'subnets': [{'subnet': '10.89.0.0/24', 'gateway': '10.89.0.1'}]}])
+        with self.assertRaisesRegex(ValueError, r'model-bridge-network-down\).*ai-sdlc-bridge-keeper'):
+            self.run_main('local', '--provider', 'podman', probe_result={'status': 'reachable'}, bridge_up=False,
+                          network=network)
+        self.assertIn(['podman', 'network', 'inspect', 'kind'], self.calls)
+        self.assertFalse([c for c in self.calls if c[0] in ('kind', 'kubectl') or c[1:2] in (['info'], ['run'])])
+        # --skip-model-probe skips this host-side check too.
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, 'stop after the checks'), \
+                patch.object(install_model_bridge, 'require_bridge', side_effect=AssertionError('checked')), \
+                patch.object(install, 'host_prerequisites', side_effect=ValueError('stop after the checks')):
+            self.run_main('local', '--provider', 'podman', '--skip-model-probe', bridge_up=False, network=network)
+
+    def test_bridge_config_needs_local_with_a_model_upstream(self):
+        with patch.object(install, 'tools') as tools:
+            for argv in (['local', '--profile', 'candidate', '--bridge-config', '/x.json'],
+                         ['plan', '--profile', 'candidate', '--model-upstream', str(self.upstream),
+                          '--bridge-config', '/x.json']):
+                with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, '--bridge-config requires'):
+                    install.main(argv)
+            tools.assert_not_called()
 
     def test_skip_model_probe_needs_a_model_upstream(self):
         with patch.object(install, 'tools') as tools:
@@ -395,6 +422,107 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             with install.explained_rollout(['kubectl'], runner=run):
                 raise subprocess.CalledProcessError(1, ['helm', 'upgrade'])
+
+
+def stamped_pod(name, message, finished, ready=False, started=None, key='lastState'):
+    pod = gateway_pod(name, ready=ready, message=None, waiting=None if ready else 'CrashLoopBackOff')
+    status = pod['status']['containerStatuses'][1]
+    status[key] = {'terminated': {'reason': 'Error', 'exitCode': 1, 'message': message, 'finishedAt': finished}}
+    if ready:
+        status['state'] = {'running': {'startedAt': started}}
+    return pod
+
+
+class FailFastTests(unittest.TestCase):
+    SINCE = 1765292400.0   # 2025-12-09T15:00:00Z
+
+    def test_only_a_fresh_unavailable_termination_of_an_unready_gateway_counts(self):
+        fresh, stale = '2025-12-09T15:00:05Z', '2025-12-09T14:59:00Z'
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, fresh)], self.SINCE), ['a'])
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, fresh, key='state')], self.SINCE),
+                         ['a'])
+        for pod in (stamped_pod('a', NEW_MESSAGE, stale),                       # an earlier rollout's pod
+                    stamped_pod('a', 'model-benchmark-failed: too slow', fresh),  # another reason
+                    stamped_pod('a', NEW_MESSAGE, fresh, ready=True, started='2025-12-09T15:00:09Z'),
+                    stamped_pod('a', NEW_MESSAGE, None),
+                    gateway_pod('a', message=NEW_MESSAGE)):                     # no timestamp
+            with self.subTest(pod=pod['status']['containerStatuses'][1]):
+                self.assertEqual(probe.fresh_unavailable([pod], self.SINCE), [])
+
+    def test_a_ready_gateway_started_after_its_exit_is_recovered(self):
+        [state] = probe.gateway_states([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:05Z', ready=True,
+                                                    started='2025-12-09T15:00:09Z')])
+        self.assertTrue(state['recovered'])
+        [state] = probe.gateway_states([gateway_pod('a', ready=True, waiting=None, restarts=1, message=NEW_MESSAGE)])
+        self.assertNotIn('recovered', state)
+
+    def test_a_fresh_gateway_failure_interrupts_helm_and_reports_at_once(self):
+        pods = [stamped_pod('ai-sdlc-worker-1', NEW_MESSAGE.replace('HTTP 502', 'HTTP 401'), '2025-12-09T15:00:30Z')]
+        stopped, polls = [], []
+        events = threading.Event()
+
+        def run(args, **kwargs):
+            polls.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps({'items': pods}), '')
+
+        def stop(binary):
+            stopped.append(binary)
+            events.set()
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output), \
+                self.assertRaisesRegex(ValueError, r'Rollout failed \(model-upstream-unavailable\).*stopped waiting'):
+            with install.gateway_fail_fast(['kubectl'], '/cache/helm', runner=run, interval=0.01,
+                                           clock=lambda: self.SINCE, stop=stop):
+                events.wait(5)
+                raise subprocess.CalledProcessError(130, ['helm', 'upgrade'])
+        self.assertEqual(stopped, ['/cache/helm'])
+        self.assertTrue(all(p[:4] == ['kubectl', 'get', 'pods', '-n'] for p in polls))
+        self.assertIn('Rollout stopped early: model gateway ai-sdlc-worker-1', output.getvalue())
+        self.assertIn('upstream HTTP 401', output.getvalue())
+
+    def test_without_a_fresh_failure_helm_errors_and_successes_pass_through(self):
+        stale = [stamped_pod('w', NEW_MESSAGE, '2025-12-09T14:00:00Z')]
+        with self.assertRaises(subprocess.CalledProcessError):
+            with install.gateway_fail_fast(['kubectl'], 'helm', runner=lambda a, **k: subprocess.CompletedProcess(
+                    a, 0, json.dumps({'items': stale}), ''), interval=0.01, clock=lambda: self.SINCE,
+                    stop=lambda b: self.fail('stopped')):
+                time.sleep(0.05)
+                raise subprocess.CalledProcessError(1, ['helm'])
+        # A quick success never polls.
+        with install.gateway_fail_fast(['kubectl'], 'helm', runner=lambda a, **k: self.fail('polled'),
+                                       stop=lambda b: self.fail('stopped')):
+            pass
+
+    def test_stop_helm_interrupts_only_its_own_child_then_kills_after_the_grace(self):
+        signals = []
+        alive = {4242}
+
+        def children(binary):
+            self.assertEqual(binary, '/cache/helm')
+            return sorted(alive)
+
+        def kill(pid, number):
+            signals.append((pid, number))
+            if number == install.signal.SIGINT:
+                alive.discard(pid)
+        self.assertEqual(install.stop_helm('/cache/helm', children=children, kill=kill, sleep=lambda s: None), [4242])
+        self.assertEqual(signals, [(4242, install.signal.SIGINT)])
+        signals.clear()
+        alive.add(4243)
+        stubborn = lambda pid, number: signals.append((pid, number))
+        install.stop_helm('/cache/helm', children=lambda b: [4243], kill=stubborn, sleep=lambda s: None, grace=3)
+        self.assertEqual(signals, [(4243, install.signal.SIGINT), (4243, install.signal.SIGKILL)])
+
+    def test_children_reads_this_process_children_from_proc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for pid, parent, argv0 in ((10, os.getpid(), '/cache/helm'), (11, os.getpid() + 1, '/cache/helm'),
+                                       (12, os.getpid(), '/usr/bin/kubectl')):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / 'stat').write_text('%d (he lm) S %d 1 1' % (pid, parent))
+                (proc / str(pid) / 'cmdline').write_bytes(argv0.encode() + b'\0upgrade\0')
+            (proc / 'self').mkdir()
+            self.assertEqual(install._children('/cache/helm', proc=proc), [10])
 
 
 if __name__ == '__main__':

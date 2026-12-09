@@ -394,12 +394,68 @@ when it is not `ok`, a remedy ([installation doctor](operations/doctor.md)):
 | Quickstart stops before changing anything | a prerequisite reason (`container-runtime-unavailable`, `gh-not-authenticated`, `inotify-limits-low`, ...) | Apply the printed remedy (table in [what it does](#what-it-does)) and rerun; `--check` repeats only the checks. |
 | Quickstart stops with `REVIEW BEFORE USE` | (manifest proposal) | Review and edit `project-manifest.proposed.json`, then run the same command again. |
 | Readiness times out | `runtime-workloads-unavailable`, `nodes-not-ready`, `console-not-ready` | Rerun quickstart with the same `--config`; it reconciles. Raise `--ready-timeout` on a slow host. |
-| The model gateways restart or the benchmark fails | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-restarted` | Probe the upstream from the host: `./install.sh doctor --cluster ai-sdlc-eval --probe-model-upstream`. A retired model answers HTTP 4xx/5xx: generate a new upstream (`./install.sh model-upstream anthropic --model MODEL --output-dir DIR`) and rerun ([model-upstream](operations/doctor.md#model-upstream), [availability](operations/model-gateway-adapters.md#model-upstream-availability)). |
+| Quickstart stops before the probe, with the local model service | `model-bridge-network-down` | The kind bridge interface is down: see [local model bridge](#local-model-bridge). |
+| Quickstart waits before the rollout, or stops, naming kind node addresses | `model-bridge-client-denied` | The local model service does not admit the new nodes: see [local model bridge](#local-model-bridge). |
+| The model gateways restart or the benchmark fails | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-restarted` (a gateway that restarted and is ready again is `ok`, `model-gateway-recovered`) | Probe the upstream from the host: `./install.sh doctor --cluster ai-sdlc-eval --probe-model-upstream`. A retired model answers HTTP 4xx/5xx: generate a new upstream (`./install.sh model-upstream anthropic --model MODEL --output-dir DIR`) and rerun ([model-upstream](operations/doctor.md#model-upstream), [availability](operations/model-gateway-adapters.md#model-upstream-availability)). |
 | A labelled issue is never picked up, while the host reaches GitHub | `cluster-egress`: `egress-dns-failed`, `egress-blocked` | The kind nodes lost egress, typically after a firewalld reload or a VPN connect on a podman host. Restore with `sudo podman network reload` for the node containers (the remedy names them) and put the kind bridge in a firewalld zone ([cluster lost egress](operations/local-evaluation-troubleshooting.md#cluster-lost-egress-after-a-firewall-or-vpn-change)). |
 | Intake waits after egress is back | `intake-cursor`: `intake-backing-off` | The intake backs off up to 32 minutes after failed scans. Once the cause is fixed, run the `reset-backoff` command the remedy prints ([reset the backoff](operations/intake-backoff.md#reset-the-backoff)). |
 | The issue is decided `needs-clarification` | (console: stage `admission`) | Fix the issue text ([issue format](try-it.md#issue-format)); every edit is evaluated again. |
 | The run stops at another stage | (console row label) | See [when it stops](try-it-detailed.md#when-it-stops). |
 | `get.sh` refuses | `ref-missing`, `commit-missing`, `commit-mismatch`, `source-dir-*`, `url-refused` | See the [trust chain](#trust-chain). A `commit-mismatch` means the tag no longer names the commit you were given: do not override it; ask the maintainers. |
+
+### Local model bridge
+
+With the `local-bridge` preset (or your own upstream on the kind bridge
+address, `http://10.89.0.1:18090/...` on podman), the model service runs on
+this host and listens on the host side of the kind network. Two things the
+installer checks for it (#1125):
+
+- **The bridge must be up before the cluster exists.** With podman, the kind
+  network's bridge interface (`podman1`, `10.89.0.1`) exists only while a
+  container is attached to the network. After the last kind node stops, for
+  example when another evaluation cluster is paused, the address is gone, the
+  service cannot listen on it and the probe would only time out. Quickstart
+  and `./install.sh local` check this first and stop with
+  `model-bridge-network-down` and the exact remedy:
+
+  ```bash
+  podman network create kind --subnet 10.89.0.0/24      # only when the network does not exist
+  podman run -d --name ai-sdlc-bridge-keeper --network kind --restart always registry.k8s.io/pause:3.10
+  ```
+
+  Then restart the local model service (it waits for the address to appear;
+  [local model service](../tools/local_model_service/README.md#run)) and run
+  the same command again. `./install.sh model-upstream local-bridge` prints
+  the same warning when the address is down while it writes the preset.
+
+- **The service must admit the new kind nodes.** Pods reach the service
+  through SNAT to their node address, and a new cluster has new node
+  addresses. A service that admits clients by address (`allowedClients`)
+  answers them HTTP 401 and every gateway fails its benchmark. The preset's
+  default (a random local token, no allowlist) is not affected. After the
+  cluster is created and before the chart, the installer requests
+  `GET /v1/models` from inside each node (the token, when you passed
+  `--model-credential-file`, goes on standard input). When the service
+  denies a node, it prints an `ACTION REQUIRED before the rollout` step that
+  names the addresses and waits up to 180 seconds for you to add them to
+  `allowedClients` and restart the service; at the deadline it stops with
+  `model-bridge-client-denied` before anything is rolled out. Other answers
+  (no `curl` in the node, a connection failure) are reported and left to the
+  rollout's own diagnostics.
+
+  To let the installer add the addresses itself, pass the service
+  configuration: `--bridge-config PATH` (quickstart records it in
+  `quickstart.json`). It must be a regular file you own, serving the
+  upstream's address and port. Only the missing node addresses are appended
+  to `allowedClients`; every other key is kept and the file is replaced
+  atomically with its mode. A token-only configuration is left unchanged. The
+  local model service reloads its allowlist when the file changes, so no
+  restart is needed (an older service needs `systemctl restart`).
+
+If a gateway still cannot call the model during the rollout, the installer
+stops waiting as soon as a gateway terminates with
+`model-upstream-unavailable` and prints the gateway's reason, for example
+`upstream HTTP 401` ([fail fast](operations/model-gateway-adapters.md#model-upstream-availability)).
 
 ## Publishing the bootstrap
 

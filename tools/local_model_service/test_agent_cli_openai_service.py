@@ -213,6 +213,84 @@ class ClientAllowlistTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             service.Server(("127.0.0.1", 0), None, None, {"m": "m"})
 
+    def test_the_allowlist_is_reloaded_when_the_configuration_changes(self):
+        # #1125: the installer adds new kind node addresses; no restart needed.
+        directory = tempfile.mkdtemp()
+        config = Path(directory) / "config.json"
+        config.write_text(json.dumps({"address": "127.0.0.1", "allowedClients": ["10.89.0.5"]}))
+        backend = service.ClaudeCLI("/bin/false", {"PATH": "/usr/bin:/bin"}, 5)
+        server = service.Server(("127.0.0.1", 0), backend, None, {"m": "m"}, 1, ["10.89.0.5"], config_path=config)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%d/v1/models" % server.server_address[1]
+        self.assertEqual(self.get(url), 401)
+        config.write_text(json.dumps({"address": "127.0.0.1", "allowedClients": ["10.89.0.5", "127.0.0.1"]}))
+        self.assertEqual(self.get(url), 200)
+        # An invalid change keeps the previous allowlist (fail closed on what was allowed).
+        for text in ('{"allowedClients": ["not-an-address"]}', '{"allowedClients": []}', "{"):
+            with self.subTest(text=text):
+                config.write_text(text + " " * len(text))
+                self.assertEqual(self.get(url), 200)
+        config.write_text(json.dumps({"address": "127.0.0.1", "allowedClients": ["10.89.0.5"]}) + "   ")
+        self.assertEqual(self.get(url), 401)
+
+
+class AddressTests(unittest.TestCase):
+    def test_address_present(self):
+        self.assertTrue(service.address_present("127.0.0.1"))
+        self.assertTrue(service.address_present("0.0.0.0"))
+        # TEST-NET-1 (RFC 5737) is never assigned to a host interface.
+        self.assertFalse(service.address_present("192.0.2.77"))
+
+    def test_bind_waits_for_the_address_within_its_bound(self):
+        attempts, events, slept = [], [], []
+
+        def make():
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise OSError(service.errno.EADDRNOTAVAIL, "Cannot assign requested address")
+            return "server"
+        clock = iter(range(0, 1000, 2))
+        self.assertEqual(service.bind(make, "10.89.0.1", 120, sleep=slept.append, clock=lambda: next(clock),
+                                      log=events.append), "server")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([e["event"] for e in events], ["waiting-for-address", "address-available"])
+
+        def never():
+            raise OSError(service.errno.EADDRNOTAVAIL, "Cannot assign requested address")
+        clock = iter(range(0, 1000, 2))
+        with self.assertRaises(OSError):
+            service.bind(never, "10.89.0.1", 10, sleep=lambda s: None, clock=lambda: next(clock), log=lambda e: None)
+
+        def busy():
+            raise OSError(service.errno.EADDRINUSE, "Address already in use")
+        with self.assertRaises(OSError):
+            service.bind(busy, "10.89.0.1", 120, sleep=lambda s: self.fail("retried"), log=lambda e: None)
+
+    def test_serve_listens_again_after_the_address_comes_back(self):
+        backend = service.ClaudeCLI("/bin/false", {"PATH": "/usr/bin:/bin"}, 5)
+        servers, events = [], []
+        present = iter([False] + [True] * 10000)
+
+        def make():
+            server = service.Server(("127.0.0.1", 0), backend, TOKEN, {"m": "m"})
+            servers.append(server)
+            if len(servers) == 2:
+                # The second listener stops like a normal shutdown.
+                threading.Timer(0.2, server.shutdown).start()
+            return server
+        thread = threading.Thread(target=service.serve, args=(make, "127.0.0.2"),
+                                  kwargs={"present": lambda address: next(present), "interval": 0.05,
+                                          "log": events.append}, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(servers), 2)
+        self.assertIn({"event": "address-lost", "address": "127.0.0.2"}, events)
+        # Both listeners were closed.
+        self.assertTrue(all(server.socket.fileno() == -1 for server in servers))
+
 
 class ParseTests(unittest.TestCase):
     def test_only_a_leading_strict_json_turn_is_structured(self):

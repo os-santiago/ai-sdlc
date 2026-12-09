@@ -22,8 +22,10 @@ cache and more host memory; start with a sample.
 
 With `--yes`, using the account of your `gh` session (`gh auth login`):
 
-1. clones the source at its `eval-v1` baseline tag and refuses unless that
-   tag still names the commit pinned in the installer;
+1. fetches the source's annotated `eval-v1` baseline tag into a new local
+   repository and refuses unless that tag still names the commit pinned in
+   the installer (the commit is checked out as `main`, so git prints no
+   annotated-tag warning);
 2. creates `YOU/ai-sdlc-sample-python` (`--name` to change it, `--private`
    for a private repository) with that commit as `main`, and pushes it. It
    refuses a repository that already exists;

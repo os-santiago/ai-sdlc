@@ -569,6 +569,11 @@ class DoctorTests(unittest.TestCase):
                 self.assertIn('pods', [c[c.index('get') + 1] for c in self.run.calls if 'get' in c])
 
     def test_model_gateway_states(self):
+        from test_install_model_probe import stamped_pod
+
+        def recovered_gateway_pod(name):
+            return stamped_pod(name, 'model-upstream-unavailable: x', '2026-12-09T15:00:05Z', ready=True,
+                               started='2026-12-09T15:00:09Z')
         from test_install_model_probe import gateway_pod
         slow = ('model-benchmark-failed: model too slow for the installation ceiling (600s > 300s) after 5 startup '
                 'benchmark attempts')
@@ -578,6 +583,8 @@ class DoctorTests(unittest.TestCase):
                 ([gateway_pod('w', ready=True, waiting=None, restarts=1, message='model-upstream-unavailable: x')],
                  'warn', 'model-gateway-restarted'),
                 ([gateway_pod('w', ready=True, waiting=None, restarts=0)], 'ok', 'model-gateway-running'),
+                # Ready again (benchmark passed) and started after its exit: recovered, not a warning (#1126).
+                ([recovered_gateway_pod('w')], 'ok', 'model-gateway-recovered'),
                 # A Pending pod without container statuses has no gateway started.
                 ([{'metadata': {'name': 'w'}, 'status': {'phase': 'Pending'}}], 'fail', 'model-gateway-not-ready')):
             with self.subTest(reason=reason):
