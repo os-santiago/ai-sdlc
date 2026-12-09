@@ -89,6 +89,7 @@ window.FLOW_I18N = {
     'lg.cluster': 'Nearby markers (count)', 'lg.calls': 'Model calls (ticks)', 'lg.chip': 'Short run (stage initial)', 'lg.attempt': 'Next attempt begins',
     // Factory view (factory.js, /api/factory).
     'view.aria': 'View', 'view.timeline': 'Timeline', 'view.factory': 'Factory', 'view.factory.title': 'The flow as a factory: yield, stations, bottleneck, lots and incidents',
+    'pf.migration.title': 'The PatternFly timeline is being migrated', 'pf.migration.body': 'This preview starts with the PatternFly application shell and the factory view. The complete interactive timeline remains available in the legacy console while it is migrated incrementally.', 'pf.migration.action': 'Open the legacy console', 'skip.content': 'Skip to content',
     'fx.title': 'Autonomous trusted development factory', 'fx.loading': 'Reading the factory figures…', 'fx.error': 'The factory figures could not be read; showing the last ones received.', 'fx.tiles': 'Factory summary',
     'fx.window': 'Window: {from} – {to} · {n} events', 'fx.window.empty': 'No events in the window yet', 'fx.window.span': ' · journal window {span}', 'fx.window.read': ' · read {t}', 'fx.window.truncated': ' · window truncated',
     'fx.success': 'Success rate', 'fx.success.note': '{n} delivered of {m} finished flows', 'fx.success.help': 'Delivered flows over finished flows (delivered plus failed or stopped). Flows in progress are not counted.',
@@ -252,6 +253,7 @@ window.FLOW_I18N = {
     'lg.cluster': 'Marcas cercanas (cantidad)', 'lg.calls': 'Llamadas al modelo (marcas)', 'lg.chip': 'Ejecución corta (inicial de la etapa)', 'lg.attempt': 'Comienza el siguiente intento',
     // Vista de fábrica (factory.js, /api/factory).
     'view.aria': 'Vista', 'view.timeline': 'Línea de tiempo', 'view.factory': 'Fábrica', 'view.factory.title': 'El flujo como fábrica: rendimiento, estaciones, cuello de botella, lotes e incidentes',
+    'pf.migration.title': 'La línea de tiempo PatternFly está en migración', 'pf.migration.body': 'Esta vista previa comienza con la estructura PatternFly y la vista de fábrica. La línea de tiempo interactiva completa sigue disponible en la consola anterior mientras se migra incrementalmente.', 'pf.migration.action': 'Abrir la consola anterior', 'skip.content': 'Saltar al contenido',
     'fx.title': 'Fábrica autónoma de desarrollo confiable', 'fx.loading': 'Leyendo las cifras de la fábrica…', 'fx.error': 'No se pudieron leer las cifras de la fábrica; se muestran las últimas recibidas.', 'fx.tiles': 'Resumen de la fábrica',
     'fx.window': 'Ventana: {from} – {to} · {n} eventos', 'fx.window.empty': 'Aún no hay eventos en la ventana', 'fx.window.span': ' · ventana del diario {span}', 'fx.window.read': ' · leído {t}', 'fx.window.truncated': ' · ventana truncada',
     'fx.success': 'Tasa de éxito', 'fx.success.note': '{n} entregados de {m} flujos terminados', 'fx.success.help': 'Flujos entregados sobre flujos terminados (entregados más fallidos o detenidos). Los flujos en curso no se cuentan.',

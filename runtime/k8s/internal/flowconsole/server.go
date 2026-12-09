@@ -158,7 +158,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", files)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
@@ -169,7 +169,9 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "read-only console", http.StatusMethodNotAllowed)
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, "/app.") && r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		if strings.HasPrefix(r.URL.Path, "/pf/assets/") {
+			h.Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else if !strings.HasPrefix(r.URL.Path, "/app.") && r.URL.Path != "/" && r.URL.Path != "/index.html" {
 			h.Set("Cache-Control", "no-store")
 		}
 		mux.ServeHTTP(w, r)

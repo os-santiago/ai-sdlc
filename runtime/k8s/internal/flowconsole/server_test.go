@@ -271,6 +271,35 @@ func TestSnapshotCursorAndReadOnlySurface(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
+	resp, err = http.Get(server.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "font-src 'self'") {
+		t.Fatal("CSP does not allow the embedded PatternFly fonts")
+	}
+	resp.Body.Close()
+	asset := ""
+	if entries, err := uiFS.ReadDir("ui/pf/assets"); err == nil {
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".js") {
+				asset = entry.Name()
+				break
+			}
+		}
+	}
+	if asset != "" {
+		resp, err = http.Get(server.URL + "/pf/assets/" + asset)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatal("embedded PatternFly asset not served", asset, err)
+		}
+		if resp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+			t.Fatal("hashed PatternFly assets are not immutable", resp.Header.Get("Cache-Control"))
+		}
+		resp.Body.Close()
+	} else {
+		t.Log("PatternFly assets have not been generated; skipping embedded asset response check")
+	}
 	if resp, _ := http.Get(server.URL + "/api/snapshot?since=x"); resp.StatusCode != http.StatusBadRequest {
 		t.Fatal("invalid cursor accepted")
 	}

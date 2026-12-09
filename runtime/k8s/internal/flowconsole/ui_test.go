@@ -1,6 +1,7 @@
 package flowconsole
 
 import (
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -114,6 +115,35 @@ func TestUIFactoryViewKnowsEveryStation(t *testing.T) {
 	}
 	if strings.Contains(js, "innerHTML") || strings.Contains(js, "insertAdjacentHTML") || strings.Contains(js, "eval(") {
 		t.Fatal("factory.js inserts HTML")
+	}
+}
+
+func TestPatternFlyFactoryKnowsEveryStationAndMilestone(t *testing.T) {
+	raw, err := os.ReadFile("web/src/utils/factory.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	list := func(name string) []string {
+		m := regexp.MustCompile(`export const ` + name + ` = \[([^\]]*)\]`).FindStringSubmatch(src)
+		if m == nil {
+			t.Fatal("no", name, "in factory.ts")
+		}
+		var out []string
+		for _, item := range strings.Split(m[1], ",") {
+			out = append(out, strings.Trim(strings.TrimSpace(item), "'"))
+		}
+		return out
+	}
+	if !slices.Equal(list("STATIONS"), Stations) {
+		t.Fatal("PatternFly factory stations differ from the server", list("STATIONS"))
+	}
+	if !slices.Equal(list("MILESTONES"), Milestones) {
+		t.Fatal("PatternFly factory milestones differ from the server", list("MILESTONES"))
+	}
+	states := []string{MilestoneReached, MilestoneCurrent, MilestoneBlocked, MilestoneFailed, MilestoneStopped, MilestonePending, MilestoneNotConfigured}
+	if !slices.Equal(list("STATES"), states) {
+		t.Fatal("PatternFly factory states differ from the server", list("STATES"))
 	}
 }
 

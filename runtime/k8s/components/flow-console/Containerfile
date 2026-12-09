@@ -2,11 +2,21 @@
 #   podman build -f components/flow-console/Containerfile -t ai-sdlc-flow-console:dev .
 # The UI is embedded in the binary (internal/flowconsole/ui); the image has no
 # shell, package manager or Node runtime. The demo fixture is not shipped.
+FROM docker.io/library/node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS webbuild
+WORKDIR /src
+COPY internal/flowconsole/web/package.json internal/flowconsole/web/package-lock.json ./internal/flowconsole/web/
+RUN cd internal/flowconsole/web && npm ci --ignore-scripts --no-audit --no-fund
+COPY internal/flowconsole/web/index.html internal/flowconsole/web/tsconfig.json internal/flowconsole/web/vite.config.ts ./internal/flowconsole/web/
+COPY internal/flowconsole/web/src ./internal/flowconsole/web/src
+COPY internal/flowconsole/ui/i18n.js ./internal/flowconsole/ui/i18n.js
+RUN cd internal/flowconsole/web && npm run build
+
 FROM docker.io/library/golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY internal ./internal
+COPY --from=webbuild /src/internal/flowconsole/ui/pf ./internal/flowconsole/ui/pf
 COPY components/flow-console/cmd ./components/flow-console/cmd
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/component ./components/flow-console/cmd
 
