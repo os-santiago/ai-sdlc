@@ -26,7 +26,7 @@ kept as [manual installation (advanced)](#manual-installation-advanced).
 | [GitHub CLI](https://cli.github.com/) logged in (`gh auth login`) as that account | `delivery` | The installation acts with this account; `gh auth status` output is discarded, never printed. |
 | A model service | `delivery` | A preset generates the upstream document and credential file: `anthropic` (API key from `ANTHROPIC_API_KEY` or a no-echo prompt), `openai-compatible` (URL and optional key), `local-bridge` (an agent CLI on this host). Or pass a reviewed upstream JSON ([model gateway adapters](operations/model-gateway-adapters.md)). |
 | A project manifest | `delivery` | Generated from the repository and stopped for your review (`--generate-manifest`, or Enter at the prompt), or a reviewed file ([project manifest](operations/project-manifest-installation.md)). `sample-target` writes one for the samples. |
-| A release tag or `main` commit with signed images | `delivery` | `--release TAG` resolves and verifies the image lock automatically from the signed `containers` run; or pass a reviewed `--images` lock. |
+| Signed images for the checkout's commit | `delivery`, or any profile with `--flow-console` | Nothing to pass: by default quickstart resolves and verifies the images of the commit you checked out (a release tag's commit or a `main` commit) from the signed `containers` run. `--release TAG` (from a checkout of that release) or a reviewed `--images` lock override it; see [release images](#review-stop-and-release-images). |
 
 The `maintenance` profile needs only the first five rows: it installs the
 runtime from the committed image lock with no repository access, which is a
@@ -118,8 +118,9 @@ What `get.sh` guarantees, and what it does not:
    the directory or a parent afterwards cannot change what runs. With the
    ancestor rule above, only your own processes (or root) could rename
    them at all; `get.sh` does not defend against those.
-   The image lock that quickstart resolves from it (`--release`) is checked
-   separately against the keyless signatures of the `containers` workflow.
+   The image lock that quickstart resolves for that commit (by default, or
+   with `--release`) is checked separately against the keyless signatures of
+   the `containers` workflow.
 
 What this rests on: GitHub's TLS certificate, the integrity of the
 repository, and the place you copied the SHA from. **There is no independent
@@ -151,19 +152,26 @@ The prompts, in order (press Enter to keep a default shown in brackets):
 | Model preset (or a path to a reviewed upstream JSON) | `anthropic`, `openai-compatible` or `local-bridge`, which generate the upstream document (and credential file) into the working directory, or the path of your own upstream JSON. A key is read from the environment or a no-echo prompt and never printed. |
 | Model credential file | A file with your upstream's bearer token, or Enter for none (a preset writes its own). Only its path is recorded. |
 | Project manifest JSON file (Enter to generate one) | Your reviewed manifest, or Enter to propose one from the repository. A proposal **stops the run** so you review `project-manifest.proposed.json` (and its `.review.md` notes); run the same command again to continue. |
-| Release tag or full commit SHA to install | The revision whose signed image lock is resolved and verified, for example the tag you bootstrapped. |
 | Install now? `[y/N]` | After the plan summary: profile, switches, image revision, model upstream, host planning peak and configuration digest. Nothing has changed yet. |
 | Open the flow console now? `[y/N]` | After a healthy install: starts the console port-forward in the foreground (Ctrl-C stops it; `./install.sh console` restarts it). |
 
-The same run without prompts, for CI or a second machine:
+There is no image prompt: the images are those of the commit you checked
+out (or bootstrapped with `get.sh`), resolved and verified automatically.
+
+The same run without prompts, for CI or a second machine (no image flag is
+needed):
 
 ```bash
 ./install.sh quickstart --yes --cluster ai-sdlc-eval --profile delivery \
-  --repository OWNER/REPO --release TAG \
+  --repository OWNER/REPO \
   --model-preset anthropic --project-manifest manifest.json
 ```
 
-`--check` stops after the prerequisite check and changes nothing.
+`--check` stops after the prerequisite check and changes nothing. A required
+value missing from a run without prompts (`--cluster`, `--profile`,
+`--repository`, and for `delivery` the model upstream and the project
+manifest) is reported as a failed check with its remedy, like any other
+prerequisite.
 `--plan-only` stops after the plan: it writes only the working directory (below)
 and changes no cluster, container or GitHub state. Without a terminal, a run
 needs `--yes` (or `--plan-only`); it refuses right after the prerequisite
@@ -199,7 +207,10 @@ them with measured values.
    | `host-resources` | warns `host-resources-short` | the remedies of the [host resource budget](operations/kind-node-resources.md#host-resource-budget) |
    | `console-port` | warns `console-port-busy` | none: `./install.sh console` picks another port |
    | `cluster-name` | `cluster-name-other-platform` | choose another `--cluster` |
+   | `cluster`, `profile`, `repository` | `cluster-missing`, `profile-missing`, `repository-missing` | pass `--cluster`, `--profile`, `--repository` (or answer the prompt) |
+   | `model-upstream`, `project-manifest` (`delivery`) | `model-upstream-missing`, `project-manifest-missing` | pass `--model-upstream FILE` or `--model-preset NAME`; `--project-manifest FILE` or `--generate-manifest` |
    | `image-lock`, `model-upstream`, `model-credential`, `project-manifest` | `*-missing`, `image-lock-invalid` | pass an existing, valid file |
+   | `image-lock` (the checkout's own images) | `image-checkout-revision-unknown`, `image-checkout-modified`, `image-checkout-not-on-main`, `image-checkout-no-signed-run`, `image-checkout-run-pending`, `image-checkout-github-auth-required`, `image-checkout-unresolved`, `image-lock-cached-invalid`, `image-revision-changed`, `workdir-inside-container-inputs` | run from a release checkout and pass `--release TAG`, or pass `--images`; wait for a pending run; `gh auth login`; a `--workdir` outside the container inputs; see [release images](#review-stop-and-release-images) |
 
    The `gh auth status` output is discarded, never printed.
 2. **Writes the reviewed files** into one working directory:
@@ -259,9 +270,30 @@ command; it reuses the reviewed proposal. Automation should treat status 3
 as a stop, not an error (Ansible: `failed_when: result.rc not in [0, 3]`). If the proposal exists but its notes
 were removed, quickstart refuses instead of regenerating over your edits.
 
-Without `--release`, quickstart installs the lock given with `--images`, or by
-default the lock committed in the checkout
-(`runtime/k8s/deploy/local/images.lock.json`); no revision is compared.
+Without `--images` or `--release`, a profile that installs the flow console
+(`delivery`, or `--flow-console`) installs **the images of the installer
+checkout's own commit**: the same resolution as `--release <checkout HEAD>`.
+The check (`image-lock-checkout`) finds the signed `containers` publication of
+that commit (its own run, or the nearest earlier `main` run built from the
+same container inputs, read from the local checkout); before the plan the
+lock is resolved into `images-<12-character commit>/` in the working directory
+with the same strict keyless signature verification, and the commit is
+recorded in `quickstart.json` as `resolvedRevision`. A rerun reuses the
+verified set without network access. The check fails, with the remedy, when
+there is nothing signed to install: the checkout has uncommitted changes to
+the container inputs (`runtime/k8s`, `tools`, `install.sh`,
+`.github/workflows/containers.yml`; `image-checkout-modified`), its commit is
+not on `main` (`image-checkout-not-on-main`), its run is still running
+(`image-checkout-run-pending`) or no signed run published it
+(`image-checkout-no-signed-run`). Then run from a checkout of a release and
+pass `--release TAG`, or pass a reviewed `--images` lock. If the checkout moves
+to another commit after `resolvedRevision` was recorded, the rerun fails with
+`image-revision-changed`: check out the recorded commit, or remove
+`resolvedRevision` from `quickstart.json` to install the new commit's images.
+The `shadow` and `maintenance` profiles without the console keep installing
+the lock committed in the checkout (`runtime/k8s/deploy/local/images.lock.json`).
+
+`--images` installs the lock given; no revision is compared.
 `--release TAG` (or `latest`) resolves the images of
 that release, while the installer, chart and migrations still come from the
 checkout. When the release commit is not the checkout's `HEAD` (or the
@@ -392,9 +424,9 @@ Every option of the installer remains available through `./install.sh local`
 and more): the [installation guide](installation.md), the
 [detailed try-it guide](try-it-detailed.md) (the former multi-step path) and
 the [adoption guide](adoption.md). You can start from the `install.json`
-quickstart wrote and add flags to the command it printed. Without
-`--release`, resolve the image lock by hand from a signed `containers` run on
-`main` ([enable the console](operations/flow-console.md#with-the-installer)):
+quickstart wrote and add flags to the command it printed. To resolve the
+image lock by hand from a signed `containers` run on `main`
+([enable the console](operations/flow-console.md#with-the-installer)):
 
 ```bash
 python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA \

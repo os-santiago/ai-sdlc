@@ -89,9 +89,10 @@ git clone https://github.com/os-santiago/ai-sdlc.git && cd ai-sdlc && ./install.
 Once a release attaches a stamped `get.sh` (none does yet), its asset needs
 no options: `curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart`.
 
-It prompts for the cluster, profile, repository, model preset, project
-manifest and release (or reads them from a reviewed `quickstart.json` with
-`--yes` for CI), resolves the signed image lock, handles the merge rule ID,
+It prompts for the cluster, profile, repository, model preset and project
+manifest (or reads them from a reviewed `quickstart.json` with `--yes` for
+CI), resolves and verifies the signed images of the checked-out commit,
+handles the merge rule ID,
 waits until the doctor reports the runtime ready and prints how to open the
 console (`./install.sh console`) and file the first issue. No repository at
 hand? `./install.sh sample-target --owner YOU` copies a small sample with its
