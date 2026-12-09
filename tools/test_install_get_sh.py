@@ -332,7 +332,7 @@ class ReleaseSigningTests(unittest.TestCase):
         self.assertEqual(install_bootstrap_release.certificate_identity('v1.2.3'), identity)
         for name in ('get.sh', 'SHA256SUMS'):
             command = install_bootstrap_release.verify_command('v1.2.3', sha, name)
-            self.assertIn(command, notes)
+            self.assertIn('  ' + command.replace('\n', '\n  '), notes)
             self.assertIn('--bundle %s.sigstore.json' % name, command)
             self.assertIn('--certificate-identity ' + identity, command)
             self.assertIn('--certificate-oidc-issuer https://token.actions.githubusercontent.com', command)
@@ -384,12 +384,33 @@ class ReleaseSigningTests(unittest.TestCase):
         for _, ref in uses:
             self.assertRegex(ref, r'^[0-9a-f]{40}$')
         self.assertIn('persist-credentials: false', sign)
-        # The workflow's cosign pin is the installer's pin, in both jobs.
-        entry = json.loads((ROOT / 'tools/install-tools.lock.json').read_text())['cosign']
+        # Both jobs use the tool's cosign pin, at least v3.1.6 (GHSA-fx35-mq7g-6g98
+        # and the 2026-12 verification advisories), deliberately newer than the
+        # installer's lock.
         for job in (sign, publish):
-            self.assertIn('COSIGN_URL: ' + entry['url'] + '\n', job)
-            self.assertIn('COSIGN_SHA256: ' + entry['sha256'] + '\n', job)
+            self.assertIn('COSIGN_URL: ' + install_bootstrap_release.COSIGN_URL + '\n', job)
+            self.assertIn('COSIGN_SHA256: ' + install_bootstrap_release.COSIGN_SHA256 + '\n', job)
             self.assertIn('sha256sum -c -', job)
+        version = re.search(r'/download/v(\d+)\.(\d+)\.(\d+)/', install_bootstrap_release.COSIGN_URL).groups()
+        self.assertGreaterEqual(tuple(map(int, version)), (3, 1, 6))
+        self.assertRegex(install_bootstrap_release.COSIGN_SHA256, r'^[0-9a-f]{64}$')
+        self.assertTrue(json.loads((ROOT / 'tools/install-tools.lock.json').read_text())['cosign']['url'])
+
+    def test_verification_blocks_stop_before_running_an_unverified_script(self):
+        notes = install_bootstrap_release.release_notes('v1.2.3', 'a' * 40, 'd' * 64)
+        docs = (ROOT / 'docs/quickstart.md').read_text()
+        section = docs[docs.index('### Verifying the signatures'):docs.index('## Run it')]
+        blocks = [notes.split('```bash\n')[-1].split('```')[0], section.split('```bash\n')[1].split('```')[0]]
+        for block in blocks:
+            with self.subTest(block=block[:40]):
+                self.assertTrue(block.startswith('(\n  set -euo pipefail\n'))
+                self.assertTrue(block.endswith('  bash get.sh quickstart\n)\n'))
+                self.assertLess(block.index('cosign verify-blob'), block.index('bash get.sh'))
+                self.assertLess(block.index('sha256sum -c SHA256SUMS'), block.index('bash get.sh'))
+                result = subprocess.run(['bash', '-n'], input=block, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('v3.1.6 or v2.6.6', notes)
+        self.assertIn('v3.1.6 or later (or v2.6.6 or later', section)
 
     def test_sign_checks_the_tag_stamps_and_signs_both_files(self):
         _, sign, _ = self.jobs()

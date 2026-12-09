@@ -149,27 +149,35 @@ for those, use the by-commit form above.
 A piped `curl ... | bash` cannot verify anything: a script cannot check its
 own signature, and `get.sh` does not try. To verify, download first, check
 with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
-(v3; v2.4 and later v2 releases also need `--new-bundle-format`), then run the file you checked. Use the
-tag and commit from the release notes; the release-notes lines that
-`tools/install_bootstrap_release.py` prints contain these commands already
-filled in:
+v3.1.6 or later (or v2.6.6 or later with `--new-bundle-format`), then run
+the file you checked. Older releases are
+affected by verification advisories, including one where a crafted legacy
+bundle passes `verify-blob` without the identity check
+([GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98),
+fixed in 3.1.3 and 2.6.5). Use the tag and commit from the release notes;
+the release-notes lines that `tools/install_bootstrap_release.py` prints
+contain these commands already filled in. The subshell stops at the first
+failed step, so `get.sh` runs only when every check passed:
 
 ```bash
-TAG=v0.1.0-alpha.4            # the release you install
-COMMIT=FULL_COMMIT_SHA        # the commit the release notes give for it
-for f in get.sh get.sh.sigstore.json SHA256SUMS SHA256SUMS.sigstore.json; do
-  curl -fsSLO "https://github.com/os-santiago/ai-sdlc/releases/download/$TAG/$f"
-done
-for f in get.sh SHA256SUMS; do
-  cosign verify-blob --bundle "$f.sigstore.json" \
-    --certificate-identity "https://github.com/os-santiago/ai-sdlc/.github/workflows/release-bootstrap.yml@refs/tags/$TAG" \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-github-workflow-sha "$COMMIT" \
-    "$f"
-done
-sha256sum -c SHA256SUMS
-grep -x "PINNED_COMMIT='$COMMIT'" get.sh
-bash get.sh quickstart
+(
+  set -euo pipefail
+  TAG=v0.1.0-alpha.4            # the release you install
+  COMMIT=FULL_COMMIT_SHA        # the commit the release notes give for it
+  for f in get.sh get.sh.sigstore.json SHA256SUMS SHA256SUMS.sigstore.json; do
+    curl -fsSLO "https://github.com/os-santiago/ai-sdlc/releases/download/$TAG/$f"
+  done
+  for f in get.sh SHA256SUMS; do
+    cosign verify-blob --bundle "$f.sigstore.json" \
+      --certificate-identity "https://github.com/os-santiago/ai-sdlc/.github/workflows/release-bootstrap.yml@refs/tags/$TAG" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-github-workflow-sha "$COMMIT" \
+      "$f"
+  done
+  sha256sum -c SHA256SUMS
+  grep -qx "PINNED_COMMIT='$COMMIT'" get.sh
+  bash get.sh quickstart
+)
 ```
 
 `--certificate-identity` accepts only the `release-bootstrap` workflow of
@@ -535,7 +543,8 @@ never edits the notes itself.
   idempotent; the earlier bundles are replaced by new, equally valid ones.
 - **Permissions.** The signing job has `id-token: write` and only read access
   to contents, and runs only first-party actions plus a checksum-pinned
-  cosign (the installer's pin). The upload job has `contents: write`, no OIDC
+  cosign v3.1.6 (newer than the installer's 3.0.6 pin, for the verification
+  advisories above). The upload job has `contents: write`, no OIDC
   token, and checks both bundles against the documented identity before it
   uploads anything.
 - **Immutable releases.** They are off for this repository today. With them

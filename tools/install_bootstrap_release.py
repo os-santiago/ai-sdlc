@@ -40,6 +40,12 @@ SIGNER_WORKFLOW = '.github/workflows/release-bootstrap.yml'
 OIDC_ISSUER = 'https://token.actions.githubusercontent.com'
 SIGNED = ('get.sh', 'SHA256SUMS')
 BUNDLE_SUFFIX = '.sigstore.json'
+# The cosign the workflow signs and verifies with, and the oldest a verifier
+# should use: 3.1.3 fixed a verify-blob identity bypass through a legacy bundle
+# (GHSA-fx35-mq7g-6g98); 3.1.6 / 2.6.6 fixed the 2026-12 verification advisories.
+COSIGN_URL = 'https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64'
+COSIGN_SHA256 = '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6'
+COSIGN_MINIMUM = 'v3.1.6 or v2.6.6'
 PLACEHOLDERS = {'ref': "PINNED_REF=''", 'commit': "PINNED_COMMIT=''"}
 
 
@@ -104,16 +110,20 @@ def release_notes(tag, commit, digest, signed=True):
     return '\n'.join(lines + [
         '`get.sh` and `SHA256SUMS` are signed keyless by the `release-bootstrap` workflow at this tag',
         '(bundles `get.sh%s` and `SHA256SUMS%s`). To verify before running, download the files' % (BUNDLE_SUFFIX, BUNDLE_SUFFIX),
-        'and check them with cosign (a piped `curl | bash` cannot verify itself):',
+        'and check them with cosign %s or later (a piped `curl | bash` cannot verify itself).' % COSIGN_MINIMUM,
+        'The subshell stops at the first failed step, so `get.sh` runs only after every check passed:',
         '',
         '```bash',
-        'for f in get.sh get.sh%s SHA256SUMS SHA256SUMS%s; do' % (BUNDLE_SUFFIX, BUNDLE_SUFFIX),
-        '  curl -fsSLO %s/releases/download/%s/"$f"' % (base, tag),
-        'done',
-        verify_command(tag, commit, 'get.sh'),
-        verify_command(tag, commit, 'SHA256SUMS'),
-        'sha256sum -c SHA256SUMS',
-        'bash get.sh quickstart',
+        '(',
+        '  set -euo pipefail',
+        '  for f in get.sh get.sh%s SHA256SUMS SHA256SUMS%s; do' % (BUNDLE_SUFFIX, BUNDLE_SUFFIX),
+        '    curl -fsSLO %s/releases/download/%s/"$f"' % (base, tag),
+        '  done',
+        '  ' + verify_command(tag, commit, 'get.sh').replace('\n', '\n  '),
+        '  ' + verify_command(tag, commit, 'SHA256SUMS').replace('\n', '\n  '),
+        '  sha256sum -c SHA256SUMS',
+        '  bash get.sh quickstart',
+        ')',
         '```',
         ''])
 
