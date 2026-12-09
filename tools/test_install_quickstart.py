@@ -140,25 +140,74 @@ class AnswerTests(Fixture):
     def test_non_interactive_runs_name_the_missing_flag(self):
         args = quickstart.parser().parse_args(['--yes', '--cluster', 'qs-eval', '--repository', 'example/service',
                                                '--profile', 'delivery'])
-        with patch.object(quickstart, 'seam', return_value=None), self.assertRaisesRegex(ValueError, '--model-upstream'):
-            quickstart.collect(args, False)
+        with patch.object(quickstart, 'seam', return_value=None):
+            answers = quickstart.collect(args, False)
+            missing = {c['id']: c for c in quickstart.missing_inputs(answers)}
+            with self.assertRaisesRegex(ValueError, '--model-upstream'):
+                quickstart.validate(answers)
+        self.assertEqual(missing['model-upstream']['reason'], 'model-upstream-missing')
+        self.assertIn('--model-upstream FILE', missing['model-upstream']['remedy'])
+        self.assertEqual(missing['project-manifest']['reason'], 'project-manifest-missing')
+        self.assertIn('--project-manifest FILE', missing['project-manifest']['remedy'])
+
+    def test_check_reports_missing_inputs_as_failed_checks_not_an_installation_failure(self):
+        # #1123 item 2.
+        output = io.StringIO()
+        observed = []
+
+        def prerequisites(answers, manifest=None, workdir=None):
+            observed.append(workdir)
+            return quickstart.input_checks(answers, workdir)
+        with patch.object(quickstart, 'prerequisites', side_effect=prerequisites), \
+                patch.object(quickstart, 'checkout_image_check',
+                             return_value=quickstart.check('image-lock', 'ok', 'image-lock-checkout', {})), \
+                patch.object(install, 'main', side_effect=AssertionError('installer ran')), \
+                contextlib.redirect_stderr(output):
+            status = quickstart.main(['--check', '--yes', '--profile', 'delivery'], interactive=False)
+        text = output.getvalue()
+        self.assertEqual(status, 1)
+        self.assertEqual(observed, [None])   # no cluster: no working directory either
+        for reason in ('cluster-missing', 'repository-missing', 'model-upstream-missing', 'project-manifest-missing'):
+            self.assertIn('(' + reason + ')', text)
+        self.assertIn('[fail] model-upstream: the delivery profile needs a model upstream', text)
+        self.assertIn('remedy: pass --repository OWNER/REPO that you administer', text)
+        self.assertIn('Prerequisites failed', text)
+        self.assertNotIn('Installation failed', text)
+        self.assertFalse(quickstart.default_workdir(quickstart.DEFAULT_CLUSTER).exists())
 
 
-class PrerequisiteTests(Fixture):
-    answers = {'cluster': 'qs-eval', 'repository': 'example/service', 'profile': 'delivery', 'githubAuth': 'gh-cli',
-               'flowConsole': True, 'provider': 'auto'}
+HEAD = 'a' * 40
 
-    def run_checks(self, which=None, run=None, version=(3, 12, 1), inotify=None, free=True, answers=None):
+
+def published(revision, directory, include_console):
+    return {'revision': revision, 'imageRevision': revision, 'run': 42, 'match': 'exact'}
+
+
+class PrerequisiteFixture(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.answers = {'cluster': 'qs-eval', 'repository': 'example/service', 'profile': 'delivery',
+                        'githubAuth': 'gh-cli', 'flowConsole': True, 'provider': 'auto',
+                        'modelUpstream': str(self.upstream), 'projectManifest': str(self.manifest)}
+
+    def run_checks(self, which=None, run=None, version=(3, 12, 1), inotify=None, free=True, answers=None,
+                   revision=HEAD, modified=(), probe=published, workdir=None):
         tools = {'git': '/usr/bin/git', 'podman': '/usr/bin/podman', 'gh': '/usr/bin/gh'}
         which = which or tools.get
         run = run or (lambda args, **kwargs: completed())
         observe = lambda paths: {'cpus': 16, 'disk': {}, 'memTotalMiB': 65536, 'memAvailableMiB': 60000}
-        checks = quickstart.prerequisites(answers or self.answers, run=run, which=which, version=version,
-                                          system='Linux', machine='x86_64',
-                                          inotify=inotify or (lambda: {'max_user_watches': 524288}),
-                                          observe=observe, free=lambda port: free)
+        # The checkout's own images: stubbed revision, Git status and publication lookup (no network).
+        with patch.object(quickstart, 'installer_revision', return_value=revision), \
+                patch.object(quickstart, 'checkout_modified', return_value=None if modified is None else list(modified)), \
+                patch.object(quickstart, 'probe_publication', side_effect=probe):
+            checks = quickstart.prerequisites(answers or self.answers, run=run, which=which, version=version,
+                                              system='Linux', machine='x86_64',
+                                              inotify=inotify or (lambda: {'max_user_watches': 524288}),
+                                              observe=observe, free=lambda port: free, workdir=workdir)
         return {c['id']: c for c in checks}
 
+
+class PrerequisiteTests(PrerequisiteFixture):
     def test_a_ready_host_passes_every_check(self):
         checks = self.run_checks(answers=dict(self.answers, images=str(self.images)))
         self.assertTrue(all(c['status'] == 'ok' for c in checks.values()), checks)
@@ -210,6 +259,165 @@ class PrerequisiteTests(Fixture):
         answers = dict(self.answers, release='v0.1.0')
         with patch.object(quickstart, 'seam', return_value=None):
             self.assertEqual(self.run_checks(answers=answers)['image-lock']['reason'], 'image-resolver-unavailable')
+
+
+class CheckoutImageTests(PrerequisiteFixture):
+    """#1123 item 1: without --images or --release, the installer checkout's own commit."""
+
+    def stub_resolver(self, requested=HEAD, calls=None):
+        def resolver(revision, include_console, output_dir, include_delivery=False):
+            if calls is not None:
+                calls.append((revision, include_console, include_delivery, output_dir))
+            output_dir.mkdir(parents=True)
+            for name in ('images.lock.json', 'console-images.json'):
+                (output_dir / name).write_text((self.inputs / name).read_text())
+            (output_dir / 'resolution.json').write_text(json.dumps({'requestedRevision': requested,
+                                                                    'imageRevision': requested}))
+            return output_dir / 'images.lock.json'
+        return resolver
+
+    def test_the_default_checks_the_checkouts_signed_publication(self):
+        probes = []
+
+        def probe(revision, directory, include_console):
+            probes.append((revision, directory, include_console))
+            return published(revision, directory, include_console)
+        workdir = self.root / 'work'
+        result = self.run_checks(probe=probe, workdir=workdir)['image-lock']
+        self.assertEqual((result['status'], result['reason']), ('ok', 'image-lock-checkout'))
+        self.assertEqual(result['detail']['revision'], HEAD)
+        self.assertEqual(probes, [(HEAD, workdir / ('images-' + HEAD[:12]), True)])
+        self.assertTrue(quickstart.checkout_images(self.answers))
+        # The committed lock still serves a profile without the console.
+        shadow = dict(self.answers, profile='shadow', flowConsole=False)
+        for key in ('modelUpstream', 'projectManifest'):
+            del shadow[key]
+        self.assertFalse(quickstart.checkout_images(shadow))
+        self.assertNotIn('image-lock', self.run_checks(answers=shadow, probe=AssertionError))
+        self.assertTrue(quickstart.checkout_images(dict(shadow, flowConsole=True)))
+        self.assertFalse(quickstart.checkout_images(dict(self.answers, release='v0.1.0')))
+
+    def test_a_checkout_without_a_signed_run_fails_with_a_reason_and_remedy(self):
+        import install_images_auto as auto
+
+        def refuse(error):
+            def probe(*args):
+                raise error
+            return probe
+        cases = [
+            ('image-checkout-revision-unknown', dict(revision=None)),
+            ('image-checkout-modified', dict(modified=['tools/install.py'])),
+            ('image-checkout-modified', dict(modified=None)),
+            ('image-checkout-not-on-main', dict(probe=refuse(auto.RevisionNotOnMain(HEAD + ' could not be confirmed on main')))),
+            ('image-checkout-no-signed-run', dict(probe=refuse(auto.NoSignedRun('no successful containers run')))),
+            ('image-checkout-run-pending', dict(probe=refuse(auto.RunPending('containers run 7 is in_progress')))),
+            ('image-checkout-github-auth-required', dict(probe=refuse(auto.GitHubAuthenticationRequired('rate limit')))),
+            ('image-lock-cached-invalid', dict(probe=refuse(auto.CachedLockInvalid('not a verified image set')))),
+            ('image-checkout-unresolved', dict(probe=refuse(ValueError('GitHub publication read failed')))),
+            ('image-revision-changed', dict(answers=dict(self.answers, resolvedRevision='b' * 40))),
+        ]
+        for reason, options in cases:
+            with self.subTest(reason=reason):
+                result = self.run_checks(**options)['image-lock']
+                self.assertEqual((result['status'], result['reason']), ('fail', reason))
+                self.assertTrue(result['remedy'])
+                if reason not in ('image-lock-cached-invalid', 'image-revision-changed'):
+                    self.assertIn('--release TAG', result['remedy'])
+                    self.assertIn('--images', result['remedy'])
+        self.assertIn('tools/install.py', self.run_checks(modified=['tools/install.py'])['image-lock']['detail'])
+        with patch.object(quickstart, 'seam', return_value=None):
+            self.assertEqual(self.run_checks()['image-lock']['reason'], 'image-resolver-unavailable')
+
+    def test_uncommitted_container_inputs_are_found_with_git_status(self):
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            return completed(0, ' M tools/install.py\0?? runtime/k8s/new.yaml\0')
+        self.assertEqual(quickstart.checkout_modified(Path('/checkout'), runner),
+                         ['tools/install.py', 'runtime/k8s/new.yaml'])
+        self.assertEqual(calls[0][:6], ['git', '-C', '/checkout', 'status', '--porcelain', '-z'])
+        self.assertEqual(calls[0][7:], ['runtime/k8s', 'tools', 'install.sh', '.github/workflows/containers.yml'])
+        self.assertEqual(quickstart.checkout_modified(Path('/checkout'), lambda *a, **k: completed(0, '')), [])
+        self.assertIsNone(quickstart.checkout_modified(Path('/checkout'), lambda *a, **k: completed(128, '')))
+
+    def test_the_probe_reads_a_verified_set_offline_or_finds_the_publication(self):
+        import install_images_auto as auto
+        directory = self.root / 'images'
+        with patch.object(auto, 'github_client', return_value='api'), \
+                patch.object(auto, 'find_publication', return_value=(42, 'c' * 40, 'same-container-inputs')) as find:
+            detail = quickstart.probe_publication(HEAD, directory, True)
+        self.assertEqual(detail, {'revision': HEAD, 'imageRevision': 'c' * 40, 'run': 42, 'match': 'same-container-inputs'})
+        self.assertEqual(find.call_args.args[:2], ('api', HEAD))
+        self.assertTrue(callable(find.call_args.args[2]))   # the checkout's own container inputs, read locally
+        directory.mkdir()
+        (directory / 'resolution.json').write_text(json.dumps({'imageRevision': HEAD, 'run': 7, 'match': 'exact'}))
+        with patch.object(auto, 'validate_set') as validate_set, \
+                patch.object(auto, 'find_publication', side_effect=AssertionError('network')):
+            detail = quickstart.probe_publication(HEAD, directory, True)
+        validate_set.assert_called_once_with(directory, HEAD, True, False)
+        self.assertEqual((detail['run'], detail['verified']), (7, str(directory)))
+
+    def test_materialize_resolves_the_checkout_commit_once_and_records_it(self):
+        calls = []
+        workdir = self.root / 'work'
+        answers = dict(self.answers)
+        with patch.object(quickstart, 'seam', return_value=self.stub_resolver(calls=calls)), \
+                patch.object(quickstart, 'installer_revision', return_value=HEAD):
+            files = quickstart.materialize(answers, workdir)
+        output = workdir / ('images-' + HEAD[:12])
+        self.assertEqual(calls, [(None, True, False, output)])
+        self.assertEqual(files['images'], output / 'images.lock.json')
+        self.assertEqual(answers['resolvedRevision'], HEAD)
+        quickstart.validate(dict(answers, apiVersion=quickstart.API_VERSION, kind=quickstart.KIND))
+        # The #1120 guard still applies: a set for another commit is refused.
+        with patch.object(quickstart, 'seam', return_value=self.stub_resolver(requested='b' * 40)), \
+                patch.object(quickstart, 'installer_revision', return_value=HEAD), \
+                self.assertRaisesRegex(ValueError, 'differ from the installer'):
+            quickstart.materialize(dict(self.answers), self.root / 'other')
+
+    def test_resolved_revision_is_a_full_sha_and_only_for_the_checkout_images(self):
+        base = {'apiVersion': quickstart.API_VERSION, 'kind': quickstart.KIND, 'cluster': 'qs-eval',
+                'repository': 'example/service', 'profile': 'maintenance', 'flowConsole': True}
+        quickstart.validate(dict(base, resolvedRevision=HEAD))
+        for answers in (dict(base, resolvedRevision='abc'), dict(base, resolvedRevision=HEAD, release='v0.1.0'),
+                        dict(base, resolvedRevision=HEAD, images='i.json')):
+            with self.subTest(answers=answers), self.assertRaises(ValueError):
+                quickstart.validate(answers)
+
+    def test_plan_only_without_an_image_flag_installs_the_checkout_images(self):
+        def installer(argv):
+            config, _ = install_config.load(argv[argv.index('--config') + 1])
+            print(json.dumps({'cluster': config['cluster'], 'images': {'image': {'tag': HEAD}},
+                              'configurationDigest': 'sha256:' + '0' * 64}))
+            return 0
+        argv = ['--yes', '--plan-only', '--cluster', 'qs-eval', '--repository', 'example/service', '--profile',
+                'delivery', '--model-upstream', str(self.upstream), '--project-manifest', str(self.manifest)]
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=installer), \
+                patch.object(quickstart, 'seam', return_value=self.stub_resolver()), \
+                patch.object(quickstart, 'installer_revision', return_value=HEAD), contextlib.redirect_stderr(output):
+            status = quickstart.main(argv, interactive=False)
+        self.assertEqual(status, 0, output.getvalue())
+        workdir = quickstart.default_workdir('qs-eval')
+        self.assertEqual(json.loads((workdir / 'quickstart.json').read_text())['resolvedRevision'], HEAD)
+        self.assertEqual(json.loads((workdir / 'install.json').read_text())['images'],
+                         str(workdir / ('images-' + HEAD[:12]) / 'images.lock.json'))
+        # A resolver refusal at install time is a failed check, not a traceback.
+        import install_images_auto as auto
+
+        def refuse(*args, **kwargs):
+            raise auto.NoSignedRun('no successful containers run on main published ' + HEAD)
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=AssertionError('planned')), \
+                patch.object(quickstart, 'seam', return_value=refuse), \
+                patch.object(quickstart, 'installer_revision', return_value=HEAD), contextlib.redirect_stderr(output):
+            status = quickstart.main(argv + ['--workdir', str(self.root / 'refused')], interactive=False)
+        self.assertEqual(status, 1)
+        self.assertIn('[fail] image-lock:', output.getvalue())
+        self.assertIn('(image-checkout-no-signed-run)', output.getvalue())
 
 
 class QuickstartFlowTests(Fixture):

@@ -73,13 +73,14 @@ REQUIRED = ('apiVersion', 'kind', 'cluster', 'repository', 'profile')
 OPTIONAL = {'provider': str, 'githubAuth': str, 'images': str, 'release': str, 'modelUpstream': str,
             'modelCredentialFile': str, 'modelPreset': str, 'projectManifest': str, 'generateManifest': bool,
             'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict,
-            'allowReleaseMismatch': bool}
+            'allowReleaseMismatch': bool, 'resolvedRevision': str}
 PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
 
 # Seams to the generators of the other epic items (#1113). Each is optional:
 # while its module or function is absent, quickstart asks for the explicit
 # file instead (--images, --model-upstream, --project-manifest).
-#   Q2: resolve_image_lock(revision_or_tag, include_console, output_dir) -> Path of images.lock.json
+#   Q2: resolve_image_lock(revision_or_tag_or_None, include_console, output_dir[, include_delivery]) -> Path of images.lock.json
+#       (None: the installer checkout's own commit, the default without --images or --release)
 #   Q4: install_model_presets.write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None, ...}
 #   Q5: install_init_manifest.write_proposal(repository, output) -> Path of the proposed manifest
 SEAMS = {'images': ('install_images*', 'resolve_image_lock'),
@@ -140,23 +141,51 @@ def load(path):
     return answers
 
 
-def validate(answers):
-    """The answers' shape and scope, before any check or effect."""
+def missing_inputs(answers):
+    """The required values not given, as failed checks with a reason and a
+    remedy (a run without prompts reports them like any other prerequisite)."""
+    checks = []
+    for key, flag, remedy in (
+            ('cluster', '--cluster', 'pass --cluster NAME (for example --cluster ' + DEFAULT_CLUSTER + ')'),
+            ('profile', '--profile', 'pass --profile delivery, shadow or maintenance'),
+            ('repository', '--repository', 'pass --repository OWNER/REPO'
+             + (' that you administer' if answers.get('profile') == 'delivery' else ''))):
+        if not answers.get(key):
+            checks.append(check(key, 'fail', key + '-missing', 'no ' + key + ' was given (' + flag + ')', remedy))
+    if answers.get('profile') == 'delivery':
+        if not (answers.get('modelUpstream') or answers.get('modelPreset')):
+            checks.append(check('model-upstream', 'fail', 'model-upstream-missing',
+                                'the delivery profile needs a model upstream',
+                                'pass --model-upstream FILE' + (' or --model-preset NAME' if seam('model') else '')
+                                + ' (docs/operations/model-gateway-adapters.md)'))
+        if not (answers.get('projectManifest') or answers.get('generateManifest')):
+            checks.append(check('project-manifest', 'fail', 'project-manifest-missing',
+                                'the delivery profile needs a project manifest',
+                                'pass --project-manifest FILE' + (' or --generate-manifest' if seam('manifest') else '')
+                                + ' (docs/operations/project-manifest-installation.md)'))
+    return checks
+
+
+def validate(answers, allow_missing=False):
+    """The answers' shape and scope, before any check or effect. With
+    allow_missing, required values that are not given are left to
+    missing_inputs (reported as failed checks) instead of refused here."""
     unknown = set(answers) - set(REQUIRED) - set(OPTIONAL)
     if unknown:
         raise ValueError('Unknown quickstart field(s): ' + ', '.join(sorted(unknown))
                          + ' (credentials are never part of the configuration)')
-    missing = [key for key in REQUIRED if not answers.get(key)]
-    if missing:
-        raise ValueError('Missing quickstart value(s): ' + ', '.join(missing))
+    missing = missing_inputs(answers)
+    if missing and not allow_missing:
+        raise ValueError('Missing quickstart value(s): '
+                         + '; '.join(item['detail'] + ': ' + item['remedy'] for item in missing))
     for key, kind in OPTIONAL.items():
         if key in answers and (type(answers[key]) is not kind or (kind is str and not answers[key])):
             raise ValueError('Quickstart field %s must be a non-empty %s' % (key, kind.__name__))
-    if answers['apiVersion'] != API_VERSION or answers['kind'] != KIND:
+    if answers.get('apiVersion') != API_VERSION or answers.get('kind') != KIND:
         raise ValueError('Unsupported quickstart configuration version or kind')
-    if not install.CLUSTER_NAME.fullmatch(answers['cluster']):
+    if answers.get('cluster') and not install.CLUSTER_NAME.fullmatch(answers['cluster']):
         raise ValueError('Invalid cluster name: use 1-36 lowercase letters, digits or hyphens, starting with a letter')
-    if answers['profile'] not in PROFILES:
+    if answers.get('profile') and answers['profile'] not in PROFILES:
         raise ValueError('Quickstart profile must be one of: ' + ', '.join(PROFILES))
     if answers.get('provider', 'auto') not in ('auto', 'docker', 'podman'):
         raise ValueError('provider must be auto, docker or podman')
@@ -170,6 +199,12 @@ def validate(answers):
         raise ValueError('allowReleaseMismatch applies only to a release (--release)')
     if 'release' in answers and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', answers['release']):
         raise ValueError('Invalid release tag or revision')
+    if 'resolvedRevision' in answers:
+        if not re.fullmatch(r'[0-9a-f]{40}', answers['resolvedRevision']):
+            raise ValueError('resolvedRevision must be a full 40-character commit SHA')
+        if 'images' in answers or 'release' in answers:
+            raise ValueError('resolvedRevision records the checkout\'s own images; remove it from quickstart.json to '
+                             'install images or a release instead')
     if 'timeout' in answers and not re.fullmatch(r'[0-9]{1,4}[smh]', answers['timeout']):
         raise ValueError('timeout must look like 10m, 900s or 1h')
     if answers.get('modelCredentialFile') and not (answers.get('modelUpstream') or answers.get('modelPreset')):
@@ -185,21 +220,13 @@ def validate(answers):
                                  or any(key in recorded and (type(recorded[key]) is not str or not recorded[key])
                                         for key in ('recordedAt', 'receipt'))):
         raise ValueError('Invalid recorded quickstart result')
-    if answers['profile'] == 'delivery':
-        if not project_install.REPOSITORY.fullmatch(answers['repository']):
+    if answers.get('profile') == 'delivery':
+        if answers.get('repository') and not project_install.REPOSITORY.fullmatch(answers['repository']):
             raise ValueError('The delivery profile needs a lowercase OWNER/REPO that you administer')
         if answers.get('githubAuth', 'gh-cli') != 'gh-cli':
             raise ValueError('The delivery profile publishes and merges with your gh session: githubAuth gh-cli')
-        if not (answers.get('modelUpstream') or answers.get('modelPreset')):
-            raise ValueError('The delivery profile needs a model upstream: --model-upstream FILE'
-                             + (' or --model-preset NAME' if seam('model') else '')
-                             + ' (docs/operations/model-gateway-adapters.md)')
-        if not (answers.get('projectManifest') or answers.get('generateManifest')):
-            raise ValueError('The delivery profile needs a project manifest: --project-manifest FILE'
-                             + (' or --generate-manifest' if seam('manifest') else '')
-                             + ' (docs/operations/project-manifest-installation.md)')
-    else:
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', answers['repository']):
+    elif answers.get('profile'):
+        if answers.get('repository') and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', answers['repository']):
             raise ValueError('repository must be OWNER/REPO')
         for key in ('modelUpstream', 'modelPreset', 'modelCredentialFile', 'projectManifest', 'generateManifest'):
             if answers.get(key):
@@ -286,17 +313,18 @@ def collect(args, interactive, prompt=input):
                 answers['projectManifest'] = str(Path(manifest).expanduser().resolve())
             elif seam('manifest'):
                 answers['generateManifest'] = True
-        if not (answers.get('images') or answers.get('release')) and delivery:
-            if seam('images'):
-                answers['release'] = ask('Release tag or full commit SHA to install', prompt=prompt)
-            else:
-                answers['images'] = str(Path(ask('Image lock (images.lock.json from tools/install_images.py --include-console)',
-                                                 prompt=prompt)).expanduser().resolve())
+        # With the resolver, the images default to this checkout's own signed
+        # publication (checked with the other prerequisites).
+        if not (answers.get('images') or answers.get('release')) and delivery and not seam('images'):
+            answers['images'] = str(Path(ask('Image lock (images.lock.json from tools/install_images.py --include-console)',
+                                             prompt=prompt)).expanduser().resolve())
     profile = answers.get('profile')
     if profile == 'delivery':
         answers.setdefault('githubAuth', 'gh-cli')
         answers.setdefault('flowConsole', True)
-    return validate(answers)
+    # Missing required values are reported with the prerequisites
+    # (missing_inputs); main validates strictly before any effect.
+    return validate(answers, allow_missing=True)
 
 
 # Prerequisites -----------------------------------------------------------
@@ -325,8 +353,10 @@ def provider_remedy(provider):
 
 def prerequisites(answers, run=install.run, which=shutil.which, version=None, system=None, machine=None,
                   inotify=install.host_prerequisites, observe=host_resources.observe, free=port_free,
-                  manifest=None):
-    """Read-only checks, each with a reason code and, when not ok, a remedy."""
+                  manifest=None, workdir=None):
+    """Read-only checks, each with a reason code and, when not ok, a remedy.
+    Required values that were not given are failed checks too; the checks
+    that need them (resources, cluster name) are then skipped."""
     checks = []
     version = version or sys.version_info[:3]
     system, machine = system or platform.system(), machine or platform.machine()
@@ -363,7 +393,8 @@ def prerequisites(answers, run=install.run, which=shutil.which, version=None, sy
             checks.append(check('github-auth', 'ok', 'gh-authenticated', 'gh is logged in to github.com')
                           if result.returncode == 0 else
                           check('github-auth', 'fail', 'gh-not-authenticated', 'gh is not logged in to github.com',
-                                'run gh auth login as the account that administers ' + answers['repository']))
+                                'run gh auth login as the account that administers '
+                                + answers.get('repository', 'the repository')))
     try:
         observed = inotify()
         checks.append(check('host-limits', 'ok', 'inotify-limits-sufficient', observed))
@@ -371,13 +402,15 @@ def prerequisites(answers, run=install.run, which=shutil.which, version=None, sy
         checks.append(check('host-limits', 'fail', 'inotify-limits-low', str(error).split('. ')[0],
                             'run sudo ./install.sh host --configure-host (this boot only), or apply '
                             'runtime/k8s/deploy/local/host-prerequisites.json with your host configuration'))
-    checks.append(resources(answers, observe, manifest))
+    if answers.get('profile') and answers.get('cluster'):
+        checks.append(resources(answers, observe, manifest))
     checks.append(check('console-port', 'ok', 'console-port-free', {'port': CONSOLE_PORT})
                   if free(CONSOLE_PORT) else
                   check('console-port', 'warn', 'console-port-busy', {'port': CONSOLE_PORT},
                         './install.sh console picks another free local port'))
-    checks.append(existing_state(answers['cluster']))
-    checks.extend(input_checks(answers))
+    if answers.get('cluster'):
+        checks.append(existing_state(answers['cluster']))
+    checks.extend(input_checks(answers, workdir))
     return checks
 
 
@@ -417,8 +450,8 @@ def existing_state(cluster):
     return check('cluster-name', 'ok', 'cluster-new', 'a new kind cluster ' + cluster + ' will be created')
 
 
-def input_checks(answers):
-    checks = []
+def input_checks(answers, workdir=None):
+    checks = missing_inputs(answers)
     for key, label in (('modelUpstream', 'model-upstream'), ('modelCredentialFile', 'model-credential'),
                        ('projectManifest', 'project-manifest'), ('images', 'image-lock')):
         if answers.get(key) and not Path(answers[key]).is_file():
@@ -439,12 +472,117 @@ def input_checks(answers):
         checks.append(check('project-manifest', 'fail', 'manifest-generator-unavailable',
                             'the manifest generator is not available in this checkout',
                             'write the manifest (docs/operations/project-manifest-installation.md) and pass --project-manifest'))
-    if answers['profile'] == 'delivery' and not (answers.get('images') or answers.get('release')):
-        checks.append(check('image-lock', 'fail', 'image-lock-missing',
-                            'the delivery profile installs the flow console, which needs a published image lock',
-                            'pass --images DIR/images.lock.json from tools/install_images.py --include-console'
-                            + (' or --release TAG' if seam('images') else '')))
+    if checkout_images(answers):
+        checks.append(checkout_image_check(answers, workdir))
     return checks
+
+
+# The installer checkout's own images ---------------------------------------
+
+# What to do when the checkout's own commit has no installable publication.
+IMAGE_REMEDY = ('run ./install.sh from a checkout of a release (git checkout TAG) and pass --release TAG, or pass '
+                '--images DIR/images.lock.json resolved with python3 tools/install_images.py --run RUN_ID '
+                '--revision SHA --include-console --output DIR')
+# Reason codes for the resolver's named refusals (install_images_auto).
+REFUSALS = {'InstallerRevisionUnknown': 'image-checkout-revision-unknown',
+            'RevisionNotOnMain': 'image-checkout-not-on-main',
+            'NoSignedRun': 'image-checkout-no-signed-run',
+            'RunPending': 'image-checkout-run-pending',
+            'GitHubAuthenticationRequired': 'image-checkout-github-auth-required',
+            'VerificationFailed': 'image-lock-verification-failed',
+            'CachedLockInvalid': 'image-lock-cached-invalid'}
+
+
+def checkout_images(answers):
+    """True when the images default to the installer checkout's own commit:
+    neither --images nor --release, and the profile installs images that the
+    committed lock does not pin (delivery, or the flow console)."""
+    return (not answers.get('images') and not answers.get('release')
+            and (answers.get('profile') == 'delivery' or bool(answers.get('flowConsole'))))
+
+
+def checkout_image_dir(workdir, revision):
+    return workdir / ('images-' + revision[:12])
+
+
+def checkout_modified(root=None, runner=subprocess.run):
+    """The checkout's uncommitted changes to the container inputs (paths), or
+    None when Git cannot tell. Images are published for commits only, so a
+    modified input means the installed code would differ from the images."""
+    import install_images_auto
+    root = root or install.ROOT
+    paths = ['/'.join(parts) for parts in install_images_auto.CONTAINER_INPUTS]
+    try:
+        result = runner(['git', '-C', str(root), 'status', '--porcelain', '-z', '--', *paths],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return [record[3:] for record in result.stdout.split('\0') if len(record) > 3]
+
+
+def refusal_check(error, revision):
+    """A failed image-lock check for a resolver refusal (or another error)."""
+    name = getattr(error, 'reason', None)
+    reason = REFUSALS.get(name, 'image-checkout-unresolved')
+    detail = ('the images of this checkout\'s commit %s could not be resolved: %s'
+              % (revision[:12], getattr(error, 'message', None) or str(error) or type(error).__name__))
+    if reason == 'image-checkout-run-pending':
+        remedy = 'wait until the containers run completes and rerun, or ' + IMAGE_REMEDY
+    elif reason == 'image-checkout-github-auth-required':
+        remedy = 'run gh auth login (read-only access is enough) and rerun, or ' + IMAGE_REMEDY
+    elif reason == 'image-lock-cached-invalid':
+        remedy = 'remove the image directory named above and rerun (it is resolved and verified again)'
+    else:
+        remedy = IMAGE_REMEDY
+    return check('image-lock', 'fail', reason, detail, remedy)
+
+
+def probe_publication(revision, directory, include_console):
+    """Read-only: the signed publication of the checkout's commit, from an
+    earlier verified set in the working directory (no network) or from the
+    GitHub API. Signatures are verified when the lock is resolved."""
+    import install_images_auto as auto
+    if directory is not None and (directory.exists() or directory.is_symlink()):
+        auto.validate_set(directory, revision, include_console, False)
+        resolution = auto.decode((directory / auto.RESOLUTION).read_bytes())
+        return {'revision': revision, 'imageRevision': resolution['imageRevision'], 'run': resolution['run'],
+                'match': resolution['match'], 'verified': str(directory)}
+    run_id, image_revision, match = auto.find_publication(auto.github_client(), revision,
+                                                          lambda: auto.checkout_fingerprint(revision))
+    return {'revision': revision, 'imageRevision': image_revision, 'run': run_id, 'match': match}
+
+
+def checkout_image_check(answers, workdir=None):
+    """Whether the installer checkout's own commit has signed images to install."""
+    if seam('images') is None:
+        return check('image-lock', 'fail', 'image-resolver-unavailable',
+                     'automatic image lock resolution is not available in this checkout', IMAGE_REMEDY)
+    revision = installer_revision()
+    if revision is None:
+        return check('image-lock', 'fail', 'image-checkout-revision-unknown',
+                     str(install.ROOT) + ' is not a Git checkout with a readable HEAD commit', IMAGE_REMEDY)
+    recorded = answers.get('resolvedRevision')
+    if recorded and recorded != revision:
+        return check('image-lock', 'fail', 'image-revision-changed',
+                     'quickstart.json recorded the images of %s, but this checkout is now at %s'
+                     % (recorded[:12], revision[:12]),
+                     'git checkout %s to reconcile the same installation, or remove resolvedRevision from '
+                     'quickstart.json to install the images of %s' % (recorded, revision[:12]))
+    modified = checkout_modified()
+    if modified is None or modified:
+        return check('image-lock', 'fail', 'image-checkout-modified',
+                     'this checkout has uncommitted changes to the container inputs (%s); signed images exist only '
+                     'for published commits' % (', '.join(modified[:5]) + (', ...' if len(modified) > 5 else '')
+                                                if modified else 'git status failed'),
+                     'commit and publish them, run from a clean checkout, or ' + IMAGE_REMEDY)
+    directory = checkout_image_dir(workdir, revision) if workdir is not None else None
+    try:
+        detail = probe_publication(revision, directory, bool(answers.get('flowConsole')))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        return refusal_check(error, revision)
+    return check('image-lock', 'ok', 'image-lock-checkout', detail)
 
 
 def image_check(path, console):
@@ -482,7 +620,19 @@ def write_json(path, document):
 def materialize(answers, workdir):
     """Run the optional generators and return the concrete input files."""
     files = {key: Path(answers[key]) for key in PATHS if answers.get(key)}
-    if answers.get('release'):
+    if checkout_images(answers):
+        # The installer checkout's own commit (#1123): the resolver verifies it
+        # exactly as a release (strict signatures), and the release/installer
+        # revision guard holds because both are the same commit.
+        revision = installer_revision()
+        if revision is None:
+            raise ValueError('The installer checkout revision is unknown; ' + IMAGE_REMEDY)
+        lock = Path(seam('images')(None, include_console=bool(answers.get('flowConsole')), include_delivery=False,
+                                   output_dir=checkout_image_dir(workdir, revision)))
+        release_revision_check(lock, dict(answers, release=revision))
+        answers['resolvedRevision'] = revision
+        files['images'] = lock
+    elif answers.get('release'):
         safe = re.sub(r'[^A-Za-z0-9._-]', '-', answers['release'])
         output = workdir / ('images-' + safe)
         lock = output / 'images.lock.json'
@@ -788,8 +938,8 @@ def parser():
     result.add_argument('--profile', choices=list(PROFILES), help='delivery (issue to merged pull request), shadow or maintenance')
     result.add_argument('--provider', choices=['auto', 'docker', 'podman'])
     result.add_argument('--github-auth', choices=['none', 'gh-cli'])
-    result.add_argument('--images', type=Path, help='Reviewed images.lock.json (with console-images.json beside it for the console)')
-    result.add_argument('--release', help='Release tag or full commit SHA whose signed image lock is resolved automatically (when available)')
+    result.add_argument('--images', type=Path, help='Reviewed images.lock.json (with console-images.json beside it for the console); default for delivery or the console: the verified images of this checkout\'s own commit')
+    result.add_argument('--release', help='Release tag or full commit SHA whose signed image lock is resolved automatically (default: this checkout\'s own commit)')
     result.add_argument('--allow-release-mismatch', action='store_true', default=None, help='Install --release images even when the release is not the commit this installer checkout is at (warns instead of refusing)')
     result.add_argument('--model-upstream', type=Path, help='Reviewed model upstream JSON (docs/operations/model-gateway-adapters.md)')
     result.add_argument('--model-credential-file', type=Path, help='File with the model bearer token; only its path is recorded')
@@ -813,24 +963,28 @@ def main(argv, prompt=input, interactive=None):
         workdir = args.workdir.expanduser().resolve()
     elif args.config:
         workdir = Path(args.config).resolve().parent
-    else:
+    elif answers.get('cluster'):
         workdir = default_workdir(answers['cluster']).expanduser().resolve()
-    paths = {'config': workdir / 'quickstart.json', 'installation': workdir / 'install.json',
-             'manifest': workdir / 'project-manifest.json'}
-    sources = [answers[key] for key in PATHS if answers.get(key)]
-    guard_workdir(workdir, args.config, sources)
+    else:
+        workdir = None   # reported as cluster-missing below
+    if workdir is not None:
+        paths = {'config': workdir / 'quickstart.json', 'installation': workdir / 'install.json',
+                 'manifest': workdir / 'project-manifest.json'}
+        sources = [answers[key] for key in PATHS if answers.get(key)]
+        guard_workdir(workdir, args.config, sources)
     source_manifest = None
     if answers.get('projectManifest') and Path(answers['projectManifest']).is_file():
         source_manifest = manifest_copy(answers['projectManifest'], answers)
 
     print('Checking prerequisites (read-only)...', file=sys.stderr)
-    checks = prerequisites(answers, manifest=source_manifest)
+    checks = prerequisites(answers, manifest=source_manifest, workdir=workdir)
     print_checks(checks)
     if any(c['status'] == 'fail' for c in checks):
         print('Prerequisites failed: fix the items above and rerun; nothing was changed.', file=sys.stderr)
         return 1
     if args.check:
         return 0
+    validate(answers)   # every required value is present past this point
     if not args.yes and not interactive and not args.plan_only:
         raise ValueError('Confirmation needed: rerun with --yes to install non-interactively (or --plan-only)')
 
@@ -838,6 +992,13 @@ def main(argv, prompt=input, interactive=None):
     write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
     try:
         files = materialize(answers, workdir)
+    except ValueError as error:
+        if not (checkout_images(answers) and hasattr(error, 'reason')):
+            raise
+        # The resolver refused the checkout's own images (a named refusal).
+        print_checks([refusal_check(error, installer_revision() or 'unknown')])
+        print('The image lock was not resolved: fix the item above and rerun; nothing was installed.', file=sys.stderr)
+        return 1
     except ReviewStop as stop:
         # Not a failure: record the answers so the rerun is one command.
         write_json(paths['config'], persisted(answers, paths['config']))
