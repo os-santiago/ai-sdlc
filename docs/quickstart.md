@@ -34,31 +34,32 @@ quick way to check the host.
 
 ## One-line bootstrap
 
+Pick the full commit SHA to install (a release tag's commit from the release
+notes, or a `main` commit that contains `get.sh`), then:
+
 ```bash
-curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart
+curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
 ```
 
-[`get.sh`](../get.sh) fetches exactly one pinned revision of AI-SDLC, checks
-that the fetched commit is the expected one, and then runs `./install.sh`
-from it with the arguments after `--` (here `quickstart`; any installer
+[`get.sh`](../get.sh) fetches exactly that commit of AI-SDLC, checks that
+what it fetched is that commit, and then runs `./install.sh` from it with the
+arguments after the bootstrap options (here `quickstart`; any installer
 command works, for example `doctor --cluster ai-sdlc-eval`). It needs no sudo
 and writes only its source directory,
 `~/.local/share/ai-sdlc/source/COMMIT` (`$XDG_DATA_HOME` if set, or
 `--dir DIR`). When piped from `curl` it hands the installer your terminal, so
 the prompts still work.
 
-The release-asset form above is available from the first release that
-attaches a stamped `get.sh` ([publishing the bootstrap](#publishing-the-bootstrap));
-`v0.1.0-alpha.2` and earlier have none. Any commit on `main` that contains
-`get.sh` works today, with the script and the source both addressed by that
-commit:
+A tag needs its commit next to it:
+`... | bash -s -- --ref TAG --commit COMMIT quickstart`.
+
+**Once a release attaches a stamped `get.sh`** ([publishing the bootstrap](#publishing-the-bootstrap)),
+the release asset carries its own pin and needs no options. None does yet
+(`v0.1.0-alpha.2` and earlier have no `get.sh`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
+curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart
 ```
-
-A tag needs its commit next to it, copied from the release notes:
-`... | bash -s -- --ref TAG --commit COMMIT quickstart`.
 
 Or clone it yourself, which is what `get.sh` automates:
 
@@ -69,42 +70,62 @@ git checkout --detach COMMIT   # a release tag's commit; main moves
 ./install.sh quickstart
 ```
 
+`AI_SDLC_GET_REPOSITORY_URL` replaces the Git URL, for a mirror or a test
+fixture (`https://` or `file://` only; it is printed with any credentials
+redacted). The commit check applies unchanged.
+
 ### Trust chain
 
 What `get.sh` guarantees, and what it does not:
 
-1. **The expected commit.** It comes from the values a maintainer stamped into
-   the release copy (`PINNED_REF`, `PINNED_COMMIT`), or from `--ref COMMIT`
-   (or `--ref TAG --commit COMMIT`) that you copied from the release notes.
-   The copy of `get.sh` in the repository carries no pin. Without one it
-   refuses (`ref-missing`); a tag without a commit is refused
-   (`commit-missing`), because a tag can be moved; a branch or an abbreviated
-   SHA is refused (`ref-not-pinned`).
-2. **The fetch.** A shallow fetch of exactly that tag or commit over HTTPS
-   from `github.com`, into a temporary directory next to the target.
+1. **The expected commit is the trust anchor.** It comes from the values a
+   maintainer stamped into the release copy (`PINNED_REF`, `PINNED_COMMIT`),
+   or from `--ref COMMIT` (or `--ref TAG --commit COMMIT`) that you copied
+   from the release notes. The copy of `get.sh` in the repository carries no
+   pin. Without one it refuses (`ref-missing`); a tag without a commit is
+   refused (`commit-missing`), because a tag can be moved; a branch or an
+   abbreviated SHA is refused (`ref-not-pinned`). **Nothing checks that the
+   commit is on `main` or in a release:** GitHub serves any commit of the
+   repository's fork network under the repository's URL, so a SHA from an
+   untrusted source (a fork's pull request, a chat message) is fetched just
+   the same. Take the SHA only from the release notes or the repository's
+   own `main` history.
+2. **The fetch.** A shallow fetch of exactly that tag or commit, over HTTPS
+   only, into a new temporary directory next to the target. Git runs with
+   your hooks, fsmonitor and submodule settings disabled and no init
+   template. A parent directory other users can write to must be sticky
+   (`source-dir-unsafe`).
 3. **The check.** The fetched tag's commit (or the fetched commit) must equal
    the expected full SHA, and the checkout's `HEAD` must equal it too.
    Otherwise it refuses (`commit-mismatch`), deletes the temporary directory
-   and runs nothing. An existing source directory is reused only if it is an
-   unmodified checkout at exactly that commit (`source-dir-mismatch`,
-   `source-dir-modified`, `source-dir-foreign` otherwise); it is never
-   repaired or replaced.
+   and runs nothing. The directory is moved into place with rename
+   semantics (never "into" something that appeared meanwhile,
+   `source-dir-race`), and checked again right before use: a real directory,
+   not a link, owned by you, at exactly that commit, with a regular
+   `install.sh`. An existing source directory is reused only if it passes
+   the same check and has no modified, untracked or ignored files
+   (`source-dir-mismatch`, `source-dir-modified`, `source-dir-foreign`
+   otherwise); it is never repaired or replaced. The one exception is
+   `__pycache__`: the installer runs with `PYTHONDONTWRITEBYTECODE=1` and
+   `PYTHONPYCACHEPREFIX` pointing outside the tree, so Python never reads
+   bytecode from the checkout.
 4. **The handoff.** Only then does it run `./install.sh` from that checkout.
    The image lock that quickstart resolves from it (`--release`) is checked
    separately against the keyless signatures of the `containers` workflow.
 
-What this rests on: GitHub's TLS certificate, and the integrity of the
-repository and its release page, because the script and the release notes
-that name the commit both come from GitHub. **There is no independent
+What this rests on: GitHub's TLS certificate, the integrity of the
+repository, and the place you copied the SHA from. **There is no independent
 signature on `get.sh` or on the release yet.** A person who can change the
 release page can change both the script and the pin it carries; the pin
 protects against a moved tag, a tampered fetch and a reused directory that
 drifted, not against a compromised repository. To narrow that: fetch
-`get.sh` by commit (the `raw.githubusercontent.com/.../COMMIT/` form), read it
-before you run it, and compare its SHA-256 with the `SHA256SUMS` attached to
-the release (`curl -fsSLO .../get.sh && sha256sum get.sh`). Git commit IDs are
-SHA-1, which Git hardens against known collision attacks; this is not a
-substitute for signing.
+`get.sh` by commit (the `raw.githubusercontent.com/.../COMMIT/` form) and read
+it before you run it. For the stamped release asset only, compare its SHA-256
+with the release's `SHA256SUMS` (`curl -fsSLO .../releases/download/TAG/get.sh
+&& sha256sum get.sh`); the unstamped copy in the repository differs from it by
+the two pin lines, so its checksum does not match. Git commit IDs are SHA-1,
+which Git hardens against known collision attacks; this is not a substitute
+for signing.
 
 ## Run it
 
@@ -314,7 +335,7 @@ when it is not `ok`, a remedy ([installation doctor](operations/doctor.md)):
 | Intake waits after egress is back | `intake-cursor`: `intake-backing-off` | The intake backs off up to 32 minutes after failed scans. Once the cause is fixed, run the `reset-backoff` command the remedy prints ([reset the backoff](operations/intake-backoff.md#reset-the-backoff)). |
 | The issue is decided `needs-clarification` | (console: stage `admission`) | Fix the issue text ([issue format](try-it.md#issue-format)); every edit is evaluated again. |
 | The run stops at another stage | (console row label) | See [when it stops](try-it-detailed.md#when-it-stops). |
-| `get.sh` refuses | `ref-missing`, `commit-missing`, `commit-mismatch`, `source-dir-*` | See the [trust chain](#trust-chain). A `commit-mismatch` means the tag no longer names the commit you were given: do not override it; ask the maintainers. |
+| `get.sh` refuses | `ref-missing`, `commit-missing`, `commit-mismatch`, `source-dir-*`, `url-refused` | See the [trust chain](#trust-chain). A `commit-mismatch` means the tag no longer names the commit you were given: do not override it; ask the maintainers. |
 
 ## Publishing the bootstrap
 

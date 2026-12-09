@@ -76,21 +76,18 @@ installation defects that are now fixed or designed. See the
 
 One command installs a local evaluation environment (kind cluster, runtime,
 flow console and your repository) after checking the host, showing the plan
-and asking for confirmation. It fetches one pinned, verified revision of
-AI-SDLC and runs `./install.sh quickstart` from it, with no sudo:
-
-```bash
-curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart
-```
-
-The release-asset form needs a release that attaches the stamped `get.sh`
-(none does yet); until then pin a `main` commit, or clone and run it:
+and asking for confirmation. It fetches one pinned, verified commit of
+AI-SDLC and runs `./install.sh quickstart` from it, with no sudo. Take
+`COMMIT` from the release notes or `main`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
 # or
 git clone https://github.com/os-santiago/ai-sdlc.git && cd ai-sdlc && ./install.sh quickstart
 ```
+
+Once a release attaches a stamped `get.sh` (none does yet), its asset needs
+no options: `curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart`.
 
 It prompts for the cluster, profile, repository, model preset, project
 manifest and release (or reads them from a reviewed `quickstart.json` with

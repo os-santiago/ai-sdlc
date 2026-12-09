@@ -35,7 +35,10 @@ class Fixture:
         self.base = base
         source = base / 'source'
         git('init', '-q', '-b', 'main', str(source))
-        (source / 'install.sh').write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$GET_SH_RECORD"\n')
+        (source / 'install.sh').write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$GET_SH_RECORD"\n'
+                                           'printf "%s %s\\n" "$PYTHONDONTWRITEBYTECODE" "$PYTHONPYCACHEPREFIX" '
+                                           '> "$GET_SH_RECORD.env"\n')
+        (source / '.gitignore').write_text('__pycache__/\n*.log\n')
         shutil.copy(GET, source / 'get.sh')
         git('add', '.', cwd=source)
         git('commit', '-qm', 'release', cwd=source)
@@ -138,6 +141,68 @@ class GetShTests(unittest.TestCase):
         self.assertIn('refused (source-dir-foreign)', foreign.stderr)
         wrong = self.fx.run('--ref', self.fx.later, '--dir', str(checkout), 'status')
         self.assertIn('refused (source-dir-mismatch)', wrong.stderr)
+
+    def test_python_never_uses_bytecode_inside_the_checkout(self):
+        result = self.fx.run('--ref', self.fx.release, 'quickstart')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checkout = self.fx.data / 'ai-sdlc' / 'source' / self.fx.release
+        self.assertEqual(Path(str(self.fx.record) + '.env').read_text().split(),
+                         ['1', str(checkout / '.git' / 'ai-sdlc-no-pycache')])
+
+    def test_trailing_slashes_and_links_at_the_source_path(self):
+        args = ('--ref', self.fx.release)
+        checkout = Path(self.tmp.name) / 'src'
+        self.assertEqual(self.fx.run(*args, '--dir', str(checkout) + '//', '--verify-only').returncode, 0)
+        self.assertTrue((checkout / '.git').is_dir())
+        reuse = self.fx.run(*args, '--dir', str(checkout) + '/', 'status')
+        self.assertEqual(reuse.returncode, 0, reuse.stderr)
+        link = Path(self.tmp.name) / 'link'
+        link.symlink_to(checkout)
+        for target in (link, Path(str(link) + '/')):
+            with self.subTest(target=target):
+                refused = self.fx.run(*args, '--dir', str(target), 'status')
+                self.assertIn('refused (source-dir-foreign)', refused.stderr)
+        dangling = Path(self.tmp.name) / 'dangling'
+        dangling.symlink_to(Path(self.tmp.name) / 'nowhere')
+        self.fx.record.unlink()
+        refused = self.fx.run(*args, '--dir', str(dangling), 'status')
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn('refused (source-dir-foreign)', refused.stderr)
+        self.assertFalse((Path(self.tmp.name) / 'nowhere').exists())
+        self.assertIsNone(self.fx.recorded())
+
+    def test_a_parent_other_users_can_write_must_be_sticky(self):
+        shared = Path(self.tmp.name) / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        refused = self.fx.run('--ref', self.fx.release, '--dir', str(shared / 'src'), 'status')
+        self.assertIn('refused (source-dir-unsafe)', refused.stderr)
+        self.assertEqual(list(shared.iterdir()), [])
+        shared.chmod(0o1777)
+        allowed = self.fx.run('--ref', self.fx.release, '--dir', str(shared / 'src'), 'status')
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_ignored_files_in_a_reused_checkout_are_refused_except_pycache(self):
+        args = ('--ref', self.fx.release)
+        self.assertEqual(self.fx.run(*args, '--verify-only').returncode, 0)
+        checkout = self.fx.data / 'ai-sdlc' / 'source' / self.fx.release
+        (checkout / '__pycache__').mkdir()
+        (checkout / '__pycache__' / 'install.cpython-312.pyc').write_bytes(b'x')
+        self.assertEqual(self.fx.run(*args, 'status').returncode, 0)
+        (checkout / 'planted.log').write_text('x')
+        refused = self.fx.run(*args, 'status')
+        self.assertIn('refused (source-dir-modified)', refused.stderr)
+
+    def test_only_https_or_file_urls_and_credentials_are_never_printed(self):
+        for url in ('ext::sh -c touch% /tmp/x', 'ssh://git@example.invalid/x.git', 'http://example.invalid/x.git'):
+            with self.subTest(url=url):
+                refused = self.fx.run('--ref', self.fx.release, 'status', AI_SDLC_GET_REPOSITORY_URL=url)
+                self.assertIn('refused (url-refused)', refused.stderr)
+        secret = self.fx.run('--ref', self.fx.release, 'status',
+                             AI_SDLC_GET_REPOSITORY_URL='https://user:hunter2@127.0.0.1:9/x.git')
+        self.assertEqual(secret.returncode, 1)
+        self.assertNotIn('hunter2', secret.stderr)
+        self.assertIn('REDACTED@', secret.stderr)
 
     def test_environment_variables_select_the_pin(self):
         result = self.fx.run('quickstart', AI_SDLC_REF='v1.2.3', AI_SDLC_COMMIT=self.fx.release)

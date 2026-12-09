@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # AI-SDLC pinned bootstrap (docs/quickstart.md#one-line-bootstrap).
 #
-#   curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart
 #   curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
+#   curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart   (stamped release asset)
 #
 # Fetches exactly one pinned revision of AI-SDLC (a shallow fetch of one
 # release tag or one full commit, never a moving branch), checks that the
@@ -12,9 +12,10 @@
 # writes only the source directory (default
 # ${XDG_DATA_HOME:-$HOME/.local/share}/ai-sdlc/source/COMMIT).
 #
-# Trust: the expected commit comes from the release-stamped values below, or
-# from --commit/--ref given by you (copied from the release notes). The
-# script and the release notes come from GitHub over TLS; there is no
+# Trust: the expected full commit SHA is the anchor. It comes from the
+# release-stamped values below, or from --ref/--commit given by you (copied
+# from the release notes or main). Nothing checks that the commit is on main:
+# GitHub serves fork-network commits under this URL too. There is no
 # separate signature yet. See docs/quickstart.md#trust-chain.
 #
 # Options (before the installer command):
@@ -25,7 +26,7 @@
 #   -h, --help      this help
 # Environment: AI_SDLC_REF, AI_SDLC_COMMIT, AI_SDLC_SOURCE_DIR are the same
 # as the options; AI_SDLC_GET_REPOSITORY_URL replaces the Git URL (a mirror
-# or a test fixture), printed when it is not the default.
+# or a test fixture; https:// or file:// only), printed with credentials redacted.
 
 # Release stamping (tools/install_bootstrap_release.py) fills these two in
 # the copy attached to a release; the file in the repository leaves them empty.
@@ -73,27 +74,43 @@ main() {
     fail 'ref-not-pinned' "$ref is neither a release tag (vX.Y.Z...) nor a full 40-hex commit; branches are refused"
   fi
   is_sha "$commit" || fail 'commit-invalid' 'the expected commit must be a full 40-hex lowercase SHA'
-  if [ "$url" != "$default_url" ]; then
-    note "using repository URL $url (AI_SDLC_GET_REPOSITORY_URL)"
-  fi
   command -v git >/dev/null 2>&1 || fail 'git-missing' 'git is required; install it with your package manager'
+  # Git ignores the user's hooks, fsmonitor and submodule settings here, and
+  # speaks only HTTPS (file:// only for an explicit file:// override, which
+  # is how the tests and local mirrors work).
+  GIT=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false
+       -c protocol.allow=never -c protocol.https.allow=always)
+  case "$url" in
+    https://*) ;;
+    file://*) GIT+=(-c protocol.file.allow=always) ;;
+    *) fail 'url-refused' 'AI_SDLC_GET_REPOSITORY_URL must be an https:// or file:// URL' ;;
+  esac
+  SHOWN_URL="$(redact "$url")"
+  if [ "$url" != "$default_url" ]; then
+    note "using repository URL $SHOWN_URL (AI_SDLC_GET_REPOSITORY_URL)"
+  fi
 
   [ -n "$dir" ] || dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-sdlc/source/$commit"
   case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
+  while [ "${#dir}" -gt 1 ] && [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
 
-  if [ -e "$dir" ]; then
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
     verify_existing "$dir" "$commit"
     note "reusing verified source $dir at $commit"
   else
     fetch "$url" "$ref" "$commit" "$dir"
     note "fetched $ref and verified commit $commit into $dir"
   fi
+  # Checked again right before use, whichever path got here.
+  verify_checkout "$dir" "$commit"
 
   if [ "$verify_only" -eq 1 ]; then
     printf '%s\n' "$dir"
     return 0
   fi
-  [ -f "$dir/install.sh" ] || fail 'installer-missing' "$dir has no install.sh"
+  # Python never reads or writes bytecode inside the checkout: an in-tree
+  # __pycache__ (not covered by the checks above) is ignored.
+  export PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$dir/.git/ai-sdlc-no-pycache"
   # Piped through bash, standard input is the script itself: give the
   # installer the terminal so quickstart can ask its questions.
   if [ ! -t 0 ] && { true </dev/tty; } 2>/dev/null; then
@@ -128,50 +145,88 @@ is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
 
 is_tag() { [[ "$1" =~ ^v[0-9][0-9A-Za-z.+-]{0,63}$ ]]; }
 
-# An existing directory is reused only when it is exactly the expected,
-# unmodified checkout; anything else is refused, never repaired or replaced.
-verify_existing() {
+# A URL without any user:password@ part, for messages.
+redact() { printf '%s' "$1" | sed -E 's#^([a-z]+://)[^/@]*@#\1REDACTED@#'; }
+
+# The checkout about to run: a real directory (not a link) owned by this
+# user, at exactly the expected commit, with a regular install.sh.
+verify_checkout() {
   local dir="$1" commit="$2" head
-  [ -d "$dir/.git" ] && [ ! -L "$dir" ] ||
-    fail 'source-dir-foreign' "$dir exists and is not an AI-SDLC checkout; remove it or choose --dir"
-  head="$(git -C "$dir" rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" ||
+  [ ! -L "$dir" ] && [ -d "$dir" ] && [ -O "$dir" ] && [ -d "$dir/.git" ] && [ ! -L "$dir/.git" ] ||
+    fail 'source-dir-foreign' "$dir is not a checkout directory owned by you; remove it or choose --dir"
+  head="$("${GIT[@]}" -C "$dir" rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" ||
     fail 'source-dir-foreign' "$dir has no readable HEAD; remove it or choose --dir"
   [ "$head" = "$commit" ] ||
     fail 'source-dir-mismatch' "$dir is at $head, expected $commit; remove it or choose --dir"
-  [ -z "$(git -C "$dir" status --porcelain --untracked-files=normal)" ] ||
-    fail 'source-dir-modified' "$dir has local changes; remove it or choose --dir"
+  [ -f "$dir/install.sh" ] && [ ! -L "$dir/install.sh" ] ||
+    fail 'installer-missing' "$dir has no regular install.sh"
+}
+
+# A parent others can write to must be sticky (like /tmp), so they cannot
+# rename or replace entries this user creates in it. Group write is fine only
+# for the user's own private group (the umask 002 convention).
+check_parent() {
+  local parent="$1" private=''
+  if [ "$(id -gn 2>/dev/null)" = "$(id -un 2>/dev/null)" ]; then private="$(id -g)"; fi
+  if [ -n "$(find "$parent" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ] ||
+    { [ -n "$(find "$parent" -maxdepth 0 -perm -0020 ! -perm -1000 2>/dev/null)" ] &&
+      { [ -z "$private" ] || [ -z "$(find "$parent" -maxdepth 0 -group "$private" 2>/dev/null)" ]; }; }; then
+    fail 'source-dir-unsafe' "$parent is writable by other users and not sticky; choose a --dir under your home"
+  fi
+}
+
+# An existing directory is reused only when it is exactly the expected,
+# unmodified checkout; anything else is refused, never repaired or replaced.
+# Ignored files count too, except __pycache__ (never read: PYTHONPYCACHEPREFIX).
+verify_existing() {
+  local dir="$1" commit="$2" changes
+  check_parent "$(dirname -- "$dir")"
+  verify_checkout "$dir" "$commit"
+  changes="$("${GIT[@]}" -C "$dir" status --porcelain --ignored=matching --untracked-files=all |
+    grep -Ev '^!! (.*/)?__pycache__/' || true)"
+  [ -z "$changes" ] ||
+    fail 'source-dir-modified' "$dir has local changes or extra files; remove it or choose --dir"
 }
 
 fetch() {
   local url="$1" ref="$2" commit="$3" dir="$4" parent tmp target actual
   parent="$(dirname -- "$dir")"
-  mkdir -p -- "$parent"
+  (umask 077 && mkdir -p -- "$parent")
+  check_parent "$parent"
   tmp="$(mktemp -d "$parent/.ai-sdlc-get.XXXXXX")"
   # Removed on every exit, so a refused or interrupted fetch leaves nothing.
   GET_TMP="$tmp"
   trap 'rm -rf -- "$GET_TMP"' EXIT
-  git init -q -- "$tmp"
-  git -C "$tmp" remote add origin "$url"
+  "${GIT[@]}" init -q --template= -- "$tmp"
+  "${GIT[@]}" -C "$tmp" remote add origin "$url"
   if is_sha "$ref"; then
-    git -C "$tmp" -c protocol.version=2 fetch -q --depth 1 --no-tags origin "$ref" ||
-      fail 'fetch-failed' "could not fetch commit $ref from $url"
+    "${GIT[@]}" -C "$tmp" -c protocol.version=2 fetch -q --depth 1 --no-tags origin "$ref" ||
+      fail 'fetch-failed' "could not fetch commit $ref from $SHOWN_URL"
     target='FETCH_HEAD'
   else
-    git -C "$tmp" -c protocol.version=2 fetch -q --depth 1 --no-tags origin "refs/tags/$ref:refs/tags/$ref" ||
-      fail 'fetch-failed' "could not fetch tag $ref from $url"
+    "${GIT[@]}" -C "$tmp" -c protocol.version=2 fetch -q --depth 1 --no-tags origin "refs/tags/$ref:refs/tags/$ref" ||
+      fail 'fetch-failed' "could not fetch tag $ref from $SHOWN_URL"
     target="refs/tags/$ref"
   fi
-  actual="$(git -C "$tmp" rev-parse --verify "$target^{commit}")" ||
+  actual="$("${GIT[@]}" -C "$tmp" rev-parse --verify "$target^{commit}")" ||
     fail 'fetch-failed' "$ref does not name a commit"
   [ "$actual" = "$commit" ] ||
     fail 'commit-mismatch' "$ref resolved to $actual, expected $commit; nothing was installed"
-  git -C "$tmp" -c advice.detachedHead=false checkout -q --detach "$actual"
-  [ "$(git -C "$tmp" rev-parse HEAD)" = "$commit" ] ||
+  "${GIT[@]}" -C "$tmp" -c advice.detachedHead=false checkout -q --detach "$actual"
+  [ "$("${GIT[@]}" -C "$tmp" rev-parse HEAD)" = "$commit" ] ||
     fail 'commit-mismatch' "checked out commit differs from $commit"
-  [ ! -e "$dir" ] || fail 'source-dir-race' "$dir appeared during the fetch; rerun"
-  mv -- "$tmp" "$dir"
+  # rename(2) semantics, never "move into": GNU/uutils mv -T, else Python's
+  # os.rename. Either fails if something appeared at $dir meanwhile; the
+  # result is verified again (verify_checkout) before anything runs.
+  if ! mv -T -- "$tmp" "$dir" 2>/dev/null; then
+    if ! { [ -d "$tmp" ] && python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$tmp" "$dir" 2>/dev/null; }; then
+      fail 'source-dir-race' "$dir appeared during the fetch; nothing was installed"
+    fi
+  fi
   trap - EXIT
 }
 
 GET_TMP=''
+GIT=(git)
+SHOWN_URL=''
 main "$@"
