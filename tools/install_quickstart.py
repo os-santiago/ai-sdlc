@@ -78,11 +78,11 @@ PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
 # while its module or function is absent, quickstart asks for the explicit
 # file instead (--images, --model-upstream, --project-manifest).
 #   Q2: resolve_image_lock(revision_or_tag, include_console, output_dir) -> Path of images.lock.json
-#   Q4: write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None}
-#   Q5: propose_manifest(repository, output) -> Path of the proposed manifest
+#   Q4: install_model_presets.write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None, ...}
+#   Q5: install_init_manifest.write_proposal(repository, output) -> Path of the proposed manifest
 SEAMS = {'images': ('install_images*', 'resolve_image_lock'),
-         'model': ('model_presets', 'write_preset'),
-         'manifest': ('init_manifest', 'propose_manifest')}
+         'model': ('install_model_presets', 'write_preset'),
+         'manifest': ('install_init_manifest', 'write_proposal')}
 
 
 def seam(name):

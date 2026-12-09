@@ -34,6 +34,7 @@ Functions for the quickstart wizard (Q1):
     checkout(repository, path=None) -> context manager yielding a Path
     init_manifest(repository, path=None, output=None, force=False, ecosystem=None,
                   modules=None, check=None) -> dict
+    write_proposal(repository, output, path=None, force=False) -> Path   (quickstart seam)
 """
 import argparse
 from contextlib import contextmanager
@@ -837,6 +838,17 @@ def init_manifest(repository, path=None, output=None, force=False, ecosystem=Non
     output = Path(output) if output else Path(repository.lower().split('/', 1)[1] + '.project.json')
     manifest_path, review = write_manifest(output, manifest, notes, force=force)
     return {'manifest': str(manifest_path), 'review': str(review), 'notes': notes, 'document': manifest}
+
+
+def write_proposal(repository, output, path=None, force=False):
+    """The quickstart seam (Q1): write the proposal for repository (a shallow
+    clone unless path names a checkout) to output, print its REVIEW BEFORE
+    USE notes on standard error, and return the manifest path."""
+    summary = init_manifest(repository, path=path, output=output, force=force)
+    review = Path(summary['review'])
+    print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + str(review), file=sys.stderr)
+    print(review.read_text(), file=sys.stderr)
+    return Path(summary['manifest'])
 
 
 def main(argv=None):

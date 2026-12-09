@@ -386,6 +386,17 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(command[-2], 'https://github.com/example/sample.git')
         self.assertEqual(summary['document']['verification']['command'], ['go', 'test', './...'])
 
+    def test_quickstart_seam_writes_the_proposal(self):
+        import install_quickstart
+        self.assertIs(install_quickstart.seam('manifest'), init.write_proposal)
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(FIXTURES['go'], Path(directory, 'repo'))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                path = init.write_proposal('example/go', Path(directory, 'p.json'), path=root)
+            self.assertEqual(json.loads(path.read_text())['repository'], 'example/go')
+            self.assertIn('REVIEW BEFORE USE', stderr.getvalue())
+
     def test_installer_dispatches_init_manifest(self):
         import install
         with patch.object(init, 'main', return_value=0) as delegated:

@@ -195,6 +195,31 @@ class GenerateTests(unittest.TestCase):
         self.assertFalse((self.output / 'model-credential').exists())
 
 
+class QuickstartSeamTests(unittest.TestCase):
+    def test_write_preset_generates_then_reuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'model')
+            first = presets.write_preset('anthropic', output, environ={'ANTHROPIC_API_KEY': KEY}, stdin=io.StringIO())
+            self.assertEqual(first['modelUpstream'], output / 'model-upstream.json')
+            self.assertEqual(first['modelCredentialFile'], output / 'model-credential')
+            # A rerun (an interrupted quickstart) reuses the files without a key.
+            again = presets.write_preset('anthropic', output, environ={}, stdin=io.StringIO())
+            self.assertEqual((again['modelUpstream'], again['modelCredentialFile']),
+                             (first['modelUpstream'], first['modelCredentialFile']))
+            bridge = presets.write_preset('local-bridge', Path(directory, 'bridge'))
+            self.assertTrue(bridge['bridgeConfig'].is_file())
+            self.assertEqual(presets.write_preset('local-bridge', Path(directory, 'bridge'))['modelCredentialFile'],
+                             bridge['modelCredentialFile'])
+            with self.assertRaisesRegex(ValueError, 'needs a key'):
+                presets.write_preset('anthropic', Path(directory, 'none'), environ={}, stdin=io.StringIO())
+            with self.assertRaisesRegex(ValueError, 'endpoint and model'):
+                presets.write_preset('openai-compatible', Path(directory, 'none'), environ={}, stdin=io.StringIO())
+
+    def test_quickstart_finds_the_seam(self):
+        import install_quickstart
+        self.assertIs(install_quickstart.seam('model'), presets.write_preset)
+
+
 class CommandTests(unittest.TestCase):
     def run_main(self, argv, environ):
         stdout, stderr = io.StringIO(), io.StringIO()
