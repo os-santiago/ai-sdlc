@@ -76,11 +76,70 @@ For each image the resolver runs the pinned cosign with:
 
 The image is addressed only as `quay.io/os-santiago/ai-sdlc@sha256:...`. A
 signature from another workflow, branch, trigger or revision does not verify.
-cosign 3.0.6 is pinned with its SHA-256 in
+cosign 3.1.6 is pinned with its SHA-256 in
 [`install-tools.lock.json`](../../tools/install-tools.lock.json). The resolver
 fetches it into the same checksum-verified cache as `./install.sh tools`. It is
 never taken from `PATH`. Installation commands fetch only kind, helm and
 kubectl. `./install.sh tools` fetches all four.
+
+### The cosign pin
+
+The lock is the repository's only cosign version: the `containers`, `chart` and
+`release-bootstrap` workflows download the same URL and check the same SHA-256,
+and `security-log-sign` requests the same release from `sigstore/cosign-installer`
+(`test_install_images.py` fails on any other cosign pin in a workflow). The pin
+must stay at or above 3.1.6. Earlier releases are affected by
+[GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98)
+(high, fixed in 3.1.3 and 2.6.5): `verify-blob` and `verify-blob-attestation`
+accept a legacy JSON bundle whose `cert` field holds a bare public key and then
+skip the `--certificate-identity` and `--certificate-oidc-issuer` checks. It
+does not affect `cosign verify` of images, but it affects the `verify-blob`
+check in `release-bootstrap`, the adopter checks in the quickstart and
+[security-log.md](../security-log.md), and the bootstrap check of
+`sigstore/cosign-installer` v4.1.2, which bootstraps with 3.0.6 (v4.1.4 uses 3.1.5).
+Earlier releases are also affected by the 2026-12-03 advisories fixed in
+3.1.6. One of them applies to the resolver directly:
+[GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx)
+(`cosign verify` reported an image as signed when the trusted signer had
+attached only an attestation, such as the SBOM attestation `containers.yml`
+adds; the workflow signs before it attests, so a published digest is not
+expected to carry an attestation without a signature). The others are
+[GHSA-m887-h3mp-ww97](https://github.com/sigstore/cosign/security/advisories/GHSA-m887-h3mp-ww97),
+[GHSA-vv3j-mww7-7h5p](https://github.com/sigstore/cosign/security/advisories/GHSA-vv3j-mww7-7h5p)
+and [GHSA-2x42-5f92-cm4x](https://github.com/sigstore/cosign/security/advisories/GHSA-2x42-5f92-cm4x).
+
+To move the pin, take the SHA-256 of `cosign-linux-amd64` from the release's
+`cosign_checksums.txt` and check the binary's own Sigstore bundle with the
+currently pinned cosign before committing it:
+
+```bash
+V=v3.1.6
+base=https://github.com/sigstore/cosign/releases/download/$V
+curl -fsSLO "$base/cosign-linux-amd64" -O "$base/cosign-linux-amd64.sigstore.json" -O "$base/cosign_checksums.txt"
+grep ' cosign-linux-amd64$' cosign_checksums.txt && sha256sum cosign-linux-amd64
+cosign verify-blob cosign-linux-amd64 --bundle cosign-linux-amd64.sigstore.json \
+  --certificate-identity keyless@projectsigstore.iam.gserviceaccount.com \
+  --certificate-oidc-issuer https://accounts.google.com
+```
+
+Then update the lock (`version`, `url`, `sha256` and `binarySha256`, which are
+equal for this single binary), the `COSIGN_URL`/`COSIGN_SHA256` of each
+workflow, `cosign-release` in `security-log-sign.yml`, and `COSIGN_*` in
+`tools/install_bootstrap_release.py`. Before merging, run the resolver once
+against a recent signed `main` publication with the new binary, because cosign
+changes can alter verification or the `no signatures found` message that
+`ImageUnsigned` depends on.
+
+Observed on 2026-12-09 when moving from 3.0.6 to 3.1.6 (#1136): the 3.1.6
+binary matched `cosign_checksums.txt` and its bundle verified with both 3.0.6
+and 3.1.6 under the Sigstore release identity above. The resolver with 3.1.6
+verified all nine images of a `main` publication signed by the 3.0.6 workflow
+(`legacyAccepted: false`), `cosign verify-attestation --type cyclonedx`
+verified an SBOM attestation, and an image published before the signing
+cutover still failed with `no signatures found`. Every flag the workflows and
+the resolver pass (`sign --yes`, `attest --yes --type --predicate`,
+`sign-blob --yes --bundle`, `login --username --password-stdin`, and the
+`verify` certificate options) is present and not deprecated in 3.1.6.
 
 Verification fails closed. The first failure stops the resolver before it
 writes any file, and names the error and component:

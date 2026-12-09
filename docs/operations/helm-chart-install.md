@@ -164,7 +164,8 @@ The next push to `main` that touches the chart publishes and signs it.
 ## Verify and install the published chart
 
 These commands were checked with the repository's pinned Helm 4.3.2 and
-cosign 3.0.6 (see Verification evidence). Choose a published version, for example
+cosign 3.0.6 (see Verification evidence); the pin is now cosign 3.1.6, which
+accepts the same `verify` options. Use cosign 3.1.6 or later. Choose a published version, for example
 from the repository's tag list, and the full 40-digit revision it was built
 from.
 
