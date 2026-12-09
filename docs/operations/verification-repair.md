@@ -705,7 +705,7 @@ look unbuilt, and an older controller does not export exit 28.
 Issue #1099 (review of #1098). `build_test` and the build check read the
 candidate as `generatortools.GitCandidate` stages it: with the ignore rules of
 the repository and of the generation (`.gitignore` files in the work tree,
-the Git directory's `info/exclude`), so a new file those rules ignore is in
+the Git directory's `info/exclude`, and a `core.excludesFile` set in the generation's Git config), so a new file those rules ignore is in
 neither the tool's candidate nor the build check. The export used to read
 every file of the repository, so such a file reached verification, review and
 publication although no `build_test` run and no build check ever saw it.
