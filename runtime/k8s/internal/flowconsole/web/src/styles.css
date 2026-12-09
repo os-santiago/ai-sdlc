@@ -177,8 +177,8 @@
   color: var(--pf-t--global--color--status--danger--default);
 }
 
-.aisf-incident-resolved {
-  opacity: 0.78;
+.aisf-incident-resolved::marker {
+  color: var(--pf-t--global--color--status--success--default);
 }
 
 .aisf-incident-head {
