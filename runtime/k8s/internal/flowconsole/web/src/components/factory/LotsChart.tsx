@@ -14,7 +14,7 @@ export function LotsChart({ lots, t }: { lots: FactoryLots; t: Translate }) {
   const step = lots.buckets.length ? (width - left) / lots.buckets.length : 0;
   const barWidth = Math.max(2, Math.min(28, step - 2));
   const y = (n: number) => (height - bottom) - (n / max) * (height - bottom - 8);
-  const every = Math.max(1, Math.ceil(lots.buckets.length / 8));
+  const every = Math.max(1, Math.ceil(lots.buckets.length / 5));
 
   return (
     <Card isFullHeight>

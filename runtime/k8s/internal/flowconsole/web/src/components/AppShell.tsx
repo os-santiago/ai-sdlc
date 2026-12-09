@@ -5,11 +5,12 @@ import {
   MastheadBrand,
   MastheadContent,
   MastheadMain,
-  Nav,
-  NavItem,
-  NavList,
   Page,
+  PageSection,
   SkipToContent,
+  Tab,
+  Tabs,
+  TabTitleText,
   Toolbar,
   ToolbarContent,
   ToolbarItem,
@@ -22,7 +23,7 @@ import { fetchSnapshotStatus } from '../api/client';
 import type { Language, Translate } from '../i18n';
 import type { ConsoleStatus } from '../types';
 
-export type ConsoleView = 'factory' | 'timeline';
+export type ConsoleView = 'overview' | 'flows' | 'factory' | 'timeline';
 export type Theme = 'light' | 'dark';
 
 interface AppShellProps {
@@ -73,6 +74,8 @@ function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: boolean
   return { color: 'green' as const, text: t('src.live', { source }) };
 }
 
+const VIEWS: ConsoleView[] = ['overview', 'flows', 'factory', 'timeline'];
+
 export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange, onViewChange, children }: AppShellProps) {
   const { status, failed } = useConsoleStatus();
   const source = sourceLabel(t, status, failed);
@@ -85,7 +88,7 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
       <MastheadContent>
         <Toolbar id="console-toolbar" isFullHeight>
           <ToolbarContent>
-            <ToolbarItem>
+            <ToolbarItem align={{ default: 'alignEnd' }}>
               <Label color={source.color} isCompact>{source.text}</Label>
             </ToolbarItem>
             <ToolbarItem>
@@ -113,28 +116,25 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
     </Masthead>
   );
 
-  const navigation = (
-    <Nav aria-label={t('view.aria')} variant="horizontal-subnav">
-      <NavList>
-        <NavItem itemId="factory" to="#factory" preventDefault isActive={view === 'factory'} onClick={() => onViewChange('factory')}>
-          {t('view.factory')}
-        </NavItem>
-        <NavItem itemId="timeline" to="#timeline" preventDefault isActive={view === 'timeline'} onClick={() => onViewChange('timeline')}>
-          {t('view.timeline')}
-        </NavItem>
-      </NavList>
-    </Nav>
-  );
-
   return (
     <Page
       masthead={masthead}
-      horizontalSubnav={navigation}
-      isHorizontalSubnavWidthLimited={false}
       skipToContent={<SkipToContent href="#main-content">{t('skip.content')}</SkipToContent>}
       mainContainerId="main-content"
       isContentFilled
     >
+      <PageSection type="tabs" padding={{ default: 'noPadding' }}>
+        <Tabs
+          activeKey={view}
+          onSelect={(_event, key) => onViewChange(key as ConsoleView)}
+          aria-label={t('view.aria')}
+          inset={{ default: 'insetMd', xl: 'insetLg' }}
+        >
+          {VIEWS.map((name) => (
+            <Tab key={name} eventKey={name} title={<TabTitleText>{t(`view.${name}`)}</TabTitleText>} />
+          ))}
+        </Tabs>
+      </PageSection>
       {children}
     </Page>
   );

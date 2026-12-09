@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
+import { useFactory } from './api/useFactory';
 import { AppShell, type ConsoleView, type Theme } from './components/AppShell';
+import { FactoryGate } from './components/FactoryGate';
 import { initialLanguage, saveLanguage, translateFor, type Language } from './i18n';
 import { FactoryPage } from './pages/FactoryPage';
+import { FlowsPage } from './pages/FlowsPage';
+import { OverviewPage } from './pages/OverviewPage';
 import { TimelinePage } from './pages/TimelinePage';
 
 function initialTheme(): Theme {
@@ -16,16 +20,21 @@ function initialTheme(): Theme {
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
 }
 
+const KNOWN_VIEWS: ConsoleView[] = ['overview', 'flows', 'factory', 'timeline'];
+
 function readView(): ConsoleView {
-  if (window.location.hash === '#timeline') return 'timeline';
-  if (window.location.hash === '#factory') return 'factory';
-  return new URLSearchParams(window.location.search).get('view') === 'timeline' ? 'timeline' : 'factory';
+  const hash = window.location.hash.replace(/^#/, '') as ConsoleView;
+  if (KNOWN_VIEWS.includes(hash)) return hash;
+  const query = new URLSearchParams(window.location.search).get('view') as ConsoleView;
+  if (query && KNOWN_VIEWS.includes(query)) return query;
+  return 'overview';
 }
 
 export default function App() {
   const [lang, setLang] = useState<Language>(initialLanguage);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [view, setView] = useState<ConsoleView>(readView);
+  const { doc, failed } = useFactory();
   const t = translateFor(lang);
 
   useEffect(() => {
@@ -54,6 +63,19 @@ export default function App() {
     if (window.location.hash !== hash) window.history.pushState(null, '', hash);
   };
 
+  const page = () => {
+    if (view === 'timeline') return <TimelinePage t={t} />;
+    return (
+      <FactoryGate doc={doc} failed={failed} t={t}>
+        {(factory) => {
+          if (view === 'flows') return <FlowsPage doc={factory} failed={failed} t={t} />;
+          if (view === 'factory') return <FactoryPage doc={factory} failed={failed} t={t} />;
+          return <OverviewPage doc={factory} failed={failed} t={t} />;
+        }}
+      </FactoryGate>
+    );
+  };
+
   return (
     <AppShell
       t={t}
@@ -64,7 +86,7 @@ export default function App() {
       onThemeChange={setTheme}
       onViewChange={selectView}
     >
-      {view === 'factory' ? <FactoryPage t={t} /> : <TimelinePage t={t} />}
+      {page()}
     </AppShell>
   );
 }
