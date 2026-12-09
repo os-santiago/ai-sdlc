@@ -440,9 +440,11 @@ def _epoch(value):
 def fresh_unavailable(pods, since):
     """The model gateway containers that are not ready and whose termination
     named REASON and finished at or after since (seconds since the epoch):
-    the signal to stop waiting for a rollout (#1125). A termination from
-    before the wait started (a pod of an earlier, failed rollout that the
-    rerun may still replace or that may recover) never counts."""
+    the signal to stop waiting for a rollout (#1125). Only a container
+    instance that both started and terminated after the wait started counts:
+    a termination from before the wait, or an instance that started before it
+    and is still finishing a benchmark against the pre-fix upstream (a pod
+    of an earlier, failed rollout on a rerun), never stops the rollout."""
     failing = []
     for pod in pods:
         for item in (pod.get('status') or {}).get('containerStatuses') or []:
@@ -451,8 +453,9 @@ def fresh_unavailable(pods, since):
             for key in ('state', 'lastState'):
                 terminated = (item.get(key) or {}).get('terminated') or {}
                 finished = _epoch(terminated.get('finishedAt'))
+                started = _epoch(terminated.get('startedAt'))
                 if (classify(terminated.get('message')) == REASON and finished is not None
-                        and finished >= since):
+                        and started is not None and started >= since and finished >= since):
                     failing.append(pod.get('metadata', {}).get('name'))
                     break
     return failing

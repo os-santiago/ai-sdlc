@@ -224,6 +224,15 @@ class AllowlistUpdateTests(unittest.TestCase):
             bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)
         with self.assertRaisesRegex(ValueError, 'not readable'):
             bridge.update_allowed_clients(self.root / 'absent.json', ['10.89.0.126'], URL)
+        self.config.write_text(json.dumps(dict(self.document, port='18090')))
+        with self.assertRaisesRegex(ValueError, 'port must be an integer'):
+            bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)
+        # Swapped for another file between the check and the read.
+        other = self.root / 'other.json'
+        other.write_text('{}')
+        with patch.object(bridge.os, 'lstat', return_value=os.lstat(other)), \
+                self.assertRaisesRegex(ValueError, 'changed while it was read'):
+            bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)
         self.config.write_text('{"tokenFile": ')
         with self.assertRaisesRegex(ValueError, r'as JSON \(JSONDecodeError\)'):
             bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)

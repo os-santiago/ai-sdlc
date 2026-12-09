@@ -1784,6 +1784,7 @@ def explained_rollout(kubectl, runner=None):
 
 GATEWAY_WATCH_SECONDS = 10
 HELM_STOP_SECONDS = 60
+HELM_RECOVERY_DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
 
 
 def _children(binary, proc=Path('/proc')):
@@ -1823,7 +1824,10 @@ def stop_helm(binary, children=_children, kill=os.kill, sleep=time.sleep, grace=
             try:
                 kill(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                continue
+            print(('Helm did not stop within %d s and was killed: the release may stay pending-upgrade. If the rerun '
+                   'reports "another operation (install/upgrade/rollback) is in progress", roll back to the last '
+                   'deployed revision first (%s)') % (grace, HELM_RECOVERY_DOCS), file=sys.stderr)
     return pids
 
 

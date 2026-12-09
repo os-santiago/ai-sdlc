@@ -445,8 +445,9 @@ installer checks for it (#1125):
 
   To let the installer add the addresses itself, pass the service
   configuration: `--bridge-config PATH` (quickstart records it in
-  `quickstart.json`). It must be a regular file you own, serving the
-  upstream's address and port. Only the missing node addresses are appended
+  `quickstart.json`). It must be a regular file you own (opened without
+  following links and checked to be the same file that was inspected),
+  serving the upstream's address and an integer port. Only the missing node addresses are appended
   to `allowedClients` under an exclusive lock on a sibling lock file
   (`.NAME.lock`), so concurrent installs never lose an address; every other
   key is kept and the file is replaced atomically with its mode. A

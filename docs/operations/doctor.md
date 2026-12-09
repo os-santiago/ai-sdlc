@@ -146,8 +146,9 @@ message:
   `model-benchmark` event it writes once its startup benchmark passed, for
   example after the model upstream was fixed. The gateway container has no
   readiness probe, so a running container alone is not enough; without that
-  event the check stays `model-gateway-restarted`. Only the event is looked
-  for; nothing from the log is reported. The earlier terminations stay in
+  event, or with a later `model-benchmark-recheck-failed` event, the check
+  stays `model-gateway-restarted`. Only these events are looked for; nothing
+  from the log is reported. The earlier terminations stay in
   the detail.
 - `model-gateway-running`: every gateway container runs without restarts.
   The gateways have no Kubernetes readiness probe, so a running gateway may

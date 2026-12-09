@@ -618,6 +618,10 @@ class DoctorTests(unittest.TestCase):
         self.assertIn(install_doctor.gateway_log_read('ai-sdlc-worker-1'),
                       [tuple(c[c.index('logs'):]) for c in self.run.calls if 'logs' in c])
         self.assertReadOnly()
+        # A later failed recheck in the same log: not recovered.
+        self.cluster['gatewayLog'] += '\n' + json.dumps({'event': 'model-benchmark-recheck-failed', 'reason': 'x'})
+        _, checks = self.diagnose()
+        self.assertEqual(checks['model-upstream']['reason'], 'model-gateway-restarted')
 
     def test_the_opt_in_host_probe(self):
         from test_install_model_probe import gateway_pod

@@ -528,14 +528,20 @@ def benchmark_passed(run, kubectl, pod):
         return False
     if result.returncode != 0:
         return False
+    passed = False
     for line in (result.stdout or '').splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get('event') == 'model-benchmark':
-            return True
-    return False
+        if not isinstance(event, dict):
+            continue
+        if event.get('event') == 'model-benchmark':
+            passed = True
+        elif event.get('event') == 'model-benchmark-recheck-failed':
+            # A later recheck that failed: not shown recovered (conservative).
+            passed = False
+    return passed
 
 
 def model_upstream_check(run, kubectl, deployments, probe_upstream=False, credential_file=None,

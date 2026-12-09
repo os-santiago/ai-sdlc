@@ -267,13 +267,31 @@ def _update_allowed_clients(path, addresses, url):
         raise ValueError('--bridge-config %s is owned by another user; the installer changes only a service '
                          'configuration you own' % path)
     try:
-        document = json.loads(path.read_text())
-    except (OSError, ValueError) as error:
+        # Open without following a link and check it is the file inspected
+        # above, so a swap between the check and the read is refused.
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise ValueError('--bridge-config %s must be a regular file, not a link' % path) from None
+    try:
+        opened = os.fstat(handle)
+        if (opened.st_ino, opened.st_dev) != (info.st_ino, info.st_dev) or not stat.S_ISREG(opened.st_mode):
+            raise ValueError('--bridge-config %s changed while it was read; rerun' % path)
+        with os.fdopen(handle, 'rb', closefd=False) as stream:
+            raw = stream.read(1024 * 1024 + 1)
+    finally:
+        os.close(handle)
+    try:
+        if len(raw) > 1024 * 1024:
+            raise ValueError('too large')
+        document = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as error:
         # Never echo the content: the file references the service token.
         raise ValueError('Cannot read --bridge-config %s as JSON (%s)' % (path, type(error).__name__)) from None
     parts = urlsplit(url)
-    if (not isinstance(document, dict) or str(document.get('address')) != parts.hostname
-            or int(document.get('port', 18090)) != parts.port):
+    port = document.get('port', 18090) if isinstance(document, dict) else None
+    if type(port) is not int:
+        raise ValueError('--bridge-config %s: port must be an integer' % path)
+    if not isinstance(document, dict) or str(document.get('address')) != parts.hostname or port != parts.port:
         raise ValueError('--bridge-config %s does not configure the model upstream %s (its address and port differ)'
                          % (path, url))
     current = document.get('allowedClients')

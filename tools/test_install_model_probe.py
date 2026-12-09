@@ -424,10 +424,11 @@ class InstallerTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, ['helm', 'upgrade'])
 
 
-def stamped_pod(name, message, finished, ready=False, started=None, key='lastState'):
+def stamped_pod(name, message, finished, ready=False, started=None, key='lastState', began='auto'):
     pod = gateway_pod(name, ready=ready, message=None, waiting=None if ready else 'CrashLoopBackOff')
     status = pod['status']['containerStatuses'][1]
-    status[key] = {'terminated': {'reason': 'Error', 'exitCode': 1, 'message': message, 'finishedAt': finished}}
+    status[key] = {'terminated': {'reason': 'Error', 'exitCode': 1, 'message': message, 'finishedAt': finished,
+                                  'startedAt': finished if began == 'auto' else began}}
     if ready:
         status['state'] = {'running': {'startedAt': started}}
     return pod
@@ -435,6 +436,16 @@ def stamped_pod(name, message, finished, ready=False, started=None, key='lastSta
 
 class FailFastTests(unittest.TestCase):
     SINCE = 1765292400.0   # 2025-12-09T15:00:00Z
+
+    def test_an_instance_started_before_the_wait_never_stops_it(self):
+        # The rerun after the fix: an old pod started its benchmark against the
+        # pre-fix upstream before Helm ran and fails after the wait started.
+        old = stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:40Z', began='2025-12-09T14:59:50Z')
+        self.assertEqual(probe.fresh_unavailable([old], self.SINCE), [])
+        no_start = stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:40Z', began=None)
+        self.assertEqual(probe.fresh_unavailable([no_start], self.SINCE), [])
+        new = stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:40Z', began='2025-12-09T15:00:02Z')
+        self.assertEqual(probe.fresh_unavailable([new], self.SINCE), ['a'])
 
     def test_the_wait_start_is_compared_with_full_precision(self):
         # A termination in the same second before the wait started never counts.
@@ -517,8 +528,12 @@ class FailFastTests(unittest.TestCase):
         signals.clear()
         alive.add(4243)
         stubborn = lambda pid, number: signals.append((pid, number))
-        install.stop_helm('/cache/helm', children=lambda b: [4243], kill=stubborn, sleep=lambda s: None, grace=3)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            install.stop_helm('/cache/helm', children=lambda b: [4243], kill=stubborn, sleep=lambda s: None, grace=3)
         self.assertEqual(signals, [(4243, install.signal.SIGINT), (4243, install.signal.SIGKILL)])
+        self.assertIn('killed: the release may stay pending-upgrade', stderr.getvalue())
+        self.assertIn(install.HELM_RECOVERY_DOCS, stderr.getvalue())
 
     def test_children_reads_this_process_children_from_proc(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -553,6 +553,9 @@ class Allowlist:
                 clients = [str(ipaddress.ip_address(c)) for c in clients]
             if self.token is None and not clients:
                 raise ValueError("a token or allowed client addresses are required")
+            if self.current and not clients:
+                # Dropping the address restriction is never a hot change.
+                raise PermissionError("removing the allowlist needs a restart")
         except (OSError, ValueError, TypeError, AttributeError) as error:
             # Keep the previous allowlist; never echo the file (it names the token file).
             print(json.dumps({"event": "allowlist-reload-refused", "error": type(error).__name__}),

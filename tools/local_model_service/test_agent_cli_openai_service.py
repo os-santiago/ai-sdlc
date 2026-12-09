@@ -235,6 +235,23 @@ class ClientAllowlistTests(unittest.TestCase):
         config.write_text(json.dumps({"address": "127.0.0.1", "allowedClients": ["10.89.0.5"]}) + "   ")
         self.assertEqual(self.get(url), 401)
 
+    def test_removing_the_allowlist_needs_a_restart(self):
+        directory = tempfile.mkdtemp()
+        config = Path(directory) / "config.json"
+        config.write_text(json.dumps({"allowedClients": ["10.89.0.5"]}))
+        allowlist = service.Allowlist(["10.89.0.5"], TOKEN, config)
+        self.assertEqual(allowlist.get(), frozenset({"10.89.0.5"}))
+        for document in ({}, {"allowedClients": []}, {"allowedClients": None}):
+            with self.subTest(document=document):
+                config.write_text(json.dumps(document) + " " * (40 + len(str(document))))
+                self.assertEqual(allowlist.get(), frozenset({"10.89.0.5"}))
+        # A token-only service may still gain an allowlist without a restart.
+        config.write_text(json.dumps({}))
+        open_service = service.Allowlist(None, TOKEN, config)
+        self.assertIsNone(open_service.get())
+        config.write_text(json.dumps({"allowedClients": ["127.0.0.1"]}))
+        self.assertEqual(open_service.get(), frozenset({"127.0.0.1"}))
+
     def test_a_reopened_listener_keeps_the_reloaded_allowlist_and_the_shared_slots(self):
         # The address went away and came back: the new listener must keep the
         # list reloaded since the start, not the one read at start.
