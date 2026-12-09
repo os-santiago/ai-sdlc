@@ -59,6 +59,18 @@ INTAKE_DEPLOYMENT = 'ai-sdlc-intake'
 INTAKE_LOG_TAIL = 300
 INTAKE_LOG_READ = ('logs', '-n', install.NAMESPACE, '--tail=%d' % INTAKE_LOG_TAIL, '--timestamps',
                    'deployment/' + INTAKE_DEPLOYMENT)
+# A restarted model gateway's current log, read only to find the event it
+# writes once its startup benchmark passed (#1126): the beginning of the
+# model-gateway container of one runtime pod, never its content in a report.
+GATEWAY_LOG_BYTES = 65536
+GATEWAY_POD = re.compile(r'ai-sdlc-[a-z0-9]([-a-z0-9]{0,100}[a-z0-9])?')
+
+
+def gateway_log_read(pod):
+    return ('logs', '-n', install.NAMESPACE, 'pod/' + pod, '-c', install_model_probe.GATEWAY_CONTAINER,
+            '--limit-bytes=%d' % GATEWAY_LOG_BYTES)
+
+
 # The cluster-egress probes, run in each of the cluster's own kind node
 # containers: resolve the forge's API host, then one bounded HTTPS request to
 # a public, unauthenticated endpoint whose body is discarded. Nothing else
@@ -77,6 +89,7 @@ def node_container(cluster, name):
 def readonly(run, kubectl_prefix, kind, provider, cluster=None):
     """run, restricted to read-only commands: kubectl get (never a Secret, a
     raw API path or another cluster or identity), the pinned intake log read,
+    the pinned beginning of one runtime pod's model-gateway log,
     kind get clusters and kind get nodes, the container runtime's info and
     stats, and, with cluster, the two pinned egress probes in that cluster's
     node containers."""
@@ -84,7 +97,9 @@ def readonly(run, kubectl_prefix, kind, provider, cluster=None):
         args = [str(a) for a in args]
         if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
             rest = args[len(kubectl_prefix):]
-            if tuple(rest) == INTAKE_LOG_READ:
+            if tuple(rest) == INTAKE_LOG_READ or (
+                    len(rest) == 7 and rest[3].startswith('pod/') and GATEWAY_POD.fullmatch(rest[3][4:])
+                    and tuple(rest) == gateway_log_read(rest[3][4:])):
                 kwargs.setdefault('timeout', COMMAND_TIMEOUT)
                 return run(args, **kwargs)
             if not rest or rest[0] != 'get':
@@ -501,6 +516,28 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     return probe(target, credential)
 
 
+def benchmark_passed(run, kubectl, pod):
+    """Whether the current model-gateway container of pod logged its passed
+    startup benchmark (the model-benchmark event with its profile). Only that
+    event is looked for; nothing from the log is reported."""
+    if not isinstance(pod, str) or not GATEWAY_POD.fullmatch(pod):
+        return False
+    try:
+        result = run(kubectl + list(gateway_log_read(pod)), capture_output=True, check=False)
+    except (OSError, subprocess.SubprocessError, NotReadOnly):
+        return False
+    if result.returncode != 0:
+        return False
+    for line in (result.stdout or '').splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('event') == 'model-benchmark':
+            return True
+    return False
+
+
 def model_upstream_check(run, kubectl, deployments, probe_upstream=False, credential_file=None,
                          probe=install_model_probe.probe, read_credential=None, record=None):
     """Whether the model gateways can call the configured model (#1103):
@@ -553,9 +590,12 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
         # A target the review did not install is drift, not a missing input.
         return check('model-upstream', 'fail' if hosted['reason'] in (TARGET_MISMATCH, TARGET_UNSAFE) else 'warn',
                      hosted['reason'], detail, SKIP_REMEDIES.get(hosted['reason']))
-    if states and all(s.get('recovered') for s in states):
-        # Every restarted gateway is ready (its benchmark passed) and started
-        # after its last exit: information, not a warning (#1126).
+    if states and all(s.get('startedAfterExit') for s in states) and all(
+            benchmark_passed(run, kubectl, s['pod']) for s in states):
+        # Every restarted gateway started after its last exit and its current
+        # log shows a passed startup benchmark: information, not a warning (#1126).
+        for state in states:
+            state['recovered'] = True
         return check('model-upstream', 'ok', 'model-gateway-recovered', detail)
     if states:
         # Running again after an earlier exit: it may still be benchmarking.

@@ -518,37 +518,35 @@ def stream_events(answer, include_usage):
     return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
 
 
-class Server(ThreadingMixIn, HTTPServer):
-    daemon_threads = True
+class Allowlist:
+    """The client allowlist (None: no allowlist). With a configuration file,
+    allowedClients is reloaded when the file changes, so an installer that
+    adds new kind node addresses needs no restart (issue #1125). Only the
+    allowlist is reloaded. One instance outlives every listener the service
+    opens, so a listener reopened after the address returned keeps the last
+    validated list. The first read after a start compares against no stamp,
+    so a change made while the service waited for its address is seen."""
 
-    def __init__(self, address, backend, token, models, concurrency=2, allowed_clients=None, config_path=None):
-        if token is None and not allowed_clients:
-            raise ValueError("a token or allowed client addresses are required")
-        self.backend, self.token, self.models = backend, token, dict(models)
-        self.allowed_clients = frozenset(allowed_clients) if allowed_clients else None
-        self.slots = threading.BoundedSemaphore(concurrency)
-        # With a configuration file, allowedClients is reloaded when the file
-        # changes, so an installer that adds new kind node addresses needs no
-        # restart (issue #1125). Only the allowlist is reloaded.
-        self.config_path = Path(config_path) if config_path else None
-        self.config_stamp = _stamp(self.config_path)
-        self.reload_lock = threading.Lock()
-        super().__init__(address, Handler)
+    def __init__(self, clients, token, config_path=None):
+        self.current = frozenset(clients) if clients else None
+        self.token = token
+        self.path = Path(config_path) if config_path else None
+        self.stamp = None
+        self.lock = threading.Lock()
 
-    def clients(self):
-        """The current client allowlist (None: no allowlist)."""
-        if self.config_path is not None:
-            stamp = _stamp(self.config_path)
-            if stamp != self.config_stamp:
-                with self.reload_lock:
-                    if stamp != self.config_stamp:
-                        self.config_stamp = stamp
+    def get(self):
+        if self.path is not None:
+            stamp = _stamp(self.path)
+            if stamp != self.stamp:
+                with self.lock:
+                    if stamp != self.stamp:
+                        self.stamp = stamp
                         self._reload()
-        return self.allowed_clients
+        return self.current
 
     def _reload(self):
         try:
-            clients = json.loads(self.config_path.read_text()).get("allowedClients")
+            clients = json.loads(self.path.read_text()).get("allowedClients")
             if clients is not None:
                 if not isinstance(clients, list):
                     raise ValueError("allowedClients must be a list")
@@ -560,8 +558,34 @@ class Server(ThreadingMixIn, HTTPServer):
             print(json.dumps({"event": "allowlist-reload-refused", "error": type(error).__name__}),
                   file=sys.stderr, flush=True)
             return
-        self.allowed_clients = frozenset(clients) if clients else None
-        print(json.dumps({"event": "allowlist-reloaded", "clients": len(clients or ())}), file=sys.stderr, flush=True)
+        updated = frozenset(clients) if clients else None
+        if updated != self.current:
+            self.current = updated
+            print(json.dumps({"event": "allowlist-reloaded", "clients": len(clients or ())}), file=sys.stderr,
+                  flush=True)
+
+
+class Server(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, backend, token, models, concurrency=2, allowed_clients=None, config_path=None,
+                 allowlist=None, slots=None):
+        if token is None and not allowed_clients and allowlist is None:
+            raise ValueError("a token or allowed client addresses are required")
+        self.backend, self.token, self.models = backend, token, dict(models)
+        self.allowlist = allowlist or Allowlist(allowed_clients, token, config_path)
+        # Shared across listeners when given, so a reopened listener keeps the
+        # configured concurrency while an earlier call still runs.
+        self.slots = slots or threading.BoundedSemaphore(concurrency)
+        super().__init__(address, Handler)
+
+    def clients(self):
+        """The current client allowlist (None: no allowlist)."""
+        return self.allowlist.get()
+
+    @property
+    def allowed_clients(self):
+        return self.allowlist.current
 
 
 def _stamp(path):
@@ -575,7 +599,13 @@ def _stamp(path):
 
 
 def _wildcard(address):
-    return address in ("", "0.0.0.0", "::")
+    """The empty or unspecified address (every interface)."""
+    if not address:
+        return True
+    try:
+        return ipaddress.ip_address(address).is_unspecified
+    except ValueError:
+        return False
 
 
 def address_present(address):
@@ -683,8 +713,11 @@ def main():
     backend = ClaudeCLI(config.get("binary", "claude"), environment, int(config.get("seconds", 300)),
                         config.get("structuredOutput", True))
     address = config.get("address", "127.0.0.1")
+    concurrency = int(config.get("concurrency", 2))
+    allowlist = Allowlist(clients, token, args.config)
+    slots = threading.BoundedSemaphore(concurrency)
     serve(lambda: Server((address, int(config.get("port", 18090))), backend, token, config["models"],
-                         int(config.get("concurrency", 2)), clients, config_path=args.config),
+                         concurrency, clients, allowlist=allowlist, slots=slots),
           address, config.get("bindWaitSeconds", BIND_WAIT_SECONDS), config.get("rebindOnAddressLoss", True))
 
 

@@ -145,7 +145,9 @@ class SampleTargetTests(unittest.TestCase):
         # "refs/tags/eval-v1 ... is not a commit!" warning.
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / 'source'
-            identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com']
+            # The developer's own signing settings must not apply.
+            identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false',
+                        '-c', 'tag.gpgsign=false']
             subprocess.run(['git', 'init', '--quiet', str(source)], check=True)
             subprocess.run(['git', '-C', str(source), *identity, 'commit', '--quiet', '--allow-empty', '-m', 'x'],
                            check=True)

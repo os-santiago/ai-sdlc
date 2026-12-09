@@ -133,7 +133,9 @@ kind node starts, and after the last one stops, the address is gone (issue
   modification time, size or inode), so new kind node addresses take effect
   without a restart (`allowlist-reloaded`). Only the allowlist is reloaded;
   an invalid change is refused (`allowlist-reload-refused`) and the previous
-  allowlist stays. Every other setting needs a restart.
+  allowlist stays. A listener reopened after the address returned keeps the
+  last validated allowlist and shares the concurrency slots with calls still
+  running from the previous listener. Every other setting needs a restart.
 
 `./install.sh local` and quickstart add new node addresses to
 `allowedClients` before the chart when you pass this file as

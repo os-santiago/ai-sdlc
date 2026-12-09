@@ -235,11 +235,39 @@ class ClientAllowlistTests(unittest.TestCase):
         config.write_text(json.dumps({"address": "127.0.0.1", "allowedClients": ["10.89.0.5"]}) + "   ")
         self.assertEqual(self.get(url), 401)
 
+    def test_a_reopened_listener_keeps_the_reloaded_allowlist_and_the_shared_slots(self):
+        # The address went away and came back: the new listener must keep the
+        # list reloaded since the start, not the one read at start.
+        directory = tempfile.mkdtemp()
+        config = Path(directory) / "config.json"
+        config.write_text(json.dumps({"allowedClients": ["10.89.0.5"]}))
+        allowlist = service.Allowlist(["10.89.0.5"], None, config)
+        slots = threading.BoundedSemaphore(1)
+        backend = service.ClaudeCLI("/bin/false", {"PATH": "/usr/bin:/bin"}, 5)
+
+        def listener():
+            server = service.Server(("127.0.0.1", 0), backend, None, {"m": "m"}, 1, ["10.89.0.5"],
+                                    allowlist=allowlist, slots=slots)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return server
+        first = listener()
+        # Changed while the service waited for its address: seen on the first request.
+        config.write_text(json.dumps({"allowedClients": ["10.89.0.5", "127.0.0.1"]}))
+        self.assertEqual(self.get("http://127.0.0.1:%d/v1/models" % first.server_address[1]), 200)
+        second = listener()
+        self.assertEqual(self.get("http://127.0.0.1:%d/v1/models" % second.server_address[1]), 200)
+        self.assertIs(first.slots, second.slots)
+        self.assertIs(first.allowlist, second.allowlist)
+
 
 class AddressTests(unittest.TestCase):
     def test_address_present(self):
         self.assertTrue(service.address_present("127.0.0.1"))
         self.assertTrue(service.address_present("0.0.0.0"))
+        self.assertTrue(service.address_present("::"))
+        self.assertTrue(service._wildcard("") and not service._wildcard("10.89.0.1"))
         # TEST-NET-1 (RFC 5737) is never assigned to a host interface.
         self.assertFalse(service.address_present("192.0.2.77"))
 

@@ -185,16 +185,32 @@ class AllowlistUpdateTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in document.items() if k != 'allowedClients'},
                          {k: v for k, v in self.document.items() if k != 'allowedClients'})
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['config.json'])
+        # Only the configuration and its stable lock file remain (no temporary file).
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['.config.json.lock', 'config.json'])
         again = bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)
         self.assertEqual((again['changed'], again['added']), (False, []))
 
     def test_a_token_only_service_is_left_unchanged(self):
-        del self.document['allowedClients']
-        self.config.write_text(json.dumps(self.document))
-        before = self.config.read_text()
-        self.assertEqual(bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)['mode'], 'token')
-        self.assertEqual(self.config.read_text(), before)
+        # An absent key and an empty list both mean "no allowlist" to the service.
+        for document in ({k: v for k, v in self.document.items() if k != 'allowedClients'},
+                         dict(self.document, allowedClients=[])):
+            with self.subTest(document=document.get('allowedClients')):
+                self.config.write_text(json.dumps(document))
+                before = self.config.read_text()
+                self.assertEqual(bridge.update_allowed_clients(self.config, ['10.89.0.126'], URL)['mode'], 'token')
+                self.assertEqual(self.config.read_text(), before)
+
+    def test_concurrent_updates_never_lose_an_address(self):
+        import threading
+        addresses = ['10.89.0.%d' % n for n in range(100, 116)]
+        threads = [threading.Thread(target=bridge.update_allowed_clients, args=(self.config, [a], URL))
+                   for a in addresses]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        allowed = json.loads(self.config.read_text())['allowedClients']
+        self.assertEqual(sorted(allowed), sorted(['10.89.0.1', '10.89.0.5'] + addresses))
 
     def test_refusals(self):
         link = self.root / 'link.json'

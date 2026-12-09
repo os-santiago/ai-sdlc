@@ -363,12 +363,14 @@ def container_states(pods, gateway_only=False):
                         if line:
                             entry['terminated']['message'] = line
                 if gateway and item.get('ready') and terminated:
-                    # Ready (its startup benchmark passed) and started after
-                    # its last exit: the restart is history (#1126).
+                    # Running again since after its last exit. The gateway
+                    # container has no readiness probe, so this alone does not
+                    # show that its new benchmark passed: the doctor confirms
+                    # it from the container's own log (#1126).
                     started = _epoch(((item.get('state') or {}).get('running') or {}).get('startedAt'))
                     finished = _epoch(terminated.get('finishedAt'))
                     if started is not None and finished is not None and started >= finished:
-                        entry['recovered'] = True
+                        entry['startedAfterExit'] = True
                 states.append(entry)
     return states
 
@@ -450,7 +452,7 @@ def fresh_unavailable(pods, since):
                 terminated = (item.get(key) or {}).get('terminated') or {}
                 finished = _epoch(terminated.get('finishedAt'))
                 if (classify(terminated.get('message')) == REASON and finished is not None
-                        and finished >= int(since)):
+                        and finished >= since):
                     failing.append(pod.get('metadata', {}).get('name'))
                     break
     return failing

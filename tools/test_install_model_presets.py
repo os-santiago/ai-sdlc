@@ -303,5 +303,21 @@ class CommandTests(unittest.TestCase):
         delegated.assert_called_once_with(['local-bridge'])
 
 
+
+class BridgeWarningTests(unittest.TestCase):
+    def test_the_warning_uses_the_validated_url_also_for_ipv6(self):
+        seen = []
+
+        def down(url, provider, run):
+            seen.append(url)
+            return {'reason': 'model-bridge-network-down', 'detail': 'gone', 'remedy': ['keeper', 'restart']}
+        url = 'http://[fc00:f853:ccd:e793::1]:18090/v1/chat/completions'
+        warning = presets.bridge_warning(url, provider='podman', down=down)
+        self.assertTrue(warning.startswith('WARNING: Model upstream unavailable (model-bridge-network-down)'))
+        import install_model_bridge
+        self.assertEqual(str(install_model_bridge.upstream_address(seen[0])), 'fc00:f853:ccd:e793::1')
+        self.assertIsNone(presets.bridge_warning(url, provider='podman', down=lambda *a: None))
+
+
 if __name__ == '__main__':
     unittest.main()

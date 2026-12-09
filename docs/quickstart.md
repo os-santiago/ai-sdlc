@@ -447,8 +447,11 @@ installer checks for it (#1125):
   configuration: `--bridge-config PATH` (quickstart records it in
   `quickstart.json`). It must be a regular file you own, serving the
   upstream's address and port. Only the missing node addresses are appended
-  to `allowedClients`; every other key is kept and the file is replaced
-  atomically with its mode. A token-only configuration is left unchanged. The
+  to `allowedClients` under an exclusive lock on a sibling lock file
+  (`.NAME.lock`), so concurrent installs never lose an address; every other
+  key is kept and the file is replaced atomically with its mode. A
+  token-only configuration (no `allowedClients`, or an empty list) is left
+  unchanged. The
   local model service reloads its allowlist when the file changes, so no
   restart is needed (an older service needs `systemctl restart`).
 

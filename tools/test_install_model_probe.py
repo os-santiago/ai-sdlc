@@ -436,6 +436,13 @@ def stamped_pod(name, message, finished, ready=False, started=None, key='lastSta
 class FailFastTests(unittest.TestCase):
     SINCE = 1765292400.0   # 2025-12-09T15:00:00Z
 
+    def test_the_wait_start_is_compared_with_full_precision(self):
+        # A termination in the same second before the wait started never counts.
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:00Z')],
+                                                 self.SINCE + 0.9), [])
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:01Z')],
+                                                 self.SINCE + 0.9), ['a'])
+
     def test_only_a_fresh_unavailable_termination_of_an_unready_gateway_counts(self):
         fresh, stale = '2025-12-09T15:00:05Z', '2025-12-09T14:59:00Z'
         self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, fresh)], self.SINCE), ['a'])
@@ -452,9 +459,9 @@ class FailFastTests(unittest.TestCase):
     def test_a_ready_gateway_started_after_its_exit_is_recovered(self):
         [state] = probe.gateway_states([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:05Z', ready=True,
                                                     started='2025-12-09T15:00:09Z')])
-        self.assertTrue(state['recovered'])
+        self.assertTrue(state['startedAfterExit'])
         [state] = probe.gateway_states([gateway_pod('a', ready=True, waiting=None, restarts=1, message=NEW_MESSAGE)])
-        self.assertNotIn('recovered', state)
+        self.assertNotIn('startedAfterExit', state)
 
     def test_a_fresh_gateway_failure_interrupts_helm_and_reports_at_once(self):
         pods = [stamped_pod('ai-sdlc-worker-1', NEW_MESSAGE.replace('HTTP 502', 'HTTP 401'), '2025-12-09T15:00:30Z')]

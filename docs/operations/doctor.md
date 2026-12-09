@@ -25,11 +25,14 @@ credential:
 - Every command it runs passes a guard (`tools/install_doctor.py`,
   `readonly`). The guard admits only these commands:
   - `kubectl get` with the doctor's own kubeconfig and context;
-  - exactly one `kubectl logs` command: `logs -n ai-sdlc-runtime --tail=300
-    --timestamps deployment/ai-sdlc-intake`. No other workload, namespace,
-    tail size or `--follow` is admitted. The intake logs only bounded scan
-    steps, never a URL, credential or issue content
-    ([intake-cursor](#intake-cursor));
+  - two pinned `kubectl logs` commands. The first is `logs -n ai-sdlc-runtime
+    --tail=300 --timestamps deployment/ai-sdlc-intake`; the intake logs only
+    bounded scan steps, never a URL, credential or issue content
+    ([intake-cursor](#intake-cursor)). The second is `logs -n
+    ai-sdlc-runtime pod/<ai-sdlc-...> -c model-gateway --limit-bytes=65536`,
+    the beginning of a restarted gateway's current log, read only to find
+    its passed-benchmark event ([model-upstream](#model-upstream)). No other
+    workload, container, namespace, size or `--follow` is admitted;
   - `kind get clusters` and `kind get nodes --name <cluster>`;
   - `docker` or `podman` `info` and `stats`;
   - exactly two `exec` commands, only in this cluster's own kind node
@@ -138,10 +141,14 @@ message:
   exit. It may still be benchmarking. With `--probe-model-upstream` and a
   reachable model, the check is `ok` (`model-upstream-reachable`), and the
   earlier restarts stay in the detail.
-- `model-gateway-recovered` (ok): every gateway that restarted is ready
-  again (its startup benchmark passed) and started after its last exit, for
-  example after the model upstream was fixed. The earlier terminations stay
-  in the detail, but the check no longer warns.
+- `model-gateway-recovered` (ok): every gateway that restarted started again
+  after its last exit, and the beginning of its current log holds the
+  `model-benchmark` event it writes once its startup benchmark passed, for
+  example after the model upstream was fixed. The gateway container has no
+  readiness probe, so a running container alone is not enough; without that
+  event the check stays `model-gateway-restarted`. Only the event is looked
+  for; nothing from the log is reported. The earlier terminations stay in
+  the detail.
 - `model-gateway-running`: every gateway container runs without restarts.
   The gateways have no Kubernetes readiness probe, so a running gateway may
   still be benchmarking. Rerun the doctor after a few minutes, or add

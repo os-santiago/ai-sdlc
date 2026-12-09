@@ -489,9 +489,11 @@ def main(argv=None):
     # never reaches standard output, and the report is rebuilt from the
     # written (public) upstream document rather than from in-memory values.
     del summary
-    print(json.dumps(public_report(args.output_dir, args.preset), indent=2, sort_keys=True))
+    report = public_report(args.output_dir, args.preset)
+    print(json.dumps(report, indent=2, sort_keys=True))
     if args.preset == 'local-bridge':
-        warning = bridge_warning('http://%s:%d%s' % (args.bridge_address, args.bridge_port, COMPLETIONS))
+        # The validated document's URL (an IPv6 address is bracketed there).
+        warning = bridge_warning(report['document']['url'])
         if warning:
             print(warning, file=sys.stderr)
     return 0

@@ -232,6 +232,23 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
 
 
 def update_allowed_clients(path, addresses, url):
+    """_update_allowed_clients under an exclusive lock on a stable sibling
+    lock file (never the configuration itself, whose inode the atomic replace
+    changes), so two installers updating the same file never lose an address."""
+    import fcntl
+    path = Path(path).expanduser().absolute()
+    try:
+        lock = os.open(path.parent / ('.' + path.name + '.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise ValueError('Cannot lock --bridge-config %s (its directory must be writable by you)' % path) from None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _update_allowed_clients(path, addresses, url)
+    finally:
+        os.close(lock)
+
+
+def _update_allowed_clients(path, addresses, url):
     """Add the node addresses to the "allowedClients" list of the local model
     service configuration at path. Refuses a link, a file another user owns,
     or a service that does not listen on the upstream's address and port. A
@@ -259,9 +276,10 @@ def update_allowed_clients(path, addresses, url):
             or int(document.get('port', 18090)) != parts.port):
         raise ValueError('--bridge-config %s does not configure the model upstream %s (its address and port differ)'
                          % (path, url))
-    if 'allowedClients' not in document:
+    current = document.get('allowedClients')
+    if current is None or current == []:
+        # No allowlist: the service admits by token (an empty list means none).
         return {'path': str(path), 'changed': False, 'added': [], 'mode': 'token'}
-    current = document['allowedClients']
     if not isinstance(current, list):
         raise ValueError('--bridge-config %s: allowedClients must be a list' % path)
     wanted = [str(ipaddress.ip_address(a)) for a in addresses if a]
