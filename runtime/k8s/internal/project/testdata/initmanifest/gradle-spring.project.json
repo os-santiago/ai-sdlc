@@ -1,0 +1,90 @@
+{
+  "version": "ai-sdlc.project/v1",
+  "repository": "example/gradle-spring",
+  "baseBranch": "main",
+  "verification": {
+    "image": "docker.io/library/eclipse-temurin@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f",
+    "command": [
+      "sh",
+      "-c",
+      "M='app'; s=0; sh ./gradlew --offline --no-daemon :app:test || s=1; { echo '<testsuites>'; for m in $M; do for f in \"$m\"/build/test-results/test/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; exit $s"
+    ],
+    "timeoutSeconds": 600,
+    "cpu": "2",
+    "memory": "3Gi",
+    "ephemeralStorage": "2Gi",
+    "network": "none",
+    "result": {
+      "exitCode": true,
+      "junitPath": "ai-sdlc-junit.xml"
+    },
+    "repeat": 1,
+    "testGlobs": [
+      "app/src/test/**"
+    ],
+    "harnessGlobs": [
+      "build.gradle",
+      "build.gradle.kts",
+      "**/build.gradle",
+      "**/build.gradle.kts",
+      "settings.gradle",
+      "settings.gradle.kts",
+      "gradle.properties",
+      "**/gradle.properties",
+      "gradle/**",
+      "gradlew",
+      "gradlew.bat",
+      "**/src/test/resources/**",
+      "**/src/main/resources/application*"
+    ],
+    "env": {
+      "SPRING_DATASOURCE_URL": "jdbc:postgresql://localhost:5432/orders",
+      "SPRING_DATASOURCE_USERNAME": "test",
+      "SPRING_DATASOURCE_PASSWORD": "test"
+    },
+    "services": [
+      {
+        "name": "app-db",
+        "image": "docker.io/library/postgres@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf",
+        "env": {
+          "POSTGRES_USER": "test",
+          "POSTGRES_PASSWORD": "test",
+          "POSTGRES_DB": "orders",
+          "PGDATA": "/var/lib/postgresql/data/pgdata"
+        },
+        "user": 999,
+        "port": 5432,
+        "readySeconds": 120,
+        "writablePaths": [
+          "/var/lib/postgresql/data",
+          "/var/run/postgresql",
+          "/tmp"
+        ],
+        "cpu": "500m",
+        "memory": "512Mi",
+        "ephemeralStorage": "512Mi"
+      }
+    ]
+  },
+  "publication": {
+    "allow": [
+      "app/src/main/java/**",
+      "app/src/test/java/**"
+    ],
+    "maxChangedFiles": 8,
+    "maxChangedBytes": 65536,
+    "maxFileBytes": 32768
+  },
+  "merge": {
+    "rulesetID": 1,
+    "required": [
+      {
+        "context": "test",
+        "appID": 15368
+      }
+    ],
+    "strictChecks": true,
+    "resolveThreads": true,
+    "humanApprovals": 0
+  }
+}

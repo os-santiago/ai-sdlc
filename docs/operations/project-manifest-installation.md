@@ -8,6 +8,26 @@ for the rules it drives.
 
 ## 1. Write the manifest
 
+To start from a proposal instead of a blank file, let the installer inspect
+the repository (a local checkout, or a temporary shallow clone without
+`--path`). It only reads files; nothing in the repository runs:
+
+```bash
+./install.sh init-manifest --repository OWNER/REPO [--path CHECKOUT] [--output REPO.project.json]
+```
+
+It detects the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go), the
+modules with tests (`--module` to choose), an offline test command with a
+merged JUnit report where the build writes one, conservative test and harness
+globs, PostgreSQL sidecars for Quarkus and Spring datasources (throwaway
+credentials), and the CI job to require (`--check` to choose). The proposal
+keeps every default (no network, required exit code, strict checks, resolved
+threads, zero human approvals). Because the manifest format refuses unknown
+fields, the **review before use** notes go to `REPO.project.json.review.md`
+and to standard error: they name the placeholder `merge.rulesetID`, the
+dependency cache to fill, and anything the tests need that the proposal could
+not provide.
+
 Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sample.project.json)
 (Go) or [`examples/ai-sdlc-sample-python.project.json`](../../examples/ai-sdlc-sample-python.project.json)
 (Python, for [ai-sdlc-sample-python](https://github.com/os-santiago/ai-sdlc-sample-python)):

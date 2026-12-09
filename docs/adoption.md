@@ -52,6 +52,42 @@ token in a file that you pass with `--model-credential-file`:
  "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
 ```
 
+Or generate the document (and, when needed, the credential file, mode
+0600) with a preset. The key is read from an environment variable, a file
+(`--key-file`) or a no-echo prompt, and is never printed:
+
+```bash
+./install.sh model-upstream anthropic --output-dir ~/.config/ai-sdlc            # ANTHROPIC_API_KEY
+./install.sh model-upstream openai-compatible --url https://models.example.com/v1/chat/completions \
+  --model your-model --output-dir ~/.config/ai-sdlc                              # OPENAI_API_KEY, or --no-key
+./install.sh model-upstream local-bridge --output-dir ~/.config/ai-sdlc \
+  --pass-env CLAUDE_CODE_USE_VERTEX --pass-env ANTHROPIC_VERTEX_PROJECT_ID \
+  --pass-env CLOUD_ML_REGION --pass-env GOOGLE_APPLICATION_CREDENTIALS          # Claude CLI with Vertex on the host
+```
+
+The local model service starts the CLI with a minimal environment, so name
+every variable the CLI needs with `--pass-env`. The values stay in the
+host environment of the service and are not written to the configuration.
+A Claude subscription login needs none of these variables.
+
+It prints the flags for `./install.sh local`: `--model-upstream` and, when a
+credential was written, `--model-credential-file`. `plan` takes only
+`--model-upstream`; the credential file is accepted only by `local`. `anthropic` uses Anthropic's OpenAI-compatible endpoint
+(the installation document accepts only the `openai` adapter). `local-bridge`
+also writes the configuration of the
+[local model service](../tools/local_model_service/README.md) and a random
+local token shared by the service and the gateways (not a provider key);
+start the service before installing. Every generated document is checked
+with the installer's own validator.
+
+The service binds to the kind bridge address (`10.89.0.1` by default), which
+exists only once the container network `kind` exists, and `./install.sh local`
+probes the service before it creates the cluster. On a new host, create that
+network first (kind reuses an existing network named `kind`), for example
+`podman network create kind --subnet 10.89.0.0/24` (or `docker network create
+kind --subnet 10.89.0.0/24`). If a `kind` network already exists, read its
+gateway with `podman network inspect kind` and pass it as `--bridge-address`.
+
 Plain HTTP is accepted only for a literal private address. For anything else
 (a private CA, another port), run a relay on the host. See
 [two endpoint forms](operations/model-gateway-adapters.md#two-endpoint-forms).

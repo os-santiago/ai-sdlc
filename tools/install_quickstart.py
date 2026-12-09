@@ -78,11 +78,11 @@ PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
 # while its module or function is absent, quickstart asks for the explicit
 # file instead (--images, --model-upstream, --project-manifest).
 #   Q2: resolve_image_lock(revision_or_tag, include_console, output_dir) -> Path of images.lock.json
-#   Q4: write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None}
-#   Q5: propose_manifest(repository, output) -> Path of the proposed manifest
+#   Q4: install_model_presets.write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None, ...}
+#   Q5: install_init_manifest.write_proposal(repository, output) -> Path of the proposed manifest
 SEAMS = {'images': ('install_images*', 'resolve_image_lock'),
-         'model': ('model_presets', 'write_preset'),
-         'manifest': ('init_manifest', 'propose_manifest')}
+         'model': ('install_model_presets', 'write_preset'),
+         'manifest': ('install_init_manifest', 'write_proposal')}
 
 
 def seam(name):
@@ -484,8 +484,14 @@ def materialize(answers, workdir):
             files['modelCredentialFile'] = Path(generated['modelCredentialFile'])
     if answers.get('generateManifest'):
         proposed = workdir / 'project-manifest.proposed.json'
-        if not proposed.is_file():
-            proposed = Path(seam('manifest')(answers['repository'], output=proposed))
+        review = proposed.with_name(proposed.name + '.review.md')
+        # Only a complete pair (manifest and its notes) counts as proposed.
+        if not (proposed.is_file() and review.is_file()):
+            proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
+            # A generated manifest is a proposal: stop so it is reviewed before
+            # anything is installed; the rerun reuses the (edited) proposal.
+            raise ValueError('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
+                             + ' (notes: ' + str(review) + '), then run the same quickstart command again')
         files['projectManifest'] = proposed
     files.setdefault('images', install.LOCAL / 'images.lock.json')
     return files
