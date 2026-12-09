@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import re
 
+import install_container_run
+
 REFERENCES = ('os-santiago/homedir', 'os-santiago/saferus')
 MAX_BYTES = 16384
 MERGE_NAME = 'AI-SDLC low-risk merge protection'
@@ -68,9 +70,9 @@ def reviewed(repository, manifest):
 
 def compile_installation(run, provider, image, policy, manifest):
     """Compile with the pinned migrator; it refuses references and mismatches."""
-    result = run([provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
-                  'compile-project-installation'], input=json.dumps({'policy': policy, 'manifest': manifest}),
-                 capture_output=True)
+    result = install_container_run.run(run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
+                                             'compile-project-installation'],
+                                       input=json.dumps({'policy': policy, 'manifest': manifest}), capture_output=True)
     if len(result.stdout) > 4 * MAX_BYTES:
         raise ValueError('Project installation output exceeded its bound')
     compiled = json.loads(result.stdout)
