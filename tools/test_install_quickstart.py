@@ -349,8 +349,9 @@ class CheckoutImageTests(PrerequisiteFixture):
             return completed(0, ' M tools/install.py\0?? runtime/k8s/new.yaml\0')
         self.assertEqual(quickstart.checkout_modified(Path('/checkout'), runner),
                          ['tools/install.py', 'runtime/k8s/new.yaml'])
-        self.assertEqual(calls[0][:6], ['git', '-C', '/checkout', 'status', '--porcelain', '-z'])
-        self.assertEqual(calls[0][7:], ['runtime/k8s', 'tools', 'install.sh', '.github/workflows/containers.yml'])
+        self.assertEqual(calls[0][:8], ['git', '--no-optional-locks', '-C', '/checkout', 'status', '--porcelain', '-z',
+                                        '--untracked-files=all'])
+        self.assertEqual(calls[0][9:], ['runtime/k8s', 'tools', 'install.sh', '.github/workflows/containers.yml'])
         self.assertEqual(quickstart.checkout_modified(Path('/checkout'), lambda *a, **k: completed(0, '')), [])
         self.assertIsNone(quickstart.checkout_modified(Path('/checkout'), lambda *a, **k: completed(128, '')))
 

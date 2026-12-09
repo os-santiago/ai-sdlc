@@ -522,9 +522,14 @@ def checkout_modified(root=None, runner=subprocess.run):
     modified input means the installed code would differ from the images."""
     import install_images_auto
     root = root or install.ROOT
+    # --untracked-files=all: the user's status.showUntrackedFiles must not hide
+    # new files (or files inside new directories); --no-optional-locks: the
+    # check never refreshes .git/index. Ignored files are not counted, which
+    # matches what CI builds the images from.
     paths = ['/'.join(parts) for parts in install_images_auto.CONTAINER_INPUTS]
     try:
-        result = runner(['git', '-C', str(root), 'status', '--porcelain', '-z', '--', *paths],
+        result = runner(['git', '--no-optional-locks', '-C', str(root), 'status', '--porcelain', '-z',
+                         '--untracked-files=all', '--', *paths],
                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
