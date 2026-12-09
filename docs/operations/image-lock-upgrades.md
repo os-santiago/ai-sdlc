@@ -8,6 +8,11 @@ successful `containers` publication on `main`:
 python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA --output /tmp/reviewed-ai-sdlc-images
 ```
 
+To find the run and revision automatically (from the checkout, a release tag or
+a main commit) with the same verification, use `tools/install_images_auto.py`
+or `./install.sh local --images auto`; see
+[automatic image lock](../installation.md#automatic-image-lock).
+
 Use Python 3 on Linux and an authenticated `gh` CLI with read access to the
 repository's Actions artifacts. Both identifiers are explicit: the tool never
 selects an implicit latest build or accepts PR/build-branch artifacts. The output
