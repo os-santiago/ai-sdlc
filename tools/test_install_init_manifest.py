@@ -511,7 +511,7 @@ class OutputTests(unittest.TestCase):
             answers = {'profile': 'maintenance', 'repository': 'example/x', 'generateManifest': True,
                        'images': str(workdir / 'images.lock.json')}
             with patch.object(install_quickstart, 'seam', return_value=proposal):
-                with self.assertRaisesRegex(ValueError, 'REVIEW BEFORE USE'):
+                with self.assertRaisesRegex(install_quickstart.ReviewStop, 'REVIEW BEFORE USE'):
                     install_quickstart.materialize(dict(answers), workdir)
                 files = install_quickstart.materialize(dict(answers), workdir)
                 self.assertEqual(files['projectManifest'], workdir / 'project-manifest.proposed.json')
@@ -527,7 +527,7 @@ class OutputTests(unittest.TestCase):
                 self.assertEqual(calls, [True])
                 # Removing the manifest asks for a new proposal; notes alone do not count.
                 proposed.unlink()
-                with self.assertRaisesRegex(ValueError, 'REVIEW BEFORE USE'):
+                with self.assertRaisesRegex(install_quickstart.ReviewStop, 'REVIEW BEFORE USE'):
                     install_quickstart.materialize(dict(answers), workdir)
                 self.assertEqual(calls, [True, True])
 
