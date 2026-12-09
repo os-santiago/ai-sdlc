@@ -79,8 +79,8 @@ export function LotsChart({ lots, t }: { lots: FactoryLots; t: Translate }) {
                 </Tr>
               </Thead>
               <Tbody>
-                {lots.deliveries.map((delivery) => (
-                  <Tr key={`${delivery.lane}:${delivery.time}`}>
+                {lots.deliveries.map((delivery, index) => (
+                  <Tr key={`${delivery.lane}:${delivery.time}:${delivery.attempt || 1}:${delivery.leadTimeMs}:${index}`}>
                     <Td dataLabel={t('fx.col.merged')}>{stamp(delivery.time)}</Td>
                     <Td dataLabel={t('fx.col.flow')} title={delivery.lane}>{laneName(delivery.lane, delivery.issue)}</Td>
                     <Td dataLabel={t('fx.col.attempt')}>{delivery.attempt || 1}</Td>

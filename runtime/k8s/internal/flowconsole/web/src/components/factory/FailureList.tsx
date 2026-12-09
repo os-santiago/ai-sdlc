@@ -17,7 +17,7 @@ export function FailureList({ failures, t }: { failures: FactoryFailure[]; t: Tr
         ) : (
           <ul className="aisf-failure-list">
             {failures.map((failure) => (
-              <li key={`${failure.category}:${failure.cause}`}>
+              <li key={JSON.stringify([failure.category, failure.station, failure.cause])}>
                 <span className="aisf-failure-name" title={t('fx.origin', { station: stationLabel(failure.station, t) })}>
                   {categoryLabel(failure.category, t)}
                 </span>

@@ -42,7 +42,7 @@ export default function App() {
 
   useEffect(() => {
     const onHashChange = () => {
-      if (window.location.hash === '#factory' || window.location.hash === '#timeline') setView(readView());
+      if (window.location.hash !== '#main-content') setView(readView());
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);

@@ -16,7 +16,7 @@ export function TimelinePage({ t }: { t: Translate }) {
         <EmptyStateBody>{t('pf.migration.body')}</EmptyStateBody>
         <EmptyStateFooter>
           <EmptyStateActions>
-            <Button component="a" href="/" variant="primary">
+            <Button component="a" href="/?view=timeline" variant="primary">
               {t('pf.migration.action')}
             </Button>
           </EmptyStateActions>
