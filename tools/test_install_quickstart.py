@@ -439,9 +439,15 @@ class QuickstartFlowTests(Fixture):
                 self.assertRaises(ValueError) as refused:
             quickstart.release_revision_check(lock, answers)
         message = str(refused.exception)
-        for text in ('release latest', requested[:12], image[:12], head[:12], 'git checkout latest',
+        for text in ('release latest', requested[:12], image[:12], head[:12], 'git checkout ' + requested,
                      '--allow-release-mismatch', 'omit --release'):
             self.assertIn(text, message)
+        # The resolved tag is named, never the `latest` selector.
+        (lock_dir / 'resolution.json').write_text(json.dumps({'requestedRevision': requested, 'imageRevision': image,
+                                                              'requestedTag': 'v0.1.0-alpha.2'}))
+        with patch.object(quickstart, 'installer_revision', return_value=head), \
+                self.assertRaisesRegex(ValueError, r'git checkout v0\.1\.0-alpha\.2\)'):
+            quickstart.release_revision_check(lock, answers)
         # Unknown installer revision (not a Git checkout): refused the same way.
         with patch.object(quickstart, 'installer_revision', return_value=None), \
                 self.assertRaisesRegex(ValueError, 'unknown revision'):

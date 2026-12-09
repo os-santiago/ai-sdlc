@@ -411,6 +411,22 @@ class ResolveImageLockTests(Base):
         finally:
             os.umask(previous)
 
+    def test_inaccessible_base_is_refused_and_concurrent_creation_tolerated(self):
+        base = Path(self.directory.name)
+        dangling = base / 'dangling'
+        dangling.symlink_to(base / 'missing')
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(dangling)}), self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock('latest', True, api=NoNetwork())
+        # A directory created by a concurrent resolution between the check and mkdir is accepted.
+        original = Path.mkdir
+
+        def racing(path, *args, **kwargs):
+            original(path, mode=0o700)
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'mkdir', racing):
+            self.assertEqual(auto.private_state_root(create=True), auto.state_root())
+        self.assertTrue(auto.state_root().is_dir())
+
     def test_installer_creates_its_state_parent_private(self):
         source = (Path(__file__).resolve().parent / 'install.py').read_text()
         self.assertIn("state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)", source)

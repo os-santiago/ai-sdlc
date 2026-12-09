@@ -533,12 +533,13 @@ def installer_revision():
 def release_revision_check(lock, answers):
     """Refuse (or, with allowReleaseMismatch, warn about) release images that
     were not resolved for the commit the installer, chart and migrations come
-    from. Without --release the checkout's own images are used, so nothing
-    is compared."""
-    requested = image = None
+    from. Without --release the committed lock (or --images) is used and
+    nothing is compared."""
+    requested = image = tag = None
     try:
         resolution = json.loads((Path(lock).parent / 'resolution.json').read_text())
         requested, image = resolution.get('requestedRevision'), resolution.get('imageRevision')
+        tag = resolution.get('requestedTag')
     except (OSError, ValueError, AttributeError):
         pass
     if not isinstance(requested, str):
@@ -554,8 +555,11 @@ def release_revision_check(lock, answers):
               'installer, chart and migrations come from the checkout'
               % (release, (requested or 'unknown')[:12], (image or requested or 'unknown')[:12],
                  head[:12] if head else 'an unknown revision (not a Git checkout)'))
-    remedy = ('run ./install.sh from a checkout of that tag (git checkout %s), or omit --release to install the '
-              'images of this checkout' % release)
+    # The resolved tag (not a selector such as `latest`), else the full commit.
+    target = tag if isinstance(tag, str) and tag != 'latest' and re.fullmatch(r'v[0-9][0-9A-Za-z.+-]{0,63}', tag) \
+        else requested if isinstance(requested, str) and re.fullmatch(r'[0-9a-f]{40}', requested) else release
+    remedy = ('run ./install.sh from a checkout of that release (git checkout %s), or omit --release to install '
+              'the committed or --images lock instead' % target)
     if answers.get('allowReleaseMismatch'):
         print('WARNING: ' + detail + '. Continuing because of --allow-release-mismatch; recommended: ' + remedy + '.',
               file=sys.stderr)

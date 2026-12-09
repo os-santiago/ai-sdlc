@@ -139,12 +139,15 @@ command; it reuses the reviewed proposal. Automation should treat status 3
 as a stop, not an error (Ansible: `failed_when: result.rc not in [0, 3]`). If the proposal exists but its notes
 were removed, quickstart refuses instead of regenerating over your edits.
 
-Without `--release`, quickstart installs the images of the installer
-checkout's own commit. `--release TAG` (or `latest`) resolves the images of
+Without `--release`, quickstart installs the lock given with `--images`, or by
+default the lock committed in the checkout
+(`runtime/k8s/deploy/local/images.lock.json`); no revision is compared.
+`--release TAG` (or `latest`) resolves the images of
 that release, while the installer, chart and migrations still come from the
 checkout. When the release commit is not the checkout's `HEAD` (or the
 checkout revision is unknown), quickstart refuses and recommends running
-`./install.sh` from a checkout of that tag (`git checkout TAG`).
+`./install.sh` from a checkout of that release (`git checkout` the resolved tag,
+or its full commit).
 `--allow-release-mismatch` (recorded as `allowReleaseMismatch`) turns the
 refusal into a warning and installs anyway.
 

@@ -375,9 +375,14 @@ def private_state_root(create=False):
               'fix its ownership or mode, or pass --output DIR')
     try:
         if create and not os.path.lexists(base):
-            base.mkdir(parents=True, mode=0o700)
+            # exist_ok: a concurrent resolution may create it first; the
+            # checks below apply to whatever is there.
+            base.mkdir(parents=True, mode=0o700, exist_ok=True)
         info = base.stat()
     except FileNotFoundError:
+        if create:
+            # For example a symbolic link whose target is missing.
+            raise CachedLockInvalid('the state directory ' + str(base) + ' is not accessible; fix it or pass --output DIR') from None
         return root
     except OSError as exc:
         raise CachedLockInvalid('cannot prepare the state directory ' + str(base) + ' (' + type(exc).__name__ + ')') from None
@@ -388,7 +393,10 @@ def private_state_root(create=False):
         path = path / name
         try:
             if create and not os.path.lexists(path):
-                path.mkdir(mode=0o700)
+                try:
+                    path.mkdir(mode=0o700)
+                except FileExistsError:
+                    pass   # created concurrently: checked below like any existing one
             info = path.lstat()
         except FileNotFoundError:
             return root
