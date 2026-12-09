@@ -171,43 +171,23 @@
   font-size: var(--pf-t--global--font--size--sm);
 }
 
-.aisf-flow-list {
-  display: grid;
-  gap: var(--pf-t--global--spacer--sm);
-}
-
-.aisf-flow {
-  border-block-end: 1px solid var(--pf-t--global--border--color--default);
-  padding-block-end: var(--pf-t--global--spacer--sm);
-}
-
-.aisf-flow-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--pf-t--global--spacer--sm);
-  text-align: start;
-}
-
 .aisf-flow-name {
   font-weight: var(--pf-t--global--font--weight--body--bold);
 }
 
-.aisf-flow-what {
-  overflow-wrap: anywhere;
-}
-
 .aisf-progress-block {
   display: flex;
-  flex-basis: 100%;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--pf-t--global--spacer--sm);
+  min-width: 12rem;
 }
 
 .aisf-progress-bar {
   display: inline-flex;
-  width: 7rem;
+  flex: 1 1 6rem;
+  min-width: 5rem;
+  max-width: 14rem;
   height: 0.55rem;
   overflow: hidden;
   border-radius: 999px;

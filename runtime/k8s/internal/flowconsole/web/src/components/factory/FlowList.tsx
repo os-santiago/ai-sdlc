@@ -6,10 +6,10 @@ import {
   DescriptionListDescription,
   DescriptionListGroup,
   DescriptionListTerm,
-  ExpandableSection,
   Label
 } from '@patternfly/react-core';
-import type { ReactNode } from 'react';
+import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
+import { useState, type ReactNode } from 'react';
 import { dur, stamp } from '../../format';
 import type { Translate } from '../../i18n';
 import type { FactoryFlow } from '../../types';
@@ -57,24 +57,15 @@ function progressBar(flow: FactoryFlow, t: Translate) {
   );
 }
 
-function flowSummary(flow: FactoryFlow, t: Translate) {
-  const state = outcome(flow, t);
+function detailText(flow: FactoryFlow, t: Translate): string {
   let what = categoryLabel(flow.category, t);
   if (flow.outcome === 'in-progress') what = t('fx.at', { station: stationLabel(flow.station, t), state: t(`fx.state.${flow.state || 'queued'}`) });
   else if (flow.outcome === 'failed') what += ` · ${causeLabel(flow.cause, t)}`;
-  return (
-    <span className="aisf-flow-summary">
-      <span className="aisf-flow-name" title={flow.lane}>{laneName(flow.lane, flow.issue)}</span>
-      <Label color={state.color} isCompact>{state.text}</Label>
-      <span className="aisf-flow-what">{what}</span>
-      <span className="aisf-muted">
-        {(flow.repaired ? `${t('fx.repaired')} · ` : '')}
-        {(flow.attempts || 1) === 1 ? t('fx.attempts.one') : t('fx.attempts', { n: flow.attempts })}
-        {flow.leadTimeMs !== undefined && flow.leadTimeMs !== null ? ` · ${t('fx.leadof', { d: dur(flow.leadTimeMs) })}` : ''}
-      </span>
-      {progressBar(flow, t)}
-    </span>
-  );
+  return what;
+}
+
+function metaText(flow: FactoryFlow, t: Translate): string {
+  return `${flow.repaired ? `${t('fx.repaired')} · ` : ''}${(flow.attempts || 1) === 1 ? t('fx.attempts.one') : t('fx.attempts', { n: flow.attempts })}`;
 }
 
 function DetailRow({ term, children }: { term: string; children: ReactNode }) {
@@ -116,6 +107,17 @@ function FlowDetail({ flow, t }: { flow: FactoryFlow; t: Translate }) {
 
 export function FlowList({ flows, totalFlows, t }: FlowListProps) {
   const shown = flows.slice(0, 200);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+
+  const toggle = (lane: string) => {
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(lane)) next.delete(lane);
+      else next.add(lane);
+      return next;
+    });
+  };
+
   return (
     <Card isFullHeight>
       <CardTitle>
@@ -123,12 +125,58 @@ export function FlowList({ flows, totalFlows, t }: FlowListProps) {
       </CardTitle>
       <CardBody>
         <p className="aisf-muted">{t('fx.flows.sub')}</p>
-        <div className="aisf-flow-list">
-          {shown.map((flow) => (
-            <ExpandableSection key={flow.lane} className="aisf-flow" toggleContent={flowSummary(flow, t)}>
-              <FlowDetail flow={flow} t={t} />
-            </ExpandableSection>
-          ))}
+        <div className="aisf-table-scroll">
+          <Table aria-label={t('fx.flows')} variant="compact" gridBreakPoint="grid-lg">
+            <Thead>
+              <Tr>
+                <Th screenReaderText={t('fx.flows.sub')} />
+                <Th>{t('fx.col.flow')}</Th>
+                <Th>{t('fx.col.state')}</Th>
+                <Th width={30}>{t('fx.col.detail')}</Th>
+                <Th>{t('fx.col.attempts')}</Th>
+                <Th>{t('fx.col.lead')}</Th>
+                <Th width={30}>{t('fx.col.progress')}</Th>
+              </Tr>
+            </Thead>
+            {shown.map((flow, rowIndex) => {
+              const state = outcome(flow, t);
+              const isOpen = expanded.has(flow.lane);
+              return (
+                <Tbody key={flow.lane} isExpanded={isOpen}>
+                  <Tr>
+                    <Td
+                      expand={{
+                        rowIndex,
+                        isExpanded: isOpen,
+                        onToggle: () => toggle(flow.lane),
+                        expandId: `flow-${flow.lane}`
+                      }}
+                    />
+                    <Td dataLabel={t('fx.col.flow')} modifier="nowrap">
+                      <span className="aisf-flow-name" title={flow.lane}>{laneName(flow.lane, flow.issue)}</span>
+                    </Td>
+                    <Td dataLabel={t('fx.col.state')} modifier="nowrap">
+                      <Label color={state.color} isCompact>{state.text}</Label>
+                    </Td>
+                    <Td dataLabel={t('fx.col.detail')}>
+                      {detailText(flow, t)}{' '}
+                      <span className="aisf-muted">{metaText(flow, t)}</span>
+                    </Td>
+                    <Td dataLabel={t('fx.col.attempts')} modifier="nowrap">{flow.attempts || 1}</Td>
+                    <Td dataLabel={t('fx.col.lead')} modifier="nowrap">
+                      {flow.leadTimeMs !== undefined && flow.leadTimeMs !== null ? dur(flow.leadTimeMs) : '–'}
+                    </Td>
+                    <Td dataLabel={t('fx.col.progress')}>{progressBar(flow, t)}</Td>
+                  </Tr>
+                  <Tr isExpanded={isOpen}>
+                    <Td colSpan={7}>
+                      <FlowDetail flow={flow} t={t} />
+                    </Td>
+                  </Tr>
+                </Tbody>
+              );
+            })}
+          </Table>
         </div>
       </CardBody>
     </Card>
