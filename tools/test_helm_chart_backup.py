@@ -257,6 +257,14 @@ printf '%s\n' "$@" > "$STUB_LOG.argv"
 printf '%s' "${PGPASSWORD-<unset>}" > "$STUB_LOG.password"
 [ -z "${STUB_DUMP_FAIL:-}" ] || exit 1
 [ -z "${STUB_SLEEP:-}" ] || sleep "$STUB_SLEEP"
+# Holds the owner until the test opens the gate (bounded at 60 seconds).
+if [ -n "${STUB_GATE:-}" ]; then
+  waited=0
+  while [ ! -e "$STUB_GATE" ] && [ "$waited" -lt 600 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+fi
 for arg in "$@"; do
   case "$arg" in --file=*) file="${arg#--file=}" ;; esac
 done
@@ -299,6 +307,47 @@ for arg in "$@"; do
   fi
 done
 exit $status
+'''
+
+STUB_MKDIR_NOT_EXCLUSIVE = r'''#!/bin/sh
+# Like uutils coreutils mkdir (Ubuntu 26.04) when runs race to create the
+# same directory: it reports success when the directory already exists.
+for arg in "$@"; do last="$arg"; done
+%s "$@" 2> /dev/null || [ -d "$last" ]
+'''
+
+STUB_MV_LOSES_LOCK = r'''#!/bin/sh
+# Before the run records its deadline, another run removes its lock and
+# takes the volume, as a reclaim that read a wrong deadline would.
+for arg in "$@"; do
+  case "$arg" in
+    */deadline.tmp)
+      lock="${arg%%/deadline.tmp}"
+      %s -rf -- "$lock"
+      mkdir "$lock"
+      echo other-run > "$lock/owner"
+      ;;
+  esac
+done
+exec %s "$@"
+'''
+
+STUB_FAIL_FULL = r'''#!/bin/sh
+# Fails like a full volume when an argument matches the glob $STUB_FULL_PATTERN.
+for arg in "$@"; do
+  # shellcheck disable=SC2254
+  case "$arg" in
+    $STUB_FULL_PATTERN)
+      echo "%(name)s: cannot create '$arg': No space left on device" >&2
+      exit 1
+      ;;
+  esac
+done
+exec %(real)s "$@"
+'''
+
+STUB_OD_EMPTY = r'''#!/bin/sh
+exit 0
 '''
 
 STUB_PSQL = r'''#!/bin/sh
@@ -602,6 +651,105 @@ class BackupScriptTests(unittest.TestCase):
         self.assertTrue(lock.is_dir(), 'the other run\'s lock was removed')
         self.assertIsNone(self.stub_log('.argv'))
 
+    def run_contenders(self, count):
+        """Starts count runs at once. Whoever owns the volume waits in pg_dump
+        until the others have finished (or 10 seconds passed), so a slow start
+        cannot turn a refused run into a later, legitimate owner."""
+        gate = Path(str(self.log) + '.gate')
+        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_GATE': str(gate)})
+        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(count)]
+        limit = time.time() + 10
+        while sum(run.poll() is not None for run in runs) < count - 1 and time.time() < limit:
+            time.sleep(0.05)
+        gate.touch()
+        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
+        for run in runs:
+            run.stdout.close()
+            run.stderr.close()
+        return results
+
+    def install_stub(self, name, body):
+        stub = self.bin / name
+        stub.write_text(body)
+        stub.chmod(0o755)
+
+    def test_a_held_lock_is_refused_even_when_mkdir_reports_success(self):
+        """mkdir alone does not make a run the owner: the owner file decides."""
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'owner').write_text('other-run\n')
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) + 3600))
+        self.install_stub('mkdir', STUB_MKDIR_NOT_EXCLUSIVE % shutil.which('mkdir'))
+        result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('holds the volume lock', result.stderr)
+        self.assertEqual((lock / 'owner').read_text(), 'other-run\n')
+        self.assertTrue((lock / 'deadline').exists())
+        self.assertIsNone(self.stub_log('.argv'))
+
+    def test_a_run_that_loses_its_lock_fails_cleanly_and_leaves_the_new_owners_lock(self):
+        lock = self.dir / LOCK
+        self.install_stub('mv', STUB_MV_LOSES_LOCK % (shutil.which('rm'), shutil.which('mv')))
+        result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, 'backup: another backup or restore holds the volume lock\n')
+        self.assertEqual((lock / 'owner').read_text(), 'other-run\n', "the new owner's lock was removed")
+        self.assertIsNone(self.stub_log('.argv'))
+
+    def assert_volume_untouched(self):
+        self.assertFalse((self.dir / LOCK).exists(), 'the lock was left behind')
+        self.assertEqual([p for p in self.backups() if p.endswith('.partial') or '.owner-' in p], [])
+        self.assertIsNone(self.stub_log('.argv'))
+
+    def test_a_claim_that_fails_on_a_full_volume_reports_it_and_leaves_no_lock(self):
+        self.install_stub('ln', STUB_FAIL_FULL % {'name': 'ln', 'real': shutil.which('ln')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/owner')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot take the volume lock', result.stderr)
+        self.assertIn('No space left on device', result.stderr)
+        self.assertNotIn('holds the volume lock', result.stderr)
+        self.assert_volume_untouched()
+        (self.bin / 'ln').unlink()
+        retried = self.run_backup()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(len(self.dumps()), 1)
+
+    def test_a_token_that_cannot_be_written_fails_before_the_lock(self):
+        self.install_stub('cat', STUB_FAIL_FULL % {'name': 'cat', 'real': shutil.which('cat')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/.ai-sdlc-backup.owner-*')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot write the lock token to the backup volume', result.stderr)
+        self.assert_volume_untouched()
+
+    def test_a_missing_random_token_is_refused(self):
+        self.install_stub('od', STUB_OD_EMPTY)
+        result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot read a random lock token', result.stderr)
+        self.assert_volume_untouched()
+
+    def test_a_deadline_that_cannot_be_recorded_is_reported_and_releases_the_lock(self):
+        self.install_stub('mv', STUB_FAIL_FULL % {'name': 'mv', 'real': shutil.which('mv')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/deadline')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot record the lock deadline', result.stderr)
+        self.assertIn('No space left on device', result.stderr)
+        self.assertNotIn('holds the volume lock', result.stderr)
+        self.assert_volume_untouched()
+
+    def test_concurrent_runs_never_share_the_volume_when_mkdir_is_not_exclusive(self):
+        """Every run's mkdir succeeds, as with uutils mkdir: only one run owns the volume."""
+        self.install_stub('mkdir', STUB_MKDIR_NOT_EXCLUSIVE % shutil.which('mkdir'))
+        lock = self.dir / LOCK
+        results = self.run_contenders(6)
+        self.assertEqual(len([r for r in results if r[0] == 0]), 1, results)
+        for code, _, err in results:
+            if code != 0:
+                self.assertEqual(err, 'backup: another backup or restore holds the volume lock\n', results)
+        self.assertEqual(len(self.dumps()), 1)
+        self.assertFalse(lock.exists())
+
     @unittest.skipIf(os.geteuid() == 0, 'root can write any file')
     def test_a_run_that_cannot_write_the_reclaim_file_still_reclaims(self):
         lock = self.dir / LOCK
@@ -625,13 +773,7 @@ class BackupScriptTests(unittest.TestCase):
         lock = self.dir / LOCK
         lock.mkdir()
         (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
-        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '2'})
-        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True) for _ in range(6)]
-        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
-        for run in runs:
-            run.stdout.close()
-            run.stderr.close()
+        results = self.run_contenders(6)
         winners = [r for r in results if r[0] == 0]
         self.assertEqual(len(winners), 1, results)
         for code, _, err in results:

@@ -197,10 +197,42 @@ archive_complete() {
 # with POSIX locks, which need a writable descriptor for an exclusive lock),
 # and read-only otherwise, so a run with another UID in the volume's group
 # can still reclaim on local storage.
+#
+# mkdir alone does not make a run the owner: some mkdir implementations
+# (uutils coreutils, the default on Ubuntu 26.04) report success to every
+# run that races to create the same directory. The owner is the one run
+# whose token file is then hard-linked as the lock's owner file. link(2) is
+# atomic and fails if the name exists, also on NFS, and the token is written
+# outside the lock first, so a full volume fails that write, visibly,
+# before the lock is touched. Whatever ln reports, the owner file's content
+# decides: a run that finds another run's token fails without touching the
+# lock. The exit handler removes the lock only while the owner file holds
+# this run's token, so a run that has lost its lock never removes another
+# run's lock. $$ is the same in every pod, so the token is random.
 lock="$dir/.ai-sdlc-backup.lock"
 margin=300
 legacy=86400
 now="$(date +%s)"
+random="$(od -An -N8 -tx1 /dev/urandom 2> /dev/null | tr -d ' \n')"
+[ "${#random}" -eq 16 ] || fail "cannot read a random lock token from /dev/urandom"
+token="$now.$random"
+# Not a .partial name: the owner removes partial files, and a run that is
+# still writing its token must not lose it. A token file outlives a run only
+# if the run is killed between writing it and linking it, and holds no data.
+tokenfile="$dir/.ai-sdlc-backup.owner-$random"
+trap 'rm -f -- "$tokenfile"' EXIT
+printf '%s\n' "$token" > "$tokenfile" || true
+[ "$(cat "$tokenfile" 2> /dev/null)" = "$token" ] ||
+  fail "cannot write the lock token to the backup volume; check that it is writable and not full"
+owned() {
+  [ "$(cat "$lock/owner" 2> /dev/null)" = "$token" ]
+}
+release() {
+  rm -f -- "$tokenfile"
+  if owned; then
+    rm -rf -- "$lock"
+  fi
+}
 if ! mkdir "$lock" 2> /dev/null; then
   reclaim="$dir/.ai-sdlc-backup.reclaim"
   if [ ! -e "$reclaim" ] || [ -w "$reclaim" ]; then
@@ -226,12 +258,30 @@ if ! mkdir "$lock" 2> /dev/null; then
   fi
   exec 9>&-
 fi
-trap 'rm -rf -- "$lock"' EXIT
+claim_error="$(ln -- "$tokenfile" "$lock/owner" 2>&1)" || true
+rm -f -- "$tokenfile"
+if ! owned; then
+  [ ! -s "$lock/owner" ] || fail "another backup or restore holds the volume lock"
+  # No owner file: the claim failed for another reason, such as a full
+  # volume. Remove the directory this run created, only while it is empty.
+  rmdir -- "$lock" 2> /dev/null || true
+  fail "cannot take the volume lock: ${claim_error:-no owner file was created}"
+fi
+trap 'release' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf '%s\n' "$((now + stale))" > "$lock/deadline.tmp"
-mv -- "$lock/deadline.tmp" "$lock/deadline"
+if ! deadline_error="$(
+  {
+    printf '%s\n' "$((now + stale))" > "$lock/deadline.tmp" &&
+      mv -- "$lock/deadline.tmp" "$lock/deadline"
+  } 2>&1
+)"; then
+  # The lock can only have changed hands if it was removed by hand or
+  # reclaimed by a run that read a wrong deadline.
+  owned || fail "another backup or restore holds the volume lock"
+  fail "cannot record the lock deadline: $deadline_error"
+fi
 
 if [ "$mode" = restore ]; then
   # Restore: replace the database's objects and rows with the archive's, in
