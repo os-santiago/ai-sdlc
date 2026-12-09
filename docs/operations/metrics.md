@@ -50,6 +50,7 @@ credentials or error text.
 | `ai_sdlc_publication_reconciliations_total` | counter | `effect`, `outcome` | Each read-only reconciliation of an uncertain publication effect |
 | `ai_sdlc_merge_reconciliations_total` | counter | `outcome` | Each read-only reconciliation of an uncertain merge effect |
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
+| `ai_sdlc_already_satisfied_reviews_total` | counter | `outcome` | Each independent reviewer confirmation of an already-satisfied verification decision (verifier; see below) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
@@ -130,6 +131,22 @@ deployer `deployment` and `deployment-completion-dispatch`.
 A refusal is counted as a stop because the log treats it as one. To separate
 controller faults from verdicts, filter `stage=~"refused.*"`.
 
+### Already-satisfied confirmations
+
+`ai_sdlc_already_satisfied_reviews_total{outcome}` counts each time the
+verifier asked the independent reviewer to confirm an `already-satisfied`
+decision (issue #1102, only with verification repair enabled): `confirmed`
+(the stop stays `already-satisfied`), `disagreed` (it becomes the repairable
+`no-failing-test` refusal) or `uncertain` (no usable answer; the stop stays).
+Read against `ai_sdlc_stops_total{loop="verification",stage="already-satisfied"}`
+and the installed generator model, a rising share of already-satisfied stops
+or of disagreements is the sign of a generator that writes passing tests
+instead of doing the work.
+
+```promql
+increase(ai_sdlc_already_satisfied_reviews_total{outcome="disagreed"}[1d])
+```
+
 ### Model calls
 
 `ai_sdlc_model_calls_total{role,outcome}` and
@@ -137,7 +154,8 @@ controller faults from verdicts, filter `stage=~"refused.*"`.
 broker sends to the model gateway sidecar. `role` is `generator` (candidate
 and repair generation, in the worker) or `reviewer` (independent review, in
 the verifier). The histogram buckets are 1, 2.5, 5, 10, 20, 30, 60, 90, 120,
-180, 300, 450 and 600 seconds.
+180, 300, 450 and 600 seconds. The reviewer's one-call confirmation of an
+already-satisfied decision (below) is counted under `reviewer` too.
 
 | `outcome` | Meaning |
 |---|---|
@@ -315,6 +333,7 @@ Expected series per component:
 | `ai_sdlc_merge_waiting` | 5 | 5 (release manager only) |
 | `ai_sdlc_merge_unresolved_review_threads` | 1 | 1 (release manager only) |
 | `ai_sdlc_merge_parked` | 3 | 3 (release manager only) |
+| `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 

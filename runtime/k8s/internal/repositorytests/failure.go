@@ -192,11 +192,13 @@ type failureCollector struct {
 	seen      map[SourceLocation]bool // by position (failuresummary.Position)
 	missing   bool
 	truncated bool
-	// unresolved records a missing-dependency line, cut or not, and
-	// compiler any sign of a compiler error (a named location, a cap, an
-	// error line the patterns miss): MissingDependencies reads both.
-	unresolved bool
-	compiler   bool
+	// missing records a missing-dependency line kept whole, markerCut one
+	// cut at the capture bound (its tail, which could hold anything, is
+	// gone), and compiler any sign of a compiler error (a named location, a
+	// cap, an error line the patterns miss): MissingDependencies reads all
+	// three (issue #1092).
+	markerCut bool
+	compiler  bool
 	// files and filesTruncated build CompileErrors, only when locate is set.
 	locate         bool
 	files          map[string]bool
@@ -214,11 +216,13 @@ func newFailureCollector(workspace string, literals []string) *failureCollector 
 // is gone.
 func (f *failureCollector) line(text string, cut bool) {
 	if missingDependencyLine(text) {
-		f.unresolved = true
 		if !cut {
 			f.missing = true
-		} else if f.locate {
-			f.filesTruncated = true
+		} else {
+			f.markerCut = true
+			if f.locate {
+				f.filesTruncated = true
+			}
 		}
 	}
 	var m []string
@@ -317,13 +321,16 @@ func (f *failureCollector) compileErrors() *CompileErrors {
 }
 
 // missingDependencies reports whether a failed run's output named an
-// artifact missing from the offline cache (MissingDependencyMarkers) and no
-// sign of a compiler error at all: the same condition under which the CI
-// tool's build_test runs its base-dependency check (MavenSummary
-// .MissingDependencies without a compiler error). See Run.MissingDependencies
+// artifact missing from the offline cache (MissingDependencyMarkers) on a
+// line the capture kept whole, cut no marker line, and showed no sign of a
+// compiler error at all: the condition under which the CI tool's build_test
+// runs its base-dependency check (MavenSummary.MissingDependencies without a
+// compiler error), made strict about the capture bound. A marker line cut at
+// maxCapturedLine bytes lost its tail, so the evidence is incomplete and the
+// failure stays a candidate failure (issue #1092). See Run.MissingDependencies
 // for its trust boundary.
 func (f *failureCollector) missingDependencies() bool {
-	return f.unresolved && !f.compiler && len(f.files) == 0
+	return f.missing && !f.markerCut && !f.compiler && len(f.files) == 0
 }
 
 // relative names a compiler path: relative to the repository root when it is

@@ -495,9 +495,11 @@ The candidate is now named `candidate-dependencies-unavailable`, instead of
 3. the delta carries at least one accepted
    [dependency version update](#dependency-version-updates). Only a POM
    change makes the candidate resolve anything the baseline did not;
-4. every candidate repetition exits non-zero, but not with 124 (timeout) or
-   125 (a command that could not run). Its output must name an artifact
-   missing from the offline cache and show no sign of a compiler error. The
+4. every candidate repetition exits non-zero, but not with 124 (timeout),
+   125 (a command that could not run) or 128 and above (killed by a signal,
+   since `decide/v8`). Its output must name an artifact missing from the
+   offline cache on a line the capture kept whole, cut no such line (since
+   `decide/v8`), and show no sign of a compiler error. The
    runner reports this as the result's `missingDependencies`, read from the
    same fixed strings that the CI tool's `maven-build-test` and
    `maven-dependencies` tasks grep for their `missingDependencies`. A test
@@ -523,13 +525,16 @@ The outcome is an infrastructure stop, not a refusal:
   verification diagnostic (operator only, untrusted repository output): run=candidate repetition=1 exitCode=1 output="..."
   ```
 
-- the flow console shows the verification as stopped safely (`uncertain`).
-  The verification stop record carries a decision only for a refusal, as for
-  every other stage stop;
+- the flow console shows the verification as stopped safely (`uncertain`)
+  with cause `candidate-dependencies-unavailable`. Since migration 0069 the
+  verification stop record carries this one decision on an uncertain stop
+  (issue #1092); every other uncertain stop still records none;
 - the work can be retried after the overlay is completed. Today that means
   an operator or the trusted resolution stage resolves the missing artifact
   ([candidate overlays](../operations/dependency-cache.md#candidate-overlays)).
-  A retry runs the same candidate again and verifies it normally.
+  The [retry runbook](../operations/verification-repair.md#retry-or-close-after-an-infrastructure-stop)
+  says how to retry and what happens to the work item, which stays open
+  until then.
 
 *Gaming.* The candidate's code runs in the candidate run, so it can print a
 missing-dependency line. The rule cannot make anything pass: both outcomes
@@ -547,6 +552,26 @@ that did not, so the rule does not apply. Such a refusal is not repairable
 anyway, because repair requires a report. Of the two errors, the rule
 therefore prefers the one that cannot hide a failure behind a pass: it falls
 back to `candidate-failed` whenever the evidence is incomplete.
+
+*Precision (issue #1092, `decide/v8`).* "Incomplete" is now strict about two
+cases the first version still admitted:
+
+- a marker line longer than the capture's per-line bound (1024 bytes) is cut.
+  Its tail, which could hold anything, is gone, so a cut marker line no
+  longer counts, even next to a whole one;
+- a run killed by a signal after it printed the line (exit 128 and above,
+  for example 137 after an OOM kill, or 143 after SIGTERM) may have failed
+  for that reason, so it no longer counts.
+
+One imprecision stays, and it costs yield only. The Quarkus bootstrap's
+message is a disjunction: "either its POM could not be resolved from the
+available Maven repositories or the artifact does not have any dependencies
+...". So the marker also matches a deployment artifact that resolved but is
+broken (it declares no dependencies). Such a candidate is stopped as an
+infrastructure outcome instead of being repaired once. The stop passes
+nothing, and the operator's excerpt names the artifact, so the operator can
+tell the two cases apart (an artifact present in the overlay or the cache is
+the broken case) and close the work instead of retrying it.
 
 **Upgrade.** The rule changes the decision rules, so `RulesVersion` is
 `decide/v6`. Commands signed under `decide/v5` no longer verify, so drain the
@@ -636,10 +661,61 @@ qualify:
 - one trivial new test next to `@Disabled` ones: a skipped test is neither
   required nor counted.
 
-The real safeguard is the operator's confirmation, before the issue is
-closed, that the behaviour exists. A reviewer confirmation gate (the
-independent reviewer judging the issue against the base code before the
-stop is named) is a planned follow-up.
+The operator's confirmation, before the issue is closed, stays the final
+safeguard. Since issue #1102 the independent reviewer is asked first.
+
+**Reviewer confirmation (issue #1102).** With verification repair enabled
+(the only installation in which the answer can change anything), the
+verifier puts an `already-satisfied` decision to the independent reviewer
+before it records the stop. The question is fixed:
+
+> Do the new tests exercise the issue's acceptance criteria against the
+> existing code?
+
+The reviewer reads the signed issue's title, acceptance criteria and body and
+the candidate's changed test files (all of the delta), in one bounded call
+to the installed reviewer model, through the same loopback gateway and
+credential the review controller uses, with the reviewer profile's model and
+call window. No pod runs and no run output is sent. The answer must end in
+exactly one `ANSWER: YES` or `ANSWER: NO` line:
+
+| Answer | Outcome | Stop |
+| --- | --- | --- |
+| `ANSWER: YES` | `confirmed` | `already-satisfied`, as before |
+| `ANSWER: NO` | `disagreed` | the repairable `no-failing-test` refusal, exactly as `Decide` names it for a candidate with a non-test change: its failure record (the canonical empty summary) and refusal fact, so verification repair asks once for a test that fails on the base code |
+| anything else, or no answer | `uncertain` | `already-satisfied`, as before |
+
+`uncertain` covers a missing reviewer configuration, an unavailable gateway,
+a failed or timed-out call, an answer with no answer line or with both, and
+a command too close to its expiry (30 seconds are kept for recording the
+stop). The pods are removed before the question, and the verification
+claim is renewed while the reviewer answers, so a stop is recorded only
+under the live claim and current authority; a claim that cannot be renewed
+stops the verification as uncertain (`already-satisfied-review-renew`).
+
+The reviewer is untrusted model output used only to disagree. Its answer
+selects between two refusals; it can never make a candidate pass, never adds
+a failure record to any other refusal, and its text is never logged, stored
+or passed on: the repair's feedback is the fixed missing-tests text. Issue
+and test text inside the question are delimited untrusted blocks. A prompt
+injection in a test file can at most make the reviewer say YES (the status
+quo before this gate) or NO (one repair, the status quo before `decide/v7`).
+The question is asked at most once per verification: a verification claim
+is never reclaimed.
+
+The log line names the outcome after the stage, and
+`ai_sdlc_already_satisfied_reviews_total{outcome}` counts it
+([metrics](../operations/metrics.md)):
+
+```text
+verification reconciliation stopped safely: already-satisfied review=confirmed
+verification reconciliation stopped safely: refused-no-failing-test review=disagreed
+```
+
+The rate of `already-satisfied` stops, and how often the reviewer disagrees
+with them, is the signal to watch for a generator that games the rule with
+passing tests: an installation runs one generator model at a time, so read
+the counter against the installed model.
 
 *Gaming.* The rule passes nothing: both `already-satisfied` and
 `no-failing-test` refuse the candidate, so it is never delivered. A
@@ -652,7 +728,9 @@ operator's confirmation catches that, and the work can be requested again.
 
 **Upgrade.** The rule changes the decision rules, so `RulesVersion` is
 `decide/v7`. Commands signed under `decide/v6` no longer verify, so drain the
-inner loop (no verification queued or claimed) before upgrading.
+inner loop (no verification queued or claimed) before upgrading. The
+reviewer confirmation (issue #1102) changes no rule: it runs after `Decide`,
+in the verifier.
 Migration 0067 lets the verification stop record carry the new decision. It
 only relaxes a check, so a configuration upgrade may apply it
 (`store.RelaxationMigrations`). A verifier running against a schema without
@@ -660,6 +738,26 @@ it still records the refusal, but not its stop record, and the flow console
 then shows no decision for it. The verifier, migrator and flow console images
 must come from the same revision. No chart value or installer option
 changes.
+
+### Rules `decide/v8` (issue #1092)
+
+`decide/v8` narrows the [missing-dependency rule](#missing-dependency-rule-decidev6-issue-1082):
+a candidate run killed by a signal (exit 128 and above) or whose output
+capture cut a missing-dependency line no longer qualifies, so it stays
+`candidate-failed`. Every other rule is unchanged.
+
+**Upgrade.** Commands signed under `decide/v7` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading. The runner
+computes `missingDependencies` in the mailbox image, so the verifier and
+mailbox images must come from the same revision, as they already must.
+Migration 0069 lets the verification stop record carry
+`candidate-dependencies-unavailable` on an uncertain stop. It only relaxes a
+check and the stop record's writer policy, so a configuration upgrade may
+apply it (`store.RelaxationMigrations`). A verifier running against a schema
+without it still records the stop, without its decision, and the flow
+console then shows the generic `uncertain`. The verifier, migrator and flow
+console images must come from the same revision. No chart value or installer
+option changes.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

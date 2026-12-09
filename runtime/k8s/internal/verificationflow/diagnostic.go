@@ -97,13 +97,19 @@ func refusalReason(reason string) bool {
 // stopDecision is the decide reason recorded with a stop (store
 // StopVerificationWithDecision): the refusal's reason when the stop is a
 // decision refusal ("comparison-failed") and the reason is a known constant,
-// otherwise none. An uncertain stop never names a decision, even when a
-// refusal preceded it (its claim lapsed before the refusal was recorded).
+// the infrastructure reason when the stop is the uncertain stop of an
+// infrastructure decision (repositorytests.InfrastructureReason, schema 69,
+// issue #1092), otherwise none. An uncertain stop never names a refusal's
+// decision, even when a refusal preceded it (its claim lapsed before the
+// refusal was recorded).
 func stopDecision(reason string, refused DecisionError) string {
-	if reason != "comparison-failed" || !refusalReason(refused.Reason) {
-		return ""
+	switch {
+	case reason == "comparison-failed" && refusalReason(refused.Reason):
+		return refused.Reason
+	case reason == "uncertain" && refused.Infrastructure():
+		return refused.Reason
 	}
-	return refused.Reason
+	return ""
 }
 
 // verificationStopper records a plain stop (store.DB).
@@ -112,11 +118,14 @@ type verificationStopper interface {
 }
 
 // stopVerification records a stop without a failure record: a decision
-// refusal with its decide reason, or any other stop. A refusal that can no
-// longer be recorded (the claim lapsed between the check and the update) is
-// recorded as uncertain, without a decision.
+// refusal with its decide reason, an infrastructure stop with its reason, or
+// any other stop. A refusal or infrastructure stop that can no longer be
+// recorded (the claim lapsed between the check and the update, or a schema
+// before 69 refuses the decision) is recorded as uncertain, without a
+// decision.
 func stopVerification(ctx context.Context, db verificationStopper, claim store.VerificationClaim, reason string, refused DecisionError) {
-	if db.StopVerificationWithDecision(ctx, claim, reason, stopDecision(reason, refused)) != nil && reason != "uncertain" {
+	decision := stopDecision(reason, refused)
+	if db.StopVerificationWithDecision(ctx, claim, reason, decision) != nil && (reason != "uncertain" || decision != "") {
 		_ = db.StopVerificationWithDecision(ctx, claim, "uncertain", "")
 	}
 }
@@ -198,6 +207,9 @@ func StopDetail(err error) string {
 		return detail
 	}
 	if detail := harnessDetail(err); detail != "" {
+		return detail
+	}
+	if detail := reviewDetail(err); detail != "" {
 		return detail
 	}
 	stage := DiagnosticStage(err)
@@ -289,6 +301,11 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			// fixed feedback, never anything read from the runs.
 			empty := failuresummary.Empty()
 			refused.Failure, refused.CandidateResultSHA256 = &empty, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+		} else if decision.Reason == repositorytests.AlreadySatisfied {
+			// No failure record (so never repaired as it stands), but the
+			// candidate result digest a reviewer's disagreement needs to
+			// record it as the repairable "no-failing-test" (issue #1102).
+			refused.CandidateResultSHA256 = logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
 		}
 		return decision, nil, refused
 	}
@@ -373,7 +390,7 @@ func testsStage(stage string, err error) string {
 func knownStage(stage string) bool {
 	switch stage {
 	case "source-rate-limited", "source-credential-rejected", "source-credential-invalid", "sandbox-runtime-class", "runs-deadline", "runs-renew", "runs-context",
-		string(stopDependencyKey), string(stopDependencyUnavailable):
+		string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
 		return true
 	}
 	if base, step, ok := strings.Cut(stage, "-"); ok {

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -25,6 +26,10 @@ func TestStopDecisionNamesOnlyAKnownRefusalReason(t *testing.T) {
 		"no refusal":          {"comparison-failed", DecisionError{}, ""},
 		"uncertain stop":      {"uncertain", DecisionError{Reason: "regression"}, ""},
 		"uncertain no reason": {"uncertain", DecisionError{}, ""},
+		// Issue #1092 (schema 69): an infrastructure stop names its reason
+		// on the uncertain stop, never on a refusal.
+		"infrastructure":            {"uncertain", DecisionError{Reason: repositorytests.CandidateDependenciesUnavailable}, repositorytests.CandidateDependenciesUnavailable},
+		"infrastructure as refusal": {"comparison-failed", DecisionError{Reason: repositorytests.CandidateDependenciesUnavailable}, ""},
 	} {
 		if got := stopDecision(c.reason, c.refused); got != c.want {
 			t.Fatal(name, got)
@@ -49,6 +54,19 @@ func TestStoreDecisionsMatchRefusalReasons(t *testing.T) {
 	for _, reason := range store.VerificationDecisions {
 		if !refusalReason(reason) {
 			t.Fatal("store names an unknown reason", reason)
+		}
+	}
+}
+
+// The store's closed infrastructure decision set (schema 69) is exactly the
+// set of reasons repositorytests.InfrastructureReason names.
+func TestStoreInfrastructureDecisionsMatchTheRules(t *testing.T) {
+	if !slices.Equal(store.VerificationInfrastructureDecisions, []string{repositorytests.CandidateDependenciesUnavailable}) {
+		t.Fatal("infrastructure decision set differs", store.VerificationInfrastructureDecisions)
+	}
+	for _, reason := range store.VerificationInfrastructureDecisions {
+		if !repositorytests.InfrastructureReason(reason) || refusalReason(reason) || slices.Contains(store.VerificationDecisions, reason) {
+			t.Fatal("an infrastructure decision is also a refusal", reason)
 		}
 	}
 }
@@ -81,6 +99,10 @@ func TestStopVerificationPassesTheDecisionToTheStore(t *testing.T) {
 		"lapsed refusal":    {"comparison-failed", DecisionError{Reason: "candidate-failed"}, 1, []stopCall{{"comparison-failed", "candidate-failed"}, {"uncertain", ""}}},
 		"uncertain":         {"uncertain", DecisionError{}, 0, []stopCall{{"uncertain", ""}}},
 		"uncertain refused": {"uncertain", DecisionError{}, 1, []stopCall{{"uncertain", ""}}},
+		// An infrastructure stop whose decision is refused (a lapsed claim,
+		// or a schema before 69) is still recorded, as a plain uncertain stop.
+		"infrastructure":         {"uncertain", DecisionError{Reason: repositorytests.CandidateDependenciesUnavailable}, 0, []stopCall{{"uncertain", repositorytests.CandidateDependenciesUnavailable}}},
+		"refused infrastructure": {"uncertain", DecisionError{Reason: repositorytests.CandidateDependenciesUnavailable}, 1, []stopCall{{"uncertain", repositorytests.CandidateDependenciesUnavailable}, {"uncertain", ""}}},
 	} {
 		f := &fakeStopper{fail: c.fail}
 		stopVerification(context.Background(), f, store.VerificationClaim{}, c.reason, c.refused)

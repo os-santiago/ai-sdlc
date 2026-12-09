@@ -64,6 +64,12 @@ type DecisionError struct {
 	// sanitized again here. They are only logged (OperatorDiagnostics): never
 	// stored, bound into a proof or passed to a model or reviewer.
 	Diagnostics []RunDiagnostic
+	// Review is the independent reviewer's confirmation outcome
+	// (ReviewConfirmed, ReviewDisagreed or ReviewUncertain) of an
+	// already-satisfied decision, set only on the stop it led to: the
+	// already-satisfied refusal, or the "no-failing-test" refusal a
+	// disagreement turned it into (issue #1102). Only logged (StopDetail).
+	Review string
 	// Failure is the candidate run's FailureSummary on a "candidate-failed"
 	// refusal of a run given SummarizeArgument, and CandidateResultSHA256 the
 	// digest of the candidate result lines it was read from. The controller
@@ -160,7 +166,7 @@ func Run(ctx context.Context, db *store.DB, load PolicyLoader, id string, client
 // observed that class's admission adds to each pod.
 // It reads source anonymously; Runtime.PollOnce uses the installation's reader.
 func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission) (proof BehaviorProof, err error) {
-	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false, nil, nil, repositorytests.Policy{})
+	return runWithMailbox(ctx, db, load, id, client, image, mailboxImage, runtimeClass, admission, sourcefetch.Reader{}, false, false, nil, nil, repositorytests.Policy{}, nil)
 }
 
 // runWithMailbox fetches the pinned source with reader: anonymously, or with
@@ -177,7 +183,10 @@ func RunWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 // it filled from the pinned base revision and sealed, within a bounded wait,
 // instead of stopping at once. policy is the installation's verification
 // policy (repositorytests.DecideWith): the zero value decides as before.
-func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool, overlays *OverlayResolution, caches *CacheFill, policy repositorytests.Policy) (proof BehaviorProof, err error) {
+// With confirm (and repairable), an already-satisfied decision is put to the
+// independent reviewer before it is recorded (reviewAlreadySatisfied, issue
+// #1102); without it the decision is recorded as before.
+func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id string, client *podtransport.Client, image, mailboxImage, runtimeClass string, admission podtransport.RuntimeClassAdmission, reader sourcefetch.Reader, summarize, repairable bool, overlays *OverlayResolution, caches *CacheFill, policy repositorytests.Policy, confirm AlreadySatisfiedConfirmer) (proof BehaviorProof, err error) {
 	if db == nil || load == nil || client == nil {
 		return proof, ControllerError{"configuration"}
 	}
@@ -542,6 +551,17 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			return testRuns[kind].Collect(ctx, pods[kind])
 		}, fence, func(next string) { stage = next })
+		if refused, ok := alreadySatisfiedRefusal(e); ok && repairable && confirm != nil {
+			// The runs are done: remove their pods before the question, so
+			// the sandbox is not held while the reviewer answers.
+			stage = "cleanup"
+			if cleanup() != nil {
+				return proof, ControllerError{stage}
+			}
+			stage = "comparison"
+			q := alreadySatisfiedQuestion(c.Repository, c.IssueNumber, snapshot.Issue.Title, snapshot.Issue.Body, inputs.Delta())
+			e = reviewAlreadySatisfied(ctx, confirm, q, refused, time.UnixMilli(c.ExpiresAt).Add(-alreadySatisfiedStopMargin), renew, fence)
+		}
 		if e != nil {
 			return proof, e
 		}

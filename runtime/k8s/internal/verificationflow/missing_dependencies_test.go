@@ -64,8 +64,13 @@ func TestCompareRunsStopsAMissingDependencyAsInfrastructure(t *testing.T) {
 	if got := DiagnosticStage(fmt.Errorf("wrapped: %w", err)); got != repositorytests.CandidateDependenciesUnavailable {
 		t.Fatal("stage", got)
 	}
-	if got := stopDecision("uncertain", refused); got != "" {
-		t.Fatal("an uncertain stop names a decision", got)
+	// Issue #1092 (schema 69): the uncertain stop names the reason, so the
+	// flow console can; it is never recorded as a refusal's decision.
+	if got := stopDecision("uncertain", refused); got != repositorytests.CandidateDependenciesUnavailable {
+		t.Fatal("the uncertain stop does not name its reason", got)
+	}
+	if got := stopDecision("comparison-failed", refused); got != "" {
+		t.Fatal("an infrastructure reason names a refusal", got)
 	}
 	if lines := OperatorDiagnostics(err); len(lines) != 2 || !strings.Contains(lines[0], "run=candidate") || !strings.Contains(lines[0], "Failed to collect dependencies") {
 		t.Fatal("operator diagnostics", lines)

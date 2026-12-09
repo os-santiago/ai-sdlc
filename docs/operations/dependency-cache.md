@@ -806,8 +806,9 @@ A new release that is not in it has to come from a **candidate overlay**:
   `candidate-dependencies-unavailable`
   ([missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082)).
   That is an infrastructure stop that is not repaired and can be retried
-  once the overlay holds the artifact. Any other failure is refused as
-  `candidate-failed`. Both are the safe side.
+  once the overlay holds the artifact
+  ([retry or close](verification-repair.md#retry-or-close-after-an-infrastructure-stop)).
+  Any other failure is refused as `candidate-failed`. Both are the safe side.
 
 The verifier only reads (`get`) the overlay claim with the permission it
 already has for caches. It never creates, writes or deletes one. Candidate
