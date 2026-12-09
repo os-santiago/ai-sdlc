@@ -42,6 +42,12 @@ credential:
 It cannot advance a delivery stage and has no resume, approve or dispatch
 capability.
 
+The one exception to "commands only" is opt-in. With
+`--probe-model-upstream`, the doctor sends one bounded completion request from
+the host to the model upstream that the gateways use (see
+[model-upstream](#model-upstream)). That request goes to the model service, never
+to the cluster. Its only credential is a `--model-credential-file` that you pass.
+
 ## Report
 
 ```json
@@ -50,7 +56,7 @@ capability.
   "cluster": "ai-sdlc-quarkus",
   "inspected": true,
   "healthy": true,
-  "summary": {"ok": 14, "warn": 0, "fail": 0},
+  "summary": {"ok": 15, "warn": 0, "fail": 0},
   "checks": [
     {"id": "nodes", "status": "ok", "reason": "nodes-ready", "detail": {"nodes": 3}, "remedy": null}
   ]
@@ -80,6 +86,7 @@ installation report that is unreadable or names another cluster fails
 | `nodes` | node `Ready` conditions | `nodes-ready` | | `nodes-not-ready` |
 | `runtime-workloads` | Deployments and StatefulSets in `ai-sdlc-runtime` | `runtime-workloads-available` | | `runtime-workloads-unavailable`, `runtime-not-installed` |
 | `runtime-images` | the six component Deployments against the recorded image lock digests | `image-digests-match` | `image-lock-not-recorded` | `image-digest-drift` |
+| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
 | `flow-console` | its Deployment and ready EndpointSlice endpoints, when installed | `console-serving`, `console-not-enabled` | | `console-missing`, `console-not-ready`, `console-no-endpoints` |
 | `tekton-ci` | the Tekton controllers, hardened flags, pipelines and tasks (the same observation as `status --tekton-ci`), when installed | `tekton-ready`, `tekton-not-enabled` | | `tekton-not-ready` |
 | `repository-manager` | the in-cluster Nexus Deployment and the consumer contract ConfigMap name, when configured | `repository-manager-ready`, `repository-manager-not-enabled` | | `repository-manager-missing`, `repository-manager-not-ready`, `repository-manager-contract-missing` |
@@ -93,6 +100,59 @@ Any check whose read-only command fails reports `fail` with reason
 `host-resources` compares the host now with the planning peak `local`
 recorded (see [kind node resources](kind-node-resources.md#host-resource-budget)),
 crediting the memory the cluster uses now, as a reinstall does. It only warns.
+
+### model-upstream
+
+This check answers whether the model gateways can call the configured model
+(issue [#1103](https://github.com/os-santiago/ai-sdlc/issues/1103)). It
+reports the adapter, the upstream `url` and `model`, and every `model-gateway`
+container that is not ready or has restarted. For each one it gives the
+waiting reason, the restarts, and the last termination reason, exit code and
+message:
+
+- `model-upstream-unavailable`: a gateway exited because its startup benchmark
+  could not call the model. The message names the upstream class, for example
+  `model unavailable (upstream HTTP 502)` for a retired model. The doctor also
+  recognizes an older gateway image's `model-benchmark-failed` log events
+  (`FallbackToLogsOnError`).
+- `model-benchmark-failed`: the model answers but fails the benchmark (too
+  slow for the installation ceiling, or no valid tool call).
+- `model-gateway-not-ready`: the gateway is not ready for another reason (for
+  example `ImagePullBackOff`), or fewer pods report a gateway container than
+  the Deployments want (a `Pending` pod has not started it; `gatewayPods`).
+- `model-gateway-restarted` (warning): the gateway runs again after an earlier
+  exit. It may still be benchmarking. With `--probe-model-upstream` and a
+  reachable model, the check is `ok` (`model-upstream-reachable`), and the
+  earlier restarts stay in the detail.
+- `model-gateway-running`: every gateway container runs without restarts.
+  The gateways have no Kubernetes readiness probe, so a running gateway may
+  still be benchmarking. Rerun the doctor after a few minutes, or add
+  `--probe-model-upstream`.
+
+With `--probe-model-upstream`, the doctor also sends the installer's preflight
+request (see
+[model upstream availability](model-gateway-adapters.md#model-upstream-availability))
+from the host, and records the result as `hostProbe`. An unavailable answer
+fails with `model-upstream-unavailable`. A reachable one gives
+`model-upstream-reachable`. If the gateways mount a credential, the probe needs
+`--model-credential-file`. Without it the probe is skipped with
+`model-upstream-credential-unavailable`, because the doctor never reads the
+Secret.
+
+The probe target comes from the live Deployment, which anyone able to patch it
+could redirect. The doctor therefore probes only the reviewed endpoint forms
+(HTTPS to a DNS name on 443, or plain HTTP to a private address). Any other
+target fails with `model-upstream-target-unsafe` and is never contacted. It
+sends your credential only when the url and model also equal the ones the
+installation recorded (`modelUpstreamProbe` in `installation.json`). Otherwise
+it fails with `model-upstream-target-mismatch` and sends nothing. An
+installation made before this check records no target, so rerun
+`./install.sh local` before probing with a credential. When the host reaches the upstream but the gateways do not, the remedy
+points to the document's `cidr` and `port` (the gateway egress rule).
+
+```bash
+./install.sh doctor --cluster ai-sdlc-quarkus --probe-model-upstream
+```
 
 `production-url-derivable` means the console was installed without a link
 that the installer can now derive: rerun `./install.sh local` with the same
@@ -108,5 +168,5 @@ to tell a derivable link from a missing node port.
   database and need an exec into the delivery controller
   (`delivery-controller list-quarantines`), which the doctor does not do.
 - Not part of this slice (still open in #435): database migrations, GitHub App
-  scopes, intake and model connectivity, issue-correlated status, metrics and
-  support bundles.
+  scopes, intake connectivity, issue-correlated status, metrics and support
+  bundles. Model connectivity is covered by `model-upstream`.

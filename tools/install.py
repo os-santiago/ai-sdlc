@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the committed Helm desired state; never advance delivery work."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import base64
 import copy
 import hashlib
@@ -30,6 +30,7 @@ import openshift_install
 import build_runtime_install
 import kind_nodes
 import host_resources
+import install_model_probe
 import tekton_ci_install
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -731,6 +732,7 @@ def _main(argv, stack):
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret; not required with --model-upstream')
     parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
+    parser.add_argument('--skip-model-probe', action='store_true', default=None, help='Do not probe the --model-upstream from this host before applying the chart (docs/operations/model-gateway-adapters.md#model-upstream-availability); for a host that cannot reach an upstream the cluster can, such as an air-gapped host; local then applies the chart even when the upstream does not answer')
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
@@ -970,6 +972,8 @@ def _main(argv, stack):
         raise ValueError('Model credentials are only accepted by an explicit local candidate installation')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
+    if args.skip_model_probe and (args.model_upstream is None or args.command not in ('plan', 'local') or args.configure_prepared):
+        raise ValueError('--skip-model-probe requires plan or local with --model-upstream (not a prepared configuration)')
     if args.generation_seconds is not None or args.generation_steps is not None:
         if args.command not in ('plan', 'local') or args.profile not in ('candidate', 'verification'):
             raise ValueError('A generation budget requires plan or local with the candidate or verification profile')
@@ -1143,6 +1147,8 @@ def _main(argv, stack):
         if warning:
             generator_tools_report['warning'] = warning
             print('Warning: ' + warning, file=sys.stderr)
+    # The reviewed model upstream the gateways will call (--model-upstream).
+    model_gateway = (execution_values or {}).get('modelGateway') if args.model_upstream is not None else None
     resources = None
     if args.platform == 'kind' and args.command in ('plan', 'local') and not args.configure_prepared:
         # The whole selected feature set against the host, before any effect
@@ -1198,6 +1204,11 @@ def _main(argv, stack):
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
+                          # Only with --model-upstream: what local probes
+                          # before the chart; the plan sends no request.
+                          **({'modelUpstream': install_model_probe.plan_report(execution_values['modelGateway'],
+                                                                               bool(args.skip_model_probe))}
+                             if model_gateway else {}),
                           **({'repositoryManager': dict(repository_manager_install.plan(repository_manager),
                                                         **({'memoryBudget': repository_manager_memory}
                                                            if repository_manager_memory else {}))}
@@ -1213,6 +1224,20 @@ def _main(argv, stack):
                           'githubAuth': args.github_auth, 'repository': args.repository,
                           'environment': args.environment, 'configurationDigest': config_digest}, indent=2))
         return 0
+    model_probe_report = None
+    if model_gateway and args.command == 'local' and not args.configure_prepared:
+        # One bounded request from the host before any cluster, Secret or
+        # chart effect (#1103): a retired or unreachable model would
+        # otherwise surface only as crash-looping gateways at the rollout
+        # timeout. Only the operator's --model-credential-file is sent.
+        import candidate_install
+        model_probe_report = install_model_probe.preflight(model_gateway, args.model_credential_file,
+                                                           bool(args.skip_model_probe),
+                                                           candidate_install.read_upstream_credential)
+        warning = install_model_probe.credential_warning(model_probe_report)
+        if warning:
+            print(warning, file=sys.stderr)
+        print(json.dumps({'modelUpstreamProbe': model_probe_report}), file=sys.stderr, flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.platform != 'openshift':
@@ -1558,19 +1583,21 @@ def _main(argv, stack):
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
         json.dump(public_values, values)
         values.flush()
-        run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
-             '--kubeconfig', kubeconfig, '--kube-context', kube_context,
-             '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
-             '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
-             # Poll readiness during recovery rather than failing immediately
-             # on a Deployment's stale ProgressDeadlineExceeded condition.
-             '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
-             '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
-    run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
-                   '--timeout', args.timeout])
-    for name in list(COMPONENT_NAMES.values()) + (["verifier"] if args.profile == "verification" else []) + (["build-controller"] if build_bundle is not None else []):
-        run(kubectl + ['rollout', 'status', 'deployment/ai-sdlc-' + name, '-n', NAMESPACE,
+        with explained_rollout(kubectl):
+            run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
+                 '--kubeconfig', kubeconfig, '--kube-context', kube_context,
+                 '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
+                 '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 # Poll readiness during recovery rather than failing immediately
+                 # on a Deployment's stale ProgressDeadlineExceeded condition.
+                 '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
+                 '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+    with explained_rollout(kubectl):
+        run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
+        for name in list(COMPONENT_NAMES.values()) + (["verifier"] if args.profile == "verification" else []) + (["build-controller"] if build_bundle is not None else []):
+            run(kubectl + ['rollout', 'status', 'deployment/ai-sdlc-' + name, '-n', NAMESPACE,
+                           '--timeout', args.timeout])
     if args.flow_console:
         run(kubectl + ['rollout', 'status', 'deployment/' + CONSOLE_SERVICE, '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -1638,6 +1665,7 @@ def _main(argv, stack):
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
+              **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
@@ -1655,6 +1683,27 @@ def _main(argv, stack):
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
     return 0
+
+
+@contextmanager
+def explained_rollout(kubectl, runner=None):
+    """A failed rollout (helm --wait or kubectl rollout status) is followed by
+    the failing pods' waiting and termination reasons, read-only, instead of
+    only Helm's "context deadline exceeded"; a model gateway whose startup
+    benchmark failed is named (model-upstream-unavailable or
+    model-benchmark-failed, #1103)."""
+    try:
+        yield
+    except subprocess.CalledProcessError:
+        states, reason = install_model_probe.rollout_failure(runner or run, kubectl, NAMESPACE)
+        if states:
+            print('Rollout failed; containers not ready in ' + NAMESPACE + ':', file=sys.stderr)
+            for line in install_model_probe.rollout_summary(states, reason):
+                print(line, file=sys.stderr)
+        if reason is not None:
+            raise ValueError('Rollout failed (' + reason + '): a model gateway never became ready; see the '
+                             'container states above and ' + install_model_probe.DOCS) from None
+        raise
 
 
 def container_storage(provider, runner=None):

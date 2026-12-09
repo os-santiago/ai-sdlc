@@ -5,7 +5,9 @@ reports, and prints one JSON document of checks, each with a stable reason
 code and, when it is not ok, a remedy. It never changes the host or the
 cluster: every command passes a guard that admits only `kubectl get`,
 `kind get` and the container runtime's `info` and `stats`, and refuses any
-Secret, so no credential is ever read (docs/operations/doctor.md).
+Secret, so no cluster credential is ever read (docs/operations/doctor.md).
+Only the opt-in --probe-model-upstream sends one bounded completion request
+to the model upstream, with the operator's --model-credential-file if any.
 The exit status is 1 when any check fails, otherwise 0.
 """
 import argparse
@@ -19,6 +21,7 @@ import subprocess
 
 import host_resources
 import install
+import install_model_probe
 import project_install
 import repository_manager_install
 import tekton_ci_install
@@ -388,16 +391,152 @@ def production_url_check(run, kubectl, record, deployments, manifest, cluster):
                  'the console was installed without it; ' + LOCAL_REMEDY + ' to configure it')
 
 
+GATEWAY_ENV = ('AI_SDLC_MODEL_ADAPTER', 'AI_SDLC_MODEL_UPSTREAM_URL', 'AI_SDLC_MODEL_UPSTREAM_MODEL',
+               'AI_SDLC_MODEL_UPSTREAM_SECONDS')
+CREDENTIAL_FILE_ENV = 'AI_SDLC_MODEL_UPSTREAM_CREDENTIAL_FILE'
+MODEL_REMEDY = ('fix the model upstream or select another model (' + install_model_probe.DOCS + '); the gateways '
+                'retry on restart, or ' + LOCAL_REMEDY)
+
+
+def gateway_configuration(deployments):
+    """The model gateway containers' public configuration, from the
+    Deployment templates (plain env values only, never a Secret reference's
+    target): {deployment: {adapter, url, model, seconds, credential}}."""
+    configured = {}
+    for name, item in sorted(deployments.items()):
+        for container in item.get('spec', {}).get('template', {}).get('spec', {}).get('containers', []):
+            if container.get('name') != install_model_probe.GATEWAY_CONTAINER:
+                continue
+            env = {v.get('name'): v.get('value') for v in container.get('env') or [] if 'value' in v}
+            if 'AI_SDLC_MODEL_UPSTREAM_URL' not in env:
+                configured[name] = {'adapter': 'agent-cli'}
+                continue
+            configured[name] = {'adapter': env.get('AI_SDLC_MODEL_ADAPTER'), 'url': env.get('AI_SDLC_MODEL_UPSTREAM_URL'),
+                                'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
+                                'seconds': env.get('AI_SDLC_MODEL_UPSTREAM_SECONDS'),
+                                'credential': CREDENTIAL_FILE_ENV in env}
+    return configured
+
+
+TARGET_MISMATCH = 'model-upstream-target-mismatch'
+TARGET_UNSAFE = 'model-upstream-target-unsafe'
+SKIP_REMEDIES = {
+    install_model_probe.CREDENTIAL_UNAVAILABLE: 'pass --model-credential-file to probe it from the host',
+    TARGET_MISMATCH: ('the gateways call another url or model than the installation recorded; review the worker and '
+                      'verifier Deployments, then ' + LOCAL_REMEDY),
+    TARGET_UNSAFE: ('the gateways call an endpoint outside the reviewed forms (HTTPS to a DNS name, or plain HTTP to '
+                    'a private address); review the worker and verifier Deployments, then ' + LOCAL_REMEDY),
+}
+
+
+def recorded_upstream(record):
+    """The url and model the reviewed installation recorded (its
+    modelUpstreamProbe report), or None."""
+    report = (record or {}).get('modelUpstreamProbe')
+    if isinstance(report, dict) and isinstance(report.get('url'), str) and isinstance(report.get('model'), str):
+        return report['url'], report['model']
+    return None
+
+
+def host_probe(configured, credential_file, probe, read_credential, record=None):
+    """The opt-in probe from the host (--probe-model-upstream) of the one
+    upstream the gateways use, or a skip reason. The target comes from the
+    live Deployment, which someone able to patch it could redirect: it must
+    be one of the reviewed endpoint forms (TARGET_UNSAFE otherwise), and the
+    operator's credential is sent only when url and model also equal the
+    installation record (TARGET_MISMATCH otherwise)."""
+    upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
+    if not upstreams:
+        return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
+    if len(upstreams) != 1:
+        return {'status': 'skipped', 'reason': 'model-upstream-ambiguous'}
+    [upstream] = upstreams.values()
+    seconds = upstream.get('seconds')
+    target = {'url': upstream['url'], 'model': upstream['model'],
+              'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None}
+    if not install_model_probe.safe_target(target['url']):
+        return {'status': 'skipped', 'reason': TARGET_UNSAFE}
+    credential = None
+    if upstream.get('credential'):
+        if credential_file is None:
+            # The token is only in the cluster Secret; the doctor never reads it.
+            return {'status': 'skipped', 'reason': install_model_probe.CREDENTIAL_UNAVAILABLE}
+        if recorded_upstream(record) != (target['url'], target['model']):
+            # Never send the operator's token where the reviewed install did not.
+            return {'status': 'skipped', 'reason': TARGET_MISMATCH}
+        credential = read_credential(credential_file)
+    return probe(target, credential)
+
+
+def model_upstream_check(run, kubectl, deployments, probe_upstream=False, credential_file=None,
+                         probe=install_model_probe.probe, read_credential=None, record=None):
+    """Whether the model gateways can call the configured model (#1103):
+    their containers' state and termination messages in pod status, and,
+    with --probe-model-upstream, one bounded request from the host."""
+    configured = gateway_configuration(deployments)
+    if not configured:
+        return check('model-upstream', 'ok', 'model-gateway-not-installed',
+                     'no model gateway is installed (maintenance or shadow profile)')
+    pods = get_json(run, kubectl, 'pods', '-n', install.NAMESPACE).get('items', [])
+    states = install_model_probe.gateway_states(pods)
+    first = next(iter(configured.values()))
+    detail = {'adapter': first.get('adapter'), **{k: first[k] for k in ('url', 'model') if first.get(k)},
+              'gateways': sorted(configured)}
+    if states:
+        detail['containers'] = states
+    hosted = None
+    if probe_upstream:
+        if read_credential is None:
+            import candidate_install
+            read_credential = candidate_install.read_upstream_credential
+        hosted = host_probe(configured, credential_file, probe, read_credential, record)
+        detail['hostProbe'] = hosted
+    failing = [s for s in states if not s['ready']]
+    reasons = {s.get('reason') for s in failing}
+    if install_model_probe.REASON in reasons:
+        remedy = MODEL_REMEDY
+        if hosted is not None and hosted['status'] == 'reachable':
+            remedy = ('the host reaches the upstream but the gateways do not: check the upstream document\'s cidr and '
+                      'port (the gateway egress rule); ' + LOCAL_REMEDY)
+        return check('model-upstream', 'fail', install_model_probe.REASON, detail, remedy)
+    if hosted is not None and hosted['status'] == 'unavailable':
+        return check('model-upstream', 'fail', install_model_probe.REASON, detail, MODEL_REMEDY)
+    if install_model_probe.BENCHMARK_REASON in reasons:
+        return check('model-upstream', 'fail', install_model_probe.BENCHMARK_REASON, detail,
+                     'the model answers but fails the gateway benchmark (too slow or no valid tool call); see '
+                     + install_model_probe.DOCS)
+    desired = sum(deployments[name].get('spec', {}).get('replicas', 1) for name in configured)
+    observed = install_model_probe.gateway_pods(pods)
+    if observed < desired:
+        # A Pending pod has no container status: no gateway has started.
+        detail['gatewayPods'] = {'desired': desired, 'started': observed}
+    if failing or observed < desired:
+        return check('model-upstream', 'fail', 'model-gateway-not-ready', detail,
+                     'inspect kubectl describe pod -n ' + install.NAMESPACE + ' for the model-gateway container')
+    if hosted is not None and hosted['status'] == 'reachable':
+        # Every gateway runs and the model answers: earlier restarts are history.
+        return check('model-upstream', 'ok', 'model-upstream-reachable', detail)
+    if hosted is not None and hosted['status'] == 'skipped':
+        # A target the review did not install is drift, not a missing input.
+        return check('model-upstream', 'fail' if hosted['reason'] in (TARGET_MISMATCH, TARGET_UNSAFE) else 'warn',
+                     hosted['reason'], detail, SKIP_REMEDIES.get(hosted['reason']))
+    if states:
+        # Running again after an earlier exit: it may still be benchmarking.
+        return check('model-upstream', 'warn', 'model-gateway-restarted', detail,
+                     'the gateway restarted (see its last termination); if it keeps restarting, ' + MODEL_REMEDY)
+    return check('model-upstream', 'ok', 'model-gateway-running', detail)
+
+
 def not_checked(ids, why):
     return [check(i, 'warn', 'not-checked', why, 'resolve the failed check first') for i in ids]
 
 
-CLUSTER_CHECKS = ('nodes', 'runtime-workloads', 'runtime-images', 'flow-console', 'tekton-ci', 'repository-manager',
-                  'dependency-caches', 'delivery', 'production-url')
+CLUSTER_CHECKS = ('nodes', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
+                  'repository-manager', 'dependency-caches', 'delivery', 'production-url')
 
 
 def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host_resources.observe,
-             tools_lock=TOOLS_LOCK):
+             tools_lock=TOOLS_LOCK, model_probe=None):
     """The report for one installation; every command goes through readonly()."""
     checks = []
     record, problem = read_record(state)
@@ -467,6 +606,12 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     deployments = {i['metadata']['name']: i for i in workloads if i.get('kind', 'Deployment') == 'Deployment'}
     checks.append(workloads_check(workloads, install.NAMESPACE))
     checks.append(images_check(record, deployments))
+    # model_probe: None, or {'credential_file': ..., 'probe': ...} with
+    # --probe-model-upstream (the only request the doctor sends outside the
+    # guard: one completion to the model upstream, never to the cluster).
+    checks.append(attempt('model-upstream', model_upstream_check, guarded, kubectl, deployments,
+                          model_probe is not None, (model_probe or {}).get('credential_file'),
+                          (model_probe or {}).get('probe', install_model_probe.probe), None, record))
     checks.append(attempt('flow-console', console_check, guarded, kubectl, record, deployments))
     checks.append(attempt('tekton-ci', tekton_check, guarded, kubectl, record))
     checks.append(attempt('repository-manager', manager_check, guarded, kubectl, record))
@@ -532,7 +677,15 @@ def main(argv):
     parser.add_argument('--project-manifest', type=Path,
                         help='The installed project manifest, to tell whether a missing production link can be derived')
     parser.add_argument('--repository', help='The manifest repository (default: the installation report\'s)')
+    parser.add_argument('--probe-model-upstream', action='store_true',
+                        help='Also send one bounded completion request from this host to the model upstream the '
+                             'gateways use (the model-upstream check); off by default')
+    parser.add_argument('--model-credential-file', type=Path,
+                        help='The model service bearer token file, sent only by --probe-model-upstream when the '
+                             'gateways use a credential; the doctor never reads the cluster Secret')
     args = parser.parse_args(argv)
+    if args.model_credential_file is not None and not args.probe_model_upstream:
+        raise ValueError('--model-credential-file requires --probe-model-upstream')
     if not re.fullmatch(r'[a-z][a-z0-9-]{0,35}', args.cluster):
         raise ValueError('Invalid cluster name')
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
@@ -540,6 +693,7 @@ def main(argv):
     if args.project_manifest is not None:
         record, _ = read_record(state)
         manifest = project_install.load(args.project_manifest, args.repository or (record or {}).get('repository'))
-    result = diagnose(args.cluster, state, install.tool_cache(), manifest=manifest)
+    result = diagnose(args.cluster, state, install.tool_cache(), manifest=manifest,
+                      model_probe={'credential_file': args.model_credential_file} if args.probe_model_upstream else None)
     print(json.dumps(result, indent=2))
     return 0 if result['healthy'] else 1

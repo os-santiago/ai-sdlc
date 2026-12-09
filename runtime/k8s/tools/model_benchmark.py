@@ -67,7 +67,30 @@ GENERATION_PROBE = {"messages": [{"role": "user", "content": "Write the numbers 
 
 
 class BenchmarkFailed(RuntimeError):
-    pass
+    """``upstream`` is set only for "model unavailable": the bounded class of
+    the upstream failure (``upstream_class``), never its content."""
+    upstream = None
+
+
+def upstream_class(error):
+    """A bounded, content-free class of an adapter failure (issue #1103): the
+    upstream HTTP status the adapter recorded, a timeout, a failed
+    connection or an answer outside the contract."""
+    status = getattr(error, "upstream_status", None)
+    if type(status) is int and 100 <= status <= 599:
+        return "upstream HTTP %d" % status
+    text = str(error)
+    if "deadline" in text:
+        return "upstream timeout"
+    if "backend failed" in text:
+        return "upstream connection failed"
+    return "invalid upstream answer"
+
+
+def _unavailable(error):
+    failure = BenchmarkFailed("model unavailable")
+    failure.upstream = upstream_class(error)
+    return failure
 
 
 def _timed(adapter, request, seconds, probe=False):
@@ -82,8 +105,8 @@ def benchmark(adapter, ceiling, prompt_tokens=16384, completion_tokens=4096, saf
         raise BenchmarkFailed("invalid benchmark envelope")
     try:
         tool, tool_seconds = _timed(adapter, TOOL_PROBE, ceiling)
-    except Exception:
-        raise BenchmarkFailed("model unavailable") from None
+    except Exception as error:
+        raise _unavailable(error) from None
     calls = tool.message.get("tool_calls") or []
     if not calls or calls[0]["function"]["name"] != "read_file":
         raise BenchmarkFailed("model did not propose a valid tool call")
@@ -105,8 +128,8 @@ def benchmark(adapter, ceiling, prompt_tokens=16384, completion_tokens=4096, saf
                 rates.append(prefill.prompt_tokens / _net(prefill_seconds, latency))
                 raw_rates.append(prefill.prompt_tokens / prefill_seconds)
             generation, generation_seconds = _timed(adapter, GENERATION_PROBE, ceiling, True)
-        except Exception:
-            raise BenchmarkFailed("model unavailable") from None
+        except Exception as error:
+            raise _unavailable(error) from None
         prefill_rate = min(rates)
         if prefill_rate <= 0:
             raise BenchmarkFailed("model throughput unmeasurable")
