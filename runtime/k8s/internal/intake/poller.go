@@ -84,19 +84,33 @@ func (p Poller) reserve(ctx context.Context, now time.Time) (*lease, error) {
 // excluding old issues displaced by concurrent edits or deletions. Watermark
 // records successful scan time; it is deliberately not a filter on issue age.
 func (p Poller) PollOnce(ctx context.Context, now time.Time) (int, error) {
+	count, _, err := p.Poll(ctx, now)
+	return count, err
+}
+
+// Poll is PollOnce that also reports whether a scan ran: scanned is false
+// when the cursor was not due (backing off, or leased by another replica),
+// so a caller never reads a skipped poll as a complete scan.
+func (p Poller) Poll(ctx context.Context, now time.Time) (count int, scanned bool, err error) {
 	if _, _, err := p.current(); err != nil {
-		return 0, scanFailure("authority", err)
+		return 0, false, scanFailure("authority", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	reserved, err := p.reserve(ctx, now)
 	if err != nil {
-		return 0, scanFailure("cursor-reserve", err)
+		return 0, false, scanFailure("cursor-reserve", err)
 	}
 	if reserved == nil {
-		return 0, nil
+		return 0, false, nil
 	}
-	count, scanErr := p.scan(ctx, *reserved)
+	count, err = p.finish(ctx, *reserved, now)
+	return count, true, err
+}
+
+// finish scans under a reserved lease and persists the cursor's outcome.
+func (p Poller) finish(ctx context.Context, reserved lease, now time.Time) (int, error) {
+	count, scanErr := p.scan(ctx, reserved)
 	// The forge client and the store replace a context error with their own
 	// text, so the scan bound is read from the scan's context itself.
 	if scanErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -140,7 +154,10 @@ func (p Poller) PollOnce(ctx context.Context, now time.Time) (int, error) {
 		}
 		return count, scanFailure("cursor-lease", errors.New("intake cursor lease lost"))
 	}
-	return count, scanErr
+	if scanErr != nil {
+		return count, backedOff{cause: scanErr, failures: failures, delay: delay}
+	}
+	return count, nil
 }
 
 func (p Poller) scan(ctx context.Context, reserved lease) (int, error) {
@@ -378,9 +395,35 @@ type scanTimedOut struct{ cause error }
 func (e scanTimedOut) Error() string { return e.cause.Error() }
 func (e scanTimedOut) Unwrap() error { return e.cause }
 
+// backedOff marks a scan failure whose backoff the cursor persisted: the
+// consecutive failure count and the delay before the next scan. It unwraps to
+// the scan failure, so ScanStep and the Retry-After floor see it unchanged.
+type backedOff struct {
+	cause    error
+	failures int
+	delay    time.Duration
+}
+
+func (e backedOff) Error() string { return e.cause.Error() }
+func (e backedOff) Unwrap() error { return e.cause }
+
+// ScanBackoff returns the persisted backoff of an incomplete scan, so the
+// operator log names how long intake waits before it scans again (#1108: a
+// restored egress still waited out up to an hour of backoff). ok is false
+// when the cursor did not record one (for example, its lease was lost).
+func ScanBackoff(err error) (failures int, delay time.Duration, ok bool) {
+	var b backedOff
+	if errors.As(err, &b) {
+		return b.failures, b.delay, true
+	}
+	return 0, 0, false
+}
+
 // ScanStep returns a bounded description of why a scan was incomplete: its
-// step, a GitHub status class when the forge refused, and "timeout" when the
-// scan's 90-second bound ended. It never includes a response body, a URL or
+// step, a GitHub status class when the forge refused, the forge's typed
+// failure class (dns, transport, bound, invalid-response) when the request
+// did not yield a usable response (#1108: a node without egress logged only
+// "list"), and "timeout" when the scan's 90-second bound ended. It never includes a response body, a URL or
 // an issue's content.
 func ScanStep(err error) string {
 	if err == nil {
@@ -404,6 +447,14 @@ func ScanStep(err error) string {
 			class = "4xx"
 		}
 		step += "-status-" + class
+	case errors.Is(err, forge.ErrDNS):
+		step += "-dns"
+	case errors.Is(err, forge.ErrTransport):
+		step += "-transport"
+	case errors.Is(err, forge.ErrBound):
+		step += "-bound"
+	case errors.Is(err, forge.ErrInvalidResponse):
+		step += "-invalid-response"
 	}
 	var timedOut scanTimedOut
 	if errors.As(err, &timedOut) || errors.Is(err, context.DeadlineExceeded) {

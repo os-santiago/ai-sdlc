@@ -79,6 +79,13 @@ class FakeRun:
         self.calls.append(args)
         tool = Path(args[0]).name
         if tool == 'podman':
+            if args[1] == 'exec':
+                node = args[2]
+                if args[3] == 'getent':
+                    dns = self.cluster.get('egress', {}).get(node, 'ok') != 'dns'
+                    return completed(args, '140.82.112.6    api.github.com\n' if dns else '', 0 if dns else 2)
+                blocked = self.cluster.get('egress', {}).get(node, 'ok') == 'blocked'
+                return completed(args, '000' if blocked else '200', 28 if blocked else 0)
             if args[1] == 'info':
                 return completed(args, '/var/lib/containers/storage\n' if '--format' in args else '')
             return completed(args, '2GiB / 8GiB\n')
@@ -87,6 +94,9 @@ class FakeRun:
                 return completed(args, '\n'.join(self.cluster['clusters']) + '\n')
             return completed(args, CLUSTER + '-control-plane\n')
         assert tool.startswith('kubectl'), args
+        if 'logs' in args:
+            log = self.cluster.get('intakeLog', '')
+            return completed(args, '', 1) if log is None else completed(args, log)
         verb = args[args.index('get'):]
         if verb[1:3] == ['namespace', 'kube-system']:
             return completed(args, self.cluster['uid'])
@@ -169,10 +179,17 @@ class DoctorTests(unittest.TestCase):
         for args in self.run.calls:
             tool = Path(args[0]).name
             if tool.startswith('kubectl'):
-                self.assertEqual(args[args.index('--request-timeout') + 2], 'get', args)
+                rest = args[args.index('--request-timeout') + 2:]
+                if rest[0] == 'logs':
+                    self.assertEqual(tuple(rest), install_doctor.INTAKE_LOG_READ)
+                else:
+                    self.assertEqual(rest[0], 'get', args)
                 self.assertNotIn('secret', ' '.join(args).lower())
             elif tool.startswith('kind'):
                 self.assertEqual(args[1], 'get', args)
+            elif args[1] == 'exec':
+                self.assertEqual(args[2], CLUSTER + '-control-plane')
+                self.assertIn(tuple(args[3:]), (install_doctor.EGRESS_DNS, install_doctor.EGRESS_HTTPS))
             else:
                 self.assertIn(args[1], ('info', 'stats'), args)
 
@@ -183,9 +200,9 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(report['cluster'], CLUSTER)
         self.assertTrue(report['healthy'])
         self.assertEqual(list(checks), ['installation-record', 'host-tools', 'container-runtime', 'host-resources',
-                                        'kind-cluster', 'nodes', 'runtime-workloads', 'runtime-images',
+                                        'kind-cluster', 'nodes', 'cluster-egress', 'runtime-workloads', 'runtime-images',
                                         'model-upstream', 'flow-console', 'tekton-ci', 'repository-manager', 'dependency-caches',
-                                        'delivery', 'production-url'])
+                                        'delivery', 'production-url', 'intake-cursor'])
         for item in report['checks']:
             self.assertEqual(set(item), {'id', 'status', 'reason', 'detail', 'remedy'})
             self.assertEqual(item['status'], 'ok', item)
@@ -228,6 +245,97 @@ class DoctorTests(unittest.TestCase):
         with self.assertRaises(install_doctor.NotReadOnly):
             install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'sh')(['sh', 'info'])
         self.assertEqual(len(ran), 3)
+
+    def test_guard_admits_only_the_pinned_intake_log_and_egress_probes(self):
+        ran = []
+        kubectl = ['kubectl', '--kubeconfig', 'k', '--context', 'kind-x']
+        guarded = install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'podman', CLUSTER)
+        node = CLUSTER + '-worker2'
+        log = list(install_doctor.INTAKE_LOG_READ)
+        for args in (kubectl + ['logs', '-n', install.NAMESPACE, 'deployment/ai-sdlc-intake'],
+                     kubectl + log + ['-f'], kubectl + log[:-1] + ['deployment/ai-sdlc-worker'],
+                     kubectl + ['logs', '-n', 'kube-system', '--tail=300', '--timestamps', 'deployment/ai-sdlc-intake'],
+                     kubectl + ['logs', '-n', install.NAMESPACE, '--tail=100000', '--timestamps', 'deployment/ai-sdlc-intake'],
+                     kubectl + ['logs', '-n', install.NAMESPACE, '--tail=300', '--timestamps', 'secret/ai-sdlc-intake'],
+                     ['kubectl', '--kubeconfig', 'other'] + log,
+                     ['podman', 'exec', node, 'sh', '-c', 'getent hosts api.github.com'],
+                     ['podman', 'exec', node, 'getent', 'hosts', 'example.com'],
+                     ['podman', 'exec', node, 'curl', '-sS', 'https://example.com/'],
+                     ['podman', 'exec', node, *install_doctor.EGRESS_HTTPS, '-d', '@/etc/kubernetes/admin.conf'],
+                     ['podman', 'exec', '-it', node, *install_doctor.EGRESS_DNS],
+                     ['podman', 'exec', 'other-control-plane', *install_doctor.EGRESS_DNS],
+                     ['podman', 'exec', CLUSTER + '-control-plane-x', *install_doctor.EGRESS_DNS],
+                     ['podman', 'exec', 'ai-sdlc-postgres', *install_doctor.EGRESS_DNS],
+                     ['docker', 'exec', node, *install_doctor.EGRESS_DNS],
+                     ['podman', 'run', node, *install_doctor.EGRESS_DNS]):
+            with self.subTest(args=args), self.assertRaises(install_doctor.NotReadOnly):
+                guarded(args)
+        self.assertEqual(ran, [])
+        guarded(kubectl + log)
+        guarded(['podman', 'exec', node, *install_doctor.EGRESS_DNS])
+        guarded(['podman', 'exec', CLUSTER + '-control-plane', *install_doctor.EGRESS_HTTPS])
+        self.assertEqual(len(ran), 3)
+        # Without the cluster, the runtime's exec never runs.
+        unbound = install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'podman')
+        with self.assertRaises(install_doctor.NotReadOnly):
+            unbound(['podman', 'exec', node, *install_doctor.EGRESS_DNS])
+        self.assertEqual(len(ran), 3)
+
+    def test_cluster_egress_names_dns_and_blocked_nodes_with_the_reload_remedy(self):
+        _, checks = self.diagnose()
+        self.assertEqual(checks['cluster-egress']['reason'], 'egress-ok')
+        self.assertEqual(checks['cluster-egress']['detail'], {'host': 'api.github.com', 'nodes': [CLUSTER + '-control-plane']})
+        for state, reason in (('dns', 'egress-dns-failed'), ('blocked', 'egress-blocked')):
+            with self.subTest(state=state):
+                self.cluster['egress'] = {CLUSTER + '-control-plane': state}
+                report, checks = self.diagnose()
+                egress = checks['cluster-egress']
+                self.assertEqual((egress['status'], egress['reason']), ('fail', reason))
+                self.assertIn('podman network reload ' + CLUSTER + '-control-plane', egress['remedy'])
+                self.assertIn('firewall-cmd', egress['remedy'])
+                self.assertFalse(report['healthy'])
+                self.assertReadOnly()
+                # A node that cannot resolve is not sent the HTTPS request.
+                https = [c for c in self.run.calls if c[1:2] == ['exec'] and c[3] == 'curl']
+                self.assertEqual(len(https), 0 if state == 'dns' else 1)
+        self.assertIn('Docker daemon', install_doctor.egress_remedy('docker', ['n']))
+
+    def test_intake_cursor_reads_the_backoff_from_the_intake_log(self):
+        _, checks = self.diagnose()
+        self.assertEqual((checks['intake-cursor']['status'], checks['intake-cursor']['reason']), ('ok', 'intake-scanning'))
+        prefix = '2026-12-09T01:%02d:00.000000000Z 2026/12/09 01:%02d:00 '
+        backing_off = (prefix % (8, 8) + 'intake scan incomplete at list-dns; cursor retained (failures 5, next scan in 16m0s)\n'
+                       + prefix % (24, 24) + 'intake scan incomplete at list-dns; cursor retained (failures 6, next scan in 32m0s)\n')
+        self.cluster['intakeLog'] = backing_off
+        _, checks = self.diagnose()
+        cursor = checks['intake-cursor']
+        self.assertEqual((cursor['status'], cursor['reason']), ('warn', 'intake-backing-off'))
+        self.assertEqual(cursor['detail'], {'step': 'list-dns', 'lastIncompleteScanAt': '2026-12-09T01:24:00.000000000Z',
+                                            'failures': 6, 'nextScanIn': '32m0s'})
+        self.assertIn('cluster-egress', cursor['remedy'])
+        self.assertIn('/component reset-backoff --actor', cursor['remedy'])
+        # The reset targets this installation, never the default context.
+        self.assertIn('kubectl --kubeconfig ' + str(self.state / 'kubeconfig') + ' --context kind-' + CLUSTER + ' -n ',
+                      cursor['remedy'])
+        self.assertReadOnly()
+        # A complete scan after the failures ends the backoff.
+        self.cluster['intakeLog'] = backing_off + prefix % (57, 57) + 'intake scan complete; backoff cleared\n'
+        _, checks = self.diagnose()
+        self.assertEqual(checks['intake-cursor']['reason'], 'intake-scanning')
+        # An intake that predates the backoff detail still names its step.
+        self.cluster['intakeLog'] = prefix % (8, 8) + 'intake scan incomplete at list-status-5xx; cursor retained\n'
+        _, checks = self.diagnose()
+        self.assertEqual(checks['intake-cursor']['detail'], {'step': 'list-status-5xx',
+                                                             'lastIncompleteScanAt': '2026-12-09T01:08:00.000000000Z'})
+        self.assertNotIn('cluster-egress', checks['intake-cursor']['remedy'])
+        self.cluster['intakeLog'] = None
+        _, checks = self.diagnose()
+        self.assertEqual((checks['intake-cursor']['status'], checks['intake-cursor']['reason']), ('warn', 'intake-log-unavailable'))
+        # A scaled-to-zero intake is not read.
+        self.cluster[install.NAMESPACE][0]['spec']['replicas'] = 0
+        _, checks = self.diagnose()
+        self.assertEqual(checks['intake-cursor']['reason'], 'intake-inactive')
+        self.assertFalse(any('logs' in c for c in self.run.calls))
 
     def test_unrecognized_recorded_container_runtime_fails_without_running_it(self):
         self.record['provider'] = 'sh'

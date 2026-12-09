@@ -19,6 +19,12 @@ Start here:
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
 - [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
   read-only JSON health report of a local installation with stable reason codes.
+- [Local evaluation troubleshooting](operations/local-evaluation-troubleshooting.md):
+  a kind cluster that lost egress after a firewall or VPN change, how the doctor
+  detects it and how to restore it.
+- [Intake backoff](operations/intake-backoff.md): why an incomplete intake scan
+  waits before the next one, the named failure steps, and the audited
+  `reset-backoff`.
 - [Runtime metrics](operations/metrics.md): queue depth, safe stops, model
   calls and deliveries, and how to scrape them.
 - [Try it](try-it.md) ([detailed](try-it-detailed.md)): label one issue and
