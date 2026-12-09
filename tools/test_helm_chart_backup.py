@@ -257,6 +257,14 @@ printf '%s\n' "$@" > "$STUB_LOG.argv"
 printf '%s' "${PGPASSWORD-<unset>}" > "$STUB_LOG.password"
 [ -z "${STUB_DUMP_FAIL:-}" ] || exit 1
 [ -z "${STUB_SLEEP:-}" ] || sleep "$STUB_SLEEP"
+# Holds the owner until the test opens the gate (bounded at 60 seconds).
+if [ -n "${STUB_GATE:-}" ]; then
+  waited=0
+  while [ ! -e "$STUB_GATE" ] && [ "$waited" -lt 600 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+fi
 for arg in "$@"; do
   case "$arg" in --file=*) file="${arg#--file=}" ;; esac
 done
@@ -643,6 +651,24 @@ class BackupScriptTests(unittest.TestCase):
         self.assertTrue(lock.is_dir(), 'the other run\'s lock was removed')
         self.assertIsNone(self.stub_log('.argv'))
 
+    def run_contenders(self, count):
+        """Starts count runs at once. Whoever owns the volume waits in pg_dump
+        until the others have finished (or 10 seconds passed), so a slow start
+        cannot turn a refused run into a later, legitimate owner."""
+        gate = Path(str(self.log) + '.gate')
+        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_GATE': str(gate)})
+        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(count)]
+        limit = time.time() + 10
+        while sum(run.poll() is not None for run in runs) < count - 1 and time.time() < limit:
+            time.sleep(0.05)
+        gate.touch()
+        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
+        for run in runs:
+            run.stdout.close()
+            run.stderr.close()
+        return results
+
     def install_stub(self, name, body):
         stub = self.bin / name
         stub.write_text(body)
@@ -716,13 +742,7 @@ class BackupScriptTests(unittest.TestCase):
         """Every run's mkdir succeeds, as with uutils mkdir: only one run owns the volume."""
         self.install_stub('mkdir', STUB_MKDIR_NOT_EXCLUSIVE % shutil.which('mkdir'))
         lock = self.dir / LOCK
-        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '1'})
-        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True) for _ in range(6)]
-        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
-        for run in runs:
-            run.stdout.close()
-            run.stderr.close()
+        results = self.run_contenders(6)
         self.assertEqual(len([r for r in results if r[0] == 0]), 1, results)
         for code, _, err in results:
             if code != 0:
@@ -753,13 +773,7 @@ class BackupScriptTests(unittest.TestCase):
         lock = self.dir / LOCK
         lock.mkdir()
         (lock / 'deadline').write_text('%d\n' % (int(time.time()) - 400))
-        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '2'})
-        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True) for _ in range(6)]
-        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
-        for run in runs:
-            run.stdout.close()
-            run.stderr.close()
+        results = self.run_contenders(6)
         winners = [r for r in results if r[0] == 0]
         self.assertEqual(len(winners), 1, results)
         for code, _, err in results:
