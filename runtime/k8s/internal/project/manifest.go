@@ -763,6 +763,14 @@ const (
 // store and the flow console must know, because they cannot import the rules.
 const AlreadySatisfied = "already-satisfied"
 
+// CandidateDependenciesUnavailable is the repository-tests infrastructure
+// decision of a candidate whose runs failed only because the offline cache
+// lacks an artifact its dependency version update needs
+// (repositorytests.Decide, decide/v6, issue #1082). The verifier stops it as
+// uncertain, never as a refusal; since schema 69 its stop record names it
+// (issue #1092), so the store and the flow console know it too.
+const CandidateDependenciesUnavailable = "candidate-dependencies-unavailable"
+
 // Allows reports whether a publication may change the repository path.
 // Paths must be clean, relative and slash-separated; deny patterns (including
 // the always-denied repository automation) win over allow patterns.

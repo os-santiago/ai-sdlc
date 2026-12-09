@@ -42,8 +42,12 @@ const Recipe = "repository-tests/v1"
 // update needs instead of refusing it as "candidate-failed"; v7 adds the
 // already-satisfied rule (see AlreadySatisfied), which names a test-only
 // candidate whose new tests already pass on the base code instead of
-// refusing it as the repairable "no-failing-test".
-const RulesVersion = "decide/v7"
+// refusing it as the repairable "no-failing-test"; v8 narrows the
+// missing-dependency rule (issue #1092): a candidate run killed by a signal
+// (exit code 128 or above, for example 137 after an OOM kill) or whose
+// output capture cut a missing-dependency line no longer qualifies, so it
+// stays "candidate-failed".
+const RulesVersion = "decide/v8"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -54,7 +58,8 @@ const RulesVersion = "decide/v7"
 // feedback would ask for a test that fails where nothing is missing). See
 // DecideWith for when it applies. The decision is evidence, not proof that
 // the issue is satisfied: trivially true or unrelated tests get it too, so
-// the operator confirms it.
+// the independent reviewer may turn it back into "no-failing-test" (issue
+// #1102) and the operator confirms it.
 const AlreadySatisfied = project.AlreadySatisfied
 
 // CandidateDependenciesUnavailable is the reason of a decision that neither
@@ -65,7 +70,7 @@ const AlreadySatisfied = project.AlreadySatisfied
 // repair generation cannot add an artifact to the sealed overlay), and the
 // work can be retried once an operator or the trusted resolution stage
 // completes the overlay. See Decide for when it applies.
-const CandidateDependenciesUnavailable = "candidate-dependencies-unavailable"
+const CandidateDependenciesUnavailable = project.CandidateDependenciesUnavailable
 
 // InfrastructureReason reports whether a non-pass decision reason is an
 // infrastructure outcome rather than a refusal of the candidate: the
@@ -145,8 +150,9 @@ type Run struct {
 	Classes map[string]string `json:"classes,omitempty"`
 	// MissingDependencies is set only on a failed run of a runner given
 	// LocateArgument whose output named an artifact missing from the
-	// offline cache (MissingDependencyMarkers) and no sign of a compiler
-	// error (issue #1082). Like CompileErrors it is evidence, read from
+	// offline cache (MissingDependencyMarkers) on a line the capture kept
+	// whole, cut no such line, and showed no sign of a compiler error
+	// (issues #1082 and #1092). Like CompileErrors it is evidence, read from
 	// untrusted output: Decide reads only the candidate runs', and only to
 	// tell an infrastructure stop (CandidateDependenciesUnavailable) from a
 	// repairable candidate failure. Its documentation explains why a forged
@@ -428,10 +434,13 @@ type Summary struct {
 //   - the delta carries at least one accepted dependency version update
 //     (Change.VersionOnly, not a harness change): only a POM change makes the
 //     candidate resolve anything the baseline did not;
-//   - every candidate run exits non-zero, not by a timeout (124) or a
-//     command that could not run (125), with Run.MissingDependencies set
-//     (its output named an artifact missing from the offline cache and no
-//     sign of a compiler error);
+//   - every candidate run exits non-zero, not by a timeout (124), a
+//     command that could not run (125) or a signal (128 or above, since
+//     decide/v8: a run killed after printing the line, for example by the
+//     OOM killer with 137, may have failed for that reason), with
+//     Run.MissingDependencies set (its output named an artifact missing
+//     from the offline cache on a line the capture kept whole, cut no such
+//     line, and showed no sign of a compiler error);
 //   - no test in the candidate's report fails: a test that ran and failed
 //     is a candidate failure whatever else the output says.
 //
@@ -449,6 +458,14 @@ type Summary struct {
 // as before. Without a report nothing tells a test that ran from one that
 // did not, so the rule does not apply (such a refusal is not repairable
 // anyway: repair requires a report).
+//
+// Precision: the Quarkus bootstrap's line is a disjunction ("either its POM
+// could not be resolved from the available Maven repositories or the
+// artifact does not have any dependencies ..."), so the marker also matches
+// a deployment artifact that resolved but is broken (it declares no
+// dependencies). Such a candidate is stopped as an infrastructure outcome
+// instead of repaired. That costs yield only: the stop passes nothing, and
+// the operator sees the run's excerpt, which names the artifact.
 //
 // The already-satisfied rule (decide/v7, issue #1100) names a candidate
 // AlreadySatisfied instead of "no-failing-test" when all of these hold:
@@ -484,9 +501,12 @@ type Summary struct {
 // repair the issue would otherwise have had, and the safe stop is named for
 // the operator and in the flow console. The cost of a wrong name is that a
 // missing behaviour is stopped as already satisfied instead of being
-// repaired once. The real safeguard is the operator's confirmation before
-// the issue is closed; a reviewer confirmation gate is a planned follow-up.
-// The work can be asked for again.
+// repaired once. With verification repair enabled, the verifier asks the
+// independent reviewer one fixed question about the new tests before it
+// stops (verificationflow.AlreadySatisfiedConfirmer, issue #1102); only a
+// reviewer that disagrees changes the outcome, back to the repairable
+// "no-failing-test". The operator's confirmation before the issue is closed
+// stays the final safeguard. The work can be asked for again.
 //
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
@@ -799,14 +819,14 @@ func compileFailure(cross Run, tests map[string]bool) []string {
 // dependenciesUnavailable reports whether the missing-dependency rule (see
 // Decide) applies to a failed candidate: with a report, a passing baseline
 // and an accepted dependency version update (update), every candidate run
-// failed with Run.MissingDependencies, not by a timeout or a command that
-// could not run, and none reports a failing test.
+// failed with Run.MissingDependencies, not by a timeout, a command that
+// could not run or a signal, and none reports a failing test.
 func dependenciesUnavailable(e Evidence, report, update bool) bool {
 	if !report || !update || e.Baseline.ExitCode != 0 {
 		return false
 	}
 	for _, run := range e.Candidate {
-		if run.ExitCode == 0 || run.ExitCode == 124 || run.ExitCode == 125 || !run.MissingDependencies {
+		if run.ExitCode == 0 || run.ExitCode == 124 || run.ExitCode == 125 || run.ExitCode >= 128 || !run.MissingDependencies {
 			return false
 		}
 		for _, status := range run.Tests {

@@ -47,8 +47,10 @@ func TestCompareRunsNamesAnAlreadySatisfiedCandidate(t *testing.T) {
 	if !errors.As(err, &refused) || refused.Reason != repositorytests.AlreadySatisfied || !refused.AlreadySatisfied() || refused.Infrastructure() {
 		t.Fatal("already satisfied", err)
 	}
-	if refused.Failure != nil || refused.CandidateResultSHA256 != "" {
-		t.Fatal("an already-satisfied refusal carries a failure summary")
+	// No failure summary; the candidate result digest is kept for the
+	// reviewer's disagreement (issue #1102).
+	if refused.Failure != nil || refused.CandidateResultSHA256 == "" {
+		t.Fatal("an already-satisfied refusal carries a failure summary or lacks its result digest")
 	}
 	// Never repairable, whatever the installation enables.
 	if _, ok := failureToRecord(true, true, "comparison-failed", refused, "id", "digest", "tree"); ok {

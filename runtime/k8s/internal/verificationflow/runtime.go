@@ -51,6 +51,12 @@ type Runtime struct {
 	// repositorytests.DecideWith); off by default, so decisions stay as
 	// before.
 	DependencyMaintenance bool
+	// AlreadySatisfiedReview asks the independent reviewer to confirm an
+	// already-satisfied decision before it is recorded (issue #1102). It
+	// applies only with VerificationRepair, the only installation in which
+	// the reviewer's disagreement changes anything (the decision becomes the
+	// repairable "no-failing-test"); nil records the decision as before.
+	AlreadySatisfiedReview AlreadySatisfiedConfirmer
 }
 
 // DependencyMaintenanceInstalled reports whether this process's installation
@@ -176,7 +182,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	proof, err := runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto, repositorytests.Policy{DependencyMaintenance: r.DependencyMaintenance})
+	proof, err := runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto, repositorytests.Policy{DependencyMaintenance: r.DependencyMaintenance}, r.AlreadySatisfiedReview)
 	if err != nil {
 		return "stopped", err
 	}

@@ -185,7 +185,9 @@ correct candidate pay for one repair round, which the same rules bound.
 files, whose new tests pass on the base code and on the candidate, is refused
 `already-satisfied` instead of `no-failing-test`
 ([already-satisfied rule](#already-satisfied-by-the-base)). It is not a
-missing-tests refusal and is never repaired.
+missing-tests refusal and is never repaired, unless the independent reviewer
+disagrees with it: it then becomes this repairable `no-failing-test`
+(issue #1102).
 
 **Dependency maintenance.** With the installation's
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
@@ -769,15 +771,18 @@ version update, and every candidate repetition failing (not by timeout) with a
 missing-dependency line and no sign of a compiler error. No test in the
 candidate's report may fail. The stop:
 
-- is an `uncertain` verification stop, not a refusal: no decision, failure
-  record or refusal fact is recorded, so no repair decision is made and the
-  issue keeps its one repair;
+- is an `uncertain` verification stop, not a refusal: no failure record or
+  refusal fact is recorded, so no repair decision is made and the issue keeps
+  its one repair. Since migration 0069 the stop record names the decision
+  `candidate-dependencies-unavailable` (and only on this uncertain stop), so
+  the [flow console](flow-console.md) shows that cause instead of the generic
+  `uncertain` (issue #1092);
 - logs `verification reconciliation stopped safely:
   candidate-dependencies-unavailable`, followed by the operator-only excerpts
   that name the missing artifact;
 - can be retried once the overlay holds the artifact. An operator, or the
   trusted resolution stage once it resolves Quarkus deployment artifacts,
-  completes it.
+  completes it ([runbook below](#retry-or-close-after-an-infrastructure-stop)).
 
 Verification and `build_test` read the same fixed strings
 (`repositorytests.MissingDependencyMarkers`, grepped by the
@@ -785,7 +790,56 @@ Verification and `build_test` read the same fixed strings
 `missingDependencies`). A test keeps the two sets equal. A candidate cannot
 use the rule to pass: a printed marker can at most turn its own repairable
 failure into a safe stop. A failing test, a compiler error or an incomplete
-capture keeps `candidate-failed`.
+capture keeps `candidate-failed`. Since `decide/v8` (issue #1092) that is
+strict: a marker line the capture cut at its 1024-byte line bound never
+counts, even next to a whole one, and neither does a run killed by a signal
+(exit 128 and above, for example 137 after an OOM kill).
+
+The Quarkus phrase is a disjunction ("either its POM could not be resolved
+from the available Maven repositories or the artifact does not have any
+dependencies ..."), so it also matches a deployment artifact that resolved
+but is broken. That candidate stops here instead of being repaired once:
+yield, never a pass. The excerpt names the artifact. If the overlay or the
+base cache already holds it, the extension is broken and a retry stops the
+same way, so close the work instead (below).
+
+#### Retry or close after an infrastructure stop
+
+What happens to the work: an infrastructure stop ends the verification, not
+the work item. No repair is derived and no rejection fact is signed, so the
+orchestrator never closes it: the work item stays `running`, with no queued
+or claimed request, until the issue gets a new revision. The signed
+commands of the stopped attempt expire on their own (their lifetime is
+bounded), and nothing else is spent on them. The same holds for any other
+stop without a repair, for example `already-satisfied`.
+
+To retry:
+
+1. Read the cause in the flow console (`verification-stopped`, cause
+   `candidate-dependencies-unavailable`) and the artifact in the operator-only
+   excerpt that follows the stop line in the verifier log
+   (`verification diagnostic (operator only, untrusted repository output)`).
+2. Complete the overlay for that artifact. With the trusted resolution stage
+   (`--dependency-overlay`), an artifact it resolves is filled on the next
+   candidate run; an artifact it does not resolve yet (a Quarkus `-deployment`
+   artifact) must be added to the repository manager the overlay reads from,
+   or to the base cache through its refresh
+   ([dependency cache](dependency-cache.md#candidate-overlays)).
+3. Give the issue a new revision: edit its title or body, or remove and add
+   the authorizing label again. Comments are not revisions. Intake records a
+   new generation, admission evaluates it again, and the orchestrator marks
+   the open work item `blocked` (superseded, kept as evidence) in the same
+   transaction that plans the new one. The new attempt starts from the
+   current base revision with a fresh budget and its own repair.
+
+To close instead (the artifact exists and the extension is broken, or the
+update is no longer wanted): close the issue. Intake records the closed state
+as a new generation, the orchestrator marks the open work item `blocked`, and
+no new work is planned.
+
+Do not reset or edit database rows to retry: a stopped verification is never
+claimed again, and a work item's state changes only through these signed
+paths.
 
 ### Already satisfied by the base
 
@@ -820,8 +874,27 @@ pass on the base code holds whenever the candidate is green; it only filters
 flakiness. Trivially true or unrelated tests, a renamed test class, or one
 trivial new test next to `@Disabled` ones also qualify. Such a candidate
 costs at most the one repair and is never delivered: it is refused either
-way. The operator's confirmation, before the issue is closed, is the real
-safeguard. A reviewer confirmation gate is a planned follow-up.
+way.
+
+**Reviewer confirmation** (issue #1102). With verification repair enabled,
+the verifier asks the independent reviewer one fixed question before it
+records the stop: *do the new tests exercise the issue's acceptance criteria
+against the existing code?* The reviewer reads the issue and the changed
+test files in one bounded call to the reviewer model
+([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
+
+- `ANSWER: YES` (`confirmed`) or no usable answer (`uncertain`) keeps the
+  `already-satisfied` stop.
+- `ANSWER: NO` (`disagreed`) records the stop as the repairable
+  `no-failing-test` refusal instead, with its failure record and refusal
+  fact, so this section's repair runs once with its fixed feedback.
+
+The reviewer can only disagree: its answer never makes a candidate pass and
+its text goes nowhere. The log line carries the outcome
+(`already-satisfied review=confirmed`, `refused-no-failing-test
+review=disagreed`) and `ai_sdlc_already_satisfied_reviews_total{outcome}`
+counts it. The operator's confirmation, before the issue is closed, stays the
+final safeguard for a confirmed stop.
 
 ### Test order
 
@@ -914,6 +987,15 @@ logs it with the generation's step trace, and the request's stop reason is
   missing-tests refusal records the empty summary and its child's prompt is
   a fixed text chosen by the reason, so replaying a derivation or a
   preparation yields the same bytes.
+- **Already-satisfied reviewer** (issue #1102). The reviewer's answer is
+  untrusted model output reduced to one of three outcomes, and only
+  `disagreed` changes anything: it selects the repairable `no-failing-test`
+  refusal over `already-satisfied`. Both refuse the candidate; the repair
+  that follows is re-verified and reviewed in full, and its feedback is the
+  fixed missing-tests text. The reviewer's text is never logged, stored or
+  passed to the generator. The question's issue and test text are delimited,
+  neutralized untrusted blocks; an injection can only move the outcome
+  between the two refusals.
 - **Missing-tests feedback.** It is trusted, reviewed text in the executor,
   never data: the verifier, orchestrator and worker each refuse a
   missing-tests record or feedback row whose summary is not exactly empty.

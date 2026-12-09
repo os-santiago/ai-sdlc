@@ -913,7 +913,10 @@ the repository-tests recipe, a stop while its three runs (`baseline`, `tests`,
 `candidate`) execute now names one bounded step. A stop that concerns all
 three runs is `runs-deadline` (the runs outlived their deadline), `runs-renew`
 (renewing the verification claim failed) or `runs-context` (the verification's
-deadline ended between observations). Any other stop names the run and its
+deadline ended between observations). After the runs,
+`already-satisfied-review-renew` means renewing the claim failed while the
+independent reviewer was confirming an already-satisfied decision (issue
+#1102): the stop is uncertain and records no decision. Any other stop names the run and its
 step, for example `candidate-import-transfer-timeout`:
 
 | Step | Meaning |
@@ -986,12 +989,17 @@ After the runs, `candidate-dependencies-unavailable` (issue #1082) means the
 candidate's runs failed only because the offline cache and its overlay lack
 an artifact that the candidate's dependency version update needs. The
 diagnostic lines that follow name it. The stop is not a refusal and is not
-repaired; complete the overlay, then retry. See the
+repaired; complete the overlay, then retry
+([runbook](verification-repair.md#retry-or-close-after-an-infrastructure-stop)). See the
 [missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082).
 `already-satisfied` (issue #1100) means the candidate changed only test
 files and its new tests already pass on the base code: the requested
 behaviour appears to exist already. No diagnostic lines follow (every run
-passed), and the stop is not repaired. See the
+passed), and the stop is not repaired. With verification repair enabled the
+independent reviewer was asked to confirm it first (issue #1102), and the
+line ends with its outcome: `already-satisfied review=confirmed` or
+`review=uncertain` keep the stop, while a disagreement is logged as
+`refused-no-failing-test review=disagreed` and repaired once. See the
 [already-satisfied rule](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100).
 
 ### The runner's own failure
