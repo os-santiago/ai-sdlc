@@ -17,7 +17,9 @@ replace the estimates with the measured values and a link to it.
       3.11+, Podman or Docker, `gh` logged in). Record their versions.
 - [ ] The release under test has a stamped `get.sh` and `SHA256SUMS`
       ([publishing the bootstrap](../quickstart.md#publishing-the-bootstrap)),
-      or a `main` commit is chosen for the commit form. Record it.
+      or a `main` commit is chosen for the commit form. Record it, and
+      whether its Sigstore bundles verified
+      ([verifying the signatures](../quickstart.md#verifying-the-signatures)).
 - [ ] A target repository: a fresh [sample target](../sample-target.md)
       (record the command and the time it took) or another repository you
       administer.

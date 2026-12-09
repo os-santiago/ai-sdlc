@@ -123,18 +123,78 @@ What `get.sh` guarantees, and what it does not:
    the `containers` workflow.
 
 What this rests on: GitHub's TLS certificate, the integrity of the
-repository, and the place you copied the SHA from. **There is no independent
-signature on `get.sh` or on the release yet.** A person who can change the
-release page can change both the script and the pin it carries; the pin
-protects against a moved tag, a tampered fetch and a reused directory that
-drifted, not against a compromised repository. To narrow that: fetch
-`get.sh` by commit (the `raw.githubusercontent.com/.../COMMIT/` form) and read
-it before you run it. For the stamped release asset only, compare its SHA-256
-with the release's `SHA256SUMS` (`curl -fsSLO .../releases/download/TAG/get.sh
-&& sha256sum get.sh`); the unstamped copy in the repository differs from it by
-the two pin lines, so its checksum does not match. Git commit IDs are SHA-1,
-which Git hardens against known collision attacks; this is not a substitute
-for signing.
+repository, and the place you copied the SHA from. The pin protects against
+a moved tag, a tampered fetch and a reused directory that drifted, not
+against a compromised repository. To narrow that: fetch `get.sh` by commit
+(the `raw.githubusercontent.com/.../COMMIT/` form) and read it before you run
+it, or verify the release asset's signature as below. The unstamped copy in
+the repository differs from the release asset by the two pin lines, so its
+checksum does not match `SHA256SUMS`. Git commit IDs are SHA-1, which Git
+hardens against known collision attacks; this is not a substitute for
+signing.
+
+### Verifying the signatures
+
+Releases published after the [`release-bootstrap`](../.github/workflows/release-bootstrap.yml)
+workflow was added carry four bootstrap assets: the stamped `get.sh`, its
+`SHA256SUMS`, and a Sigstore bundle for each (`get.sh.sigstore.json`,
+`SHA256SUMS.sigstore.json`). The workflow runs from the release tag, checks
+that the tag names the commit, stamps the copy and signs both files with
+`cosign sign-blob`, keyless: GitHub's OIDC token gets a short-lived Fulcio
+certificate naming the workflow, and the signature is recorded in the public
+Rekor transparency log. No signing key is stored anywhere. Releases that
+predate the workflow (`v0.1.0-alpha.3` and earlier) have no signed assets;
+for those, use the by-commit form above.
+
+A piped `curl ... | bash` cannot verify anything: a script cannot check its
+own signature, and `get.sh` does not try. To verify, download first, check
+with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+v3.1.6 or later (or v2.6.6 or later with `--new-bundle-format`), then run
+the file you checked. Older releases are
+affected by verification advisories, including one where a crafted legacy
+bundle passes `verify-blob` without the identity check
+([GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98),
+fixed in 3.1.3 and 2.6.5). Use the tag and commit from the release notes;
+the release-notes lines that `tools/install_bootstrap_release.py` prints
+contain these commands already filled in. The subshell stops at the first
+failed step, so `get.sh` runs only when every check passed:
+
+```bash
+(
+  set -euo pipefail
+  TAG=v0.1.0-alpha.4            # the release you install
+  COMMIT=FULL_COMMIT_SHA        # the commit the release notes give for it
+  for f in get.sh get.sh.sigstore.json SHA256SUMS SHA256SUMS.sigstore.json; do
+    curl -fsSLO "https://github.com/os-santiago/ai-sdlc/releases/download/$TAG/$f"
+  done
+  for f in get.sh SHA256SUMS; do
+    cosign verify-blob --bundle "$f.sigstore.json" \
+      --certificate-identity "https://github.com/os-santiago/ai-sdlc/.github/workflows/release-bootstrap.yml@refs/tags/$TAG" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-github-workflow-sha "$COMMIT" \
+      "$f"
+  done
+  sha256sum -c SHA256SUMS
+  grep -qx "PINNED_COMMIT='$COMMIT'" get.sh
+  bash get.sh quickstart
+)
+```
+
+`--certificate-identity` accepts only the `release-bootstrap` workflow of
+this repository running at `refs/tags/$TAG`, and
+`--certificate-github-workflow-sha` only a run at that commit, so a run from
+a branch, a fork or another tag fails. `get.sh` then applies its own commit
+check to the source it fetches, as described above.
+
+What a valid signature proves: the file came out of that workflow at that tag
+and commit, and the signing is publicly logged. A file replaced by hand on
+the release page, by a person or a leaked token, fails the check. What it
+does not prove: that the commit is good, or who created the tag. Anyone who
+can push a `v*` tag to the repository and run its workflows can obtain a
+valid signature for *their* tag, which is why you check both the tag and the
+commit you expect. A compromised repository is still out of scope; the
+Rekor entry only makes such a signature visible afterwards (search it by the
+file's SHA-256 at [search.sigstore.dev](https://search.sigstore.dev)).
 
 ## Run it
 
@@ -465,19 +525,48 @@ stops waiting as soon as a gateway terminates with
 
 ## Publishing the bootstrap
 
-For maintainers, once per release, after the tag exists:
+For maintainers there is nothing to run: publishing a `v*` release starts the
+[`release-bootstrap`](../.github/workflows/release-bootstrap.yml) workflow,
+which stamps `get.sh` from the tag, signs it and `SHA256SUMS` keyless and
+attaches the four files to the release ([verifying the signatures](#verifying-the-signatures)).
+Its job summary holds the release-notes lines (both one-liners, the checksum
+and the verification commands); paste them into the release notes, so the
+commit and checksum are visible where users copy the one-liner. The workflow
+never edits the notes itself.
+
+- **Tag check.** The workflow refuses unless the tag still names the commit of
+  the release event (`tools/install_bootstrap_release.py`). Re-tagging after
+  publishing makes the run fail; it signs nothing.
+- **Re-runs.** Re-run the failed run, or start it again from the tag itself:
+  `gh workflow run release-bootstrap.yml --ref TAG -f tag=TAG`. The signing
+  identity is the workflow at `refs/tags/TAG`, so a run started from a
+  branch is refused, and a tag that predates the workflow cannot be signed.
+  Uploads replace the assets of the same name (`--clobber`), so a re-run is
+  idempotent; the earlier bundles are replaced by new, equally valid ones.
+- **Permissions.** The signing job has `id-token: write` and only read access
+  to contents, and runs only first-party actions plus a checksum-pinned
+  cosign v3.1.6 (newer than the installer's 3.0.6 pin, for the verification
+  advisories above). The upload job has `contents: write`, no OIDC
+  token, and checks both bundles against the documented identity before it
+  uploads anything.
+- **Immutable releases.** They are off for this repository today. With them
+  on, assets cannot be added after publication, and signing would have to
+  move before publication (this workflow runs on `published`).
+
+To inspect the stamped files locally, or to attach an unsigned copy by hand
+when the workflow cannot run (for example, a tag that predates it):
 
 ```bash
 git fetch --tags origin
-python3 tools/install_bootstrap_release.py --tag TAG --commit FULL_COMMIT_SHA --output /tmp/ai-sdlc-bootstrap
+python3 tools/install_bootstrap_release.py --tag TAG --commit FULL_COMMIT_SHA --output /tmp/ai-sdlc-bootstrap --unsigned
 gh release upload TAG /tmp/ai-sdlc-bootstrap/get.sh /tmp/ai-sdlc-bootstrap/SHA256SUMS
 ```
 
 The tool refuses unless the tag names that commit in your checkout, stamps
 `PINNED_REF` and `PINNED_COMMIT` into a copy of `get.sh`, writes its SHA-256
-to `SHA256SUMS` and prints the release-notes lines (both one-liners and the
-checksum). It uploads nothing itself. Paste its output into the release
-notes, so the commit and checksum are visible where users copy the one-liner.
+to `SHA256SUMS` and prints the release-notes lines (`--unsigned` leaves out
+the cosign commands, since a hand upload has no bundles). It never signs or
+uploads anything itself.
 
 ## Manual installation (advanced)
 
