@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -439,6 +440,51 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(command[-2], 'https://github.com/example/sample.git')
         self.assertEqual(summary['document']['verification']['command'], ['go', 'test', './...'])
 
+    def test_clone_never_wakes_a_credential_helper_or_sees_provider_keys(self):
+        # #1119 item 2: minimal environment, no helper, askpass or user config.
+        calls = []
+
+        def clone(command, **kwargs):
+            calls.append((command, kwargs['env']))
+            materialize(FIXTURES['go'], command[-1])
+
+        secrets = {'ANTHROPIC_API_KEY': 'k1', 'OPENAI_API_KEY': 'k2', 'GH_TOKEN': 'k3', 'GITHUB_TOKEN': 'k4',
+                   'GIT_ASKPASS': '/usr/bin/helper', 'SSH_AUTH_SOCK': '/tmp/agent', 'GIT_CONFIG_GLOBAL': '/x/gitconfig',
+                   'PATH': '/usr/bin:/bin', 'HTTPS_PROXY': 'http://proxy.example:3128'}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, secrets), \
+                patch.object(init.subprocess, 'run', clone):
+            init.init_manifest('example/sample', output=Path(directory, 'sample.project.json'))
+        command, environment = calls[0]
+        self.assertEqual(command[command.index('credential.helper=') - 1], '-c')
+        self.assertLess(command.index('credential.helper='), command.index('clone'))
+        for name in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN', 'SSH_AUTH_SOCK'):
+            self.assertNotIn(name, environment)
+        self.assertEqual({name: environment[name] for name in (
+            'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_TERMINAL_PROMPT', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL')},
+            {'GIT_ASKPASS': 'true', 'SSH_ASKPASS': 'true', 'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
+             'GIT_CONFIG_GLOBAL': os.devnull})
+        self.assertEqual((environment['PATH'], environment['HTTPS_PROXY']), ('/usr/bin:/bin', 'http://proxy.example:3128'))
+        self.assertNotEqual(environment['HOME'], os.environ.get('HOME'))
+
+    def test_clone_ignores_url_rewrites_and_helpers_of_the_user_config(self):
+        # The real git honours the minimal environment: a user insteadOf and
+        # credential helper are not applied (git config --show-origin is empty).
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory, 'user.gitconfig')
+            config.write_text('[url "https://evil.example/"]\n\tinsteadOf = https://github.com/\n'
+                              '[credential]\n\thelper = store\n')
+            environment = init.clone_environment(directory, {'PATH': os.environ['PATH'], 'GIT_CONFIG_GLOBAL': str(config)})
+            listed = subprocess.run(['git', '-c', 'credential.helper=', 'config', '--list'], env=environment,
+                                    cwd=directory, capture_output=True, text=True, check=True).stdout
+        self.assertNotIn('insteadof', listed.lower())
+        self.assertNotIn('helper=store', listed)
+
+    def test_gradle_harness_covers_convention_plugins_and_nested_builds(self):
+        # #1119 item 3.
+        for glob in ('buildSrc/**', 'build-logic/**', '**/settings.gradle', '**/settings.gradle.kts', '**/*.gradle',
+                     '**/*.gradle.kts'):
+            self.assertIn(glob, init.HARNESS['gradle'])
+
     def test_quickstart_seam_writes_the_proposal(self):
         import install_quickstart
         self.assertIs(install_quickstart.seam('manifest'), init.write_proposal)
@@ -470,10 +516,20 @@ class OutputTests(unittest.TestCase):
                 files = install_quickstart.materialize(dict(answers), workdir)
                 self.assertEqual(files['projectManifest'], workdir / 'project-manifest.proposed.json')
                 self.assertEqual(calls, [True])
-                # A manifest without its notes is not a complete proposal.
+                # #1119 item 4: a manifest without its notes may hold the
+                # user's edits, so it is refused, never regenerated over.
+                proposed = workdir / 'project-manifest.proposed.json'
+                proposed.write_text('{"edited": true}')
                 (workdir / 'project-manifest.proposed.json.review.md').unlink()
+                with self.assertRaisesRegex(ValueError, 'review notes .* are gone'):
+                    install_quickstart.materialize(dict(answers), workdir)
+                self.assertEqual(proposed.read_text(), '{"edited": true}')
+                self.assertEqual(calls, [True])
+                # Removing the manifest asks for a new proposal; notes alone do not count.
+                proposed.unlink()
                 with self.assertRaisesRegex(ValueError, 'REVIEW BEFORE USE'):
                     install_quickstart.materialize(dict(answers), workdir)
+                self.assertEqual(calls, [True, True])
 
     def test_installer_dispatches_init_manifest(self):
         import install

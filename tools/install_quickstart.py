@@ -485,8 +485,14 @@ def materialize(answers, workdir):
     if answers.get('generateManifest'):
         proposed = workdir / 'project-manifest.proposed.json'
         review = proposed.with_name(proposed.name + '.review.md')
-        # Only a complete pair (manifest and its notes) counts as proposed.
-        if not (proposed.is_file() and review.is_file()):
+        # Only a complete pair (manifest and its notes) counts as proposed. A
+        # manifest whose notes are gone may hold the user's edits: never
+        # regenerate over it.
+        if (proposed.exists() or proposed.is_symlink()) and not review.is_file():
+            raise ValueError('The proposed project manifest ' + str(proposed) + ' exists but its review notes ' + str(review)
+                             + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
+                             'or remove the manifest to generate a new proposal')
+        if not proposed.is_file():
             proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
             # A generated manifest is a proposal: stop so it is reviewed before
             # anything is installed; the rerun reuses the (edited) proposal.

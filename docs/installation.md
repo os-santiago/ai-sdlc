@@ -334,6 +334,24 @@ It prints the lock path and the publication it came from. How it decides:
    signature as verified) and reads no network; `--refresh` resolves it
    again. `--output DIR` writes the set to another directory instead.
 
+**Cache trust model.** The cache is trusted as same-user state: a reused set
+is checked for completeness and self-consistency, but its signatures are
+**not** re-verified with cosign (only `--refresh` verifies them again). The
+resolver therefore refuses to use or create the default cache unless the state
+base (`$XDG_STATE_HOME`, default `~/.local/state`) and every directory below
+it down to `_image-locks` are directories owned by you and not writable by
+group or others (only the state base may be a symbolic link). Each resolution
+stages its files in a private directory of its own, so concurrent runs never
+share a partial set, and a freshly written set is validated like a cached one
+before its path is returned. For the checkout's own commit, the container
+inputs compared in step 2 are read from the local Git checkout, not from the
+GitHub API. Only a full commit SHA (or the checkout default) is reused from
+the cache without network access: `--tag vX.Y.Z` and `--tag latest` always
+call the GitHub API to resolve the tag to a commit first, and `latest` is the
+newest non-draft `v*` release in the API's creation order, prereleases
+included. `--images ./auto` also selects the resolver (the path normalizes to
+`auto`); pass an absolute path to use a lock file named `auto`.
+
 It refuses by name and writes nothing when it cannot produce a verified lock:
 
 | Refusal | Meaning |

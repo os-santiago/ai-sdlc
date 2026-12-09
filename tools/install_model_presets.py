@@ -195,7 +195,7 @@ def _write(path, data, mode, force):
     final mode, so the value is never readable by others, even briefly."""
     path = Path(path)
     _refuse_existing(path, force)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     temporary = path.with_name('.%s.%s.tmp' % (path.name, secrets.token_hex(4)))
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), mode)
     try:
@@ -346,6 +346,9 @@ def write_preset(preset, output_dir, force=False, environ=None, stdin=None, **se
     credential_path = output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE)
     bridge_path = output / BRIDGE_CONFIG_FILE
     key = None
+    if credential_path.is_symlink():
+        # Checked with lstat before anything reads the credential.
+        raise ValueError('Refusing to read a credential through a symbolic link: ' + str(credential_path))
     if not force and credential_path.is_file():
         key = candidate_install.read_upstream_credential(credential_path)
     if not force and upstream.is_file():
