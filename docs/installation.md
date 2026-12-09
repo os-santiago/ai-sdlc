@@ -429,6 +429,13 @@ python3 tools/verify_local_install.py --provider podman
 ./install.sh status --provider podman
 ```
 
+`./install.sh quickstart` runs the prerequisite checks, `plan`, `local` and
+the doctor for a first evaluation installation from a few answers;
+`./install.sh console --cluster <name>` port-forwards its flow console and
+`./install.sh uninstall --cluster <name>` removes an installer-owned kind
+cluster and its local state (a dry run until `--yes`). See
+[Quickstart in one command](quickstart.md).
+
 `./install.sh doctor --cluster <name>` checks an existing installation
 read-only and prints a JSON report with a stable reason code and a remedy per
 check; it exits nonzero when a check fails. See

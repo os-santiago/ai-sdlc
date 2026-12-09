@@ -1,0 +1,558 @@
+"""./install.sh quickstart, console and uninstall with stubbed tools: no
+cluster, container runtime, network or GitHub call is made."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import install
+import install_config
+import install_console
+import install_quickstart as quickstart
+import github_merge_install
+import install_uninstall
+import project_install
+
+ROOT = install.ROOT
+UPSTREAM = {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'claude-sonnet',
+            'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 300, 'directAnswers': False,
+            'callSeconds': 330, 'reviewCallSeconds': 170, 'credentialSecret': ''}
+
+
+def completed(returncode=0, stdout=''):
+    return subprocess.CompletedProcess([], returncode, stdout, '')
+
+
+def receipt_digest(manifest_path):
+    return github_merge_install.body_sha256(project_install.ruleset_body(json.loads(Path(manifest_path).read_text())))
+
+
+def ok_checks():
+    return [quickstart.check('platform', 'ok', 'platform-supported', 'Linux x86_64')]
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        environment = patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state'),
+                                              'XDG_CONFIG_HOME': str(self.root / 'config'),
+                                              'XDG_CACHE_HOME': str(self.root / 'cache')})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.inputs = self.root / 'inputs'
+        self.inputs.mkdir()
+        manifest = json.loads((ROOT / 'examples/ai-sdlc-sample.project.json').read_text())
+        manifest['repository'] = 'example/service'
+        del manifest['merge']['rulesetID']
+        self.manifest = self.write('manifest.json', manifest)
+        self.upstream = self.write('upstream.json', UPSTREAM)
+        lock = json.loads((install.LOCAL / 'images.lock.json').read_text())
+        self.images = self.write('images.lock.json', lock)
+        self.write('console-images.json', {'version': 'ai-sdlc.console-images/v1', 'revision': lock['image']['tag'],
+                                           'digest': 'sha256:' + 'a' * 64})
+
+    def write(self, name, document):
+        path = self.inputs / name
+        path.write_text(json.dumps(document))
+        return path
+
+    def delivery_args(self, *extra):
+        return ['--yes', '--cluster', 'qs-eval', '--repository', 'example/service', '--profile', 'delivery',
+                '--images', str(self.images), '--model-upstream', str(self.upstream),
+                '--project-manifest', str(self.manifest), *extra]
+
+
+class DispatchTests(unittest.TestCase):
+    def test_new_subcommands_are_delegated_before_any_installer_step(self):
+        for command, module in (('quickstart', quickstart), ('console', install_console), ('uninstall', install_uninstall)):
+            with self.subTest(command=command), patch.object(module, 'main', return_value=0) as main, \
+                    patch.object(install.install_config, 'resolve') as resolve, patch.object(install, 'tools') as tools, \
+                    patch.object(install, 'run') as run:
+                self.assertEqual(install.main([command, '--cluster', 'fixture']), 0)
+                main.assert_called_once_with(['--cluster', 'fixture'])
+                resolve.assert_not_called(); tools.assert_not_called(); run.assert_not_called()
+
+    def test_the_ruleset_error_is_structured_and_keeps_its_message(self):
+        manifest = {'merge': {'rulesetID': 1}}
+        with self.assertRaises(project_install.RulesetIDRequired) as raised:
+            project_install.require_ruleset(manifest, {'RulesetID': 4242})
+        self.assertEqual(raised.exception.ruleset_id, 4242)
+        self.assertIsInstance(raised.exception, ValueError)
+        self.assertIn('Set merge.rulesetID to 4242', str(raised.exception))
+        project_install.require_ruleset({'merge': {'rulesetID': 4242}}, {'RulesetID': 4242})
+
+
+class AnswerTests(Fixture):
+    def base(self, **values):
+        return dict({'apiVersion': quickstart.API_VERSION, 'kind': quickstart.KIND, 'cluster': 'qs-eval',
+                     'repository': 'example/service', 'profile': 'maintenance'}, **values)
+
+    def test_invalid_or_credential_bearing_answers_are_refused(self):
+        delivery = dict(profile='delivery', githubAuth='gh-cli', modelUpstream='u.json', projectManifest='m.json',
+                        images='i.json')
+        for answers in (self.base(token='secret'), self.base(cluster='../host'), self.base(profile='active'),
+                        self.base(images='a', release='v1'), self.base(modelCredentialFile='c'),
+                        self.base(workers=9), self.base(apiVersion='v2'), self.base(timeout='forever'),
+                        self.base(**dict(delivery, modelUpstream=None)), self.base(**dict(delivery, githubAuth='none')),
+                        self.base(**dict(delivery, repository='Example/Service')),
+                        self.base(**{k: v for k, v in delivery.items() if k != 'projectManifest'}),
+                        self.base(projectManifest='m.json'),
+                        self.base(recorded={'mergeRulesetID': 0}),
+                        self.base(recorded={'mergeRulesetID': 7, 'recordedAt': 5}),
+                        self.base(recorded={'mergeRulesetID': 7, 'receipt': ['x']})):
+            answers = {k: v for k, v in answers.items() if v is not None}
+            with self.subTest(answers=answers), self.assertRaises(ValueError):
+                quickstart.validate(answers)
+        quickstart.validate(self.base(**delivery))
+
+    def test_flags_must_agree_with_the_reviewed_configuration(self):
+        config = self.root / 'quickstart.json'
+        config.write_text(json.dumps(self.base()))
+        args = quickstart.parser().parse_args(['--config', str(config), '--cluster', 'other'])
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            quickstart.collect(args, False)
+        args = quickstart.parser().parse_args(['--config', str(config), '--cluster', 'qs-eval'])
+        self.assertEqual(quickstart.collect(args, False)['cluster'], 'qs-eval')
+
+    def test_prompts_offer_defaults_and_ask_only_for_missing_answers(self):
+        replies = iter(['', 'delivery', 'example/service', str(self.upstream), '', str(self.manifest), str(self.images)])
+        questions = []
+
+        def prompt(question):
+            questions.append(question)
+            return next(replies)
+        with patch.object(quickstart, 'seam', return_value=None):
+            answers = quickstart.collect(quickstart.parser().parse_args([]), True, prompt)
+        self.assertEqual(answers['cluster'], quickstart.DEFAULT_CLUSTER)
+        self.assertEqual(answers['githubAuth'], 'gh-cli')
+        self.assertTrue(answers['flowConsole'])
+        self.assertEqual(answers['projectManifest'], str(self.manifest.resolve()))
+        self.assertIn('default: ' + quickstart.DEFAULT_CLUSTER, questions[0])
+        self.assertNotIn('modelCredentialFile', answers)
+
+    def test_non_interactive_runs_name_the_missing_flag(self):
+        args = quickstart.parser().parse_args(['--yes', '--cluster', 'qs-eval', '--repository', 'example/service',
+                                               '--profile', 'delivery'])
+        with patch.object(quickstart, 'seam', return_value=None), self.assertRaisesRegex(ValueError, '--model-upstream'):
+            quickstart.collect(args, False)
+
+
+class PrerequisiteTests(Fixture):
+    answers = {'cluster': 'qs-eval', 'repository': 'example/service', 'profile': 'delivery', 'githubAuth': 'gh-cli',
+               'flowConsole': True, 'provider': 'auto'}
+
+    def run_checks(self, which=None, run=None, version=(3, 12, 1), inotify=None, free=True, answers=None):
+        tools = {'git': '/usr/bin/git', 'podman': '/usr/bin/podman', 'gh': '/usr/bin/gh'}
+        which = which or tools.get
+        run = run or (lambda args, **kwargs: completed())
+        observe = lambda paths: {'cpus': 16, 'disk': {}, 'memTotalMiB': 65536, 'memAvailableMiB': 60000}
+        checks = quickstart.prerequisites(answers or self.answers, run=run, which=which, version=version,
+                                          system='Linux', machine='x86_64',
+                                          inotify=inotify or (lambda: {'max_user_watches': 524288}),
+                                          observe=observe, free=lambda port: free)
+        return {c['id']: c for c in checks}
+
+    def test_a_ready_host_passes_every_check(self):
+        checks = self.run_checks(answers=dict(self.answers, images=str(self.images)))
+        self.assertTrue(all(c['status'] == 'ok' for c in checks.values()), checks)
+        self.assertEqual(checks['cluster-name']['reason'], 'cluster-new')
+
+    def test_each_missing_prerequisite_has_a_named_reason_and_remedy(self):
+        cases = [
+            ('git', 'git-missing', dict(which=lambda name: None if name == 'git' else '/usr/bin/' + name)),
+            ('python', 'python-too-old', dict(version=(3, 9, 18))),
+            ('container-runtime', 'container-runtime-missing', dict(which=lambda name: None if name in ('docker', 'podman') else '/usr/bin/' + name)),
+            ('container-runtime', 'container-runtime-unavailable', dict(run=lambda args, **kw: completed(1 if args[1] == 'info' else 0))),
+            ('github-auth', 'gh-missing', dict(which=lambda name: None if name in ('gh', 'docker') else '/usr/bin/' + name)),
+            ('github-auth', 'gh-not-authenticated', dict(run=lambda args, **kw: completed(1 if args[0] == 'gh' else 0))),
+            ('host-limits', 'inotify-limits-low', dict(inotify=lambda: (_ for _ in ()).throw(ValueError('Host inotify limits are below the committed minimum. Run ...')))),
+        ]
+        for id, reason, options in cases:
+            with self.subTest(reason=reason):
+                result = self.run_checks(**options)[id]
+                self.assertEqual((result['status'], result['reason']), ('fail', reason))
+                self.assertTrue(result['remedy'])
+
+    def test_gh_output_is_never_captured_or_printed(self):
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            return completed()
+        self.run_checks(run=run)
+        gh = [kwargs for args, kwargs in calls if args[0] == 'gh']
+        self.assertEqual(gh[0]['stdout'], subprocess.DEVNULL)
+        self.assertEqual(gh[0]['stderr'], subprocess.DEVNULL)
+
+    def test_a_busy_console_port_only_warns_and_inputs_are_checked(self):
+        answers = dict(self.answers, images=str(self.images), modelUpstream=str(self.root / 'absent.json'))
+        checks = self.run_checks(free=False, answers=answers)
+        self.assertEqual(checks['console-port']['status'], 'warn')
+        self.assertEqual(checks['model-upstream']['reason'], 'model-upstream-missing')
+        self.assertEqual(checks['image-lock']['reason'], 'image-lock-valid')
+        (self.inputs / 'console-images.json').unlink()
+        self.assertEqual(self.run_checks(answers=answers)['image-lock']['reason'], 'image-lock-invalid')
+
+    def test_other_platform_state_refuses_the_cluster_name(self):
+        state = install.state_dir('qs-eval')
+        state.mkdir(parents=True)
+        (state / 'openshift-ownership.json').write_text('{}')
+        self.assertEqual(self.run_checks()['cluster-name']['reason'], 'cluster-name-other-platform')
+
+    def test_seam_requests_fail_until_their_generator_exists(self):
+        answers = dict(self.answers, release='v0.1.0')
+        with patch.object(quickstart, 'seam', return_value=None):
+            self.assertEqual(self.run_checks(answers=answers)['image-lock']['reason'], 'image-resolver-unavailable')
+
+
+class QuickstartFlowTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.ruleset_error = True
+        self.receipt_sha = None
+
+    def installer(self, argv):
+        self.calls.append(argv)
+        if argv[0] == 'plan':
+            config, _ = install_config.load(argv[argv.index('--config') + 1])
+            print(json.dumps({'cluster': config['cluster'], 'platform': 'kind', 'mode': config['profile'],
+                              'repository': config['repository'], 'environment': config['environment'],
+                              'mergeEnabled': True, 'publicationEnabled': True, 'independentReviewEnabled': True,
+                              'flowConsoleEnabled': '--flow-console' in argv, 'githubAuth': 'gh-cli',
+                              'images': {'image': {'tag': 'f' * 40}}, 'configurationDigest': 'sha256:' + '0' * 64}))
+            return 0
+        manifest = json.loads((Path(argv[argv.index('--config') + 1]).parent / 'project-manifest.json').read_text())
+        if self.ruleset_error and manifest['merge']['rulesetID'] != 4242:
+            state = install.state_dir('qs-eval')
+            state.mkdir(parents=True, exist_ok=True)
+            copy = Path(argv[argv.index('--config') + 1]).parent / 'project-manifest.json'
+            (state / 'merge-protection.json').write_text(json.dumps(
+                {'repository': 'example/service', 'manifestSHA256': self.receipt_sha or receipt_digest(copy),
+                 'state': 'ready', 'id': 4242}))
+            raise project_install.RulesetIDRequired(4242)
+        print(json.dumps({'cluster': 'qs-eval'}))
+        return 0
+
+    def healthy(self, cluster, state, cache):
+        return {'healthy': True, 'checks': [{'id': i, 'status': 'ok'} for i in quickstart.READY_CHECKS]}
+
+    def quickstart(self, argv, diagnose=None):
+        output = io.StringIO()
+        import install_doctor
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=self.installer), \
+                patch.object(install_doctor, 'diagnose', side_effect=diagnose or self.healthy), \
+                patch.object(quickstart, 'seam', return_value=None), contextlib.redirect_stderr(output):
+            status = quickstart.main(argv, interactive=False)
+        return status, output.getvalue()
+
+    def workdir(self):
+        return quickstart.default_workdir('qs-eval')
+
+    def test_first_run_records_the_merge_rule_and_continues_then_reruns_idempotently(self):
+        source = self.manifest.read_text()
+        status, output = self.quickstart(self.delivery_args())
+        self.assertEqual(status, 0, output)
+        self.assertEqual([argv[0] for argv in self.calls], ['plan', 'local', 'local'])
+        workdir = self.workdir()
+        copy = json.loads((workdir / 'project-manifest.json').read_text())
+        self.assertEqual(copy['merge']['rulesetID'], 4242)
+        self.assertEqual(self.manifest.read_text(), source)
+        recorded = json.loads((workdir / 'quickstart.json').read_text())['recorded']
+        self.assertEqual(recorded['mergeRulesetID'], 4242)
+        self.assertIn('ruleset 4242', output)
+        values, _ = install_config.load(workdir / 'install.json')
+        self.assertEqual(values['profile'], 'verification')
+        self.assertTrue(values['merge'] and values['publication'] and values['independent_review'])
+        local = self.calls[1]
+        self.assertEqual(local[local.index('--github-auth') + 1], 'gh-cli')
+        self.assertIn('--flow-console', local)
+        self.assertIn('./install.sh console --cluster qs-eval', output)
+        self.assertIn('--add-label ai-sdlc:shadow', output)
+
+        before = {name: (workdir / name).read_text() for name in ('quickstart.json', 'install.json', 'project-manifest.json')}
+        self.calls.clear()
+        status, output = self.quickstart(['--config', str(workdir / 'quickstart.json'), '--yes'])
+        self.assertEqual(status, 0, output)
+        self.assertEqual([argv[0] for argv in self.calls], ['plan', 'local'])
+        self.assertEqual({name: (workdir / name).read_text() for name in before}, before)
+
+    def test_an_unconfirmed_ruleset_id_stops_with_a_precise_explanation(self):
+        def installer(argv):
+            self.calls.append(argv)
+            if argv[0] == 'plan':
+                return self.installer(argv)
+            raise project_install.RulesetIDRequired(4242)
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=installer), contextlib.redirect_stderr(output), \
+                self.assertRaisesRegex(ValueError, 'receipt'):
+            quickstart.main(self.delivery_args(), interactive=False)
+        self.assertEqual(json.loads((self.workdir() / 'project-manifest.json').read_text())['merge']['rulesetID'], 1)
+
+    def test_plan_only_writes_reviewed_files_and_installs_nothing(self):
+        status, output = self.quickstart(self.delivery_args('--plan-only'))
+        self.assertEqual(status, 0)
+        self.assertEqual([argv[0] for argv in self.calls], ['plan'])
+        self.assertNotIn('--model-credential-file', self.calls[0])
+        self.assertIn('Will run: ./install.sh local --config', output)
+        self.assertIn('merge rule: created on the first run', output)
+        self.assertTrue((self.workdir() / 'install.json').is_file())
+
+    def test_without_yes_a_non_interactive_run_refuses_before_writing_or_planning(self):
+        args = [a for a in self.delivery_args() if a != '--yes']
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=self.installer), contextlib.redirect_stderr(output), \
+                self.assertRaisesRegex(ValueError, '--yes'):
+            quickstart.main(args, interactive=False)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.workdir().exists())
+
+    def test_inputs_are_never_outputs_and_foreign_workdirs_are_refused(self):
+        # The source manifest named like the output, in the chosen workdir.
+        workdir = self.root / 'project'
+        workdir.mkdir()
+        source = workdir / 'project-manifest.json'
+        source.write_text(self.manifest.read_text())
+        original = source.read_text()
+        args = [a if a != str(self.manifest) else str(source) for a in self.delivery_args('--plan-only', '--workdir', str(workdir))]
+        with self.assertRaisesRegex(ValueError, 'never writes over its inputs'):
+            self.quickstart(args)
+        self.assertEqual(source.read_text(), original)
+        self.assertEqual(sorted(p.name for p in workdir.iterdir()), ['project-manifest.json'])
+        # A directory with someone else's install.json.
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'install.json').write_text('{"mine": true}')
+        with self.assertRaisesRegex(ValueError, 'did not write'):
+            self.quickstart(self.delivery_args('--plan-only', '--workdir', str(other)))
+        self.assertEqual((other / 'install.json').read_text(), '{"mine": true}')
+        self.assertEqual(self.calls, [])
+        # A hand-written quickstart.json beside other files cannot be reused in place.
+        config = other / 'quickstart.json'
+        config.write_text(json.dumps({'apiVersion': quickstart.API_VERSION, 'kind': quickstart.KIND,
+                                      'cluster': 'qs-eval', 'repository': 'os-santiago/ai-sdlc', 'profile': 'maintenance'}))
+        with self.assertRaisesRegex(ValueError, 'did not write'):
+            self.quickstart(['--config', str(config), '--plan-only'])
+        # An earlier quickstart directory (marker) is reused.
+        self.assertEqual(self.quickstart(self.delivery_args('--plan-only'))[0], 0)
+        self.assertTrue((self.workdir() / quickstart.MARKER).is_file())
+        self.assertEqual(self.quickstart(self.delivery_args('--plan-only'))[0], 0)
+
+    def test_a_changed_source_ruleset_conflicting_with_the_recorded_one_is_reported(self):
+        self.assertEqual(self.quickstart(self.delivery_args())[0], 0)
+        manifest = json.loads(self.manifest.read_text())
+        manifest['merge']['rulesetID'] = 5151
+        self.manifest.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'sets merge.rulesetID 5151 but quickstart.json recorded 4242'):
+            self.quickstart(['--config', str(self.workdir() / 'quickstart.json'), '--yes'])
+        manifest['merge']['rulesetID'] = 4242
+        self.manifest.write_text(json.dumps(manifest))
+        self.assertEqual(self.quickstart(['--config', str(self.workdir() / 'quickstart.json'), '--yes'])[0], 0)
+
+    def test_a_receipt_for_another_ruleset_body_or_through_a_link_is_not_trusted(self):
+        self.receipt_sha = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'does not confirm'):
+            self.quickstart(self.delivery_args())
+        state = install.state_dir('qs-eval')
+        real = self.root / 'elsewhere.json'
+        real.write_text(json.dumps({'repository': 'example/service', 'state': 'ready', 'id': 4242,
+                                    'manifestSHA256': receipt_digest(self.workdir() / 'project-manifest.json')}))
+        (state / 'merge-protection.json').unlink()
+        (state / 'merge-protection.json').symlink_to(real)
+        with self.assertRaisesRegex(ValueError, 'does not confirm'):
+            quickstart.merge_receipt(state, 'example/service', 4242,
+                                     json.loads((self.workdir() / 'project-manifest.json').read_text()))
+
+    def test_failed_prerequisites_change_nothing(self):
+        failed = [quickstart.check('git', 'fail', 'git-missing', 'git is not on PATH', 'install Git')]
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=failed), \
+                patch.object(install, 'main') as main, contextlib.redirect_stderr(output):
+            self.assertEqual(quickstart.main(self.delivery_args(), interactive=False), 1)
+        main.assert_not_called()
+        self.assertFalse(self.workdir().exists())
+        self.assertIn('remedy: install Git', output.getvalue())
+
+    def test_an_unhealthy_doctor_report_is_shown_with_remedies(self):
+        def unhealthy(cluster, state, cache):
+            checks = [{'id': i, 'status': 'ok', 'reason': 'x', 'detail': '', 'remedy': None} for i in quickstart.READY_CHECKS]
+            checks.append({'id': 'cluster-egress', 'status': 'fail', 'reason': 'cluster-egress-blocked',
+                           'detail': 'no egress', 'remedy': 'allow the node network'})
+            return {'healthy': False, 'checks': checks}
+        self.ruleset_error = False
+        manifest = json.loads(self.manifest.read_text())
+        manifest['merge']['rulesetID'] = 4242
+        self.manifest.write_text(json.dumps(manifest))
+        status, output = self.quickstart(self.delivery_args(), diagnose=unhealthy)
+        self.assertEqual(status, 1)
+        self.assertIn('remedy: allow the node network', output)
+
+    def test_wait_ready_polls_until_the_readiness_checks_pass(self):
+        reports = iter([{'healthy': False, 'checks': [{'id': 'runtime-workloads', 'status': 'fail'}]},
+                        {'healthy': True, 'checks': [{'id': i, 'status': 'ok'} for i in quickstart.READY_CHECKS]}])
+        sleeps = []
+        report = quickstart.wait_ready('qs-eval', 60, diagnose=lambda *a: next(reports), sleep=sleeps.append,
+                                       clock=lambda: 0)
+        self.assertTrue(report['healthy'])
+        self.assertEqual(sleeps, [10])
+
+    def test_a_release_uses_the_image_lock_resolver_once(self):
+        calls = []
+
+        def resolver(release, include_console, output_dir):
+            calls.append((release, include_console, output_dir))
+            output_dir.mkdir(parents=True)
+            for name in ('images.lock.json', 'console-images.json'):
+                (output_dir / name).write_text((self.inputs / name).read_text())
+            return output_dir / 'images.lock.json'
+        answers = {'cluster': 'qs-eval', 'repository': 'example/service', 'profile': 'delivery', 'release': 'v0.1.0',
+                   'flowConsole': True}
+        workdir = self.root / 'work'
+        with patch.object(quickstart, 'seam', return_value=resolver):
+            first = quickstart.materialize(answers, workdir)
+            second = quickstart.materialize(answers, workdir)
+        self.assertEqual(first['images'], second['images'])
+        self.assertEqual(calls, [('v0.1.0', True, workdir / 'images-v0.1.0')])
+
+
+class ConsoleTests(Fixture):
+    def record(self, **values):
+        state = install.state_dir('qs-eval')
+        state.mkdir(parents=True, exist_ok=True)
+        (state / 'kubeconfig').write_text('fixture')
+        (state / 'installation.json').write_text(json.dumps(dict({'cluster': 'qs-eval', 'platform': 'kind'}, **values)))
+        return state
+
+    def test_console_refuses_without_an_installation_or_the_console(self):
+        with self.assertRaisesRegex(ValueError, 'No installation'):
+            install_console.main(['--cluster', 'qs-eval', '--print'])
+        self.record()
+        with self.assertRaisesRegex(ValueError, '--flow-console'):
+            install_console.main(['--cluster', 'qs-eval', '--print'])
+
+    def test_console_port_forwards_with_the_installation_kubeconfig_on_a_free_port(self):
+        state = self.record(flowConsoleEnabled=True)
+        calls = []
+        with patch.object(install, 'tools', return_value={'kubectl': '/cache/kubectl'}), \
+                patch.object(install_console, 'free_port', return_value=18080), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(install_console.main(['--cluster', 'qs-eval'], run=lambda line, **kw: calls.append(line) or completed()), 0)
+        self.assertEqual(calls, [['/cache/kubectl', '--kubeconfig', str(state / 'kubeconfig'), '--context', 'kind-qs-eval',
+                                  '-n', install.NAMESPACE, 'port-forward', '--address', '127.0.0.1',
+                                  'svc/' + install.CONSOLE_SERVICE, '18080:8091']])
+        self.assertIn('http://127.0.0.1:18080/', err.getvalue())
+
+    def test_free_port_falls_back_when_the_preferred_port_is_busy(self):
+        import socket
+        with socket.socket() as busy:
+            busy.bind(('127.0.0.1', 0))
+            busy.listen()
+            taken = busy.getsockname()[1]
+            self.assertNotEqual(install_console.free_port(taken), taken)
+
+
+class UninstallTests(Fixture):
+    def owned(self, uid='uid-1'):
+        state = install.state_dir('qs-eval')
+        state.mkdir(parents=True)
+        (state / 'kubeconfig').write_text('fixture')
+        (state / 'ownership.json').write_text(json.dumps({'cluster': 'qs-eval', 'provider': 'podman', 'clusterUID': uid}))
+        (state / 'merge-protection.json').write_text(json.dumps({'repository': 'example/service', 'id': 4242,
+                                                                 'state': 'ready', 'manifestSHA256': 'x'}))
+        return state
+
+    def runner(self, clusters=('qs-eval', 'ai-sdlc-quarkus'), uid='uid-1'):
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            if args[1:3] == ['get', 'clusters']:
+                deleted = {a[a.index('--name') + 1] for a in calls if a[1:2] == ['delete']}
+                return completed(stdout='\n'.join(c for c in clusters if c not in deleted))
+            if 'namespace' in args:
+                return completed(stdout=uid)
+            return completed()
+        return run, calls
+
+    def uninstall(self, argv, run):
+        output = io.StringIO()
+        with patch.object(install_uninstall, 'cached_tools', return_value={'kind': 'kind', 'kubectl': 'kubectl'}), \
+                contextlib.redirect_stderr(output):
+            status = install_uninstall.main(argv, run=run)
+        return status, output.getvalue()
+
+    def test_dry_run_by_default_deletes_nothing_and_names_what_stays(self):
+        state = self.owned()
+        run, calls = self.runner()
+        status, output = self.uninstall(['--cluster', 'qs-eval'], run)
+        self.assertEqual(status, 0)
+        self.assertTrue(state.is_dir())
+        self.assertFalse(any('delete' in args for args in calls))
+        self.assertIn('Would delete kind cluster qs-eval', output)
+        self.assertIn('untouched kind clusters: ai-sdlc-quarkus', output)
+        self.assertIn('GitHub merge ruleset 4242', output)
+
+    def test_yes_deletes_only_the_verified_named_cluster_and_its_state(self):
+        state = self.owned()
+        run, calls = self.runner()
+        status, output = self.uninstall(['--cluster', 'qs-eval', '--yes'], run)
+        self.assertEqual(status, 0, output)
+        deletes = [args for args in calls if 'delete' in args]
+        self.assertEqual(deletes, [['kind', 'delete', 'cluster', '--name', 'qs-eval', '--kubeconfig', str(state / 'kubeconfig')]])
+        self.assertFalse(state.exists())
+
+    def test_refuses_a_cluster_it_cannot_verify_or_another_platform(self):
+        self.owned()
+        for run in (self.runner(uid='uid-other')[0], self.runner(uid='')[0]):
+            with self.subTest(), self.assertRaises(ValueError):
+                self.uninstall(['--cluster', 'qs-eval', '--yes'], run)
+        self.assertTrue(install.state_dir('qs-eval').is_dir())
+        other = install.state_dir('konflux-one')
+        other.mkdir(parents=True)
+        (other / 'konflux-ownership.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'Konflux'):
+            self.uninstall(['--cluster', 'konflux-one', '--yes'], self.runner()[0])
+
+    def test_a_missing_kubeconfig_points_to_reexport_and_identity_is_rechecked_before_delete(self):
+        state = self.owned()
+        (state / 'kubeconfig').unlink()
+        with self.assertRaisesRegex(ValueError, 'export it again with ./install.sh local'):
+            self.uninstall(['--cluster', 'qs-eval'], self.runner()[0])
+        (state / 'kubeconfig').write_text('fixture')
+        uids = iter(['uid-1', 'uid-recreated'])
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            if args[1:3] == ['get', 'clusters']:
+                return completed(stdout='qs-eval')
+            if 'namespace' in args:
+                return completed(stdout=next(uids))
+            return completed()
+        with self.assertRaisesRegex(ValueError, 'differs from its ownership record'):
+            self.uninstall(['--cluster', 'qs-eval', '--yes'], run)
+        self.assertFalse(any('delete' in args for args in calls))
+        self.assertTrue(state.is_dir())
+
+    def test_state_without_ownership_never_deletes_a_cluster(self):
+        state = install.state_dir('qs-eval')
+        state.mkdir(parents=True)
+        run, calls = self.runner()
+        status, output = self.uninstall(['--cluster', 'qs-eval', '--yes'], run)
+        self.assertEqual(status, 0)
+        self.assertEqual(calls, [])
+        self.assertFalse(state.exists())
+        self.assertEqual(self.uninstall(['--cluster', 'qs-eval'], run)[1].strip(), 'Nothing to uninstall for cluster qs-eval.')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -174,8 +174,18 @@ def ruleset_body(manifest):
                                            for c in merge.get('required', [])]}}]})
 
 
+class RulesetIDRequired(ValueError):
+    """The manifest names another ruleset than the one the installer created
+    or adopted. ruleset_id carries that ID, so a caller such as
+    `./install.sh quickstart` can record it and rerun without parsing text."""
+
+    def __init__(self, ruleset_id):
+        super().__init__('Set merge.rulesetID to %d in the project manifest, then rerun the installation'
+                         % ruleset_id)
+        self.ruleset_id = ruleset_id
+
+
 def require_ruleset(manifest, native):
     """The manifest must name the ruleset the installer created or adopted."""
     if manifest['merge'].get('rulesetID') != native['RulesetID']:
-        raise ValueError('Set merge.rulesetID to %d in the project manifest, then rerun the installation'
-                         % native['RulesetID'])
+        raise RulesetIDRequired(native['RulesetID'])
