@@ -449,7 +449,11 @@ tooltips and the *Definitions* panel).
     rollback **failed** (the rollback step `quarantined`:
     `rollback-uncertain`, `recovery-failed`) is a real production incident:
     it is not excluded, it counts as a change failure from that failed
-    rollback, and it is restored or open like any other failure.
+    rollback, and it is restored or open like any other failure. The same
+    holds when another run of the same module and revision (attribute
+    `run`), such as a later delivery of the same commit, fails: that failure
+    is real, and the change counts as a change failure from the earlier of
+    it and a failed drill rollback.
 
   Percentiles are nearest-rank, in whole seconds (rounded down).
 
@@ -512,7 +516,10 @@ tooltips and the *Definitions* panel).
   `drill-smoke-failed`) is a real production incident: its incidents carry
   `drillRollbackFailed: true` instead of `drill`, the page says it is a real
   failed rollback during a drill, and it blocks its module like any
-  quarantine. A real failure is never labelled as injected.
+  quarantine. Both labels apply only to the incidents of the drilled run
+  (its attribute `run`): a later run of the same module and revision that
+  fails is a real incident and carries neither. A real failure is never
+  labelled as injected.
 - **Runs awaiting a production approval.** With the delivery controller's
   optional [approval gate](delivery-controller.md#approval-gate), a run
   that released its image waits before its patch for an operator's approval:
@@ -760,7 +767,8 @@ the first attempt.
 
 Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
 `production-verify` are owned by component `delivery-controller`, and the
-attributes are `module`, `revision`, `image`, `rollout` and `rollback`. The
+attributes are `module`, `revision`, `run`, `image`, `rollout` and
+`rollback`. The
 console derives these events from the delivery journal (migrations 0052,
 0064, 0065 and 0066). Their
 steps, kinds and diagnostics are pinned in

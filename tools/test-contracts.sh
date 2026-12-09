@@ -44,7 +44,8 @@ assert previous and all(event["version"] == "ai-sdlc.flow-event/v2" for event in
 for event in current + previous:
     validator.validate(event)
 outer = next(event for event in current if event["component"] == "delivery-controller")
-for invalid in ({**outer, "component": "release-manager"}, {**outer, "version": "ai-sdlc.flow-event/v2"}, {**previous[0], "attributes": {"module": "rest-villains"}}):
+for invalid in ({**outer, "component": "release-manager"}, {**outer, "version": "ai-sdlc.flow-event/v2"}, {**previous[0], "attributes": {"module": "rest-villains"}},
+                {**previous[0], "attributes": {"run": "0123456789ab"}}):
     assert not validator.is_valid(invalid), invalid
 v2 = current[0]
 call = {**v2, "component": "worker", "stage": "execution", "step": "model-call", "kind": "progressed", "work": "generative", "attributes": {"sequence": "1"}}
