@@ -324,6 +324,24 @@ done
 exec %s "$@"
 '''
 
+STUB_FAIL_FULL = r'''#!/bin/sh
+# Fails like a full volume when an argument matches the glob $STUB_FULL_PATTERN.
+for arg in "$@"; do
+  # shellcheck disable=SC2254
+  case "$arg" in
+    $STUB_FULL_PATTERN)
+      echo "%(name)s: cannot create '$arg': No space left on device" >&2
+      exit 1
+      ;;
+  esac
+done
+exec %(real)s "$@"
+'''
+
+STUB_OD_EMPTY = r'''#!/bin/sh
+exit 0
+'''
+
 STUB_PSQL = r'''#!/bin/sh
 printf '%s\n' "$@" > "$STUB_LOG.psql"
 [ -z "${STUB_PSQL_FAIL:-}" ] || exit 2
@@ -652,6 +670,47 @@ class BackupScriptTests(unittest.TestCase):
         self.assertEqual(result.stderr, 'backup: another backup or restore holds the volume lock\n')
         self.assertEqual((lock / 'owner').read_text(), 'other-run\n', "the new owner's lock was removed")
         self.assertIsNone(self.stub_log('.argv'))
+
+    def assert_volume_untouched(self):
+        self.assertFalse((self.dir / LOCK).exists(), 'the lock was left behind')
+        self.assertEqual([p for p in self.backups() if p.endswith('.partial') or '.owner-' in p], [])
+        self.assertIsNone(self.stub_log('.argv'))
+
+    def test_a_claim_that_fails_on_a_full_volume_reports_it_and_leaves_no_lock(self):
+        self.install_stub('ln', STUB_FAIL_FULL % {'name': 'ln', 'real': shutil.which('ln')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/owner')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot take the volume lock', result.stderr)
+        self.assertIn('No space left on device', result.stderr)
+        self.assertNotIn('holds the volume lock', result.stderr)
+        self.assert_volume_untouched()
+        (self.bin / 'ln').unlink()
+        retried = self.run_backup()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(len(self.dumps()), 1)
+
+    def test_a_token_that_cannot_be_written_fails_before_the_lock(self):
+        self.install_stub('cat', STUB_FAIL_FULL % {'name': 'cat', 'real': shutil.which('cat')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/.ai-sdlc-backup.owner-*')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot write the lock token to the backup volume', result.stderr)
+        self.assert_volume_untouched()
+
+    def test_a_missing_random_token_is_refused(self):
+        self.install_stub('od', STUB_OD_EMPTY)
+        result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot read a random lock token', result.stderr)
+        self.assert_volume_untouched()
+
+    def test_a_deadline_that_cannot_be_recorded_is_reported_and_releases_the_lock(self):
+        self.install_stub('mv', STUB_FAIL_FULL % {'name': 'mv', 'real': shutil.which('mv')})
+        result = self.run_backup(STUB_FULL_PATTERN='*/deadline')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot record the lock deadline', result.stderr)
+        self.assertIn('No space left on device', result.stderr)
+        self.assertNotIn('holds the volume lock', result.stderr)
+        self.assert_volume_untouched()
 
     def test_concurrent_runs_never_share_the_volume_when_mkdir_is_not_exclusive(self):
         """Every run's mkdir succeeds, as with uutils mkdir: only one run owns the volume."""
