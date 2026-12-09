@@ -28,6 +28,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -351,36 +352,58 @@ def state_root():
 
 
 def private_state_root(create=False):
-    """state_root() after checking that only this user can change it.
+    """state_root() after checking that no other user can change it.
 
-    The state base (XDG_STATE_HOME, default ~/.local/state; it may be a
-    symbolic link) and every directory below it down to the cache must be
-    directories owned by this user and not writable by group or others, so
-    no other user can swap a cached set. Missing directories are created
-    private when create is true. Raises CachedLockInvalid.
+    The cache is reused without re-running signature verification, so:
+
+    - the state base (XDG_STATE_HOME, default ~/.local/state; it may be a
+      symbolic link) must be a directory owned by this user or root and not
+      writable by others (group-writable is accepted: with a private user
+      group and umask 002 it is the norm); a missing base is created with
+      its parents;
+    - ai-sdlc/ and _image-locks/ below it must be real directories owned by
+      this user; they are created one level at a time with mode 0700, and
+      one that is group- or other-writable (for example created under umask
+      002) is tightened to 0700, with a notice on stderr.
+
+    Anything owned by another user, a foreign-writable base or a symbolic
+    link below the base is refused (CachedLockInvalid).
     """
     base, root = state_base(), state_root()
-    chain = [base] + [base.joinpath(*root.relative_to(base).parts[:index]) for index in range(1, len(root.relative_to(base).parts) + 1)]
-    for index, path in enumerate(chain):
+    uid = os.getuid()
+    refuse = (' must be a directory that no other user can change before image locks are cached beneath it; '
+              'fix its ownership or mode, or pass --output DIR')
+    try:
+        if create and not os.path.lexists(base):
+            base.mkdir(parents=True, mode=0o700)
+        info = base.stat()
+    except FileNotFoundError:
+        return root
+    except OSError as exc:
+        raise CachedLockInvalid('cannot prepare the state directory ' + str(base) + ' (' + type(exc).__name__ + ')') from None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (uid, 0) or info.st_mode & 0o002:
+        raise CachedLockInvalid(str(base) + refuse)
+    path = base
+    for name in root.relative_to(base).parts:
+        path = path / name
         try:
-            info = path.stat() if index == 0 else path.lstat()
-        except FileNotFoundError:
-            if not create:
-                return root
-            try:
+            if create and not os.path.lexists(path):
                 path.mkdir(mode=0o700)
-                info = path.lstat()
-            except OSError as exc:
-                raise CachedLockInvalid('cannot create the image lock cache directory ' + str(path) + ' ('
-                                        + type(exc).__name__ + ')') from None
+            info = path.lstat()
+        except FileNotFoundError:
+            return root
         except OSError as exc:
-            raise CachedLockInvalid('cannot inspect ' + str(path) + ' (' + type(exc).__name__ + ')') from None
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise CachedLockInvalid(str(path) + ' must be a directory owned by this user and not writable by group or '
-                                    'others before image locks are cached beneath it; fix its ownership or mode, '
-                                    'or pass --output DIR')
+            raise CachedLockInvalid('cannot prepare the image lock cache directory ' + str(path) + ' ('
+                                    + type(exc).__name__ + ')') from None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            raise CachedLockInvalid(str(path) + refuse)
+        if info.st_mode & 0o022:
+            try:
+                os.chmod(path, 0o700, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                raise CachedLockInvalid(str(path) + refuse) from None
+            print('Tightened ' + str(path) + ' to mode 0700 (it was writable by group or others)', file=sys.stderr)
     return root
-
 
 def variant(include_console, include_delivery):
     names = [name for name, chosen in (('console', include_console), ('delivery', include_delivery)) if chosen]
@@ -496,11 +519,13 @@ def resolve_image_lock(revision=None, include_console=False, output_dir=None, *,
     resolves again and replaces it. Raises an ImageLockRefusal subclass.
     """
     factory = (lambda: api) if api is not None else github_client
+    # The cache location is checked (and prepared) before any network read.
+    root = private_state_root(create=True) if output_dir is None else None
     commit, tag, client = requested_revision(revision, factory)
     if output_dir is not None:
         directory = Path(output_dir)
     else:
-        directory = private_state_root() / (commit + '-' + variant(include_console, include_delivery))
+        directory = root / (commit + '-' + variant(include_console, include_delivery))
     if not refresh and (directory.exists() or directory.is_symlink()):
         return validate_set(directory, commit, include_console, include_delivery)
     if refresh and directory.exists() and not (ours(directory) and (directory / RESOLUTION).is_file()):
@@ -523,7 +548,7 @@ def resolve_image_lock(revision=None, include_console=False, output_dir=None, *,
         raise VerificationFailed('containers run ' + str(run_id) + ' did not resolve to a complete, verified '
                                  'publication (' + type(exc).__name__ + '); no image lock was written') from None
     if output_dir is None:
-        private_state_root(create=True)
+        private_state_root(create=True)   # checked again right before writing
     else:
         directory.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     # A staging directory unique to this resolution (mkdtemp: private, never

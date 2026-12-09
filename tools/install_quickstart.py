@@ -554,8 +554,8 @@ def release_revision_check(lock, answers):
               'installer, chart and migrations come from the checkout'
               % (release, (requested or 'unknown')[:12], (image or requested or 'unknown')[:12],
                  head[:12] if head else 'an unknown revision (not a Git checkout)'))
-    remedy = ('run the installer from the same tag (git checkout %s, or get.sh for that tag), or omit --release to '
-              'install the images of this checkout' % release)
+    remedy = ('run ./install.sh from a checkout of that tag (git checkout %s), or omit --release to install the '
+              'images of this checkout' % release)
     if answers.get('allowReleaseMismatch'):
         print('WARNING: ' + detail + '. Continuing because of --allow-release-mismatch; recommended: ' + remedy + '.',
               file=sys.stderr)

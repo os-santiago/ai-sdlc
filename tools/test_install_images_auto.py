@@ -344,23 +344,38 @@ class ResolveImageLockTests(Base):
             auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
         validate.assert_called_once_with(auto.state_root() / (SHA + '-console'), SHA, True, False)
 
-    def test_state_root_ancestors_must_be_private_to_this_user(self):
+    def test_state_root_ancestors_no_other_user_can_change(self):
         # #1117 L1: from XDG_STATE_HOME down to _image-locks.
         base = Path(self.directory.name)
         path = auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
         for directory in (base / 'ai-sdlc', auto.state_root()):
             self.assertEqual(directory.stat().st_mode & 0o077, 0)
-        for target in (base, base / 'ai-sdlc', auto.state_root()):
+        # A group-writable base (private user group, umask 002) is accepted.
+        base.chmod(0o770)
+        self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+        base.chmod(0o700)
+        # The resolver's own directories, when group/other-writable, are tightened with a notice.
+        for target in (base / 'ai-sdlc', auto.state_root()):
             for mode in (0o770, 0o757):
                 with self.subTest(target=target.name, mode=oct(mode)):
                     target.chmod(mode)
-                    try:
-                        with self.assertRaises(auto.CachedLockInvalid) as refused:
-                            auto.resolve_image_lock(SHA, True, api=NoNetwork())
-                        self.assertIn(str(target), str(refused.exception))
-                    finally:
-                        target.chmod(0o700)
-        self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+                    with patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                        self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+                    self.assertIn('Tightened ' + str(target), stderr.getvalue())
+        # An other-writable base is refused, before any network read (a tag needs the API).
+        base.chmod(0o707)
+        try:
+            for revision in (SHA, 'latest', OTHER):
+                with self.subTest(revision=revision), self.assertRaises(auto.CachedLockInvalid) as refused:
+                    auto.resolve_image_lock(revision, True, api=NoNetwork())
+                self.assertIn(str(base), str(refused.exception))
+        finally:
+            base.chmod(0o700)
+        self.assertFalse((auto.state_root() / (OTHER + '-console')).exists())
+        # Directories owned by another user are refused.
+        with patch.object(auto.os, 'getuid', return_value=os.getuid() + 4242), self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, api=NoNetwork())
         # A symbolic link below the state base is refused; the base itself may be one.
         shutil.move(str(base / 'ai-sdlc'), str(base / 'moved'))
         (base / 'ai-sdlc').symlink_to(base / 'moved')
@@ -372,14 +387,33 @@ class ResolveImageLockTests(Base):
         link.symlink_to(base)
         with patch.dict(os.environ, {'XDG_STATE_HOME': str(link)}):
             self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()).read_bytes(), path.read_bytes())
-        # Refused before any network read or write.
-        base.chmod(0o777)
+
+    def test_umask_002_and_a_fresh_home_without_local_state(self):
+        # Audit of #1121: a normal user's umask 002 and a home without ~/.local.
+        home = Path(self.directory.name) / 'home'
+        home.mkdir(mode=0o700)
+        environment = {key: value for key, value in os.environ.items() if key != 'XDG_STATE_HOME'}
+        environment['HOME'] = str(home)
+        previous = os.umask(0o002)
         try:
-            with self.assertRaises(auto.CachedLockInvalid):
-                auto.resolve_image_lock(OTHER, True, api=NoNetwork())
+            with patch.dict(os.environ, environment, clear=True):
+                path = auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
+                self.assertEqual(path, home / '.local/state/ai-sdlc/_image-locks' / (SHA + '-console') / 'images.lock.json')
+                for directory in (home / '.local/state', home / '.local/state/ai-sdlc', home / '.local/state/ai-sdlc/_image-locks'):
+                    self.assertEqual(directory.stat().st_mode & 0o077, 0, directory)
+                # The installer's state directory, created the way install.py
+                # did before (mkdir parents=True under umask 002): 0775 parents.
+                (home / '.local/state/ai-sdlc').chmod(0o775)
+                (home / '.local/state').chmod(0o775)
+                with patch('sys.stderr', new_callable=io.StringIO):
+                    self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+                self.assertEqual((home / '.local/state/ai-sdlc').stat().st_mode & 0o777, 0o700)
         finally:
-            base.chmod(0o700)
-        self.assertFalse((auto.state_root() / (OTHER + '-console')).exists())
+            os.umask(previous)
+
+    def test_installer_creates_its_state_parent_private(self):
+        source = (Path(__file__).resolve().parent / 'install.py').read_text()
+        self.assertIn("state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)", source)
 
     def test_checkout_inputs_are_fingerprinted_locally_not_from_the_api(self):
         # #1117 L3: for the checkout (revision=None) the target fingerprint is local.

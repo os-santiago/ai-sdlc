@@ -337,10 +337,15 @@ It prints the lock path and the publication it came from. How it decides:
 **Cache trust model.** The cache is trusted as same-user state: a reused set
 is checked for completeness and self-consistency, but its signatures are
 **not** re-verified with cosign (only `--refresh` verifies them again). The
-resolver therefore refuses to use or create the default cache unless the state
-base (`$XDG_STATE_HOME`, default `~/.local/state`) and every directory below
-it down to `_image-locks` are directories owned by you and not writable by
-group or others (only the state base may be a symbolic link). Each resolution
+resolver therefore checks the default cache location before any network
+read. The state base (`$XDG_STATE_HOME`, default `~/.local/state`; created
+with its parents when missing; it may be a symbolic link) must be owned by
+you or root and not writable by others. Group-writable is accepted, because
+with a private user group and umask 002 it is the norm. `ai-sdlc/` and
+`_image-locks/` below it must be real directories owned by you. They are
+created with mode 0700, and if one is group- or other-writable it is
+tightened to 0700, with a notice. Anything owned by another user, a
+foreign-writable base, or a symbolic link below the base is refused. Each resolution
 stages its files in a private directory of its own, so concurrent runs never
 share a partial set, and a freshly written set is validated like a cached one
 before its path is returned. For the checkout's own commit, the container

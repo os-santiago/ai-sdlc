@@ -135,15 +135,16 @@ This is not a failure: quickstart prints `Stopped for review: …`, records your
 answers in `quickstart.json`, prints the exact rerun command (for example
 `./install.sh quickstart --config …/quickstart.json --yes`), and exits with
 status **3**. Nothing is installed. Edit the proposal, then run the printed
-command; it reuses the reviewed proposal. If the proposal exists but its notes
+command; it reuses the reviewed proposal. Automation should treat status 3
+as a stop, not an error (Ansible: `failed_when: result.rc not in [0, 3]`). If the proposal exists but its notes
 were removed, quickstart refuses instead of regenerating over your edits.
 
 Without `--release`, quickstart installs the images of the installer
 checkout's own commit. `--release TAG` (or `latest`) resolves the images of
 that release, while the installer, chart and migrations still come from the
 checkout. When the release commit is not the checkout's `HEAD` (or the
-checkout revision is unknown), quickstart refuses and recommends running the
-installer from the same tag (`git checkout TAG`, or `get.sh` for that tag).
+checkout revision is unknown), quickstart refuses and recommends running
+`./install.sh` from a checkout of that tag (`git checkout TAG`).
 `--allow-release-mismatch` (recorded as `allowReleaseMismatch`) turns the
 refusal into a warning and installs anyway.
 
