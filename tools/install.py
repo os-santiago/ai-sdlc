@@ -1029,6 +1029,10 @@ def _main(argv, stack):
             or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', args.environment)):
         raise ValueError('Invalid authority repository or environment scope')
     cache = tool_cache()
+    if args.command != 'tools' and str(args.images) == 'auto':
+        # The verified lock of this checkout's signed publication (docs/installation.md#automatic-image-lock).
+        import install_images_auto
+        args.images = install_images_auto.resolve_image_lock(include_console=bool(args.flow_console), include_delivery=delivery is not None)
     if args.command != 'tools':
         image_lock(args.images)
     build_bundle = build_runtime_install.load_bundle(args.build_bundle, image_lock(args.images)) if args.build_bundle is not None and not args.configure_prepared else None
