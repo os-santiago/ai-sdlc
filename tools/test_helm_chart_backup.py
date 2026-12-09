@@ -301,6 +301,29 @@ done
 exit $status
 '''
 
+STUB_MKDIR_NOT_EXCLUSIVE = r'''#!/bin/sh
+# Like uutils coreutils mkdir (Ubuntu 26.04) when runs race to create the
+# same directory: it reports success when the directory already exists.
+for arg in "$@"; do last="$arg"; done
+%s "$@" 2> /dev/null || [ -d "$last" ]
+'''
+
+STUB_MV_LOSES_LOCK = r'''#!/bin/sh
+# Before the run records its deadline, another run removes its lock and
+# takes the volume, as a reclaim that read a wrong deadline would.
+for arg in "$@"; do
+  case "$arg" in
+    */deadline.tmp)
+      lock="${arg%%/deadline.tmp}"
+      %s -rf -- "$lock"
+      mkdir "$lock"
+      echo other-run > "$lock/owner"
+      ;;
+  esac
+done
+exec %s "$@"
+'''
+
 STUB_PSQL = r'''#!/bin/sh
 printf '%s\n' "$@" > "$STUB_LOG.psql"
 [ -z "${STUB_PSQL_FAIL:-}" ] || exit 2
@@ -601,6 +624,52 @@ class BackupScriptTests(unittest.TestCase):
         self.assertIn('holds the volume lock', result.stderr)
         self.assertTrue(lock.is_dir(), 'the other run\'s lock was removed')
         self.assertIsNone(self.stub_log('.argv'))
+
+    def install_stub(self, name, body):
+        stub = self.bin / name
+        stub.write_text(body)
+        stub.chmod(0o755)
+
+    def test_a_held_lock_is_refused_even_when_mkdir_reports_success(self):
+        """mkdir alone does not make a run the owner: the owner file decides."""
+        lock = self.dir / LOCK
+        lock.mkdir()
+        (lock / 'owner').write_text('other-run\n')
+        (lock / 'deadline').write_text('%d\n' % (int(time.time()) + 3600))
+        self.install_stub('mkdir', STUB_MKDIR_NOT_EXCLUSIVE % shutil.which('mkdir'))
+        result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('holds the volume lock', result.stderr)
+        self.assertEqual((lock / 'owner').read_text(), 'other-run\n')
+        self.assertTrue((lock / 'deadline').exists())
+        self.assertIsNone(self.stub_log('.argv'))
+
+    def test_a_run_that_loses_its_lock_fails_cleanly_and_leaves_the_new_owners_lock(self):
+        lock = self.dir / LOCK
+        self.install_stub('mv', STUB_MV_LOSES_LOCK % (shutil.which('rm'), shutil.which('mv')))
+        result = self.run_backup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, 'backup: another backup or restore holds the volume lock\n')
+        self.assertEqual((lock / 'owner').read_text(), 'other-run\n', "the new owner's lock was removed")
+        self.assertIsNone(self.stub_log('.argv'))
+
+    def test_concurrent_runs_never_share_the_volume_when_mkdir_is_not_exclusive(self):
+        """Every run's mkdir succeeds, as with uutils mkdir: only one run owns the volume."""
+        self.install_stub('mkdir', STUB_MKDIR_NOT_EXCLUSIVE % shutil.which('mkdir'))
+        lock = self.dir / LOCK
+        env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_SLEEP': '1'})
+        runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(6)]
+        results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
+        for run in runs:
+            run.stdout.close()
+            run.stderr.close()
+        self.assertEqual(len([r for r in results if r[0] == 0]), 1, results)
+        for code, _, err in results:
+            if code != 0:
+                self.assertEqual(err, 'backup: another backup or restore holds the volume lock\n', results)
+        self.assertEqual(len(self.dumps()), 1)
+        self.assertFalse(lock.exists())
 
     @unittest.skipIf(os.geteuid() == 0, 'root can write any file')
     def test_a_run_that_cannot_write_the_reclaim_file_still_reclaims(self):

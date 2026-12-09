@@ -38,6 +38,14 @@ Each run is safe to interrupt:
 
 1. It takes a lock on the volume (a `.ai-sdlc-backup.lock` directory). If
    another backup or restore holds it, the run fails and touches nothing.
+   Creating the directory is not enough to own it: some `mkdir`
+   implementations, such as uutils coreutils (the default on Ubuntu 26.04),
+   report success to every run that races to create it. The owner is the
+   one run that then creates the `owner` file inside it with the shell's
+   `noclobber` (an exclusive create); the others fail with `another backup
+   or restore holds the volume lock`. On exit, a run removes the lock only
+   while the `owner` file still holds its own token, so a run that lost its
+   lock never removes another run's lock.
    The owner writes its own deadline into the lock: its start time plus its
    Job's `backup.activeDeadlineSeconds`. No run outlives its deadline, so a
    lock five minutes past it was left by a killed run, and the next run
@@ -540,7 +548,9 @@ These tests render the chart and run the backup script against stub
 - the atomic write, the checksum, the file mode and the retention;
 - that a truncated archive is refused;
 - the volume lock: concurrent runs, the owner's recorded deadline, legacy
-  locks, and runs that find the same stale lock at once;
+  locks, runs that find the same stale lock at once, a `mkdir` that reports
+  success to every racing run, and a run that loses its lock before it
+  records its deadline;
 - that a restore compares the file's own hash with its `.sha256` file;
 - the query parameter allowlist and the explicit `BACKUP_MODE`;
 - the refusal while a component is connected;

@@ -197,10 +197,31 @@ archive_complete() {
 # with POSIX locks, which need a writable descriptor for an exclusive lock),
 # and read-only otherwise, so a run with another UID in the volume's group
 # can still reclaim on local storage.
+#
+# mkdir alone does not make a run the owner: some mkdir implementations
+# (uutils coreutils, the default on Ubuntu 26.04) report success to every
+# run that races to create the same directory. The owner is the one run
+# that then creates the owner file with noclobber, which every POSIX shell
+# opens with O_EXCL. A run that loses either race fails without touching the
+# lock. The owner file holds this run's token: the exit handler removes the
+# lock only while it still holds that token, so a run that has lost its lock
+# never removes another run's lock.
 lock="$dir/.ai-sdlc-backup.lock"
 margin=300
 legacy=86400
 now="$(date +%s)"
+token="$$.$now.$(od -An -N8 -tx1 /dev/urandom 2> /dev/null | tr -d ' \n')"
+claim() {
+  (
+    set -C
+    printf '%s\n' "$token" > "$lock/owner"
+  ) 2> /dev/null
+}
+release() {
+  if [ "$(cat "$lock/owner" 2> /dev/null)" = "$token" ]; then
+    rm -rf -- "$lock"
+  fi
+}
 if ! mkdir "$lock" 2> /dev/null; then
   reclaim="$dir/.ai-sdlc-backup.reclaim"
   if [ ! -e "$reclaim" ] || [ -w "$reclaim" ]; then
@@ -226,12 +247,17 @@ if ! mkdir "$lock" 2> /dev/null; then
   fi
   exec 9>&-
 fi
-trap 'rm -rf -- "$lock"' EXIT
+claim || fail "another backup or restore holds the volume lock"
+trap 'release' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf '%s\n' "$((now + stale))" > "$lock/deadline.tmp"
-mv -- "$lock/deadline.tmp" "$lock/deadline"
+# The lock can only vanish here if it was removed by hand or reclaimed by a
+# run that read a wrong deadline; either way this run no longer owns it.
+{
+  printf '%s\n' "$((now + stale))" > "$lock/deadline.tmp" &&
+    mv -- "$lock/deadline.tmp" "$lock/deadline"
+} 2> /dev/null || fail "another backup or restore holds the volume lock"
 
 if [ "$mode" = restore ]; then
   # Restore: replace the database's objects and rows with the archive's, in
