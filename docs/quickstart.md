@@ -127,6 +127,30 @@ check otherwise.
    `--open-console` (or answering yes at the prompt) starts the console
    port-forward at the end.
 
+## Review stop and release images
+
+`--generate-manifest` proposes `project-manifest.proposed.json` (with its
+`.review.md` notes) in the working directory and then **stops for review**.
+This is not a failure: quickstart prints `Stopped for review: …`, records your
+answers in `quickstart.json`, prints the exact rerun command (for example
+`./install.sh quickstart --config …/quickstart.json --yes`), and exits with
+status **3**. Nothing is installed. Edit the proposal, then run the printed
+command; it reuses the reviewed proposal. Automation should treat status 3
+as a stop, not an error (Ansible: `failed_when: result.rc not in [0, 3]`). If the proposal exists but its notes
+were removed, quickstart refuses instead of regenerating over your edits.
+
+Without `--release`, quickstart installs the lock given with `--images`, or by
+default the lock committed in the checkout
+(`runtime/k8s/deploy/local/images.lock.json`); no revision is compared.
+`--release TAG` (or `latest`) resolves the images of
+that release, while the installer, chart and migrations still come from the
+checkout. When the release commit is not the checkout's `HEAD` (or the
+checkout revision is unknown), quickstart refuses and recommends running
+`./install.sh` from a checkout of that release (`git checkout` the resolved tag,
+or its full commit).
+`--allow-release-mismatch` (recorded as `allowReleaseMismatch`) turns the
+refusal into a warning and installs anyway.
+
 ## Run it again
 
 ```bash

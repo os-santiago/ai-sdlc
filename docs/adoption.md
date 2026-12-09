@@ -73,7 +73,10 @@ A Claude subscription login needs none of these variables.
 It prints the flags for `./install.sh local`: `--model-upstream` and, when a
 credential was written, `--model-credential-file`. `plan` takes only
 `--model-upstream`; the credential file is accepted only by `local`. `anthropic` uses Anthropic's OpenAI-compatible endpoint
-(the installation document accepts only the `openai` adapter). `local-bridge`
+(the installation document accepts only the `openai` adapter); that endpoint
+has not yet been exercised live with this preset. `./install.sh local` probes it once
+before changing anything; confirm it with a first test delivery
+before relying on it. `local-bridge`
 also writes the configuration of the
 [local model service](../tools/local_model_service/README.md) and a random
 local token shared by the service and the gateways (not a provider key);

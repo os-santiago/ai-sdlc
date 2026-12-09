@@ -35,7 +35,13 @@
       "gradlew",
       "gradlew.bat",
       "**/src/test/resources/**",
-      "**/src/main/resources/application*"
+      "**/src/main/resources/application*",
+      "buildSrc/**",
+      "build-logic/**",
+      "**/settings.gradle",
+      "**/settings.gradle.kts",
+      "**/*.gradle",
+      "**/*.gradle.kts"
     ],
     "env": {
       "SPRING_DATASOURCE_URL": "jdbc:postgresql://localhost:5432/orders",

@@ -28,6 +28,8 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -172,6 +174,35 @@ def checkout_revision(root=ROOT, runner=subprocess.run):
     return revision
 
 
+def checkout_fingerprint(revision, root=ROOT, runner=subprocess.run):
+    """The CONTAINER_INPUTS fingerprint of a commit, read from the local checkout.
+
+    Shaped like InputReader.fingerprint: (type, mode, object) per input, or
+    None when the path is absent. Used for the checkout's own commit so the
+    inputs being installed are never taken from the API's description.
+    """
+    result = []
+    for parts in CONTAINER_INPUTS:
+        try:
+            listed = runner(['git', '-C', str(root), 'ls-tree', '-z', '--full-tree', revision, '--', '/'.join(parts)],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            listed = None
+        if listed is None or listed.returncode != 0:
+            raise InstallerRevisionUnknown('the container inputs of the checkout commit ' + revision + ' are not readable; '
+                                           'pass --tag or --revision')
+        records = [record for record in listed.stdout.split('\0') if record]
+        if not records:
+            result.append(None)
+            continue
+        header, _, path = records[0].partition('\t')
+        fields = header.split(' ')
+        if len(records) != 1 or path != '/'.join(parts) or len(fields) != 3 or not SHA.fullmatch(fields[2]):
+            raise InstallerRevisionUnknown('unexpected container input listing in the checkout; pass --tag or --revision')
+        result.append((fields[1], fields[0], fields[2]))
+    return tuple(result)
+
+
 def latest_release_tag(api):
     """The newest published (non-draft) release whose tag is a `v*` version."""
     releases = decode(api.get('releases?per_page=30'))
@@ -267,8 +298,13 @@ class InputReader:
         return tuple(result)
 
 
-def find_publication(api, revision):
-    """(run ID, image revision, match) of the signed publication for a main revision."""
+def find_publication(api, revision, local_fingerprint=None):
+    """(run ID, image revision, match) of the signed publication for a main revision.
+
+    local_fingerprint: optional callable returning the revision's
+    CONTAINER_INPUTS fingerprint from a trusted local checkout; when given it
+    replaces the fingerprint the API describes for the revision itself.
+    """
     own = main_runs(api, 'head_sha=' + revision + '&per_page=100')
     own = [run for run in own if run['head_sha'] == revision]
     succeeded = [run for run in own if run.get('status') == 'completed' and run.get('conclusion') == 'success']
@@ -293,7 +329,7 @@ def find_publication(api, revision):
     committed = (commit.get('committer') or {}).get('date') if isinstance(commit.get('committer'), dict) else None
     if not isinstance(committed, str) or not COMMIT_DATE.fullmatch(committed):
         raise ValueError('Unexpected Git commit date')
-    target = reader.fingerprint(revision, commit)
+    target = local_fingerprint() if local_fingerprint is not None else reader.fingerprint(revision, commit)
     # The publications created up to the commit: the nearest earlier main
     # publication is the one a commit without container changes inherits.
     query = 'branch=main&event=push&status=success&created=%3C%3D' + committed + '&per_page=' + str(CANDIDATE_RUNS)
@@ -305,11 +341,77 @@ def find_publication(api, revision):
                       '(runtime/k8s, tools, install.sh, containers.yml); install a release with --tag latest')
 
 
+def state_base():
+    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state'))
+
+
 def state_root():
     # Beside the installer's per-cluster state (XDG_STATE_HOME or HOME). The
     # underscore cannot be a cluster name, so the directories never collide.
-    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / '_image-locks'
+    return state_base() / 'ai-sdlc' / '_image-locks'
 
+
+def private_state_root(create=False):
+    """state_root() after checking that no other user can change it.
+
+    The cache is reused without re-running signature verification, so:
+
+    - the state base (XDG_STATE_HOME, default ~/.local/state; it may be a
+      symbolic link) must be a directory owned by this user or root and not
+      writable by others (group-writable is accepted: with a private user
+      group and umask 002 it is the norm); a missing base is created with
+      its parents;
+    - ai-sdlc/ and _image-locks/ below it must be real directories owned by
+      this user; they are created one level at a time with mode 0700, and
+      one that is group- or other-writable (for example created under umask
+      002) is tightened to 0700, with a notice on stderr.
+
+    Anything owned by another user, a foreign-writable base or a symbolic
+    link below the base is refused (CachedLockInvalid).
+    """
+    base, root = state_base(), state_root()
+    uid = os.getuid()
+    refuse = (' must be a directory that no other user can change before image locks are cached beneath it; '
+              'fix its ownership or mode, or pass --output DIR')
+    try:
+        if create and not os.path.lexists(base):
+            # exist_ok: a concurrent resolution may create it first; the
+            # checks below apply to whatever is there.
+            base.mkdir(parents=True, mode=0o700, exist_ok=True)
+        info = base.stat()
+    except FileNotFoundError:
+        if create:
+            # For example a symbolic link whose target is missing.
+            raise CachedLockInvalid('the state directory ' + str(base) + ' is not accessible; fix it or pass --output DIR') from None
+        return root
+    except OSError as exc:
+        raise CachedLockInvalid('cannot prepare the state directory ' + str(base) + ' (' + type(exc).__name__ + ')') from None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (uid, 0) or info.st_mode & 0o002:
+        raise CachedLockInvalid(str(base) + refuse)
+    path = base
+    for name in root.relative_to(base).parts:
+        path = path / name
+        try:
+            if create and not os.path.lexists(path):
+                try:
+                    path.mkdir(mode=0o700)
+                except FileExistsError:
+                    pass   # created concurrently: checked below like any existing one
+            info = path.lstat()
+        except FileNotFoundError:
+            return root
+        except OSError as exc:
+            raise CachedLockInvalid('cannot prepare the image lock cache directory ' + str(path) + ' ('
+                                    + type(exc).__name__ + ')') from None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            raise CachedLockInvalid(str(path) + refuse)
+        if info.st_mode & 0o022:
+            try:
+                os.chmod(path, 0o700, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                raise CachedLockInvalid(str(path) + refuse) from None
+            print('Tightened ' + str(path) + ' to mode 0700 (it was writable by group or others)', file=sys.stderr)
+    return root
 
 def variant(include_console, include_delivery):
     names = [name for name, chosen in (('console', include_console), ('delivery', include_delivery)) if chosen]
@@ -425,17 +527,21 @@ def resolve_image_lock(revision=None, include_console=False, output_dir=None, *,
     resolves again and replaces it. Raises an ImageLockRefusal subclass.
     """
     factory = (lambda: api) if api is not None else github_client
+    # The cache location is checked (and prepared) before any network read.
+    root = private_state_root(create=True) if output_dir is None else None
     commit, tag, client = requested_revision(revision, factory)
-    directory = Path(output_dir) if output_dir is not None else state_root() / (commit + '-' + variant(include_console, include_delivery))
+    if output_dir is not None:
+        directory = Path(output_dir)
+    else:
+        directory = root / (commit + '-' + variant(include_console, include_delivery))
     if not refresh and (directory.exists() or directory.is_symlink()):
         return validate_set(directory, commit, include_console, include_delivery)
     if refresh and directory.exists() and not (ours(directory) and (directory / RESOLUTION).is_file()):
         raise CachedLockInvalid(str(directory) + ' exists and was not written by this resolver; choose another directory')
-    staging = directory.with_name(directory.name + '.partial')
-    if not ours(staging) and (staging.exists() or staging.is_symlink()):
-        raise CachedLockInvalid(str(staging) + ' exists and was not left by this resolver; remove it')
     client = client or factory()
-    run_id, image_revision, match = find_publication(client, commit)
+    # The checkout's own container inputs are read locally, not from the API.
+    local = (lambda: checkout_fingerprint(commit)) if revision is None else None
+    run_id, image_revision, match = find_publication(client, commit, local)
     try:
         # The same resolution and strict signature verification as
         # `install_images.py --run --revision` without --allow-unsigned-legacy.
@@ -449,20 +555,33 @@ def resolve_image_lock(revision=None, include_console=False, output_dir=None, *,
     except (ValueError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         raise VerificationFailed('containers run ' + str(run_id) + ' did not resolve to a complete, verified '
                                  'publication (' + type(exc).__name__ + '); no image lock was written') from None
-    if ours(staging):
-        shutil.rmtree(staging)
-    directory.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    install_images.write_outputs(staging, lock, evidence, image_revision, include_console=include_console,
-                                 include_delivery=include_delivery)
-    resolution = {'version': RESOLUTION_VERSION, 'requestedRevision': commit, 'requestedTag': tag,
-                  'imageRevision': image_revision, 'run': run_id, 'match': match,
-                  'includeConsole': bool(include_console), 'includeDelivery': bool(include_delivery)}
-    (staging / RESOLUTION).write_text(json.dumps(resolution, indent=2) + '\n')
-    if refresh and ours(directory):
-        shutil.rmtree(directory)
-    staging.rename(directory)
-    return directory / 'images.lock.json'
-
+    if output_dir is None:
+        private_state_root(create=True)   # checked again right before writing
+    else:
+        directory.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # A staging directory unique to this resolution (mkdtemp: private, never
+    # shared), so concurrent resolutions of the same request cannot interleave.
+    holder = Path(tempfile.mkdtemp(prefix='.' + directory.name + '.', suffix='.partial', dir=directory.parent))
+    try:
+        staging = holder / 'set'
+        install_images.write_outputs(staging, lock, evidence, image_revision, include_console=include_console,
+                                     include_delivery=include_delivery)
+        resolution = {'version': RESOLUTION_VERSION, 'requestedRevision': commit, 'requestedTag': tag,
+                      'imageRevision': image_revision, 'run': run_id, 'match': match,
+                      'includeConsole': bool(include_console), 'includeDelivery': bool(include_delivery)}
+        (staging / RESOLUTION).write_text(json.dumps(resolution, indent=2) + '\n')
+        if refresh and ours(directory):
+            shutil.rmtree(directory)
+        try:
+            staging.rename(directory)
+        except OSError:
+            # A concurrent resolution of the same request finished first; its
+            # set is used only if it validates like any cached set.
+            if not (directory.exists() or directory.is_symlink()):
+                raise
+    finally:
+        shutil.rmtree(holder, ignore_errors=True)
+    return validate_set(directory, commit, include_console, include_delivery)
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])

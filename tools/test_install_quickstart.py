@@ -418,11 +418,88 @@ class QuickstartFlowTests(Fixture):
         answers = {'cluster': 'qs-eval', 'repository': 'example/service', 'profile': 'delivery', 'release': 'v0.1.0',
                    'flowConsole': True}
         workdir = self.root / 'work'
-        with patch.object(quickstart, 'seam', return_value=resolver):
+        tag = json.loads(self.images.read_text())['image']['tag']
+        with patch.object(quickstart, 'seam', return_value=resolver), \
+                patch.object(quickstart, 'installer_revision', return_value=tag):
             first = quickstart.materialize(answers, workdir)
             second = quickstart.materialize(answers, workdir)
         self.assertEqual(first['images'], second['images'])
         self.assertEqual(calls, [('v0.1.0', True, workdir / 'images-v0.1.0')])
+
+    def test_release_images_for_another_revision_than_the_installer_are_refused_unless_allowed(self):
+        # #1120 item 2.
+        head, requested, image = 'a' * 40, 'b' * 40, 'c' * 40
+        lock_dir = self.root / 'lock'
+        lock_dir.mkdir()
+        lock = lock_dir / 'images.lock.json'
+        lock.write_text(self.images.read_text())
+        (lock_dir / 'resolution.json').write_text(json.dumps({'requestedRevision': requested, 'imageRevision': image}))
+        answers = {'release': 'latest'}
+        with patch.object(quickstart, 'installer_revision', return_value=head), \
+                self.assertRaises(ValueError) as refused:
+            quickstart.release_revision_check(lock, answers)
+        message = str(refused.exception)
+        for text in ('release latest', requested[:12], image[:12], head[:12], 'git checkout ' + requested,
+                     '--allow-release-mismatch', 'omit --release'):
+            self.assertIn(text, message)
+        # The resolved tag is named, never the `latest` selector.
+        (lock_dir / 'resolution.json').write_text(json.dumps({'requestedRevision': requested, 'imageRevision': image,
+                                                              'requestedTag': 'v0.1.0-alpha.2'}))
+        with patch.object(quickstart, 'installer_revision', return_value=head), \
+                self.assertRaisesRegex(ValueError, r'git checkout v0\.1\.0-alpha\.2\)'):
+            quickstart.release_revision_check(lock, answers)
+        # Unknown installer revision (not a Git checkout): refused the same way.
+        with patch.object(quickstart, 'installer_revision', return_value=None), \
+                self.assertRaisesRegex(ValueError, 'unknown revision'):
+            quickstart.release_revision_check(lock, answers)
+        # The override warns and continues.
+        stderr = io.StringIO()
+        with patch.object(quickstart, 'installer_revision', return_value=head), contextlib.redirect_stderr(stderr):
+            quickstart.release_revision_check(lock, dict(answers, allowReleaseMismatch=True))
+        self.assertIn('WARNING: release latest', stderr.getvalue())
+        # The requested commit is compared, not the (possibly earlier) image commit.
+        with patch.object(quickstart, 'installer_revision', return_value=requested):
+            quickstart.release_revision_check(lock, answers)
+        # The flag is persisted only with a release, and reaches the answers.
+        self.assertIn('allowReleaseMismatch', quickstart.OPTIONAL)
+        base = {'apiVersion': quickstart.API_VERSION, 'kind': quickstart.KIND, 'cluster': 'qs-eval',
+                'repository': 'example/service', 'profile': 'maintenance', 'allowReleaseMismatch': True}
+        with self.assertRaisesRegex(ValueError, 'only to a release'):
+            quickstart.validate(dict(base))
+        quickstart.validate(dict(base, release='latest'))
+        args = quickstart.parser().parse_args(['--release', 'latest', '--allow-release-mismatch'])
+        self.assertIs(args.allow_release_mismatch, True)
+
+    def test_the_review_stop_is_not_a_failure_and_prints_the_rerun_command(self):
+        # #1120 item 1.
+        def proposal(repository, output, force=False):
+            output.write_text('{}')
+            output.with_name(output.name + '.review.md').write_text('# REVIEW BEFORE USE')
+            return output
+        argv = ['--yes', '--plan-only', '--cluster', 'qs-eval', '--repository', 'example/service', '--profile',
+                'delivery', '--images', str(self.images), '--model-upstream', str(self.upstream), '--generate-manifest']
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=self.installer), \
+                patch.object(quickstart, 'seam', return_value=proposal), contextlib.redirect_stderr(output):
+            status = quickstart.main(argv, interactive=False)
+        text = output.getvalue()
+        self.assertEqual(status, quickstart.REVIEW_EXIT)
+        self.assertEqual(quickstart.REVIEW_EXIT, 3)
+        self.assertIn('Stopped for review: REVIEW BEFORE USE', text)
+        self.assertNotIn('failed', text.lower())
+        config = self.workdir() / 'quickstart.json'
+        self.assertIn('rerun: ./install.sh quickstart --config ' + str(config) + ' --yes --plan-only', text)
+        self.assertTrue(json.loads(config.read_text())['generateManifest'])
+        self.assertEqual(self.calls, [])
+        # The printed rerun reuses the reviewed proposal and reaches the plan.
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=self.installer), \
+                patch.object(quickstart, 'seam', side_effect=AssertionError('regenerated')), \
+                patch.object(quickstart, 'manifest_copy', return_value={'merge': {}}), \
+                patch.object(quickstart, 'installation', side_effect=ValueError('reached install.json')), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'reached install.json'):
+            quickstart.main(['--config', str(config), '--yes', '--plan-only'], interactive=False)
 
 
 class ConsoleTests(Fixture):

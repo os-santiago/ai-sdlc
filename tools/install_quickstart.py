@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -71,7 +72,8 @@ PROFILES = {
 REQUIRED = ('apiVersion', 'kind', 'cluster', 'repository', 'profile')
 OPTIONAL = {'provider': str, 'githubAuth': str, 'images': str, 'release': str, 'modelUpstream': str,
             'modelCredentialFile': str, 'modelPreset': str, 'projectManifest': str, 'generateManifest': bool,
-            'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict}
+            'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict,
+            'allowReleaseMismatch': bool}
 PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
 
 # Seams to the generators of the other epic items (#1113). Each is optional:
@@ -164,6 +166,8 @@ def validate(answers):
         raise ValueError('workers must be 0 to 4')
     if 'images' in answers and 'release' in answers:
         raise ValueError('Choose either images (a reviewed lock) or release (resolved automatically), not both')
+    if answers.get('allowReleaseMismatch') and 'release' not in answers:
+        raise ValueError('allowReleaseMismatch applies only to a release (--release)')
     if 'release' in answers and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', answers['release']):
         raise ValueError('Invalid release tag or revision')
     if 'timeout' in answers and not re.fullmatch(r'[0-9]{1,4}[smh]', answers['timeout']):
@@ -208,7 +212,20 @@ FLAGS = {'cluster': 'cluster', 'repository': 'repository', 'profile': 'profile',
          'model_upstream': 'modelUpstream', 'model_credential_file': 'modelCredentialFile',
          'model_preset': 'modelPreset', 'project_manifest': 'projectManifest',
          'generate_manifest': 'generateManifest', 'workers': 'workers', 'timeout': 'timeout',
-         'skip_model_probe': 'skipModelProbe', 'flow_console': 'flowConsole'}
+         'skip_model_probe': 'skipModelProbe', 'flow_console': 'flowConsole',
+         'allow_release_mismatch': 'allowReleaseMismatch'}
+
+# The exit status of an intentional stop for review (not a failure).
+REVIEW_EXIT = 3
+
+
+class ReviewStop(Exception):
+    """An intentional stop: a generated file must be reviewed before the rerun."""
+
+    def __init__(self, message, files):
+        super().__init__(message)
+        self.message = message
+        self.files = files
 
 
 def ask(question, default=None, choices=None, prompt=input):
@@ -476,6 +493,7 @@ def materialize(answers, workdir):
                 raise ValueError('Remove the incomplete image lock directory ' + str(output) + ' and rerun')
             lock = Path(seam('images')(answers['release'], include_console=bool(answers.get('flowConsole')),
                                        output_dir=output))
+        release_revision_check(lock, answers)
         files['images'] = lock
     if answers.get('modelPreset'):
         generated = seam('model')(answers['modelPreset'], output_dir=workdir / 'model')
@@ -485,16 +503,69 @@ def materialize(answers, workdir):
     if answers.get('generateManifest'):
         proposed = workdir / 'project-manifest.proposed.json'
         review = proposed.with_name(proposed.name + '.review.md')
-        # Only a complete pair (manifest and its notes) counts as proposed.
-        if not (proposed.is_file() and review.is_file()):
+        # Only a complete pair (manifest and its notes) counts as proposed. A
+        # manifest whose notes are gone may hold the user's edits: never
+        # regenerate over it.
+        if (proposed.exists() or proposed.is_symlink()) and not review.is_file():
+            raise ValueError('The proposed project manifest ' + str(proposed) + ' exists but its review notes ' + str(review)
+                             + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
+                             'or remove the manifest to generate a new proposal')
+        if not proposed.is_file():
             proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
             # A generated manifest is a proposal: stop so it is reviewed before
             # anything is installed; the rerun reuses the (edited) proposal.
-            raise ValueError('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
-                             + ' (notes: ' + str(review) + '), then run the same quickstart command again')
+            raise ReviewStop('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
+                             + ' (notes: ' + str(review) + ')', [proposed, review])
         files['projectManifest'] = proposed
     files.setdefault('images', install.LOCAL / 'images.lock.json')
     return files
+
+
+def installer_revision():
+    """The installer checkout's HEAD commit, or None when it is unknown."""
+    try:
+        import install_images_auto
+        return install_images_auto.checkout_revision(install.ROOT)
+    except (ImportError, ValueError):
+        return None
+
+
+def release_revision_check(lock, answers):
+    """Refuse (or, with allowReleaseMismatch, warn about) release images that
+    were not resolved for the commit the installer, chart and migrations come
+    from. Without --release the committed lock (or --images) is used and
+    nothing is compared."""
+    requested = image = tag = None
+    try:
+        resolution = json.loads((Path(lock).parent / 'resolution.json').read_text())
+        requested, image = resolution.get('requestedRevision'), resolution.get('imageRevision')
+        tag = resolution.get('requestedTag')
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not isinstance(requested, str):
+        try:
+            requested = image = json.loads(Path(lock).read_text())['image']['tag']
+        except (OSError, ValueError, KeyError, TypeError):
+            requested = None
+    head = installer_revision()
+    if head is not None and requested == head:
+        return
+    release = answers['release']
+    detail = ('release %s resolves to commit %s (images built at %s), but this installer checkout is at %s; the '
+              'installer, chart and migrations come from the checkout'
+              % (release, (requested or 'unknown')[:12], (image or requested or 'unknown')[:12],
+                 head[:12] if head else 'an unknown revision (not a Git checkout)'))
+    # The resolved tag (not a selector such as `latest`), else the full commit.
+    target = tag if isinstance(tag, str) and tag != 'latest' and re.fullmatch(r'v[0-9][0-9A-Za-z.+-]{0,63}', tag) \
+        else requested if isinstance(requested, str) and re.fullmatch(r'[0-9a-f]{40}', requested) else release
+    remedy = ('run ./install.sh from a checkout of that release (git checkout %s), or omit --release to install '
+              'the committed or --images lock instead' % target)
+    if answers.get('allowReleaseMismatch'):
+        print('WARNING: ' + detail + '. Continuing because of --allow-release-mismatch; recommended: ' + remedy + '.',
+              file=sys.stderr)
+        return
+    raise ValueError('Release images differ from the installer: ' + detail + '. Recommended: ' + remedy
+                     + '. Pass --allow-release-mismatch to install them anyway.')
 
 
 def manifest_copy(source, answers):
@@ -718,6 +789,7 @@ def parser():
     result.add_argument('--github-auth', choices=['none', 'gh-cli'])
     result.add_argument('--images', type=Path, help='Reviewed images.lock.json (with console-images.json beside it for the console)')
     result.add_argument('--release', help='Release tag or full commit SHA whose signed image lock is resolved automatically (when available)')
+    result.add_argument('--allow-release-mismatch', action='store_true', default=None, help='Install --release images even when the release is not the commit this installer checkout is at (warns instead of refusing)')
     result.add_argument('--model-upstream', type=Path, help='Reviewed model upstream JSON (docs/operations/model-gateway-adapters.md)')
     result.add_argument('--model-credential-file', type=Path, help='File with the model bearer token; only its path is recorded')
     result.add_argument('--model-preset', help='Generate the model upstream from a preset (when available)')
@@ -763,7 +835,16 @@ def main(argv, prompt=input, interactive=None):
 
     workdir.mkdir(parents=True, exist_ok=True)
     write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
-    files = materialize(answers, workdir)
+    try:
+        files = materialize(answers, workdir)
+    except ReviewStop as stop:
+        # Not a failure: record the answers so the rerun is one command.
+        write_json(paths['config'], persisted(answers, paths['config']))
+        rerun = ['./install.sh', 'quickstart', '--config', str(paths['config'])] \
+            + (['--yes'] if args.yes else []) + (['--plan-only'] if args.plan_only else [])
+        print('Stopped for review: ' + stop.message + '.', file=sys.stderr)
+        print('Nothing was installed. After reviewing, rerun: ' + shlex.join(rerun), file=sys.stderr)
+        return REVIEW_EXIT
     guard_workdir(workdir, args.config, [str(path) for path in files.values()])
     manifest_path = None
     if files.get('projectManifest'):

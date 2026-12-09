@@ -1276,7 +1276,10 @@ def _main(argv, stack):
             print(warning, file=sys.stderr)
         print(json.dumps({'modelUpstreamProbe': model_probe_report}), file=sys.stderr, flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # ai-sdlc/ itself is private too (mkdir applies mode only to the leaf), so
+    # the image lock cache beside the cluster states needs no tightening.
+    state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state.mkdir(exist_ok=True, mode=0o700)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider

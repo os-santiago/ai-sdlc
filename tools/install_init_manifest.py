@@ -91,7 +91,10 @@ HARNESS = {
               '**/src/main/resources/application*'],
     'gradle': ['build.gradle', 'build.gradle.kts', '**/build.gradle', '**/build.gradle.kts', 'settings.gradle',
                'settings.gradle.kts', 'gradle.properties', '**/gradle.properties', 'gradle/**', 'gradlew',
-               'gradlew.bat', '**/src/test/resources/**', '**/src/main/resources/application*'],
+               'gradlew.bat', '**/src/test/resources/**', '**/src/main/resources/application*',
+               # Convention plugins and nested builds change how every test runs.
+               'buildSrc/**', 'build-logic/**', '**/settings.gradle', '**/settings.gradle.kts', '**/*.gradle',
+               '**/*.gradle.kts'],
     'go': ['go.mod', 'go.sum', '**/go.mod', '**/go.sum', 'go.work', 'go.work.sum', 'vendor/**', '**/testdata/**',
            '.golangci.yml', '.golangci.yaml'],
     'node': ['package.json', '**/package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml',
@@ -867,11 +870,29 @@ def write_manifest(path, manifest, notes, force=False):
     return path, review
 
 
+# The only variables a public clone needs: no provider keys or tokens reach git.
+CLONE_ENV_KEEP = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY',
+                  'http_proxy', 'NO_PROXY', 'no_proxy', 'ALL_PROXY', 'all_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+                  'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH')
+
+
+def clone_environment(home, environ=None):
+    """A minimal environment for the anonymous clone: no credential helper,
+    askpass or prompt can run (a private or missing repository fails instead
+    of asking), and no user or system Git configuration (credential helpers,
+    url.insteadOf rewrites) applies."""
+    environ = os.environ if environ is None else environ
+    environment = {name: environ[name] for name in CLONE_ENV_KEEP if name in environ}
+    environment.update(HOME=str(home), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='true', SSH_ASKPASS='true', GIT_LFS_SKIP_SMUDGE='1')
+    return environment
+
+
 @contextmanager
 def checkout(repository, path=None):
     """The checkout to inspect: path itself, or a temporary shallow clone of
     https://github.com/OWNER/REPO (no tags, no submodules, no hooks run, no
-    prompt), removed afterwards."""
+    prompt or credential helper, minimal environment), removed afterwards."""
     if path is not None:
         path = Path(path)
         if not path.is_dir():
@@ -882,11 +903,11 @@ def checkout(repository, path=None):
         raise ValueError('Repository must be OWNER/REPO')
     with tempfile.TemporaryDirectory(prefix='ai-sdlc-init-manifest-') as directory:
         target = Path(directory, 'checkout')
-        environment = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_LFS_SKIP_SMUDGE='1')
-        subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=never', 'clone',
+        subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=never',
+                        '-c', 'credential.helper=', 'clone',
                         '--depth', '1', '--single-branch', '--no-tags', '--',
                         'https://github.com/%s.git' % repository, str(target)],
-                       check=True, env=environment, stdout=subprocess.DEVNULL, timeout=300)
+                       check=True, env=clone_environment(directory), stdout=subprocess.DEVNULL, timeout=300)
         yield target
 
 

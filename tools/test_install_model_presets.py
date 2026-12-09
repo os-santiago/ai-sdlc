@@ -242,6 +242,34 @@ class QuickstartSeamTests(unittest.TestCase):
             self.assertEqual(again['modelCredentialFile'].read_text(), token)
             self.assertTrue(again['bridgeConfig'].is_file())
 
+    def test_an_existing_credential_link_is_refused_before_it_is_read(self):
+        # #1119 item 5: lstat before reading an existing credential.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'model')
+            output.mkdir()
+            target = Path(directory, 'elsewhere')
+            target.write_text(KEY + '\n')
+            (output / 'model-credential').symlink_to(target)
+            for force in (False, True):
+                with self.subTest(force=force), \
+                        patch.object(candidate_install, 'read_upstream_credential', side_effect=AssertionError('read')), \
+                        self.assertRaisesRegex(ValueError, 'symbolic link'):
+                    presets.write_preset('anthropic', output, force=force, environ={'ANTHROPIC_API_KEY': KEY},
+                                         stdin=io.StringIO())
+            self.assertTrue((output / 'model-credential').is_symlink())
+            self.assertFalse((output / 'model-upstream.json').exists())
+
+    def test_output_directory_is_created_private(self):
+        # #1119 item 6.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'model')
+            previous = os.umask(0o022)
+            try:
+                presets.write_preset('anthropic', output, environ={'ANTHROPIC_API_KEY': KEY}, stdin=io.StringIO())
+            finally:
+                os.umask(previous)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+
     def test_quickstart_finds_the_seam(self):
         import install_quickstart
         self.assertIs(install_quickstart.seam('model'), presets.write_preset)

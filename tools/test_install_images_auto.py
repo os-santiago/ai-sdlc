@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -287,21 +288,176 @@ class ResolveImageLockTests(Base):
             auto.resolve_image_lock(SHA, True, output, refresh=True, api=self.exact(), cosign=Verifier())
         self.assertTrue((output / 'keep').is_file())
 
-    def test_interrupted_staging_is_replaced_but_a_foreign_one_is_kept(self):
+    def test_staging_is_unique_per_resolution_and_never_left_behind(self):
+        # #1117 L2: no shared <dir>.partial; a foreign one is neither used nor removed.
         output = Path(self.directory.name) / 'set'
-        staging = Path(self.directory.name) / 'set.partial'
-        staging.mkdir()
-        (staging / 'images.lock.json').write_text('{')
-        auto.resolve_image_lock(SHA, True, output, api=self.exact(), cosign=Verifier())
-        self.assertFalse(staging.exists())
-        other = Path(self.directory.name) / 'other'
-        foreign = Path(self.directory.name) / 'other.partial'
+        foreign = Path(self.directory.name) / 'set.partial'
         foreign.mkdir()
         (foreign / 'notes.txt').write_text('mine')
-        with self.assertRaises(auto.CachedLockInvalid):
-            auto.resolve_image_lock(SHA, True, other, api=self.exact(), cosign=Verifier())
+        stagings = []
+        original = install_images.write_outputs
+
+        def record(staging, *args, **kwargs):
+            stagings.append(staging)
+            return original(staging, *args, **kwargs)
+        with patch.object(install_images, 'write_outputs', side_effect=record):
+            auto.resolve_image_lock(SHA, True, output, api=self.exact(), cosign=Verifier())
+            auto.resolve_image_lock(SHA, True, output, refresh=True, api=self.exact(), cosign=Verifier())
+        self.assertEqual(len(stagings), 2)
+        self.assertNotEqual(stagings[0].parent, stagings[1].parent)
+        self.assertTrue(all(staging.parent.parent == output.parent for staging in stagings))
         self.assertTrue((foreign / 'notes.txt').is_file())
-        self.assertFalse(other.exists())
+        self.assertEqual(sorted(path.name for path in output.parent.iterdir()), ['set', 'set.partial'])
+        # A failure while writing removes this resolution's staging directory.
+        other = Path(self.directory.name) / 'other'
+        with patch.object(install_images, 'write_outputs', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            auto.resolve_image_lock(SHA, True, other, api=self.exact(), cosign=Verifier())
+        self.assertEqual(sorted(path.name for path in other.parent.iterdir()), ['set', 'set.partial'])
+
+    def test_a_concurrent_resolution_that_finished_first_is_validated_and_used(self):
+        output = Path(self.directory.name) / 'set'
+        winner = Path(self.directory.name) / 'winner'
+        auto.resolve_image_lock(SHA, True, winner, api=self.exact(), cosign=Verifier())
+        original = install_images.write_outputs
+
+        def race(staging, *args, **kwargs):
+            original(staging, *args, **kwargs)
+            shutil.copytree(winner, output)   # the other resolution renames first
+        with patch.object(install_images, 'write_outputs', side_effect=race):
+            path = auto.resolve_image_lock(SHA, True, output, api=self.exact(), cosign=Verifier())
+        self.assertEqual(path, output / 'images.lock.json')
+        self.assertEqual(sorted(entry.name for entry in output.parent.iterdir()), ['set', 'winner'])
+        # A loser whose winner left an invalid set refuses instead of returning it.
+        broken = Path(self.directory.name) / 'broken'
+
+        def bad_race(staging, *args, **kwargs):
+            original(staging, *args, **kwargs)
+            broken.mkdir(mode=0o700)
+            (broken / 'images.lock.json').write_text('{')
+        with patch.object(install_images, 'write_outputs', side_effect=bad_race), self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, broken, api=self.exact(), cosign=Verifier())
+
+    def test_a_fresh_set_is_validated_before_its_path_is_returned(self):
+        # #1117 L1: the fresh rename returns validate_set(), not a bare path.
+        with patch.object(auto, 'validate_set', side_effect=auto.CachedLockInvalid('tampered')) as validate, \
+                self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
+        validate.assert_called_once_with(auto.state_root() / (SHA + '-console'), SHA, True, False)
+
+    def test_state_root_ancestors_no_other_user_can_change(self):
+        # #1117 L1: from XDG_STATE_HOME down to _image-locks.
+        base = Path(self.directory.name)
+        path = auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
+        for directory in (base / 'ai-sdlc', auto.state_root()):
+            self.assertEqual(directory.stat().st_mode & 0o077, 0)
+        # A group-writable base (private user group, umask 002) is accepted.
+        base.chmod(0o770)
+        self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+        base.chmod(0o700)
+        # The resolver's own directories, when group/other-writable, are tightened with a notice.
+        for target in (base / 'ai-sdlc', auto.state_root()):
+            for mode in (0o770, 0o757):
+                with self.subTest(target=target.name, mode=oct(mode)):
+                    target.chmod(mode)
+                    with patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                        self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+                    self.assertIn('Tightened ' + str(target), stderr.getvalue())
+        # An other-writable base is refused, before any network read (a tag needs the API).
+        base.chmod(0o707)
+        try:
+            for revision in (SHA, 'latest', OTHER):
+                with self.subTest(revision=revision), self.assertRaises(auto.CachedLockInvalid) as refused:
+                    auto.resolve_image_lock(revision, True, api=NoNetwork())
+                self.assertIn(str(base), str(refused.exception))
+        finally:
+            base.chmod(0o700)
+        self.assertFalse((auto.state_root() / (OTHER + '-console')).exists())
+        # Directories owned by another user are refused.
+        with patch.object(auto.os, 'getuid', return_value=os.getuid() + 4242), self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, api=NoNetwork())
+        # A symbolic link below the state base is refused; the base itself may be one.
+        shutil.move(str(base / 'ai-sdlc'), str(base / 'moved'))
+        (base / 'ai-sdlc').symlink_to(base / 'moved')
+        with self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, api=NoNetwork())
+        (base / 'ai-sdlc').unlink()
+        shutil.move(str(base / 'moved'), str(base / 'ai-sdlc'))
+        link = base / 'link'
+        link.symlink_to(base)
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(link)}):
+            self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()).read_bytes(), path.read_bytes())
+
+    def test_umask_002_and_a_fresh_home_without_local_state(self):
+        # Audit of #1121: a normal user's umask 002 and a home without ~/.local.
+        home = Path(self.directory.name) / 'home'
+        home.mkdir(mode=0o700)
+        environment = {key: value for key, value in os.environ.items() if key != 'XDG_STATE_HOME'}
+        environment['HOME'] = str(home)
+        previous = os.umask(0o002)
+        try:
+            with patch.dict(os.environ, environment, clear=True):
+                path = auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
+                self.assertEqual(path, home / '.local/state/ai-sdlc/_image-locks' / (SHA + '-console') / 'images.lock.json')
+                for directory in (home / '.local/state', home / '.local/state/ai-sdlc', home / '.local/state/ai-sdlc/_image-locks'):
+                    self.assertEqual(directory.stat().st_mode & 0o077, 0, directory)
+                # The installer's state directory, created the way install.py
+                # did before (mkdir parents=True under umask 002): 0775 parents.
+                (home / '.local/state/ai-sdlc').chmod(0o775)
+                (home / '.local/state').chmod(0o775)
+                with patch('sys.stderr', new_callable=io.StringIO):
+                    self.assertEqual(auto.resolve_image_lock(SHA, True, api=NoNetwork()), path)
+                self.assertEqual((home / '.local/state/ai-sdlc').stat().st_mode & 0o777, 0o700)
+        finally:
+            os.umask(previous)
+
+    def test_inaccessible_base_is_refused_and_concurrent_creation_tolerated(self):
+        base = Path(self.directory.name)
+        dangling = base / 'dangling'
+        dangling.symlink_to(base / 'missing')
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(dangling)}), self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock('latest', True, api=NoNetwork())
+        # A directory created by a concurrent resolution between the check and mkdir is accepted.
+        original = Path.mkdir
+
+        def racing(path, *args, **kwargs):
+            original(path, mode=0o700)
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'mkdir', racing):
+            self.assertEqual(auto.private_state_root(create=True), auto.state_root())
+        self.assertTrue(auto.state_root().is_dir())
+
+    def test_installer_creates_its_state_parent_private(self):
+        source = (Path(__file__).resolve().parent / 'install.py').read_text()
+        self.assertIn("state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)", source)
+
+    def test_checkout_inputs_are_fingerprinted_locally_not_from_the_api(self):
+        # #1117 L3: for the checkout (revision=None) the target fingerprint is local.
+        tools_a, tools_b = '5' * 40, '6' * 40
+        responses = {**own_runs(DOCS), **publication(RUN, SHA, EXPECTED),
+                     'compare/main...' + DOCS + '?per_page=1': json.dumps({'status': 'behind'}).encode(),
+                     'actions/workflows/containers.yml/runs?branch=main&event=push&status=success&created=%3C%3D'
+                     + COMMITTED + '&per_page=' + str(auto.CANDIDATE_RUNS): runs_listing(run_record(RUN, SHA)),
+                     **commit_tree(DOCS, tools_a), **commit_tree(SHA, tools_a)}
+        reader = auto.InputReader(API(responses))
+        local_b = tuple(('tree', '040000', tools_b) if index == 1 else item
+                        for index, item in enumerate(reader.fingerprint(SHA)))
+        # The API claims identical inputs, the checkout disagrees: refused.
+        with patch.object(auto, 'checkout_revision', return_value=DOCS), \
+                patch.object(auto, 'checkout_fingerprint', return_value=local_b) as local, \
+                self.assertRaises(auto.NoSignedRun):
+            auto.resolve_image_lock(include_console=True, api=API(responses), cosign=Verifier())
+        local.assert_called_once_with(DOCS)
+        # The checkout's inputs match the publication's: accepted even if the API describes DOCS otherwise.
+        responses.update(commit_tree(DOCS, tools_b))
+        with patch.object(auto, 'checkout_revision', return_value=DOCS), \
+                patch.object(auto, 'checkout_fingerprint', return_value=reader.fingerprint(SHA)):
+            path = auto.resolve_image_lock(include_console=True, api=API(responses), cosign=Verifier())
+        self.assertEqual(json.loads((path.parent / auto.RESOLUTION).read_text())['match'], 'same-container-inputs')
+        # An explicit revision still uses the API (no local checkout of it is assumed).
+        with patch.object(auto, 'checkout_fingerprint', side_effect=AssertionError('local read')), \
+                self.assertRaises(auto.NoSignedRun):
+            auto.resolve_image_lock(DOCS, True, Path(self.directory.name) / 'explicit', api=API(responses), cosign=Verifier())
 
     def test_anonymous_artifact_download_is_a_named_refusal(self):
         api = self.exact()
@@ -368,6 +524,28 @@ class ClientTests(unittest.TestCase):
             for stdout, code in ((SHA, 128), ('main\n', 0), ('', 0)):
                 with self.assertRaises(auto.InstallerRevisionUnknown):
                     auto.checkout_revision(root, reply(stdout, code))
+
+    def test_checkout_fingerprint_matches_the_api_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = lambda *args: subprocess.run(['git', '-C', directory, '-c', 'user.name=t', '-c', 'user.email=t@e',
+                                                *args], check=True, capture_output=True, text=True).stdout.strip()
+            git('init', '-q')
+            (root / 'runtime/k8s').mkdir(parents=True)
+            (root / 'runtime/k8s/a.yaml').write_text('a')
+            (root / 'tools').mkdir()
+            (root / 'tools/x.py').write_text('x')
+            (root / 'install.sh').write_text('#!/bin/sh\n')
+            (root / 'install.sh').chmod(0o755)
+            git('add', '.')
+            git('commit', '-q', '-m', 'c')
+            revision = git('rev-parse', 'HEAD')
+            fingerprint = auto.checkout_fingerprint(revision, root)
+            self.assertEqual(fingerprint, (('tree', '040000', git('rev-parse', 'HEAD:runtime/k8s')),
+                                           ('tree', '040000', git('rev-parse', 'HEAD:tools')),
+                                           ('blob', '100755', git('rev-parse', 'HEAD:install.sh')), None))
+            with self.assertRaises(auto.InstallerRevisionUnknown):
+                auto.checkout_fingerprint('0' * 40, root)
 
     def test_container_inputs_match_the_publication_path_filter(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
