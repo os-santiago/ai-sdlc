@@ -6,8 +6,10 @@ that records its arguments, an annotated release tag and a later commit.
 import contextlib
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -308,6 +310,120 @@ class StampTests(unittest.TestCase):
             (out / 'x').write_text('x')
             self.assertEqual(stamp_main(['--tag', 'v1.2.3', '--commit', fx.release, '--output',
                                                              str(out), '--repo', str(fx.source)]), 1)
+
+
+class ReleaseSigningTests(unittest.TestCase):
+    """The release-bootstrap workflow signs the stamped files keyless (#1128)."""
+
+    WORKFLOW = ROOT / '.github/workflows/release-bootstrap.yml'
+
+    def jobs(self):
+        text = self.WORKFLOW.read_text()
+        head, body = text.split('\njobs:\n', 1)
+        sign = body[body.index('  sign:\n'):body.index('\n  publish:\n')]
+        publish = body[body.index('\n  publish:\n'):]
+        return head, sign, publish
+
+    def test_release_notes_carry_the_verification_commands_only_when_signed(self):
+        sha, digest = 'a' * 40, 'd' * 64
+        notes = install_bootstrap_release.release_notes('v1.2.3', sha, digest)
+        identity = ('https://github.com/os-santiago/ai-sdlc/.github/workflows/release-bootstrap.yml'
+                    '@refs/tags/v1.2.3')
+        self.assertEqual(install_bootstrap_release.certificate_identity('v1.2.3'), identity)
+        for name in ('get.sh', 'SHA256SUMS'):
+            command = install_bootstrap_release.verify_command('v1.2.3', sha, name)
+            self.assertIn(command, notes)
+            self.assertIn('--bundle %s.sigstore.json' % name, command)
+            self.assertIn('--certificate-identity ' + identity, command)
+            self.assertIn('--certificate-oidc-issuer https://token.actions.githubusercontent.com', command)
+            self.assertIn('--certificate-github-workflow-sha ' + sha, command)
+            self.assertTrue(command.endswith(' ' + name))
+        self.assertIn('sha256sum -c SHA256SUMS', notes)
+        unsigned = install_bootstrap_release.release_notes('v1.2.3', sha, digest, signed=False)
+        self.assertNotIn('cosign', unsigned)
+        self.assertTrue(notes.startswith(unsigned))
+
+    def test_unsigned_flag_omits_the_cosign_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            outputs = {}
+            for flag in ((), ('--unsigned',)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    status = install_bootstrap_release.main(
+                        ['--tag', 'v1.2.3', '--commit', fx.release, '--output', str(Path(tmp) / ('o%d' % len(flag))),
+                         '--repo', str(fx.source), *flag])
+                self.assertEqual(status, 0)
+                outputs[flag] = out.getvalue()
+            self.assertIn('cosign verify-blob', outputs[()])
+            self.assertNotIn('cosign', outputs[('--unsigned',)])
+
+    def test_triggers_and_least_privilege(self):
+        head, sign, publish = self.jobs()
+        self.assertIn('  release:\n    types: [published]\n', head)
+        self.assertIn('  workflow_dispatch:\n    inputs:\n      tag:\n', head)
+        self.assertIn('\npermissions:\n  contents: read\n', head)
+        self.assertIn("if: github.repository == 'os-santiago/ai-sdlc' && (github.event_name == 'workflow_dispatch'"
+                      " || startsWith(github.event.release.tag_name, 'v'))", sign)
+        self.assertEqual(re.findall(r'^      ([a-z-]+): (\w+)', sign.split('    permissions:\n', 1)[1], re.MULTILINE)[:2],
+                         [('contents', 'read'), ('id-token', 'write')])
+        publish_permissions = re.findall(r'^      ([a-z-]+): (\w+)', publish.split('    permissions:\n', 1)[1],
+                                         re.MULTILINE)[0]
+        self.assertEqual(publish_permissions, ('contents', 'write'))
+        self.assertNotIn('id-token', publish)
+        self.assertNotIn('contents: write', sign)
+        self.assertIn('needs: sign', publish)
+
+    def test_the_oidc_job_runs_only_first_party_actions_pinned_by_digest(self):
+        _, sign, publish = self.jobs()
+        uses = re.findall(r'uses: ([^@\s]+)@(\S+)', sign + publish)
+        self.assertEqual({name for name, _ in re.findall(r'uses: ([^@\s]+)@(\S+)', sign)},
+                         {'actions/checkout', 'actions/upload-artifact'})
+        self.assertEqual({name for name, _ in re.findall(r'uses: ([^@\s]+)@(\S+)', publish)},
+                         {'actions/download-artifact'})
+        for _, ref in uses:
+            self.assertRegex(ref, r'^[0-9a-f]{40}$')
+        self.assertIn('persist-credentials: false', sign)
+        # The workflow's cosign pin is the installer's pin, in both jobs.
+        entry = json.loads((ROOT / 'tools/install-tools.lock.json').read_text())['cosign']
+        for job in (sign, publish):
+            self.assertIn('COSIGN_URL: ' + entry['url'] + '\n', job)
+            self.assertIn('COSIGN_SHA256: ' + entry['sha256'] + '\n', job)
+            self.assertIn('sha256sum -c -', job)
+
+    def test_sign_checks_the_tag_stamps_and_signs_both_files(self):
+        _, sign, _ = self.jobs()
+        self.assertIn('if [ "$GITHUB_REF" != "refs/tags/$tag" ]; then', sign)
+        self.assertIn("grep -Eqx 'v[0-9][0-9A-Za-z.+-]{0,63}'", sign)
+        self.assertEqual(install_bootstrap_release.TAG.pattern, r'v[0-9][0-9A-Za-z.+-]{0,63}')
+        self.assertIn('ref: refs/tags/${{ steps.tag.outputs.tag }}', sign)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', sign)
+        self.assertIn('python3 tools/install_bootstrap_release.py --tag "$TAG" --commit "$GITHUB_SHA"', sign)
+        self.assertIn('for file in get.sh SHA256SUMS; do', sign)
+        self.assertIn('cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"', sign)
+        # Untrusted event values reach shell only through the environment.
+        self.assertNotRegex(sign, r'run: [^|\n]*\$\{\{')
+        for block in re.findall(r'run: \|\n((?:          .*\n|\n)+)', sign):
+            self.assertNotIn('${{', block)
+
+    def test_publish_verifies_the_documented_identity_and_replaces_assets(self):
+        _, _, publish = self.jobs()
+        identity = install_bootstrap_release.certificate_identity('$TAG')
+        self.assertIn('--certificate-identity "%s"' % identity, publish)
+        self.assertIn('--certificate-oidc-issuer ' + install_bootstrap_release.OIDC_ISSUER, publish)
+        self.assertIn('--certificate-github-workflow-sha "$GITHUB_SHA"', publish)
+        self.assertIn('sha256sum -c SHA256SUMS', publish)
+        self.assertIn("grep -qx \"PINNED_COMMIT='$GITHUB_SHA'\" get.sh", publish)
+        self.assertIn('gh release upload "$TAG" get.sh SHA256SUMS get.sh.sigstore.json SHA256SUMS.sigstore.json', publish)
+        self.assertIn('--clobber', publish)
+        # Verification comes before the upload.
+        self.assertLess(publish.index('cosign verify-blob'), publish.index('gh release upload'))
+        for block in re.findall(r'run: \|\n((?:          .*\n|\n)+)', publish):
+            self.assertNotIn('${{', block)
+
+    def test_installer_workflow_runs_these_tests_when_the_workflow_changes(self):
+        installer = (ROOT / '.github/workflows/installer.yml').read_text()
+        self.assertEqual(installer.count("'.github/workflows/release-bootstrap.yml'"), 2)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,173 @@
+# release-bootstrap — stamp, sign (keyless) and attach the pinned get.sh
+# bootstrap of a release (issue #1128; epic #1113).
+#
+# On every published v* release this workflow, running from the release tag:
+#   1. checks that the tag still names the commit the event carries
+#      (tools/install_bootstrap_release.py refuses otherwise) and stamps
+#      PINNED_REF/PINNED_COMMIT into a copy of get.sh plus its SHA256SUMS;
+#   2. signs get.sh and SHA256SUMS with cosign sign-blob, keyless (GitHub OIDC
+#      -> Fulcio short-lived certificate -> Rekor transparency log), so no
+#      long-lived key exists anywhere;
+#   3. verifies both bundles against the documented identity and uploads
+#      get.sh, SHA256SUMS, get.sh.sigstore.json and SHA256SUMS.sigstore.json
+#      to the release, replacing assets of the same name (--clobber), so a
+#      re-run is idempotent.
+#
+# Users verify (docs/quickstart.md#verifying-the-signatures):
+#   cosign verify-blob --bundle get.sh.sigstore.json \
+#     --certificate-identity https://github.com/os-santiago/ai-sdlc/.github/workflows/release-bootstrap.yml@refs/tags/TAG \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+#     --certificate-github-workflow-sha COMMIT \
+#     get.sh
+#
+# Re-run for an existing release: gh workflow run release-bootstrap.yml
+# --ref TAG -f tag=TAG. The run must start from the tag itself (not a branch)
+# so that the signing identity is the workflow at refs/tags/TAG; a tag created
+# before this workflow existed cannot be signed this way.
+#
+# Like the containers workflow's sign job, the job holding the OIDC token runs
+# no third-party action: first-party checkout and artifact upload, a
+# checksum-pinned cosign binary and inline checks. The job that can write to
+# the release holds no OIDC token.
+name: release-bootstrap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to (re-)sign; dispatch with --ref set to the same tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-bootstrap-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    # Only release tags (vX.Y.Z...) of this repository; the rolling
+    # security-log-signatures release and forks are skipped.
+    if: github.repository == 'os-santiago/ai-sdlc' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write   # Sigstore OIDC for cosign keyless signing; this job only
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Check the tag, the ref and the commit
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = release ]; then tag="$RELEASE_TAG"; else tag="$INPUT_TAG"; fi
+          if ! printf '%s' "$tag" | grep -Eqx 'v[0-9][0-9A-Za-z.+-]{0,63}'; then
+            echo "::error::Not a release tag (vX.Y.Z...): $tag"; exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/tags/$tag" ]; then
+            echo "::error::The run must start from refs/tags/$tag (got $GITHUB_REF): gh workflow run release-bootstrap.yml --ref $tag -f tag=$tag"
+            exit 1
+          fi
+          if ! printf '%s' "$GITHUB_SHA" | grep -Eqx '[0-9a-f]{40}'; then
+            echo "::error::Unexpected commit: $GITHUB_SHA"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Check the checkout is the event's commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install the checksum-pinned cosign
+        env:
+          # Same pin as tools/install-tools.lock.json (test_install_get_sh.py checks it).
+          COSIGN_URL: https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-linux-amd64
+          COSIGN_SHA256: c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/bin/cosign" "$COSIGN_URL"
+          echo "${COSIGN_SHA256}  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Stamp get.sh and write SHA256SUMS (refuses unless the tag names the commit)
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 tools/install_bootstrap_release.py --tag "$TAG" --commit "$GITHUB_SHA" \
+            --output "$RUNNER_TEMP/bootstrap" > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign get.sh and SHA256SUMS (cosign keyless)
+        working-directory: ${{ runner.temp }}/bootstrap
+        run: |
+          set -euo pipefail
+          for file in get.sh SHA256SUMS; do
+            cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # upload the release assets; no OIDC token in this job
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+      - name: Install the checksum-pinned cosign
+        env:
+          # Same pin as tools/install-tools.lock.json (test_install_get_sh.py checks it).
+          COSIGN_URL: https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-linux-amd64
+          COSIGN_SHA256: c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/bin/cosign" "$COSIGN_URL"
+          echo "${COSIGN_SHA256}  $RUNNER_TEMP/bin/cosign" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/bin/cosign"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Verify the bundles against the documented identity
+        working-directory: ${{ runner.temp }}/bootstrap
+        env:
+          TAG: ${{ needs.sign.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(find . -mindepth 1 -printf '%P\n' | sort | tr '\n' ' ')" = 'SHA256SUMS SHA256SUMS.sigstore.json get.sh get.sh.sigstore.json '
+          for file in get.sh SHA256SUMS; do
+            cosign verify-blob --bundle "$file.sigstore.json" \
+              --certificate-identity "https://github.com/os-santiago/ai-sdlc/.github/workflows/release-bootstrap.yml@refs/tags/$TAG" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-github-workflow-sha "$GITHUB_SHA" \
+              "$file"
+          done
+          sha256sum -c SHA256SUMS
+          grep -qx "PINNED_REF='$TAG'" get.sh
+          grep -qx "PINNED_COMMIT='$GITHUB_SHA'" get.sh
+      - name: Attach the files to the release (replacing earlier copies)
+        working-directory: ${{ runner.temp }}/bootstrap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sign.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" get.sh SHA256SUMS get.sh.sigstore.json SHA256SUMS.sigstore.json \
+            --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Attached get.sh, SHA256SUMS and their Sigstore bundles to release $TAG"
