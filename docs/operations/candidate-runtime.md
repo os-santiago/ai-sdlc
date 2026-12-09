@@ -173,6 +173,10 @@ With generator tools, a clean generation whose last edit no passing
 `build_test` run covered exits 28 when it had no budget left to build it, and
 is exported the same way
 ([unbuilt-final-edit exit 28](executor-failure-diagnostics.md#unbuilt-final-edit-exit-28)).
+With generator tools, the launcher also removes, before any exported exit,
+every new file the candidate's ignore rules ignore, so the export holds
+exactly what `build_test` and the build check see; a clean exit whose removal
+fails exits 28 ([ignored files are not exported](verification-repair.md#ignored-files-are-not-exported)).
 
 The offline regression runs the actual SCC process from an immutable executor
 image against a deterministic loopback provider, with no credentials or external
@@ -503,6 +507,13 @@ Tools are off by default. Enable them at installation:
   denies every command). With a toolchain `run_shell` stays for the local
   test command. See
   [minimal generator space](../architecture/tekton-task-integration.md#minimal-generator-space-issue-879).
+- **The export is the tools' candidate.** `build_test` and the build check
+  stage the candidate with Git's ignore rules, so before an exported exit the
+  launcher removes the new files those rules ignore (build output such as
+  `target/`, and also a new source file a `.gitignore` rule matches). Files of
+  the imported source stay whatever the rules say. A candidate that must add
+  an ignored file has to change the rule too. See
+  [ignored files are not exported](verification-repair.md#ignored-files-are-not-exported).
 - **Git is pinned in every generation.** SCC runs with its Git directory,
   work tree and safe configuration overrides fixed in its environment, and its
   file tools cannot touch `.git`, so a planted `.git` cannot make Git run a
