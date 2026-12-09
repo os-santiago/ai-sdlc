@@ -1,8 +1,8 @@
 # Local evaluation troubleshooting
 
 Problems seen on local evaluation hosts (kind on podman or Docker), how the
-doctor detects them, and how to restore the cluster. None of these commands
-changes the installation itself.
+doctor detects them, and how to restore the cluster. Unless a section says to
+rerun the installer, none of these commands changes the installation itself.
 
 ## Cluster lost egress after a firewall or VPN change
 
@@ -103,3 +103,65 @@ run the same command from a NetworkManager dispatcher script (for example on
 re-adds the rules (Fedora installs it disabled). Check
 `systemctl list-unit-files 'netavark*'`, and if it is there, enable it with
 `sudo systemctl enable --now netavark-firewalld-reload.service`.
+
+## Kind node addresses changed
+
+**Symptom.** After kind node containers were stopped or paused and started
+again, the runtime stays not ready until a reinstall, the model gateways are
+denied by the local model service, or the console's production link points at
+an address that no longer answers. This was seen after a timed run
+([#1129](https://github.com/os-santiago/ai-sdlc/issues/1129)).
+
+**Cause.** A node container that starts again can get a new address on the
+kind network. The installer configured the old ones: it recorded them in
+`installation.json` (`nodeResources.nodeAddresses`), added them to the local
+model service `allowedClients` when you passed `--bridge-config`, and derived
+the production link from the control-plane address.
+
+**Detect.** Run the doctor (read-only):
+
+```bash
+./install.sh doctor --cluster ai-sdlc-quarkus
+```
+
+`node-addresses` reports `node-addresses-changed`, with each node's `recorded`
+and `current` address and what depends on the old ones (`affected`). It fails
+when the local model service allowlist or the production link is affected
+([details](doctor.md#node-addresses)).
+
+**Restore.** Rerun the installation with the same options. It reconciles the
+runtime and records the new addresses:
+
+```bash
+./install.sh quickstart --config <the same file>
+# or: ./install.sh local <the same options>
+```
+
+Pass `--bridge-config` (quickstart passes it when its configuration names
+`bridgeConfig`) so the installer adds the new addresses to `allowedClients`;
+otherwise add them yourself and restart the service. A production link
+derived from the node address is derived again; one passed with
+`--production-url` must be updated by you.
+
+## Container runtime could not start a container
+
+**Symptom.** `./install.sh local` or quickstart prints:
+
+```text
+Warning: docker could not start a throwaway container (container-runtime-start-failed, exit 125): docker: Error response from daemon: ...; retrying once in 3s
+```
+
+**Cause.** The installer runs the pinned migrator image as short-lived `docker
+run --rm` or `podman run --rm` containers (identity bootstrap, bootstrap
+validation, project compile). Exit status 125 is the runtime's own failure to
+create or start the container, not the migrator's: a daemon, storage or cgroup
+hiccup ([#1118](https://github.com/os-santiago/ai-sdlc/issues/1118)).
+
+**What the installer does.** It retries such a run once, after three seconds,
+and prints the runtime's error line only (never the container's output). Any
+other exit status is not retried. When the second attempt also exits 125, the
+install stops with `container-runtime-start-failed` and the same error line.
+
+**Restore.** Check the runtime (`docker info` or `podman info`, free disk under
+its storage) and rerun the same command; the installer reconciles. If it
+recurs, report the error line in an issue.

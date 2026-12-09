@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import install
 import install_doctor
+import kind_nodes
 
 REPOSITORY = 'quay.io/os-santiago/ai-sdlc'
 CLUSTER = 'fixture'
@@ -60,6 +61,8 @@ def healthy_cluster():
                  {'metadata': {'name': 'deps-fill-abc-def-p', 'labels': {}}, 'status': {'phase': 'Bound'}}],
         'uid': 'uid-1',
         'clusters': [CLUSTER],
+        # The node containers' addresses on kind's network now (podman inspect).
+        'nodeAddresses': {CLUSTER + '-control-plane': '10.89.0.2'},
     }
 
 
@@ -86,13 +89,16 @@ class FakeRun:
                     return completed(args, '140.82.112.6    api.github.com\n' if dns else '', 0 if dns else 2)
                 blocked = self.cluster.get('egress', {}).get(node, 'ok') == 'blocked'
                 return completed(args, '000' if blocked else '200', 28 if blocked else 0)
+            if args[1] == 'inspect':
+                address = self.cluster['nodeAddresses'].get(args[-1])
+                return completed(args, json.dumps({'kind': {'IPAddress': address}} if address else {}))
             if args[1] == 'info':
                 return completed(args, '/var/lib/containers/storage\n' if '--format' in args else '')
             return completed(args, '2GiB / 8GiB\n')
         if tool.startswith('kind'):
             if args[2] == 'clusters':
                 return completed(args, '\n'.join(self.cluster['clusters']) + '\n')
-            return completed(args, CLUSTER + '-control-plane\n')
+            return completed(args, ''.join(n + '\n' for n in self.cluster['nodeAddresses']))
         assert tool.startswith('kubectl'), args
         if 'logs' in args and '-c' in args:
             return completed(args, self.cluster.get('gatewayLog', ''))
@@ -157,6 +163,7 @@ class DoctorTests(unittest.TestCase):
                        'flowConsoleEnabled': True, 'deliveryStation': {'namespace': 'ai-sdlc-production', 'enabled': True},
                        'tektonCI': {'ready': True}, 'repositoryManager': {'mode': 'nexus'},
                        'dependencyCacheAuto': {'enabled': True},
+                       'nodeResources': {'nodeAddresses': {CLUSTER + '-control-plane': '10.89.0.2'}},
                        'hostResources': {'estimate': {'memoryMiB': 24768, 'cpus': 7, 'peakStation': 'ci'}},
                        'images': IMAGES}
         (self.state / 'ownership.json').write_text(json.dumps({'cluster': CLUSTER, 'provider': 'podman',
@@ -191,8 +198,11 @@ class DoctorTests(unittest.TestCase):
             elif tool.startswith('kind'):
                 self.assertEqual(args[1], 'get', args)
             elif args[1] == 'exec':
-                self.assertEqual(args[2], CLUSTER + '-control-plane')
+                self.assertTrue(install_doctor.node_container(CLUSTER, args[2]), args)
                 self.assertIn(tuple(args[3:]), (install_doctor.EGRESS_DNS, install_doctor.EGRESS_HTTPS))
+            elif args[1] == 'inspect':
+                self.assertTrue(install_doctor.node_container(CLUSTER, args[4]), args)
+                self.assertEqual(args, install_doctor.node_networks_read('podman', args[4]))
             else:
                 self.assertIn(args[1], ('info', 'stats'), args)
 
@@ -203,7 +213,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(report['cluster'], CLUSTER)
         self.assertTrue(report['healthy'])
         self.assertEqual(list(checks), ['installation-record', 'host-tools', 'container-runtime', 'host-resources',
-                                        'kind-cluster', 'nodes', 'cluster-egress', 'runtime-workloads', 'runtime-images',
+                                        'kind-cluster', 'nodes', 'node-addresses', 'cluster-egress', 'runtime-workloads', 'runtime-images',
                                         'model-upstream', 'flow-console', 'tekton-ci', 'repository-manager', 'dependency-caches',
                                         'delivery', 'production-url', 'intake-cursor'])
         for item in report['checks']:
@@ -211,6 +221,7 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(item['status'], 'ok', item)
             self.assertIsNone(item['remedy'])
         self.assertEqual(checks['production-url']['detail'], {'url': 'http://10.89.0.2:30084/'})
+        self.assertEqual(checks['node-addresses']['detail'], {'nodes': {CLUSTER + '-control-plane': '10.89.0.2'}})
         self.assertEqual(checks['dependency-caches']['detail']['sealed'], 1)
         self.assertEqual(checks['model-upstream']['reason'], 'model-gateway-not-installed')
         self.assertEqual(checks['host-resources']['detail']['availableForClusterMiB'], 40 * 1024 + 2048)
@@ -271,6 +282,12 @@ class DoctorTests(unittest.TestCase):
                      ['podman', 'exec', 'ai-sdlc-postgres', *install_doctor.EGRESS_DNS],
                      ['docker', 'exec', node, *install_doctor.EGRESS_DNS],
                      ['podman', 'run', node, *install_doctor.EGRESS_DNS],
+                     # The node address read: only its pinned format, for this cluster's node containers.
+                     ['podman', 'inspect', node],
+                     ['podman', 'inspect', '--format', '{{json .Config.Env}}', node],
+                     ['podman', 'inspect', '--format', kind_nodes.NETWORKS_FORMAT, 'ai-sdlc-postgres'],
+                     ['podman', 'inspect', '--format', kind_nodes.NETWORKS_FORMAT, node, 'other'],
+                     ['docker', 'inspect', '--format', kind_nodes.NETWORKS_FORMAT, node],
                      # The gateway log read: only its pinned shape, for a runtime pod's model-gateway.
                      kubectl + list(install_doctor.gateway_log_read('ai-sdlc-worker-1'))[:-1] + ['--limit-bytes=99999999'],
                      kubectl + ['logs', '-n', install.NAMESPACE, 'pod/ai-sdlc-worker-1', '-c', 'worker',
@@ -286,12 +303,14 @@ class DoctorTests(unittest.TestCase):
         guarded(['podman', 'exec', node, *install_doctor.EGRESS_DNS])
         guarded(['podman', 'exec', CLUSTER + '-control-plane', *install_doctor.EGRESS_HTTPS])
         guarded(kubectl + list(install_doctor.gateway_log_read('ai-sdlc-worker-7c9d-x2')))
-        self.assertEqual(len(ran), 4)
-        # Without the cluster, the runtime's exec never runs.
+        guarded(install_doctor.node_networks_read('podman', node))
+        self.assertEqual(len(ran), 5)
+        # Without the cluster, the runtime's exec and inspect never run.
         unbound = install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'podman')
-        with self.assertRaises(install_doctor.NotReadOnly):
-            unbound(['podman', 'exec', node, *install_doctor.EGRESS_DNS])
-        self.assertEqual(len(ran), 4)
+        for args in (['podman', 'exec', node, *install_doctor.EGRESS_DNS], install_doctor.node_networks_read('podman', node)):
+            with self.assertRaises(install_doctor.NotReadOnly):
+                unbound(args)
+        self.assertEqual(len(ran), 5)
 
     def test_cluster_egress_names_dns_and_blocked_nodes_with_the_reload_remedy(self):
         _, checks = self.diagnose()
@@ -311,6 +330,63 @@ class DoctorTests(unittest.TestCase):
                 https = [c for c in self.run.calls if c[1:2] == ['exec'] and c[3] == 'curl']
                 self.assertEqual(len(https), 0 if state == 'dns' else 1)
         self.assertIn('Docker daemon', install_doctor.egress_remedy('docker', ['n']))
+
+    def test_node_address_drift_names_the_changed_nodes_and_what_depends_on_them(self):
+        control, worker = CLUSTER + '-control-plane', CLUSTER + '-worker'
+        self.record['nodeResources']['nodeAddresses'] = {control: '10.89.0.2', worker: '10.89.0.3'}
+        self.cluster['nodeAddresses'] = {control: '10.89.0.2', worker: '10.89.0.3'}
+        _, checks = self.diagnose()
+        self.assertEqual(checks['node-addresses']['reason'], 'node-addresses-match')
+        # The worker restarted with a new address: nothing depends on it here.
+        self.cluster['nodeAddresses'][worker] = '10.89.0.9'
+        report, checks = self.diagnose()
+        drift = checks['node-addresses']
+        self.assertEqual((drift['status'], drift['reason']), ('warn', 'node-addresses-changed'))
+        self.assertEqual(drift['detail']['changed'], {worker: {'recorded': '10.89.0.3', 'current': '10.89.0.9'}})
+        self.assertEqual(drift['detail']['affected'], [])
+        for text in ('./install.sh local', 'quickstart --config', 'allowedClients'):
+            self.assertIn(text, drift['remedy'])
+        self.assertTrue(report['healthy'])
+        self.assertReadOnly()
+        # The local model service allowlist was configured for the old addresses.
+        self.record['modelBridge'] = {'allowedClients': {'added': ['10.89.0.3']}}
+        report, checks = self.diagnose()
+        self.assertEqual((checks['node-addresses']['status'], checks['node-addresses']['detail']['affected']),
+                         ('fail', ['model-bridge-allowlist']))
+        self.assertFalse(report['healthy'])
+        # The control plane moved: the console's production link is stale.
+        del self.record['modelBridge']
+        self.cluster['nodeAddresses'] = {control: '10.89.0.7', worker: '10.89.0.3'}
+        _, checks = self.diagnose()
+        self.assertEqual((checks['node-addresses']['status'], checks['node-addresses']['detail']['affected']),
+                         ('fail', ['production-url']))
+        # A node gone (stopped, off the network) or added since install has changed too.
+        self.cluster['nodeAddresses'] = {control: '10.89.0.2', CLUSTER + '-worker2': '10.89.0.4'}
+        _, checks = self.diagnose()
+        self.assertEqual(checks['node-addresses']['detail']['changed'],
+                         {worker: {'recorded': '10.89.0.3', 'current': None},
+                          CLUSTER + '-worker2': {'recorded': None, 'current': '10.89.0.4'}})
+
+    def test_node_addresses_not_recorded_or_unreadable(self):
+        # An older installation, or a single node recorded off kind's network.
+        del self.record['nodeResources']
+        _, checks = self.diagnose()
+        self.assertEqual((checks['node-addresses']['status'], checks['node-addresses']['reason']),
+                         ('warn', 'node-addresses-not-recorded'))
+        self.assertFalse(any(c[1:2] == ['inspect'] for c in self.run.calls))
+        self.record['nodeResources'] = {'nodeAddresses': {CLUSTER + '-control-plane': None}}
+        _, checks = self.diagnose()
+        self.assertEqual(checks['node-addresses']['reason'], 'node-addresses-match')
+        original = FakeRun.__call__
+
+        def broken(fake, args, **kwargs):
+            if [str(a) for a in args][1:3] == ['get', 'nodes']:
+                return completed(args, '', 1)
+            return original(fake, args, **kwargs)
+        self.record['nodeResources'] = {'nodeAddresses': {CLUSTER + '-control-plane': '10.89.0.2'}}
+        with patch.object(FakeRun, '__call__', broken):
+            _, checks = self.diagnose()
+        self.assertEqual(checks['node-addresses']['reason'], 'check-error')
 
     def test_intake_cursor_reads_the_backoff_from_the_intake_log(self):
         _, checks = self.diagnose()

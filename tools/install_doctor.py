@@ -5,8 +5,9 @@ reports, and prints one JSON document of checks, each with a stable reason
 code and, when it is not ok, a remedy. It never changes the host or the
 cluster: every command passes a guard that admits only `kubectl get`, one
 argument-pinned `kubectl logs` of the intake, `kind get`, the container
-runtime's `info` and `stats`, and two argument-pinned egress probes (getent
-and curl) in the cluster's own node containers, and refuses any Secret, so no
+runtime's `info` and `stats`, one argument-pinned `inspect` of each of the
+cluster's own node containers' network addresses, and two argument-pinned
+egress probes (getent and curl) in those containers, and refuses any Secret, so no
 cluster credential is ever read (docs/operations/doctor.md).
 Only the opt-in --probe-model-upstream sends one bounded completion request
 to the model upstream, with the operator's --model-credential-file if any.
@@ -20,10 +21,12 @@ import platform
 import re
 import shutil
 import subprocess
+import urllib.parse
 
 import host_resources
 import install
 import install_model_probe
+import kind_nodes
 import project_install
 import repository_manager_install
 import tekton_ci_install
@@ -86,13 +89,19 @@ def node_container(cluster, name):
     return bool(cluster) and re.fullmatch(re.escape(cluster) + r'-(control-plane|worker[0-9]{0,2})', name) is not None
 
 
+def node_networks_read(provider, node):
+    """The pinned read of one node container's network addresses (the same
+    read the installer recorded them with, kind_nodes.node_addresses)."""
+    return [provider, 'inspect', '--format', kind_nodes.NETWORKS_FORMAT, node]
+
+
 def readonly(run, kubectl_prefix, kind, provider, cluster=None):
     """run, restricted to read-only commands: kubectl get (never a Secret, a
     raw API path or another cluster or identity), the pinned intake log read,
     the pinned beginning of one runtime pod's model-gateway log,
     kind get clusters and kind get nodes, the container runtime's info and
-    stats, and, with cluster, the two pinned egress probes in that cluster's
-    node containers."""
+    stats, and, with cluster, the pinned network-address inspect of and the
+    two pinned egress probes in that cluster's node containers."""
     def guarded(args, **kwargs):
         args = [str(a) for a in args]
         if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
@@ -116,6 +125,9 @@ def readonly(run, kubectl_prefix, kind, provider, cluster=None):
             pass
         elif (provider in PROVIDERS and len(args) > 3 and args[:2] == [provider, 'exec']
               and node_container(cluster, args[2]) and tuple(args[3:]) in (EGRESS_DNS, EGRESS_HTTPS)):
+            pass
+        elif (provider in PROVIDERS and len(args) == 5 and node_container(cluster, args[4])
+              and args == node_networks_read(provider, args[4])):
             pass
         else:
             raise NotReadOnly('The doctor runs only read-only commands')
@@ -698,11 +710,61 @@ def cluster_egress_check(run, kind, provider, cluster, env):
     return check('cluster-egress', 'ok', 'egress-ok', detail)
 
 
+NODE_ADDRESSES_REMEDY = ('the kind node containers restarted with new addresses (for example after a stop or pause); '
+                         'rerun ./install.sh local with the same options, or ./install.sh quickstart --config with the '
+                         'same file, to reconcile the runtime and record them; add the new addresses to the local model '
+                         'service allowedClients (--bridge-config) and recheck the production link '
+                         '(docs/operations/local-evaluation-troubleshooting.md#kind-node-addresses-changed)')
+
+
+def recorded_node_addresses(record):
+    recorded = (((record or {}).get('nodeResources') or {}).get('nodeAddresses'))
+    return recorded if isinstance(recorded, dict) and recorded else None
+
+
+def node_addresses_check(run, kind, provider, cluster, env, record, deployments):
+    """The kind node containers' network addresses now against those the
+    installation recorded: a node restarted with a new address leaves the
+    local model service allowlist and a derived production link stale (#1129)."""
+    recorded = recorded_node_addresses(record)
+    if recorded is None:
+        return check('node-addresses', 'warn', 'node-addresses-not-recorded',
+                     'the installation report records no kind node addresses',
+                     LOCAL_REMEDY + ' (it records them)')
+    listed = run([kind, 'get', 'nodes', '--name', cluster], env=env, capture_output=True, check=False)
+    if listed.returncode != 0:
+        raise ValueError('kind could not list the cluster nodes')
+    names = sorted(n for n in listed.stdout.split() if node_container(cluster, n))
+    current = {}
+    for name in names:
+        result = run(node_networks_read(provider, name), capture_output=True, check=False)
+        current[name] = kind_nodes.network_address(provider, result.stdout) if result.returncode == 0 else None
+    # A node recorded without an address (a single node off kind's network)
+    # cannot be compared; a node added or gone since install has changed.
+    changed = {name: {'recorded': recorded.get(name), 'current': current.get(name)}
+               for name in sorted(set(recorded) | set(current))
+               if recorded.get(name) != current.get(name) and not (name in recorded and recorded[name] is None)}
+    detail = {'nodes': {name: current[name] for name in names}}
+    if not changed:
+        return check('node-addresses', 'ok', 'node-addresses-match', detail)
+    stale = {entry['recorded'] for entry in changed.values() if entry['recorded']}
+    affected = []
+    if (record or {}).get('modelBridge'):
+        affected.append('model-bridge-allowlist')
+    url = configured_production_url((deployments or {}).get(CONSOLE_DEPLOYMENT))
+    if url and urllib.parse.urlsplit(url).hostname in stale:
+        affected.append('production-url')
+    detail.update(changed=changed, affected=affected)
+    # Only a warning when nothing the installer configured depends on them.
+    return check('node-addresses', 'fail' if affected else 'warn', 'node-addresses-changed', detail,
+                 NODE_ADDRESSES_REMEDY)
+
+
 def not_checked(ids, why):
     return [check(i, 'warn', 'not-checked', why, 'resolve the failed check first') for i in ids]
 
 
-CLUSTER_CHECKS = ('nodes', 'cluster-egress', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
+CLUSTER_CHECKS = ('nodes', 'node-addresses', 'cluster-egress', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
                   'repository-manager', 'dependency-caches', 'delivery', 'production-url', 'intake-cursor')
 
 
@@ -765,6 +827,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
         checks += not_checked(CLUSTER_CHECKS, 'the cluster could not be inspected')
         return report(cluster, checks)
     checks.append(attempt('nodes', nodes_check, guarded, kubectl))
+    addresses_at = len(checks)
     checks.append(attempt('cluster-egress', cluster_egress_check, guarded, binaries['kind'], provider, cluster, env))
     workloads = None
     try:
@@ -772,10 +835,13 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     except (ValueError, subprocess.SubprocessError) as error:
         checks.append(check('runtime-workloads', 'fail', 'check-error', failure_detail(error),
                             'rerun the doctor; report it if it persists'))
+    deployments = {i['metadata']['name']: i for i in workloads or [] if i.get('kind', 'Deployment') == 'Deployment'}
+    # Reported after nodes; read here, where the console's production link is known.
+    checks.insert(addresses_at, attempt('node-addresses', node_addresses_check, guarded, binaries['kind'], provider,
+                                        cluster, env, record, deployments))
     if workloads is None:
-        checks += not_checked(CLUSTER_CHECKS[3:], 'the runtime namespace could not be read')
+        checks += not_checked(CLUSTER_CHECKS[4:], 'the runtime namespace could not be read')
         return report(cluster, checks)
-    deployments = {i['metadata']['name']: i for i in workloads if i.get('kind', 'Deployment') == 'Deployment'}
     checks.append(workloads_check(workloads, install.NAMESPACE))
     checks.append(images_check(record, deployments))
     # model_probe: None, or {'credential_file': ..., 'probe': ...} with

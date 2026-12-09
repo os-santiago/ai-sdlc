@@ -35,6 +35,9 @@ credential:
     workload, container, namespace, size or `--follow` is admitted;
   - `kind get clusters` and `kind get nodes --name <cluster>`;
   - `docker` or `podman` `info` and `stats`;
+  - `docker` or `podman` `inspect --format '{{json .NetworkSettings.Networks}}'
+    <node>`, only for this cluster's own kind node containers: the read the
+    installer recorded their addresses with ([node-addresses](#node-addresses));
   - exactly two `exec` commands, only in this cluster's own kind node
     containers (`<cluster>-control-plane`, `<cluster>-worker[N]`):
     `getent hosts api.github.com`, and `curl -sS -o /dev/null -w %{http_code}
@@ -99,6 +102,7 @@ installation report that is unreadable or names another cluster fails
 | `host-resources` | host memory, CPUs and disk, the node containers' memory, against the recorded planning peak | `host-resources-fit`, `host-resources-no-estimate` | `host-memory-short`, `host-disk-low`, `host-cpus-short`, `host-memory-not-observed` | |
 | `kind-cluster` | `kind get clusters`, the `kube-system` UID against `ownership.json` | `cluster-owned` | `platform-not-supported` | `cluster-missing`, `kubeconfig-missing`, `cluster-unreachable`, `cluster-ownership-mismatch`, `cluster-not-inspectable` |
 | `nodes` | node `Ready` conditions | `nodes-ready` | | `nodes-not-ready` |
+| `node-addresses` | each kind node container's address on the kind network (`<provider> inspect`), against `nodeResources.nodeAddresses` in `installation.json` | `node-addresses-match` | `node-addresses-changed` (nothing depends on them), `node-addresses-not-recorded` | `node-addresses-changed` (the local model service allowlist or the production link depends on them) |
 | `cluster-egress` | from each kind node container: `getent hosts api.github.com` and one bounded HTTPS request to `https://api.github.com/zen` | `egress-ok` | `egress-not-checked` | `egress-dns-failed`, `egress-blocked` |
 | `runtime-workloads` | Deployments and StatefulSets in `ai-sdlc-runtime` | `runtime-workloads-available` | | `runtime-workloads-unavailable`, `runtime-not-installed` |
 | `runtime-images` | the six component Deployments against the recorded image lock digests | `image-digests-match` | `image-lock-not-recorded` | `image-digest-drift` |
@@ -184,6 +188,40 @@ points to the document's `cidr` and `port` (the gateway egress rule).
 that the installer can now derive: rerun `./install.sh local` with the same
 options to configure it. The production-url check needs `--project-manifest`
 to tell a derivable link from a missing node port.
+
+### node-addresses
+
+This check answers whether the kind nodes still have the addresses the
+installation recorded (issue
+[#1129](https://github.com/os-santiago/ai-sdlc/issues/1129)). A kind node
+container that is stopped or paused and started again can come back with a
+new address on the kind network. Things the installer configured for the old
+addresses then go stale: the local model service admits clients by address
+(`allowedClients`, see [local model bridge](../quickstart.md#local-model-bridge)),
+and the console's production link is derived from the control-plane address.
+
+`./install.sh local` records each node's address under
+`nodeResources.nodeAddresses`. The doctor lists the nodes with `kind get
+nodes` and reads each address with the pinned `inspect`.
+
+- `node-addresses-changed`: a node's address differs from the recorded one, or
+  a node was added or is gone. `detail.changed` names each node with its
+  `recorded` and `current` address, and `detail.affected` names what depends
+  on the old addresses: `model-bridge-allowlist` (the installation updated a
+  local model service, `modelBridge` in `installation.json`) and
+  `production-url` (the console's link points at an old address). The check
+  fails when something is affected, otherwise it only warns.
+- `node-addresses-not-recorded` (warning): the installation predates the
+  record. Rerun `./install.sh local` with the same options.
+- `node-addresses-match`: every node has its recorded address. A single node
+  recorded without an address (not on the kind network) is not compared.
+
+The remedy: rerun `./install.sh local` with the same options, or
+`./install.sh quickstart --config` with the same file. Either reconciles the
+runtime and records the new addresses; with `--bridge-config` it also adds
+them to the local model service. Otherwise add them to `allowedClients`
+yourself. See
+[local evaluation troubleshooting](local-evaluation-troubleshooting.md#kind-node-addresses-changed).
 
 ### cluster-egress
 
