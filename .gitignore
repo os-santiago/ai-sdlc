@@ -24,3 +24,5 @@ node_modules/
 /.actionlint-sweep.*.yml
 __pycache__/
 *.py[cod]
+
+/runtime/k8s/internal/flowconsole/ui/pf/
