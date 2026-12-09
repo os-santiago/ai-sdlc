@@ -282,7 +282,6 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
     (never a provider key) shared by the service and the gateways. The
     summary never contains a key or token."""
     output = Path(output_dir)
-    notes = []
     # Refuse before writing anything, so a partial set of files never remains.
     names = [UPSTREAM_FILE] + {'anthropic': [CREDENTIAL_FILE], 'openai-compatible': [CREDENTIAL_FILE],
                                'local-bridge': [BRIDGE_TOKEN_FILE, BRIDGE_CONFIG_FILE]}.get(preset, [])
@@ -307,6 +306,19 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
                                        environment_values=environment_values)
         bridge = write_document(output / BRIDGE_CONFIG_FILE, config, mode=0o600, force=force)
         _check_bridge_config(bridge)
+    notes = preset_notes(preset, document, bridge)
+    args = ['--model-upstream', str(upstream)]
+    if credential is not None:
+        args += ['--model-credential-file', str(credential)]
+    return {'preset': preset, 'upstream': str(upstream), 'credential': str(credential) if credential else None,
+            'bridgeConfig': str(bridge) if bridge else None, 'document': document, 'installArgs': args,
+            'notes': notes}
+
+
+def preset_notes(preset, document, bridge=None):
+    """Next steps for a generated preset (no credential value)."""
+    notes = []
+    if preset == 'local-bridge':
         notes.append('Start the local model service before installing: python3 '
                      'tools/local_model_service/agent_cli_openai_service.py --config ' + str(bridge))
         notes.append('The service listens only on the kind bridge ' + document['url'].split('/v1/')[0]
@@ -315,12 +327,7 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
         notes.append('Uses the Anthropic OpenAI-compatible endpoint; the gateway benchmark must fit '
                      'T + 20 <= reviewCallSeconds (' + str(document['reviewCallSeconds'])
                      + ' s). If the model is too slow to be reviewed, choose a faster model with --model.')
-    args = ['--model-upstream', str(upstream)]
-    if credential is not None:
-        args += ['--model-credential-file', str(credential)]
-    return {'preset': preset, 'upstream': str(upstream), 'credential': str(credential) if credential else None,
-            'bridgeConfig': str(bridge) if bridge else None, 'document': document, 'installArgs': args,
-            'notes': notes}
+    return notes
 
 
 def main(argv=None):
@@ -375,8 +382,29 @@ def main(argv=None):
     else:
         summary = generate(args.preset, args.output_dir, key=key, force=args.force, model=args.model, url=args.url,
                            cidr=args.cidr, **windows)
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    # Report only what is on disk under public names: the credential's value
+    # never reaches standard output, and the report is rebuilt from the
+    # written (public) upstream document rather than from in-memory values.
+    del summary
+    print(json.dumps(public_report(args.output_dir, args.preset), indent=2, sort_keys=True))
     return 0
+
+
+def public_report(output_dir, preset):
+    """The installer flags and the written upstream document of a generated
+    preset, read back from output_dir. No credential value is included."""
+    output = Path(output_dir)
+    upstream = output / UPSTREAM_FILE
+    credential = output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE)
+    document = _validator()(json.loads(upstream.read_text()))
+    args = ['--model-upstream', str(upstream)]
+    if document['credentialSecret']:
+        args += ['--model-credential-file', str(credential)]
+    bridge = output / BRIDGE_CONFIG_FILE
+    return {'preset': preset, 'upstream': str(upstream), 'document': document, 'installArgs': args,
+            'credential': str(credential) if document['credentialSecret'] else None,
+            'bridgeConfig': str(bridge) if preset == 'local-bridge' else None,
+            'notes': preset_notes(preset, document, bridge)}
 
 
 if __name__ == '__main__':

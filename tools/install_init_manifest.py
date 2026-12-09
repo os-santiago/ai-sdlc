@@ -418,10 +418,10 @@ def _jvm(ecosystem, root, modules, notes):
             _set_env(env, 'SPRING_DATASOURCE_URL', 'jdbc:postgresql://localhost:%d/%s' % (port, database), notes)
             _set_env(env, 'SPRING_DATASOURCE_USERNAME', SERVICE_USER, notes)
             _set_env(env, 'SPRING_DATASOURCE_PASSWORD', SERVICE_PASSWORD, notes)
-        notes.append('%s: PostgreSQL sidecar %s on localhost:%d (database %s, throwaway credentials %s/%s) replaces '
-                     '%s. Check the database name and that the schema is created at startup.'
-                     % (module, name, port, database, SERVICE_USER, SERVICE_PASSWORD,
-                        'Dev Services' if framework == 'quarkus' else 'the datasource'))
+        notes.append('%s: PostgreSQL sidecar %s on localhost:%d (database %s, generated throwaway credentials in '
+                     'verification.env and the service env) replaces %s. Check the database name and that the schema '
+                     'is created at startup.' % (module, name, port, database,
+                                                 'Dev Services' if framework == 'quarkus' else 'the datasource'))
     if quarkus:
         harness.append('**/src/main/resources/import.sql')
     if ecosystem == 'maven':
@@ -801,10 +801,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     summary = init_manifest(args.repository, path=args.path, output=args.output, force=args.force,
                             ecosystem=args.ecosystem, modules=args.modules, check=args.check)
-    print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + summary['review'], file=sys.stderr)
-    for note in summary['notes']:
-        print('- ' + note, file=sys.stderr)
-    print(json.dumps({'manifest': summary['manifest'], 'review': summary['review']}, indent=2))
+    # The notes are printed from the written review file; service values
+    # (throwaway credentials) stay in the manifest and are not echoed.
+    review = Path(summary['review'])
+    print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + str(review), file=sys.stderr)
+    print(review.read_text(), file=sys.stderr)
+    print(json.dumps({'manifest': summary['manifest'], 'review': str(review)}, indent=2))
     return 0
 
 
