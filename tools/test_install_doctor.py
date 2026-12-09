@@ -469,7 +469,9 @@ class DoctorTests(unittest.TestCase):
                 ([gateway_pod('w', waiting='ImagePullBackOff', restarts=0)], 'fail', 'model-gateway-not-ready'),
                 ([gateway_pod('w', ready=True, waiting=None, restarts=1, message='model-upstream-unavailable: x')],
                  'warn', 'model-gateway-restarted'),
-                ([gateway_pod('w', ready=True, waiting=None, restarts=0)], 'ok', 'model-gateway-running')):
+                ([gateway_pod('w', ready=True, waiting=None, restarts=0)], 'ok', 'model-gateway-running'),
+                # A Pending pod without container statuses has no gateway started.
+                ([{'metadata': {'name': 'w'}, 'status': {'phase': 'Pending'}}], 'fail', 'model-gateway-not-ready')):
             with self.subTest(reason=reason):
                 self.cluster = healthy_cluster()
                 self.with_gateways(pods=pods)

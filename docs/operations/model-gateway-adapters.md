@@ -83,7 +83,8 @@ timed out, 25 minutes later. Three read-only checks now name it as
    changes the cluster, any Secret or the chart. The request uses the shape
    of the benchmark's minimal call: one user message, `max_tokens` 1,
    temperature 0, the document's `model`, no streaming. The window is 30
-   seconds (or the document's `seconds`, if shorter). Like the gateway, it
+   seconds (or the document's `seconds`, if shorter), a total deadline that
+   also cuts a body dripped slowly. Like the gateway, it
    uses no proxy and follows no redirect. HTTPS is verified against the host's
    system trust store. Only an HTTP 200 answer with a `choices` list passes.
    Anything else refuses the installation, for example:
@@ -136,7 +137,8 @@ timed out, 25 minutes later. Three read-only checks now name it as
    (read-only) and prints each container that is not ready, with its waiting
    reason, restarts, and last termination reason and exit code. For a
    gateway it also prints the termination line. When a gateway names a
-   benchmark reason, the installation fails with `Rollout failed
+   benchmark reason and is not ready now (a gateway that recovered is shown
+   but never named as the cause), the installation fails with `Rollout failed
    (model-upstream-unavailable)` (or `model-benchmark-failed`) instead of only
    Helm's `context deadline exceeded`. Other containers' termination messages
    are never printed.

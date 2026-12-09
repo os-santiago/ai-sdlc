@@ -26,6 +26,7 @@ import secrets
 import socket
 import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -116,6 +117,22 @@ def _connection_class(error):
 
 
 def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=time.monotonic):
+    """``_probe`` under one total deadline: the socket timeout bounds each
+    wait, not a body dripped a byte at a time, so the exchange runs in a
+    daemon thread that is abandoned (reported as a timeout) at the deadline."""
+    limit = max(1, min(int(seconds), int(upstream.get('seconds') or seconds)))
+    outcome = []
+    started = clock()
+    worker = threading.Thread(target=lambda: outcome.append(_probe(upstream, credential, limit, opener, clock)),
+                              daemon=True)
+    worker.start()
+    worker.join(limit + 1)
+    if not outcome:
+        return _result('unavailable', 'timeout', clock() - started)
+    return outcome[0]
+
+
+def _probe(upstream, credential, limit, opener, clock):
     """One completion request to upstream ({'url', 'model', 'seconds', ...}
     from the reviewed modelGateway values) within min(seconds, the upstream's
     window). Returns {'status': 'reachable'} with the HTTP status, or
@@ -123,7 +140,6 @@ def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=t
     http-status (with httpStatus and the upstream's sanitized message),
     timeout, connection-refused, name-resolution, tls, connection-failed or
     invalid-response. Never raises for an upstream failure."""
-    limit = max(1, min(int(seconds), int(upstream.get('seconds') or seconds)))
     headers = {'Content-Type': 'application/json'}
     if credential:
         headers['Authorization'] = 'Bearer ' + credential
@@ -305,6 +321,13 @@ def gateway_states(pods):
     return container_states(pods, gateway_only=True)
 
 
+def gateway_pods(pods):
+    """How many pods report a model-gateway container status at all (a
+    Pending pod without container statuses reports none)."""
+    return sum(1 for pod in pods if any(item.get('name') == GATEWAY_CONTAINER
+                                        for item in (pod.get('status') or {}).get('containerStatuses') or []))
+
+
 def rollout_failure(run, kubectl, namespace):
     """After a failed rollout: the failing pods' states (read-only) and the
     named reason when a gateway's startup benchmark is the cause. Returns
@@ -316,7 +339,9 @@ def rollout_failure(run, kubectl, namespace):
     except (OSError, ValueError, subprocess.SubprocessError):
         return [], None
     states = container_states(pods)
-    reasons = {s.get('reason') for s in states}
+    # A gateway that recovered keeps its earlier termination: only a gateway
+    # that is not ready now can be the cause.
+    reasons = {s.get('reason') for s in states if not s['ready']}
     reason = REASON if REASON in reasons else BENCHMARK_REASON if BENCHMARK_REASON in reasons else None
     return states, reason
 

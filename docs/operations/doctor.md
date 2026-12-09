@@ -118,7 +118,8 @@ message:
 - `model-benchmark-failed`: the model answers but fails the benchmark (too
   slow for the installation ceiling, or no valid tool call).
 - `model-gateway-not-ready`: the gateway is not ready for another reason (for
-  example `ImagePullBackOff`).
+  example `ImagePullBackOff`), or fewer pods report a gateway container than
+  the Deployments want (a `Pending` pod has not started it; `gatewayPods`).
 - `model-gateway-restarted` (warning): the gateway runs again after an earlier
   exit. It may still be benchmarking. With `--probe-model-upstream` and a
   reachable model, the check is `ok` (`model-upstream-reachable`), and the

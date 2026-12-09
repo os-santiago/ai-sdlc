@@ -476,7 +476,12 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
         return check('model-upstream', 'fail', install_model_probe.BENCHMARK_REASON, detail,
                      'the model answers but fails the gateway benchmark (too slow or no valid tool call); see '
                      + install_model_probe.DOCS)
-    if failing:
+    desired = sum(deployments[name].get('spec', {}).get('replicas', 1) for name in configured)
+    observed = install_model_probe.gateway_pods(pods)
+    if observed < desired:
+        # A Pending pod has no container status: no gateway has started.
+        detail['gatewayPods'] = {'desired': desired, 'started': observed}
+    if failing or observed < desired:
         return check('model-upstream', 'fail', 'model-gateway-not-ready', detail,
                      'inspect kubectl describe pod -n ' + install.NAMESPACE + ' for the model-gateway container')
     if hosted is not None and hosted['status'] == 'reachable':

@@ -35,6 +35,20 @@ class Stub(BaseHTTPRequestHandler):
         Stub.seen.append({'path': self.path, 'body': body, 'authorization': self.headers.get('Authorization')})
         if self.path == '/slow/v1/chat/completions':
             time.sleep(3)
+        if self.path == '/drip/v1/chat/completions':
+            # Headers at once, then one body byte every 0.4 s: each read
+            # stays under the socket timeout, the total does not.
+            try:
+                self.send_response(200)
+                self.send_header('Content-Length', '100')
+                self.end_headers()
+                for _ in range(100):
+                    self.wfile.write(b' ')
+                    self.wfile.flush()
+                    time.sleep(0.4)
+            except OSError:
+                pass
+            return
         if self.path == '/retired/v1/chat/completions':
             # A retired backing model; the message echoes a credential.
             payload = {'error': {'message': 'model claude-sonnet-x retired on 2026-11-30 (auth Bearer '
@@ -110,6 +124,12 @@ class ProbeTests(unittest.TestCase):
         result = probe.probe(self.upstream('/slow'), seconds=1)
         self.assertEqual(result['errorClass'], 'timeout')
         self.assertLess(time.monotonic() - started, 2.9)
+
+    def test_a_dripped_body_is_cut_at_the_total_deadline(self):
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/drip'), seconds=1)
+        self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'timeout'))
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_a_refused_connection(self):
         with socket.socket() as listener:
@@ -231,6 +251,12 @@ class GatewayStateTests(unittest.TestCase):
         lines = probe.rollout_summary(states, reason)
         self.assertIn('ai-sdlc-worker-1/model-gateway restarts=3 waiting=CrashLoopBackOff', lines[0])
         self.assertIn('model-upstream-unavailable', lines[-1])
+        # A gateway that recovered is not the cause of another failure.
+        recovered = gateway_pod('ai-sdlc-worker-1', ready=True, waiting=None, restarts=1, message=NEW_MESSAGE)
+        states, reason = probe.rollout_failure(
+            lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps({'items': [recovered]}), ''),
+            ['kubectl'], install.NAMESPACE)
+        self.assertEqual((len(states), reason), (1, None))
         # An unreadable API reports nothing and never raises.
         self.assertEqual(probe.rollout_failure(lambda *a, **k: subprocess.CompletedProcess(a, 1, '', 'x'),
                                                ['kubectl'], install.NAMESPACE), ([], None))
