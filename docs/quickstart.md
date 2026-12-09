@@ -545,8 +545,7 @@ never edits the notes itself.
   idempotent; the earlier bundles are replaced by new, equally valid ones.
 - **Permissions.** The signing job has `id-token: write` and only read access
   to contents, and runs only first-party actions plus a checksum-pinned
-  cosign v3.1.6 (newer than the installer's 3.0.6 pin, for the verification
-  advisories above). The upload job has `contents: write`, no OIDC
+  cosign v3.1.6, the installer's repository-wide pin. The upload job has `contents: write`, no OIDC
   token, and checks both bundles against the documented identity before it
   uploads anything.
 - **Immutable releases.** They are off for this repository today. With them

@@ -43,9 +43,14 @@ jobs:
         with:
           node-version: 22
 
-      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
+      # v4.1.4 bootstraps with cosign 3.1.5, which already has the
+      # GHSA-fx35-mq7g-6g98 fix for the verify-blob check of the release below.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
         with:
-          cosign-release: 'v3.0.6'   # >= 3.0.6: CVE-2026-39395 fix
+          # The repository-wide pin of tools/install-tools.lock.json
+          # (test_install_images.py checks it): >= 3.1.6 for GHSA-fx35-mq7g-6g98
+          # and the 2026-12 verification advisories.
+          cosign-release: 'v3.1.6'
 
       - name: Verify chain before signing
         run: |

@@ -385,8 +385,8 @@ class ReleaseSigningTests(unittest.TestCase):
             self.assertRegex(ref, r'^[0-9a-f]{40}$')
         self.assertIn('persist-credentials: false', sign)
         # Both jobs use the tool's cosign pin, at least v3.1.6 (GHSA-fx35-mq7g-6g98
-        # and the 2026-12 verification advisories), deliberately newer than the
-        # installer's lock.
+        # and the 2026-12 verification advisories), which is the installer's
+        # repository-wide lock (#1136).
         for job in (sign, publish):
             self.assertIn('COSIGN_URL: ' + install_bootstrap_release.COSIGN_URL + '\n', job)
             self.assertIn('COSIGN_SHA256: ' + install_bootstrap_release.COSIGN_SHA256 + '\n', job)
@@ -394,7 +394,9 @@ class ReleaseSigningTests(unittest.TestCase):
         version = re.search(r'/download/v(\d+)\.(\d+)\.(\d+)/', install_bootstrap_release.COSIGN_URL).groups()
         self.assertGreaterEqual(tuple(map(int, version)), (3, 1, 6))
         self.assertRegex(install_bootstrap_release.COSIGN_SHA256, r'^[0-9a-f]{64}$')
-        self.assertTrue(json.loads((ROOT / 'tools/install-tools.lock.json').read_text())['cosign']['url'])
+        lock = json.loads((ROOT / 'tools/install-tools.lock.json').read_text())['cosign']
+        self.assertEqual((install_bootstrap_release.COSIGN_URL, install_bootstrap_release.COSIGN_SHA256),
+                         (lock['url'], lock['binarySha256']))
 
     def test_verification_blocks_stop_before_running_an_unverified_script(self):
         notes = install_bootstrap_release.release_notes('v1.2.3', 'a' * 40, 'd' * 64)

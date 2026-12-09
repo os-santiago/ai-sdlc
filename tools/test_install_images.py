@@ -406,8 +406,8 @@ def completed(code):
 
 class SignatureVerificationTests(unittest.TestCase):
     def test_command_binds_identity_issuer_trigger_revision_and_digest(self):
-        command = images.verify_command('/cache/cosign-3.0.6', DIGEST_B, SHA)
-        self.assertEqual(command[:2], ['/cache/cosign-3.0.6', 'verify'])
+        command = images.verify_command('/cache/cosign-3.1.6', DIGEST_B, SHA)
+        self.assertEqual(command[:2], ['/cache/cosign-3.1.6', 'verify'])
         options = dict(zip(command[2:-1:2], command[3:-1:2]))
         self.assertEqual(options, {
             '--certificate-identity': 'https://github.com/os-santiago/ai-sdlc/.github/workflows/containers.yml@refs/heads/main',
@@ -621,16 +621,48 @@ class SignatureVerificationTests(unittest.TestCase):
         import install
         lock = json.loads((Path(__file__).resolve().parent / 'install-tools.lock.json').read_text())
         entry = lock['cosign']
-        self.assertEqual(entry['version'], '3.0.6')
-        self.assertTrue(entry['url'].startswith('https://github.com/sigstore/cosign/releases/download/v3.0.6/'))
+        # >= 3.1.6: 3.1.3 fixed GHSA-fx35-mq7g-6g98 (verification bypass via a
+        # public key in a legacy bundle) and 3.1.6 the 2026-12 verification
+        # advisories (GHSA-8984-84r5-8mvx, GHSA-m887-h3mp-ww97,
+        # GHSA-vv3j-mww7-7h5p, GHSA-2x42-5f92-cm4x).
+        self.assertGreaterEqual(tuple(map(int, entry['version'].split('.'))), (3, 1, 6))
+        self.assertEqual(entry['url'], 'https://github.com/sigstore/cosign/releases/download/v'
+                         + entry['version'] + '/cosign-linux-amd64')
         self.assertRegex(entry['sha256'], '^[a-f0-9]{64}$')
+        # A single binary, not an archive: the download is the binary.
+        self.assertEqual(entry['binarySha256'], entry['sha256'])
+        self.assertNotIn('member', entry)
         self.assertNotIn('cosign', install.CLUSTER_TOOLS)
-        with patch.object(install, 'tools', return_value={'cosign': '/cache/cosign-3.0.6'}) as fetch:
-            self.assertEqual(images.pinned_cosign(), '/cache/cosign-3.0.6')
+        with patch.object(install, 'tools', return_value={'cosign': '/cache/cosign-3.1.6'}) as fetch:
+            self.assertEqual(images.pinned_cosign(), '/cache/cosign-3.1.6')
         self.assertEqual(fetch.call_args.args[1], ('cosign',))
         with self.assertRaises(ValueError), patch.object(install.platform, 'system', return_value='Linux'), \
                 patch.object(install.platform, 'machine', return_value='x86_64'):
             install.tools(Path(tempfile.gettempdir()) / 'unused-ai-sdlc-tools', ('unpinned',))
+
+    def test_every_cosign_pin_in_the_repository_is_the_installer_lock(self):
+        # Issue #1136: one cosign version repository-wide. Workflows that
+        # download cosign use the lock's URL and SHA-256; a workflow that uses
+        # sigstore/cosign-installer requests the lock's release.
+        root = Path(__file__).resolve().parents[1]
+        entry = json.loads((root / 'tools/install-tools.lock.json').read_text())['cosign']
+        downloads = installers = 0
+        for workflow in sorted((root / '.github/workflows').glob('*.y*ml')):
+            text = workflow.read_text()
+            for url in re.findall(r'https://github\.com/sigstore/cosign/releases/download/\S+', text):
+                self.assertEqual(url, entry['url'], workflow.name)
+                downloads += 1
+            for digest in re.findall(r'COSIGN_SHA256: (\S+)', text):
+                self.assertEqual(digest, entry['sha256'], workflow.name)
+            self.assertEqual(text.count('COSIGN_URL: '), text.count('COSIGN_SHA256: '), workflow.name)
+            for release in re.findall(r"cosign-release: '([^']+)'", text):
+                self.assertEqual(release, 'v' + entry['version'], workflow.name)
+                installers += 1
+            self.assertEqual(text.count('sigstore/cosign-installer@'), text.count('cosign-release:'), workflow.name)
+        # containers.yml, chart.yml, release-bootstrap.yml (two jobs) and
+        # security-log-sign.yml; a new pin site must keep this test meaningful.
+        self.assertGreaterEqual(downloads, 4)
+        self.assertGreaterEqual(installers, 1)
 
     def test_workflow_signs_every_published_component_by_digest_only(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
