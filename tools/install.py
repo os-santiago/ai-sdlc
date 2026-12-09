@@ -690,6 +690,14 @@ def _main(argv, stack):
         # Read-only diagnosis of an existing installation (docs/operations/doctor.md).
         import install_doctor
         return install_doctor.main(selected[1:])
+    if selected and selected[0] == 'model-upstream':
+        # Model upstream presets: document and credential file (epic #1113 Q4).
+        import install_model_presets
+        return install_model_presets.main(selected[1:])
+    if selected and selected[0] == 'init-manifest':
+        # Proposed project manifest from a checkout (epic #1113 Q5).
+        import install_init_manifest
+        return install_init_manifest.main(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.

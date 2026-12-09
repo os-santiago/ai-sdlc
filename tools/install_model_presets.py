@@ -1,0 +1,387 @@
+"""Model upstream presets (epic #1113, Q4).
+
+Generate the reviewed model upstream document that `./install.sh local
+--model-upstream` accepts, and (when the preset needs one) the bearer
+credential file for `--model-credential-file`, without the user writing
+either by hand:
+
+- `anthropic`: the Anthropic API through its OpenAI-compatible Chat
+  Completions endpoint (`https://api.anthropic.com/v1/chat/completions`) with
+  an API key. The chart's native `anthropic` adapter is not selectable at
+  installation: the installer's upstream document accepts only the `openai`
+  adapter (model_upstream_runtime_upgrade.validate_upstream).
+- `openai-compatible`: any OpenAI-compatible endpoint (HTTPS to a DNS name on
+  443, or plain HTTP to a literal private address), with an optional key.
+- `local-bridge`: the development model service of
+  tools/local_model_service/README.md (an agent CLI such as Claude Code with
+  Vertex or a subscription, used only as a completion model) listening on the
+  kind bridge. The preset also writes that service's configuration and, by
+  default, a random local bearer token shared by the service (`tokenFile`)
+  and the gateways (`--model-credential-file`); it is not a provider key.
+
+Every document is validated with the installer's own validator, and every
+credential file is read back with the installer's own reader
+(candidate_install.read_upstream_credential). Keys come from an environment
+variable, a file or a no-echo prompt; they are never printed, logged, placed
+on a command line or included in an error message. Credential files are
+created with mode 0600 and never overwritten unless asked.
+
+Functions for the quickstart wizard (Q1):
+
+    build_upstream(preset, **settings) -> dict
+    read_key(env=None, file=None, prompt=None) -> str | None
+    write_credential(path, value, force=False) -> Path
+    write_document(path, document, mode=0o644, force=False) -> Path
+    bridge_service_config(**settings) -> dict
+    generate(preset, output_dir, key=None, force=False, **settings) -> dict
+"""
+import argparse
+import getpass
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+from urllib.parse import urlsplit
+
+import candidate_install
+
+PRESETS = ('anthropic', 'openai-compatible', 'local-bridge')
+COMPLETIONS = '/v1/chat/completions'
+ANTHROPIC_URL = 'https://api.anthropic.com' + COMPLETIONS
+ANTHROPIC_MODEL = 'claude-opus-5-5'
+ANTHROPIC_KEY_ENV = 'ANTHROPIC_API_KEY'
+OPENAI_KEY_ENV = 'OPENAI_API_KEY'
+BRIDGE_ADDRESS = '10.89.0.1'
+BRIDGE_PORT = 18090
+BRIDGE_ALIAS = 'claude-sonnet'
+BRIDGE_CLI_MODEL = 'sonnet'
+CREDENTIAL_SECRET = candidate_install.UPSTREAM_CREDENTIAL_SECRET
+UPSTREAM_FILE = 'model-upstream.json'
+CREDENTIAL_FILE = 'model-credential'
+BRIDGE_CONFIG_FILE = 'local-model-service.json'
+BRIDGE_TOKEN_FILE = 'local-model-service.token'
+# The local model service bounds a whole completion, its invalid-turn retry
+# included, below the gateway's per-call budget (issue #1054): it must never
+# plan a retry past the deadline the gateway enforces.
+BRIDGE_MARGIN_SECONDS = 10
+
+# Windows per preset. They satisfy the installer's bounds (seconds 30-570,
+# callSeconds >= max(60, seconds + 20) and <= 600, reviewCallSeconds 60-180)
+# and the gateway's benchmark rule T + 20 <= window: hosted services start
+# from docs/adoption.md, the bridge from the measured evaluation upstream.
+WINDOWS = {
+    'anthropic': {'seconds': 300, 'callSeconds': 330, 'reviewCallSeconds': 170, 'directAnswers': False},
+    'openai-compatible': {'seconds': 300, 'callSeconds': 330, 'reviewCallSeconds': 170, 'directAnswers': False},
+    'local-bridge': {'seconds': 250, 'callSeconds': 300, 'reviewCallSeconds': 170, 'directAnswers': True},
+}
+
+
+def _validator():
+    # Imported lazily: the runtime-upgrade module pulls in the installer.
+    import model_upstream_runtime_upgrade
+    return model_upstream_runtime_upgrade.validate_upstream
+
+
+def _windows(preset, settings):
+    windows = dict(WINDOWS[preset])
+    for name in ('seconds', 'callSeconds', 'reviewCallSeconds', 'directAnswers'):
+        if settings.get(name) is not None:
+            windows[name] = settings[name]
+    # A larger per-call ceiling needs a matching executor window.
+    if settings.get('seconds') is not None and settings.get('callSeconds') is None:
+        windows['callSeconds'] = max(windows['callSeconds'], windows['seconds'] + 20)
+    return windows
+
+
+def _endpoint(url, cidr=None):
+    """url, cidr and port of an OpenAI-compatible endpoint in one of the two
+    reviewed forms. The validator decides; this only derives the defaults."""
+    if not isinstance(url, str) or not url:
+        raise ValueError('The openai-compatible preset needs --url')
+    parts = urlsplit(url)
+    if parts.scheme == 'https':
+        return url, '' if cidr is None else cidr, 443
+    if parts.scheme == 'http':
+        try:
+            host = ipaddress.ip_address(parts.hostname or '')
+            port = parts.port
+        except ValueError:
+            raise ValueError('Plain HTTP model upstreams must name a literal private address; use https for a DNS name') from None
+        if port is None:
+            raise ValueError('A plain HTTP model upstream URL must state its port')
+        return url, cidr if cidr is not None else '%s/%d' % (host, host.max_prefixlen), port
+    raise ValueError('Model upstream URL must use https or http')
+
+
+def build_upstream(preset, *, url=None, model=None, cidr=None, bridge_address=BRIDGE_ADDRESS, port=BRIDGE_PORT,
+                   credential=False, seconds=None, callSeconds=None, reviewCallSeconds=None, directAnswers=None):
+    """The validated upstream document of one preset.
+
+    credential: whether the gateways send a bearer token. It names the
+    installer-owned Secret, so later runs without --model-credential-file
+    keep the installed token. Required for `anthropic`."""
+    if preset not in PRESETS:
+        raise ValueError('Unknown model preset; choose one of ' + ', '.join(PRESETS))
+    settings = {'seconds': seconds, 'callSeconds': callSeconds, 'reviewCallSeconds': reviewCallSeconds,
+                'directAnswers': directAnswers}
+    if preset == 'anthropic':
+        if not credential:
+            raise ValueError('The anthropic preset needs an API key')
+        url, cidr, endpoint_port = ANTHROPIC_URL, '', 443
+        model = model or ANTHROPIC_MODEL
+    elif preset == 'openai-compatible':
+        url, cidr, endpoint_port = _endpoint(url, cidr)
+        if not model:
+            raise ValueError('The openai-compatible preset needs --model')
+    else:
+        address = ipaddress.ip_address(bridge_address)
+        host = '[%s]' % address if address.version == 6 else str(address)
+        if type(port) is not int:
+            raise ValueError('The local bridge port must be an integer')
+        url = 'http://%s:%d%s' % (host, port, COMPLETIONS)
+        cidr, endpoint_port = '%s/%d' % (address, address.max_prefixlen), port
+        model = model or BRIDGE_ALIAS
+    document = {'adapter': 'openai', 'url': url, 'model': model, 'cidr': cidr, 'port': endpoint_port}
+    document.update(_windows(preset, settings))
+    document['credentialSecret'] = CREDENTIAL_SECRET if credential else ''
+    return _validator()(document)
+
+
+def read_key(env=None, file=None, prompt=None, environ=None, stdin=None):
+    """One credential from exactly one source: an environment variable name,
+    a file, or a no-echo prompt (only on a terminal). None when no source is
+    given or the variable is unset. The value is validated by the installer's
+    reader and never appears in an error."""
+    environ = os.environ if environ is None else environ
+    stdin = sys.stdin if stdin is None else stdin
+    if file is not None:
+        return candidate_install.read_upstream_credential(file)
+    value = None
+    if env and environ.get(env):
+        value = environ[env]
+    elif prompt:
+        if not stdin.isatty():
+            raise ValueError('No terminal to prompt for the key; set the environment variable or pass a key file')
+        # An empty answer means no key (an endpoint that needs none).
+        value = getpass.getpass(prompt) or None
+    if value is None:
+        return None
+    return _checked(value)
+
+
+def _checked(value):
+    raw = value.encode('utf-8', 'replace') if isinstance(value, str) else bytes(value)
+    if raw.endswith(b'\n'):
+        raw = raw[:-1]
+    if (not 0 < len(raw) <= candidate_install.MAX_UPSTREAM_CREDENTIAL_BYTES
+            or any(not 0x21 <= byte <= 0x7e for byte in raw)):
+        raise ValueError('Invalid model service credential: one printable ASCII token of at most 4096 bytes required')
+    return raw.decode('ascii')
+
+
+def _refuse_existing(path, force):
+    if path.is_symlink():
+        raise ValueError('Refusing to write through a symbolic link: ' + str(path))
+    if path.exists() and not force:
+        raise ValueError('Refusing to overwrite ' + str(path) + '; add --force')
+
+
+def _write(path, data, mode, force):
+    """Write a new file created with mode (never wider), atomically replacing
+    an existing one only with force. The temporary file is created with the
+    final mode, so the value is never readable by others, even briefly."""
+    path = Path(path)
+    _refuse_existing(path, force)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name('.%s.%s.tmp' % (path.name, secrets.token_hex(4)))
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), mode)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        _refuse_existing(path, force)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def write_credential(path, value, force=False):
+    """Write one credential file (mode 0600) and read it back with the
+    installer's reader, so `--model-credential-file` accepts it."""
+    path = _write(path, (_checked(value) + '\n').encode('ascii'), 0o600, force)
+    candidate_install.read_upstream_credential(path)
+    return path
+
+
+def write_document(path, document, mode=0o644, force=False):
+    """Write one JSON document (sorted keys, trailing newline)."""
+    return _write(path, (json.dumps(document, indent=2, sort_keys=True) + '\n').encode(), mode, force)
+
+
+def bridge_service_config(*, address=BRIDGE_ADDRESS, port=BRIDGE_PORT, upstream_seconds=WINDOWS['local-bridge']['seconds'],
+                          alias=BRIDGE_ALIAS, cli_model=BRIDGE_CLI_MODEL, binary='claude', token_file=None,
+                          allowed_clients=(), concurrency=2, environment=(), environment_values=None):
+    """The local model service configuration
+    (tools/local_model_service/README.md) behind the local-bridge preset.
+
+    It listens only on the bridge address, accepts the gateways by token
+    and/or client address, and bounds a completion below the gateway budget.
+    environment names host variables to pass (for example
+    CLAUDE_CODE_USE_VERTEX); environment_values are literal values. Neither
+    may hold a credential: the service config is not a secret store."""
+    address = str(ipaddress.ip_address(address))
+    clients = [str(ipaddress.ip_address(c)) for c in allowed_clients]
+    if token_file is None and not clients:
+        raise ValueError('The local model service needs a token file or allowed client addresses')
+    if type(upstream_seconds) is not int or upstream_seconds - BRIDGE_MARGIN_SECONDS < 30:
+        raise ValueError('The local bridge upstream window is too short')
+    config = {'address': address, 'port': port, 'binary': binary,
+              'seconds': upstream_seconds - BRIDGE_MARGIN_SECONDS, 'concurrency': concurrency,
+              'models': {alias: cli_model}, 'structuredOutput': True}
+    if token_file is not None:
+        config['tokenFile'] = str(Path(token_file).resolve())
+    if clients:
+        config['allowedClients'] = clients
+    if environment:
+        config['environment'] = list(environment)
+    if environment_values:
+        config['environmentValues'] = dict(environment_values)
+    return config
+
+
+def _check_bridge_config(path):
+    """Validate the written service config with the service's own loader."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / 'local_model_service'))
+    try:
+        import agent_cli_openai_service as service
+    finally:
+        sys.path.pop(0)
+    try:
+        service.load_config(path)
+    except (RuntimeError, ValueError, KeyError, OSError) as error:
+        raise ValueError('Invalid local model service configuration: ' + type(error).__name__) from None
+
+
+def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, bridge_clients=(), binary='claude',
+             cli_model=BRIDGE_CLI_MODEL, environment=(), environment_values=None, **settings):
+    """Write the preset's files under output_dir and return a public summary:
+
+        {'preset', 'upstream': path, 'credential': path | None,
+         'bridgeConfig': path | None, 'document': upstream document,
+         'installArgs': [...flags for ./install.sh local/plan...],
+         'notes': [...]}
+
+    key is the provider key (anthropic: required; openai-compatible:
+    optional). For local-bridge, bridge_token generates a random local token
+    (never a provider key) shared by the service and the gateways. The
+    summary never contains a key or token."""
+    output = Path(output_dir)
+    notes = []
+    # Refuse before writing anything, so a partial set of files never remains.
+    names = [UPSTREAM_FILE] + {'anthropic': [CREDENTIAL_FILE], 'openai-compatible': [CREDENTIAL_FILE],
+                               'local-bridge': [BRIDGE_TOKEN_FILE, BRIDGE_CONFIG_FILE]}.get(preset, [])
+    for name in names:
+        _refuse_existing(output / name, force)
+    if preset == 'local-bridge':
+        if key is not None:
+            raise ValueError('The local-bridge preset takes no provider key: the agent CLI keeps its own credentials')
+        key = secrets.token_urlsafe(32) if bridge_token else None
+    document = build_upstream(preset, credential=key is not None, **settings)
+    credential = bridge = None
+    if key is not None:
+        credential = write_credential(output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE),
+                                      key, force)
+    upstream = write_document(output / UPSTREAM_FILE, document, force=force)
+    if preset == 'local-bridge':
+        parts = urlsplit(document['url'])
+        config = bridge_service_config(address=parts.hostname, port=document['port'],
+                                       upstream_seconds=document['seconds'], alias=document['model'],
+                                       cli_model=cli_model, binary=binary, token_file=credential,
+                                       allowed_clients=bridge_clients, environment=environment,
+                                       environment_values=environment_values)
+        bridge = write_document(output / BRIDGE_CONFIG_FILE, config, mode=0o600, force=force)
+        _check_bridge_config(bridge)
+        notes.append('Start the local model service before installing: python3 '
+                     'tools/local_model_service/agent_cli_openai_service.py --config ' + str(bridge))
+        notes.append('The service listens only on the kind bridge ' + document['url'].split('/v1/')[0]
+                     + '; create the kind network first (the installer does) or bind after it exists.')
+    if preset == 'anthropic':
+        notes.append('Uses the Anthropic OpenAI-compatible endpoint; the gateway benchmark must fit '
+                     'T + 20 <= reviewCallSeconds (' + str(document['reviewCallSeconds'])
+                     + ' s). If the model is too slow to be reviewed, choose a faster model with --model.')
+    args = ['--model-upstream', str(upstream)]
+    if credential is not None:
+        args += ['--model-credential-file', str(credential)]
+    return {'preset': preset, 'upstream': str(upstream), 'credential': str(credential) if credential else None,
+            'bridgeConfig': str(bridge) if bridge else None, 'document': document, 'installArgs': args,
+            'notes': notes}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='install.sh model-upstream',
+                                     description='Generate a reviewed model upstream document and credential file.')
+    parser.add_argument('preset', choices=PRESETS)
+    parser.add_argument('--output-dir', type=Path, default=Path('.'),
+                        help='Directory for model-upstream.json and the credential file (default: current directory)')
+    parser.add_argument('--model', help='Model sent upstream (anthropic default %s; local-bridge alias default %s)'
+                        % (ANTHROPIC_MODEL, BRIDGE_ALIAS))
+    parser.add_argument('--url', help='openai-compatible: https://HOST/v1/chat/completions or '
+                        'http://PRIVATE-ADDRESS:PORT/v1/chat/completions')
+    parser.add_argument('--cidr', help='openai-compatible HTTPS: one private address/32 the name resolves to')
+    parser.add_argument('--key-env', help='Environment variable holding the key (default %s for anthropic, %s for '
+                        'openai-compatible)' % (ANTHROPIC_KEY_ENV, OPENAI_KEY_ENV))
+    parser.add_argument('--key-file', type=Path, help='File holding the key (one token)')
+    parser.add_argument('--no-key', action='store_true', help='openai-compatible: the endpoint needs no key')
+    parser.add_argument('--bridge-address', default=BRIDGE_ADDRESS)
+    parser.add_argument('--bridge-port', type=int, default=BRIDGE_PORT)
+    parser.add_argument('--bridge-client', action='append', default=[],
+                        help='local-bridge: also admit this client address (for example the kind node)')
+    parser.add_argument('--no-bridge-token', action='store_true',
+                        help='local-bridge: admit clients by address only (requires --bridge-client)')
+    parser.add_argument('--binary', default='claude', help='local-bridge: agent CLI binary')
+    parser.add_argument('--cli-model', default=BRIDGE_CLI_MODEL, help='local-bridge: CLI model the alias maps to')
+    parser.add_argument('--pass-env', action='append', default=[],
+                        help='local-bridge: host variable the service passes to the CLI (for example CLAUDE_CODE_USE_VERTEX)')
+    parser.add_argument('--seconds', type=int)
+    parser.add_argument('--call-seconds', type=int)
+    parser.add_argument('--review-call-seconds', type=int)
+    parser.add_argument('--direct-answers', action=argparse.BooleanOptionalAction, default=None,
+                        help='Send chat_template_kwargs.enable_thinking=false (llama.cpp, vLLM)')
+    parser.add_argument('--force', action='store_true', help='Replace existing files')
+    args = parser.parse_args(argv)
+    windows = {'seconds': args.seconds, 'callSeconds': args.call_seconds,
+               'reviewCallSeconds': args.review_call_seconds, 'directAnswers': args.direct_answers}
+    key = None
+    if args.preset == 'anthropic' and args.no_key:
+        raise ValueError('The anthropic preset needs an API key')
+    if args.preset in ('anthropic', 'openai-compatible') and not args.no_key:
+        name = args.key_env or (ANTHROPIC_KEY_ENV if args.preset == 'anthropic' else OPENAI_KEY_ENV)
+        # Prompt only on a terminal; an unattended run takes the variable or the file.
+        prompt = 'API key for the model service (not echoed): ' if sys.stdin.isatty() else None
+        key = read_key(env=name, file=args.key_file, prompt=prompt)
+        if key is None and args.preset == 'anthropic':
+            raise ValueError('The anthropic preset needs a key: set %s, pass --key-file or run on a terminal' % name)
+    if args.preset == 'local-bridge':
+        summary = generate(args.preset, args.output_dir, force=args.force, bridge_token=not args.no_bridge_token,
+                           bridge_clients=args.bridge_client, binary=args.binary, cli_model=args.cli_model,
+                           environment=args.pass_env, model=args.model, bridge_address=args.bridge_address,
+                           port=args.bridge_port, **windows)
+    else:
+        summary = generate(args.preset, args.output_dir, key=key, force=args.force, model=args.model, url=args.url,
+                           cidr=args.cidr, **windows)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as error:
+        print('Model upstream preset failed: ' + str(error), file=sys.stderr)
+        sys.exit(1)

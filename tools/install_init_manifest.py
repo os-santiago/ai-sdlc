@@ -1,0 +1,816 @@
+"""Propose a project manifest from a repository checkout (epic #1113, Q5).
+
+`./install.sh init-manifest --repository OWNER/REPO [--path CHECKOUT]`
+inspects a local checkout (or a shallow clone it makes) and writes a proposed
+`ai-sdlc.project/v1` manifest plus a review notes file. It only reads files:
+no build tool, script or test of the repository runs.
+
+What it detects: the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go),
+the test-bearing modules, the offline test command, the test and harness
+globs, a merged JUnit report where the build writes one, backing services the
+tests expect (PostgreSQL from Quarkus or Spring datasources and from a
+docker-compose file), and the CI job to require for merge.
+
+The proposal never weakens the manifest defaults: network stays `none`, the
+exit code is always required, the merge section requires strict checks,
+resolved threads and zero human approvals, harness globs cover every build,
+dependency and test configuration file of the ecosystem, publication allows
+only source directories, and service credentials are generated throwaway
+values. The installer's manifest format is strict (unknown fields are
+refused), so the "REVIEW BEFORE USE" notes go to a sibling
+`<manifest>.review.md` file and to standard error, never into the JSON.
+
+The proposal is checked by a Python mirror of the runtime's manifest rules
+(runtime/k8s/internal/project/manifest.go) and the installer's own loader
+(project_install.load); the golden proposals are also parsed by the Go
+validator in runtime/k8s/internal/project/initmanifest_golden_test.go.
+
+Functions for the quickstart wizard (Q1):
+
+    inspect_repository(root) -> dict
+    propose_manifest(repository, root, ecosystem=None, modules=None, check=None) -> (manifest, notes)
+    validate_manifest(manifest) -> manifest
+    write_manifest(path, manifest, notes, force=False) -> (Path, Path)
+    checkout(repository, path=None) -> context manager yielding a Path
+    init_manifest(repository, path=None, output=None, force=False, ecosystem=None,
+                  modules=None, check=None) -> dict
+"""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import xml.etree.ElementTree as ElementTree
+
+import project_install
+
+VERSION = 'ai-sdlc.project/v1'
+ECOSYSTEMS = ('maven', 'gradle', 'go', 'node', 'python')
+# Pinned toolchain images already reviewed elsewhere in this repository
+# (examples/*.project.json, the Tekton catalog and the Playwright toolchain).
+IMAGES = {
+    'maven': 'docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976',
+    'gradle': 'docker.io/library/eclipse-temurin@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f',
+    'go': 'docker.io/library/golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586',
+    'node': 'docker.io/library/node@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5',
+    'python': 'docker.io/library/python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b',
+}
+POSTGRES_IMAGE = 'docker.io/library/postgres@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf'
+# The GitHub Actions app: the check source of a workflow job.
+GITHUB_ACTIONS_APP_ID = 15368
+# A placeholder: the installer prints the real ID on the first run (see
+# docs/operations/project-manifest-installation.md#2-install).
+RULESET_PLACEHOLDER = 1
+JUNIT_REPORT = 'ai-sdlc-junit.xml'
+DEPENDENCY_CACHE = '/deps'
+# Throwaway service credentials: service values are visible in the pod spec.
+SERVICE_USER = 'test'
+SERVICE_PASSWORD = 'test'
+PUBLICATION_LIMITS = {'maxChangedFiles': 8, 'maxChangedBytes': 65536, 'maxFileBytes': 32768}
+MERGE_FLOOR = {'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0}
+
+SKIP_DIRS = {'.git', 'node_modules', 'target', 'build', 'dist', 'out', '.venv', 'venv', '.tox', '.gradle',
+             '.idea', '.mvn', '__pycache__', 'vendor', '.next', 'coverage'}
+MAX_READ = 256 * 1024
+MAX_ENTRIES = 20000
+MAX_DEPTH = 4
+MAX_MODULES = 8
+
+HARNESS = {
+    'maven': ['pom.xml', '**/pom.xml', '.mvn/**', 'mvnw', 'mvnw.cmd', '**/src/test/resources/**',
+              '**/src/main/resources/application*'],
+    'gradle': ['build.gradle', 'build.gradle.kts', '**/build.gradle', '**/build.gradle.kts', 'settings.gradle',
+               'settings.gradle.kts', 'gradle.properties', '**/gradle.properties', 'gradle/**', 'gradlew',
+               'gradlew.bat', '**/src/test/resources/**', '**/src/main/resources/application*'],
+    'go': ['go.mod', 'go.sum', '**/go.mod', '**/go.sum', 'go.work', 'go.work.sum', 'vendor/**', '**/testdata/**',
+           '.golangci.yml', '.golangci.yaml'],
+    'node': ['package.json', '**/package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml',
+             'pnpm-workspace.yaml', 'yarn.lock', '.yarnrc', '.yarnrc.yml', '.npmrc', '.nvmrc', 'tsconfig*.json',
+             '**/tsconfig*.json', 'jest.config.*', 'vitest.config.*', 'vite.config.*', 'babel.config.*',
+             '.babelrc*', '.mocharc*', 'karma.conf.*', 'playwright.config.*', 'cypress.config.*',
+             '**/__fixtures__/**', '**/__snapshots__/**', '**/testdata/**', '**/test/fixtures/**'],
+    'python': ['pyproject.toml', 'setup.cfg', 'setup.py', 'requirements*.txt', '**/requirements*.txt', 'tox.ini',
+               'pytest.ini', 'noxfile.py', '.coveragerc', '**/conftest.py', '**/testdata/**', '**/fixtures/**'],
+}
+TEST_GLOBS = {
+    'go': ['**/*_test.go'],
+    'python': ['**/test_*.py', '**/*_test.py'],
+    'node': ['**/*.test.*', '**/*.spec.*', '**/__tests__/**', 'test/**', 'tests/**'],
+}
+NODE_SOURCE_DIRS = ('src', 'lib', 'app', 'test', 'tests', '__tests__')
+NODE_SOURCE_FALLBACK = ['**/*.js', '**/*.jsx', '**/*.mjs', '**/*.cjs', '**/*.ts', '**/*.tsx']
+
+
+# ---------------------------------------------------------------- reading ---
+
+def _read(path):
+    """Bounded text of a regular file inside the checkout, or ''. Symbolic
+    links are not followed: a checkout may point anywhere."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ''
+        with path.open('rb') as stream:
+            return stream.read(MAX_READ).decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def _walk(root):
+    """Repository-relative POSIX paths of regular files, bounded in depth and
+    count, skipping dependency and build output directories."""
+    found, stack = [], [(root, 0)]
+    while stack and len(found) < MAX_ENTRIES:
+        directory, depth = stack.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if depth < MAX_DEPTH and entry.name not in SKIP_DIRS:
+                    stack.append((Path(entry.path), depth + 1))
+            elif entry.is_file():
+                found.append(Path(entry.path).relative_to(root).as_posix())
+    return sorted(found)
+
+
+def _xml(text):
+    """The namespace-free element tree of a bounded XML text, or None."""
+    if not text or '<!DOCTYPE' in text or '<!ENTITY' in text:
+        return None
+    try:
+        tree = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return None
+    for element in tree.iter():
+        if isinstance(element.tag, str) and '}' in element.tag:
+            element.tag = element.tag.split('}', 1)[1]
+    return tree
+
+
+def _properties(text):
+    """key=value pairs of a .properties file (last one wins)."""
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] in '#!':
+            continue
+        match = re.match(r'([^=:\s]+)\s*[=:]\s*(.*)', line)
+        if match:
+            values[match.group(1)] = match.group(2).strip()
+    return values
+
+
+def _clean_module(path):
+    """A module directory as a clean relative path ('.' for the root), or None."""
+    path = PurePosixPath(path.strip().replace('\\', '/'))
+    if path.is_absolute() or any(p in ('..', '.git') for p in path.parts):
+        return None
+    text = path.as_posix()
+    if text in ('', '.'):
+        return '.'
+    if not re.fullmatch(r'[A-Za-z0-9._@+/-]+', text):
+        return None
+    return text
+
+
+def _prefix(module):
+    return '' if module == '.' else module + '/'
+
+
+# -------------------------------------------------------------- detection ---
+
+def _maven_modules(root, files):
+    pom = _xml(_read(root / 'pom.xml'))
+    candidates = []
+    if pom is not None:
+        declared = [m.text for m in pom.iter('module') if m.text]
+        for module in declared:
+            module = _clean_module(module)
+            if module is None:
+                continue
+            nested = _xml(_read(root / module / 'pom.xml'))
+            children = [m.text for m in nested.iter('module') if m.text] if nested is not None else []
+            if children:
+                candidates += [_clean_module(module + '/' + c) for c in children]
+            candidates.append(module)
+        candidates.append('.')
+    else:
+        candidates = [f.rsplit('/', 1)[0] for f in files if f.endswith('/pom.xml') and f.count('/') <= 2]
+    modules = []
+    for module in candidates:
+        if module and module not in modules and (root / module / 'pom.xml').is_file() \
+                and (root / _prefix(module) / 'src' / 'test').is_dir():
+            modules.append(module)
+    return modules
+
+
+def _gradle_modules(root):
+    text = _read(root / 'settings.gradle') or _read(root / 'settings.gradle.kts')
+    candidates = []
+    for call in re.findall(r'include\s*\(?([^)\n]*)', text):
+        for name in re.findall(r'["\']([^"\']+)["\']', call):
+            module = _clean_module(name.lstrip(':').replace(':', '/'))
+            if module:
+                candidates.append(module)
+    candidates.append('.')
+    return [m for m in dict.fromkeys(candidates) if (root / _prefix(m) / 'src' / 'test').is_dir()]
+
+
+def _node_manager(root):
+    if (root / 'pnpm-lock.yaml').is_file():
+        return 'pnpm'
+    if (root / 'yarn.lock').is_file():
+        return 'yarn'
+    return 'npm'
+
+
+def inspect_repository(root):
+    """What the checkout declares, without running anything:
+
+        {'ecosystems': [...in preference order...], 'modules': {ecosystem: [...]},
+         'files': count, 'workflowChecks': [...], 'compose': [...service images...]}
+    """
+    root = Path(root)
+    files = _walk(root)
+    names = set(files)
+    found = []
+    if 'pom.xml' in names or any(f.endswith('/pom.xml') and f.count('/') <= 2 for f in files):
+        found.append('maven')
+    if names & {'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'}:
+        found.append('gradle')
+    if 'go.mod' in names:
+        found.append('go')
+    if 'package.json' in names:
+        found.append('node')
+    if names & {'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt'} or \
+            any(re.search(r'(^|/)test_[^/]*\.py$', f) for f in files):
+        found.append('python')
+    modules = {}
+    if 'maven' in found:
+        modules['maven'] = _maven_modules(root, files)
+    if 'gradle' in found:
+        modules['gradle'] = _gradle_modules(root)
+    return {'ecosystems': found, 'modules': modules, 'files': len(files),
+            'workflowChecks': _workflow_checks(root), 'compose': _compose_images(root)}
+
+
+def _workflow_checks(root):
+    """Check names of the repository's GitHub Actions jobs (the job `name`, or
+    its id), read with an indentation scan: no YAML library is needed."""
+    checks = []
+    directory = root / '.github' / 'workflows'
+    try:
+        workflows = sorted(p for p in directory.iterdir() if p.suffix in ('.yml', '.yaml'))
+    except OSError:
+        return checks
+    for workflow in workflows:
+        lines = _read(workflow).splitlines()
+        in_jobs, job_indent, current = False, None, None
+        for line in lines:
+            if not line.strip() or line.lstrip().startswith('#'):
+                continue
+            indent = len(line) - len(line.lstrip(' '))
+            if indent == 0:
+                in_jobs = line.rstrip() == 'jobs:'
+                job_indent = current = None
+                continue
+            if not in_jobs:
+                continue
+            if job_indent is None:
+                job_indent = indent
+            if indent == job_indent:
+                match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*', line)
+                current = match.group(1) if match else None
+                if current:
+                    checks.append(current)
+            elif current and indent == job_indent + 2:
+                match = re.fullmatch(r'\s*name:\s*["\']?([^"\'#${}]+?)["\']?\s*(#.*)?', line)
+                if match:
+                    checks[-1] = match.group(1).strip()
+    return checks
+
+
+def _compose_images(root):
+    images = []
+    for name in ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'):
+        images += re.findall(r'^\s*image:\s*["\']?([^\s"\']+)', _read(root / name), re.M)
+    return images
+
+
+def _choose_check(checks, notes):
+    for word in ('test', 'build', 'ci', 'verify'):
+        for check in checks:
+            if word in check.lower():
+                return check
+    if checks:
+        return checks[0]
+    notes.append('No GitHub Actions job was found. merge.required names the check context "test": '
+                 'add a CI job with that name (or edit the context) before installing.')
+    return 'test'
+
+
+# ------------------------------------------------------------- ecosystems ---
+
+def _datasource(module_root, pom_text):
+    """(kind, database, framework) of a PostgreSQL datasource the module's
+    tests need, or None. kind is 'jdbc' or 'reactive'."""
+    quarkus = 'io.quarkus' in pom_text
+    spring = 'spring-boot' in pom_text
+    reactive = 'quarkus-reactive-pg-client' in pom_text
+    jdbc = 'quarkus-jdbc-postgresql' in pom_text or (spring and 'org.postgresql' in pom_text)
+    if not (reactive or jdbc) or not (quarkus or spring):
+        return None
+    props = {}
+    for name in ('application.properties',):
+        props.update(_properties(_read(module_root / 'src' / 'main' / 'resources' / name)))
+    database = None
+    for key in ('quarkus.datasource.reactive.url', '%prod.quarkus.datasource.reactive.url',
+                'quarkus.datasource.jdbc.url', '%prod.quarkus.datasource.jdbc.url', 'spring.datasource.url'):
+        match = re.search(r'postgresql://[^/\s]+/([A-Za-z0-9_]+)', props.get(key, ''))
+        if match:
+            database = match.group(1)
+            break
+    return ('reactive' if reactive and not jdbc else 'jdbc', database, 'quarkus' if quarkus else 'spring')
+
+
+def _service_name(module, taken):
+    base = re.sub(r'[^a-z0-9]', '', module.lower().rsplit('/', 1)[-1].rsplit('-', 1)[-1])[:12] or 'app'
+    if not base[0].isalpha():
+        base = ('s' + base)[:12]
+    name, index = base + '-db', 2
+    while name in taken:
+        name, index = '%s%d-db' % (base[:11], index), index + 1
+    return name
+
+
+def _postgres(name, database, port):
+    service = {'name': name, 'image': POSTGRES_IMAGE,
+               'env': {'POSTGRES_USER': SERVICE_USER, 'POSTGRES_PASSWORD': SERVICE_PASSWORD,
+                       'POSTGRES_DB': database, 'PGDATA': '/var/lib/postgresql/data/pgdata'},
+               'user': 999, 'port': port, 'readySeconds': 120,
+               'writablePaths': ['/var/lib/postgresql/data', '/var/run/postgresql', '/tmp'],
+               'cpu': '500m', 'memory': '512Mi', 'ephemeralStorage': '512Mi'}
+    if port != 5432:
+        service['args'] = ['-p', str(port)]
+    return service
+
+
+def _set_env(env, name, value, notes):
+    if env.get(name, value) != value:
+        notes.append('Modules need different values of %s; the proposal keeps %r. Review the other module\'s '
+                     'datasource (for example a per-module system property).' % (name, env[name]))
+        return
+    env[name] = value
+
+
+def _junit_merge(report_dirs):
+    """A POSIX sh fragment that merges JUnit XML reports into one file."""
+    sources = ' '.join(d + '/TEST-*.xml' for d in report_dirs)
+    return ("{ echo '<testsuites>'; for f in %s; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; "
+            "echo '</testsuites>'; } > %s" % (sources, JUNIT_REPORT))
+
+
+def _jvm(ecosystem, root, modules, notes):
+    """verification, publication and testGlobs of a Maven or Gradle repository."""
+    env, services, taken = {}, [], set()
+    report = 'target/surefire-reports' if ecosystem == 'maven' else 'build/test-results/test'
+    harness = list(HARNESS[ecosystem])
+    quarkus = False
+    for module in modules:
+        build = 'pom.xml' if ecosystem == 'maven' else ('build.gradle.kts' if (root / _prefix(module) / 'build.gradle.kts').is_file() else 'build.gradle')
+        text = _read(root / _prefix(module) / build)
+        if 'io.quarkus' in text:
+            quarkus = True
+            if 'quarkus-opentelemetry' in text:
+                env['QUARKUS_OTEL_SDK_DISABLED'] = 'true'
+        for marker, what in (('quarkus-jdbc-mysql', 'MySQL'), ('quarkus-jdbc-mariadb', 'MariaDB'),
+                             ('mongodb', 'MongoDB'), ('kafka', 'Kafka'), ('testcontainers', 'Testcontainers')):
+            if marker in text:
+                notes.append('%s uses %s: the offline verifier has no container engine and the proposal declares no '
+                             'service for it. Add a reviewed verification.services entry (pinned image, throwaway '
+                             'credentials) or exclude those tests.' % (module, what))
+        source = _datasource(root / _prefix(module), text)
+        if source is None:
+            continue
+        kind, database, framework = source
+        name = _service_name(module, taken)
+        taken.add(name)
+        port = 5432 + len(services)
+        database = database or re.sub(r'[^a-z0-9_]', '_', name[:-3]) + '_test'
+        services.append(_postgres(name, database, port))
+        if framework == 'quarkus':
+            _set_env(env, 'QUARKUS_DEVSERVICES_ENABLED', 'false', notes)
+            _set_env(env, 'QUARKUS_DATASOURCE_USERNAME', SERVICE_USER, notes)
+            _set_env(env, 'QUARKUS_DATASOURCE_PASSWORD', SERVICE_PASSWORD, notes)
+            if kind == 'jdbc':
+                _set_env(env, 'QUARKUS_DATASOURCE_JDBC_URL', 'jdbc:postgresql://localhost:%d/%s' % (port, database), notes)
+            else:
+                _set_env(env, 'QUARKUS_DATASOURCE_REACTIVE_URL', 'postgresql://localhost:%d/%s' % (port, database), notes)
+        else:
+            _set_env(env, 'SPRING_DATASOURCE_URL', 'jdbc:postgresql://localhost:%d/%s' % (port, database), notes)
+            _set_env(env, 'SPRING_DATASOURCE_USERNAME', SERVICE_USER, notes)
+            _set_env(env, 'SPRING_DATASOURCE_PASSWORD', SERVICE_PASSWORD, notes)
+        notes.append('%s: PostgreSQL sidecar %s on localhost:%d (database %s, throwaway credentials %s/%s) replaces '
+                     '%s. Check the database name and that the schema is created at startup.'
+                     % (module, name, port, database, SERVICE_USER, SERVICE_PASSWORD,
+                        'Dev Services' if framework == 'quarkus' else 'the datasource'))
+    if quarkus:
+        harness.append('**/src/main/resources/import.sql')
+    if ecosystem == 'maven':
+        steps = []
+        for index, module in enumerate(modules):
+            pom = _prefix(module) + 'pom.xml'
+            steps.append('mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=%s -f %s test; s%d=$?'
+                         % (DEPENDENCY_CACHE, pom, index))
+        script = '; '.join(steps)
+    else:
+        if not (root / 'gradlew').is_file():
+            notes.append('No Gradle wrapper (gradlew) was found: the command needs one, or a toolchain image with '
+                         'Gradle; edit verification.command.')
+        script = 'sh ./gradlew --offline --no-daemon test; s0=$?'
+        notes.append('Gradle runs offline: the Gradle distribution and every dependency must already be in the '
+                     'toolchain image (for example a GRADLE_USER_HOME baked into it, set in verification.env). '
+                     'The pinned eclipse-temurin image has only the JDK. The dependency cache supports Maven and npm.')
+    checks = range(len(modules)) if ecosystem == 'maven' else [0]
+    script += '; ' + _junit_merge([_prefix(m) + report for m in modules])
+    script += '; ' + '; '.join('[ $s%d = 0 ] || exit 1' % i for i in checks) + '; exit 0'
+    verification = {'image': IMAGES[ecosystem], 'command': ['sh', '-c', script], 'timeoutSeconds': 600,
+                    'cpu': '2', 'memory': '3Gi', 'ephemeralStorage': '2Gi', 'network': 'none',
+                    'result': {'exitCode': True, 'junitPath': JUNIT_REPORT}, 'repeat': 1,
+                    'testGlobs': [_prefix(m) + 'src/test/**' for m in modules],
+                    'harnessGlobs': harness}
+    if env:
+        verification['env'] = env
+    if ecosystem == 'maven':
+        verification['dependencies'] = {'cachePath': DEPENDENCY_CACHE,
+                                        'keyGlobs': ['**/pom.xml', '.mvn/**', 'mvnw', 'mvnw.cmd']}
+        notes.append('Maven runs offline from the sealed dependency cache at /deps: fill it with the dependency '
+                     'proxy or repository manager (docs/operations/dependency-cache.md), or enable '
+                     '--dependency-cache-auto. Each module runs as "mvn -f <module>/pom.xml" because a reactor '
+                     'selection (-pl) is refused with a dependency cache.')
+    if services:
+        verification['services'] = services
+    allow = []
+    for module in modules:
+        for language in ('java', 'kotlin', 'scala', 'groovy'):
+            for kind in ('main', 'test'):
+                if (root / _prefix(module) / 'src' / kind / language).is_dir():
+                    allow.append(_prefix(module) + 'src/%s/%s/**' % (kind, language))
+    if not allow:
+        allow = [_prefix(m) + 'src/main/java/**' for m in modules] + [_prefix(m) + 'src/test/java/**' for m in modules]
+    return verification, {'allow': allow}
+
+
+def _go(root, notes):
+    env = {'GOTOOLCHAIN': 'local', 'GOFLAGS': '-mod=vendor' if (root / 'vendor' / 'modules.txt').is_file() else '-mod=mod'}
+    if env['GOFLAGS'] == '-mod=mod' and re.search(r'^require\b', _read(root / 'go.mod'), re.M):
+        notes.append('go.mod requires external modules but there is no vendor directory: tests run offline, so '
+                     'vendor them (go mod vendor) or use a toolchain image with a populated module cache.')
+    verification = {'image': IMAGES['go'], 'command': ['go', 'test', './...'], 'timeoutSeconds': 120, 'cpu': '500m',
+                    'memory': '512Mi', 'ephemeralStorage': '1Gi', 'network': 'none', 'result': {'exitCode': True},
+                    'repeat': 2, 'testGlobs': list(TEST_GLOBS['go']), 'harnessGlobs': list(HARNESS['go']),
+                    'env': env, 'analysis': {'commands': [['go', 'vet', './...']], 'timeoutSeconds': 120}}
+    notes.append('Go test output is not JUnit, so decisions are weak (the reviewer judges them); a JUnit converter in '
+                 'the toolchain image would make them strong.')
+    return verification, {'allow': ['**/*.go'], 'deny': ['vendor/**']}
+
+
+def _node(root, notes):
+    manager = _node_manager(root)
+    try:
+        package = json.loads(_read(root / 'package.json') or '{}')
+    except json.JSONDecodeError:
+        package = {}
+    scripts = package.get('scripts') if isinstance(package, dict) else None
+    test = scripts.get('test') if isinstance(scripts, dict) else None
+    if not isinstance(test, str) or 'no test specified' in test:
+        notes.append('package.json has no usable "test" script; add one or edit verification.command.')
+    if isinstance(package, dict) and package.get('workspaces'):
+        notes.append('package.json declares workspaces: check that the root "test" script runs every workspace.')
+    verification = {'image': IMAGES['node'], 'timeoutSeconds': 300, 'cpu': '1', 'memory': '1Gi',
+                    'ephemeralStorage': '2Gi', 'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
+                    'testGlobs': list(TEST_GLOBS['node']), 'harnessGlobs': list(HARNESS['node'])}
+    if manager == 'npm':
+        verification['command'] = ['sh', '-c', 'npm ci --offline --ignore-scripts --cache %s && npm test'
+                                   % DEPENDENCY_CACHE]
+        verification['dependencies'] = {'cachePath': DEPENDENCY_CACHE,
+                                        'keyGlobs': ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', '.npmrc']}
+        notes.append('npm installs offline from the sealed cache at /deps (npm ci --offline --ignore-scripts). '
+                     'The automated cache refresh covers Maven only: fill and seal the npm cache as in '
+                     'docs/operations/dependency-cache.md before the first verification.')
+    else:
+        verification['command'] = ['sh', '-c', '%s install --offline --frozen-lockfile --ignore-scripts && %s test'
+                                   % (manager, manager)]
+        notes.append('%s is not in the pinned Node.js image and has no dependency cache support: use a toolchain image '
+                     'that provides %s and its offline store, or the command fails on the base revision.'
+                     % (manager, manager))
+    notes.append('No JUnit report is configured, so decisions are weak; configure a JUnit reporter (for example '
+                 'jest-junit) writing one file and set verification.result.junitPath.')
+    allow = [d + '/**' for d in NODE_SOURCE_DIRS if (root / d).is_dir()] or list(NODE_SOURCE_FALLBACK)
+    return verification, {'allow': allow}
+
+
+def _python(root, notes):
+    text = ' '.join(_read(root / n) for n in ('pyproject.toml', 'setup.cfg', 'requirements.txt', 'tox.ini'))
+    if 'pytest' in text or (root / 'conftest.py').is_file():
+        notes.append('The repository mentions pytest, which is not in the pinned Python image: the proposal runs '
+                     'unittest discovery. Use a toolchain image with pytest and the dependencies, then change '
+                     'verification.command.')
+    if re.search(r'^\s*(dependencies|install_requires)\s*=', text, re.M) or _read(root / 'requirements.txt').strip():
+        notes.append('The project declares dependencies: tests run offline, so they must be in the toolchain image.')
+    verification = {'image': IMAGES['python'],
+                    'command': ['python3', '-I', '-B', '-m', 'unittest', 'discover', '-s', '.', '-t', '.', '-p', 'test_*.py'],
+                    'timeoutSeconds': 120, 'cpu': '500m', 'memory': '512Mi', 'ephemeralStorage': '1Gi',
+                    'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
+                    'testGlobs': list(TEST_GLOBS['python']), 'harnessGlobs': list(HARNESS['python'])}
+    notes.append('unittest output is not JUnit, so decisions are weak (the reviewer judges them).')
+    # Root-level modules could shadow the test runner (see the Python example).
+    return verification, {'allow': ['**/*.py'], 'deny': ['*.py']}
+
+
+def _compose_notes(images, services, notes):
+    for image in images:
+        name = image.rsplit('/', 1)[-1].split(':', 1)[0].split('@', 1)[0]
+        if name in ('postgres', 'postgresql') and not services:
+            notes.append('docker-compose uses %s; if the tests need it, add a PostgreSQL entry to '
+                         'verification.services (see docs/operations/project-manifest-installation.md).' % image)
+        elif name not in ('postgres', 'postgresql'):
+            notes.append('docker-compose uses %s: declare it in verification.services only if the tests need it.'
+                         % image)
+
+
+def propose_manifest(repository, root, ecosystem=None, modules=None, check=None):
+    """(manifest, notes) for the checkout at root. ecosystem forces one of
+    ECOSYSTEMS; modules restricts Maven/Gradle modules (paths relative to
+    the root, '.' for the root); check names the required CI check."""
+    repository = repository.lower()
+    if not project_install.REPOSITORY.fullmatch(repository) or repository in project_install.REFERENCES:
+        raise ValueError('A project manifest needs OWNER/REPO that is not a built-in reference')
+    root = Path(root)
+    found = inspect_repository(root)
+    notes = []
+    if ecosystem is None:
+        if not found['ecosystems']:
+            raise ValueError('No supported build tool found (Maven, Gradle, Go, npm/pnpm/yarn, Python)')
+        ecosystem = found['ecosystems'][0]
+        if len(found['ecosystems']) > 1:
+            notes.append('Several build tools were found (%s); the proposal uses %s. Pass --ecosystem to choose.'
+                         % (', '.join(found['ecosystems']), ecosystem))
+    elif ecosystem not in ECOSYSTEMS:
+        raise ValueError('Unknown ecosystem; choose one of ' + ', '.join(ECOSYSTEMS))
+    if ecosystem in ('maven', 'gradle'):
+        detected = found['modules'].get(ecosystem) or (_maven_modules(root, _walk(root)) if ecosystem == 'maven'
+                                                       else _gradle_modules(root))
+        if modules:
+            selected = [_clean_module(m) for m in modules]
+            if any(m is None or m not in detected for m in selected):
+                raise ValueError('Unknown module; detected test-bearing modules: ' + (', '.join(detected) or 'none'))
+        else:
+            selected = detected
+        if not selected:
+            raise ValueError('No %s module with src/test was found' % ecosystem)
+        if len(selected) > MAX_MODULES:
+            notes.append('Only the first %d of %d modules are proposed; pass --module to choose.'
+                         % (MAX_MODULES, len(selected)))
+            selected = selected[:MAX_MODULES]
+        # A root aggregator with modules is built per module; the root alone only when it has its own tests.
+        if len(selected) > 1 and '.' in selected and ecosystem == 'maven':
+            selected.remove('.')
+        verification, publication = _jvm(ecosystem, root, selected, notes)
+    else:
+        verification, publication = {'go': _go, 'node': _node, 'python': _python}[ecosystem](root, notes)
+    _compose_notes(found['compose'], verification.get('services'), notes)
+    publication.update(PUBLICATION_LIMITS)
+    context = check or _choose_check(found['workflowChecks'], notes)
+    manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
+                'publication': publication,
+                'merge': dict({'rulesetID': RULESET_PLACEHOLDER,
+                               'required': [{'context': context, 'appID': GITHUB_ACTIONS_APP_ID}]}, **MERGE_FLOOR)}
+    notes.insert(0, 'merge.rulesetID is a placeholder (%d): the first installation creates the merge rule, prints its '
+                 'ID and stops; set it and run the same command again.' % RULESET_PLACEHOLDER)
+    notes.insert(1, 'merge.required names the check "%s" from the GitHub Actions app (%d): confirm it is the '
+                 'check that must pass on every pull request.' % (context, GITHUB_ACTIONS_APP_ID))
+    notes.append('The toolchain image is pinned by digest from this repository\'s reviewed examples; replace it with '
+                 'the image your tests need (same JDK/runtime version as CI).')
+    notes.append('Check publication.allow: it lists only source directories a candidate may change.')
+    return validate_manifest(manifest), notes
+
+
+# ------------------------------------------------------------- validation ---
+
+_PINNED = re.compile(r'[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}\Z')
+_CPU = re.compile(r'([1-9][0-9]{0,3}m|[1-8])\Z')
+_BYTES = re.compile(r'([1-9][0-9]{0,4}Mi|([1-9]|[1-5][0-9]|6[0-4])Gi)\Z')
+_GLOB = re.compile(r'[A-Za-z0-9._@+/*?-]+\Z')
+_PATH = re.compile(r'[A-Za-z0-9._@+/-]+\Z')
+_ENV = re.compile(r'[A-Z][A-Z0-9_]{0,63}\Z')
+_SERVICE = re.compile(r'[a-z]([a-z0-9-]{0,13}[a-z0-9])?\Z')
+_RESERVED_ENV = {'HOME', 'TMPDIR', 'CI', 'LC_ALL', 'TZ'}
+_TOP = {'version', 'repository', 'baseBranch', 'verification', 'publication', 'merge'}
+_VERIFICATION = {'image', 'command', 'timeoutSeconds', 'cpu', 'memory', 'ephemeralStorage', 'network', 'result',
+                 'repeat', 'testGlobs', 'harnessGlobs', 'env', 'analysis', 'dependencies', 'services'}
+_SERVICE_KEYS = {'name', 'image', 'args', 'env', 'user', 'port', 'readySeconds', 'writablePaths', 'cpu', 'memory',
+                 'ephemeralStorage'}
+
+
+def _glob_ok(glob):
+    if not isinstance(glob, str) or not 0 < len(glob) <= 256 or not _GLOB.fullmatch(glob) or glob[0] == '/' \
+            or glob[-1] == '/':
+        return False
+    parts, doubles = glob.split('/'), 0
+    for index, part in enumerate(parts):
+        if part in ('', '.', '..') or part.lower() == '.git' or ('**' in part and part != '**') \
+                or (part == '**' and index and parts[index - 1] == '**'):
+            return False
+        doubles += part == '**'
+    return doubles <= 4
+
+
+def _path_ok(path):
+    return (isinstance(path, str) and 0 < len(path) <= 1024 and bool(_PATH.fullmatch(path)) and path[0] != '/'
+            and path[-1] != '/' and all(p not in ('', '.', '..') and p.lower() != '.git' for p in path.split('/')))
+
+
+def _hidden(value):
+    """Control and format characters (bidirectional overrides, zero-width
+    characters), which would make a reviewed value read differently."""
+    return any(unicodedata.category(c) in ('Cc', 'Cf') for c in value)
+
+
+def _env_ok(env, reserved=True, dollar=False):
+    return isinstance(env, dict) and len(env) <= 16 and all(
+        isinstance(k, str) and _ENV.fullmatch(k) and not (reserved and k in _RESERVED_ENV) and not k.startswith('LD_')
+        and isinstance(v, str) and 0 < len(v) <= 1024 and not _hidden(v) and (dollar or '$' not in v)
+        for k, v in env.items())
+
+
+def validate_manifest(manifest):
+    """The proposal against the runtime's manifest rules, for the fields this
+    generator writes, and then the installer's own loader. Raises ValueError
+    naming the failed rule; returns the manifest."""
+    def require(condition, rule):
+        if not condition:
+            raise ValueError('Proposed manifest violates ' + rule)
+    require(isinstance(manifest, dict) and set(manifest) == _TOP, 'its top-level fields')
+    require(manifest['version'] == VERSION and manifest['baseBranch'] == 'main', 'version/baseBranch')
+    v = manifest['verification']
+    require(isinstance(v, dict) and set(v) <= _VERIFICATION, 'verification fields')
+    require(isinstance(v['image'], str) and bool(_PINNED.fullmatch(v['image'])), 'verification.image (pinned digest)')
+    require(isinstance(v['command'], list) and 0 < len(v['command']) <= 32 and all(
+        isinstance(a, str) and 0 < len(a) <= 1024 and not _hidden(a) for a in v['command']), 'verification.command')
+    require(type(v['timeoutSeconds']) is int and 30 <= v['timeoutSeconds'] <= 600, 'verification.timeoutSeconds')
+    require(isinstance(v['cpu'], str) and bool(_CPU.fullmatch(v['cpu'])) and all(
+        isinstance(v[k], str) and _BYTES.fullmatch(v[k]) for k in ('memory', 'ephemeralStorage')), 'verification resources')
+    require(v['network'] == 'none', 'verification.network (none)')
+    result = v['result']
+    require(isinstance(result, dict) and result.get('exitCode') is True and set(result) <= {'exitCode', 'junitPath'}
+            and ('junitPath' not in result or _path_ok(result['junitPath'])), 'verification.result')
+    require(type(v['repeat']) is int and 1 <= v['repeat'] <= 3, 'verification.repeat')
+    require(isinstance(v['testGlobs'], list) and 0 < len(v['testGlobs']) <= 32 and all(map(_glob_ok, v['testGlobs'])),
+            'verification.testGlobs')
+    require(isinstance(v.get('harnessGlobs', []), list) and len(v.get('harnessGlobs', [])) <= 64
+            and all(map(_glob_ok, v.get('harnessGlobs', []))), 'verification.harnessGlobs')
+    require('env' not in v or _env_ok(v['env'], dollar=True), 'verification.env')
+    if 'analysis' in v:
+        a = v['analysis']
+        require(isinstance(a, dict) and set(a) == {'commands', 'timeoutSeconds'} and 0 < len(a['commands']) <= 4
+                and 10 <= a['timeoutSeconds'] <= 300 and len(a['commands']) * a['timeoutSeconds'] <= 600,
+                'verification.analysis')
+    if 'dependencies' in v:
+        d = v['dependencies']
+        require(isinstance(d, dict) and set(d) == {'cachePath', 'keyGlobs'} and d['cachePath'] == DEPENDENCY_CACHE
+                and 0 < len(d['keyGlobs']) <= 32 and len(set(d['keyGlobs'])) == len(d['keyGlobs'])
+                and all(map(_glob_ok, d['keyGlobs'])), 'verification.dependencies')
+        require(not any(a in ('-pl', '--projects') or a.startswith(('-pl=', '--projects='))
+                        for a in ' '.join(v['command']).split()), 'verification.dependencies (no reactor selection)')
+    services = v.get('services', [])
+    require(isinstance(services, list) and len(services) <= 6, 'verification.services count')
+    names, ports = set(), set()
+    for s in services:
+        require(isinstance(s, dict) and set(s) <= _SERVICE_KEYS and bool(_SERVICE.fullmatch(s['name']))
+                and s['name'] not in names and bool(_PINNED.fullmatch(s['image'])) and type(s['user']) is int
+                and s['user'] >= 1 and type(s['port']) is int and 1024 <= s['port'] <= 65535 and s['port'] not in ports
+                and 1 <= s['readySeconds'] <= 180 and _CPU.fullmatch(s['cpu']) and _BYTES.fullmatch(s['memory'])
+                and _BYTES.fullmatch(s['ephemeralStorage']) and _env_ok(s.get('env', {}), reserved=False)
+                and all(isinstance(x, str) and x and '$' not in x for x in s.get('args', []))
+                and len(s.get('writablePaths', [])) <= 8, 'verification.services entry')
+        names.add(s['name'])
+        ports.add(s['port'])
+    if services:
+        longest = 480 + max(s['readySeconds'] for s in services) + v['repeat'] * v['timeoutSeconds'] + (
+            len(v['analysis']['commands']) * v['analysis']['timeoutSeconds'] if 'analysis' in v else 0)
+        require(longest <= 1800, 'the 1800 s verification budget with services')
+    p = manifest['publication']
+    require(isinstance(p, dict) and set(p) <= {'allow', 'deny', 'maxChangedFiles', 'maxChangedBytes', 'maxFileBytes'}
+            and 0 < len(p['allow']) <= 64 and len(p.get('deny', [])) <= 64
+            and all(map(_glob_ok, p['allow'] + p.get('deny', [])))
+            and 1 <= p['maxChangedFiles'] <= 200 and 1 <= p['maxChangedBytes'] <= 4 * 1024 * 1024
+            and 1 <= p['maxFileBytes'] <= p['maxChangedBytes'], 'publication')
+    m = manifest['merge']
+    require(isinstance(m, dict) and set(m) == {'rulesetID', 'required', 'strictChecks', 'resolveThreads', 'humanApprovals'}
+            and m['strictChecks'] is True and m['resolveThreads'] is True and m['humanApprovals'] == 0,
+            'the merge floor (strict checks, resolved threads, zero human approvals)')
+    raw = json.dumps(manifest, separators=(',', ':')).encode()
+    require(len(raw) <= project_install.MAX_BYTES, 'the 16 KiB manifest bound')
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, 'manifest.json')
+        path.write_bytes(raw)
+        project_install.load(path, manifest['repository'])
+    return manifest
+
+
+# ----------------------------------------------------------------- output ---
+
+def render_notes(manifest, notes):
+    lines = ['# REVIEW BEFORE USE: proposed AI-SDLC project manifest for ' + manifest['repository'], '',
+             'Generated by `./install.sh init-manifest` from the repository files only (nothing was run).',
+             'Review every item below, edit the manifest, and only then pass it to',
+             '`./install.sh local ... --project-manifest`. The manifest itself is strict JSON,',
+             'so these notes live here and not in it.', '']
+    lines += ['- ' + note for note in notes]
+    lines += ['', 'Reference: docs/operations/project-manifest-installation.md', '']
+    return '\n'.join(lines)
+
+
+def write_manifest(path, manifest, notes, force=False):
+    """Write the manifest and its `<path>.review.md` notes; refuse to replace
+    either unless force. Returns both paths."""
+    path = Path(path)
+    review = path.with_name(path.name + '.review.md')
+    for target in (path, review):
+        if target.is_symlink() or (target.exists() and not force):
+            raise ValueError('Refusing to overwrite ' + str(target) + '; add --force')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest, indent=2) + '\n')
+    review.write_text(render_notes(manifest, notes))
+    return path, review
+
+
+@contextmanager
+def checkout(repository, path=None):
+    """The checkout to inspect: path itself, or a temporary shallow clone of
+    https://github.com/OWNER/REPO (no tags, no submodules, no hooks run, no
+    prompt), removed afterwards."""
+    if path is not None:
+        path = Path(path)
+        if not path.is_dir():
+            raise ValueError('Checkout path is not a directory: ' + str(path))
+        yield path
+        return
+    if not project_install.REPOSITORY.fullmatch(repository.lower()):
+        raise ValueError('Repository must be OWNER/REPO')
+    with tempfile.TemporaryDirectory(prefix='ai-sdlc-init-manifest-') as directory:
+        target = Path(directory, 'checkout')
+        environment = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_LFS_SKIP_SMUDGE='1')
+        subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=never', 'clone',
+                        '--depth', '1', '--single-branch', '--no-tags', '--',
+                        'https://github.com/%s.git' % repository, str(target)],
+                       check=True, env=environment, stdout=subprocess.DEVNULL, timeout=300)
+        yield target
+
+
+def init_manifest(repository, path=None, output=None, force=False, ecosystem=None, modules=None, check=None):
+    """Inspect, propose, validate and write. Returns
+    {'manifest': path, 'review': path, 'notes': [...], 'document': manifest}."""
+    with checkout(repository, path) as root:
+        manifest, notes = propose_manifest(repository, root, ecosystem=ecosystem, modules=modules, check=check)
+    output = Path(output) if output else Path(repository.lower().split('/', 1)[1] + '.project.json')
+    manifest_path, review = write_manifest(output, manifest, notes, force=force)
+    return {'manifest': str(manifest_path), 'review': str(review), 'notes': notes, 'document': manifest}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='install.sh init-manifest',
+                                     description='Propose a reviewed project manifest from a repository checkout.')
+    parser.add_argument('--repository', required=True, help='OWNER/REPO the manifest is for')
+    parser.add_argument('--path', type=Path, help='Local checkout to inspect (default: a temporary shallow clone)')
+    parser.add_argument('--output', type=Path, help='Manifest path (default: REPO.project.json)')
+    parser.add_argument('--ecosystem', choices=ECOSYSTEMS, help='Build tool to use when several are present')
+    parser.add_argument('--module', action='append', dest='modules',
+                        help='Maven/Gradle module directory to verify (repeatable; default: every module with tests)')
+    parser.add_argument('--check', help='Required CI check context (default: detected from .github/workflows)')
+    parser.add_argument('--force', action='store_true', help='Replace existing output files')
+    args = parser.parse_args(argv)
+    summary = init_manifest(args.repository, path=args.path, output=args.output, force=args.force,
+                            ecosystem=args.ecosystem, modules=args.modules, check=args.check)
+    print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + summary['review'], file=sys.stderr)
+    for note in summary['notes']:
+        print('- ' + note, file=sys.stderr)
+    print(json.dumps({'manifest': summary['manifest'], 'review': summary['review']}, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print('init-manifest failed: ' + str(error), file=sys.stderr)
+        sys.exit(1)
