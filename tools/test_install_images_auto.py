@@ -1,0 +1,418 @@
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+import zipfile
+
+import install_images
+import install_images_auto as auto
+
+SHA = 'a' * 40      # requested revision with its own publication
+DOCS = '1' * 40     # docs-only main commit without a publication
+OTHER = '2' * 40    # a publication built from other container inputs
+FEATURE = '3' * 40  # a commit that is not on main
+RUN = 4242
+COMMITTED = '2026-12-01T10:00:00Z'
+EXPECTED = install_images.ARTIFACT_COMPONENTS | {'flow-console'}
+
+
+def run_record(run_id, revision, status='completed', conclusion='success', branch='main', event='push'):
+    return {'id': run_id, 'head_sha': revision, 'head_branch': branch, 'event': event, 'status': status,
+            'conclusion': conclusion, 'path': auto.WORKFLOW_PATH,
+            'repository': {'full_name': auto.REPOSITORY}, 'head_repository': {'full_name': auto.REPOSITORY}}
+
+
+def publication(run_id, revision, components):
+    """GitHub responses for one complete containers publication."""
+    responses = {'actions/runs/' + str(run_id): json.dumps(run_record(run_id, revision)).encode()}
+    artifacts = []
+    for index, component in enumerate(sorted(components), 1):
+        identity = {'component': component, 'digest': 'sha256:' + hashlib.sha256(component.encode()).hexdigest(),
+                    'repository': install_images.REGISTRY, 'revision': revision, 'platform': 'linux/amd64'}
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(component + '.json', json.dumps(identity))
+        data = stream.getvalue()
+        prefix = 'console-image-' if component == 'flow-console' else 'delivery-image-' if component == 'delivery-controller' else 'image-'
+        artifact_id = run_id * 100 + index
+        artifacts.append({'id': artifact_id, 'name': prefix + component, 'digest': 'sha256:' + hashlib.sha256(data).hexdigest(),
+                          'size_in_bytes': len(data), 'expired': False,
+                          'workflow_run': {'id': run_id, 'head_sha': revision}})
+        responses['actions/artifacts/' + str(artifact_id) + '/zip'] = data
+    responses['actions/runs/' + str(run_id) + '/artifacts?per_page=100'] = json.dumps(
+        {'total_count': len(artifacts), 'artifacts': artifacts}).encode()
+    return responses
+
+
+def runs_listing(*runs):
+    return json.dumps({'total_count': len(runs), 'workflow_runs': list(runs)}).encode()
+
+
+def own_runs(revision, *runs):
+    return {'actions/workflows/containers.yml/runs?head_sha=' + revision + '&per_page=100': runs_listing(*runs)}
+
+
+def tree(sha, entries):
+    return json.dumps({'sha': sha, 'truncated': False, 'tree': entries}).encode()
+
+
+def commit_tree(revision, tools_sha):
+    """Git objects of a commit whose tools/ tree is tools_sha (other inputs fixed)."""
+    root = hashlib.sha1(('root' + revision).encode()).hexdigest()
+    runtime, github, workflows = 'b' * 40, 'c' * 40, 'd' * 40
+    return {'git/commits/' + revision: json.dumps({'sha': revision, 'tree': {'sha': root},
+                                                   'committer': {'date': COMMITTED}}).encode(),
+            'git/trees/' + root: tree(root, [
+                {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': github},
+                {'path': 'README.md', 'mode': '100644', 'type': 'blob', 'sha': hashlib.sha1(revision.encode()).hexdigest()},
+                {'path': 'install.sh', 'mode': '100755', 'type': 'blob', 'sha': 'e' * 40},
+                {'path': 'runtime', 'mode': '040000', 'type': 'tree', 'sha': runtime},
+                {'path': 'tools', 'mode': '040000', 'type': 'tree', 'sha': tools_sha}]),
+            'git/trees/' + runtime: tree(runtime, [{'path': 'k8s', 'mode': '040000', 'type': 'tree', 'sha': 'f' * 40}]),
+            'git/trees/' + github: tree(github, [{'path': 'workflows', 'mode': '040000', 'type': 'tree', 'sha': workflows}]),
+            'git/trees/' + workflows: tree(workflows, [
+                {'path': 'containers.yml', 'mode': '100644', 'type': 'blob', 'sha': '9' * 40}])}
+
+
+class API:
+    def __init__(self, responses):
+        self.responses = responses
+        self.requested = []
+
+    def get(self, path):
+        self.requested.append(path)
+        if path not in self.responses:
+            raise ValueError('GitHub publication read failed')
+        value = self.responses[path]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+class NoNetwork:
+    def get(self, path):
+        raise AssertionError('unexpected GitHub read: ' + path)
+
+
+class Verifier:
+    def __init__(self, outcomes=None):
+        self.outcomes = outcomes or {}
+        self.calls = []
+
+    def verify(self, component, digest, revision):
+        self.calls.append((component, digest, revision))
+        if component in self.outcomes:
+            raise self.outcomes[component](component)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        environment = patch.dict(os.environ, {'XDG_STATE_HOME': self.directory.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def exact(self, **changes):
+        responses = {**own_runs(SHA, run_record(RUN, SHA)), **publication(RUN, SHA, EXPECTED)}
+        responses.update(changes)
+        return API(responses)
+
+
+class ResolveImageLockTests(Base):
+    def test_checkout_revision_resolves_verifies_and_caches(self):
+        api, verifier = self.exact(), Verifier()
+        with patch.object(auto, 'checkout_revision', return_value=SHA):
+            path = auto.resolve_image_lock(include_console=True, api=api, cosign=verifier)
+        self.assertEqual(path, auto.state_root() / (SHA + '-console') / 'images.lock.json')
+        self.assertEqual({call[0] for call in verifier.calls}, EXPECTED)
+        self.assertTrue(all(call[2] == SHA for call in verifier.calls))
+        # Strict: the unsigned-legacy cutover lookup is never made.
+        self.assertFalse([path for path in api.requested if path.startswith('git/')])
+        lock = json.loads(path.read_text())
+        self.assertEqual(lock['image']['tag'], SHA)
+        evidence = json.loads((path.parent / 'images.evidence.json').read_text())
+        self.assertIs(evidence['signatures']['legacyAccepted'], False)
+        self.assertEqual(evidence['run'], RUN)
+        console = json.loads((path.parent / 'console-images.json').read_text())
+        self.assertEqual(console, {'version': 'ai-sdlc.console-images/v1', 'revision': SHA,
+                                   'digest': evidence['images']['flow-console']['digest']})
+        resolution = json.loads((path.parent / auto.RESOLUTION).read_text())
+        self.assertEqual((resolution['match'], resolution['imageRevision'], resolution['requestedTag']), ('exact', SHA, None))
+        self.assertEqual(path.parent.stat().st_mode & 0o077, 0)
+        self.assertFalse(path.parent.with_name(path.parent.name + '.partial').exists())
+        # Lock and pins are what `./install.sh local` validates.
+        import install
+        install.image_lock(path)
+        install.console_images(path.parent / 'console-images.json', lock)
+        # A re-run reads the cached set without any network access.
+        with patch.object(auto, 'checkout_revision', return_value=SHA):
+            self.assertEqual(auto.resolve_image_lock(include_console=True, api=NoNetwork()), path)
+
+    def test_variants_are_cached_separately(self):
+        first = auto.resolve_image_lock(SHA, False, api=self.exact(), cosign=Verifier())
+        self.assertEqual(first.parent.name, SHA + '-core')
+        self.assertFalse((first.parent / 'console-images.json').exists())
+        responses = {**own_runs(SHA, run_record(RUN, SHA)),
+                     **publication(RUN, SHA, install_images.ARTIFACT_COMPONENTS | {'flow-console', 'delivery-controller'})}
+        both = auto.resolve_image_lock(SHA, True, include_delivery=True, api=API(responses), cosign=Verifier())
+        self.assertEqual(both.parent.name, SHA + '-console-delivery')
+        self.assertTrue((both.parent / 'delivery-images.json').is_file())
+
+    def test_explicit_output_directory(self):
+        output = Path(self.directory.name) / 'images'
+        path = auto.resolve_image_lock(SHA, True, output, api=self.exact(), cosign=Verifier())
+        self.assertEqual(path, output / 'images.lock.json')
+        self.assertEqual(auto.resolve_image_lock(SHA, True, output, api=NoNetwork()), path)
+        with self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, False, output, api=NoNetwork())
+
+    def test_annotated_tag_and_latest_release(self):
+        tag_object = '7' * 40
+        tags = {'git/ref/tags/v0.1.0-alpha.2': json.dumps({'ref': 'refs/tags/v0.1.0-alpha.2',
+                                                           'object': {'type': 'tag', 'sha': tag_object}}).encode(),
+                'git/tags/' + tag_object: json.dumps({'sha': tag_object, 'object': {'type': 'commit', 'sha': SHA}}).encode(),
+                'releases?per_page=30': json.dumps([
+                    {'tag_name': 'v0.2.0', 'draft': True},
+                    {'tag_name': 'security-log-signatures', 'draft': False},
+                    {'tag_name': 'v0.1.0-alpha.2', 'draft': False, 'prerelease': True},
+                    {'tag_name': 'v0.1.0-alpha.1', 'draft': False}]).encode()}
+        path = auto.resolve_image_lock('latest', True, api=self.exact(**tags), cosign=Verifier())
+        resolution = json.loads((path.parent / auto.RESOLUTION).read_text())
+        self.assertEqual((resolution['requestedTag'], resolution['requestedRevision']), ('v0.1.0-alpha.2', SHA))
+        self.assertEqual(auto.resolve_image_lock('v0.1.0-alpha.2', True, api=API(tags)), path)
+        for tag in ('v9.9.9', 'main', 'refs/tags/v1', '../v1'):
+            with self.subTest(tag=tag), self.assertRaises(auto.TagNotFound):
+                auto.resolve_image_lock(tag, True, api=API(tags))
+        with self.assertRaises(auto.TagNotFound):
+            auto.resolve_image_lock('latest', api=API({'releases?per_page=30': b'[]'}))
+
+    def test_docs_only_commit_uses_the_publication_with_identical_container_inputs(self):
+        tools_a, tools_b = '5' * 40, '6' * 40
+        newer = run_record(RUN + 2, OTHER)
+        same = run_record(RUN, SHA)
+        responses = {**own_runs(DOCS), **publication(RUN, SHA, EXPECTED),
+                     'compare/main...' + DOCS + '?per_page=1': json.dumps({'status': 'behind'}).encode(),
+                     'actions/workflows/containers.yml/runs?branch=main&event=push&status=success&created=%3C%3D'
+                     + COMMITTED + '&per_page=' + str(auto.CANDIDATE_RUNS): runs_listing(newer, same),
+                     **commit_tree(DOCS, tools_a), **commit_tree(OTHER, tools_b), **commit_tree(SHA, tools_a)}
+        verifier = Verifier()
+        path = auto.resolve_image_lock(DOCS, True, api=API(responses), cosign=verifier)
+        self.assertEqual(path.parent.name, DOCS + '-console')
+        self.assertEqual(json.loads(path.read_text())['image']['tag'], SHA)
+        self.assertTrue(all(call[2] == SHA for call in verifier.calls))
+        resolution = json.loads((path.parent / auto.RESOLUTION).read_text())
+        self.assertEqual((resolution['match'], resolution['run']), ('same-container-inputs', RUN))
+        # A different tools/ tree is never accepted.
+        responses = dict(responses, **commit_tree(SHA, tools_b))
+        with self.assertRaises(auto.NoSignedRun) as refused:
+            auto.resolve_image_lock(DOCS, True, Path(self.directory.name) / 'other', api=API(responses), cosign=Verifier())
+        self.assertIn('same container inputs', str(refused.exception))
+
+    def test_named_refusals_before_any_artifact_read(self):
+        compare = 'compare/main...' + FEATURE + '?per_page=1'
+        cases = {
+            'pending': (auto.RunPending, {**own_runs(FEATURE, run_record(RUN, FEATURE, status='in_progress', conclusion=None))}),
+            'failed': (auto.NoSignedRun, {**own_runs(FEATURE, run_record(RUN, FEATURE, conclusion='failure'))}),
+            'diverged': (auto.RevisionNotOnMain, {**own_runs(FEATURE), compare: json.dumps({'status': 'diverged'}).encode()}),
+            'unknown': (auto.RevisionNotOnMain, {**own_runs(FEATURE)}),
+            'other branch only': (auto.RevisionNotOnMain, {**own_runs(FEATURE, run_record(RUN, FEATURE, branch='feature')),
+                                                           compare: json.dumps({'status': 'ahead'}).encode()}),
+            'pull request only': (auto.RevisionNotOnMain, {**own_runs(FEATURE, run_record(RUN, FEATURE, event='pull_request'))}),
+        }
+        for name, (refusal, responses) in cases.items():
+            with self.subTest(name), self.assertRaises(refusal) as refused:
+                api = API(responses)
+                auto.resolve_image_lock(FEATURE, True, api=api, cosign=Verifier())
+            self.assertFalse([path for path in api.requested if path.startswith('actions/artifacts/')])
+            self.assertTrue(str(refused.exception).startswith(refusal.__name__ + ': '))
+            self.assertFalse((auto.state_root() / (FEATURE + '-console')).exists())
+
+    def test_signature_failures_refuse_and_write_nothing_even_before_the_cutover(self):
+        # Even for a revision without the signing cutover sentinel, an
+        # unsigned image is refused: the automatic path never accepts legacy.
+        for outcome in (install_images.ImageUnsigned, install_images.ImageSignatureRejected,
+                        install_images.ImageVerificationTimeout):
+            with self.subTest(outcome=outcome.__name__), self.assertRaises(auto.VerificationFailed) as refused:
+                auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier({'worker': outcome}))
+            self.assertIn(outcome.__name__ + ' (worker)', str(refused.exception))
+            self.assertFalse(auto.state_root().exists() and any(auto.state_root().iterdir()))
+
+    def test_tampered_publication_refuses(self):
+        api = self.exact(**{'actions/runs/' + str(RUN): json.dumps(run_record(RUN, OTHER)).encode()})
+        with self.assertRaises(auto.VerificationFailed):
+            auto.resolve_image_lock(SHA, True, api=api, cosign=Verifier())
+
+    def test_cached_set_is_revalidated_and_refresh_replaces_it(self):
+        path = auto.resolve_image_lock(SHA, True, api=self.exact(), cosign=Verifier())
+        evidence_path = path.parent / 'images.evidence.json'
+        original = evidence_path.read_text()
+        tampered = json.loads(original)
+        tampered['signatures']['images']['worker'] = 'unsigned-legacy'
+        for name in ('images.evidence.json', 'evidence.json'):
+            (path.parent / name).write_text(json.dumps(tampered))
+        with self.assertRaises(auto.CachedLockInvalid) as refused:
+            auto.resolve_image_lock(SHA, True, api=NoNetwork())
+        self.assertIn('--refresh', str(refused.exception))
+        fresh = auto.resolve_image_lock(SHA, True, refresh=True, api=self.exact(), cosign=Verifier())
+        self.assertEqual(fresh, path)
+        self.assertEqual(json.loads(evidence_path.read_text()), json.loads(original))
+        for change in ('lock', 'console', 'mode'):
+            with self.subTest(change):
+                auto.resolve_image_lock(SHA, True, refresh=True, api=self.exact(), cosign=Verifier())
+                if change == 'lock':
+                    lock = json.loads(path.read_text())
+                    lock['components']['worker']['digest'] = 'sha256:' + '0' * 64
+                    path.write_text(json.dumps(lock))
+                elif change == 'console':
+                    (path.parent / 'console-images.json').write_text(json.dumps({'version': 'x'}))
+                else:
+                    path.parent.chmod(0o777)
+                with self.assertRaises(auto.CachedLockInvalid):
+                    auto.resolve_image_lock(SHA, True, api=NoNetwork())
+                path.parent.chmod(0o700)
+
+    def test_refresh_never_replaces_a_foreign_directory(self):
+        output = Path(self.directory.name) / 'mine'
+        output.mkdir()
+        (output / 'keep').write_text('x')
+        with self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, output, refresh=True, api=self.exact(), cosign=Verifier())
+        self.assertTrue((output / 'keep').is_file())
+
+    def test_interrupted_staging_is_replaced_but_a_foreign_one_is_kept(self):
+        output = Path(self.directory.name) / 'set'
+        staging = Path(self.directory.name) / 'set.partial'
+        staging.mkdir()
+        (staging / 'images.lock.json').write_text('{')
+        auto.resolve_image_lock(SHA, True, output, api=self.exact(), cosign=Verifier())
+        self.assertFalse(staging.exists())
+        other = Path(self.directory.name) / 'other'
+        foreign = Path(self.directory.name) / 'other.partial'
+        foreign.mkdir()
+        (foreign / 'notes.txt').write_text('mine')
+        with self.assertRaises(auto.CachedLockInvalid):
+            auto.resolve_image_lock(SHA, True, other, api=self.exact(), cosign=Verifier())
+        self.assertTrue((foreign / 'notes.txt').is_file())
+        self.assertFalse(other.exists())
+
+    def test_anonymous_artifact_download_is_a_named_refusal(self):
+        api = self.exact()
+        for path in list(api.responses):
+            if path.startswith('actions/artifacts/'):
+                api.responses[path] = auto.GitHubAuthenticationRequired('run `gh auth login`')
+        with self.assertRaises(auto.GitHubAuthenticationRequired):
+            auto.resolve_image_lock(SHA, True, api=api, cosign=Verifier())
+
+
+class ClientTests(unittest.TestCase):
+    def test_client_prefers_authenticated_gh_else_anonymous(self):
+        def status(code):
+            return lambda command, **kwargs: subprocess.CompletedProcess(command, code)
+        self.assertIsInstance(auto.github_client(status(0)), install_images.GitHub)
+        self.assertIsInstance(auto.github_client(status(1)), auto.AnonymousGitHub)
+
+        def missing(command, **kwargs):
+            raise FileNotFoundError('gh')
+        self.assertIsInstance(auto.github_client(missing), auto.AnonymousGitHub)
+
+    def test_anonymous_reads_are_fixed_bounded_and_named(self):
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        class Opener:
+            def __init__(self, outcome):
+                self.outcome, self.urls = outcome, []
+
+            def open(self, request, timeout):
+                self.urls.append(request.full_url)
+                if isinstance(self.outcome, Exception):
+                    raise self.outcome
+                return Response(self.outcome)
+
+        opener = Opener(b'{"ok": true}')
+        self.assertEqual(auto.AnonymousGitHub(opener).get('actions/runs/1'), b'{"ok": true}')
+        self.assertEqual(opener.urls, ['https://api.github.com/repos/os-santiago/ai-sdlc/actions/runs/1'])
+        with self.assertRaises(ValueError):
+            auto.AnonymousGitHub(Opener(b'x' * (install_images.MAX_RESPONSE + 1))).get('x')
+        unauthorized = urllib.error.HTTPError('u', 401, 'Unauthorized', {}, None)
+        with self.assertRaises(auto.GitHubAuthenticationRequired):
+            auto.AnonymousGitHub(Opener(unauthorized)).get('actions/artifacts/1/zip')
+        limited = urllib.error.HTTPError('u', 403, 'Forbidden', {'X-RateLimit-Remaining': '0'}, None)
+        with self.assertRaises(auto.GitHubAuthenticationRequired):
+            auto.AnonymousGitHub(Opener(limited)).get('x')
+        for failure in (urllib.error.HTTPError('u', 404, 'Not Found', {}, None), urllib.error.URLError('down')):
+            with self.assertRaises(ValueError) as raised:
+                auto.AnonymousGitHub(Opener(failure)).get('x')
+            self.assertNotIsInstance(raised.exception, auto.ImageLockRefusal)
+
+    def test_checkout_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(auto.InstallerRevisionUnknown):
+                auto.checkout_revision(root)
+            (root / '.git').mkdir()
+            reply = lambda stdout, code=0: (lambda command, **kwargs: subprocess.CompletedProcess(command, code, stdout, ''))
+            self.assertEqual(auto.checkout_revision(root, reply(SHA + '\n')), SHA)
+            for stdout, code in ((SHA, 128), ('main\n', 0), ('', 0)):
+                with self.assertRaises(auto.InstallerRevisionUnknown):
+                    auto.checkout_revision(root, reply(stdout, code))
+
+    def test_container_inputs_match_the_publication_path_filter(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/containers.yml').read_text()
+        push = workflow[workflow.index('\n  push:'):workflow.index('\n  workflow_dispatch:')]
+        paths = re.search(r"paths: \[([^\]]+)\]", push).group(1)
+        declared = {item.strip().strip("'").removesuffix('/**') for item in paths.split(',')}
+        self.assertEqual(declared, {'/'.join(parts) for parts in auto.CONTAINER_INPUTS})
+
+
+class CommandLineTests(Base):
+    def test_cli_prints_the_lock_or_a_named_refusal(self):
+        with patch.object(auto, 'github_client', return_value=self.exact()), \
+                patch.object(install_images, 'pinned_cosign', return_value='cosign'), \
+                patch.object(install_images.subprocess, 'run', side_effect=lambda command, **kwargs: subprocess.CompletedProcess(command, 0)), \
+                patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            self.assertEqual(auto.main(['--revision', SHA, '--include-console']), 0)
+        self.assertIn('Image lock: ' + str(auto.state_root() / (SHA + '-console') / 'images.lock.json'), stdout.getvalue())
+        self.assertIn('containers run ' + str(RUN) + ' (exact), signatures verified', stdout.getvalue())
+        with patch.object(auto, 'github_client', return_value=API(own_runs(FEATURE))), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as exit_:
+            auto.main(['--revision', FEATURE])
+        self.assertEqual(exit_.exception.code, 1)
+        self.assertIn('Image lock refused: RevisionNotOnMain: ', stderr.getvalue())
+        with patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit):
+            auto.main(['--revision', 'main'])
+        with patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit):
+            auto.main(['--revision', SHA, '--tag', 'latest'])
+
+
+class InstallerHookTests(Base):
+    def test_images_auto_resolves_before_the_lock_is_validated(self):
+        import install
+        output = Path(self.directory.name) / 'set'
+        path = auto.resolve_image_lock(SHA, True, output, api=self.exact(), cosign=Verifier())
+        with patch.object(auto, 'resolve_image_lock', return_value=path) as resolver, \
+                patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run') as command:
+            self.assertEqual(install.main(['plan', '--images', 'auto', '--flow-console']), 0)
+        resolver.assert_called_once_with(include_console=True, include_delivery=False)
+        self.assertEqual(command.call_args.args[0][:2], ['helm', 'template'])
+        self.assertIn(path, command.call_args.args[0])
+        with patch.object(auto, 'resolve_image_lock', side_effect=auto.NoSignedRun('none')), \
+                patch.object(install, 'tools') as tools, self.assertRaises(auto.NoSignedRun):
+            install.main(['plan', '--images', 'auto'])
+        tools.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

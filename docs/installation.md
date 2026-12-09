@@ -289,6 +289,73 @@ The installer does not implement automatic database rollback, production
 backup or destructive uninstall. Helm history/rollback is available for
 compatible manifests; database downgrade safety is not implied (#441).
 
+## Automatic image lock
+
+`./install.sh local` (and `plan`) accept `--images auto`: the installer finds
+and verifies the image lock of its own checkout, so you never pass a workflow
+run ID, a commit SHA or a lock path by hand:
+
+```bash
+./install.sh local --cluster my-eval --repository OWNER/REPO --images auto --flow-console ...
+```
+
+The same resolver is a command of its own when you want the lock first, or the
+images of a release instead of the checkout:
+
+```bash
+python3 tools/install_images_auto.py --include-console              # this checkout
+python3 tools/install_images_auto.py --tag latest --include-console # newest v* release
+python3 tools/install_images_auto.py --tag v0.1.0-alpha.2           # one release
+python3 tools/install_images_auto.py --revision FULL_COMMIT_SHA     # one main commit
+```
+
+It prints the lock path and the publication it came from. How it decides:
+
+1. **Revision.** The checkout's `HEAD` commit (default), the commit of a
+   release tag (annotated tags are followed; `latest` is the newest
+   non-draft release whose tag starts with `v`), or the given full SHA.
+2. **Publication.** The successful `containers` push run on `main` of that
+   commit. A `main` commit without a run of its own (it changed no
+   `runtime/k8s/**`, `tools/**`, `install.sh` or `containers.yml`, the
+   workflow's path filter) uses the nearest earlier publication whose Git
+   objects at those paths are identical, so it installs images built from
+   exactly the same inputs. The lock then records that publication's commit
+   as its tag.
+3. **Verification.** That run is resolved by
+   [`tools/install_images.py`](operations/image-lock-upgrades.md) itself:
+   the same identity checks as `--run RUN_ID --revision SHA`, and strict
+   keyless signature verification of every image (the unsigned-legacy
+   exception is never used). The files written are the same, plus
+   `resolution.json` (requested commit or tag, image commit, run, match).
+4. **Cache.** The verified set is stored per requested commit and image set
+   under `$XDG_STATE_HOME/ai-sdlc/_image-locks/<commit>-<core|console|...>`
+   (default `~/.local/state`), in a private directory. A re-run validates
+   the cached set (lock, pins and evidence must agree and record every
+   signature as verified) and reads no network; `--refresh` resolves it
+   again. `--output DIR` writes the set to another directory instead.
+
+It refuses by name and writes nothing when it cannot produce a verified lock:
+
+| Refusal | Meaning |
+|---|---|
+| `InstallerRevisionUnknown` | The installer is not a Git checkout; pass `--tag` or `--revision` |
+| `TagNotFound` | The tag does not exist, is not a `v*` tag, or names no commit |
+| `RevisionNotOnMain` | The commit is not on `main` (local or branch work publishes no signed images) |
+| `RunPending` | The commit's `containers` run has not completed; retry later |
+| `NoSignedRun` | The run failed, or no publication built from the same inputs exists |
+| `GitHubAuthenticationRequired` | Run `gh auth login`: GitHub serves workflow artifacts only to authenticated clients, even for this public repository |
+| `VerificationFailed` | The publication or an image signature did not verify |
+| `CachedLockInvalid` | An existing set is incomplete or altered; remove it or pass `--refresh` |
+
+An authenticated `gh` CLI is used when available; otherwise the lookup runs
+anonymously against the public API and stops at the artifact download with
+`GitHubAuthenticationRequired`. `cosign` comes from the installer's pinned,
+checksum-verified tool cache. In a configuration file, `images` stays a lock
+path; `auto` applies to the command-line option. Library callers use
+`install_images_auto.resolve_image_lock(revision=None, include_console=False,
+output_dir=None, *, include_delivery=False, refresh=False)`, which returns the
+lock path or raises one of the refusals above.
+
 ## Installation readiness versus autonomous delivery
 
 The default profile installs **maintenance mode**. Helm readiness means the six
@@ -340,7 +407,7 @@ attestations and a per-component image identity artifact. On pushes to `main`,
 the build job also generates a CycloneDX SBOM of each pushed digest. A separate
 `sign` job, the only one that can request an OIDC token, signs each digest
 keyless with cosign (Fulcio and Rekor) and attests the SBOM to it. `tools/install_images.py` verifies those signatures before writing
-an image lock; see [reviewed image-lock upgrades](operations/image-lock-upgrades.md#signature-verification). Publication uses
+an image lock ([automatically](#automatic-image-lock) with `--images auto`); see [reviewed image-lock upgrades](operations/image-lock-upgrades.md#signature-verification). Publication uses
 repository secrets `QUAY_ROBOT_USERNAME` and `QUAY_ROBOT_TOKEN`, configured
 with `gh secret set`; their values must never be written into this chart.
 Do not allow untrusted collaborators to push publishing branches or edit
