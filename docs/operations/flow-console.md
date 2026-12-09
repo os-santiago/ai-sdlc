@@ -927,21 +927,23 @@ as HTML.
 
 ### With the installer
 
-1. Resolve the image pins with the console included. The console image comes
-   from the same signed `containers` run on `main` as the installation's image
-   lock, and its signature is verified with the others:
+1. Install with the flag and `--images auto`. The installer resolves the
+   image lock of its checkout from the signed `containers` run on `main`,
+   with the console included and its signature verified with the others
+   (see [automatic image lock](../installation.md#automatic-image-lock)):
 
    ```bash
-   python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA \
-     --include-console --output /tmp/reviewed-ai-sdlc-images
+   ./install.sh local --images auto --flow-console ...
    ```
 
-   Besides the unchanged `images.lock.json` this writes
-   `console-images.json` (`ai-sdlc.console-images/v1`: the revision and the
-   console digest).
-2. Install with the flag; the installer reads `console-images.json` beside
-   the image lock (or `--console-images PATH`) and refuses a pin from a
-   different revision:
+   To pin a lock you resolved yourself, pass its path instead. Resolve it
+   with `python3 tools/install_images_auto.py --include-console` (or by hand
+   with `python3 tools/install_images.py --run RUN_ID --revision
+   FULL_COMMIT_SHA --include-console --output DIR`). Besides the unchanged
+   `images.lock.json` this writes `console-images.json`
+   (`ai-sdlc.console-images/v1`: the revision and the console digest). The
+   installer reads `console-images.json` beside the image lock (or
+   `--console-images PATH`) and refuses a pin from a different revision:
 
    ```bash
    ./install.sh local --images /tmp/reviewed-ai-sdlc-images/images.lock.json --flow-console ...
@@ -954,7 +956,7 @@ as HTML.
    `console.enabled` and `console.digest` in the Helm values. No credential
    reaches the values, a command line or the output. At the end it prints a
    one-line `kubectl port-forward` hint (see [Reach it](#reach-it)).
-3. Running a later install **without** `--flow-console` disables the
+2. Running a later install **without** `--flow-console` disables the
    console: the entry leaves `passwords.json`, the migrator sets the role
    `NOLOGIN` and revokes its privileges, and the installer then deletes the
    console's Secret.
