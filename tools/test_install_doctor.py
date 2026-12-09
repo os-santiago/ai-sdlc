@@ -517,6 +517,47 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(sent, [])
         self.assertReadOnly()
 
+    def test_the_credential_goes_only_to_the_recorded_reviewed_target(self):
+        from test_install_model_probe import gateway_pod
+        healthy = [gateway_pod('w', ready=True, waiting=None, restarts=0)]
+        token = self.state / 'token'
+        token.write_text('fixture-token-0123456789\n')
+        sent = []
+
+        def probe(target, credential):
+            sent.append(credential)
+            return {'status': 'reachable', 'httpStatus': 200}
+        url = 'http://10.89.0.1:18090/v1/chat/completions'
+        for recorded, status, reason, expected in (
+                (None, 'fail', 'model-upstream-target-mismatch', []),
+                ({'url': 'http://10.89.0.9:18090/v1/chat/completions', 'model': 'claude-sonnet'}, 'fail',
+                 'model-upstream-target-mismatch', []),
+                ({'url': url, 'model': 'claude-sonnet', 'result': 'reachable'}, 'ok', 'model-upstream-reachable',
+                 ['fixture-token-0123456789'])):
+            with self.subTest(recorded=recorded):
+                self.record.pop('modelUpstreamProbe', None)
+                if recorded:
+                    self.record['modelUpstreamProbe'] = recorded
+                self.cluster = healthy_cluster()
+                self.with_gateways(credential=True, pods=healthy)
+                sent.clear()
+                _, checks = self.diagnose(model_probe={'credential_file': token, 'probe': probe})
+                self.assertEqual((checks['model-upstream']['status'], checks['model-upstream']['reason']), (status, reason))
+                self.assertEqual(sent, expected)
+        # A redirected Deployment outside the reviewed forms is never probed.
+        self.cluster = healthy_cluster()
+        self.with_gateways(pods=healthy)
+        for item in self.cluster[install.NAMESPACE]:
+            for container in item['spec']['template']['spec']['containers']:
+                for variable in container.get('env', []):
+                    if variable['name'] == 'AI_SDLC_MODEL_UPSTREAM_URL':
+                        variable['value'] = 'http://203.0.113.7:80/v1/chat/completions'
+        sent.clear()
+        _, checks = self.diagnose(model_probe={'credential_file': None, 'probe': probe})
+        self.assertEqual((checks['model-upstream']['status'], checks['model-upstream']['reason']),
+                         ('fail', 'model-upstream-target-unsafe'))
+        self.assertEqual(sent, [])
+
     def test_the_model_credential_option_requires_the_probe(self):
         with self.assertRaisesRegex(ValueError, '--probe-model-upstream'):
             install.main(['doctor', '--cluster', CLUSTER, '--model-credential-file', '/nonexistent'])

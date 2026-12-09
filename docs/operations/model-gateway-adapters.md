@@ -97,7 +97,9 @@ timed out, 25 minutes later. Three read-only checks now name it as
    The error class is one of `http-status` (with the status and the upstream's
    own error message, at most 160 characters, token-like words redacted),
    `timeout`, `connection-refused`, `name-resolution`, `tls`,
-   `connection-failed` or `invalid-response`. The request and response
+   `connection-failed` or `invalid-response`. Redaction covers bearer and
+   basic tokens, JWTs, URL userinfo, `key`/`token`/`secret`/`password`/`authorization`
+   values (also in query strings) and common provider key shapes. The request and response
    bodies, headers and the credential are never printed. A reachable upstream
    is recorded as `modelUpstreamProbe` in the installation report and on
    standard error.

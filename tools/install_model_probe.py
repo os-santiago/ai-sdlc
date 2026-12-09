@@ -61,7 +61,19 @@ def _opener():
     return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
 
 
-_SECRET_LIKE = re.compile(r'(?i)(bearer\s+)\S+|\b(sk|key|token)-[A-Za-z0-9_-]{8,}\b')
+# (prefix kept, secret replaced): a bearer or basic scheme, a key=value or
+# key: value pair named like a secret (also in a query string), URL
+# userinfo, JWTs, and common provider key shapes (sk-, sk_live_, gsk_,
+# AIza..., key-/token-).
+_SECRET_LIKE = (
+    re.compile(r'(?i)(\b(?:bearer|basic)\s+)[^\s,;"\']+'),
+    re.compile(r'(?i)(\b[\w-]*(?:api[_-]?key|key|token|secret|password|passwd|authorization|credential)s?'
+               r'["\']?\s*[:=]\s*["\']?)[^\s&,;"\']+'),
+    re.compile(r'(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@:]+(?::[^\s/@]*)?@'),
+    re.compile(r'()\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'),
+    re.compile(r'()\b(?:sk|gsk|rk|pk|key|token)[-_](?:[a-z]+_)?[A-Za-z0-9_-]{8,}'),
+    re.compile(r'()\bAIza[0-9A-Za-z_-]{20,}'),
+)
 
 
 def sanitize(text, credential=None, limit=MESSAGE_LIMIT):
@@ -71,7 +83,9 @@ def sanitize(text, credential=None, limit=MESSAGE_LIMIT):
         return ''
     if credential:
         text = text.replace(credential, '[redacted]')
-    text = _SECRET_LIKE.sub(lambda m: (m.group(1) or '') + '[redacted]', text)
+    for pattern in _SECRET_LIKE:
+        text = pattern.sub(lambda m: m.group(1) + ('[redacted]@' if m.group(0).endswith('@') else '[redacted]'),
+                           text)
     text = ' '.join(''.join(c if 0x20 <= ord(c) < 0x7f else ' ' for c in text).split())
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
@@ -161,6 +175,8 @@ def _probe(upstream, credential, limit, opener, clock):
                        message=upstream_message(body, credential))
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
         return _result('unavailable', _connection_class(error), clock() - started)
+    except Exception:  # never let the worker thread die into a false timeout
+        return _result('unavailable', 'invalid-response', clock() - started)
     elapsed = clock() - started
     if status != 200:
         return _result('unavailable', 'http-status', elapsed, httpStatus=status)
@@ -171,6 +187,39 @@ def _probe(upstream, credential, limit, opener, clock):
     if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
         return _result('unavailable', 'invalid-response', elapsed, httpStatus=status)
     return _result('reachable', None, elapsed, httpStatus=status)
+
+
+_FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?\Z')
+_PRIVATE = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')
+
+
+def safe_target(url):
+    """The reviewed endpoint forms (model_upstream_runtime_upgrade.validate_upstream):
+    HTTPS to one lowercase fully qualified DNS name on 443, or plain HTTP to a
+    literal private address; always the fixed completions path, no userinfo,
+    query or fragment."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    if not isinstance(url, str) or len(url) > 512 or any(ord(c) < 0x21 for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    if (parts.path != '/v1/chat/completions' or parts.query or parts.fragment or parts.username
+            or parts.password or '?' in url or '#' in url):
+        return False
+    if url.startswith('https://'):
+        host = parts.hostname or ''
+        return bool(_FQDN.fullmatch(host)) and parts.netloc in (host, host + ':443') and port in (None, 443)
+    if not url.startswith('http://') or port is None:
+        return False
+    try:
+        address = ipaddress.ip_address(parts.hostname)
+    except (TypeError, ValueError):
+        return False
+    return any(address.version == n.version and address in n for n in map(ipaddress.ip_network, _PRIVATE))
 
 
 def describe(result):

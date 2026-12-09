@@ -86,7 +86,7 @@ installation report that is unreadable or names another cluster fails
 | `nodes` | node `Ready` conditions | `nodes-ready` | | `nodes-not-ready` |
 | `runtime-workloads` | Deployments and StatefulSets in `ai-sdlc-runtime` | `runtime-workloads-available` | | `runtime-workloads-unavailable`, `runtime-not-installed` |
 | `runtime-images` | the six component Deployments against the recorded image lock digests | `image-digests-match` | `image-lock-not-recorded` | `image-digest-drift` |
-| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready` |
+| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
 | `flow-console` | its Deployment and ready EndpointSlice endpoints, when installed | `console-serving`, `console-not-enabled` | | `console-missing`, `console-not-ready`, `console-no-endpoints` |
 | `tekton-ci` | the Tekton controllers, hardened flags, pipelines and tasks (the same observation as `status --tekton-ci`), when installed | `tekton-ready`, `tekton-not-enabled` | | `tekton-not-ready` |
 | `repository-manager` | the in-cluster Nexus Deployment and the consumer contract ConfigMap name, when configured | `repository-manager-ready`, `repository-manager-not-enabled` | | `repository-manager-missing`, `repository-manager-not-ready`, `repository-manager-contract-missing` |
@@ -137,7 +137,17 @@ fails with `model-upstream-unavailable`. A reachable one gives
 `model-upstream-reachable`. If the gateways mount a credential, the probe needs
 `--model-credential-file`. Without it the probe is skipped with
 `model-upstream-credential-unavailable`, because the doctor never reads the
-Secret. When the host reaches the upstream but the gateways do not, the remedy
+Secret.
+
+The probe target comes from the live Deployment, which anyone able to patch it
+could redirect. The doctor therefore probes only the reviewed endpoint forms
+(HTTPS to a DNS name on 443, or plain HTTP to a private address). Any other
+target fails with `model-upstream-target-unsafe` and is never contacted. It
+sends your credential only when the url and model also equal the ones the
+installation recorded (`modelUpstreamProbe` in `installation.json`). Otherwise
+it fails with `model-upstream-target-mismatch` and sends nothing. An
+installation made before this check records no target, so rerun
+`./install.sh local` before probing with a credential. When the host reaches the upstream but the gateways do not, the remedy
 points to the document's `cidr` and `port` (the gateway egress rule).
 
 ```bash

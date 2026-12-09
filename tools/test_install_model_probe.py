@@ -54,6 +54,11 @@ class Stub(BaseHTTPRequestHandler):
             payload = {'error': {'message': 'model claude-sonnet-x retired on 2026-11-30 (auth Bearer '
                                  + CREDENTIAL + ')\n\x1b[31m', 'type': 'upstream_error'}}
             self.reply(502, json.dumps(payload).encode())
+        elif self.path == '/redirect/v1/chat/completions':
+            self.send_response(302)
+            self.send_header('Location', '/v1/chat/completions')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
         elif self.path == '/plain/v1/chat/completions':
             self.reply(503, b'Service Unavailable')
         elif self.path == '/invalid/v1/chat/completions':
@@ -139,9 +144,61 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(result, {'status': 'unavailable', 'errorClass': 'connection-refused',
                                   'seconds': result['seconds']})
 
+    def test_a_redirect_is_refused_and_never_followed(self):
+        result = probe.probe(self.upstream('/redirect'), CREDENTIAL)
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 302))
+        self.assertEqual([s['path'] for s in Stub.seen], ['/redirect/v1/chat/completions'])
+
+    def test_proxy_environment_is_ignored(self):
+        with socket.socket() as closed:
+            closed.bind(('127.0.0.1', 0))
+            dead = 'http://127.0.0.1:%d' % closed.getsockname()[1]
+        with patch.dict('os.environ', {'HTTP_PROXY': dead, 'http_proxy': dead, 'HTTPS_PROXY': dead,
+                                       'https_proxy': dead, 'NO_PROXY': '', 'no_proxy': ''}):
+            self.assertEqual(probe.probe(self.upstream())['status'], 'reachable')
+        self.assertEqual(len(Stub.seen), 1)
+
+    def test_an_unexpected_error_is_an_invalid_response_not_a_timeout(self):
+        class Broken:
+            def open(self, *args, **kwargs):
+                raise RuntimeError('unexpected')
+        started = time.monotonic()
+        result = probe.probe(self.upstream(), opener=Broken(), seconds=5)
+        self.assertEqual(result['errorClass'], 'invalid-response')
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_safe_target_admits_only_the_reviewed_endpoint_forms(self):
+        for url in ('http://10.89.0.1:18090/v1/chat/completions', 'https://models.example.com/v1/chat/completions',
+                    'https://models.example.com:443/v1/chat/completions'):
+            self.assertTrue(probe.safe_target(url), url)
+        for url in ('http://8.8.8.8:80/v1/chat/completions', 'http://models.example.com:80/v1/chat/completions',
+                    'http://10.89.0.1/v1/chat/completions', 'https://1.2.3.4/v1/chat/completions',
+                    'https://models.example.com:8443/v1/chat/completions', 'https://u:p@models.example.com/v1/chat/completions',
+                    'https://models.example.com/v1/chat/completions?x=1', 'http://10.89.0.1:18090/other',
+                    'ftp://10.89.0.1:21/v1/chat/completions', None):
+            self.assertFalse(probe.safe_target(url), url)
+
     def test_sanitize_redacts_token_like_words_and_bounds_the_line(self):
+        # The header name's value and the scheme's token are both cut.
         self.assertEqual(probe.sanitize('Authorization: Bearer abc.def key-0123456789abcdef'),
-                         'Authorization: Bearer [redacted] [redacted]')
+                         'Authorization: [redacted] [redacted] [redacted]')
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
+        cases = {
+            'token ' + jwt + ' rejected': 'token [redacted] rejected',
+            'GET /v1?api_key=abcd1234efgh&model=x': 'GET /v1?api_key=[redacted]&model=x',
+            'bad key sk_live_51Habcdefghijklmnop': 'bad key [redacted]',
+            'groq gsk_abcdefghijklmnopqrstu failed': 'groq [redacted] failed',
+            'google AIzaSyA1234567890abcdefghijklmnopq invalid': 'google [redacted] invalid',
+            'upstream https://user:hunter2@models.example.com/v1 down': 'upstream https://[redacted]@models.example.com/v1 down',
+            'password=hunter2 secret: s3cr3t token="abc123"': 'password=[redacted] secret: [redacted] token="[redacted]"',
+            'the token expired; key rotation failed': 'the token expired; key rotation failed',
+            'authorization=Basic dXNlcjpwYXNz': 'authorization=[redacted] [redacted]',
+            'model claude-sonnet retired': 'model claude-sonnet retired',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(probe.sanitize(text), expected)
         self.assertEqual(len(probe.sanitize('x' * 500)), probe.MESSAGE_LIMIT)
         self.assertEqual(probe.sanitize(None), '')
 

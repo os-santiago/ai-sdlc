@@ -418,9 +418,33 @@ def gateway_configuration(deployments):
     return configured
 
 
-def host_probe(configured, credential_file, probe, read_credential):
+TARGET_MISMATCH = 'model-upstream-target-mismatch'
+TARGET_UNSAFE = 'model-upstream-target-unsafe'
+SKIP_REMEDIES = {
+    install_model_probe.CREDENTIAL_UNAVAILABLE: 'pass --model-credential-file to probe it from the host',
+    TARGET_MISMATCH: ('the gateways call another url or model than the installation recorded; review the worker and '
+                      'verifier Deployments, then ' + LOCAL_REMEDY),
+    TARGET_UNSAFE: ('the gateways call an endpoint outside the reviewed forms (HTTPS to a DNS name, or plain HTTP to '
+                    'a private address); review the worker and verifier Deployments, then ' + LOCAL_REMEDY),
+}
+
+
+def recorded_upstream(record):
+    """The url and model the reviewed installation recorded (its
+    modelUpstreamProbe report), or None."""
+    report = (record or {}).get('modelUpstreamProbe')
+    if isinstance(report, dict) and isinstance(report.get('url'), str) and isinstance(report.get('model'), str):
+        return report['url'], report['model']
+    return None
+
+
+def host_probe(configured, credential_file, probe, read_credential, record=None):
     """The opt-in probe from the host (--probe-model-upstream) of the one
-    upstream the gateways use: (result, upstream) or a skip reason."""
+    upstream the gateways use, or a skip reason. The target comes from the
+    live Deployment, which someone able to patch it could redirect: it must
+    be one of the reviewed endpoint forms (TARGET_UNSAFE otherwise), and the
+    operator's credential is sent only when url and model also equal the
+    installation record (TARGET_MISMATCH otherwise)."""
     upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
     if not upstreams:
         return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
@@ -430,17 +454,22 @@ def host_probe(configured, credential_file, probe, read_credential):
     seconds = upstream.get('seconds')
     target = {'url': upstream['url'], 'model': upstream['model'],
               'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None}
+    if not install_model_probe.safe_target(target['url']):
+        return {'status': 'skipped', 'reason': TARGET_UNSAFE}
     credential = None
     if upstream.get('credential'):
         if credential_file is None:
             # The token is only in the cluster Secret; the doctor never reads it.
             return {'status': 'skipped', 'reason': install_model_probe.CREDENTIAL_UNAVAILABLE}
+        if recorded_upstream(record) != (target['url'], target['model']):
+            # Never send the operator's token where the reviewed install did not.
+            return {'status': 'skipped', 'reason': TARGET_MISMATCH}
         credential = read_credential(credential_file)
     return probe(target, credential)
 
 
 def model_upstream_check(run, kubectl, deployments, probe_upstream=False, credential_file=None,
-                         probe=install_model_probe.probe, read_credential=None):
+                         probe=install_model_probe.probe, read_credential=None, record=None):
     """Whether the model gateways can call the configured model (#1103):
     their containers' state and termination messages in pod status, and,
     with --probe-model-upstream, one bounded request from the host."""
@@ -460,7 +489,7 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
         if read_credential is None:
             import candidate_install
             read_credential = candidate_install.read_upstream_credential
-        hosted = host_probe(configured, credential_file, probe, read_credential)
+        hosted = host_probe(configured, credential_file, probe, read_credential, record)
         detail['hostProbe'] = hosted
     failing = [s for s in states if not s['ready']]
     reasons = {s.get('reason') for s in failing}
@@ -488,9 +517,9 @@ def model_upstream_check(run, kubectl, deployments, probe_upstream=False, creden
         # Every gateway runs and the model answers: earlier restarts are history.
         return check('model-upstream', 'ok', 'model-upstream-reachable', detail)
     if hosted is not None and hosted['status'] == 'skipped':
-        return check('model-upstream', 'warn', hosted['reason'], detail,
-                     'pass --model-credential-file to probe it from the host'
-                     if hosted['reason'] == install_model_probe.CREDENTIAL_UNAVAILABLE else None)
+        # A target the review did not install is drift, not a missing input.
+        return check('model-upstream', 'fail' if hosted['reason'] in (TARGET_MISMATCH, TARGET_UNSAFE) else 'warn',
+                     hosted['reason'], detail, SKIP_REMEDIES.get(hosted['reason']))
     if states:
         # Running again after an earlier exit: it may still be benchmarking.
         return check('model-upstream', 'warn', 'model-gateway-restarted', detail,
@@ -582,7 +611,7 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     # guard: one completion to the model upstream, never to the cluster).
     checks.append(attempt('model-upstream', model_upstream_check, guarded, kubectl, deployments,
                           model_probe is not None, (model_probe or {}).get('credential_file'),
-                          (model_probe or {}).get('probe', install_model_probe.probe)))
+                          (model_probe or {}).get('probe', install_model_probe.probe), None, record))
     checks.append(attempt('flow-console', console_check, guarded, kubectl, record, deployments))
     checks.append(attempt('tekton-ci', tekton_check, guarded, kubectl, record))
     checks.append(attempt('repository-manager', manager_check, guarded, kubectl, record))
