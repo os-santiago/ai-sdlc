@@ -106,11 +106,14 @@ class AnswerTests(Fixture):
                         self.base(projectManifest='m.json'),
                         self.base(recorded={'mergeRulesetID': 0}),
                         self.base(recorded={'mergeRulesetID': 7, 'recordedAt': 5}),
-                        self.base(recorded={'mergeRulesetID': 7, 'receipt': ['x']})):
+                        self.base(recorded={'mergeRulesetID': 7, 'receipt': ['x']}),
+                        self.base(bridgeConfig='b.json'),
+                        self.base(**dict(delivery, modelUpstream=None, bridgeConfig='b.json'))):
             answers = {k: v for k, v in answers.items() if v is not None}
             with self.subTest(answers=answers), self.assertRaises(ValueError):
                 quickstart.validate(answers)
         quickstart.validate(self.base(**delivery))
+        quickstart.validate(self.base(**dict(delivery, bridgeConfig='b.json')))
 
     def test_flags_must_agree_with_the_reviewed_configuration(self):
         config = self.root / 'quickstart.json'
@@ -260,6 +263,24 @@ class PrerequisiteTests(PrerequisiteFixture):
         state.mkdir(parents=True)
         (state / 'openshift-ownership.json').write_text('{}')
         self.assertEqual(self.run_checks()['cluster-name']['reason'], 'cluster-name-other-platform')
+
+    def test_a_down_kind_bridge_fails_before_anything_runs(self):
+        # #1125: the kind bridge interface is absent (no container attached).
+        network = json.dumps([{'name': 'kind', 'subnets': [{'subnet': '10.89.0.0/24', 'gateway': '10.89.0.1'}]}])
+        run = lambda args, **kwargs: completed(stdout=network if 'network' in args else '')
+        import install_model_bridge
+        with patch.object(install_model_bridge, 'address_present', return_value=False):
+            result = self.run_checks(run=run)['model-bridge']
+            self.assertEqual((result['status'], result['reason']), ('fail', 'model-bridge-network-down'))
+            self.assertIn('podman run -d --name ai-sdlc-bridge-keeper --network kind', result['remedy'])
+            self.assertIn('restart the local model service', result['remedy'])
+            # The local-bridge preset's default address is checked before it is generated.
+            preset = {k: v for k, v in self.answers.items() if k != 'modelUpstream'}
+            self.assertIn('model-bridge', self.run_checks(run=run, answers=dict(preset, modelPreset='local-bridge')))
+            # Skipping the probe skips the host-side check too.
+            self.assertNotIn('model-bridge', self.run_checks(run=run, answers=dict(self.answers, skipModelProbe=True)))
+        with patch.object(install_model_bridge, 'address_present', return_value=True):
+            self.assertNotIn('model-bridge', self.run_checks(run=run))
 
     def test_seam_requests_fail_until_their_generator_exists(self):
         answers = dict(self.answers, release='v0.1.0')
@@ -451,6 +472,7 @@ class QuickstartFlowTests(Fixture):
         self.calls = []
         self.ruleset_error = True
         self.receipt_sha = None
+        self.label_present = False
 
     def installer(self, argv):
         self.calls.append(argv)
@@ -483,7 +505,9 @@ class QuickstartFlowTests(Fixture):
         with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
                 patch.object(install, 'main', side_effect=self.installer), \
                 patch.object(install_doctor, 'diagnose', side_effect=diagnose or self.healthy), \
-                patch.object(quickstart, 'seam', return_value=None), contextlib.redirect_stderr(output):
+                patch.object(quickstart, 'seam', return_value=None), \
+                patch.object(quickstart, 'label_exists', return_value=self.label_present), \
+                contextlib.redirect_stderr(output):
             status = quickstart.main(argv, interactive=False)
         return status, output.getvalue()
 
@@ -510,6 +534,7 @@ class QuickstartFlowTests(Fixture):
         self.assertIn('--flow-console', local)
         self.assertIn('./install.sh console --cluster qs-eval', output)
         self.assertIn('--add-label ai-sdlc:shadow', output)
+        self.assertIn('gh label create ai-sdlc:shadow', output)
 
         before = {name: (workdir / name).read_text() for name in ('quickstart.json', 'install.json', 'project-manifest.json')}
         self.calls.clear()
@@ -517,6 +542,33 @@ class QuickstartFlowTests(Fixture):
         self.assertEqual(status, 0, output)
         self.assertEqual([argv[0] for argv in self.calls], ['plan', 'local'])
         self.assertEqual({name: (workdir / name).read_text() for name in before}, before)
+
+    def test_an_existing_trigger_label_drops_the_create_step(self):
+        # #1126: sample-target already created the label.
+        self.ruleset_error = False
+        self.label_present = True
+        status, output = self.quickstart(self.delivery_args('--bridge-config', str(self.upstream)))
+        self.assertEqual(status, 0, output)
+        self.assertNotIn('gh label create', output)
+        self.assertIn('--add-label ai-sdlc:shadow', output)
+        local = next(argv for argv in self.calls if argv[0] == 'local')
+        self.assertEqual(local[local.index('--bridge-config') + 1], str(self.upstream))
+        self.assertEqual(json.loads((self.workdir() / 'quickstart.json').read_text())['bridgeConfig'],
+                         str(self.upstream))
+
+    def test_label_exists_reads_the_labels_with_gh(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return completed(stdout=json.dumps([{'name': 'ai-sdlc:shadow-old'}, {'name': 'ai-sdlc:shadow'}]))
+        self.assertTrue(quickstart.label_exists('example/service', run=run, which=lambda name: '/usr/bin/gh'))
+        self.assertEqual(calls[0][:3], ['gh', 'label', 'list'])
+        self.assertFalse(quickstart.label_exists('example/service', which=lambda name: None))
+        for result in (completed(stdout='[{"name": "ai-sdlc:shadow-old"}]'), completed(1), completed(stdout='nope')):
+            with self.subTest(result=result):
+                self.assertFalse(quickstart.label_exists('example/service', run=lambda argv, **kw: result,
+                                                         which=lambda name: '/usr/bin/gh'))
 
     def test_an_unconfirmed_ruleset_id_stops_with_a_precise_explanation(self):
         def installer(argv):

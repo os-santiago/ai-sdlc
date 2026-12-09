@@ -489,8 +489,28 @@ def main(argv=None):
     # never reaches standard output, and the report is rebuilt from the
     # written (public) upstream document rather than from in-memory values.
     del summary
-    print(json.dumps(public_report(args.output_dir, args.preset), indent=2, sort_keys=True))
+    report = public_report(args.output_dir, args.preset)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if args.preset == 'local-bridge':
+        # The validated document's URL (an IPv6 address is bracketed there).
+        warning = bridge_warning(report['document']['url'])
+        if warning:
+            print(warning, file=sys.stderr)
     return 0
+
+
+def bridge_warning(url, provider=None, run=None, down=None):
+    """A warning (with the remedy) when the bridge address is not up now, so
+    the service could not listen there (#1125); None otherwise. Read-only."""
+    import shutil
+    import subprocess
+    import install_model_bridge
+    provider = provider or next((p for p in ('docker', 'podman') if shutil.which(p)), None)
+    report = (down or install_model_bridge.bridge_down)(
+        url, provider, run or (lambda argv, **kwargs: subprocess.run(argv, text=True, **kwargs)))
+    if report is None:
+        return None
+    return 'WARNING: ' + install_model_bridge.describe_down(report)
 
 
 def public_report(output_dir, preset):

@@ -13,10 +13,13 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import urllib.request
 
@@ -30,6 +33,7 @@ import openshift_install
 import build_runtime_install
 import kind_nodes
 import host_resources
+import install_model_bridge
 import install_model_probe
 import tekton_ci_install
 
@@ -772,6 +776,7 @@ def _main(argv, stack):
     parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
     parser.add_argument('--skip-model-probe', action='store_true', default=None, help='Do not probe the --model-upstream from this host before applying the chart (docs/operations/model-gateway-adapters.md#model-upstream-availability); for a host that cannot reach an upstream the cluster can, such as an air-gapped host; local then applies the chart even when the upstream does not answer')
+    parser.add_argument('--bridge-config', type=Path, help='Local model service configuration (tools/local_model_service/README.md) that the installer may update: after the kind cluster exists and before the chart, the node addresses are added to its allowedClients (a regular file you own, serving the --model-upstream address and port; docs/quickstart.md#local-model-bridge); requires local with --model-upstream on kind')
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
@@ -1011,6 +1016,9 @@ def _main(argv, stack):
         raise ValueError('Model credentials are only accepted by an explicit local candidate installation')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
+    if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'
+                                           or args.platform != 'kind' or args.configure_prepared):
+        raise ValueError('--bridge-config requires local with --model-upstream on the kind platform')
     if args.skip_model_probe and (args.model_upstream is None or args.command not in ('plan', 'local') or args.configure_prepared):
         raise ValueError('--skip-model-probe requires plan or local with --model-upstream (not a prepared configuration)')
     if args.generation_seconds is not None or args.generation_steps is not None:
@@ -1274,6 +1282,13 @@ def _main(argv, stack):
         # otherwise surface only as crash-looping gateways at the rollout
         # timeout. Only the operator's --model-credential-file is sent.
         import candidate_install
+        if args.platform == 'kind' and not args.skip_model_probe:
+            # A bridge address whose interface is gone never answers: name it
+            # with its remedy instead of waiting for the probe timeout (#1125).
+            install_model_bridge.require_bridge(
+                (model_gateway.get('upstream') or {}).get('url'),
+                args.provider if args.provider not in (None, 'auto')
+                else next((p for p in ('docker', 'podman') if shutil.which(p)), None), run)
         model_probe_report = install_model_probe.preflight(model_gateway, args.model_credential_file,
                                                            bool(args.skip_model_probe),
                                                            candidate_install.read_upstream_credential)
@@ -1508,6 +1523,20 @@ def _main(argv, stack):
                        '-n', 'local-path-storage', '--timeout', args.timeout])
         if node_resources is not None:
             node_report = reconcile_nodes()
+    bridge_report = None
+    if args.command == 'local' and model_gateway and node_report and not args.configure_prepared:
+        # The local bridge service must admit the new node addresses before
+        # the gateways start (#1125): update its allowlist when the operator
+        # passed --bridge-config, and check from each node either way.
+        import candidate_install
+        upstream = model_gateway.get('upstream') or {}
+        bridge_report = install_model_bridge.reconcile_clients(
+            run, provider, node_report['addresses'], upstream.get('url'),
+            candidate_install.read_upstream_credential(args.model_credential_file)
+            if args.model_credential_file is not None else None,
+            args.bridge_config, needs_credential=bool(upstream.get('credentialSecret')))
+        if bridge_report is not None:
+            print(json.dumps({'modelBridge': bridge_report}), file=sys.stderr, flush=True)
     if args.platform != 'konflux':
         run(kubectl + ['apply', '-f', LOCAL / 'namespace.yaml'])
     repository_manager_report = None
@@ -1629,7 +1658,7 @@ def _main(argv, stack):
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
         json.dump(public_values, values)
         values.flush()
-        with explained_rollout(kubectl):
+        with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
             run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
                  '--kubeconfig', kubeconfig, '--kube-context', kube_context,
                  '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
@@ -1712,6 +1741,7 @@ def _main(argv, stack):
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
+              **({'modelBridge': bridge_report} if bridge_report else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
@@ -1750,6 +1780,101 @@ def explained_rollout(kubectl, runner=None):
             raise ValueError('Rollout failed (' + reason + '): a model gateway never became ready; see the '
                              'container states above and ' + install_model_probe.DOCS) from None
         raise
+
+
+GATEWAY_WATCH_SECONDS = 10
+HELM_STOP_SECONDS = 60
+HELM_RECOVERY_DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
+
+
+def _children(binary, proc=Path('/proc')):
+    """PIDs of this process's direct children running binary (read from
+    /proc: never a process-name pattern that could match another process)."""
+    found = []
+    for entry in proc.iterdir() if proc.is_dir() else ():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / 'stat').read_text()
+            parent = int(stat[stat.rindex(')') + 2:].split()[1])
+            argv0 = (entry / 'cmdline').read_bytes().split(b'\0', 1)[0].decode(errors='replace')
+        except (OSError, ValueError, IndexError):
+            continue
+        if parent == os.getpid() and argv0 == str(binary):
+            found.append(int(entry.name))
+    return found
+
+
+def stop_helm(binary, children=_children, kill=os.kill, sleep=time.sleep, grace=HELM_STOP_SECONDS):
+    """Interrupt the running Helm child like Ctrl-C: Helm cancels the wait and
+    records the release as failed, so the rerun upgrades it normally. Killed
+    only when it has not exited after grace seconds."""
+    pids = children(binary)
+    for pid in pids:
+        try:
+            kill(pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    waited = 0
+    while waited < grace and any(pid in children(binary) for pid in pids):
+        sleep(1)
+        waited += 1
+    for pid in pids:
+        if pid in children(binary):
+            try:
+                kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            print(('Helm did not stop within %d s and was killed: the release may stay pending-upgrade. If the rerun '
+                   'reports "another operation (install/upgrade/rollback) is in progress", roll back to the last '
+                   'deployed revision first (%s)') % (grace, HELM_RECOVERY_DOCS), file=sys.stderr)
+    return pids
+
+
+@contextmanager
+def gateway_fail_fast(kubectl, helm, runner=None, interval=GATEWAY_WATCH_SECONDS, clock=time.time, stop=None):
+    """While helm --wait runs, read the pods every interval seconds
+    (read-only); when a model gateway terminates with model-upstream-unavailable
+    after the wait started, interrupt Helm and report the gateway states at
+    once instead of at the rollout deadline (#1125)."""
+    since = clock()
+    done = threading.Event()
+    found = []
+
+    def watch():
+        while not done.wait(interval):
+            try:
+                result = (runner or run)(kubectl + ['get', 'pods', '-n', NAMESPACE, '-o', 'json'],
+                                         capture_output=True, check=False, timeout=30)
+                pods = (json.loads(result.stdout).get('items', [])
+                        if result.returncode == 0 and (result.stdout or '').strip() else [])
+            except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+                continue
+            failing = install_model_probe.fresh_unavailable(pods, since)
+            if failing and not done.is_set():
+                found.extend(failing)
+                (stop or stop_helm)(helm)
+                return
+
+    watcher = threading.Thread(target=watch, name='gateway-fail-fast', daemon=True)
+    watcher.start()
+    try:
+        yield found
+    except subprocess.CalledProcessError:
+        done.set()
+        if not found:
+            raise
+        states, reason = install_model_probe.rollout_failure(runner or run, kubectl, NAMESPACE)
+        print('Rollout stopped early: model gateway ' + ', '.join(sorted(set(found))) + ' cannot call the model ('
+              + install_model_probe.REASON + '); containers not ready in ' + NAMESPACE + ':', file=sys.stderr)
+        for line in install_model_probe.rollout_summary(states, reason or install_model_probe.REASON):
+            print(line, file=sys.stderr)
+        raise ValueError('Rollout failed (' + install_model_probe.REASON + '): a model gateway could not call the '
+                         'configured model, so the installer stopped waiting; see the container states above and '
+                         + install_model_probe.DOCS) from None
+    finally:
+        done.set()
+        watcher.join(interval + 5)
 
 
 def container_storage(provider, runner=None):

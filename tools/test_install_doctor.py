@@ -94,6 +94,8 @@ class FakeRun:
                 return completed(args, '\n'.join(self.cluster['clusters']) + '\n')
             return completed(args, CLUSTER + '-control-plane\n')
         assert tool.startswith('kubectl'), args
+        if 'logs' in args and '-c' in args:
+            return completed(args, self.cluster.get('gatewayLog', ''))
         if 'logs' in args:
             log = self.cluster.get('intakeLog', '')
             return completed(args, '', 1) if log is None else completed(args, log)
@@ -181,7 +183,8 @@ class DoctorTests(unittest.TestCase):
             if tool.startswith('kubectl'):
                 rest = args[args.index('--request-timeout') + 2:]
                 if rest[0] == 'logs':
-                    self.assertEqual(tuple(rest), install_doctor.INTAKE_LOG_READ)
+                    self.assertIn(tuple(rest), (install_doctor.INTAKE_LOG_READ,
+                                                install_doctor.gateway_log_read(rest[3][4:])))
                 else:
                     self.assertEqual(rest[0], 'get', args)
                 self.assertNotIn('secret', ' '.join(args).lower())
@@ -267,19 +270,28 @@ class DoctorTests(unittest.TestCase):
                      ['podman', 'exec', CLUSTER + '-control-plane-x', *install_doctor.EGRESS_DNS],
                      ['podman', 'exec', 'ai-sdlc-postgres', *install_doctor.EGRESS_DNS],
                      ['docker', 'exec', node, *install_doctor.EGRESS_DNS],
-                     ['podman', 'run', node, *install_doctor.EGRESS_DNS]):
+                     ['podman', 'run', node, *install_doctor.EGRESS_DNS],
+                     # The gateway log read: only its pinned shape, for a runtime pod's model-gateway.
+                     kubectl + list(install_doctor.gateway_log_read('ai-sdlc-worker-1'))[:-1] + ['--limit-bytes=99999999'],
+                     kubectl + ['logs', '-n', install.NAMESPACE, 'pod/ai-sdlc-worker-1', '-c', 'worker',
+                                '--limit-bytes=65536'],
+                     kubectl + ['logs', '-n', 'kube-system', 'pod/ai-sdlc-worker-1', '-c', 'model-gateway',
+                                '--limit-bytes=65536'],
+                     kubectl + list(install_doctor.gateway_log_read('kube-apiserver')),
+                     kubectl + list(install_doctor.gateway_log_read('ai-sdlc-worker-1')) + ['-f']):
             with self.subTest(args=args), self.assertRaises(install_doctor.NotReadOnly):
                 guarded(args)
         self.assertEqual(ran, [])
         guarded(kubectl + log)
         guarded(['podman', 'exec', node, *install_doctor.EGRESS_DNS])
         guarded(['podman', 'exec', CLUSTER + '-control-plane', *install_doctor.EGRESS_HTTPS])
-        self.assertEqual(len(ran), 3)
+        guarded(kubectl + list(install_doctor.gateway_log_read('ai-sdlc-worker-7c9d-x2')))
+        self.assertEqual(len(ran), 4)
         # Without the cluster, the runtime's exec never runs.
         unbound = install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'podman')
         with self.assertRaises(install_doctor.NotReadOnly):
             unbound(['podman', 'exec', node, *install_doctor.EGRESS_DNS])
-        self.assertEqual(len(ran), 3)
+        self.assertEqual(len(ran), 4)
 
     def test_cluster_egress_names_dns_and_blocked_nodes_with_the_reload_remedy(self):
         _, checks = self.diagnose()
@@ -569,6 +581,11 @@ class DoctorTests(unittest.TestCase):
                 self.assertIn('pods', [c[c.index('get') + 1] for c in self.run.calls if 'get' in c])
 
     def test_model_gateway_states(self):
+        from test_install_model_probe import stamped_pod
+
+        def recovered_gateway_pod(name):
+            return stamped_pod(name, 'model-upstream-unavailable: x', '2026-12-09T15:00:05Z', ready=True,
+                               started='2026-12-09T15:00:09Z')
         from test_install_model_probe import gateway_pod
         slow = ('model-benchmark-failed: model too slow for the installation ceiling (600s > 300s) after 5 startup '
                 'benchmark attempts')
@@ -578,6 +595,8 @@ class DoctorTests(unittest.TestCase):
                 ([gateway_pod('w', ready=True, waiting=None, restarts=1, message='model-upstream-unavailable: x')],
                  'warn', 'model-gateway-restarted'),
                 ([gateway_pod('w', ready=True, waiting=None, restarts=0)], 'ok', 'model-gateway-running'),
+                # Started after its exit, but no passed benchmark in its log yet: still a warning.
+                ([recovered_gateway_pod('ai-sdlc-worker-1')], 'warn', 'model-gateway-restarted'),
                 # A Pending pod without container statuses has no gateway started.
                 ([{'metadata': {'name': 'w'}, 'status': {'phase': 'Pending'}}], 'fail', 'model-gateway-not-ready')):
             with self.subTest(reason=reason):
@@ -586,6 +605,23 @@ class DoctorTests(unittest.TestCase):
                 _, checks = self.diagnose()
                 self.assertEqual((checks['model-upstream']['status'], checks['model-upstream']['reason']),
                                  (status, reason))
+        # Its current log shows the passed benchmark: recovered, not a warning (#1126).
+        self.cluster = healthy_cluster()
+        self.with_gateways(pods=[recovered_gateway_pod('ai-sdlc-worker-1')])
+        self.cluster['gatewayLog'] = '\n'.join(json.dumps(e) for e in (
+            {'event': 'model-benchmark-stagger', 'seconds': 3}, {'event': 'model-benchmark', 'profile': {}},
+            {'event': 'model-call', 'outcome': 'ok'}))
+        _, checks = self.diagnose()
+        item = checks['model-upstream']
+        self.assertEqual((item['status'], item['reason']), ('ok', 'model-gateway-recovered'))
+        self.assertTrue(item['detail']['containers'][0]['recovered'])
+        self.assertIn(install_doctor.gateway_log_read('ai-sdlc-worker-1'),
+                      [tuple(c[c.index('logs'):]) for c in self.run.calls if 'logs' in c])
+        self.assertReadOnly()
+        # A later failed recheck in the same log: not recovered.
+        self.cluster['gatewayLog'] += '\n' + json.dumps({'event': 'model-benchmark-recheck-failed', 'reason': 'x'})
+        _, checks = self.diagnose()
+        self.assertEqual(checks['model-upstream']['reason'], 'model-gateway-restarted')
 
     def test_the_opt_in_host_probe(self):
         from test_install_model_probe import gateway_pod

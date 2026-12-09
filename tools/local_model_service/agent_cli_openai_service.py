@@ -21,11 +21,14 @@ CLAUDE.md, and one JSON answer validated by the shared completion contract.
 Provider credentials stay on the host.
 """
 import argparse
+import errno
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -72,6 +75,11 @@ PARAMETERS = {"model", "messages", "tools", "stream", "stream_options", "max_tok
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_SYSTEM_BYTES = 96 * 1024
 MODEL = re.compile(r"[A-Za-z0-9._:@/-]{1,128}\Z")
+# Waiting for the listen address at start (issue #1125): the kind bridge
+# address exists only while a container is attached to the network.
+BIND_WAIT_SECONDS = 120
+BIND_RETRY_SECONDS = 2
+ADDRESS_WATCH_SECONDS = 5
 
 
 def render(messages, tools, tokens, marker):
@@ -425,10 +433,11 @@ class Handler(BaseHTTPRequestHandler):
         """A bearer token when configured; otherwise (or additionally) only the
         allowlisted client addresses, for example the kind node on the bridge
         when the installation cannot hold a service Secret."""
-        if self.server.allowed_clients is not None and self.client_address[0] not in self.server.allowed_clients:
+        allowed = self.server.clients()
+        if allowed is not None and self.client_address[0] not in allowed:
             return False
         if self.server.token is None:
-            return self.server.allowed_clients is not None
+            return allowed is not None
         supplied = self.headers.get_all("Authorization", [])
         return len(supplied) == 1 and hmac.compare_digest(supplied[0].encode(), ("Bearer " + self.server.token).encode())
 
@@ -509,31 +518,188 @@ def stream_events(answer, include_usage):
     return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
 
 
+class Allowlist:
+    """The client allowlist (None: no allowlist). With a configuration file,
+    allowedClients is reloaded when the file changes, so an installer that
+    adds new kind node addresses needs no restart (issue #1125). Only the
+    allowlist is reloaded. One instance outlives every listener the service
+    opens, so a listener reopened after the address returned keeps the last
+    validated list. The first read after a start compares against no stamp,
+    so a change made while the service waited for its address is seen."""
+
+    def __init__(self, clients, token, config_path=None):
+        self.current = frozenset(clients) if clients else None
+        self.token = token
+        self.path = Path(config_path) if config_path else None
+        self.stamp = None
+        self.lock = threading.Lock()
+
+    def get(self):
+        if self.path is not None:
+            stamp = _stamp(self.path)
+            if stamp != self.stamp:
+                with self.lock:
+                    if stamp != self.stamp:
+                        self.stamp = stamp
+                        self._reload()
+        return self.current
+
+    def _reload(self):
+        try:
+            clients = json.loads(self.path.read_text()).get("allowedClients")
+            if clients is not None:
+                if not isinstance(clients, list):
+                    raise ValueError("allowedClients must be a list")
+                clients = [str(ipaddress.ip_address(c)) for c in clients]
+            if self.token is None and not clients:
+                raise ValueError("a token or allowed client addresses are required")
+            if self.current and not clients:
+                # Dropping the address restriction is never a hot change.
+                raise PermissionError("removing the allowlist needs a restart")
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            # Keep the previous allowlist; never echo the file (it names the token file).
+            print(json.dumps({"event": "allowlist-reload-refused", "error": type(error).__name__}),
+                  file=sys.stderr, flush=True)
+            return
+        updated = frozenset(clients) if clients else None
+        if updated != self.current:
+            self.current = updated
+            print(json.dumps({"event": "allowlist-reloaded", "clients": len(clients or ())}), file=sys.stderr,
+                  flush=True)
+
+
 class Server(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, backend, token, models, concurrency=2, allowed_clients=None):
-        if token is None and not allowed_clients:
+    def __init__(self, address, backend, token, models, concurrency=2, allowed_clients=None, config_path=None,
+                 allowlist=None, slots=None):
+        if token is None and not allowed_clients and allowlist is None:
             raise ValueError("a token or allowed client addresses are required")
         self.backend, self.token, self.models = backend, token, dict(models)
-        self.allowed_clients = frozenset(allowed_clients) if allowed_clients else None
-        self.slots = threading.BoundedSemaphore(concurrency)
+        self.allowlist = allowlist or Allowlist(allowed_clients, token, config_path)
+        # Shared across listeners when given, so a reopened listener keeps the
+        # configured concurrency while an earlier call still runs.
+        self.slots = slots or threading.BoundedSemaphore(concurrency)
         super().__init__(address, Handler)
+
+    def clients(self):
+        """The current client allowlist (None: no allowlist)."""
+        return self.allowlist.get()
+
+    @property
+    def allowed_clients(self):
+        return self.allowlist.current
+
+
+def _stamp(path):
+    if path is None:
+        return None
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def _wildcard(address):
+    """The empty or unspecified address (every interface)."""
+    if not address:
+        return True
+    try:
+        return ipaddress.ip_address(address).is_unspecified
+    except ValueError:
+        return False
+
+
+def address_present(address):
+    """Whether a local interface holds address (a wildcard always counts):
+    binding a UDP socket to it fails with EADDRNOTAVAIL exactly when no
+    interface has it."""
+    if _wildcard(address):
+        return True
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.bind((address, 0))
+    except OSError as error:
+        return error.errno != errno.EADDRNOTAVAIL
+    return True
+
+
+def bind(make, address, wait_seconds, sleep=time.sleep, clock=time.monotonic, log=None):
+    """make() binds the server. While the listen address is not on any
+    interface (EADDRNOTAVAIL: for example the kind bridge before a container
+    is attached), retry every BIND_RETRY_SECONDS for at most wait_seconds
+    (None: without a limit), then raise."""
+    log = log or (lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+    deadline = None if wait_seconds is None else clock() + wait_seconds
+    waiting = False
+    while True:
+        try:
+            server = make()
+        except OSError as error:
+            if error.errno != errno.EADDRNOTAVAIL or (deadline is not None and clock() >= deadline):
+                raise
+            if not waiting:
+                waiting = True
+                log({"event": "waiting-for-address", "address": address,
+                     "seconds": wait_seconds if wait_seconds is not None else "unbounded"})
+            sleep(BIND_RETRY_SECONDS)
+            continue
+        if waiting:
+            log({"event": "address-available", "address": address})
+        return server
+
+
+def serve(make, address, wait_seconds=BIND_WAIT_SECONDS, rebind=True, present=address_present,
+          interval=ADDRESS_WATCH_SECONDS, sleep=time.sleep, log=None):
+    """Bind (waiting for the address) and serve. With rebind, a watcher
+    closes the listener when its address disappears (the bridge went down)
+    and serving resumes, without a limit, once the address is back."""
+    log = log or (lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+    limit = wait_seconds
+    while True:
+        server = bind(make, address, limit, sleep=sleep, log=log)
+        limit = None
+        lost, done = threading.Event(), threading.Event()
+
+        def watch(server=server, lost=lost, done=done):
+            while not done.wait(interval):
+                if not present(address):
+                    lost.set()
+                    server.shutdown()
+                    return
+
+        if rebind and not _wildcard(address):
+            threading.Thread(target=watch, name="address-watch", daemon=True).start()
+        try:
+            server.serve_forever()
+        finally:
+            done.set()
+            server.server_close()
+        if not lost.is_set():
+            return
+        log({"event": "address-lost", "address": address})
 
 
 def load_config(path):
     """JSON config: listen address/port, an optional token file and/or the
     allowed client addresses, model aliases -> CLI model, CLI binary, timeout,
-    concurrency, structured output (default on) and the provider environment
-    to pass."""
+    concurrency, structured output (default on), the provider environment
+    to pass, how long to wait for the listen address at start
+    (bindWaitSeconds, 0-3600, default 120) and whether to listen again after
+    the address disappears and returns (rebindOnAddressLoss, default on)."""
     import ipaddress
     config = json.loads(Path(path).read_text())
     token = Path(config["tokenFile"]).read_text().strip() if config.get("tokenFile") else None
     clients = config.get("allowedClients")
     if clients is not None:
         clients = [str(ipaddress.ip_address(c)) for c in clients]
+    wait = config.get("bindWaitSeconds", BIND_WAIT_SECONDS)
     if ((token is not None and len(token) < 32) or (token is None and not clients)
             or type(config.get("structuredOutput", True)) is not bool
+            or type(config.get("rebindOnAddressLoss", True)) is not bool
+            or type(wait) is not int or not 0 <= wait <= 3600
             or not all(MODEL.fullmatch(k) and MODEL.fullmatch(v) for k, v in config["models"].items())):
         raise RuntimeError("invalid local model service configuration")
     passthrough = {k: os.environ[k] for k in config.get("environment", []) if k in os.environ}
@@ -549,9 +715,13 @@ def main():
     config, token, environment, clients = load_config(args.config)
     backend = ClaudeCLI(config.get("binary", "claude"), environment, int(config.get("seconds", 300)),
                         config.get("structuredOutput", True))
-    server = Server((config.get("address", "127.0.0.1"), int(config.get("port", 18090))), backend, token,
-                    config["models"], int(config.get("concurrency", 2)), clients)
-    server.serve_forever()
+    address = config.get("address", "127.0.0.1")
+    concurrency = int(config.get("concurrency", 2))
+    allowlist = Allowlist(clients, token, args.config)
+    slots = threading.BoundedSemaphore(concurrency)
+    serve(lambda: Server((address, int(config.get("port", 18090))), backend, token, config["models"],
+                         concurrency, clients, allowlist=allowlist, slots=slots),
+          address, config.get("bindWaitSeconds", BIND_WAIT_SECONDS), config.get("rebindOnAddressLoss", True))
 
 
 if __name__ == "__main__":

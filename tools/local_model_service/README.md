@@ -29,7 +29,7 @@ ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p 
 - `GET /v1/models`: the configured aliases.
 - Authentication: a local bearer token (`tokenFile`, not a provider key),
   and/or an allowlist of client addresses (`allowedClients`, for example the
-  kind node on the bridge). The installation's credential inventory is
+  kind node on the bridge; reloaded when the configuration file changes). The installation's credential inventory is
   closed, so until the installer manages a service Secret, use the client
   allowlist. Inside the cluster, the chart's egress policy (enforced only
   when the cluster's network plugin applies NetworkPolicy) selects pods, not
@@ -111,6 +111,64 @@ call failed as `deadline` (issue #1054; see
 Bind only to the kind bridge address. In the installation, select the `openai`
 adapter with `url: http://10.89.0.1:18090/v1/chat/completions`, `cidr:
 10.89.0.1/32`, `port: 18090` and the model alias.
+
+### The bridge address and the allowlist over time
+
+With podman, the kind network's bridge interface (`podman1`, `10.89.0.1`)
+exists only while a container is attached to the network: before the first
+kind node starts, and after the last one stops, the address is gone (issue
+#1125). The service handles this itself:
+
+- `bindWaitSeconds` (integer 0-3600, default 120): at start, while the
+  address is not on any interface (`EADDRNOTAVAIL`), the service retries
+  every 2 seconds and logs `waiting-for-address` once; after the bound it
+  exits with the error. Any other bind error (for example the port in use)
+  fails at once.
+- `rebindOnAddressLoss` (boolean, default `true`): while serving, the service
+  checks every 5 seconds that the address is still present. When it
+  disappears, the service closes its listener (`address-lost`) and listens
+  again, without a limit, as soon as the address is back, so a bridge that
+  goes down and up never leaves a dead socket.
+- `allowedClients` is reloaded when the configuration file changes (its
+  modification time, size or inode), so new kind node addresses take effect
+  without a restart (`allowlist-reloaded`). Only the allowlist is reloaded;
+  an invalid change is refused (`allowlist-reload-refused`) and the previous
+  allowlist stays. Removing a non-empty allowlist (the key, `null` or `[]`)
+  is refused as a hot change too: dropping the address restriction needs a
+  restart. A listener reopened after the address returned keeps the
+  last validated allowlist and shares the concurrency slots with calls still
+  running from the previous listener. Every other setting needs a restart.
+
+`./install.sh local` and quickstart add new node addresses to
+`allowedClients` before the chart when you pass this file as
+`--bridge-config PATH`, and otherwise check from each node that the service
+admits it ([local model bridge](../../docs/quickstart.md#local-model-bridge)).
+
+To keep the bridge up while no kind node runs, attach a tiny keeper container
+to the network once:
+
+```bash
+podman run -d --name ai-sdlc-bridge-keeper --network kind --restart always registry.k8s.io/pause:3.10
+```
+
+As a systemd service, order the service after the keeper and restart it on
+failure, so a bind that ran out of `bindWaitSeconds` is retried:
+
+```ini
+# /etc/systemd/system/ai-sdlc-local-maas.service (example)
+[Unit]
+Description=AI-SDLC local model service (development only)
+After=network-online.target podman.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /path/to/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ## Evidence
 

@@ -73,8 +73,8 @@ REQUIRED = ('apiVersion', 'kind', 'cluster', 'repository', 'profile')
 OPTIONAL = {'provider': str, 'githubAuth': str, 'images': str, 'release': str, 'modelUpstream': str,
             'modelCredentialFile': str, 'modelPreset': str, 'projectManifest': str, 'generateManifest': bool,
             'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict,
-            'allowReleaseMismatch': bool, 'resolvedRevision': str}
-PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
+            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str}
+PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest', 'bridgeConfig')
 
 # Seams to the generators of the other epic items (#1113). Each is optional:
 # while its module or function is absent, quickstart asks for the explicit
@@ -209,6 +209,8 @@ def validate(answers, allow_missing=False):
         raise ValueError('timeout must look like 10m, 900s or 1h')
     if answers.get('modelCredentialFile') and not (answers.get('modelUpstream') or answers.get('modelPreset')):
         raise ValueError('modelCredentialFile requires modelUpstream')
+    if answers.get('bridgeConfig') and not (answers.get('modelUpstream') or answers.get('modelPreset')):
+        raise ValueError('bridgeConfig requires modelUpstream or modelPreset')
     if 'modelUpstream' in answers and 'modelPreset' in answers:
         raise ValueError('Choose either modelUpstream (a reviewed file) or modelPreset, not both')
     if 'projectManifest' in answers and answers.get('generateManifest'):
@@ -228,7 +230,8 @@ def validate(answers, allow_missing=False):
     elif answers.get('profile'):
         if answers.get('repository') and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', answers['repository']):
             raise ValueError('repository must be OWNER/REPO')
-        for key in ('modelUpstream', 'modelPreset', 'modelCredentialFile', 'projectManifest', 'generateManifest'):
+        for key in ('modelUpstream', 'modelPreset', 'modelCredentialFile', 'projectManifest', 'generateManifest',
+                    'bridgeConfig'):
             if answers.get(key):
                 raise ValueError(key + ' requires the delivery profile')
     return answers
@@ -240,7 +243,7 @@ FLAGS = {'cluster': 'cluster', 'repository': 'repository', 'profile': 'profile',
          'model_preset': 'modelPreset', 'project_manifest': 'projectManifest',
          'generate_manifest': 'generateManifest', 'workers': 'workers', 'timeout': 'timeout',
          'skip_model_probe': 'skipModelProbe', 'flow_console': 'flowConsole',
-         'allow_release_mismatch': 'allowReleaseMismatch'}
+         'allow_release_mismatch': 'allowReleaseMismatch', 'bridge_config': 'bridgeConfig'}
 
 # The exit status of an intentional stop for review (not a failure).
 REVIEW_EXIT = 3
@@ -410,8 +413,44 @@ def prerequisites(answers, run=install.run, which=shutil.which, version=None, sy
                         './install.sh console picks another free local port'))
     if answers.get('cluster'):
         checks.append(existing_state(answers['cluster']))
+    bridge = bridge_check(answers, provider, run)
+    if bridge is not None:
+        checks.append(bridge)
     checks.extend(input_checks(answers, workdir))
     return checks
+
+
+def upstream_url(answers):
+    """The model upstream URL quickstart will install, when known before
+    any file is generated: the reviewed upstream's, or the local-bridge
+    preset's default address."""
+    if answers.get('modelUpstream'):
+        try:
+            return json.loads(Path(answers['modelUpstream']).read_text()).get('url')
+        except (OSError, ValueError, AttributeError):
+            return None
+    if answers.get('modelPreset') == 'local-bridge':
+        import install_model_presets
+        return 'http://%s:%d/v1/chat/completions' % (install_model_presets.BRIDGE_ADDRESS,
+                                                     install_model_presets.BRIDGE_PORT)
+    return None
+
+
+def bridge_check(answers, provider, run, down=None):
+    """A local-bridge upstream whose kind bridge interface is absent fails
+    before anything else runs (#1125); None when it does not apply."""
+    if answers.get('skipModelProbe') or not provider:
+        return None
+    url = upstream_url(answers)
+    if not url:
+        return None
+    import install_model_bridge
+    report = (down or install_model_bridge.bridge_down)(url, provider, run)
+    if report is None:
+        return None
+    return check('model-bridge', 'fail', report['reason'], report['detail'],
+                 '; '.join('%d. %s' % (n, step) for n, step in enumerate(report['remedy'], 1))
+                 + ' (' + install_model_bridge.DOCS + ')')
 
 
 def resources(answers, observe, manifest):
@@ -453,7 +492,8 @@ def existing_state(cluster):
 def input_checks(answers, workdir=None):
     checks = missing_inputs(answers)
     for key, label in (('modelUpstream', 'model-upstream'), ('modelCredentialFile', 'model-credential'),
-                       ('projectManifest', 'project-manifest'), ('images', 'image-lock')):
+                       ('projectManifest', 'project-manifest'), ('images', 'image-lock'),
+                       ('bridgeConfig', 'bridge-config')):
         if answers.get(key) and not Path(answers[key]).is_file():
             checks.append(check(label, 'fail', label + '-missing', answers[key] + ' is not a file',
                                 'pass an existing file or fix the path in quickstart.json'))
@@ -833,6 +873,8 @@ def cli_options(answers, files, command):
             options.append('--skip-model-probe')
         if files.get('modelCredentialFile') and command == 'local':
             options += ['--model-credential-file', str(files['modelCredentialFile'])]
+        if files.get('bridgeConfig') and command == 'local':
+            options += ['--bridge-config', str(files['bridgeConfig'])]
     if answers.get('workers'):
         options += ['--workers', str(answers['workers'])]
     if answers.get('timeout') and command == 'local':
@@ -939,16 +981,33 @@ def wait_ready(cluster, timeout, diagnose=None, sleep=time.sleep, clock=time.mon
         sleep(10)
 
 
-def next_steps(answers, console_port):
+def label_exists(repository, label=TRIGGER_LABEL, run=subprocess.run, which=shutil.which):
+    """Whether the repository already has the trigger label (for example
+    created by ./install.sh sample-target), read with gh; False when it
+    cannot be read, so the step is shown."""
+    if not which('gh'):
+        return False
+    try:
+        result = run(['gh', 'label', 'list', '--repo', repository, '--search', label, '--json', 'name',
+                      '--limit', '100'], capture_output=True, text=True, check=False, timeout=30)
+        names = json.loads(result.stdout or '[]') if result.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return isinstance(names, list) and any(isinstance(n, dict) and n.get('name') == label for n in names)
+
+
+def next_steps(answers, console_port, label_present=False):
     cluster, repository = answers['cluster'], answers['repository']
     steps = []
     if answers.get('flowConsole'):
         steps.append(['Open the flow console:  ./install.sh console --cluster ' + cluster,
                       'then browse to http://127.0.0.1:%d/ (another free port is chosen if it is busy)' % console_port])
     if answers['profile'] == 'delivery':
-        steps += [['Create the trigger label once:',
-                   'gh label create %s --repo %s --description "Deliver with ai-sdlc"' % (TRIGGER_LABEL, repository)],
-                  ['File a small issue with an "## Acceptance criteria" list (docs/try-it.md#issue-format);',
+        if not label_present:
+            steps.append(['Create the trigger label once:',
+                          'gh label create %s --repo %s --description "Deliver with ai-sdlc"'
+                          % (TRIGGER_LABEL, repository)])
+        steps += [['File a small issue with an "## Acceptance criteria" list (docs/try-it.md#issue-format);',
                    './install.sh first-issue --repository %s prints a ready one for the sample targets (--yes files it):' % repository,
                    'gh issue create --repo %s --title "Report odd numbers" --body-file issue.md' % repository],
                   ['Label it as the account of your gh session:',
@@ -984,6 +1043,7 @@ def parser():
     result.add_argument('--allow-release-mismatch', action='store_true', default=None, help='Install --release images even when the release is not the commit this installer checkout is at (warns instead of refusing)')
     result.add_argument('--model-upstream', type=Path, help='Reviewed model upstream JSON (docs/operations/model-gateway-adapters.md)')
     result.add_argument('--model-credential-file', type=Path, help='File with the model bearer token; only its path is recorded')
+    result.add_argument('--bridge-config', type=Path, help='Local model service configuration the installer may update with the new kind node addresses (allowedClients) before the rollout; a file you own (docs/quickstart.md#local-model-bridge)')
     result.add_argument('--model-preset', help='Generate the model upstream from a preset (when available)')
     result.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest; quickstart installs a copy')
     result.add_argument('--generate-manifest', action='store_true', default=None, help='Propose a manifest from the repository (when available)')
@@ -1087,7 +1147,8 @@ def main(argv, prompt=input, interactive=None):
                  [check('doctor', 'ok', 'healthy', 'every doctor check passed')])
     import install_console
     port = install_console.free_port(CONSOLE_PORT)
-    for line in next_steps(answers, port):
+    present = answers['profile'] == 'delivery' and label_exists(answers['repository'])
+    for line in next_steps(answers, port, present):
         print(line, file=sys.stderr)
     if not report['healthy']:
         print('The doctor reports failures above; fix them and rerun quickstart with --config ' + str(paths['config'])

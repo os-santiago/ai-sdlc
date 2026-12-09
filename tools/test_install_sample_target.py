@@ -82,9 +82,14 @@ class SampleTargetTests(unittest.TestCase):
         runner = FakeRunner()
         status, out = quiet(sample.main_sample, ['--owner', 'me', '--manifest-out', str(self.manifest), '--yes'], runner)
         self.assertEqual(status, 0)
-        clone = next(c for c in runner.calls if c[0] == 'git' and 'clone' in c)
-        self.assertIn('eval-v1', clone)
-        self.assertIn('https://github.com/os-santiago/ai-sdlc-sample-python.git', clone)
+        fetch = next(c for c in runner.calls if c[0] == 'git' and 'fetch' in c)
+        self.assertIn('refs/tags/eval-v1', fetch)
+        self.assertIn('https://github.com/os-santiago/ai-sdlc-sample-python.git', fetch)
+        self.assertFalse([c for c in runner.calls if c[0] == 'git' and 'clone' in c])
+        rev_parse = next(c for c in runner.calls if c[0] == 'git' and 'rev-parse' in c)
+        self.assertIn('FETCH_HEAD^{commit}', rev_parse)
+        checkout = next(c for c in runner.calls if c[0] == 'git' and 'checkout' in c)
+        self.assertEqual(checkout[-3:], ['-B', 'main', PY['commit']])
         create = next(c for c in runner.calls if c[:3] == ['gh', 'repo', 'create'])
         self.assertEqual(create[3:5], ['me/ai-sdlc-sample-python', '--public'])
         self.assertIn('--push', create)
@@ -133,6 +138,41 @@ class SampleTargetTests(unittest.TestCase):
                             FakeRunner(actions='false'))
         self.assertEqual(status, 0)
         self.assertIn('WARNING: GitHub Actions are disabled', out)
+
+    def test_the_annotated_baseline_tag_is_copied_without_a_git_warning(self):
+        # Real git against a local source whose eval-v1 is an annotated tag
+        # (#1126): the copy is the tagged commit on main, and git prints no
+        # "refs/tags/eval-v1 ... is not a commit!" warning.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'source'
+            # The developer's own signing settings must not apply.
+            identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false',
+                        '-c', 'tag.gpgsign=false']
+            subprocess.run(['git', 'init', '--quiet', str(source)], check=True)
+            subprocess.run(['git', '-C', str(source), *identity, 'commit', '--quiet', '--allow-empty', '-m', 'x'],
+                           check=True)
+            subprocess.run(['git', '-C', str(source), *identity, 'tag', '-a', 'eval-v1', '-m', 'baseline'], check=True)
+            commit = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'], check=True, capture_output=True,
+                                    text=True).stdout.strip()
+            errors, pushed = [], []
+
+            def runner(argv, **kwargs):
+                if argv[0] == 'git':
+                    argv = [('file://' + str(source)) if a.startswith('https://github.com/') else a for a in argv]
+                    result = subprocess.run(argv, capture_output=True, text=True, check=kwargs.get('check', True))
+                    errors.append(result.stderr)
+                    return result
+                if argv[:3] == ['gh', 'repo', 'create']:
+                    checkout = argv[argv.index('--source') + 1]
+                    pushed.append(subprocess.run(['git', '-C', checkout, 'rev-parse', 'main'], capture_output=True,
+                                                 text=True, check=True).stdout.strip())
+                return FakeRunner(head=commit, remote=commit)(argv, **kwargs)
+            with patch.dict(sample.SAMPLES['python'], commit=commit):
+                status, _ = quiet(sample.main_sample, ['--owner', 'me', '--manifest-out', str(self.manifest), '--yes'],
+                                  runner)
+        self.assertEqual(status, 0)
+        self.assertEqual(pushed, [commit])
+        self.assertFalse([e for e in errors if 'not a commit' in e or 'warning' in e.lower()], errors)
 
     def test_sample_issues_exist_and_pass_the_admission_basics(self):
         for language, entry in sample.SAMPLES.items():

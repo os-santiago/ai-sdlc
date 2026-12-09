@@ -362,6 +362,15 @@ def container_states(pods, gateway_only=False):
                             entry['reason'] = classified
                         if line:
                             entry['terminated']['message'] = line
+                if gateway and item.get('ready') and terminated:
+                    # Running again since after its last exit. The gateway
+                    # container has no readiness probe, so this alone does not
+                    # show that its new benchmark passed: the doctor confirms
+                    # it from the container's own log (#1126).
+                    started = _epoch(((item.get('state') or {}).get('running') or {}).get('startedAt'))
+                    finished = _epoch(terminated.get('finishedAt'))
+                    if started is not None and finished is not None and started >= finished:
+                        entry['startedAfterExit'] = True
                 states.append(entry)
     return states
 
@@ -414,3 +423,39 @@ def rollout_summary(states, reason):
     elif reason == BENCHMARK_REASON:
         lines.append('A model gateway failed its startup benchmark (' + BENCHMARK_REASON + '); see ' + DOCS)
     return lines
+
+
+def _epoch(value):
+    """Seconds since the epoch of a Kubernetes RFC 3339 timestamp, or None."""
+    import datetime
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def fresh_unavailable(pods, since):
+    """The model gateway containers that are not ready and whose termination
+    named REASON and finished at or after since (seconds since the epoch):
+    the signal to stop waiting for a rollout (#1125). Only a container
+    instance that both started and terminated after the wait started counts:
+    a termination from before the wait, or an instance that started before it
+    and is still finishing a benchmark against the pre-fix upstream (a pod
+    of an earlier, failed rollout on a rerun), never stops the rollout."""
+    failing = []
+    for pod in pods:
+        for item in (pod.get('status') or {}).get('containerStatuses') or []:
+            if item.get('name') != GATEWAY_CONTAINER or item.get('ready'):
+                continue
+            for key in ('state', 'lastState'):
+                terminated = (item.get(key) or {}).get('terminated') or {}
+                finished = _epoch(terminated.get('finishedAt'))
+                started = _epoch(terminated.get('startedAt'))
+                if (classify(terminated.get('message')) == REASON and finished is not None
+                        and started is not None and started >= since and finished >= since):
+                    failing.append(pod.get('metadata', {}).get('name'))
+                    break
+    return failing

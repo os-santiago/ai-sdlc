@@ -145,6 +145,39 @@ timed out, 25 minutes later. Three read-only checks now name it as
    Helm's `context deadline exceeded`. Other containers' termination messages
    are never printed.
 
+   *Fail fast (#1125).* While `helm upgrade --wait` runs, the installer reads
+   the same pod list every 10 seconds (read-only). When a gateway that is not
+   ready has terminated with `model-upstream-unavailable` after the wait
+   started, it interrupts Helm like Ctrl-C (Helm records the release as
+   failed, so the rerun upgrades it normally) and prints the same report at
+   once, with `Rollout failed (model-upstream-unavailable)`, instead of
+   waiting for the rollout deadline. Only a gateway container instance that
+   both started and terminated after the wait started counts: on a rerun
+   after the fix, a pod of the earlier rollout that started its benchmark
+   against the old upstream and fails during the wait never stops it.
+   `model-benchmark-failed` still waits: a slow model can pass a later
+   attempt.
+
+   If Helm does not exit within 60 seconds of the interrupt, it is killed,
+   and the installer says so. A killed Helm can leave the release
+   `pending-upgrade` (or `pending-install` on a first install), and the
+   rerun then fails with `another operation (install/upgrade/rollback) is in
+   progress`. Recover with the installation's own kubeconfig, then rerun the
+   same command:
+
+   ```bash
+   KUBE="--kubeconfig ~/.local/state/ai-sdlc/CLUSTER/kubeconfig --kube-context kind-CLUSTER -n ai-sdlc-runtime"
+   helm $KUBE history ai-sdlc                 # find the last "deployed" revision
+   helm $KUBE rollback ai-sdlc REVISION       # pending-upgrade: back to that revision
+   helm $KUBE uninstall ai-sdlc               # pending-install only (no deployed revision yet)
+   ```
+
+For a model service on this host's kind bridge (the `local-bridge` preset),
+the installer also checks that the bridge interface is up before the probe
+(`model-bridge-network-down`) and that the service admits the new kind node
+addresses before the chart (`model-bridge-client-denied`); see
+[local model bridge](../quickstart.md#local-model-bridge).
+
 The doctor's `model-upstream` check reads the same pod state, and it can probe
 from the host on request. See [Installation doctor](doctor.md#model-upstream).
 
