@@ -686,7 +686,8 @@ def next_steps(answers, console_port):
     if answers['profile'] == 'delivery':
         steps += [['Create the trigger label once:',
                    'gh label create %s --repo %s --description "Deliver with ai-sdlc"' % (TRIGGER_LABEL, repository)],
-                  ['File a small issue with an "## Acceptance criteria" list (docs/try-it.md#issue-format):',
+                  ['File a small issue with an "## Acceptance criteria" list (docs/try-it.md#issue-format);',
+                   './install.sh first-issue --repository %s prints a ready one for the sample targets (--yes files it):' % repository,
                    'gh issue create --repo %s --title "Report odd numbers" --body-file issue.md' % repository],
                   ['Label it as the account of your gh session:',
                    'gh issue edit NUMBER --repo %s --add-label %s' % (repository, TRIGGER_LABEL)],

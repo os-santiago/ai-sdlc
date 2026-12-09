@@ -6,7 +6,9 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
 1. **Install** with delivery and the console (once per repository; see the
    [adoption guide](adoption.md) for the manifest and model endpoint).
    `./install.sh quickstart` does this step, including the merge rule ID, in
-   one guided command ([quickstart](quickstart.md)). By hand: first
+   one guided command ([quickstart](quickstart.md)); no repository yet?
+   `./install.sh sample-target --owner YOU` creates one
+   ([sample target](sample-target.md)). Manual installation (advanced): first
    resolve the image pins, including the console's, from a signed `containers`
    run on `main` (see [enable the console](operations/flow-console.md#with-the-installer);
    use a new `--output` directory each time):
@@ -39,7 +41,8 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
    Then browse to <http://127.0.0.1:8080/>. (The kubeconfig lives under
    `$XDG_STATE_HOME` instead of `~/.local/state` if you set it.)
 
-3. **File a small issue** in that repository, with an `## Acceptance criteria`
+3. **File a small issue** (`./install.sh first-issue --repository OWNER/REPO`
+   prints a ready one for a sample target) in that repository, with an `## Acceptance criteria`
    section, inside a package that already exists (see
    [issue format](#issue-format)):
 

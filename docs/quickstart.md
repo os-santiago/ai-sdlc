@@ -1,60 +1,137 @@
 # Quickstart in one command
 
-`./install.sh quickstart` takes a Linux host from nothing to a running
-evaluation installation: a kind cluster, the runtime, the read-only flow
-console and your repository, with every guardrail of `./install.sh local`
-intact. It asks a few questions (or reads a reviewed file), checks the host,
-shows the plan, installs, waits until the doctor reports the runtime ready and
-prints how to file the first issue.
+This is the primary way to try AI-SDLC. `./install.sh quickstart` takes a
+Linux host from nothing to a running evaluation installation: a kind cluster,
+the runtime, the read-only flow console and your repository, with every
+guardrail of `./install.sh local` intact. It asks a few questions (or reads a
+reviewed file), checks the host, shows the plan, installs, waits until the
+doctor reports the runtime ready and prints how to file the first issue.
 
 It does not replace the installer. It writes the same reviewed configuration
 `./install.sh local --config` reads and runs `plan`, `local` and `doctor`, so
 everything in the [installation guide](installation.md) and the
-[adoption guide](adoption.md) still applies.
+[adoption guide](adoption.md) still applies. The older step-by-step path is
+kept as [manual installation (advanced)](#manual-installation-advanced).
 
-## What you need
+## Prerequisites
 
-- Linux amd64 with Git, Python 3.11 or newer, and Podman or Docker running.
-- For the `delivery` profile (an issue becomes a merged pull request):
-  - a GitHub repository you administer, and the [GitHub CLI](https://cli.github.com/)
-    logged in as that account (`gh auth login`). The first install creates a
-    native merge rule (ruleset) in the repository, which needs admin rights;
-  - a reviewed [project manifest](operations/project-manifest-installation.md)
-    for the repository (start from
-    [`examples/ai-sdlc-sample.project.json`](../examples/ai-sdlc-sample.project.json));
-    `merge.rulesetID` may be left out or set to `1`: quickstart fills it in;
-  - a model upstream document and, if the endpoint needs one, a file with its
-    bearer token ([model gateway adapters](operations/model-gateway-adapters.md));
-  - an image lock with the console pin beside it, resolved from a signed
-    `containers` run on `main`
-    (see [enable the console](operations/flow-console.md#with-the-installer)):
+| What | Needed for | Notes |
+|---|---|---|
+| Linux amd64 host, at least 4 CPUs, 6 GiB available RAM, 15 GiB free disk | every profile | Initial figures from the [installation guide](installation.md); quickstart compares the selected features with the host (`host-resources`) and only warns. Other platforms are not validated. |
+| Git, `bash`, `curl` | every profile | `curl` only for the one-line bootstrap. |
+| Python 3.11 or newer | every profile | The installer uses only the standard library: no `pip install`. |
+| Podman or Docker, running, usable by your user | every profile | kind runs its nodes as containers. |
+| Linux inotify limits at the committed minimum | every profile | If the check fails with `inotify-limits-low`, run `sudo ./install.sh host --configure-host` once per boot; it is the only step that needs root, and quickstart never runs it for you. |
+| A GitHub repository you administer | `delivery`, `shadow` | No repository yet? [Create a sample target](sample-target.md) with `./install.sh sample-target --owner YOU`. The first install creates a native merge rule (ruleset), which needs admin rights. |
+| [GitHub CLI](https://cli.github.com/) logged in (`gh auth login`) as that account | `delivery` | The installation acts with this account; `gh auth status` output is discarded, never printed. |
+| A model service | `delivery` | A preset generates the upstream document and credential file: `anthropic` (API key from `ANTHROPIC_API_KEY` or a no-echo prompt), `openai-compatible` (URL and optional key), `local-bridge` (an agent CLI on this host). Or pass a reviewed upstream JSON ([model gateway adapters](operations/model-gateway-adapters.md)). |
+| A project manifest | `delivery` | Generated from the repository and stopped for your review (`--generate-manifest`, or Enter at the prompt), or a reviewed file ([project manifest](operations/project-manifest-installation.md)). `sample-target` writes one for the samples. |
+| A release tag or `main` commit with signed images | `delivery` | `--release TAG` resolves and verifies the image lock automatically from the signed `containers` run; or pass a reviewed `--images` lock. |
 
-    ```bash
-    python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA \
-      --include-console --output /tmp/ai-sdlc-images
-    ```
+The `maintenance` profile needs only the first five rows: it installs the
+runtime from the committed image lock with no repository access, which is a
+quick way to check the host.
 
-The `maintenance` profile needs none of these: it installs the runtime from
-the committed image lock with no repository access, which is a quick way to
-check the host.
+## One-line bootstrap
 
-## Run it
+```bash
+curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart
+```
+
+[`get.sh`](../get.sh) fetches exactly one pinned revision of AI-SDLC, checks
+that the fetched commit is the expected one, and then runs `./install.sh`
+from it with the arguments after `--` (here `quickstart`; any installer
+command works, for example `doctor --cluster ai-sdlc-eval`). It needs no sudo
+and writes only its source directory,
+`~/.local/share/ai-sdlc/source/COMMIT` (`$XDG_DATA_HOME` if set, or
+`--dir DIR`). When piped from `curl` it hands the installer your terminal, so
+the prompts still work.
+
+The release-asset form above is available from the first release that
+attaches a stamped `get.sh` ([publishing the bootstrap](#publishing-the-bootstrap));
+`v0.1.0-alpha.2` and earlier have none. Any commit on `main` that contains
+`get.sh` works today, with the script and the source both addressed by that
+commit:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
+```
+
+A tag needs its commit next to it, copied from the release notes:
+`... | bash -s -- --ref TAG --commit COMMIT quickstart`.
+
+Or clone it yourself, which is what `get.sh` automates:
 
 ```bash
 git clone https://github.com/os-santiago/ai-sdlc.git
 cd ai-sdlc
+git checkout --detach COMMIT   # a release tag's commit; main moves
 ./install.sh quickstart
 ```
 
-The prompts offer defaults (cluster `ai-sdlc-eval`, profile `delivery`); press
-Enter to keep one. The same run without prompts, for CI or a second machine:
+### Trust chain
+
+What `get.sh` guarantees, and what it does not:
+
+1. **The expected commit.** It comes from the values a maintainer stamped into
+   the release copy (`PINNED_REF`, `PINNED_COMMIT`), or from `--ref COMMIT`
+   (or `--ref TAG --commit COMMIT`) that you copied from the release notes.
+   The copy of `get.sh` in the repository carries no pin. Without one it
+   refuses (`ref-missing`); a tag without a commit is refused
+   (`commit-missing`), because a tag can be moved; a branch or an abbreviated
+   SHA is refused (`ref-not-pinned`).
+2. **The fetch.** A shallow fetch of exactly that tag or commit over HTTPS
+   from `github.com`, into a temporary directory next to the target.
+3. **The check.** The fetched tag's commit (or the fetched commit) must equal
+   the expected full SHA, and the checkout's `HEAD` must equal it too.
+   Otherwise it refuses (`commit-mismatch`), deletes the temporary directory
+   and runs nothing. An existing source directory is reused only if it is an
+   unmodified checkout at exactly that commit (`source-dir-mismatch`,
+   `source-dir-modified`, `source-dir-foreign` otherwise); it is never
+   repaired or replaced.
+4. **The handoff.** Only then does it run `./install.sh` from that checkout.
+   The image lock that quickstart resolves from it (`--release`) is checked
+   separately against the keyless signatures of the `containers` workflow.
+
+What this rests on: GitHub's TLS certificate, and the integrity of the
+repository and its release page, because the script and the release notes
+that name the commit both come from GitHub. **There is no independent
+signature on `get.sh` or on the release yet.** A person who can change the
+release page can change both the script and the pin it carries; the pin
+protects against a moved tag, a tampered fetch and a reused directory that
+drifted, not against a compromised repository. To narrow that: fetch
+`get.sh` by commit (the `raw.githubusercontent.com/.../COMMIT/` form), read it
+before you run it, and compare its SHA-256 with the `SHA256SUMS` attached to
+the release (`curl -fsSLO .../get.sh && sha256sum get.sh`). Git commit IDs are
+SHA-1, which Git hardens against known collision attacks; this is not a
+substitute for signing.
+
+## Run it
+
+```bash
+./install.sh quickstart
+```
+
+The prompts, in order (press Enter to keep a default shown in brackets):
+
+| Prompt | What it means |
+|---|---|
+| Cluster name `[ai-sdlc-eval]` | The name of a new kind cluster on this host. It also names the installation's state directory and working directory. Rerunning with the same name reconciles that installation. |
+| Profile `[delivery]` | `delivery`: a labelled issue becomes a reviewed, merged pull request. `shadow`: the runtime admits and plans issues but never changes the repository. `maintenance`: runtime only, no repository access. |
+| GitHub repository OWNER/REPO | The repository the installation serves (one per installation). |
+| Model preset (or a path to a reviewed upstream JSON) | `anthropic`, `openai-compatible` or `local-bridge`, which generate the upstream document (and credential file) into the working directory, or the path of your own upstream JSON. A key is read from the environment or a no-echo prompt and never printed. |
+| Model credential file | A file with your upstream's bearer token, or Enter for none (a preset writes its own). Only its path is recorded. |
+| Project manifest JSON file (Enter to generate one) | Your reviewed manifest, or Enter to propose one from the repository. A proposal **stops the run** so you review `project-manifest.proposed.json` (and its `.review.md` notes); run the same command again to continue. |
+| Release tag or full commit SHA to install | The revision whose signed image lock is resolved and verified, for example the tag you bootstrapped. |
+| Install now? `[y/N]` | After the plan summary: profile, switches, image revision, model upstream, host planning peak and configuration digest. Nothing has changed yet. |
+| Open the flow console now? `[y/N]` | After a healthy install: starts the console port-forward in the foreground (Ctrl-C stops it; `./install.sh console` restarts it). |
+
+The same run without prompts, for CI or a second machine:
 
 ```bash
 ./install.sh quickstart --yes --cluster ai-sdlc-eval --profile delivery \
-  --repository OWNER/REPO \
-  --images /tmp/ai-sdlc-images/images.lock.json \
-  --model-upstream upstream.json --model-credential-file model-token.txt \
-  --project-manifest manifest.json
+  --repository OWNER/REPO --release TAG \
+  --model-preset anthropic --project-manifest manifest.json
 ```
 
 `--check` stops after the prerequisite check and changes nothing.
@@ -62,6 +139,20 @@ Enter to keep one. The same run without prompts, for CI or a second machine:
 and changes no cluster, container or GitHub state. Without a terminal, a run
 needs `--yes` (or `--plan-only`); it refuses right after the prerequisite
 check otherwise.
+
+### Expected timings
+
+These are **estimates, not measurements**: no timed run of this path on a
+clean machine has been recorded yet. The [timed run](operations/quickstart-timed-run.md)
+(A14, [#444](https://github.com/os-santiago/ai-sdlc/issues/444)) will replace
+them with measured values.
+
+| Step | Estimate | Depends on |
+|---|---|---|
+| Bootstrap and prerequisite check | under 1 minute | network |
+| Questions, plan and confirmation | 2 to 5 minutes | you; longer if you review a generated manifest |
+| Install (cluster, images, runtime) and readiness | 10 to 20 minutes on a first run, a few minutes on a rerun | image downloads, host speed |
+| First issue to merged pull request | 4 to 8 minutes with a hosted model (the median was under 5 in earlier evaluation runs, [try it](try-it.md)) | model service, the repository's CI |
 
 ## What it does
 
@@ -176,26 +267,83 @@ uninstall checks the cluster identity again immediately before the delete.
 If files written by rootless containers under `shared/` cannot be removed,
 the command names them; remove them with `podman unshare rm -rf PATH`.
 
-## Upcoming
 
-Quickstart has seams for the other one-command items of epic #1113. Until
-they land, pass the explicit file:
+## Your first issue
 
-| Item | Flag when available | Until then |
+With no repository of your own at hand, start from a sample target: a copy
+of a small public sample repository with its manifest and trigger label
+([sample target](sample-target.md)):
+
+```bash
+./install.sh sample-target --owner YOU          # dry run: prints what it would do
+./install.sh sample-target --owner YOU --yes    # creates YOU/ai-sdlc-sample-python with your gh account
+./install.sh quickstart --repository YOU/ai-sdlc-sample-python \
+  --project-manifest ai-sdlc-sample-python.project.json
+```
+
+Then print a ready first issue, with its `## Acceptance criteria` list and
+the label step, and file it when you are ready:
+
+```bash
+./install.sh first-issue --repository YOU/ai-sdlc-sample-python          # prints it
+./install.sh first-issue --repository YOU/ai-sdlc-sample-python --yes    # files and labels it
+```
+
+Filing alone does nothing; the `ai-sdlc:shadow` label, added by the account
+the installation authorized, starts the delivery. Watch it in the console:
+type the issue number in the Issue filter. For your own repository, write an
+issue in the same shape ([issue format](try-it.md#issue-format)) or pass it
+with `--title` and `--body FILE`.
+
+## Troubleshooting
+
+Start with the read-only doctor; every finding has a stable reason code and,
+when it is not `ok`, a remedy ([installation doctor](operations/doctor.md)):
+
+```bash
+./install.sh doctor --cluster ai-sdlc-eval
+```
+
+| Symptom | Reason code | What to do |
 |---|---|---|
-| Automatic image lock from a release | `--release TAG` | `--images` |
-| Model upstream presets | `--model-preset NAME` | `--model-upstream` (and `--model-credential-file`) |
-| Manifest generator | `--generate-manifest` | `--project-manifest` |
+| Quickstart stops before changing anything | a prerequisite reason (`container-runtime-unavailable`, `gh-not-authenticated`, `inotify-limits-low`, ...) | Apply the printed remedy (table in [what it does](#what-it-does)) and rerun; `--check` repeats only the checks. |
+| Quickstart stops with `REVIEW BEFORE USE` | (manifest proposal) | Review and edit `project-manifest.proposed.json`, then run the same command again. |
+| Readiness times out | `runtime-workloads-unavailable`, `nodes-not-ready`, `console-not-ready` | Rerun quickstart with the same `--config`; it reconciles. Raise `--ready-timeout` on a slow host. |
+| The model gateways restart or the benchmark fails | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-restarted` | Probe the upstream from the host: `./install.sh doctor --cluster ai-sdlc-eval --probe-model-upstream`. A retired model answers HTTP 4xx/5xx: generate a new upstream (`./install.sh model-upstream anthropic --model MODEL --output-dir DIR`) and rerun ([model-upstream](operations/doctor.md#model-upstream), [availability](operations/model-gateway-adapters.md#model-upstream-availability)). |
+| A labelled issue is never picked up, while the host reaches GitHub | `cluster-egress`: `egress-dns-failed`, `egress-blocked` | The kind nodes lost egress, typically after a firewalld reload or a VPN connect on a podman host. Restore with `sudo podman network reload` for the node containers (the remedy names them) and put the kind bridge in a firewalld zone ([cluster lost egress](operations/local-evaluation-troubleshooting.md#cluster-lost-egress-after-a-firewall-or-vpn-change)). |
+| Intake waits after egress is back | `intake-cursor`: `intake-backing-off` | The intake backs off up to 32 minutes after failed scans. Once the cause is fixed, run the `reset-backoff` command the remedy prints ([reset the backoff](operations/intake-backoff.md#reset-the-backoff)). |
+| The issue is decided `needs-clarification` | (console: stage `admission`) | Fix the issue text ([issue format](try-it.md#issue-format)); every edit is evaluated again. |
+| The run stops at another stage | (console row label) | See [when it stops](try-it-detailed.md#when-it-stops). |
+| `get.sh` refuses | `ref-missing`, `commit-missing`, `commit-mismatch`, `source-dir-*` | See the [trust chain](#trust-chain). A `commit-mismatch` means the tag no longer names the commit you were given: do not override it; ask the maintainers. |
 
-Requesting one before it is available fails the prerequisite check with a
-named reason (`image-resolver-unavailable`, `model-presets-unavailable`,
-`manifest-generator-unavailable`) and the explicit alternative.
+## Publishing the bootstrap
 
-## Advanced
+For maintainers, once per release, after the tag exists:
+
+```bash
+git fetch --tags origin
+python3 tools/install_bootstrap_release.py --tag TAG --commit FULL_COMMIT_SHA --output /tmp/ai-sdlc-bootstrap
+gh release upload TAG /tmp/ai-sdlc-bootstrap/get.sh /tmp/ai-sdlc-bootstrap/SHA256SUMS
+```
+
+The tool refuses unless the tag names that commit in your checkout, stamps
+`PINNED_REF` and `PINNED_COMMIT` into a copy of `get.sh`, writes its SHA-256
+to `SHA256SUMS` and prints the release-notes lines (both one-liners and the
+checksum). It uploads nothing itself. Paste its output into the release
+notes, so the commit and checksum are visible where users copy the one-liner.
+
+## Manual installation (advanced)
 
 Every option of the installer remains available through `./install.sh local`
 (workers, Tekton CI, repository manager, delivery station, generation budgets
-and more); see the [installation guide](installation.md), the
-[detailed try-it guide](try-it-detailed.md) and the
-[adoption guide](adoption.md). You can start from the `install.json`
-quickstart wrote and add flags to the command it printed.
+and more): the [installation guide](installation.md), the
+[detailed try-it guide](try-it-detailed.md) (the former multi-step path) and
+the [adoption guide](adoption.md). You can start from the `install.json`
+quickstart wrote and add flags to the command it printed. Without
+`--release`, resolve the image lock by hand from a signed `containers` run on
+`main` ([enable the console](operations/flow-console.md#with-the-installer)):
+
+```bash
+python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA \
+  --include-console --output /tmp/ai-sdlc-images
+```
