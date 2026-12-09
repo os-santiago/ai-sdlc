@@ -182,6 +182,38 @@ class GetShTests(unittest.TestCase):
         allowed = self.fx.run('--ref', self.fx.release, '--dir', str(shared / 'src'), 'status')
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
 
+    def test_a_symlinked_parent_owned_by_the_user_is_followed(self):
+        real = Path(self.tmp.name) / 'real-share'
+        real.mkdir()
+        link = Path(self.tmp.name) / 'share-link'
+        link.symlink_to(real)
+        result = self.fx.run('--ref', self.fx.release, 'status', XDG_DATA_HOME=str(link))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((real / 'ai-sdlc' / 'source' / self.fx.release / '.git').is_dir())
+
+    def test_an_ancestor_owned_by_another_user_is_refused(self):
+        if os.geteuid() != 0:
+            self.skipTest('needs root to give a directory to another user')
+        other = Path(self.tmp.name) / 'other-owned'
+        other.mkdir()
+        os.chown(other, 65534, 65534)
+        mine = other / 'mine'
+        mine.mkdir()
+        refused = self.fx.run('--ref', self.fx.release, '--dir', str(mine / 'src'), 'status')
+        self.assertIn('refused (source-dir-unsafe)', refused.stderr)
+        self.assertIn('owned by another user', refused.stderr)
+        self.assertEqual(list(mine.iterdir()), [])
+        self.assertIsNone(self.fx.recorded())
+
+    def test_a_planted_bytecode_prefix_in_a_reused_checkout_is_refused(self):
+        args = ('--ref', self.fx.release)
+        self.assertEqual(self.fx.run(*args, '--verify-only').returncode, 0)
+        checkout = self.fx.data / 'ai-sdlc' / 'source' / self.fx.release
+        (checkout / '.git' / 'ai-sdlc-no-pycache').mkdir()
+        refused = self.fx.run(*args, 'status')
+        self.assertIn('refused (source-dir-modified)', refused.stderr)
+        self.assertIsNone(self.fx.recorded())
+
     def test_ignored_files_in_a_reused_checkout_are_refused_except_pycache(self):
         args = ('--ref', self.fx.release)
         self.assertEqual(self.fx.run(*args, '--verify-only').returncode, 0)

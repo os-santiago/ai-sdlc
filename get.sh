@@ -108,15 +108,23 @@ main() {
     printf '%s\n' "$dir"
     return 0
   fi
-  # Python never reads or writes bytecode inside the checkout: an in-tree
-  # __pycache__ (not covered by the checks above) is ignored.
-  export PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$dir/.git/ai-sdlc-no-pycache"
+  # Run from inside the verified directory, checked once more as ".": from
+  # here on a rename of $dir or its parents cannot redirect what runs (and
+  # check_ancestors leaves only this user's own processes able to do one).
+  cd -- "$dir" || fail 'source-dir-race' "cannot enter $dir"
+  [ "$(pwd -P)" = "$(cd -P -- "$dir" 2>/dev/null && pwd -P)" ] ||
+    fail 'source-dir-race' "$dir changed while it was being entered"
+  verify_checkout . "$commit"
+  # Python never writes bytecode, and reads it only from a prefix that does
+  # not exist (inside .git, checked absent above), so an in-tree __pycache__
+  # (not covered by the status check) is never used.
+  export PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$PWD/.git/$NO_PYCACHE"
   # Piped through bash, standard input is the script itself: give the
   # installer the terminal so quickstart can ask its questions.
   if [ ! -t 0 ] && { true </dev/tty; } 2>/dev/null; then
-    exec bash "$dir/install.sh" "$@" </dev/tty
+    exec bash ./install.sh "$@" </dev/tty
   fi
-  exec bash "$dir/install.sh" "$@"
+  exec bash ./install.sh "$@"
 }
 
 usage() {
@@ -160,19 +168,32 @@ verify_checkout() {
     fail 'source-dir-mismatch' "$dir is at $head, expected $commit; remove it or choose --dir"
   [ -f "$dir/install.sh" ] && [ ! -L "$dir/install.sh" ] ||
     fail 'installer-missing' "$dir has no regular install.sh"
+  [ ! -e "$dir/.git/$NO_PYCACHE" ] && [ ! -L "$dir/.git/$NO_PYCACHE" ] ||
+    fail 'source-dir-modified' "$dir/.git/$NO_PYCACHE exists; remove the checkout or choose --dir"
 }
 
-# A parent others can write to must be sticky (like /tmp), so they cannot
-# rename or replace entries this user creates in it. Group write is fine only
-# for the user's own private group (the umask 002 convention).
-check_parent() {
-  local parent="$1" private=''
+# Every directory from the filesystem root down to the parent (resolved
+# physically, so a symlinked ~/.local/share is followed) must be owned by
+# this user or root, and not writable by others unless sticky (like /tmp).
+# Group write is fine only for the user's own private group (umask 002).
+# Then no other user can rename or replace the checkout or its parents.
+check_ancestors() {
+  local path uid private=''
+  path="$(cd -P -- "$1" 2>/dev/null && pwd -P)" ||
+    fail 'source-dir-unsafe' "$1 is not a reachable directory; choose a --dir under your home"
+  uid="$(id -u)"
   if [ "$(id -gn 2>/dev/null)" = "$(id -un 2>/dev/null)" ]; then private="$(id -g)"; fi
-  if [ -n "$(find "$parent" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ] ||
-    { [ -n "$(find "$parent" -maxdepth 0 -perm -0020 ! -perm -1000 2>/dev/null)" ] &&
-      { [ -z "$private" ] || [ -z "$(find "$parent" -maxdepth 0 -group "$private" 2>/dev/null)" ]; }; }; then
-    fail 'source-dir-unsafe' "$parent is writable by other users and not sticky; choose a --dir under your home"
-  fi
+  while :; do
+    [ -n "$(find "$path" -maxdepth 0 \( -user "$uid" -o -user 0 \) 2>/dev/null)" ] ||
+      fail 'source-dir-unsafe' "$path is owned by another user; choose a --dir under your home"
+    if [ -n "$(find "$path" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ] ||
+      { [ -n "$(find "$path" -maxdepth 0 -perm -0020 ! -perm -1000 2>/dev/null)" ] &&
+        { [ -z "$private" ] || [ -z "$(find "$path" -maxdepth 0 -group "$private" 2>/dev/null)" ]; }; }; then
+      fail 'source-dir-unsafe' "$path is writable by other users and not sticky; choose a --dir under your home"
+    fi
+    [ "$path" != / ] || break
+    path="$(dirname -- "$path")"
+  done
 }
 
 # An existing directory is reused only when it is exactly the expected,
@@ -180,7 +201,7 @@ check_parent() {
 # Ignored files count too, except __pycache__ (never read: PYTHONPYCACHEPREFIX).
 verify_existing() {
   local dir="$1" commit="$2" changes
-  check_parent "$(dirname -- "$dir")"
+  check_ancestors "$(dirname -- "$dir")"
   verify_checkout "$dir" "$commit"
   changes="$("${GIT[@]}" -C "$dir" status --porcelain --ignored=matching --untracked-files=all |
     grep -Ev '^!! (.*/)?__pycache__/' || true)"
@@ -192,7 +213,7 @@ fetch() {
   local url="$1" ref="$2" commit="$3" dir="$4" parent tmp target actual
   parent="$(dirname -- "$dir")"
   (umask 077 && mkdir -p -- "$parent")
-  check_parent "$parent"
+  check_ancestors "$parent"
   tmp="$(mktemp -d "$parent/.ai-sdlc-get.XXXXXX")"
   # Removed on every exit, so a refused or interrupted fetch leaves nothing.
   GET_TMP="$tmp"
@@ -228,5 +249,6 @@ fetch() {
 
 GET_TMP=''
 GIT=(git)
+NO_PYCACHE='ai-sdlc-no-pycache'
 SHOWN_URL=''
 main "$@"

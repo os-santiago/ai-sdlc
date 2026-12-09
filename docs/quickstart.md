@@ -91,10 +91,13 @@ What `get.sh` guarantees, and what it does not:
    the same. Take the SHA only from the release notes or the repository's
    own `main` history.
 2. **The fetch.** A shallow fetch of exactly that tag or commit, over HTTPS
-   only, into a new temporary directory next to the target. Git runs with
-   your hooks, fsmonitor and submodule settings disabled and no init
-   template. A parent directory other users can write to must be sticky
-   (`source-dir-unsafe`).
+   (or `file://` only when `AI_SDLC_GET_REPOSITORY_URL` names a local
+   mirror or test fixture), into a new temporary directory next to the
+   target. Git runs with your hooks, fsmonitor and submodule settings
+   disabled and no init template. Every directory from `/` down to the
+   target's parent (symlinks resolved) must be owned by you or root and not
+   writable by other users unless sticky, like `/tmp`; group write is
+   accepted only for your own private group (`source-dir-unsafe`).
 3. **The check.** The fetched tag's commit (or the fetched commit) must equal
    the expected full SHA, and the checkout's `HEAD` must equal it too.
    Otherwise it refuses (`commit-mismatch`), deletes the temporary directory
@@ -107,9 +110,14 @@ What `get.sh` guarantees, and what it does not:
    (`source-dir-mismatch`, `source-dir-modified`, `source-dir-foreign`
    otherwise); it is never repaired or replaced. The one exception is
    `__pycache__`: the installer runs with `PYTHONDONTWRITEBYTECODE=1` and
-   `PYTHONPYCACHEPREFIX` pointing outside the tree, so Python never reads
-   bytecode from the checkout.
-4. **The handoff.** Only then does it run `./install.sh` from that checkout.
+   `PYTHONPYCACHEPREFIX` set to a path inside the checkout's `.git` that
+   must not exist (it is checked), so Python neither writes bytecode nor
+   reads any from the checkout's `__pycache__` directories.
+4. **The handoff.** Only then does it enter the checkout, check it once more
+   as the current directory, and run `./install.sh` from there, so renaming
+   the directory or a parent afterwards cannot change what runs. With the
+   ancestor rule above, only your own processes (or root) could rename
+   them at all; `get.sh` does not defend against those.
    The image lock that quickstart resolves from it (`--release`) is checked
    separately against the keyless signatures of the `containers` workflow.
 
