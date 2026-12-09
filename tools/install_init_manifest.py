@@ -80,6 +80,8 @@ MAX_READ = 256 * 1024
 MAX_ENTRIES = 20000
 MAX_DEPTH = 4
 MAX_MODULES = 8
+MAX_SERVICES = 6
+MAX_COMMAND_ARG = 1024
 
 HARNESS = {
     'maven': ['pom.xml', '**/pom.xml', '.mvn/**', 'mvnw', 'mvnw.cmd', '**/src/test/resources/**',
@@ -99,7 +101,8 @@ HARNESS = {
 }
 TEST_GLOBS = {
     'go': ['**/*_test.go'],
-    'python': ['**/test_*.py', '**/*_test.py'],
+    # Exactly what `unittest discover -p 'test_*.py'` runs.
+    'python': ['**/test_*.py'],
     'node': ['**/*.test.*', '**/*.spec.*', '**/__tests__/**', 'test/**', 'tests/**'],
 }
 NODE_SOURCE_DIRS = ('src', 'lib', 'app', 'test', 'tests', '__tests__')
@@ -108,11 +111,19 @@ NODE_SOURCE_FALLBACK = ['**/*.js', '**/*.jsx', '**/*.mjs', '**/*.cjs', '**/*.ts'
 
 # ---------------------------------------------------------------- reading ---
 
+def _direct(path):
+    """Whether no component of path is a symbolic link. Callers build paths
+    from the resolved checkout root, so a link anywhere below it (a linked
+    .github/workflows directory, a linked module) makes the real path differ
+    and is refused: a checkout may point anywhere."""
+    return os.path.realpath(path) == os.path.abspath(path)
+
+
 def _read(path):
-    """Bounded text of a regular file inside the checkout, or ''. Symbolic
-    links are not followed: a checkout may point anywhere."""
+    """Bounded text of a regular file inside the checkout, or ''. No
+    component of the path may be a symbolic link."""
     try:
-        if path.is_symlink() or not path.is_file():
+        if not _direct(path) or not path.is_file():
             return ''
         with path.open('rb') as stream:
             return stream.read(MAX_READ).decode('utf-8', 'replace')
@@ -123,14 +134,20 @@ def _read(path):
 def _walk(root):
     """Repository-relative POSIX paths of regular files, bounded in depth and
     count, skipping dependency and build output directories."""
-    found, stack = [], [(root, 0)]
-    while stack and len(found) < MAX_ENTRIES:
+    found, stack, inspected = [], [(root, 0)], 0
+    while stack and inspected < MAX_ENTRIES:
         directory, depth = stack.pop()
+        entries = []
         try:
-            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+            with os.scandir(directory) as scan:
+                for entry in scan:
+                    inspected += 1
+                    entries.append(entry)
+                    if inspected >= MAX_ENTRIES:
+                        break
         except OSError:
             continue
-        for entry in entries:
+        for entry in sorted(entries, key=lambda e: e.name):
             if entry.is_symlink():
                 continue
             if entry.is_dir():
@@ -191,13 +208,13 @@ def _maven_modules(root, files):
     pom = _xml(_read(root / 'pom.xml'))
     candidates = []
     if pom is not None:
-        declared = [m.text for m in pom.iter('module') if m.text]
-        for module in declared:
-            module = _clean_module(module)
+        declared = dict.fromkeys(_clean_module(m.text) for m in pom.iter('module') if m.text)
+        for module in list(declared)[:4 * MAX_MODULES]:
             if module is None:
                 continue
             nested = _xml(_read(root / module / 'pom.xml'))
-            children = [m.text for m in nested.iter('module') if m.text] if nested is not None else []
+            children = list(dict.fromkeys(m.text for m in nested.iter('module') if m.text))[:4 * MAX_MODULES] \
+                if nested is not None else []
             if children:
                 candidates += [_clean_module(module + '/' + c) for c in children]
             candidates.append(module)
@@ -238,7 +255,7 @@ def inspect_repository(root):
         {'ecosystems': [...in preference order...], 'modules': {ecosystem: [...]},
          'files': count, 'workflowChecks': [...], 'compose': [...service images...]}
     """
-    root = Path(root)
+    root = Path(root).resolve()
     files = _walk(root)
     names = set(files)
     found = []
@@ -267,6 +284,8 @@ def _workflow_checks(root):
     its id), read with an indentation scan: no YAML library is needed."""
     checks = []
     directory = root / '.github' / 'workflows'
+    if not _direct(directory):
+        return checks
     try:
         workflows = sorted(p for p in directory.iterdir() if p.suffix in ('.yml', '.yaml'))
     except OSError:
@@ -371,15 +390,38 @@ def _set_env(env, name, value, notes):
     env[name] = value
 
 
-def _junit_merge(report_dirs):
-    """A POSIX sh fragment that merges JUnit XML reports into one file."""
-    sources = ' '.join(d + '/TEST-*.xml' for d in report_dirs)
-    return ("{ echo '<testsuites>'; for f in %s; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; "
-            "echo '</testsuites>'; } > %s" % (sources, JUNIT_REPORT))
+def _jvm_script(ecosystem, root, modules, report):
+    """One sh -c script that runs every module's tests (Maven: one
+    `mvn -f <module>/pom.xml` each, since a reactor selection is refused with a
+    dependency cache; Gradle: one wrapper run of the selected test tasks), fails
+    when any module fails, and merges the JUnit reports into one file."""
+    listed = ' '.join(modules)
+    if ecosystem == 'maven':
+        run = ('s=0; for m in $M; do mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=%s '
+               '-f "$m/pom.xml" test || s=1; done' % DEPENDENCY_CACHE)
+    else:
+        tasks = ' '.join(':test' if m == '.' else ':' + m.replace('/', ':') + ':test' for m in modules)
+        run = 's=0; sh ./gradlew --offline --no-daemon %s || s=1' % tasks
+    merge = ("{ echo '<testsuites>'; for m in $M; do for f in \"$m\"/%s/TEST-*.xml; do [ -f \"$f\" ] && "
+             "sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > %s" % (report, JUNIT_REPORT))
+    return "M='%s'; %s; %s; exit $s" % (listed, run, merge)
+
+
+def _fit_modules(ecosystem, root, modules, notes):
+    """The leading modules whose script fits one command argument."""
+    report = 'target/surefire-reports' if ecosystem == 'maven' else 'build/test-results/test'
+    kept = list(modules)
+    while len(kept) > 1 and len(_jvm_script(ecosystem, root, kept, report).encode()) > MAX_COMMAND_ARG:
+        kept.pop()
+    if len(kept) < len(modules):
+        notes.append('Only %d of %d modules fit one verification command; pass --module to choose.'
+                     % (len(kept), len(modules)))
+    return kept
 
 
 def _jvm(ecosystem, root, modules, notes):
     """verification, publication and testGlobs of a Maven or Gradle repository."""
+    modules = _fit_modules(ecosystem, root, modules, notes)
     env, services, taken = {}, [], set()
     report = 'target/surefire-reports' if ecosystem == 'maven' else 'build/test-results/test'
     harness = list(HARNESS[ecosystem])
@@ -399,6 +441,10 @@ def _jvm(ecosystem, root, modules, notes):
                              'credentials) or exclude those tests.' % (module, what))
         source = _datasource(root / _prefix(module), text)
         if source is None:
+            continue
+        if len(services) == MAX_SERVICES:
+            notes.append('%s also needs PostgreSQL, but a manifest declares at most %d services: verify fewer modules '
+                         '(--module) or share one database.' % (module, MAX_SERVICES))
             continue
         kind, database, framework = source
         name = _service_name(module, taken)
@@ -424,24 +470,14 @@ def _jvm(ecosystem, root, modules, notes):
                                                  'Dev Services' if framework == 'quarkus' else 'the datasource'))
     if quarkus:
         harness.append('**/src/main/resources/import.sql')
-    if ecosystem == 'maven':
-        steps = []
-        for index, module in enumerate(modules):
-            pom = _prefix(module) + 'pom.xml'
-            steps.append('mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=%s -f %s test; s%d=$?'
-                         % (DEPENDENCY_CACHE, pom, index))
-        script = '; '.join(steps)
-    else:
+    script = _jvm_script(ecosystem, root, modules, report)
+    if ecosystem == 'gradle':
         if not (root / 'gradlew').is_file():
             notes.append('No Gradle wrapper (gradlew) was found: the command needs one, or a toolchain image with '
                          'Gradle; edit verification.command.')
-        script = 'sh ./gradlew --offline --no-daemon test; s0=$?'
         notes.append('Gradle runs offline: the Gradle distribution and every dependency must already be in the '
                      'toolchain image (for example a GRADLE_USER_HOME baked into it, set in verification.env). '
                      'The pinned eclipse-temurin image has only the JDK. The dependency cache supports Maven and npm.')
-    checks = range(len(modules)) if ecosystem == 'maven' else [0]
-    script += '; ' + _junit_merge([_prefix(m) + report for m in modules])
-    script += '; ' + '; '.join('[ $s%d = 0 ] || exit 1' % i for i in checks) + '; exit 0'
     verification = {'image': IMAGES[ecosystem], 'command': ['sh', '-c', script], 'timeoutSeconds': 600,
                     'cpu': '2', 'memory': '3Gi', 'ephemeralStorage': '2Gi', 'network': 'none',
                     'result': {'exitCode': True, 'junitPath': JUNIT_REPORT}, 'repeat': 1,
@@ -470,8 +506,14 @@ def _jvm(ecosystem, root, modules, notes):
 
 
 def _go(root, notes):
-    env = {'GOTOOLCHAIN': 'local', 'GOFLAGS': '-mod=vendor' if (root / 'vendor' / 'modules.txt').is_file() else '-mod=mod'}
-    if env['GOFLAGS'] == '-mod=mod' and re.search(r'^require\b', _read(root / 'go.mod'), re.M):
+    env = {'GOTOOLCHAIN': 'local'}
+    if (root / 'go.work').is_file():
+        # Workspace mode refuses -mod=mod; it resolves modules from go.work.
+        notes.append('go.work puts Go in workspace mode: GOFLAGS is left unset; check that every workspace module '
+                     'resolves offline.')
+    else:
+        env['GOFLAGS'] = '-mod=vendor' if (root / 'vendor' / 'modules.txt').is_file() else '-mod=mod'
+    if env.get('GOFLAGS') == '-mod=mod' and re.search(r'^require\b', _read(root / 'go.mod'), re.M):
         notes.append('go.mod requires external modules but there is no vendor directory: tests run offline, so '
                      'vendor them (go mod vendor) or use a toolchain image with a populated module cache.')
     verification = {'image': IMAGES['go'], 'command': ['go', 'test', './...'], 'timeoutSeconds': 120, 'cpu': '500m',
@@ -531,6 +573,9 @@ def _python(root, notes):
                     'timeoutSeconds': 120, 'cpu': '500m', 'memory': '512Mi', 'ephemeralStorage': '1Gi',
                     'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
                     'testGlobs': list(TEST_GLOBS['python']), 'harnessGlobs': list(HARNESS['python'])}
+    if any(re.search(r'(^|/)[^/]+_test\.py$', f) for f in _walk(root)):
+        notes.append('Files named *_test.py are not run by unittest discovery (test_*.py) and are not counted as '
+                     'tests; rename them or change verification.command and testGlobs together.')
     notes.append('unittest output is not JUnit, so decisions are weak (the reviewer judges them).')
     # Root-level modules could shadow the test runner (see the Python example).
     return verification, {'allow': ['**/*.py'], 'deny': ['*.py']}
@@ -554,7 +599,7 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
     repository = repository.lower()
     if not project_install.REPOSITORY.fullmatch(repository) or repository in project_install.REFERENCES:
         raise ValueError('A project manifest needs OWNER/REPO that is not a built-in reference')
-    root = Path(root)
+    root = Path(root).resolve()
     found = inspect_repository(root)
     notes = []
     if ecosystem is None:
@@ -582,7 +627,7 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
                          % (MAX_MODULES, len(selected)))
             selected = selected[:MAX_MODULES]
         # A root aggregator with modules is built per module; the root alone only when it has its own tests.
-        if len(selected) > 1 and '.' in selected and ecosystem == 'maven':
+        if not modules and len(selected) > 1 and '.' in selected and ecosystem == 'maven':
             selected.remove('.')
         verification, publication = _jvm(ecosystem, root, selected, notes)
     else:
@@ -715,6 +760,11 @@ def validate_manifest(manifest):
             and 1 <= p['maxChangedFiles'] <= 200 and 1 <= p['maxChangedBytes'] <= 4 * 1024 * 1024
             and 1 <= p['maxFileBytes'] <= p['maxChangedBytes'], 'publication')
     m = manifest['merge']
+    require(isinstance(m.get('required'), list) and 0 < len(m['required']) <= 16 and all(
+        isinstance(c, dict) and set(c) == {'context', 'appID'} and isinstance(c['context'], str)
+        and 0 < len(c['context'].encode()) <= 128 and not _hidden(c['context'])
+        and type(c['appID']) is int and c['appID'] >= 1 for c in m['required'])
+        and len({c['context'] for c in m['required']}) == len(m['required']), 'merge.required')
     require(isinstance(m, dict) and set(m) == {'rulesetID', 'required', 'strictChecks', 'resolveThreads', 'humanApprovals'}
             and m['strictChecks'] is True and m['resolveThreads'] is True and m['humanApprovals'] == 0,
             'the merge floor (strict checks, resolved threads, zero human approvals)')
@@ -746,7 +796,9 @@ def write_manifest(path, manifest, notes, force=False):
     path = Path(path)
     review = path.with_name(path.name + '.review.md')
     for target in (path, review):
-        if target.is_symlink() or (target.exists() and not force):
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError('Refusing to write ' + str(target) + ': not a regular file')
+        if target.exists() and not force:
             raise ValueError('Refusing to overwrite ' + str(target) + '; add --force')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(manifest, indent=2) + '\n')

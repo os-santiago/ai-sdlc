@@ -172,9 +172,11 @@ class GoldenProposalTests(unittest.TestCase):
         # One mvn -f per module (a reactor selection is refused with the cache);
         # the UI module has no tests and is not verified.
         script = v['command'][2]
-        self.assertEqual(script.count('mvn -B -o -C'), 3)
+        self.assertTrue(script.startswith("M='rest-villains rest-heroes rest-fights'; "))
+        self.assertIn('-f "$m/pom.xml" test || s=1', script)
         self.assertNotIn('-pl', script.split())
         self.assertNotIn('ui-super-heroes', script)
+        self.assertTrue(script.endswith('exit $s'))
         self.assertEqual(v['result']['junitPath'], 'ai-sdlc-junit.xml')
         self.assertIn('**/src/main/resources/import.sql', v['harnessGlobs'])
         self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
@@ -218,6 +220,89 @@ class GoldenProposalTests(unittest.TestCase):
             target.symlink_to(secret)
             manifest, _ = init.propose_manifest('example/gradle-spring', root)
             self.assertNotIn('leaked', json.dumps(manifest))
+
+
+class ReviewFindingTests(unittest.TestCase):
+    """Edge cases found in review of #1115."""
+
+    def propose(self, files, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            return init.propose_manifest('example/edge', materialize(files, directory), **options)
+
+    def test_linked_workflow_directory_is_not_read(self):
+        with tempfile.TemporaryDirectory() as outside, tempfile.TemporaryDirectory() as directory:
+            Path(outside, 'x.yml').write_text(WORKFLOW % ('outside-job', ''))
+            root = materialize({'go.mod': 'module x\n', 'a_test.go': 'package x\n'}, directory)
+            (root / '.github').mkdir()
+            (root / '.github' / 'workflows').symlink_to(outside)
+            manifest, _ = init.propose_manifest('example/edge', root)
+            self.assertEqual(manifest['merge']['required'][0]['context'], 'test')
+
+    def test_many_modules_fit_one_command_argument(self):
+        files = {'pom.xml': pom('root', modules=list('abcdefgh'), packaging='pom')}
+        for name in 'abcdefgh':
+            files[name + '/pom.xml'] = pom(name)
+            files[name + '/src/test/java/T.java'] = 'class T {}\n'
+        manifest, _ = self.propose(files)
+        self.assertLessEqual(len(manifest['verification']['command'][2].encode()), 1024)
+        self.assertEqual(len(manifest['verification']['testGlobs']), 8)
+        long = {'pom.xml': pom('root', modules=['module-with-a-rather-long-name-' + 'x' * 100 + '-%d' % i for i in range(8)],
+                               packaging='pom')}
+        for i in range(8):
+            name = 'module-with-a-rather-long-name-' + 'x' * 100 + '-%d' % i
+            long[name + '/pom.xml'] = pom('m%d' % i)
+            long[name + '/src/test/java/T.java'] = 'class T {}\n'
+        manifest, notes = self.propose(long)
+        self.assertLessEqual(len(manifest['verification']['command'][2].encode()), 1024)
+        self.assertTrue(any('fit one verification command' in n for n in notes))
+
+    def test_services_are_capped(self):
+        files = {'settings.gradle': 'include ' + ', '.join("'m%d'" % i for i in range(7)) + '\n', 'gradlew': ''}
+        for i in range(7):
+            files['m%d/build.gradle' % i] = ("implementation 'org.springframework.boot:spring-boot-starter'\n"
+                                             "runtimeOnly 'org.postgresql:postgresql'\n")
+            files['m%d/src/test/java/T.java' % i] = 'class T {}\n'
+        manifest, notes = self.propose(files)
+        self.assertEqual(len(manifest['verification']['services']), 6)
+        self.assertTrue(any('at most 6 services' in n for n in notes))
+
+    def test_gradle_runs_only_selected_modules(self):
+        files = {'settings.gradle': "include 'app', 'integration'\n", 'gradlew': '',
+                 'app/build.gradle': '', 'app/src/test/java/T.java': '',
+                 'integration/build.gradle': '', 'integration/src/test/java/T.java': ''}
+        manifest, _ = self.propose(files, modules=['app'])
+        script = manifest['verification']['command'][2]
+        self.assertIn(':app:test', script)
+        self.assertNotIn('integration', script)
+
+    def test_explicit_root_module_is_kept(self):
+        files = {'pom.xml': pom('root', modules=['app']), 'src/test/java/T.java': '',
+                 'app/pom.xml': pom('app'), 'app/src/test/java/T.java': ''}
+        manifest, _ = self.propose(files, modules=['.', 'app'])
+        self.assertEqual(manifest['verification']['testGlobs'], ['src/test/**', 'app/src/test/**'])
+
+    def test_go_workspace_leaves_module_mode_unset(self):
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'go.work': 'use .\n', 'a_test.go': ''})
+        self.assertNotIn('GOFLAGS', manifest['verification']['env'])
+        self.assertTrue(any('go.work' in n for n in notes))
+
+    def test_python_test_globs_match_what_runs(self):
+        manifest, notes = self.propose({'setup.py': '', 'pkg/math_test.py': '', 'pkg/test_x.py': ''})
+        self.assertEqual(manifest['verification']['testGlobs'], ['**/test_*.py'])
+        self.assertTrue(any('*_test.py' in n for n in notes))
+
+    def test_check_context_is_bounded_in_bytes(self):
+        with self.assertRaisesRegex(ValueError, 'merge.required'):
+            self.propose({'go.mod': 'module x\n', 'a_test.go': ''}, check='\u00e1' * 65)
+
+    def test_review_target_must_be_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(FIXTURES['go'], Path(directory, 'repo'))
+            output = Path(directory, 'x.project.json')
+            Path(str(output) + '.review.md').mkdir()
+            with self.assertRaisesRegex(ValueError, 'not a regular file'):
+                init.init_manifest('example/x', path=root, output=output, force=True)
+            self.assertFalse(output.exists())
 
 
 class ValidationTests(unittest.TestCase):
@@ -280,6 +365,10 @@ class OutputTests(unittest.TestCase):
                 self.assertEqual(init.main(['--repository', 'example/calc', '--path', str(root),
                                             '--output', str(output)]), 0)
             self.assertIn('REVIEW BEFORE USE', stderr.getvalue())
+            # The notes themselves, read from the written review file.
+            review = Path(str(output) + '.review.md').read_text()
+            self.assertIn(review, stderr.getvalue())
+            self.assertIn('merge.rulesetID is a placeholder', stderr.getvalue())
             self.assertEqual(json.loads(stdout.getvalue())['manifest'], str(output))
 
     def test_shallow_clone_without_path(self):

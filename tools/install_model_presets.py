@@ -203,8 +203,17 @@ def _write(path, data, mode, force):
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary, mode)
-        _refuse_existing(path, force)
-        os.replace(temporary, path)
+        if force:
+            _refuse_existing(path, force)
+            os.replace(temporary, path)
+        else:
+            # Publish without replacement: link() fails if another writer
+            # created the destination after the check above.
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                raise ValueError('Refusing to overwrite ' + str(path) + '; add --force') from None
+            temporary.unlink()
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -292,21 +301,24 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
             raise ValueError('The local-bridge preset takes no provider key: the agent CLI keeps its own credentials')
         key = secrets.token_urlsafe(32) if bridge_token else None
     document = build_upstream(preset, credential=key is not None, **settings)
-    credential = bridge = None
-    if key is not None:
-        credential = write_credential(output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE),
-                                      key, force)
-    upstream = write_document(output / UPSTREAM_FILE, document, force=force)
+    credential_path = output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE)
+    config = credential = bridge = None
     if preset == 'local-bridge':
+        # Composed (and so refused) before any file is written.
         parts = urlsplit(document['url'])
         config = bridge_service_config(address=parts.hostname, port=document['port'],
                                        upstream_seconds=document['seconds'], alias=document['model'],
-                                       cli_model=cli_model, binary=binary, token_file=credential,
+                                       cli_model=cli_model, binary=binary,
+                                       token_file=credential_path if key is not None else None,
                                        allowed_clients=bridge_clients, environment=environment,
                                        environment_values=environment_values)
+    if key is not None:
+        credential = write_credential(credential_path, key, force)
+    upstream = write_document(output / UPSTREAM_FILE, document, force=force)
+    if config is not None:
         bridge = write_document(output / BRIDGE_CONFIG_FILE, config, mode=0o600, force=force)
         _check_bridge_config(bridge)
-    notes = preset_notes(preset, document, bridge)
+    notes = preset_notes(preset, document, bridge, environment)
     args = ['--model-upstream', str(upstream)]
     if credential is not None:
         args += ['--model-credential-file', str(credential)]
@@ -315,14 +327,20 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
             'notes': notes}
 
 
-def preset_notes(preset, document, bridge=None):
+def preset_notes(preset, document, bridge=None, environment=()):
     """Next steps for a generated preset (no credential value)."""
     notes = []
     if preset == 'local-bridge':
         notes.append('Start the local model service before installing: python3 '
                      'tools/local_model_service/agent_cli_openai_service.py --config ' + str(bridge))
         notes.append('The service listens only on the kind bridge ' + document['url'].split('/v1/')[0]
-                     + '; create the kind network first (the installer does) or bind after it exists.')
+                     + ', which exists only with the container network "kind": create it first (for example '
+                     '"podman network create kind --subnet 10.89.0.0/24") or pass --bridge-address with the gateway '
+                     'of the existing kind network. The installer probes the service before it creates the cluster.')
+        if 'CLAUDE_CODE_USE_VERTEX' not in (environment or ()):
+            notes.append('The service gives the CLI a minimal environment: for Vertex, pass --pass-env '
+                         'CLAUDE_CODE_USE_VERTEX, ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION and '
+                         'GOOGLE_APPLICATION_CREDENTIALS.')
     if preset == 'anthropic':
         notes.append('Uses the Anthropic OpenAI-compatible endpoint; the gateway benchmark must fit '
                      'T + 20 <= reviewCallSeconds (' + str(document['reviewCallSeconds'])

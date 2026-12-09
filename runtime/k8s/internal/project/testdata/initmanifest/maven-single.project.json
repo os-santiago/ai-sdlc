@@ -7,7 +7,7 @@
     "command": [
       "sh",
       "-c",
-      "mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f pom.xml test; s0=$?; { echo '<testsuites>'; for f in target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; [ $s0 = 0 ] || exit 1; exit 0"
+      "M='.'; s=0; for m in $M; do mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f \"$m/pom.xml\" test || s=1; done; { echo '<testsuites>'; for m in $M; do for f in \"$m\"/target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; exit $s"
     ],
     "timeoutSeconds": 600,
     "cpu": "2",

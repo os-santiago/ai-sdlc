@@ -153,8 +153,12 @@ class GenerateTests(unittest.TestCase):
         summary = presets.generate('local-bridge', self.output, bridge_token=False, bridge_clients=['10.89.0.5'])
         self.assertIsNone(summary['credential'])
         self.assertEqual(summary['document']['credentialSecret'], '')
+        other = Path(self.directory.name, 'other')
         with self.assertRaisesRegex(ValueError, 'token file or allowed client'):
-            presets.generate('local-bridge', Path(self.directory.name, 'other'), bridge_token=False)
+            presets.generate('local-bridge', other, bridge_token=False)
+        # Refused before any file is written, so a corrected retry needs no --force.
+        self.assertFalse(other.exists() and any(other.iterdir()))
+        presets.generate('local-bridge', other, bridge_token=False, bridge_clients=['10.89.0.5'])
 
     def test_never_overwrites_or_follows_links(self):
         presets.generate('anthropic', self.output, key=KEY)
@@ -169,6 +173,19 @@ class GenerateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'symbolic link'):
             presets.write_credential(link / 'model-credential', KEY, force=True)
         self.assertFalse(target.exists())
+
+    def test_a_destination_created_concurrently_is_not_replaced(self):
+        path = self.output / 'model-credential'
+        real_link = os.link
+
+        def racing_link(source, destination):
+            Path(destination).write_text('other writer\n')
+            return real_link(source, destination)
+
+        with patch.object(presets.os, 'link', racing_link), self.assertRaisesRegex(ValueError, 'Refusing'):
+            presets.write_credential(path, KEY)
+        self.assertEqual(path.read_text(), 'other writer\n')
+        self.assertEqual([p.name for p in self.output.iterdir()], ['model-credential'])
 
     def test_nothing_is_written_when_one_file_exists(self):
         self.output.mkdir()

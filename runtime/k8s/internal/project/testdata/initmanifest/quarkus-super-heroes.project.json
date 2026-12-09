@@ -7,7 +7,7 @@
     "command": [
       "sh",
       "-c",
-      "mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-villains/pom.xml test; s0=$?; mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-heroes/pom.xml test; s1=$?; mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-fights/pom.xml test; s2=$?; { echo '<testsuites>'; for f in rest-villains/target/surefire-reports/TEST-*.xml rest-heroes/target/surefire-reports/TEST-*.xml rest-fights/target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; [ $s0 = 0 ] || exit 1; [ $s1 = 0 ] || exit 1; [ $s2 = 0 ] || exit 1; exit 0"
+      "M='rest-villains rest-heroes rest-fights'; s=0; for m in $M; do mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f \"$m/pom.xml\" test || s=1; done; { echo '<testsuites>'; for m in $M; do for f in \"$m\"/target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; exit $s"
     ],
     "timeoutSeconds": 600,
     "cpu": "2",

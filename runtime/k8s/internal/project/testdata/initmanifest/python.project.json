@@ -28,8 +28,7 @@
     },
     "repeat": 2,
     "testGlobs": [
-      "**/test_*.py",
-      "**/*_test.py"
+      "**/test_*.py"
     ],
     "harnessGlobs": [
       "pyproject.toml",

@@ -7,7 +7,7 @@
     "command": [
       "sh",
       "-c",
-      "sh ./gradlew --offline --no-daemon test; s0=$?; { echo '<testsuites>'; for f in app/build/test-results/test/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; [ $s0 = 0 ] || exit 1; exit 0"
+      "M='app'; s=0; sh ./gradlew --offline --no-daemon :app:test || s=1; { echo '<testsuites>'; for m in $M; do for f in \"$m\"/build/test-results/test/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; exit $s"
     ],
     "timeoutSeconds": 600,
     "cpu": "2",
