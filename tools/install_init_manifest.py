@@ -82,6 +82,8 @@ MAX_ENTRIES = 20000
 MAX_DEPTH = 4
 MAX_MODULES = 8
 MAX_SERVICES = 6
+MAX_WORKFLOWS = 64
+MAX_WORKFLOW_BYTES = 2 * 1024 * 1024
 MAX_COMMAND_ARG = 1024
 
 HARNESS = {
@@ -232,6 +234,9 @@ def _maven_modules(root, files):
 
 def _gradle_modules(root):
     text = _read(root / 'settings.gradle') or _read(root / 'settings.gradle.kts')
+    # Commented-out includes declare no project.
+    text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
+    text = re.sub(r'(^|\s)//[^\n]*', r'\1', text)
     candidates = []
     for call in re.findall(r'include\s*\(?([^)\n]*)', text):
         for name in re.findall(r'["\']([^"\']+)["\']', call):
@@ -288,11 +293,24 @@ def _workflow_checks(root):
     if not _direct(directory):
         return checks
     try:
-        workflows = sorted(p for p in directory.iterdir() if p.suffix in ('.yml', '.yaml'))
+        workflows = []
+        for entry in directory.iterdir():
+            if entry.suffix in ('.yml', '.yaml'):
+                workflows.append(entry)
+            if len(workflows) > MAX_WORKFLOWS:
+                break
     except OSError:
         return checks
-    for workflow in workflows:
-        lines = _read(workflow).splitlines()
+    budget = MAX_WORKFLOW_BYTES
+    for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
+        text = _read(workflow)[:budget]
+        budget -= len(text)
+        if budget <= 0:
+            break
+        if not _runs_on_pull_requests(text):
+            # A push-only workflow never reports a check on a pull request.
+            continue
+        lines = text.splitlines()
         in_jobs, job_indent, current = False, None, None
         for line in lines:
             if not line.strip() or line.lstrip().startswith('#'):
@@ -318,6 +336,18 @@ def _workflow_checks(root):
     return checks
 
 
+def _runs_on_pull_requests(text):
+    """Whether a workflow's top-level `on` names pull_request (or
+    pull_request_target / merge_group) events."""
+    block, inside = [], False
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith('#'):
+            inside = bool(re.match(r'["\']?(on|true)["\']?\s*:', line))
+        if inside:
+            block.append(line)
+    return bool(re.search(r'\b(pull_request|pull_request_target|merge_group)\b', '\n'.join(block)))
+
+
 def _compose_images(root):
     images = []
     for name in ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'):
@@ -332,8 +362,8 @@ def _choose_check(checks, notes):
                 return check
     if checks:
         return checks[0]
-    notes.append('No GitHub Actions job was found. merge.required names the check context "test": '
-                 'add a CI job with that name (or edit the context) before installing.')
+    notes.append('No GitHub Actions job that runs on pull requests was found. merge.required names the check '
+                 'context "test": add a pull_request CI job with that name (or pass --check) before installing.')
     return 'test'
 
 
@@ -383,14 +413,6 @@ def _postgres(name, database, port):
     return service
 
 
-def _set_env(env, name, value, notes):
-    if env.get(name, value) != value:
-        notes.append('Modules need different values of %s; the proposal keeps %r. Review the other module\'s '
-                     'datasource (for example a per-module system property).' % (name, env[name]))
-        return
-    env[name] = value
-
-
 def _jvm_script(ecosystem, root, modules, report):
     """One sh -c script that runs every module's tests (Maven: one
     `mvn -f <module>/pom.xml` each, since a reactor selection is refused with a
@@ -427,7 +449,9 @@ def _jvm(ecosystem, root, modules, notes):
     report = 'target/surefire-reports' if ecosystem == 'maven' else 'build/test-results/test'
     harness = list(HARNESS[ecosystem])
     quarkus = False
+    verified = []
     for module in modules:
+        verified.append(module)
         build = 'pom.xml' if ecosystem == 'maven' else ('build.gradle.kts' if (root / _prefix(module) / 'build.gradle.kts').is_file() else 'build.gradle')
         text = _read(root / _prefix(module) / build)
         if 'io.quarkus' in text:
@@ -449,26 +473,36 @@ def _jvm(ecosystem, root, modules, notes):
             continue
         kind, database, framework = source
         name = _service_name(module, taken)
-        taken.add(name)
         port = 5432 + len(services)
         database = database or re.sub(r'[^a-z0-9_]', '_', name[:-3]) + '_test'
-        services.append(_postgres(name, database, port))
         if framework == 'quarkus':
-            _set_env(env, 'QUARKUS_DEVSERVICES_ENABLED', 'false', notes)
-            _set_env(env, 'QUARKUS_DATASOURCE_USERNAME', SERVICE_USER, notes)
-            _set_env(env, 'QUARKUS_DATASOURCE_PASSWORD', SERVICE_PASSWORD, notes)
+            wanted = {'QUARKUS_DEVSERVICES_ENABLED': 'false', 'QUARKUS_DATASOURCE_USERNAME': SERVICE_USER,
+                      'QUARKUS_DATASOURCE_PASSWORD': SERVICE_PASSWORD}
             if kind == 'jdbc':
-                _set_env(env, 'QUARKUS_DATASOURCE_JDBC_URL', 'jdbc:postgresql://localhost:%d/%s' % (port, database), notes)
+                wanted['QUARKUS_DATASOURCE_JDBC_URL'] = 'jdbc:postgresql://localhost:%d/%s' % (port, database)
             else:
-                _set_env(env, 'QUARKUS_DATASOURCE_REACTIVE_URL', 'postgresql://localhost:%d/%s' % (port, database), notes)
+                wanted['QUARKUS_DATASOURCE_REACTIVE_URL'] = 'postgresql://localhost:%d/%s' % (port, database)
         else:
-            _set_env(env, 'SPRING_DATASOURCE_URL', 'jdbc:postgresql://localhost:%d/%s' % (port, database), notes)
-            _set_env(env, 'SPRING_DATASOURCE_USERNAME', SERVICE_USER, notes)
-            _set_env(env, 'SPRING_DATASOURCE_PASSWORD', SERVICE_PASSWORD, notes)
+            wanted = {'SPRING_DATASOURCE_URL': 'jdbc:postgresql://localhost:%d/%s' % (port, database),
+                      'SPRING_DATASOURCE_USERNAME': SERVICE_USER, 'SPRING_DATASOURCE_PASSWORD': SERVICE_PASSWORD}
+        clash = sorted(k for k, v in wanted.items() if env.get(k, v) != v)
+        if clash:
+            # One environment serves every module: a second datasource on the
+            # same variable would point this module at another module's
+            # database, so the module is left out instead.
+            verified.pop()
+            notes.append('%s is not verified: it needs its own %s, which another verified module already sets. '
+                         'Verify it separately (--module %s) in another installation, or give it a per-module '
+                         'setting.' % (module, ', '.join(clash), module))
+            continue
+        env.update(wanted)
+        taken.add(name)
+        services.append(_postgres(name, database, port))
         notes.append('%s: PostgreSQL sidecar %s on localhost:%d (database %s, generated throwaway credentials in '
                      'verification.env and the service env) replaces %s. Check the database name and that the schema '
                      'is created at startup.' % (module, name, port, database,
                                                  'Dev Services' if framework == 'quarkus' else 'the datasource'))
+    modules = verified
     if quarkus:
         harness.append('**/src/main/resources/import.sql')
     script = _jvm_script(ecosystem, root, modules, report)
@@ -561,6 +595,12 @@ def _node(root, notes):
     return verification, {'allow': allow}
 
 
+def _package_path(root, directory):
+    """Whether every directory from the root down to directory is a package."""
+    parts = directory.split('/')
+    return all((root / '/'.join(parts[:i + 1]) / '__init__.py').is_file() for i in range(len(parts)))
+
+
 def _python(root, notes):
     text = ' '.join(_read(root / n) for n in ('pyproject.toml', 'setup.cfg', 'requirements.txt', 'tox.ini'))
     if 'pytest' in text or (root / 'conftest.py').is_file():
@@ -574,7 +614,14 @@ def _python(root, notes):
                     'timeoutSeconds': 120, 'cpu': '500m', 'memory': '512Mi', 'ephemeralStorage': '1Gi',
                     'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
                     'testGlobs': list(TEST_GLOBS['python']), 'harnessGlobs': list(HARNESS['python'])}
-    if any(re.search(r'(^|/)[^/]+_test\.py$', f) for f in _walk(root)):
+    files = _walk(root)
+    hidden = sorted({f.rsplit('/', 1)[0] for f in files if re.search(r'(^|/)test_[^/]*\.py$', f) and '/' in f
+                     and not _package_path(root, f.rsplit('/', 1)[0])})
+    if hidden:
+        notes.append('WARNING: unittest discovery enters only packages, so the tests in %s (no __init__.py on the '
+                     'path) are counted by testGlobs but never run. Add __init__.py files, or change '
+                     'verification.command to run them, before installing.' % ', '.join(hidden[:8]))
+    if any(re.search(r'(^|/)[^/]+_test\.py$', f) for f in files):
         notes.append('Files named *_test.py are not run by unittest discovery (test_*.py) and are not counted as '
                      'tests; rename them or change verification.command and testGlobs together.')
     notes.append('unittest output is not JUnit, so decisions are weak (the reviewer judges them).')
@@ -711,7 +758,8 @@ def validate_manifest(manifest):
     require(isinstance(v, dict) and set(v) <= _VERIFICATION, 'verification fields')
     require(isinstance(v['image'], str) and bool(_PINNED.fullmatch(v['image'])), 'verification.image (pinned digest)')
     require(isinstance(v['command'], list) and 0 < len(v['command']) <= 32 and all(
-        isinstance(a, str) and 0 < len(a) <= 1024 and not _hidden(a) for a in v['command']), 'verification.command')
+        isinstance(a, str) and 0 < len(a.encode()) <= 1024 and not _hidden(a) for a in v['command']),
+        'verification.command')
     require(type(v['timeoutSeconds']) is int and 30 <= v['timeoutSeconds'] <= 600, 'verification.timeoutSeconds')
     require(isinstance(v['cpu'], str) and bool(_CPU.fullmatch(v['cpu'])) and all(
         isinstance(v[k], str) and _BYTES.fullmatch(v[k]) for k in ('memory', 'ephemeralStorage')), 'verification resources')
@@ -802,8 +850,20 @@ def write_manifest(path, manifest, notes, force=False):
         if target.exists() and not force:
             raise ValueError('Refusing to overwrite ' + str(target) + '; add --force')
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2) + '\n')
-    review.write_text(render_notes(manifest, notes))
+    # Both files are written in full first, then published notes first and
+    # manifest last: a manifest on disk always has its notes beside it.
+    staged = []
+    try:
+        for target, text in ((review, render_notes(manifest, notes)), (path, json.dumps(manifest, indent=2) + '\n')):
+            descriptor, name = tempfile.mkstemp(dir=path.parent, prefix='.' + target.name + '.')
+            staged.append(Path(name))
+            with os.fdopen(descriptor, 'w') as stream:
+                stream.write(text)
+        for source, target in zip(staged, (review, path)):
+            os.replace(source, target)
+    finally:
+        for source in staged:
+            source.unlink(missing_ok=True)
     return path, review
 
 

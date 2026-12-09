@@ -484,8 +484,14 @@ def materialize(answers, workdir):
             files['modelCredentialFile'] = Path(generated['modelCredentialFile'])
     if answers.get('generateManifest'):
         proposed = workdir / 'project-manifest.proposed.json'
-        if not proposed.is_file():
-            proposed = Path(seam('manifest')(answers['repository'], output=proposed))
+        review = proposed.with_name(proposed.name + '.review.md')
+        # Only a complete pair (manifest and its notes) counts as proposed.
+        if not (proposed.is_file() and review.is_file()):
+            proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
+            # A generated manifest is a proposal: stop so it is reviewed before
+            # anything is installed; the rerun reuses the (edited) proposal.
+            raise ValueError('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
+                             + ' (notes: ' + str(review) + '), then run the same quickstart command again')
         files['projectManifest'] = proposed
     files.setdefault('images', install.LOCAL / 'images.lock.json')
     return files

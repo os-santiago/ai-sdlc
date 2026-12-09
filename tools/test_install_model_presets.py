@@ -215,6 +215,33 @@ class QuickstartSeamTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'endpoint and model'):
                 presets.write_preset('openai-compatible', Path(directory, 'none'), environ={}, stdin=io.StringIO())
 
+    def test_write_preset_refuses_another_selection_and_resumes_interrupted_sets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'model')
+            presets.write_preset('openai-compatible', output, url='https://models.example.com/v1/chat/completions',
+                                 model='m', environ={}, stdin=io.StringIO())
+            before = sorted((p.name, p.read_bytes()) for p in output.iterdir())
+            with self.assertRaisesRegex(ValueError, 'another model selection'):
+                presets.write_preset('anthropic', output, environ={'ANTHROPIC_API_KEY': KEY}, stdin=io.StringIO())
+            with self.assertRaisesRegex(ValueError, 'another model selection'):
+                presets.write_preset('openai-compatible', output, url='https://models.example.com/v1/chat/completions',
+                                     model='other', environ={}, stdin=io.StringIO())
+            self.assertEqual(sorted((p.name, p.read_bytes()) for p in output.iterdir()), before)
+            # Interrupted after the credential: completed with the same key, no prompt.
+            partial = Path(directory, 'partial')
+            presets.write_credential(partial / 'model-credential', KEY)
+            result = presets.write_preset('anthropic', partial, environ={}, stdin=io.StringIO())
+            self.assertEqual(candidate_install.read_upstream_credential(result['modelCredentialFile']), KEY)
+            self.assertTrue(result['modelUpstream'].is_file())
+            # local-bridge interrupted before its service config: same token kept.
+            bridge = Path(directory, 'bridge')
+            first = presets.write_preset('local-bridge', bridge)
+            token = first['modelCredentialFile'].read_text()
+            first['bridgeConfig'].unlink()
+            again = presets.write_preset('local-bridge', bridge)
+            self.assertEqual(again['modelCredentialFile'].read_text(), token)
+            self.assertTrue(again['bridgeConfig'].is_file())
+
     def test_quickstart_finds_the_seam(self):
         import install_quickstart
         self.assertIs(install_quickstart.seam('model'), presets.write_preset)

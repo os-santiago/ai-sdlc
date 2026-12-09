@@ -109,7 +109,7 @@ FIXTURES = {
         'go.mod': 'module example.com/sample\n\ngo 1.26\n\nrequire golang.org/x/text v0.20.0\n',
         'main.go': 'package main\n',
         'main_test.go': 'package main\n',
-        '.github/workflows/go.yml': 'name: go\non: [push]\njobs:\n  lint:\n    runs-on: ubuntu-latest\n'
+        '.github/workflows/go.yml': 'name: go\non: [push, pull_request]\njobs:\n  lint:\n    runs-on: ubuntu-latest\n'
                                     '    steps:\n      - run: true\n  test:\n    name: Go tests\n'
                                     '    runs-on: ubuntu-latest\n    steps:\n      - run: true\n',
     },
@@ -256,15 +256,68 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertLessEqual(len(manifest['verification']['command'][2].encode()), 1024)
         self.assertTrue(any('fit one verification command' in n for n in notes))
 
-    def test_services_are_capped(self):
-        files = {'settings.gradle': 'include ' + ', '.join("'m%d'" % i for i in range(7)) + '\n', 'gradlew': ''}
-        for i in range(7):
+    def test_modules_sharing_a_datasource_variable_are_not_mixed(self):
+        files = {'settings.gradle': 'include ' + ', '.join("'m%d'" % i for i in range(3)) + '\n', 'gradlew': ''}
+        for i in range(3):
             files['m%d/build.gradle' % i] = ("implementation 'org.springframework.boot:spring-boot-starter'\n"
                                              "runtimeOnly 'org.postgresql:postgresql'\n")
             files['m%d/src/test/java/T.java' % i] = 'class T {}\n'
         manifest, notes = self.propose(files)
-        self.assertEqual(len(manifest['verification']['services']), 6)
-        self.assertTrue(any('at most 6 services' in n for n in notes))
+        v = manifest['verification']
+        self.assertEqual([s['name'] for s in v['services']], ['m0-db'])
+        self.assertEqual(v['testGlobs'], ['m0/src/test/**'])
+        self.assertIn(':m0:test', v['command'][2])
+        self.assertNotIn(':m1:test', v['command'][2])
+        self.assertTrue(any('m1 is not verified' in n and 'SPRING_DATASOURCE_URL' in n for n in notes))
+
+    def test_commented_gradle_includes_are_ignored(self):
+        files = {'settings.gradle': "include 'app'\n// include 'legacy'\n/* include 'old' */\n", 'gradlew': '',
+                 'app/src/test/java/T.java': '', 'legacy/src/test/java/T.java': '', 'old/src/test/java/T.java': ''}
+        manifest, _ = self.propose(files)
+        self.assertEqual(manifest['verification']['testGlobs'], ['app/src/test/**'])
+
+    def test_push_only_workflows_are_not_required(self):
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/release.yml': 'on:\n  push:\n    branches: [main]\n'
+                                        'jobs:\n  build:\n    runs-on: x\n',
+                                        '.github/workflows/pr.yml': 'on:\n  pull_request:\njobs:\n  lint:\n'
+                                        '    runs-on: x\n'})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'lint')
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/release.yml': 'on: [push]\njobs:\n  test:\n    runs-on: x\n'})
+        self.assertTrue(any('runs on pull requests' in n for n in notes))
+
+    def test_python_tests_outside_packages_are_flagged(self):
+        _, notes = self.propose({'setup.py': '', 'tests/test_math.py': ''})
+        self.assertTrue(any(n.startswith('WARNING: unittest discovery') and 'tests' in n for n in notes))
+        _, notes = self.propose({'setup.py': '', 'tests/__init__.py': '', 'tests/test_math.py': ''})
+        self.assertFalse(any(n.startswith('WARNING') for n in notes))
+
+    def test_command_arguments_are_bounded_in_bytes(self):
+        manifest, _ = self.propose({'go.mod': 'module x\n', 'a_test.go': ''})
+        manifest['verification']['command'] = ['go', '\u00e1' * 600]
+        with self.assertRaisesRegex(ValueError, 'verification.command'):
+            init.validate_manifest(manifest)
+        manifest['verification']['command'] = ['go', 'a' * 1024]
+        init.validate_manifest(manifest)
+
+    def test_a_failed_write_leaves_no_manifest_without_notes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'x.project.json')
+            manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': ''})
+            real_replace = os.replace
+            calls = []
+
+            def failing_replace(source, target):
+                calls.append(target)
+                if len(calls) == 2:
+                    raise OSError('disk full')
+                return real_replace(source, target)
+
+            with patch.object(init.os, 'replace', failing_replace), self.assertRaises(OSError):
+                init.write_manifest(output, manifest, notes)
+            self.assertFalse(output.exists())
+            self.assertEqual([p.name for p in Path(directory).iterdir()], ['x.project.json.review.md'])
 
     def test_gradle_runs_only_selected_modules(self):
         files = {'settings.gradle': "include 'app', 'integration'\n", 'gradlew': '',
@@ -396,6 +449,31 @@ class OutputTests(unittest.TestCase):
                 path = init.write_proposal('example/go', Path(directory, 'p.json'), path=root)
             self.assertEqual(json.loads(path.read_text())['repository'], 'example/go')
             self.assertIn('REVIEW BEFORE USE', stderr.getvalue())
+
+    def test_quickstart_stops_after_generating_and_reuses_the_reviewed_pair(self):
+        import install_quickstart
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            calls = []
+
+            def proposal(repository, output, force=False):
+                calls.append(force)
+                output.write_text('{}')
+                output.with_name(output.name + '.review.md').write_text('# REVIEW BEFORE USE')
+                return output
+
+            answers = {'profile': 'maintenance', 'repository': 'example/x', 'generateManifest': True,
+                       'images': str(workdir / 'images.lock.json')}
+            with patch.object(install_quickstart, 'seam', return_value=proposal):
+                with self.assertRaisesRegex(ValueError, 'REVIEW BEFORE USE'):
+                    install_quickstart.materialize(dict(answers), workdir)
+                files = install_quickstart.materialize(dict(answers), workdir)
+                self.assertEqual(files['projectManifest'], workdir / 'project-manifest.proposed.json')
+                self.assertEqual(calls, [True])
+                # A manifest without its notes is not a complete proposal.
+                (workdir / 'project-manifest.proposed.json.review.md').unlink()
+                with self.assertRaisesRegex(ValueError, 'REVIEW BEFORE USE'):
+                    install_quickstart.materialize(dict(answers), workdir)
 
     def test_installer_dispatches_init_manifest(self):
         import install

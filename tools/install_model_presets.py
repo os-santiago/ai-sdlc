@@ -333,37 +333,80 @@ def write_preset(preset, output_dir, force=False, environ=None, stdin=None, **se
     {'modelUpstream': Path, 'modelCredentialFile': Path | None, 'bridgeConfig': Path | None, 'notes': [...]}.
 
     The key comes from ANTHROPIC_API_KEY / OPENAI_API_KEY or a no-echo prompt
-    on a terminal. A rerun reuses files an earlier run wrote (validated
-    again), so an interrupted quickstart can continue without --force.
+    on a terminal. A rerun reuses what an earlier run wrote: a complete set is
+    returned as is, and an interrupted set is completed with its existing
+    credential (never replaced). Files written for another selection (another
+    preset, endpoint or model) are refused, unchanged, unless force.
     openai-compatible needs url= and model= (or the model-upstream command)."""
     output = Path(output_dir)
-    upstream = output / UPSTREAM_FILE
-    if upstream.is_file() and not force:
-        report = public_report(output, preset)
-        credential = report['credential']
-        if credential is not None:
-            candidate_install.read_upstream_credential(credential)
-        if preset == 'local-bridge':
-            _check_bridge_config(report['bridgeConfig'])
-        return {'modelUpstream': upstream, 'modelCredentialFile': Path(credential) if credential else None,
-                'bridgeConfig': Path(report['bridgeConfig']) if report['bridgeConfig'] else None,
-                'notes': report['notes']}
     if preset == 'openai-compatible' and not (settings.get('url') and settings.get('model')):
         raise ValueError('The openai-compatible preset needs an endpoint and model: run ./install.sh model-upstream '
                          'openai-compatible --url URL --model MODEL and pass --model-upstream')
+    upstream = output / UPSTREAM_FILE
+    credential_path = output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE)
+    bridge_path = output / BRIDGE_CONFIG_FILE
     key = None
-    if preset in ('anthropic', 'openai-compatible'):
+    if not force and credential_path.is_file():
+        key = candidate_install.read_upstream_credential(credential_path)
+    if not force and upstream.is_file():
+        try:
+            existing = _validator()(json.loads(upstream.read_text()))
+        except (ValueError, json.JSONDecodeError):
+            raise ValueError('The existing ' + str(upstream) + ' is not a valid upstream document; '
+                             'remove it or pass force') from None
+        expected = build_upstream(preset, credential=bool(existing['credentialSecret']) or preset == 'anthropic',
+                                  **settings)
+        if existing != expected or bool(existing['credentialSecret']) != (key is not None):
+            raise ValueError('The files in ' + str(output) + ' were generated for another model selection; '
+                             'remove them or choose another directory')
+        if preset != 'local-bridge' or bridge_path.is_file():
+            if preset == 'local-bridge':
+                _check_bridge_config(bridge_path)
+            report = public_report(output, preset)
+            return {'modelUpstream': upstream, 'modelCredentialFile': credential_path if key is not None else None,
+                    'bridgeConfig': bridge_path if preset == 'local-bridge' else None, 'notes': report['notes']}
+    if key is None and preset in ('anthropic', 'openai-compatible'):
         name = ANTHROPIC_KEY_ENV if preset == 'anthropic' else OPENAI_KEY_ENV
         stdin = sys.stdin if stdin is None else stdin
         key = read_key(env=name, environ=environ, stdin=stdin,
                        prompt='API key for the model service (not echoed): ' if stdin.isatty() else None)
         if key is None and preset == 'anthropic':
             raise ValueError('The anthropic preset needs a key: set %s or run on a terminal' % name)
-    summary = generate(preset, output, key=key, force=force, **settings)
+    # An interrupted earlier run: complete the set around its existing
+    # credential (rewritten with the same value) without asking again.
+    resume = not force and any(p.exists() for p in (upstream, credential_path, bridge_path))
+    if preset == 'local-bridge':
+        bridge_settings = {k: settings.pop(k) for k in ('bridge_clients', 'binary', 'cli_model', 'environment',
+                                                         'environment_values') if k in settings}
+        if key is not None and resume:
+            summary = _generate_with_token(output, key, bridge_settings, settings)
+        else:
+            summary = generate(preset, output, force=force or resume, **bridge_settings, **settings)
+    else:
+        summary = generate(preset, output, key=key, force=force or resume, **settings)
     return {'modelUpstream': Path(summary['upstream']),
             'modelCredentialFile': Path(summary['credential']) if summary['credential'] else None,
             'bridgeConfig': Path(summary['bridgeConfig']) if summary['bridgeConfig'] else None,
             'notes': summary['notes']}
+
+
+def _generate_with_token(output, token, bridge_settings, settings):
+    """Complete an interrupted local-bridge set around its existing token."""
+    document = build_upstream('local-bridge', credential=True, **settings)
+    parts = urlsplit(document['url'])
+    credential = output / BRIDGE_TOKEN_FILE
+    config = bridge_service_config(address=parts.hostname, port=document['port'], upstream_seconds=document['seconds'],
+                                   alias=document['model'], cli_model=bridge_settings.get('cli_model', BRIDGE_CLI_MODEL),
+                                   binary=bridge_settings.get('binary', 'claude'), token_file=credential,
+                                   allowed_clients=bridge_settings.get('bridge_clients', ()),
+                                   environment=bridge_settings.get('environment', ()),
+                                   environment_values=bridge_settings.get('environment_values'))
+    write_credential(credential, token, force=True)
+    upstream = write_document(output / UPSTREAM_FILE, document, force=True)
+    bridge = write_document(output / BRIDGE_CONFIG_FILE, config, mode=0o600, force=True)
+    _check_bridge_config(bridge)
+    return {'upstream': str(upstream), 'credential': str(credential), 'bridgeConfig': str(bridge),
+            'notes': preset_notes('local-bridge', document, bridge, bridge_settings.get('environment', ()))}
 
 
 def preset_notes(preset, document, bridge=None, environment=()):

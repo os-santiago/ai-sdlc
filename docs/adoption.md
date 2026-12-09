@@ -70,8 +70,9 @@ every variable the CLI needs with `--pass-env`. The values stay in the
 host environment of the service and are not written to the configuration.
 A Claude subscription login needs none of these variables.
 
-It prints the `--model-upstream` and `--model-credential-file` flags to pass
-to `plan` and `local`. `anthropic` uses Anthropic's OpenAI-compatible endpoint
+It prints the flags for `./install.sh local`: `--model-upstream` and, when a
+credential was written, `--model-credential-file`. `plan` takes only
+`--model-upstream`; the credential file is accepted only by `local`. `anthropic` uses Anthropic's OpenAI-compatible endpoint
 (the installation document accepts only the `openai` adapter). `local-bridge`
 also writes the configuration of the
 [local model service](../tools/local_model_service/README.md) and a random
