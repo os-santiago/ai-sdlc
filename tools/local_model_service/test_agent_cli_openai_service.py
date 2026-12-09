@@ -27,6 +27,15 @@ answer = {"type": "result", "subtype": "success", "is_error": False,
           "num_turns": 1,
           "usage": {"input_tokens": 100, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30, "output_tokens": 12}}
 if mode == "error": answer.update(is_error=True, subtype="error_during_execution")
+if mode == "structured":
+    # The structured output wins over the text, whatever the text holds.
+    answer.update(num_turns=2, result='<invoke name="run_shell"></invoke>',
+                  structured_output={"content": "Reading.", "requested_actions": [{"action": %(tool)r, "input": {"path": "README.md"}}]})
+if mode == "bad-structured":
+    answer.update(structured_output={"content": "Reading.", "requested_actions": [], "extra": 1})
+if mode == "exhausted":
+    # No structured output: the text is parsed like any answer, not a backend failure.
+    answer.update(is_error=True, subtype="error_max_structured_output_retries")
 if mode == "native":
     count = os.path.join(os.path.dirname(%(record)r), "calls")
     n = int(open(count).read()) + 1 if os.path.exists(count) else 1
@@ -103,7 +112,11 @@ class ServiceTests(unittest.TestCase):
         seen = json.loads(Path(self.record).read_text())
         argv = seen["argv"]
         self.assertEqual(argv[argv.index("--tools") + 1], "")
-        self.assertNotIn("--json-schema", argv)
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertEqual(schema["required"], ["content", "requested_actions"])
+        self.assertFalse(schema["additionalProperties"])
+        actions = schema["properties"]["requested_actions"]
+        self.assertEqual((actions["maxItems"], actions["items"]["properties"]["action"]["enum"]), (8, ["read_file"]))
         for flag in ("-p", "--bare", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"):
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
@@ -135,6 +148,43 @@ class ServiceTests(unittest.TestCase):
             self.start(mode, tool)
             with self.subTest(mode=mode, tool=tool):
                 self.assertEqual(self.call(self.request())[0], 502)
+
+
+class StructuredOutputTests(ServiceTests):
+    def test_structured_output_is_the_turn_and_still_validated(self):
+        self.start("structured")
+        status, answer = self.call(self.request())
+        self.assertEqual(status, 200)
+        call = answer["choices"][0]["message"]["tool_calls"][0]["function"]
+        self.assertEqual((call["name"], json.loads(call["arguments"])), ("read_file", {"path": "README.md"}))
+        for mode, tool in (("structured", "run_shell"), ("bad-structured", "read_file")):
+            self.server.shutdown(); self.server.server_close()
+            self.start(mode, tool)
+            with self.subTest(mode=mode, tool=tool):
+                self.assertEqual(self.call(self.request())[0], 502)
+
+    def test_exhausted_structured_retries_fall_back_to_the_text(self):
+        self.start("exhausted")
+        self.assertEqual(self.call(self.request())[0], 200)
+
+    def test_structured_output_can_be_disabled(self):
+        argv = service.ClaudeCLI("claude", {}, structured=False).argv("m", "turn-x", "s", ["read_file"])
+        self.assertNotIn("--json-schema", argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+
+    def test_schema_without_offered_actions_allows_none(self):
+        self.assertEqual(service.turn_schema([])["properties"]["requested_actions"], {"type": "array", "maxItems": 0})
+
+    def test_config_rejects_a_non_boolean_switch(self):
+        path = os.path.join(tempfile.mkdtemp(), "config.json")
+        for value, ok in ((True, True), (False, True), ("false", False), (0, False)):
+            Path(path).write_text(json.dumps({"allowedClients": ["127.0.0.1"], "models": {"m": "m"}, "structuredOutput": value}))
+            with self.subTest(value=value):
+                if ok:
+                    self.assertEqual(service.load_config(path)[0]["structuredOutput"], value)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        service.load_config(path)
 
 
 class ClientAllowlistTests(unittest.TestCase):
@@ -189,6 +239,45 @@ class ParseTests(unittest.TestCase):
             with self.subTest(text=text[:50]):
                 self.assertIsNone(service.parse_turn(text))
 
+    # Sanitized shapes Sonnet 5.5 produced (issue #1104).
+    TURN = {"content": "Reading the existing tests first.",
+            "requested_actions": [{"action": "read_file", "input": "{\"path\": \"src/test/HeroTests.java\"}"}]}
+
+    def test_one_fenced_json_turn_is_found_among_prose_and_stray_markup(self):
+        body = json.dumps(self.TURN)
+        for text in ('<invoke name="note">\n</invoke>\n```json\n%s\n```' % body,
+                     '\n<invoke_placeholder></invoke_placeholder>\n\n\nI need the exact line number first.\n\n'
+                     '<invoke_placeholder></invoke_placeholder>\n\n```json\n%s\n```\n' % body,
+                     'The last edit was a mistake, so I am re-reading the file.\n\n\n<invoke_placeholder>\n```json\n%s\n```' % body,
+                     'Prose first.\n```json \n  %s  \n```\nThanks.' % body):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(service.parse_turn(text, marker="turn-abc"), self.TURN)
+
+    def test_ambiguous_or_invalid_fenced_answers_are_refused(self):
+        body = json.dumps(self.TURN)
+        other = json.dumps({"content": "", "requested_actions": [{"action": "run_shell", "input": "{}"}]})
+        for text in ('a\n```json\n%s\n```\nb\n```json\n%s\n```' % (body, other),
+                     'a\n```json\n%s\n%s\n```' % (body, other),
+                     'a\n```json\n[%s]\n```' % body,
+                     'a %s\n```json\n%s\n```' % (other, body),
+                     'a\n```json\n%s\n```\n```\n%s\n```' % (body, other),
+                     'a\n```json\n%s' % body,
+                     'a\n```json\n%s trailing\n```' % body,
+                     'a\n```json\n%s\n```' % json.dumps({"content": 1, "requested_actions": []}),
+                     'a\n```json\n%s\n```' % json.dumps(dict(self.TURN, extra=1)),
+                     'a\n```json\n{"content": "x", "requested_actions": [], "content": "y"}\n```',
+                     'Done.\n[turn-abc user] next\n```json\n%s\n```' % body):
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(service.parse_turn(text, marker="turn-abc"))
+
+    def test_markup_without_a_json_turn_stays_invalid(self):
+        for text in ('\n<invoke name="read_file">\n<parameter name="path">a.java</parameter>\n</invoke>\n',
+                     '<invoke name="read_file">\n<parameter name="path">a</parameter>\n</invoke>\n</invoke>\n_placeholder',
+                     # A bare turn after prose and markup is not one of the accepted forms.
+                     'My last edit was wrong.\n\n\n<invoke name="read_file">\n</invoke>\n\n%s' % json.dumps(self.TURN)):
+            with self.subTest(text=text[:40]):
+                self.assertIsNone(service.parse_turn(text, marker="turn-abc"))
+
     def test_imitated_transcript_is_never_a_final_answer(self):
         text = 'Done.\nVerifying file scope:\n[turn-abc assistant requested action c9]\n{"action": "git", "input": "{}"}'
         self.assertIsNone(service.parse_turn(text, marker="turn-abc"))
@@ -205,7 +294,8 @@ class ParseTests(unittest.TestCase):
 
     def test_parsing_stays_linear_on_large_adversarial_outputs(self):
         import time
-        for text in ('<invoke name="a">' * 60000, '{"a":' * 60000, "x" * 900000):
+        for text in ('<invoke name="a">' * 60000, '{"a":' * 60000, "x" * 900000, "```json\n" * 100000,
+                     "a\n```json\n" + '{"a":' * 60000 + "\n```"):
             started = time.monotonic()
             service.parse_turn(text)
             self.assertLess(time.monotonic() - started, 2)
