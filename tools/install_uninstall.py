@@ -27,6 +27,24 @@ def cached_tools(cache):
     return binaries
 
 
+def verify_identity(run, binaries, state, cluster, ownership):
+    """The live cluster's kube-system UID equals the ownership record."""
+    if not (state / 'kubeconfig').is_file():
+        raise ValueError('The installation kubeconfig of cluster ' + cluster + ' is absent; export it again with '
+                         './install.sh local --cluster ' + cluster + ' (same options), then rerun. uninstall never '
+                         'deletes a cluster it cannot verify')
+    kubectl = [binaries['kubectl'], '--kubeconfig', str(state / 'kubeconfig'), '--context', 'kind-' + cluster,
+               '--request-timeout', '20s']
+    uid = run(kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
+              capture_output=True, check=False)
+    if uid.returncode != 0 or not uid.stdout.strip():
+        raise ValueError('Cannot read the identity of cluster ' + cluster + ' (is it running?); start its node '
+                         'containers and rerun. uninstall never deletes a cluster it cannot verify')
+    if uid.stdout.strip() != ownership.get('clusterUID'):
+        raise ValueError('Cluster ' + cluster + ' differs from its ownership record (recreated outside the '
+                         'installer?); refusing to delete it')
+
+
 def plan(cluster, run=install.run, binaries=None):
     """What --yes would delete, or a ValueError naming why it refuses."""
     state = install.state_dir(cluster)
@@ -59,16 +77,7 @@ def plan(cluster, run=install.run, binaries=None):
         clusters = listed.stdout.split()
         result['otherClusters'] = sorted(name for name in clusters if name != cluster)
         if cluster in clusters:
-            kubectl = [binaries['kubectl'], '--kubeconfig', str(state / 'kubeconfig'), '--context', 'kind-' + cluster,
-                       '--request-timeout', '20s']
-            uid = run(kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
-                      capture_output=True, check=False)
-            if uid.returncode != 0 or not uid.stdout.strip():
-                raise ValueError('Cannot read the identity of cluster ' + cluster + ' (is it running?); start its node '
-                                 'containers and rerun. uninstall never deletes a cluster it cannot verify')
-            if uid.stdout.strip() != ownership.get('clusterUID'):
-                raise ValueError('Cluster ' + cluster + ' differs from its ownership record (recreated outside the '
-                                 'installer?); refusing to delete it')
+            verify_identity(run, binaries, state, cluster, ownership)
             result.update(deleteCluster=True, provider=ownership['provider'], clusterUID=ownership['clusterUID'])
     elif state.is_dir():
         # State without a cluster ownership record: never delete a cluster of
@@ -130,6 +139,10 @@ def main(argv, run=install.run):
     if result['deleteCluster']:
         binaries = cached_tools(install.tool_cache())
         env = dict(os.environ, KIND_EXPERIMENTAL_PROVIDER=result['provider'])
+        # The kind installer holds no state lock to share, so a concurrent
+        # ./install.sh local for this cluster is not excluded (documented);
+        # the identity is checked again immediately before the delete.
+        verify_identity(run, binaries, state, args.cluster, json.loads((state / 'ownership.json').read_text()))
         run([binaries['kind'], 'delete', 'cluster', '--name', args.cluster, '--kubeconfig', str(state / 'kubeconfig')], env=env)
         remaining = run([binaries['kind'], 'get', 'clusters'], env=env, capture_output=True).stdout.split()
         if args.cluster in remaining:

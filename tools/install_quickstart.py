@@ -177,7 +177,9 @@ def validate(answers):
     recorded = answers.get('recorded')
     if recorded is not None and (set(recorded) - {'mergeRulesetID', 'recordedAt', 'receipt'}
                                  or type(recorded.get('mergeRulesetID')) is not int
-                                 or not 0 < recorded['mergeRulesetID'] < 2 ** 31):
+                                 or not 0 < recorded['mergeRulesetID'] < 2 ** 31
+                                 or any(key in recorded and (type(recorded[key]) is not str or not recorded[key])
+                                        for key in ('recordedAt', 'receipt'))):
         raise ValueError('Invalid recorded quickstart result')
     if answers['profile'] == 'delivery':
         if not project_install.REPOSITORY.fullmatch(answers['repository']):
@@ -498,11 +500,44 @@ def manifest_copy(source, answers):
         raise ValueError('The project manifest needs a merge section (docs/operations/project-manifest-installation.md)')
     manifest = copy.deepcopy(manifest)
     recorded = (answers.get('recorded') or {}).get('mergeRulesetID')
+    current = manifest['merge'].get('rulesetID')
+    if recorded is not None and type(current) is int and current not in (RULESET_PLACEHOLDER, recorded):
+        raise ValueError('The source manifest now sets merge.rulesetID %d but quickstart.json recorded %d: set the '
+                         'source to %d, or remove "recorded" from quickstart.json to use %d'
+                         % (current, recorded, recorded, current))
     if recorded is not None:
         manifest['merge']['rulesetID'] = recorded
     elif type(manifest['merge'].get('rulesetID')) is not int or manifest['merge']['rulesetID'] <= 0:
         manifest['merge']['rulesetID'] = RULESET_PLACEHOLDER
     return manifest
+
+
+MARKER = '.quickstart-outputs.json'
+OUTPUTS = ('quickstart.json', 'install.json', 'project-manifest.json')
+
+
+def guard_workdir(workdir, config, sources):
+    """Refuse a working directory quickstart would clobber: it must be new or
+    empty, hold only the --config file being reused, or carry the marker of
+    an earlier quickstart run; no output may be one of the input files."""
+    outputs = [workdir / name for name in OUTPUTS]
+    for output in outputs:
+        for source in sources:
+            if output.resolve() == Path(source).resolve() or (
+                    output.exists() and Path(source).exists() and os.path.samefile(output, source)):
+                raise ValueError('Input %s is the quickstart output %s; choose a new --workdir (quickstart never '
+                                 'writes over its inputs)' % (source, output))
+    if not workdir.exists():
+        return
+    if not workdir.is_dir() or workdir.is_symlink():
+        raise ValueError('--workdir %s is not a plain directory' % workdir)
+    if (workdir / MARKER).is_file():
+        return
+    entries = [entry for entry in workdir.iterdir()]
+    if not entries or (config is not None and len(entries) == 1 and entries[0].resolve() == Path(config).resolve()):
+        return
+    raise ValueError('Working directory %s already holds files quickstart did not write; choose a new or empty '
+                     '--workdir (quickstart writes %s there)' % (workdir, ', '.join(OUTPUTS)))
 
 
 def installation(answers, files, manifest_path):
@@ -585,14 +620,18 @@ def plan_summary(plan):
     return lines
 
 
-def merge_receipt(state, repository, ruleset_id):
-    """The installer's receipt for the merge rule it created or adopted."""
+def merge_receipt(state, repository, ruleset_id, manifest):
+    """The installer's receipt for the merge rule it created or adopted, read
+    with the installer's own reader (owned regular file, never a link) and
+    bound to this manifest's ruleset body."""
+    import github_merge_install
     try:
-        receipt = json.loads((state / 'merge-protection.json').read_text())
+        receipt = github_merge_install.read_receipt(state / 'merge-protection.json')
     except (OSError, ValueError):
         receipt = None
-    if (not isinstance(receipt, dict) or receipt.get('state') != 'ready'
-            or receipt.get('repository') != repository or receipt.get('id') != ruleset_id):
+    if (receipt is None or receipt.get('state') != 'ready'
+            or receipt.get('repository') != repository or receipt.get('id') != ruleset_id
+            or receipt.get('manifestSHA256') != github_merge_install.body_sha256(project_install.ruleset_body(manifest))):
         raise ValueError('The installer reported merge rule %d but its receipt %s does not confirm it; '
                          'set merge.rulesetID by hand only after checking the rule in the repository settings'
                          % (ruleset_id, state / 'merge-protection.json'))
@@ -606,7 +645,7 @@ def install_local(answers, files, paths, local_argv, state):
     except project_install.RulesetIDRequired as needed:
         if (answers.get('recorded') or {}).get('mergeRulesetID') == needed.ruleset_id or 'projectManifest' not in files:
             raise
-        merge_receipt(state, answers['repository'], needed.ruleset_id)
+        merge_receipt(state, answers['repository'], needed.ruleset_id, json.loads(paths['manifest'].read_text()))
         answers['recorded'] = {'mergeRulesetID': needed.ruleset_id,
                                'recordedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                                'receipt': str(state / 'merge-protection.json')}
@@ -661,10 +700,10 @@ def next_steps(answers, console_port):
 def parser():
     result = argparse.ArgumentParser(prog='install.sh quickstart', description=__doc__.splitlines()[0])
     result.add_argument('--config', type=Path, help='Reviewed quickstart.json (written by an earlier run); rerun with it for the same installation')
-    result.add_argument('--workdir', type=Path, help='Where quickstart writes its reviewed files (default: ~/.config/ai-sdlc/quickstart/CLUSTER, or beside --config)')
+    result.add_argument('--workdir', type=Path, help='New or empty directory (or one an earlier quickstart wrote) for the reviewed files (default: beside --config, else ~/.config/ai-sdlc/quickstart/CLUSTER)')
     result.add_argument('--yes', action='store_true', help='Non-interactive: no prompts and no confirmation (CI); every required value must be given')
     result.add_argument('--check', action='store_true', help='Only check the prerequisites, read-only, and exit')
-    result.add_argument('--plan-only', action='store_true', help='Write the reviewed files and show the plan; change nothing on the host or cluster')
+    result.add_argument('--plan-only', action='store_true', help='Write the reviewed files into the working directory and show the plan; no cluster, container or GitHub change')
     result.add_argument('--open-console', action='store_true', help='After a healthy install, port-forward the console in the foreground')
     result.add_argument('--cluster')
     result.add_argument('--repository', help='GitHub OWNER/REPO the installation serves')
@@ -691,14 +730,16 @@ def main(argv, prompt=input, interactive=None):
     if interactive is None:
         interactive = not args.yes and sys.stdin.isatty()
     answers = collect(args, interactive, prompt)
-    if args.config:
+    if args.workdir:
+        workdir = args.workdir.expanduser().resolve()
+    elif args.config:
         workdir = Path(args.config).resolve().parent
-        if args.workdir and args.workdir.resolve() != workdir:
-            raise ValueError('--workdir must be the directory of --config')
     else:
-        workdir = (args.workdir or default_workdir(answers['cluster'])).expanduser().resolve()
-    paths = {'config': Path(args.config).resolve() if args.config else workdir / 'quickstart.json',
-             'installation': workdir / 'install.json', 'manifest': workdir / 'project-manifest.json'}
+        workdir = default_workdir(answers['cluster']).expanduser().resolve()
+    paths = {'config': workdir / 'quickstart.json', 'installation': workdir / 'install.json',
+             'manifest': workdir / 'project-manifest.json'}
+    sources = [answers[key] for key in PATHS if answers.get(key)]
+    guard_workdir(workdir, args.config, sources)
     source_manifest = None
     if answers.get('projectManifest') and Path(answers['projectManifest']).is_file():
         source_manifest = manifest_copy(answers['projectManifest'], answers)
@@ -711,9 +752,13 @@ def main(argv, prompt=input, interactive=None):
         return 1
     if args.check:
         return 0
+    if not args.yes and not interactive and not args.plan_only:
+        raise ValueError('Confirmation needed: rerun with --yes to install non-interactively (or --plan-only)')
 
-    files = materialize(answers, workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+    write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
+    files = materialize(answers, workdir)
+    guard_workdir(workdir, args.config, [str(path) for path in files.values()])
     manifest_path = None
     if files.get('projectManifest'):
         manifest_path = paths['manifest']
@@ -734,7 +779,8 @@ def main(argv, prompt=input, interactive=None):
     if manifest_path and (answers.get('recorded') or {}).get('mergeRulesetID') is None and plan.get('mergeEnabled'):
         print('  merge rule: created on the first run; quickstart records its ID and continues', file=sys.stderr)
     if args.plan_only:
-        print('Plan only: nothing was installed. Rerun without --plan-only to install.', file=sys.stderr)
+        print('Plan only: only the working directory was written; nothing was installed. Rerun without '
+              '--plan-only to install.', file=sys.stderr)
         return 0
     if not args.yes:
         if not interactive:

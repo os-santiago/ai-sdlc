@@ -57,8 +57,11 @@ Enter to keep one. The same run without prompts, for CI or a second machine:
   --project-manifest manifest.json
 ```
 
-`--check` stops after the prerequisite check and `--plan-only` after the plan;
-neither changes the host or a cluster.
+`--check` stops after the prerequisite check and changes nothing.
+`--plan-only` stops after the plan: it writes only the working directory (below)
+and changes no cluster, container or GitHub state. Without a terminal, a run
+needs `--yes` (or `--plan-only`); it refuses right after the prerequisite
+check otherwise.
 
 ## What it does
 
@@ -79,15 +82,21 @@ neither changes the host or a cluster.
    | `image-lock`, `model-upstream`, `model-credential`, `project-manifest` | `*-missing`, `image-lock-invalid` | pass an existing, valid file |
 
    The `gh auth status` output is discarded, never printed.
-2. **Writes the reviewed files** into one working directory,
-   `~/.config/ai-sdlc/quickstart/CLUSTER/` (`$XDG_CONFIG_HOME` if set, or
-   `--workdir`):
+2. **Writes the reviewed files** into one working directory:
+   `--workdir`, else the directory of `--config`, else
+   `~/.config/ai-sdlc/quickstart/CLUSTER/` (`$XDG_CONFIG_HOME` if set). It
+   must be new or empty, hold only the `--config` file being reused, or carry
+   the `.quickstart-outputs.json` marker of an earlier quickstart run; any
+   other directory is refused, and so is an input file (manifest, upstream,
+   credential, image lock) that is one of the outputs, so quickstart never
+   writes over a file it did not create:
    - `quickstart.json`: your answers. Credentials are never in it; only the
      path of the model credential file is recorded.
    - `install.json`: the exact `./install.sh local --config` document
      (`LocalInstallation`).
    - `project-manifest.json`: the installed copy of your manifest. Your
-     source file is never changed.
+     source file is not written (the guard above refuses a working directory
+     where it would be).
 
    It prints the exact command it will run, for example
    `./install.sh local --config …/install.json --github-auth gh-cli --flow-console --model-upstream upstream.json`.
@@ -102,8 +111,12 @@ neither changes the host or a cluster.
    (`~/.local/state/ai-sdlc/CLUSTER/merge-protection.json`), writes it into
    `project-manifest.json` and into `quickstart.json` under `recorded`
    (`mergeRulesetID`, `recordedAt`, `receipt`), prints one line saying so and
-   runs `local` again. If the receipt does not confirm the ID, it stops and
-   says so; nothing is guessed.
+   runs `local` again. The receipt is read like the installer reads it (an
+   owned regular file, never through a link) and must match the repository,
+   the ID and the manifest's ruleset body digest; otherwise quickstart stops
+   and says so; nothing is guessed. If you later set a different
+   `merge.rulesetID` in the source manifest than the recorded one, quickstart
+   reports the conflict instead of choosing one.
 6. **Waits until the runtime is ready** (`--ready-timeout`, default 600
    seconds): the doctor's `kind-cluster`, `nodes`, `runtime-workloads` and
    `flow-console` checks. Then it prints every doctor finding that is not ok,
@@ -121,7 +134,8 @@ neither changes the host or a cluster.
 ```
 
 The same answers produce the same files, and `local` reconciles the existing
-installation. A flag that disagrees with `quickstart.json` is refused; edit
+installation. A hand-written `quickstart.json` passed with `--config` is
+rewritten in normalized form in its working directory. A flag that disagrees with `quickstart.json` is refused; edit
 the file instead, so it always shows what runs. To change scope, edit
 `quickstart.json` (or remove it and answer again) and rerun.
 
@@ -154,6 +168,10 @@ remote change: the GitHub merge rule, the label, issues and pull requests
 stay (the dry run names the ruleset ID), and so does the quickstart working
 directory. A directory with no ownership record is removed without deleting
 any cluster.
+
+The kind installer holds no lock that uninstall could share, so do not run
+`./install.sh local` or `quickstart` for the same cluster while uninstalling;
+uninstall checks the cluster identity again immediately before the delete.
 
 If files written by rootless containers under `shared/` cannot be removed,
 the command names them; remove them with `podman unshare rm -rf PATH`.
