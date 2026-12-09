@@ -210,7 +210,7 @@ them with measured values.
    | `cluster`, `profile`, `repository` | `cluster-missing`, `profile-missing`, `repository-missing` | pass `--cluster`, `--profile`, `--repository` (or answer the prompt) |
    | `model-upstream`, `project-manifest` (`delivery`) | `model-upstream-missing`, `project-manifest-missing` | pass `--model-upstream FILE` or `--model-preset NAME`; `--project-manifest FILE` or `--generate-manifest` |
    | `image-lock`, `model-upstream`, `model-credential`, `project-manifest` | `*-missing`, `image-lock-invalid` | pass an existing, valid file |
-   | `image-lock` (the checkout's own images) | `image-checkout-revision-unknown`, `image-checkout-modified`, `image-checkout-not-on-main`, `image-checkout-no-signed-run`, `image-checkout-run-pending`, `image-checkout-github-auth-required`, `image-checkout-unresolved`, `image-lock-cached-invalid`, `image-revision-changed` | run from a release checkout and pass `--release TAG`, or pass `--images`; wait for a pending run; `gh auth login`; see [release images](#review-stop-and-release-images) |
+   | `image-lock` (the checkout's own images) | `image-checkout-revision-unknown`, `image-checkout-modified`, `image-checkout-not-on-main`, `image-checkout-no-signed-run`, `image-checkout-run-pending`, `image-checkout-github-auth-required`, `image-checkout-unresolved`, `image-lock-cached-invalid`, `image-revision-changed`, `workdir-inside-container-inputs` | run from a release checkout and pass `--release TAG`, or pass `--images`; wait for a pending run; `gh auth login`; a `--workdir` outside the container inputs; see [release images](#review-stop-and-release-images) |
 
    The `gh auth status` output is discarded, never printed.
 2. **Writes the reviewed files** into one working directory:

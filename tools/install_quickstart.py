@@ -394,7 +394,7 @@ def prerequisites(answers, run=install.run, which=shutil.which, version=None, sy
                           if result.returncode == 0 else
                           check('github-auth', 'fail', 'gh-not-authenticated', 'gh is not logged in to github.com',
                                 'run gh auth login as the account that administers '
-                                + answers.get('repository', 'the repository')))
+                                + (answers.get('repository') or 'the repository')))
     try:
         observed = inotify()
         checks.append(check('host-limits', 'ok', 'inotify-limits-sufficient', observed))
@@ -493,6 +493,17 @@ REFUSALS = {'InstallerRevisionUnknown': 'image-checkout-revision-unknown',
             'CachedLockInvalid': 'image-lock-cached-invalid'}
 
 
+class CheckoutImagesUnresolved(ValueError):
+    """An ordinary resolver error (network, unexpected response) for the
+    checkout's images, carried as a named reason like the resolver's refusals."""
+
+    reason = 'CheckoutImagesUnresolved'
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
 def checkout_images(answers):
     """True when the images default to the installer checkout's own commit:
     neither --images nor --release, and the profile installs images that the
@@ -520,6 +531,18 @@ def checkout_modified(root=None, runner=subprocess.run):
     if result.returncode != 0:
         return None
     return [record[3:] for record in result.stdout.split('\0') if len(record) > 3]
+
+
+def inside_container_inputs(path, root=None):
+    """The container input of the checkout that contains path, or None."""
+    import install_images_auto
+    root = Path(root or install.ROOT).resolve()
+    path = Path(path).resolve()
+    for parts in install_images_auto.CONTAINER_INPUTS:
+        source = root.joinpath(*parts)
+        if path == source or source in path.parents:
+            return '/'.join(parts)
+    return None
 
 
 def refusal_check(error, revision):
@@ -570,6 +593,14 @@ def checkout_image_check(answers, workdir=None):
                      % (recorded[:12], revision[:12]),
                      'git checkout %s to reconcile the same installation, or remove resolvedRevision from '
                      'quickstart.json to install the images of %s' % (recorded, revision[:12]))
+    if workdir is not None:
+        inside = inside_container_inputs(workdir)
+        if inside:
+            return check('image-lock', 'fail', 'workdir-inside-container-inputs',
+                         'the working directory %s is inside %s of this checkout; the files quickstart writes there '
+                         'would count as uncommitted changes to the container inputs' % (workdir, inside),
+                         'choose a --workdir outside runtime/k8s, tools, install.sh and .github/workflows/containers.yml '
+                         '(the default ~/.config/ai-sdlc/quickstart/CLUSTER is)')
     modified = checkout_modified()
     if modified is None or modified:
         return check('image-lock', 'fail', 'image-checkout-modified',
@@ -627,8 +658,13 @@ def materialize(answers, workdir):
         revision = installer_revision()
         if revision is None:
             raise ValueError('The installer checkout revision is unknown; ' + IMAGE_REMEDY)
-        lock = Path(seam('images')(None, include_console=bool(answers.get('flowConsole')), include_delivery=False,
-                                   output_dir=checkout_image_dir(workdir, revision)))
+        try:
+            lock = Path(seam('images')(None, include_console=bool(answers.get('flowConsole')), include_delivery=False,
+                                       output_dir=checkout_image_dir(workdir, revision)))
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if hasattr(error, 'reason'):
+                raise   # a named refusal of the resolver
+            raise CheckoutImagesUnresolved(str(error) or type(error).__name__) from None
         release_revision_check(lock, dict(answers, release=revision))
         answers['resolvedRevision'] = revision
         files['images'] = lock

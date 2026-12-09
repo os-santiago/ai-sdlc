@@ -208,6 +208,12 @@ class PrerequisiteFixture(Fixture):
 
 
 class PrerequisiteTests(PrerequisiteFixture):
+    def test_a_null_repository_is_reported_missing_even_when_gh_fails(self):
+        checks = self.run_checks(answers=dict(self.answers, repository=None),
+                                 run=lambda args, **kw: completed(1 if args[0] == 'gh' else 0))
+        self.assertEqual(checks['repository']['reason'], 'repository-missing')
+        self.assertIn('administers the repository', checks['github-auth']['remedy'])
+
     def test_a_ready_host_passes_every_check(self):
         checks = self.run_checks(answers=dict(self.answers, images=str(self.images)))
         self.assertTrue(all(c['status'] == 'ok' for c in checks.values()), checks)
@@ -325,6 +331,13 @@ class CheckoutImageTests(PrerequisiteFixture):
                     self.assertIn('--release TAG', result['remedy'])
                     self.assertIn('--images', result['remedy'])
         self.assertIn('tools/install.py', self.run_checks(modified=['tools/install.py'])['image-lock']['detail'])
+        # A working directory inside the container inputs would make its own output a modification.
+        inside = self.run_checks(workdir=ROOT / 'tools' / 'qs-work', probe=AssertionError)['image-lock']
+        self.assertEqual((inside['status'], inside['reason']), ('fail', 'workdir-inside-container-inputs'))
+        self.assertIn('outside runtime/k8s', inside['remedy'])
+        self.assertIsNone(quickstart.inside_container_inputs(ROOT / 'docs' / 'qs-work'))
+        self.assertEqual(quickstart.inside_container_inputs(ROOT / 'runtime' / 'k8s' / 'x'), 'runtime/k8s')
+        self.assertIsNone(quickstart.inside_container_inputs(ROOT / 'tools-other'))
         with patch.object(quickstart, 'seam', return_value=None):
             self.assertEqual(self.run_checks()['image-lock']['reason'], 'image-resolver-unavailable')
 
@@ -418,6 +431,17 @@ class CheckoutImageTests(PrerequisiteFixture):
         self.assertEqual(status, 1)
         self.assertIn('[fail] image-lock:', output.getvalue())
         self.assertIn('(image-checkout-no-signed-run)', output.getvalue())
+        # An ordinary resolver error (no named refusal) is a failed check too.
+        def unreachable(*args, **kwargs):
+            raise ValueError('GitHub publication read failed')
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=AssertionError('planned')), \
+                patch.object(quickstart, 'seam', return_value=unreachable), \
+                patch.object(quickstart, 'installer_revision', return_value=HEAD), contextlib.redirect_stderr(output):
+            status = quickstart.main(argv + ['--workdir', str(self.root / 'unreachable')], interactive=False)
+        self.assertEqual(status, 1)
+        self.assertIn('GitHub publication read failed (image-checkout-unresolved)', output.getvalue())
 
 
 class QuickstartFlowTests(Fixture):
