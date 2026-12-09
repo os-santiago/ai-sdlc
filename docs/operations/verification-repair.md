@@ -655,9 +655,10 @@ no filter). Nothing is staged or checked out, so no Git attribute or filter
 applies. Any ignored file that predates the snapshot and is not in the baseline
 (normally build output such as `target/`, but also an ignored source file the
 first run wrote) is never opened, kept or restored, so the snapshot stays
-small. A continuation's in-place change to such a file survives the restore
-and can reach the export; only a link or directory put at its path is
-removed. The restore is therefore exact for every other path, not for these. Only a file of its baseline size is hashed (in chunks, within the
+small. A continuation's in-place change to such a file survives the restore;
+only a link or directory put at its path is removed. The restore is therefore
+exact for every other path, not for these. None of them reaches the export:
+the launcher removes them before it exits ([ignored files](#ignored-files-are-not-exported)). Only a file of its baseline size is hashed (in chunks, within the
 snapshot's deadline); any other file is read only when its size fits what is
 left of the 32 MiB, and a larger one refuses the snapshot from its size alone
 (the candidate is labeled). A restore treats a file of another size as
@@ -698,6 +699,55 @@ There is no flag: the check runs only on installations with generator tools
 budgets. It needs the worker image and the controller of this change
 together: an older controller sends no `passed` member, so every edit would
 look unbuilt, and an older controller does not export exit 28.
+
+#### Ignored files are not exported
+
+Issue #1099 (review of #1098). `build_test` and the build check read the
+candidate as `generatortools.GitCandidate` stages it: with the ignore rules of
+the repository and of the generation (`.gitignore` files in the work tree,
+the Git directory's `info/exclude`, and a `core.excludesFile` set in the generation's Git config), so a new file those rules ignore is in
+neither the tool's candidate nor the build check. The export used to read
+every file of the repository, so such a file reached verification, review and
+publication although no `build_test` run and no build check ever saw it.
+
+With generator tools offered, the launcher therefore aligns the export with
+`GitCandidate` before every exit the controller exports (0, 23, 25, 26, 27
+and 28): it removes each file the candidate's ignore rules ignore that is not
+in the baseline commit, and each directory left empty by a removal. The
+exported candidate then holds exactly the files `GitCandidate` stages:
+
+- **Baseline files stay.** A file of the imported source is tracked whatever
+  the rules say, and `GitCandidate` stages its changes, so a generation cannot
+  hide a source change, or a deletion, by ignoring it.
+- **One listing, taken with the rules in place.** The list is one hardened
+  `git ls-files --others --ignored --exclude-standard` against a private index
+  holding the baseline (the snapshot's listing, with every trusted git call's
+  options), so removing an ignored `.gitignore` does not change what is
+  removed. Removals go through an `os.Root` on the repository and never
+  follow a link: an ignored link is removed as a link, and an ignored nested
+  repository (listed as a directory) is removed whole. Listing and removals
+  are bounded by 15 seconds inside the command's own deadline.
+- **A prune that fails is labeled.** If the listing or a removal fails (a
+  listing over 16 MiB, a broken Git directory, the bound), a clean exit
+  becomes the [unbuilt-final-edit exit 28](executor-failure-diagnostics.md#unbuilt-final-edit-exit-28),
+  as when the build check cannot read the candidate: the export may still hold
+  a file no tool run saw. The other exported codes keep their meaning, and
+  their prune is best effort. Exits that are not exported are left alone.
+
+Impact on candidates. Build output in the workspace (a module's `target/`
+written by the local test command of a toolchain, an ignored link) no longer
+reaches the export, where it counted against the 64-change delta bound and
+links refused the whole export. A candidate that legitimately adds a file
+the repository's `.gitignore` ignores (for example a new
+`application-local.properties` under a `*-local.properties` rule) loses that
+file, exactly as `git add -A` and `build_test` already dropped it: the
+verification build sees what the tool built. To ship such a file the
+generator must also change the rule (for example add a `!` negation to the
+`.gitignore`), which is itself part of the reviewed candidate. A generation
+whose only changes were ignored files exports the unchanged source and stops
+as the capture refusal `no-change` (exits 0 and 26), as `worker-exit` (23, 25
+and 28) or as its failed model call (27). Generations without generator tools
+export their workspace as before.
 
 ### Offline missing artifacts
 

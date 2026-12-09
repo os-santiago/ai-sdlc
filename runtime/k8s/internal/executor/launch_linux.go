@@ -286,7 +286,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if end.err == nil && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
 		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
 	}
-	label, err, byStop := end.label, end.err, end.byStop
+	label, err := end.label, end.err
 	// SCC's original termination, for the operator log only (issue #1030):
 	// the exit codes below collapse most of it to 1 or 124. Written on every
 	// end, so a record SCC or its tools wrote is overwritten; a successful
@@ -300,6 +300,21 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// stops during a host suspend, and the wall clock can be stepped. Both
 	// are kept and the classification uses the larger.
 	monotonic, wall := time.Since(started), time.Now().Round(0).Sub(started.Round(0))
+	code := launcherExit(a, p, end, runCtx.Err() != nil, monotonic, wall)
+	// The export holds only what build_test and the build check see (issue
+	// #1099): ignored files the baseline lacks are removed before an
+	// exported exit. Generations without tools keep their workspace as is.
+	if p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
+		code = alignExport(ctx, WorkspaceDirectory, code)
+	}
+	return code
+}
+
+// launcherExit maps how the generation ended to the launcher's exit code.
+// runEnded reports that the run's own time ran out; monotonic and wall are
+// the generation's elapsed time on both clocks.
+func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic, wall time.Duration) int {
+	err, byStop := end.err, end.byStop
 	if err == nil {
 		if p.Version == ReviewProfileVersion && VerifySource(WorkspaceDirectory, a) != nil {
 			return 1
@@ -311,7 +326,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	// SCC killed on the controller's stop, before its own time ran out: the
 	// generation ended on a failed model call, not on an error of its own.
-	if stoppedOnRequest(byStop, err, runCtx.Err() != nil) {
+	if stoppedOnRequest(byStop, err, runEnded) {
 		return ModelFailureExitCode
 	}
 	// A continuation that failed on its own, or that the run's own time
@@ -335,7 +350,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return exit.ExitCode()
 		}
 	}
-	if runCtx.Err() != nil {
+	if runEnded {
 		return 124
 	}
 	return 1

@@ -371,8 +371,10 @@ continuation that failed on its own, or was killed when the run's own time ran
 out, also exits 28, after the launcher tried to restore the finished
 candidate it kept before that continuation. The restore is best effort: if
 it fails, the workspace is exported as it is, which can include the
-continuation's partial edits, and verification decides. It is the launcher's own code, outside SCC's
-documented codes.
+continuation's partial edits, and verification decides. A clean exit also
+becomes 28 when the launcher cannot remove the candidate's ignored new files
+before the export ([ignored files are not exported](verification-repair.md#ignored-files-are-not-exported)).
+It is the launcher's own code, outside SCC's documented codes.
 
 The controller handles it like the [livelock exit 23](#livelock-exit-23): it
 retains the observation (code 28) first, exports and captures with every bound
