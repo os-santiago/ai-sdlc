@@ -24,10 +24,11 @@ Use the same entry point and cluster as the [local installation](../installation
 ```
 
 `--tekton-ci` combines with any profile and is accepted only by `plan`, `local`
-and `status` on the kind platform. The Konflux platform already runs Tekton
-through its operator, and OpenShift provides OpenShift Pipelines; neither is
-modified. The catalog's OpenShift rendering is offline only for now
-([openshift.md](openshift.md#tekton-ci-and-the-vulnerability-intake-offline-rendering)). Tekton is installed after the runtime is ready, so a Tekton failure
+and `status` on the kind and OpenShift platforms. The Konflux platform already
+runs Tekton through its operator and is not supported. On OpenShift the
+OpenShift Pipelines operator provides Tekton: the installer applies only the
+catalog's OpenShift rendering, after a read-only preflight of the operator
+([openshift.md](openshift.md#tekton-ci-on-openshift)). Tekton is installed after the runtime is ready, so a Tekton failure
 leaves the runtime intact and the owned Tekton state in place to reapply. The
 installation report gains a `tektonCI` section only when the option is given.
 

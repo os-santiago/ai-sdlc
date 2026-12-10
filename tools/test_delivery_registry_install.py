@@ -322,29 +322,14 @@ class InstallerTests(unittest.TestCase):
         if stdout is not None:
             self.assertIn(EXTERNAL + "/' + {", stdout.replace('"', "'"))
 
-    # Unit tests of the post-O9 path. Today --delivery requires --tekton-ci,
-    # which the installer refuses on OpenShift until O9 of #1141 lets it plan
-    # the outer loop there (test_internal_is_unreachable_until_o9 pins that
-    # refusal). These two patch the refusal away only to exercise the
-    # delivery-registry code that O9 will make reachable.
+    # Since #1141 O9 the installer plans the outer loop on OpenShift
+    # (--tekton-ci with the OpenShift Pipelines operator), so the internal and
+    # external registries plan there, unpatched. local still refuses both
+    # until the delivery controller reads them (#1147).
     OPENSHIFT = ['--platform', 'openshift', '--kubeconfig', '/nonexistent/kubeconfig', '--context', 'admin']
 
-    def test_internal_is_unreachable_until_o9(self):
-        # Unpatched: when O9 lifts the refusal, this test must change with it
-        # (and openshift.md#delivery-registry gain an installer example).
-        with tempfile.TemporaryDirectory() as directory, patch.object(install, 'tools') as tools, \
-                patch.object(install, 'run') as run:
-            manifest = self.manifest(directory, INTERNAL)
-            for command in ('plan', 'local'):
-                with self.subTest(command=command), self.assertRaisesRegex(
-                        ValueError, '--tekton-ci is not available on OpenShift yet'):
-                    install.main([command, *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
-                                  '--project-manifest', str(manifest), '--delivery', '--delivery-registry', 'internal'])
-            tools.assert_not_called()
-            run.assert_not_called()
-
-    def test_post_o9_internal_plan_renders_its_values_on_openshift(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(install.tekton_ci_install, 'validate_options'):
+    def test_internal_plan_renders_its_values_on_openshift(self):
+        with tempfile.TemporaryDirectory() as directory:
             manifest = self.manifest(directory, INTERNAL)
             values, stdout, plan = self.plan('--delivery-registry', 'internal', manifest=manifest, platform=self.OPENSHIFT)
         self.assertEqual(values['delivery'], {'enabled': True, 'apiServerCIDRs': ['192.0.2.1/32'], 'registryMode': 'internal',
@@ -355,6 +340,8 @@ class InstallerTests(unittest.TestCase):
                      'clusterRole': 'system:image-builder'},
             'pull': {'clusterRole': 'system:image-puller'},
             'roleBindings': ['ai-sdlc-delivery-image-builder', 'ai-sdlc-delivery-image-puller']})
+        self.assertEqual(plan['tektonCI']['platform'], 'openshift')
+        self.assertIn('pipelinesOperator', plan['openshiftPrerequisites'])
         if stdout is not None:
             docs = [d for d in yaml.safe_load_all(stdout) if d]
             names = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in docs}
@@ -362,13 +349,32 @@ class InstallerTests(unittest.TestCase):
                                   ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller'),
                                   ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher')}, names)
 
-    def test_post_o9_local_refuses_internal_before_any_tool(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(install.tekton_ci_install, 'validate_options'), \
-                patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
-            manifest = self.manifest(directory, INTERNAL)
-            with self.assertRaisesRegex(ValueError, 'internal is rendered by plan only'):
-                install.main(['local', *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
-                              '--project-manifest', str(manifest), '--delivery', '--delivery-registry', 'internal'])
+    def test_external_plan_renders_its_values_on_openshift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self.manifest(directory, EXTERNAL)
+            values, _, plan = self.plan('--delivery-registry', 'external', '--delivery-registry-host', EXTERNAL,
+                                        '--delivery-registry-push-secret', 'delivery-push',
+                                        '--delivery-registry-egress-cidr', '203.0.113.0/24', manifest=manifest,
+                                        platform=self.OPENSHIFT)
+        self.assertEqual(values['delivery']['registryMode'], 'external')
+        self.assertEqual(plan['deliveryStation']['registry']['registry'], EXTERNAL)
+        self.assertEqual(plan['tektonCI']['platform'], 'openshift')
+
+    def test_local_refuses_internal_and_external_on_openshift_until_1147(self):
+        # Unpatched: lift this together with the controller support of #1147
+        # (and openshift.md#delivery-registry then gains a local example).
+        with tempfile.TemporaryDirectory() as directory, patch.object(install, 'tools') as tools, \
+                patch.object(install, 'run') as run:
+            for mode in ('internal', 'external'):
+                os.mkdir(os.path.join(directory, mode))
+            cases = {'internal': (self.manifest(os.path.join(directory, 'internal'), INTERNAL), ['--delivery-registry', 'internal']),
+                     'external': (self.manifest(os.path.join(directory, 'external'), EXTERNAL), [
+                         '--delivery-registry', 'external', '--delivery-registry-host', EXTERNAL,
+                         '--delivery-registry-push-secret', 'delivery-push', '--delivery-registry-egress-cidr', '203.0.113.0/24'])}
+            for mode, (manifest, options) in cases.items():
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, mode + r' is rendered by plan only.*#1147'):
+                    install.main(['local', *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
+                                  '--project-manifest', str(manifest), '--delivery', *options])
             tools.assert_not_called()
             run.assert_not_called()
 
