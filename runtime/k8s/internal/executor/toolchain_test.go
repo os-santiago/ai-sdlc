@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-const toolchainImage = "docker.io/library/golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586"
+const toolchainImage = "docker.io/library/golang@sha256:36cfc34f83827376c65008785f9be4be7928cfc9ac6c211f891b5380c15e4f5c"
 
 func toolchainFixture() *Toolchain {
 	return &Toolchain{Image: toolchainImage, Root: "/usr/local/go", Path: []string{"bin"}, Command: []string{"go", "test", "./..."},

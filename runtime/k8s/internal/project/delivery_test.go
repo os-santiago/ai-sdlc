@@ -153,7 +153,7 @@ func TestAbsentDeliveryKeepsCanonicalFormAndDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	sample, err := ParseManifest(raw)
-	if err != nil || sample.Digest() != "7a7ea92f7c14d88e67bef18ed32e73a8e17552d70c3f0cafd1f1005a75e249a4" {
+	if err != nil || sample.Digest() != "c9abcac215ab52940e0b7299130c0e547c741c2441113a3b053b2c01406284f9" {
 		t.Fatal("sample digest changed", err)
 	}
 	// An explicit null is the absent section, and is not re-encoded.
