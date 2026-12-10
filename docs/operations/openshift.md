@@ -172,10 +172,13 @@ production pulls them from it. One option selects that registry: the chart's
 `delivery.registryMode` value, or the installer's `--delivery-registry` flag.
 `tools/delivery_registry.py` holds the model.
 
-On OpenShift, `internal` and `external` are chart values only for now. The
-installer's `--delivery` needs `--tekton-ci`, which the installer refuses on
-OpenShift until it can plan the outer loop there (#1141, item O9). On kind,
-`plan` already renders `external`.
+The installer supports `internal` and `external` through both `plan` and
+`local`. On OpenShift both modes are available; on kind only `external`. The
+delivery controller reads both (#1147). Before any change, `local` with
+`internal` reads the integrated registry's operator configuration, and
+refuses object storage whose blob redirects are still on (see the
+`disableRedirect` prerequisite below). This has not been run on a cluster
+yet: it is covered by unit tests only.
 
 | Mode | Images | Push | Pull | TLS |
 |---|---|---|---|---|
@@ -205,7 +208,16 @@ delivery:
 The installer equivalent of the external values is `--delivery-registry
 external --delivery-registry-host registry.example.net/delivery
 --delivery-registry-push-secret delivery-push --delivery-registry-egress-cidr
-203.0.113.0/24`, accepted by `plan` on kind.
+203.0.113.0/24`. `plan` and `local` accept it on kind and OpenShift. On
+OpenShift they also accept `--delivery-registry internal` (use `local` in
+place of `plan` to install):
+
+```bash
+./install.sh plan --platform openshift --kubeconfig ~/.kube/config --context admin \
+  --repository OWNER/REPO --environment ai-sdlc-production --profile verification \
+  --independent-review --publication --merge --project-manifest manifest.json \
+  --tekton-ci --runtime-class kata --delivery --delivery-registry internal
+```
 
 For `internal`, the operator creates the pusher's token Secret once. The
 cluster fills in the token, so nobody handles its value:
@@ -278,6 +290,9 @@ is not the case today.
 
       Clusters whose registry uses PVC or other non-object storage need no
       change.
+      The registry must also exist: on bare-metal installs its operator
+      starts with `managementState: Removed`. The installer's read-only
+      preflight refuses that state and the redirect case before any change.
     - `external`: TLS verified against the system roots, anonymous (no
       pull credential). Plain HTTP is never a fallback. Only an explicit
       `registryInsecure` admits plain HTTP or an unverified certificate.
@@ -291,12 +306,15 @@ is not the case today.
     for `internal` and `external`.
   - The controller's registry egress.
   - For `internal`, the pusher ServiceAccount and the RoleBindings above.
-- **Prepared but not applied.** For the CI catalog, `delivery_registry.catalog()`
-  (with `push_task()` and `network_policy()`) builds the mode's
-  `oci-image-append` Task: registry prefix, the pusher token or the external
-  Secret mounted only into the push step, and TLS. It also builds the
-  `ai-sdlc-ci-registry` egress: DNS plus the integrated registry pods, or the
-  external networks. No installer step applies these objects yet.
+- **Wired into the Tekton CI install.** For the CI catalog,
+  `delivery_registry.catalog()` (with `push_task()` and `network_policy()`)
+  builds the mode's `oci-image-append` Task: registry prefix, the pusher
+  token or the external Secret mounted only into the push step, and TLS. It
+  also builds the `ai-sdlc-ci-registry` egress: DNS plus the integrated
+  registry pods, or the external networks. The Tekton CI install applies this
+  rewrite when it receives an `internal` or `external` selection
+  (`tekton_ci_install.delivery_catalog`, unit-tested on both platforms):
+  `local` passes the selection to it.
 - **Default unchanged.** With `zot`, which is the default or can be given
   explicitly, the installer adds no values, and the chart render and the CI
   catalog are byte-identical to an installation without the option
@@ -309,33 +327,104 @@ is not the case today.
   - External registries that require a credential to read: the controller
     reads them anonymously, so such a delivery stops as
     `registry-unavailable`.
-  - Activation. `internal` and `external` render as chart values, and on
-    kind `plan` renders `external`. `local` refuses both. The delivery
-    controller supports both modes (#1147): the project validation admits
-    a registry path prefix (the integrated registry of the delivery
-    namespace only), `registry-address` is the registry host, and image
-    facts are read over TLS as above. Activation still needs:
-    - installer planning of the outer loop on OpenShift (O9);
-    - the Tekton install on OpenShift applying `catalog()`.
+  - Live runs. The installer supports `internal` and `external`, through
+    `plan` and `local`, on OpenShift (`internal` and `external`) and kind
+    (`external`). The delivery controller supports both modes (#1147), and
+    the Tekton CI install applies `catalog()`. None of this has been run on
+    a cluster yet: it is covered by unit tests only.
+  - `tools/tekton_ci_run.py maven-image` still accepts only the zot base
+    image and an IPv4 `registry-address`.
 
-## Tekton CI and the vulnerability intake (offline rendering)
+## OLM prerequisites
 
-The outer loop's Tekton CI catalog ([tekton-ci.md](tekton-ci.md)) and the
-vulnerability intake render for OpenShift, but the installer does not apply
-them yet: `./install.sh local --platform openshift --tekton-ci` is refused
-until the installer wiring lands (epic #1141, items O9 and O10). The kind
-rendering is unchanged, byte for byte.
+The installer never installs operators or changes nodes. With `--tekton-ci`,
+`./install.sh plan --platform openshift` prints what the administrator
+installs beforehand, under `openshiftPrerequisites`. `plan` stays offline and
+reads nothing from the cluster:
 
-On OpenShift, the OpenShift Pipelines operator provides Tekton. The installer
-never downloads or applies the upstream release there. Before the installer
-applies the catalog, a read-only preflight
-(`tekton_ci_install.openshift_pipelines_preflight`) checks four things in
-`openshift-pipelines`:
+- `pipelinesOperator`: the OpenShift Pipelines Subscription
+  (`openshift-pipelines-operator-rh` in `openshift-operators`, channel
+  `latest`, `redhat-operators`) and the exact TektonConfig patch for the
+  reviewed feature flags (see below).
+- `sandbox.kata`: OpenShift sandboxed containers (Namespace, OperatorGroup,
+  Subscription `sandboxed-containers-operator`, channel `stable`, and a
+  `KataConfig`). The KataConfig creates RuntimeClass `kata`; select it with
+  `--runtime-class kata`. Kata needs nodes that can run it (bare metal or
+  nested virtualization).
+- `sandbox.crunFallback`: a RuntimeClass with handler `crun`. It is named
+  after `--runtime-class` (`ai-sdlc-offline` by default), the class that the
+  rendered admission policy admits. With `--runtime-class kata` it is named
+  `ai-sdlc-offline` instead, because `kata` belongs to the KataConfig. The
+  policy rendered for `kata` does not admit that class, so to use it, plan
+  and install again with `--runtime-class ai-sdlc-offline`
+  (`runtimeClassOption`). This is for evaluation only: crun gives no kernel
+  sandbox, so candidate code shares the node kernel.
+
+The channel and catalog names are the Red Hat defaults and have not been
+checked on a cluster yet. Confirm them with `oc get packagemanifest` before
+applying.
+
+## Tekton CI on OpenShift
+
+`./install.sh plan|local --platform openshift --tekton-ci` installs the outer
+loop's Tekton CI catalog ([tekton-ci.md](tekton-ci.md)) into the Tekton that
+the OpenShift Pipelines operator provides (epic #1141, items O9 and O10).
+`--vulnerability-intake` adds the vulnerability intake. The kind path is
+unchanged, byte for byte: the kind plan output and the manifests the kind
+install applies were compared against the previous revision, and
+`KindApplyUnchangedTests` and `test_kind_plan_gains_no_openshift_output`
+cover them.
+
+```bash
+./install.sh local --platform openshift --kubeconfig ~/.kube/config --context admin \
+  --cluster my-openshift --repository OWNER/REPO --environment ai-sdlc-production \
+  --profile verification --independent-review --publication --merge \
+  --github-auth gh-cli --model-upstream upstream.json --project-manifest manifest.json \
+  --runtime-class kata --tekton-ci \
+  [--tekton-ci-node-selector KEY=VALUE] [--tekton-ci-pipelines-operator-user USER] \
+  [--configure-openshift-pipelines] \
+  [--vulnerability-intake --vulnerability-intake-login BOT]
+```
+
+On OpenShift:
+
+- The installer never downloads or applies the upstream Tekton release, and
+  writes nothing to `openshift-pipelines`.
+- Read-only preflights run before any change and stop on the first gap, in
+  this order:
+  1. the intake namespace (with `--vulnerability-intake`);
+  2. the OpenShift checks above;
+  3. the catalog's RuntimeClass (`--runtime-class`, checked in every
+     profile) and at least one node matching `--tekton-ci-node-selector`;
+  4. the OpenShift Pipelines preflight (see below).
+
+  `--configure-openshift-pipelines` patches the TektonConfig after the
+  first three checks and before the fourth.
+- The installer applies only the catalog rendered for OpenShift (described
+  below), with the selected `--runtime-class`, `--tekton-ci-node-selector`
+  and `--tekton-ci-pipelines-operator-user`, the repository manager rewrite
+  when one is selected, and `delivery_registry.catalog()` for an `internal`
+  or `external` delivery registry. It keeps the kind path's ownership
+  checks, server dry-run admission gate and readiness check.
+- `status --platform openshift --tekton-ci` reports the preflight gaps and
+  the catalog's presence.
+- `--runtime-class` is accepted with `--tekton-ci` on OpenShift in any
+  profile, because the catalog admits it for build-test pods.
+
+The preflight (`tekton_ci_install.openshift_pipelines_preflight`) checks four
+things in `openshift-pipelines`:
 
 - the locked Tekton CRDs are established, and the Task, Pipeline,
   PipelineRun and TaskRun CRDs serve `tekton.dev/v1`;
 - `tekton-pipelines-controller`, `tekton-pipelines-webhook` and
   `tekton-pipelines-remote-resolvers` are ready;
+- the `pipelines-info` ConfigMap reports Tekton Pipelines v0.65 or later.
+  The operator writes any key into `feature-flags`, but only a Tekton release
+  that knows `set-security-context-read-only-root-filesystem` honours it.
+  That flag was added in August 2024 (tektoncd/pipeline#8186), and v0.65 is
+  the first LTS release after it. This is a conservative floor. Which
+  OpenShift Pipelines release ships v0.65 (believed to be 1.17) has not been
+  checked on a cluster;
 - the `feature-flags` ConfigMap holds the reviewed values of
   `runtime/k8s/deploy/tekton-ci/configuration.json`:
 
@@ -354,14 +443,73 @@ applies the catalog, a read-only preflight
   `enable-hub-resolver` to `false`.
 
 The administrator sets these through the operator's `TektonConfig`. The
-preflight names every gap it finds and changes nothing.
+preflight names every gap it finds and changes nothing. When the gaps are in
+the configuration, the error message includes the exact command that closes
+them. `plan` prints the same command under
+`openshiftPrerequisites.pipelinesOperator.tektonConfigCommand`. It is a merge
+patch of `spec.pipeline.options.configMaps` (the field exists from OpenShift
+Pipelines 1.11; the version check above requires Tekton v0.65, about 1.17,
+as the supported minimum) that sets exactly the keys above:
+
+```bash
+oc --kubeconfig KUBECONFIG --context CONTEXT patch tektonconfig.operator.tekton.dev config --type merge \
+  -p '{"spec":{"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
+```
+
+The printed command carries the installation's `--kubeconfig` and
+`--context` values (placeholders where they are unknown).
+
+**The patch is cluster-wide.** Every Tekton user of the cluster gets it:
+
+- inline specifications are refused, which breaks Pipelines-as-Code and any
+  other inline PipelineRun or TaskRun;
+- the cluster, bundles, git, http and hub resolvers are disabled;
+- credential initialization is disabled, so git and registry credentials
+  from ServiceAccount-annotated Secrets are no longer mounted;
+- the root filesystem of every TaskRun container is read-only, which breaks
+  tasks that write outside their volumes.
+
+Apply it only on a cluster dedicated to ai-sdlc, such as the disposable beta
+cluster. The printed patch, the `plan` output (`tektonConfigWarning`) and the
+option's help text all say so.
+
+With `--configure-openshift-pipelines` (`local` only, off by default), the
+installer applies that patch itself, then waits for the operator to
+reconcile it before the preflight runs. This happens after every other
+preflight and before any change to the installation's own resources. The
+step is idempotent: when the configuration already holds the keys, it patches
+nothing. It never installs the operator or creates the TektonConfig: a
+missing or unready operator, or a missing `config` TektonConfig, is refused
+before any change. The patch is not rolled back if the reconcile wait times
+out or a later installation step fails. To revert it, remove the keys from
+the TektonConfig by hand.
+
+To review the rendering offline:
 
 ```bash
 python3 tools/tekton_ci_install.py plan   --platform openshift --runtime-class kata
-python3 tools/tekton_ci_install.py render --platform openshift --runtime-class kata   # review only
+python3 tools/tekton_ci_install.py render --platform openshift --runtime-class kata
 python3 tools/vulnerability_intake_install.py render --platform openshift \
   --repository OWNER/REPO --intake-login BOT > intake.yaml
 ```
+
+`--vulnerability-intake` (with `--tekton-ci` and `--vulnerability-intake-login`,
+on kind or OpenShift) renders the intake for `--repository` and the platform.
+`plan` reports the digest of the rendering. Before any change, `local` checks
+that `ai-sdlc-vuln-intake` is absent or was created by this installation, and
+reads the scheduler's API egress: the cluster's `kubernetes` Service and
+endpoint addresses. After Tekton CI it applies the intake under its own field
+manager. The installer creates the namespace, so create the Secrets in it
+afterwards: a namespace created by hand is refused. The CronJob starts
+suspended. Unsuspend it with `kubectl patch` once the Secrets exist; a later
+`local` keeps whatever suspend value it finds. The API addresses are read only
+at install time: if the control plane's addresses change, run `local` again
+to refresh the egress policy. Triage stays
+rule-based: model triage and policy documents remain options of the render
+command. The operator still creates the `vulnerability-intake-github-read`
+and `vulnerability-intake-issues` Secrets
+([vulnerability-intake.md](../architecture/vulnerability-intake.md)). The
+installer never creates or reads them.
 
 Compared with kind, the OpenShift rendering changes only the following:
 
@@ -396,8 +544,7 @@ Compared with kind, the OpenShift rendering changes only the following:
     `system:serviceaccount:openshift-operators:openshift-pipelines-operator`.
 
   These identities are the platform defaults and have not yet been observed
-  on a cluster; confirm them on the beta cluster before the installer
-  applies the catalog. A Go test compiles the rendered policy with the API
+  on a cluster; confirm them on the beta cluster. A Go test compiles the rendered policy with the API
   server's CEL environment and checks its verdicts
   (`runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go`).
 
@@ -406,15 +553,11 @@ and refuses anything else. A manifest change that the rewrite does not
 understand therefore fails the rendering instead of passing through to
 OpenShift.
 
-The CI run clients (`tools/tekton_ci_run.py` and the controllers' Tekton
-runs) still use two kind defaults:
-
-- the kind pod identity (fixed UID, GID and fsGroup);
-- the `ai-sdlc-offline` runtime class for build-test.
-
-The OpenShift policy denies their build-test runs until they are wired to
-the platform's class. Both need the same change before CI runs on
-OpenShift.
+The CI run client `tools/tekton_ci_run.py` takes `--platform openshift`.
+Its runs then set no fixed UID, GID or fsGroup, the build-test pod takes
+`--runtime-class` (the installation's class, such as `kata`), and the kind
+node checks are skipped. The controllers' Tekton runs omit the fixed
+identity under `AI_SDLC_PLATFORM=openshift` (#1143).
 
 ## Production routes
 
@@ -613,7 +756,7 @@ cluster. Confirm the following on the beta cluster:
 | Catalog PipelineRun pod templates without fixed identity | Unit tests and the catalog and chart admission policies (CEL); not yet run on a cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
-| Tekton CI catalog and vulnerability intake | Rendered for OpenShift offline (`--platform openshift`); the rendered admission policy is checked with CEL. The OpenShift Pipelines preflight is implemented but not yet run against a cluster. Not applied by the installer yet (#1141 O9/O10) |
+| Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
 | Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |
 | Flow console Route behind oauth-proxy (`console.route`) | Chart rendering and unit tests; `./install.sh console` prints the Route URL. Not run on a cluster; the installer does not set the values yet |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |
