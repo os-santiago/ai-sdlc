@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -115,11 +116,32 @@ func duration(name string, fallback, low, high time.Duration) (time.Duration, er
 func settings() (deliveryflow.Settings, error) {
 	s := deliveryflow.Settings{Registry: os.Getenv("AI_SDLC_DELIVERY_REGISTRY"), RegistryAddress: os.Getenv("AI_SDLC_DELIVERY_REGISTRY_ADDRESS"),
 		RuntimeClass: os.Getenv("AI_SDLC_DELIVERY_RUNTIME_CLASS")}
-	if !project.ValidRegistry(s.Registry) {
+	// The chart sets the mode only for internal and external
+	// (docs/operations/openshift.md#delivery-registry).
+	mode, ok := project.ParseRegistryMode(os.Getenv("AI_SDLC_DELIVERY_REGISTRY_MODE"))
+	if !ok {
+		return s, errors.New("invalid AI_SDLC_DELIVERY_REGISTRY_MODE")
+	}
+	if mode != project.RegistryZot {
+		s.RegistryMode = mode
+	}
+	switch os.Getenv("AI_SDLC_DELIVERY_REGISTRY_INSECURE") {
+	case "", "false":
+	case "true":
+		// Explicit, external only, and never on the implied TLS port.
+		if mode != project.RegistryExternal || !strings.Contains(project.RegistryHost(s.Registry), ":") {
+			return s, errors.New("AI_SDLC_DELIVERY_REGISTRY_INSECURE requires an external registry with an explicit port")
+		}
+		s.RegistryInsecure = true
+	default:
+		return s, errors.New("invalid AI_SDLC_DELIVERY_REGISTRY_INSECURE")
+	}
+	if !project.ValidRegistryFor(mode, s.Registry) {
 		return s, errors.New("the pinned delivery registry (AI_SDLC_DELIVERY_REGISTRY) is required")
 	}
 	if s.RegistryAddress != "" {
-		if address, err := netip.ParseAddrPort(s.RegistryAddress); err != nil || !address.Addr().Is4() || address.Port() == 0 {
+		// Only zot is dialed by address; internal and external are named.
+		if address, err := netip.ParseAddrPort(s.RegistryAddress); mode != project.RegistryZot || err != nil || !address.Addr().Is4() || address.Port() == 0 {
 			return s, errors.New("invalid AI_SDLC_DELIVERY_REGISTRY_ADDRESS")
 		}
 	}
@@ -153,6 +175,27 @@ func settings() (deliveryflow.Settings, error) {
 		return s, err
 	}
 	return s, nil
+}
+
+// The internal registry's TLS trust and credential: the namespace's service
+// CA bundle (ConfigMap openshift-service-ca.crt, chart volume registry-ca)
+// and the controller's own projected ServiceAccount token.
+const (
+	registryCAFile    = "/etc/ai-sdlc/registry-ca/ca.crt"
+	registryTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+)
+
+// imageRegistry is the image facts reader of the pinned registry; zot is
+// exactly the anonymous plain HTTP reader it always was.
+func imageRegistry(s deliveryflow.Settings) deliveryflow.HTTPRegistry {
+	r := deliveryflow.HTTPRegistry{Registry: s.Registry}
+	switch s.RegistryMode {
+	case project.RegistryInternal:
+		r.Mode, r.CAFile, r.TokenFile = s.RegistryMode, registryCAFile, registryTokenFile
+	case project.RegistryExternal:
+		r.Mode, r.Insecure = s.RegistryMode, s.RegistryInsecure
+	}
+	return r
 }
 
 // tasks is the Tekton Task resource; the controller may only get the
@@ -227,7 +270,7 @@ func run() error {
 	}
 	controller := &deliveryflow.Controller{
 		Journal: db, Load: load, Pipelines: tektontasks.DynamicCluster{Client: client},
-		Registry: deliveryflow.HTTPRegistry{Registry: s.Registry}, Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
+		Registry: imageRegistry(s), Cluster: deliveryflow.KubeCluster{Client: client, Patcher: patcher},
 		Prober: deliveryflow.HTTPProber{}, Lookup: net.DefaultResolver.LookupHost, Settings: s,
 		TaskEgress:      func(ctx context.Context) (string, error) { return taskEgress(ctx, client) },
 		RefreshSettings: func(ctx context.Context) error { return refreshSettings(ctx, client) },

@@ -331,6 +331,16 @@ func TestReservedDeliveryNamespacesAreRefused(t *testing.T) {
 	}
 }
 
+// externalRegistries are refused zot registries that are valid external
+// registries (host[:port][/path], any routable address).
+var externalRegistries = map[string]bool{
+	"registry.ns.svc": true, "registry.ns.svc:5000/ns": true, "registry:5000": true, "registry.example:5000": true,
+	"registry.svc:5000": true, "a.b.c.svc:5000": true, "registry.ns.svc.cluster:5000": true,
+	"registry.ns.svc.cluster.local.evil.example:5000": true, "registry.ns.svc.example:5000": true,
+	"svc.cluster.local:5000": true, "8.8.8.8:5000": true, "100.64.0.1:5000": true, "172.32.0.1:5000": true,
+	"192.169.0.1:5000": true, "11.0.0.1:5000": true,
+}
+
 func TestInvalidDeliveryRegistriesAreRefused(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	for _, registry := range []string{
@@ -351,6 +361,14 @@ func TestInvalidDeliveryRegistriesAreRefused(t *testing.T) {
 		t.Run(registry, func(t *testing.T) {
 			if ValidRegistry(registry) {
 				t.Fatal("valid")
+			}
+			if externalRegistries[registry] {
+				// Not a zot registry, but a valid external one, which the
+				// manifest admits (the controller pins its own mode).
+				if !ValidRegistryFor(RegistryExternal, registry) {
+					t.Fatal("external refused")
+				}
+				return
 			}
 			m := withDelivery()
 			m.Delivery.Registry = registry
