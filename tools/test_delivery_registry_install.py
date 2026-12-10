@@ -210,7 +210,12 @@ class PushTaskTests(unittest.TestCase):
                                                             'items': [{'key': 'service-ca.crt', 'path': 'ca.crt'}]}}, spec['volumes'])
         push = next(s for s in spec['steps'] if s['name'] == 'push')
         env = {e['name']: e['value'] for e in push['env']}
-        self.assertEqual(env['DOCKER_CONFIG'], '/home/ci/.docker')
+        # crane's docker config, which holds the token, is in memory and
+        # mounted into the push step only.
+        self.assertEqual(env['DOCKER_CONFIG'], '/registry-config')
+        self.assertIn({'name': 'registry-config', 'emptyDir': {'medium': 'Memory', 'sizeLimit': '1Mi'}}, spec['volumes'])
+        self.assertIn({'name': 'registry-config', 'mountPath': '/registry-config'}, push['volumeMounts'])
+        self.assertNotIn('registry-config', json.dumps([layer_step, spec['stepTemplate']]))
         self.assertEqual(push['volumeMounts'][0], {'name': 'registry-auth', 'mountPath': '/registry-token', 'readOnly': True})
         self.assertIn("crane auth login 'image-registry.openshift-image-registry.svc:5000' --username ai-sdlc-delivery-pusher "
                       "--password-stdin \\\n  < /registry-token/token > /dev/null\n", push['script'])
@@ -317,11 +322,28 @@ class InstallerTests(unittest.TestCase):
         if stdout is not None:
             self.assertIn(EXTERNAL + "/' + {", stdout.replace('"', "'"))
 
-    # The Tekton catalog installs on kind only today (O2/O4 of #1141 lift
-    # that); these tests stand in for it so the delivery path is reached.
+    # Unit tests of the post-O9 path. Today --delivery requires --tekton-ci,
+    # which the installer refuses on OpenShift until O9 of #1141 lets it plan
+    # the outer loop there (test_internal_is_unreachable_until_o9 pins that
+    # refusal). These two patch the refusal away only to exercise the
+    # delivery-registry code that O9 will make reachable.
     OPENSHIFT = ['--platform', 'openshift', '--kubeconfig', '/nonexistent/kubeconfig', '--context', 'admin']
 
-    def test_internal_plan_renders_its_values_on_openshift(self):
+    def test_internal_is_unreachable_until_o9(self):
+        # Unpatched: when O9 lifts the refusal, this test must change with it
+        # (and openshift.md#delivery-registry gain an installer example).
+        with tempfile.TemporaryDirectory() as directory, patch.object(install, 'tools') as tools, \
+                patch.object(install, 'run') as run:
+            manifest = self.manifest(directory, INTERNAL)
+            for command in ('plan', 'local'):
+                with self.subTest(command=command), self.assertRaisesRegex(
+                        ValueError, '--tekton-ci supports the kind platform only'):
+                    install.main([command, *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
+                                  '--project-manifest', str(manifest), '--delivery', '--delivery-registry', 'internal'])
+            tools.assert_not_called()
+            run.assert_not_called()
+
+    def test_post_o9_internal_plan_renders_its_values_on_openshift(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(install.tekton_ci_install, 'validate_options'):
             manifest = self.manifest(directory, INTERNAL)
             values, stdout, plan = self.plan('--delivery-registry', 'internal', manifest=manifest, platform=self.OPENSHIFT)
@@ -340,7 +362,7 @@ class InstallerTests(unittest.TestCase):
                                   ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller'),
                                   ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher')}, names)
 
-    def test_local_refuses_internal_before_any_tool(self):
+    def test_post_o9_local_refuses_internal_before_any_tool(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(install.tekton_ci_install, 'validate_options'), \
                 patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
             manifest = self.manifest(directory, INTERNAL)

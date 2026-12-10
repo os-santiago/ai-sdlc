@@ -153,9 +153,14 @@ connection as coming from its own address.
 ## Delivery registry
 
 The delivery station pushes release images to a delivery registry, and
-production pulls them from it. One option selects that registry: the
-installer's `--delivery-registry` flag, or the chart's
-`delivery.registryMode` value. `tools/delivery_registry.py` holds the model.
+production pulls them from it. One option selects that registry: the chart's
+`delivery.registryMode` value, or the installer's `--delivery-registry` flag.
+`tools/delivery_registry.py` holds the model.
+
+On OpenShift, `internal` and `external` are chart values only for now. The
+installer's `--delivery` needs `--tekton-ci`, which the installer refuses on
+OpenShift until it can plan the outer loop there (#1141, item O9). On kind,
+`plan` already renders `external`.
 
 | Mode | Images | Push | Pull | TLS |
 |---|---|---|---|---|
@@ -163,16 +168,29 @@ installer's `--delivery-registry` flag, or the chart's
 | `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the dedicated `ai-sdlc-delivery-pusher` ServiceAccount in `ai-sdlc-ci`, which the chart creates. RoleBinding `ai-sdlc-delivery-image-builder` grants it `system:image-builder` in the delivery namespace. Only the push step of the push Task mounts its token | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
 | `external` | `<host[:port][/path]>/<module>` | a `kubernetes.io/dockerconfigjson` Secret that the operator creates in `ai-sdlc-ci`, named with `--delivery-registry-push-secret` | the operator's pull configuration in production | verified against the public roots, unless `--delivery-registry-insecure` is given (this requires an explicit port) |
 
-```bash
-# internal: the manifest's delivery.registry is
-# image-registry.openshift-image-registry.svc:5000/ai-sdlc-production
-./install.sh plan ... --platform openshift --delivery --delivery-registry internal
-# external
-./install.sh plan ... --delivery --delivery-registry external \
-  --delivery-registry-host registry.example.net/delivery \
-  --delivery-registry-push-secret delivery-push \
-  --delivery-registry-egress-cidr 203.0.113.0/24
+Chart values (with `openshift.enabled: true`). The project manifest's
+`delivery.registry` must equal `registry`:
+
+```yaml
+delivery:
+  enabled: true
+  # internal
+  registryMode: internal
+  registry: image-registry.openshift-image-registry.svc:5000/ai-sdlc-production
+---
+delivery:
+  enabled: true
+  # external
+  registryMode: external
+  registry: registry.example.net/delivery
+  registryPushSecret: delivery-push
+  registryEgressCIDRs: [203.0.113.0/24]
 ```
+
+The installer equivalent of the external values is `--delivery-registry
+external --delivery-registry-host registry.example.net/delivery
+--delivery-registry-push-secret delivery-push --delivery-registry-egress-cidr
+203.0.113.0/24`, accepted by `plan` on kind.
 
 For `internal`, the operator creates the pusher's token Secret once. The
 cluster fills in the token, so nobody handles its value:
@@ -187,6 +205,18 @@ metadata:
     kubernetes.io/service-account.name: ai-sdlc-delivery-pusher
 type: kubernetes.io/service-account-token
 ```
+
+Only the push step mounts the token. crane's docker config, which holds the
+token after login, lives on a memory-backed emptyDir that only the push step
+mounts, so the token never reaches the node's disk.
+
+To rotate the token, delete the Secret and apply the manifest again. The
+cluster issues a new token and invalidates the old one, and the next push
+mounts the new token. Push runs that are already in progress fail and are
+retried by the next delivery. A short-lived TokenRequest token, projected
+into the pod, would replace this long-lived Secret. That needs the push
+TaskRun to run as the pusher ServiceAccount, rather than as the runner, which
+is not the case today.
 
 - **Validation.**
   - The project manifest's `delivery.registry` must equal the selected
@@ -224,12 +254,15 @@ type: kubernetes.io/service-account-token
   (`tools/test_delivery_registry_install.py`).
 - **Not supported yet.**
   - External registries signed by a private CA.
-  - Activation: `internal` and `external` are rendered by `plan` only, and
-    `local` refuses them, because the delivery controller still resolves and
-    reads only the zot registry. Activation needs controller support (a
-    registry path prefix in the project validation, a host-name
-    `registry-address`, authenticated TLS reads of image facts), plus the
-    Tekton install on OpenShift applying `catalog()`.
+  - Activation. `internal` and `external` render as chart values, and on
+    kind `plan` renders `external`. `local` refuses both, because the
+    delivery controller still resolves and reads only the zot registry.
+    Activation needs:
+    - installer planning of the outer loop on OpenShift (O9);
+    - controller support: a registry path prefix in the project validation,
+      a host-name `registry-address`, and authenticated TLS reads of image
+      facts;
+    - the Tekton install on OpenShift applying `catalog()`.
 
 ## Status
 

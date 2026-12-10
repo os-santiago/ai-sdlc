@@ -55,6 +55,8 @@ CI_RUNNER = 'ai-sdlc-ci-runner'
 PUSHER = 'ai-sdlc-delivery-pusher'
 PUSHER_TOKEN_SECRET = 'ai-sdlc-delivery-pusher-token'
 REGISTRY_TOKEN_DIR = '/registry-token'
+# crane's docker config (holding the token) lives in memory, push step only.
+REGISTRY_CONFIG_DIR = '/registry-config'
 CONTROLLER_NAMESPACE = 'ai-sdlc-runtime'
 CONTROLLER = 'ai-sdlc-delivery-controller'
 IMAGE_BUILDER_BINDING = 'ai-sdlc-delivery-image-builder'
@@ -263,7 +265,8 @@ def push_task(items, selection):
       ai-sdlc-delivery-pusher-token Secret, by name; Tekton's credential
       initialization stays disabled and the runner holds no registry
       grant), logs crane in with it on standard input into a docker config
-      in the step's writable home, and verifies TLS against the
+      on a memory-backed emptyDir that only the push step mounts (the
+      token never lands on node disk), and verifies TLS against the
       namespace's openshift-service-ca.crt ConfigMap;
     - external: mounts the operator's push Secret by name (never read here)
       and verifies TLS unless the selection is explicitly insecure.
@@ -312,9 +315,10 @@ def push_task(items, selection):
         if len(mounts) != 1:
             raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
         mounts[0]['mountPath'] = REGISTRY_TOKEN_DIR
+        spec['volumes'].append({'name': 'registry-config', 'emptyDir': {'medium': 'Memory', 'sizeLimit': '1Mi'}})
         push['volumeMounts'].append({'name': 'registry-ca', 'mountPath': REGISTRY_CA_DIR, 'readOnly': True})
-        # The docker config crane writes lives in the step's emptyDir home.
-        env[0]['value'] = '/home/ci/.docker'
+        push['volumeMounts'].append({'name': 'registry-config', 'mountPath': REGISTRY_CONFIG_DIR})
+        env[0]['value'] = REGISTRY_CONFIG_DIR
         push['env'].append({'name': 'SSL_CERT_FILE', 'value': REGISTRY_CA_DIR + '/ca.crt'})
         push['script'] = _replace_once(push['script'], 'host=' + registry + '\n', 'host=' + registry + '\n'
                                        '# The pusher token goes to crane on standard input, never as an argument.\n'
