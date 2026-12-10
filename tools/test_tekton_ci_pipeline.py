@@ -2840,5 +2840,58 @@ class RunToolTests(unittest.TestCase):
             self.assertFalse(runner.passed(bad, SHA), bad)
 
 
+
+class RunToolPlatformTests(unittest.TestCase):
+    """tools/tekton_ci_run.py --platform openshift (#1141 O10)."""
+
+    def test_kind_runs_are_unchanged_and_openshift_runs_carry_no_fixed_identity(self):
+        rendered = runner.maven_build_test('os-santiago/quarkus-super-heroes', SHA, 'rest-villains', ['none'], [], 'kata')
+        self.assertIs(runner.for_platform(rendered, 'kind'), rendered)
+        self.assertEqual(rendered['spec']['taskRunTemplate']['podTemplate']['securityContext'], runner.POD_SECURITY)
+        openshift = runner.for_platform(rendered, 'openshift')
+        templates = [openshift['spec']['taskRunTemplate']['podTemplate']] + [t['podTemplate'] for t in openshift['spec']['taskRunSpecs']]
+        for template in templates:
+            self.assertEqual(template['securityContext'], {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})
+        self.assertEqual(openshift['spec']['taskRunSpecs'][0]['podTemplate']['runtimeClassName'], 'kata')
+        self.assertEqual(rendered['spec']['taskRunTemplate']['podTemplate']['securityContext'], runner.POD_SECURITY,
+                         'the kind rendering is not modified in place')
+        with self.assertRaises(ValueError):
+            runner.for_platform(rendered, 'konflux')
+
+    def test_openshift_main_uses_the_openshift_record_and_skips_kind_node_checks(self):
+        created = []
+
+        def fake_run(command, **kwargs):
+            created.append(json.loads(kwargs['input']))
+            return Mock(returncode=0, stdout=json.dumps({'metadata': {'name': 'run-1'}}), stderr='')
+        with patch.object(runner, 'connect', return_value=['kubectl']) as connect, \
+             patch.object(runner, 'require_runtime_class') as runtime_class, \
+             patch.object(runner, 'sandbox_ready', side_effect=AssertionError('kind node check on OpenShift')), \
+             patch.object(runner, 'run', side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runner.main(['maven-build-test', '--cluster', 'c', '--platform', 'openshift', '--runtime-class', 'kata',
+                                          '--repository', 'os-santiago/quarkus-super-heroes', '--revision', SHA, '--module', 'rest-villains']), 0)
+        self.assertEqual(connect.call_args.args, ('c', 'openshift'))
+        self.assertEqual(runtime_class.call_args.args, (['kubectl'], 'kata'))
+        self.assertNotIn('runAsUser', json.dumps(created))
+
+    def test_openshift_connect_refuses_a_different_cluster(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory, 'ai-sdlc/c')
+            state.mkdir(parents=True)
+            state.joinpath('openshift-ownership.json').write_text(json.dumps(
+                {'cluster': 'c', 'platform': 'openshift', 'context': 'admin', 'clusterUID': 'uid-1'}))
+            import install
+            with patch.dict('os.environ', {'XDG_STATE_HOME': directory}), \
+                 patch.object(install, 'tools', return_value={'kubectl': 'kubectl'}):
+                with patch.object(runner, 'run', return_value=Mock(stdout='uid-1\n')) as run:
+                    kubectl = runner.connect('c', 'openshift')
+                self.assertEqual(kubectl[-2:], ['--context', 'admin'])
+                self.assertIn('kube-system', run.call_args.args[0])
+                with patch.object(runner, 'run', return_value=Mock(stdout='uid-2\n')), \
+                     self.assertRaisesRegex(ValueError, 'differs from the installation record'):
+                    runner.connect('c', 'openshift')
+
+
 if __name__ == '__main__':
     unittest.main()

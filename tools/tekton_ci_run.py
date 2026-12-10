@@ -19,6 +19,12 @@ pipeline, so the cache holds both Mavens' default lifecycle plugins.
 
 Inputs are validated before any cluster access, and each PipelineRun
 references an installed pipeline (Tekton refuses inline specifications).
+
+With --platform openshift (an installation of ./install.sh local --platform
+openshift --tekton-ci) the run's pods set no fixed UID, GID or fsGroup (the
+restricted-v2 SCC assigns the namespace's), the build-test pod takes the
+installation's --runtime-class (for example kata, which the rendered
+admission policy admits), and the kind node checks are skipped.
 """
 import argparse
 import ipaddress
@@ -63,6 +69,24 @@ SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test', 'ai-sdlc-maven-buil
 CANDIDATE_PRIORITY = 'ai-sdlc-ci-candidate'
 POD_SECURITY = {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
                 'seccompProfile': {'type': 'RuntimeDefault'}}
+PLATFORMS = ('kind', 'openshift')
+FIXED_IDENTITY = ('runAsUser', 'runAsGroup', 'fsGroup')
+
+
+def for_platform(rendered, platform):
+    """The rendered PipelineRun for the platform: kind returns it unchanged;
+    openshift returns a copy whose pod templates carry no fixed identity
+    (runAsNonRoot and the seccomp profile stay)."""
+    if platform == 'kind':
+        return rendered
+    if platform != 'openshift':
+        raise ValueError('Tekton CI runs target the kind or openshift platform only')
+    rendered = json.loads(json.dumps(rendered))
+    spec = rendered['spec']
+    templates = [spec['taskRunTemplate']['podTemplate']] + [t['podTemplate'] for t in spec.get('taskRunSpecs', [])]
+    for template in templates:
+        template['securityContext'] = {k: v for k, v in template['securityContext'].items() if k not in FIXED_IDENTITY}
+    return rendered
 
 
 def run(args, **kwargs):
@@ -367,10 +391,21 @@ def wait(kubectl, name, seconds, poll=10, sleep=time.sleep, clock=time.monotonic
         sleep(poll)
 
 
-def connect(cluster):
+def connect(cluster, platform='kind'):
     """Kubectl for the owned cluster; refuses a cluster whose identity differs from its record."""
     import install
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / cluster
+    if platform == 'openshift':
+        import openshift_install
+        marker = json.loads((state / openshift_install.MARKER).read_text())
+        if marker.get('platform') != 'openshift' or marker.get('cluster') != cluster:
+            raise ValueError('The OpenShift installation record does not match --cluster')
+        kubectl = [install.tools(install.tool_cache(), ['kubectl'])['kubectl'], '--kubeconfig', state / 'kubeconfig',
+                   '--context', marker['context']]
+        uid = run(kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'], capture_output=True).stdout.strip()
+        if not uid or uid != marker.get('clusterUID'):
+            raise ValueError('The selected OpenShift cluster differs from the installation record')
+        return kubectl
     marker = json.loads((state / 'ownership.json').read_text())
     kubectl = [install.tools(install.tool_cache(), ['kubectl'])['kubectl'], '--kubeconfig', state / 'kubeconfig',
                '--context', 'kind-' + cluster]
@@ -409,7 +444,8 @@ def sandbox_ready(cluster, minimum, run=run, kubectl=None):
 
 def require_runtime_class(kubectl, name):
     if run(kubectl + ['get', 'runtimeclass', name, '-o', 'name'], capture_output=True, check=False).returncode != 0:
-        raise ValueError('RuntimeClass ' + name + ' is absent; install it with ./install.sh sandbox')
+        raise ValueError('RuntimeClass ' + name + ' is absent; install it with ./install.sh sandbox (kind) or provide it '
+                         'as the cluster administrator (OpenShift)')
 
 
 def module_entry(project, module, allow_unverified):
@@ -496,7 +532,8 @@ def main(argv=None):
     parser.add_argument('--allow-unverified', action='store_true', help='Run a catalog module whose status is unverified')
     parser.add_argument('--base-image', help='maven-image: runtime base, ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
     parser.add_argument('--registry-address', help='maven-image: delivery registry Service cluster IP and port (IPv4:port)')
-    parser.add_argument('--runtime-class', default=SANDBOX, help='maven-build-test, maven-image: sandbox RuntimeClass (default ai-sdlc-offline)')
+    parser.add_argument('--runtime-class', default=SANDBOX, help='maven-build-test, maven-image: sandbox RuntimeClass (default ai-sdlc-offline; on openshift the installation\'s --runtime-class)')
+    parser.add_argument('--platform', choices=PLATFORMS, default='kind', help='kind (default) or openshift: an installation of ./install.sh local --platform openshift --tekton-ci')
     parser.add_argument('--wait', type=int, default=0, metavar='SECONDS', help='Wait up to SECONDS for completion (0: do not wait)')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-z][a-z0-9-]{0,35}', args.cluster) or not 0 <= args.wait <= 7200:
@@ -520,16 +557,17 @@ def main(argv=None):
         raise ValueError('--directory is required')
     if args.pipeline == 'dependency-audit' and not args.ecosystem:
         raise ValueError('--ecosystem is required')
-    runs = render_runs(args, project)
+    runs = [for_platform(r, args.platform) for r in render_runs(args, project)]
     if len(runs) > 1 and not args.wait:
         # The fills write one cache: the second starts only after the first passed.
         raise ValueError('A browser module fills the cache twice (plain, then browser); pass --wait')
-    kubectl = connect(args.cluster)
+    kubectl = connect(args.cluster, args.platform) if args.platform != 'kind' else connect(args.cluster)
     if 'taskRunSpecs' in runs[0]['spec']:
         require_runtime_class(kubectl, args.runtime_class)
-        # The scope limit must reach the pod limit, so the pod bound is what holds.
-        pods = json.loads((ROOT / 'runtime/k8s/deploy/local/offline-runtime/kubelet-pods.json').read_text())
-        sandbox_ready(args.cluster, pods['podPidsLimit'], kubectl=kubectl)
+        if args.platform == 'kind':
+            # The scope limit must reach the pod limit, so the pod bound is what holds.
+            pods = json.loads((ROOT / 'runtime/k8s/deploy/local/offline-runtime/kubelet-pods.json').read_text())
+            sandbox_ready(args.cluster, pods['podPidsLimit'], kubectl=kubectl)
     if len(runs) == 1:
         return create_and_report(kubectl, runs[0], args)
     observations = []

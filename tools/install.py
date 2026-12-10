@@ -785,7 +785,7 @@ def _main(argv, stack):
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--delivery-approval', action='store_true', default=None, help='Hold every delivery after its image is built and released, before the production patch, until an operator approves the run (delivery-controller approve-delivery, run in the controller pod; docs/operations/delivery-controller.md#approval-gate); a hold no approval answers is stopped safely after --delivery-approval-timeout-hours; requires --delivery; off by default, and omitting it on a later install disables it')
     parser.add_argument('--delivery-approval-timeout-hours', type=int, help='Hours a delivery waits for its approval before it is stopped safely without a patch (1 to 168, default 24); requires --delivery-approval')
-    parser.add_argument('--delivery-registry', choices=delivery_registry.MODES, help='Registry the delivery station pushes release images to and production pulls them from (docs/operations/openshift.md#delivery-registry): zot, the in-cluster registry of the production role (default, unchanged); internal, the OpenShift integrated registry of the delivery namespace (requires --platform openshift); external, --delivery-registry-host with the operator\'s --delivery-registry-push-secret. internal and external are rendered by plan only until the delivery controller reads them; requires --delivery')
+    parser.add_argument('--delivery-registry', choices=delivery_registry.MODES, help='Registry the delivery station pushes release images to and production pulls them from (docs/operations/openshift.md#delivery-registry): zot, the in-cluster registry of the production role (default, unchanged); internal, the OpenShift integrated registry of the delivery namespace (requires --platform openshift); external, --delivery-registry-host with the operator\'s --delivery-registry-push-secret. the Tekton CI install applies the mode\'s push Task and egress, and local refuses internal before any change when the integrated registry redirects blob reads (spec.disableRedirect); requires --delivery')
     parser.add_argument('--delivery-registry-host', help='--delivery-registry external: the registry as host[:port][/path] (no scheme); images are <host>/<module>@sha256:<digest>')
     parser.add_argument('--delivery-registry-push-secret', help='--delivery-registry external: name of the kubernetes.io/dockerconfigjson Secret the operator created in ai-sdlc-ci for the push; the installer references the name only and never reads or creates the Secret')
     parser.add_argument('--delivery-registry-insecure', action='store_true', default=None, help='--delivery-registry external: reach the registry over plain HTTP or unverified TLS (TLS is verified otherwise)')
@@ -806,7 +806,12 @@ def _main(argv, stack):
     parser.add_argument('--dependency-cache-auto-size', help='Size of each automated cache claim (1Gi to 999Gi); default 8Gi')
     parser.add_argument('--dependency-cache-auto-wait', type=int, help='Seconds a verification waits for its sealed cache (60-3600); default 1200')
     parser.add_argument('--repository-manager-egress-cidr', action='append', help='IPv4 network the repository manager path may reach: with nexus, the upstream\'s public addresses on TCP 443; with --repository-manager-url, the external manager\'s addresses on its port (private networks allowed); repeatable, at most 32; default: any public address')
-    parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
+    parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install the reviewed Maven CI catalog (docs/operations/tekton-ci.md): on kind with pinned upstream Tekton Pipelines; on --platform openshift into the OpenShift Pipelines operator\'s Tekton, which a read-only preflight checks first (docs/operations/openshift.md#tekton-ci-on-openshift)')
+    parser.add_argument('--tekton-ci-node-selector', action='append', metavar='KEY=VALUE', help='--platform openshift with --tekton-ci: node label the CI run template may select (repeatable; default none)')
+    parser.add_argument('--tekton-ci-pipelines-operator-user', help='--platform openshift with --tekton-ci: the OpenShift Pipelines operator service account user, as system:serviceaccount:NAMESPACE:NAME (default system:serviceaccount:openshift-operators:openshift-pipelines-operator)')
+    parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
+    parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
+    parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
     parser.add_argument('--tekton-ci-candidate-pods', type=int, help='Tekton CI candidate-code (build-test) pods that may run at once (1-32, default 1); checked against the node pid budget')
     parser.add_argument('--tekton-ci-fetch-pods', type=int, help='Tekton CI fetch pods that may run at once (1-32, default 1); checked against the node pid budget')
@@ -914,8 +919,12 @@ def _main(argv, stack):
     if args.runtime_class is not None:
         import candidate_install
         candidate_install.validate_runtime_class(args.runtime_class)
-        if args.command not in ('plan', 'local') or args.profile not in ('candidate', 'verification'):
-            raise ValueError('--runtime-class requires plan or local with the candidate or verification profile')
+        # On OpenShift the Tekton CI catalog admits the class for build-test
+        # pods (tekton_ci_install.openshift_ci_files) in any profile.
+        if args.command not in ('plan', 'local') or (args.profile not in ('candidate', 'verification')
+                                                      and not (args.tekton_ci and args.platform == 'openshift')):
+            raise ValueError('--runtime-class requires plan or local with the candidate or verification profile, '
+                             'or --tekton-ci on --platform openshift')
     runtime_class = args.runtime_class or 'ai-sdlc-offline'
     if args.merge and not args.publication:
         raise ValueError('Merge requires explicit verified publication')
@@ -977,11 +986,6 @@ def _main(argv, stack):
             registry_options[''], args.platform, args.environment, host=registry_options['_host'],
             push_secret=registry_options['_push_secret'], insecure=bool(registry_options['_insecure']),
             egress_cidrs=registry_options['_egress_cidr'])
-        if registry_selection['mode'] != 'zot' and args.command == 'local':
-            # The chart, RBAC and push Task are rendered; the controller still
-            # resolves and reads only the zot registry (follow-up of #1141).
-            raise ValueError('--delivery-registry ' + registry_selection['mode'] + ' is rendered by plan only: the delivery '
-                             'controller does not read that registry yet; install with the default zot registry')
         delivery = project_install.delivery_scope(project_manifest, args.environment, registry_selection['registry'])
         if registry_selection['mode'] != 'zot':
             # Only with the option: the zot plan output is unchanged.
@@ -995,6 +999,11 @@ def _main(argv, stack):
             # cannot turn off its own approval gate.
             delivery['approval'] = {'required': True, **({'timeoutHours': args.delivery_approval_timeout_hours}
                                                          if args.delivery_approval_timeout_hours is not None else {})}
+    intake_plan = None
+    if args.vulnerability_intake or args.vulnerability_intake_login is not None:
+        # Offline and before any effect: the options and the rendering.
+        import vulnerability_intake_install
+        intake_plan = vulnerability_intake_install.installer_plan(args)
     # Derived when the console links production and none was given; refused
     # before any effect when it cannot be.
     production_source = production_reason = None
@@ -1215,7 +1224,10 @@ def _main(argv, stack):
                     preview_values['console']['digest'] = console_digest
             json.dump(preview_values, preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
-    tekton_plan = tekton_ci_install.plan() if args.tekton_ci else None
+    tekton_plan = None
+    if args.tekton_ci:
+        tekton_plan = (tekton_ci_install.plan('openshift', **tekton_ci_install.installer_openshift_options(args))
+                       if args.platform == 'openshift' else tekton_ci_install.plan())
     generator_tools_report = None
     if generation_tools:
         generator_tools_report = {'calls': generation_tools[0], 'seconds': generation_tools[1],
@@ -1281,6 +1293,13 @@ def _main(argv, stack):
                              if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
+                          # Only on OpenShift with the outer loop: what the
+                          # administrator installs through OLM beforehand.
+                          **({'openshiftPrerequisites': tekton_ci_install.openshift_prerequisites(
+                              tekton_ci_install.installer_openshift_options(args)['runtime_class'],
+                              kubeconfig=args.kubeconfig, context=args.context)}
+                             if tekton_plan and args.platform == 'openshift' else {}),
+                          **({'vulnerabilityIntake': intake_plan} if intake_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
                           # Only with --model-upstream: what local probes
                           # before the chart; the plan sends no request.
@@ -1504,7 +1523,8 @@ def _main(argv, stack):
         mode = (config or {}).get('data', {}).get('AI_SDLC_RUNTIME_MODE', 'unknown')
         print('Installation mode: ' + mode + '. Autonomous issue-to-production delivery: unavailable.')
         if args.tekton_ci:
-            observation = tekton_ci_install.observe(run, kubectl)
+            observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
+                           else tekton_ci_install.observe(run, kubectl))
             print(json.dumps({'tektonCI': observation}, indent=2))
             return 0 if observation['ready'] else 1
         return 0
@@ -1536,8 +1556,31 @@ def _main(argv, stack):
         return 0
     # kind's node readiness alone does not establish service networking or
     # dynamic storage. Fail here before consuming the bounded migration window.
+    pipelines_configuration = None
+    intake_endpoints = None
+    if args.vulnerability_intake:
+        # Read-only and before any change: the intake namespace is absent or
+        # ours, and the scheduler's API endpoints.
+        import vulnerability_intake_install
+        intake_endpoints = vulnerability_intake_install.preflight(run, kubectl, cluster_uid)
     if openshift:
         openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class)
+        if args.tekton_ci:
+            # Before any change of the installation: the catalog's RuntimeClass
+            # and placement, then the OpenShift Pipelines operator's Tekton
+            # (installed and hardened; the gaps are named). The TektonConfig
+            # is patched only with --configure-openshift-pipelines, as the last
+            # check, and is not rolled back if a later step fails.
+            catalog_options = tekton_ci_install.installer_openshift_options(args)
+            tekton_ci_install.openshift_ci_preflight(run, kubectl, catalog_options['runtime_class'],
+                                                     catalog_options['node_selector'])
+        if registry_selection and registry_selection['mode'] == 'internal':
+            # The delivery controller never follows a blob redirect.
+            delivery_registry.internal_preflight(run, kubectl)
+        if args.tekton_ci:
+            if args.configure_openshift_pipelines:
+                pipelines_configuration = tekton_ci_install.configure_openshift_pipelines(run, kubectl)
+            tekton_ci_install.openshift_pipelines_preflight(run, kubectl, kubeconfig=args.kubeconfig, context=args.context)
         if execution_values is not None:
             # Quota headroom for the class's pod overhead (Kata declares one).
             overhead = openshift_install.pod_overhead(run, kubectl, runtime_class)
@@ -1659,12 +1702,22 @@ def _main(argv, stack):
     if build_bundle is not None:
         public_values['build'] = build_runtime_install.values(provider, image_lock(args.images), build_bundle, public_values, intake_values)
     def install_tekton_ci():
+        if openshift:
+            # The OpenShift Pipelines operator provides Tekton: nothing
+            # upstream is downloaded or applied (#1141 O10).
+            return tekton_ci_install.install_openshift(
+                run, kubectl, cluster_uid, args.tekton_ci_repository or [args.repository.lower()], tekton_quotas,
+                **tekton_ci_install.installer_openshift_options(args),
+                repository_manager=repository_manager_install.task_selection(repository_manager),
+                delivery_registry_selection=registry_selection, kubeconfig=args.kubeconfig, context=args.context)
         return tekton_ci_install.install(run, kubectl, cluster_uid, tekton_ci_install.cache_dir(), args.timeout,
                                          args.tekton_ci_repository or [args.repository.lower()],
                                          tekton_quotas,
                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None,
-                                         repository_manager_install.task_selection(repository_manager))
+                                         repository_manager_install.task_selection(repository_manager),
+                                         **({'delivery_registry_selection': registry_selection}
+                                            if registry_selection and registry_selection['mode'] != 'zot' else {}))
     tekton_ci = None
     if generation_tools is not None or delivery or dependency_overlay or dependency_cache_auto:
         # The chart grants the execution controller (generator tools), the
@@ -1727,6 +1780,15 @@ def _main(argv, stack):
     # reapplication.
     if args.tekton_ci and tekton_ci is None:
         tekton_ci = install_tekton_ci()
+    if pipelines_configuration is not None:
+        tekton_ci['openshiftPipelinesConfiguration'] = pipelines_configuration
+    vulnerability_intake = None
+    if args.vulnerability_intake:
+        # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
+        import vulnerability_intake_install
+        vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
+                                                                    args.vulnerability_intake_login, args.platform,
+                                                                    intake_endpoints)
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).
@@ -1766,6 +1828,7 @@ def _main(argv, stack):
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
+              **({'vulnerabilityIntake': vulnerability_intake} if vulnerability_intake else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
               **({'modelBridge': bridge_report} if bridge_report else {}),
