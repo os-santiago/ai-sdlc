@@ -414,6 +414,9 @@ class InstallerTests(unittest.TestCase):
                 registry.internal_preflight(config(spec)[0], ['kubectl'])
         with self.assertRaisesRegex(ValueError, 'not readable'):
             registry.internal_preflight(config({}, returncode=1)[0], ['kubectl'])
+        with self.assertRaisesRegex(ValueError, 'managementState is Removed'):
+            registry.internal_preflight(config({'managementState': 'Removed', 'storage': {'emptyDir': {}}})[0], ['kubectl'])
+        registry.internal_preflight(config({'managementState': 'Managed', 'storage': {'pvc': {'claim': 'r'}}})[0], ['kubectl'])
 
     def test_options_are_refused_before_any_tool(self):
         full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE)]

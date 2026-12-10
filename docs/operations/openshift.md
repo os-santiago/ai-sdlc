@@ -286,6 +286,9 @@ is not the case today.
 
       Clusters whose registry uses PVC or other non-object storage need no
       change.
+      The registry must also exist: on bare-metal installs its operator
+      starts with `managementState: Removed`. The installer's read-only
+      preflight refuses that state and the redirect case before any change.
     - `external`: TLS verified against the system roots, anonymous (no
       pull credential). Plain HTTP is never a fallback. Only an explicit
       `registryInsecure` admits plain HTTP or an unverified certificate.

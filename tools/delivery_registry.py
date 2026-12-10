@@ -401,12 +401,18 @@ def internal_preflight(run, kubectl):
     itself. With object storage and spec.disableRedirect not true it answers
     blob reads with a redirect the delivery controller never follows, so
     every delivery would stop as registry-unavailable. Reads only the
-    operator configuration's storage type and disableRedirect."""
+    operator configuration's management state, storage type and
+    disableRedirect."""
     found = run(kubectl + ['get', IMAGE_REGISTRY_CONFIG, 'cluster', '-o', 'json'], capture_output=True, check=False)
     if found.returncode != 0 or not found.stdout.strip():
         raise ValueError('--delivery-registry internal requires the OpenShift integrated registry '
                          '(' + IMAGE_REGISTRY_CONFIG + '/cluster not readable)')
     spec = json.loads(found.stdout).get('spec') or {}
+    if spec.get('managementState') == 'Removed':
+        raise ValueError('--delivery-registry internal requires the OpenShift integrated registry, but its operator '
+                         'managementState is Removed (the bare-metal default). Enable it with storage first: '
+                         "oc patch " + IMAGE_REGISTRY_CONFIG + "/cluster --type merge -p '{\"spec\":{\"managementState\":\"Managed\"}}' "
+                         '(docs/operations/openshift.md#delivery-registry)')
     storage = sorted(k for k in (spec.get('storage') or {}) if k in REDIRECTING_STORAGE)
     if storage and spec.get('disableRedirect') is not True:
         raise ValueError('The integrated registry uses ' + storage[0] + ' storage with redirects on; the delivery controller '
