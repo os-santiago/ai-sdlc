@@ -119,7 +119,7 @@ saturation 429.
 ```
 
 ```bash
-python3 tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-remote-maas/config.json
+python3 tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
 ```
 
 `structuredOutput` (boolean, default `true`) asks the CLI for the turn as
@@ -194,14 +194,14 @@ As a systemd service, order the service after the keeper and restart it on
 failure, so a bind that ran out of `bindWaitSeconds` is retried:
 
 ```ini
-# /etc/systemd/system/ai-sdlc-remote-maas.service (example)
+# /etc/systemd/system/ai-sdlc-local-maas.service (example)
 [Unit]
 Description=AI-SDLC local model service (development only)
 After=network-online.target podman.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /path/to/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-remote-maas/config.json
+ExecStart=/usr/bin/python3 /path/to/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
 Restart=on-failure
 RestartSec=5
 
