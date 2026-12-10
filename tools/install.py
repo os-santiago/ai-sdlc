@@ -1104,7 +1104,9 @@ def _main(argv, stack):
         print(json.dumps(binaries, indent=2))
         return 0
     helm_args = [binaries['helm'], 'template', 'ai-sdlc', CHART, '--namespace', NAMESPACE,
-                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images]
+                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 # The preview renders the OpenShift profile as local does.
+                 *(['--set', 'openshift.enabled=true'] if args.platform == 'openshift' else [])]
     execution_values = None
     if args.profile in ('candidate', 'verification'):
         import candidate_install

@@ -118,6 +118,10 @@ def delivery_scope(manifest, environment, registry=None):
     registry = DELIVERY_REGISTRY if registry is None else registry
     if delivery.get('registry') != registry:
         raise ValueError('The project manifest delivery.registry must be the pinned delivery registry (' + registry + ')')
+    if registry != DELIVERY_REGISTRY and not str(delivery.get('baseImage') or '').startswith(registry + '/'):
+        # As the chart checks for a selected registry: the base the image
+        # pipeline builds on lies in the same registry.
+        raise ValueError('The project manifest delivery.baseImage must be an image of the delivery registry (' + registry + '/...)')
     return {'namespace': delivery['namespace']}
 
 

@@ -74,7 +74,12 @@ class SelectionTests(unittest.TestCase):
         selection = internal()
         self.assertEqual(selection['registry'], INTERNAL)
         self.assertEqual(selection['tls'], 'service-ca')
-        self.assertEqual(selection['push'], {'serviceAccount': 'ai-sdlc-ci/ai-sdlc-ci-runner', 'clusterRole': 'system:image-builder'})
+        self.assertEqual(selection['push'], {'serviceAccount': 'ai-sdlc-ci/ai-sdlc-delivery-pusher',
+                                             'secret': 'ai-sdlc-delivery-pusher-token', 'clusterRole': 'system:image-builder'})
+        self.assertEqual(registry.push_identity(selection), [{
+            'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': {'name': 'ai-sdlc-delivery-pusher', 'namespace': 'ai-sdlc-ci'},
+            'automountServiceAccountToken': False}])
+        self.assertEqual(registry.push_identity(external()), [])
         self.assertEqual(registry.select('internal', platform='openshift', namespace='team-prod')['registry'],
                          'image-registry.openshift-image-registry.svc:5000/team-prod')
         self.assertEqual(registry.chart_values(selection), {'registryMode': 'internal', 'registry': INTERNAL})
@@ -91,6 +96,8 @@ class SelectionTests(unittest.TestCase):
             'registryMode': 'external', 'registry': EXTERNAL, 'registryPushSecret': 'delivery-push',
             'registryInsecure': False, 'registryEgressCIDRs': ['203.0.113.0/24']})
         self.assertEqual(external(insecure=True)['tls'], 'insecure')
+        self.assertEqual(external(host='10.20.0.5:5000')['host'], '10.20.0.5:5000')
+        self.assertEqual(external(host='registry-1.example.net')['host'], 'registry-1.example.net')
         self.assertEqual(registry.port(external(host='quay.io/acme')), 443)
         self.assertEqual(registry.port(selection), 8443)
         for bad, message in (({'host': None}, 'requires --delivery-registry-host'),
@@ -102,6 +109,17 @@ class SelectionTests(unittest.TestCase):
                              ({'host': 'quay.io/acme@sha256:' + 'a' * 64}, 'host'),
                              ({'host': 'registry.ai-sdlc-delivery.svc.cluster.local:5000'}, 'must not name'),
                              ({'host': 'image-registry.openshift-image-registry.svc:5000/x'}, 'must not name'),
+                             ({'host': 'image-registry.openshift-image-registry.svc.cluster.local:5000/x'}, 'must not name'),
+                             ({'host': 'image-registry.openshift-image-registry:5000'}, 'must not name'),
+                             ({'host': 'registry.ai-sdlc-delivery.svc:5000'}, 'must not name'),
+                             ({'host': 'registry.ai-sdlc-delivery:5000'}, 'must not name'),
+                             ({'host': '10.0.0.256:5000'}, 'numeric last label'),
+                             ({'host': '010.0.0.1:5000'}, 'numeric last label'),
+                             ({'host': '127.0.0.1:5000'}, 'numeric last label'),
+                             ({'host': '169.254.169.254:5000'}, 'numeric last label'),
+                             ({'host': 'registry.123:5000'}, 'numeric last label'),
+                             ({'host': 'quay.io/acme', 'insecure': True}, 'requires an explicit port'),
+                             ({'push_secret': 'ai-sdlc-delivery-pusher-token'}, 'must not be'),
                              ({'push_secret': None}, 'push-secret'),
                              ({'push_secret': 'Bad_Name'}, 'push-secret'),
                              ({'push_secret': 'ai-sdlc-registry-push'}, 'must not be'),
@@ -132,7 +150,7 @@ class SelectionTests(unittest.TestCase):
         builder, puller = registry.role_bindings(internal(), NAMESPACE)
         self.assertEqual((builder['metadata'], builder['roleRef']['name'], builder['subjects']),
                          ({'name': 'ai-sdlc-delivery-image-builder', 'namespace': NAMESPACE}, 'system:image-builder',
-                          [{'kind': 'ServiceAccount', 'name': 'ai-sdlc-ci-runner', 'namespace': 'ai-sdlc-ci'}]))
+                          [{'kind': 'ServiceAccount', 'name': 'ai-sdlc-delivery-pusher', 'namespace': 'ai-sdlc-ci'}]))
         self.assertEqual((puller['metadata']['namespace'], puller['roleRef']['name']), (NAMESPACE, 'system:image-puller'))
         self.assertEqual(puller['subjects'][0], {'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Group',
                                                  'name': 'system:serviceaccounts:' + NAMESPACE})
@@ -140,6 +158,15 @@ class SelectionTests(unittest.TestCase):
         # ClusterRoleBinding and nothing bound to another namespace.
         self.assertEqual({b['kind'] for b in (builder, puller)}, {'RoleBinding'})
         self.assertEqual(registry.role_bindings(external(), NAMESPACE), [])
+
+    def test_the_ci_runner_gets_no_registry_grant(self):
+        # The runner runs candidate code (build and test): with an image
+        # builder grant any CI step could overwrite production images.
+        for selection in (registry.select(), internal(), external()):
+            for binding in registry.role_bindings(selection, NAMESPACE):
+                self.assertNotIn('ai-sdlc-ci-runner', json.dumps(binding['subjects']))
+                self.assertNotIn({'kind': 'Group', 'name': 'system:serviceaccounts:ai-sdlc-ci'},
+                                 [{k: v for k, v in s.items() if k != 'apiGroup'} for s in binding['subjects']])
 
     def test_no_credential_is_ever_read(self):
         # The module takes and returns names only: no process, file, network
@@ -168,28 +195,35 @@ class PushTaskTests(unittest.TestCase):
         self.assertIs(registry.push_task(items, registry.select()), items)
         self.assertEqual(items, before)
 
-    def test_internal_pushes_with_the_injected_dockercfg_over_service_ca_tls(self):
+    def test_internal_pushes_as_the_dedicated_pusher_over_service_ca_tls(self):
         items = catalog_items()
         before = copy.deepcopy(items)
         applied = registry.catalog(items, internal())
         self.assertEqual(items, before, 'the input is not modified')
         spec = self.task(applied)['spec']
-        # No Secret is mounted: OpenShift injects the runner's dockercfg and
-        # Tekton's credential initialization writes it.
-        self.assertFalse([v for v in spec['volumes'] if 'secret' in v])
+        # Only the pusher's token, by name, and only its token key.
+        self.assertEqual([v for v in spec['volumes'] if 'secret' in v], [{'name': 'registry-auth', 'secret': {
+            'secretName': 'ai-sdlc-delivery-pusher-token', 'defaultMode': 0o440, 'items': [{'key': 'token', 'path': 'token'}]}}])
+        layer_step = next(s for s in spec['steps'] if s['name'] == 'layer')
+        self.assertNotIn('registry-auth', json.dumps([layer_step, spec['stepTemplate']]))
         self.assertIn({'name': 'registry-ca', 'configMap': {'name': 'openshift-service-ca.crt', 'defaultMode': 0o444,
                                                             'items': [{'key': 'service-ca.crt', 'path': 'ca.crt'}]}}, spec['volumes'])
         push = next(s for s in spec['steps'] if s['name'] == 'push')
         env = {e['name']: e['value'] for e in push['env']}
-        self.assertEqual(env['DOCKER_CONFIG'], '$(credentials.path)/.docker')
+        self.assertEqual(env['DOCKER_CONFIG'], '/home/ci/.docker')
+        self.assertEqual(push['volumeMounts'][0], {'name': 'registry-auth', 'mountPath': '/registry-token', 'readOnly': True})
+        self.assertIn("crane auth login 'image-registry.openshift-image-registry.svc:5000' --username ai-sdlc-delivery-pusher "
+                      "--password-stdin \\\n  < /registry-token/token > /dev/null\n", push['script'])
+        self.assertNotIn('credentials.path', json.dumps(spec))
         self.assertEqual(env['SSL_CERT_FILE'], '/etc/ai-sdlc/registry-ca/ca.crt')
         self.assertNotIn('--insecure', push['script'])
         self.assertIn('host=' + INTERNAL + '\n', push['script'])
         self.assertNotIn('REGISTRY_ADDRESS', push['script'])
         layer = next(s for s in spec['steps'] if s['name'] == 'layer')['script']
-        self.assertIn("registry='image\\-registry\\.openshift\\-image\\-registry\\.svc:5000/ai\\-sdlc\\-production'", layer)
+        self.assertIn("registry='image-registry\\.openshift-image-registry\\.svc:5000/ai-sdlc-production'", layer)
         self.assertIn('[ "$REGISTRY_ADDRESS" = \'image-registry.openshift-image-registry.svc:5000\' ]', layer)
-        self.assertNotIn('ai-sdlc-delivery', json.dumps([spec['steps'], spec['volumes']]))
+        for zot in ('ai-sdlc-delivery.svc', 'ai-sdlc-registry-push'):
+            self.assertNotIn(zot, json.dumps([spec['steps'], spec['volumes']]))
         [policy] = [i for i in applied if i['kind'] == 'NetworkPolicy' and i['metadata']['name'] == 'ai-sdlc-ci-registry']
         self.assertEqual(policy['spec']['egress'][1], {
             'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'openshift-image-registry'}},
@@ -216,6 +250,13 @@ class PushTaskTests(unittest.TestCase):
         insecure = self.task(registry.push_task(catalog_items(), external(insecure=True)))['spec']
         self.assertEqual(next(s for s in insecure['steps'] if s['name'] == 'push')['script'].count('crane --insecure '), 3)
 
+    def test_tekton_credential_initialization_stays_disabled(self):
+        # The internal push never relies on it: enabled, it would write
+        # ServiceAccount credentials into every TaskRun, candidate builds
+        # included.
+        configuration = json.loads((ROOT / 'runtime/k8s/deploy/tekton-ci/configuration.json').read_text())
+        self.assertEqual(configuration['configMaps']['tekton-pipelines/feature-flags']['disable-creds-init'], 'true')
+
     def test_an_unreviewed_task_is_refused(self):
         items = catalog_items()
         task = self.task(items)
@@ -227,14 +268,15 @@ class PushTaskTests(unittest.TestCase):
 
 
 class InstallerTests(unittest.TestCase):
-    def manifest(self, directory, prefix):
+    def manifest(self, directory, prefix, base=None):
         manifest = json.loads(EXAMPLE.read_text())
-        manifest['delivery'] = dict(manifest['delivery'], registry=prefix, baseImage=prefix + '/superheroes-jvm-base@' + DIGEST)
-        path = Path(directory) / 'manifest.json'
+        manifest['delivery'] = dict(manifest['delivery'], registry=prefix,
+                                    baseImage=(base or prefix) + '/superheroes-jvm-base@' + DIGEST)
+        path = Path(directory) / ('manifest.json' if base is None else 'manifest-base.json')
         path.write_text(json.dumps(manifest))
         return path
 
-    def plan(self, *options, manifest=EXAMPLE):
+    def plan(self, *options, manifest=EXAMPLE, platform=()):
         rendered, output = [], io.StringIO()
         def run(command, **kwargs):
             argv = [str(v) for v in command]
@@ -248,7 +290,8 @@ class InstallerTests(unittest.TestCase):
             return result
         with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(install.main(['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(manifest), '--delivery', *options]), 0)
+            self.assertEqual(install.main(['plan', *platform, *SCOPE, '--tekton-ci', '--project-manifest', str(manifest), '--delivery',
+                                           *options]), 0)
         [(values, stdout)] = rendered
         return values, stdout, json.loads(output.getvalue())
 
@@ -274,6 +317,39 @@ class InstallerTests(unittest.TestCase):
         if stdout is not None:
             self.assertIn(EXTERNAL + "/' + {", stdout.replace('"', "'"))
 
+    # The Tekton catalog installs on kind only today (O2/O4 of #1141 lift
+    # that); these tests stand in for it so the delivery path is reached.
+    OPENSHIFT = ['--platform', 'openshift', '--kubeconfig', '/nonexistent/kubeconfig', '--context', 'admin']
+
+    def test_internal_plan_renders_its_values_on_openshift(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(install.tekton_ci_install, 'validate_options'):
+            manifest = self.manifest(directory, INTERNAL)
+            values, stdout, plan = self.plan('--delivery-registry', 'internal', manifest=manifest, platform=self.OPENSHIFT)
+        self.assertEqual(values['delivery'], {'enabled': True, 'apiServerCIDRs': ['192.0.2.1/32'], 'registryMode': 'internal',
+                                              'registry': INTERNAL})
+        self.assertEqual(plan['deliveryStation']['registry'], {
+            'mode': 'internal', 'registry': INTERNAL, 'tls': 'service-ca',
+            'push': {'serviceAccount': 'ai-sdlc-ci/ai-sdlc-delivery-pusher', 'secret': 'ai-sdlc-delivery-pusher-token',
+                     'clusterRole': 'system:image-builder'},
+            'pull': {'clusterRole': 'system:image-puller'},
+            'roleBindings': ['ai-sdlc-delivery-image-builder', 'ai-sdlc-delivery-image-puller']})
+        if stdout is not None:
+            docs = [d for d in yaml.safe_load_all(stdout) if d]
+            names = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in docs}
+            self.assertLessEqual({('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-builder'),
+                                  ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller'),
+                                  ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher')}, names)
+
+    def test_local_refuses_internal_before_any_tool(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(install.tekton_ci_install, 'validate_options'), \
+                patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
+            manifest = self.manifest(directory, INTERNAL)
+            with self.assertRaisesRegex(ValueError, 'internal is rendered by plan only'):
+                install.main(['local', *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
+                              '--project-manifest', str(manifest), '--delivery', '--delivery-registry', 'internal'])
+            tools.assert_not_called()
+            run.assert_not_called()
+
     def test_options_are_refused_before_any_tool(self):
         full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE)]
         with tempfile.TemporaryDirectory() as directory:
@@ -290,6 +366,11 @@ class InstallerTests(unittest.TestCase):
                 (full + ['--delivery'] + ext, r'pinned delivery registry \(registry.example.net:8443/delivery\)'),
                 (['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(manifest), '--delivery'],
                  r'pinned delivery registry \(registry.ai-sdlc-delivery'),
+                (['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(self.manifest(directory, EXTERNAL, base='quay.io/x')),
+                  '--delivery'] + ext, 'baseImage must be an image of the delivery registry'),
+                (full + ['--delivery', '--delivery-registry', 'external', '--delivery-registry-host', 'quay.io/acme',
+                         '--delivery-registry-push-secret', 'p', '--delivery-registry-egress-cidr', '203.0.113.0/24',
+                         '--delivery-registry-insecure'], 'requires an explicit port'),
                 # Until the controller reads it, a non-zot registry is plan only.
                 (['local', *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci', '--project-manifest', str(manifest), '--delivery'] + ext, 'plan only'),
             ]
@@ -400,12 +481,21 @@ class ChartTests(unittest.TestCase):
                     'podSelector': {'matchLabels': {'docker-registry': 'default'}}}],
             'ports': [{'protocol': 'TCP', 'port': 5000}]})
         bindings = [d for d in docs if d['kind'] == 'RoleBinding' and 'image' in d['metadata']['name']]
-        for binding in bindings:
-            binding['metadata'].pop('labels')
+        pusher = [d for d in docs if d['kind'] == 'ServiceAccount' and d['metadata']['name'] == 'ai-sdlc-delivery-pusher']
+        for doc in bindings + pusher:
+            doc['metadata'].pop('labels')
         self.assertEqual(bindings, registry.role_bindings(selection, NAMESPACE))
+        self.assertEqual(pusher, registry.push_identity(selection))
         added = sorted(set(map(tuple, surfaces['documents'])) - set(map(tuple, self.ZOT_GOLDEN['documents'])))
         self.assertEqual(added, [('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-builder'),
-                                 ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller')])
+                                 ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller'),
+                                 ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher')])
+        # No rendered binding grants the CI runner (or all of ai-sdlc-ci) anything in production.
+        for binding in (d for d in docs if d['kind'] in ('RoleBinding', 'ClusterRoleBinding')):
+            subjects = json.dumps(binding.get('subjects', []))
+            if binding['metadata'].get('namespace') == NAMESPACE or binding['kind'] == 'ClusterRoleBinding':
+                self.assertNotIn('ai-sdlc-ci-runner', subjects)
+                self.assertNotIn('system:serviceaccounts:ai-sdlc-ci', subjects)
         self.assertFalse([d for d in docs if d['kind'] in ('ClusterRoleBinding', 'Secret') and 'delivery' in d['metadata']['name']])
 
     def test_external_references_the_secret_name_without_reading_it(self):
@@ -441,12 +531,42 @@ class ChartTests(unittest.TestCase):
             # The manifest's registry must equal the selection's.
             (self.values(ext), "must equal the pinned delivery.registry"),
             (self.values({'registryMode': 'quay'}), ''),
+            # The schema: no /0, no invalid octets or prefixes.
+            (self.values(dict(ext, registryEgressCIDRs=['0.0.0.0/0'])), 'registryEgressCIDRs'),
+            (self.values(dict(ext, registryEgressCIDRs=['203.0.113.0/33'])), 'registryEgressCIDRs'),
+            (self.values(dict(ext, registryEgressCIDRs=['256.0.113.0/24'])), 'registryEgressCIDRs'),
+            (self.values(dict(ext, registryEgressCIDRs=['203.0.113.0/0'])), 'registryEgressCIDRs'),
+            # Ports, plain HTTP without an explicit port, reserved and numeric hosts.
+            (self.values(dict(ext, registry='registry.example.net:70000/d'), prefix='registry.example.net:70000/d'), 'port must be 1 to 65535'),
+            (self.values(dict(ext, registry='quay.io/acme', registryInsecure=True), prefix='quay.io/acme'), 'requires an explicit port'),
+            (self.values(dict(ext, registry='image-registry.openshift-image-registry.svc.cluster.local:5000/x'),
+                         prefix='image-registry.openshift-image-registry.svc.cluster.local:5000/x'), 'must not name'),
+            (self.values(dict(ext, registry='registry.ai-sdlc-delivery.svc:5000'), prefix='registry.ai-sdlc-delivery.svc:5000'),
+             'must not name'),
+            (self.values(dict(ext, registry='10.0.0.256:5000'), prefix='10.0.0.256:5000'), 'IPv4 address in dotted decimal'),
+            (self.values(dict(ext, registry='registry.123:5000'), prefix='registry.123:5000'), 'IPv4 address in dotted decimal'),
+            (self.values(dict(ext, registry='127.0.0.1:5000'), prefix='127.0.0.1:5000'), 'must be routable'),
+            (self.values(dict(ext, registry='169.254.169.254:5000'), prefix='169.254.169.254:5000'), 'must be routable'),
         ]
         for values, message in cases:
             with self.subTest(delivery=values['delivery']):
                 refused = self.render(values)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn(message, refused.stderr)
+
+    def test_base_image_must_lie_in_the_selected_registry(self):
+        values = self.values(registry.chart_values(external()), prefix=EXTERNAL)
+        manifest = json.loads(values['project']['manifestJSON'])
+        manifest['delivery']['baseImage'] = 'quay.io/other/base@' + DIGEST
+        manifest_json = json.dumps(manifest, separators=(',', ':'))
+        import hashlib
+        policy = json.loads(values['authority']['policyJSON'])
+        policy['projectSHA256'] = hashlib.sha256(manifest_json.encode()).hexdigest()
+        values['project']['manifestJSON'], values['authority']['policyJSON'] = manifest_json, json.dumps(policy)
+        refused = self.render(values)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('delivery.baseImage must be an image of the selected delivery.registry', refused.stderr)
+        self.assertEqual(self.render(self.values(registry.chart_values(external(host='10.20.0.5:5000')), prefix='10.20.0.5:5000')).returncode, 0)
 
 
 if __name__ == '__main__':

@@ -12,15 +12,21 @@ One installer option (--delivery-registry) and one chart value
   option.
 - internal: the OpenShift integrated registry,
   image-registry.openshift-image-registry.svc:5000/<production namespace>.
-  The CI runner ServiceAccount pushes with the dockercfg OpenShift injects
-  for it, authorized by a system:image-builder RoleBinding in the production
-  namespace; the production namespace's ServiceAccounts (and the delivery
+  The push Task alone authenticates as the dedicated ai-sdlc-delivery-pusher
+  ServiceAccount (the chart creates it in ai-sdlc-ci and binds it to
+  system:image-builder in the production namespace): it mounts that
+  account's token from the service-account-token Secret
+  ai-sdlc-delivery-pusher-token, which the operator creates and the cluster
+  fills, referenced by name only. The CI runner, which runs candidate code,
+  gets no registry grant, and Tekton's credential initialization stays
+  disabled. The production namespace's ServiceAccounts (and the delivery
   controller, which reads image facts) pull through system:image-puller.
   TLS is verified against the cluster's service CA.
 - external: an operator-chosen registry (host[:port][/path]) and the name of
   a push Secret the operator created in ai-sdlc-ci. The installer only
   references that name: it never reads, creates or prints the Secret.
-  TLS is verified unless --delivery-registry-insecure is given explicitly.
+  TLS is verified unless --delivery-registry-insecure is given explicitly
+  (which requires an explicit port). A private CA is not supported yet.
 
 Nothing here reads a credential: every function takes and returns names,
 references and object manifests only.
@@ -45,6 +51,10 @@ OPENSHIFT_SERVICE_CA_CONFIGMAP = 'openshift-service-ca.crt'
 OPENSHIFT_SERVICE_CA_KEY = 'service-ca.crt'
 CI_NAMESPACE = 'ai-sdlc-ci'
 CI_RUNNER = 'ai-sdlc-ci-runner'
+# The dedicated push identity of the internal registry (never the runner).
+PUSHER = 'ai-sdlc-delivery-pusher'
+PUSHER_TOKEN_SECRET = 'ai-sdlc-delivery-pusher-token'
+REGISTRY_TOKEN_DIR = '/registry-token'
 CONTROLLER_NAMESPACE = 'ai-sdlc-runtime'
 CONTROLLER = 'ai-sdlc-delivery-controller'
 IMAGE_BUILDER_BINDING = 'ai-sdlc-delivery-image-builder'
@@ -59,13 +69,33 @@ _PATH = r'[a-z0-9]+([._-][a-z0-9]+)*'
 EXTERNAL_REGISTRY = re.compile('(' + _HOST + ')(:' + _PORT + ')?(/' + _PATH + ')*')
 SECRET_NAME = re.compile(_LABEL)
 NAMESPACE = re.compile(_LABEL)
-# Registries an external selection must not name: the other modes' hosts.
-RESERVED_HOSTS = ('registry.ai-sdlc-delivery.svc.cluster.local', 'image-registry.openshift-image-registry.svc')
+# Registries an external selection must not name: the other modes' Services,
+# in every DNS form (name.namespace, .svc, .svc.cluster.local).
+RESERVED_SERVICES = ('registry.ai-sdlc-delivery', 'image-registry.openshift-image-registry')
 
 
 def _port_ok(registry):
     host = registry.split('/', 1)[0]
     return ':' not in host or 1 <= int(host.rsplit(':', 1)[1]) <= 65535
+
+
+def _reserved(name):
+    return any(name == s or name.startswith(s + '.') for s in RESERVED_SERVICES)
+
+
+def _address_ok(name):
+    """A host whose last label is numeric is an address, never a DNS name
+    (as project.ValidRegistry reads it): it must be a dotted-decimal IPv4
+    address without leading zeros that is not loopback, link-local,
+    unspecified, multicast or reserved."""
+    if not name.rsplit('.', 1)[-1].isdigit():
+        return True
+    try:
+        address = ipaddress.IPv4Address(name)
+    except ValueError:
+        return False
+    return not (address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast
+                or address.is_reserved)
 
 
 def select(mode=None, platform='kind', namespace='ai-sdlc-production', host=None, push_secret=None, insecure=False,
@@ -93,19 +123,26 @@ def select(mode=None, platform='kind', namespace='ai-sdlc-production', host=None
         if platform != 'openshift':
             raise ValueError('--delivery-registry internal requires --platform openshift (the integrated registry)')
         return {'mode': 'internal', 'registry': OPENSHIFT_REGISTRY + '/' + namespace, 'host': OPENSHIFT_REGISTRY,
-                'push': {'serviceAccount': CI_NAMESPACE + '/' + CI_RUNNER, 'clusterRole': 'system:image-builder'},
+                'push': {'serviceAccount': CI_NAMESPACE + '/' + PUSHER, 'secret': PUSHER_TOKEN_SECRET,
+                         'clusterRole': 'system:image-builder'},
                 'pull': {'clusterRole': 'system:image-puller'}, 'tls': 'service-ca'}
     if not isinstance(host, str) or EXTERNAL_REGISTRY.fullmatch(host) is None or len(host) > 255 or not _port_ok(host):
         raise ValueError('--delivery-registry external requires --delivery-registry-host as host[:port][/path] '
                          '(lowercase, no scheme, no tag or digest)')
-    if host.split('/', 1)[0].split(':', 1)[0] in RESERVED_HOSTS:
+    name = host.split('/', 1)[0].split(':', 1)[0]
+    if _reserved(name):
         raise ValueError('--delivery-registry-host must not name the zot or the OpenShift integrated registry; '
                          'select --delivery-registry zot or internal')
+    if not _address_ok(name):
+        raise ValueError('--delivery-registry-host with a numeric last label must be a routable IPv4 address in dotted decimal')
+    if insecure and ':' not in host.split('/', 1)[0]:
+        # Plain HTTP on the implied TLS port would be a silent mismatch.
+        raise ValueError('--delivery-registry-insecure requires an explicit port in --delivery-registry-host')
     if not isinstance(push_secret, str) or SECRET_NAME.fullmatch(push_secret) is None:
         raise ValueError('--delivery-registry external requires --delivery-registry-push-secret, the name of a '
                          'kubernetes.io/dockerconfigjson Secret the operator created in ' + CI_NAMESPACE)
-    if push_secret == ZOT_PUSH_SECRET:
-        raise ValueError('--delivery-registry-push-secret must not be ' + ZOT_PUSH_SECRET + ', which the production role rewrites')
+    if push_secret in (ZOT_PUSH_SECRET, PUSHER_TOKEN_SECRET):
+        raise ValueError('--delivery-registry-push-secret must not be ' + push_secret + ', which another mode uses')
     cidrs = []
     for cidr in egress_cidrs or []:
         try:
@@ -165,13 +202,25 @@ def role_bindings(selection, namespace, labels=None):
     metadata = lambda name: {'name': name, 'namespace': namespace, **({'labels': labels} if labels else {})}
     return [
         {'apiVersion': 'rbac.authorization.k8s.io/v1', 'kind': 'RoleBinding', 'metadata': metadata(IMAGE_BUILDER_BINDING),
-         'subjects': [{'kind': 'ServiceAccount', 'name': CI_RUNNER, 'namespace': CI_NAMESPACE}],
+         'subjects': [{'kind': 'ServiceAccount', 'name': PUSHER, 'namespace': CI_NAMESPACE}],
          'roleRef': {'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'ClusterRole', 'name': 'system:image-builder'}},
         {'apiVersion': 'rbac.authorization.k8s.io/v1', 'kind': 'RoleBinding', 'metadata': metadata(IMAGE_PULLER_BINDING),
          'subjects': [{'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Group', 'name': 'system:serviceaccounts:' + namespace},
                       {'kind': 'ServiceAccount', 'name': CONTROLLER, 'namespace': CONTROLLER_NAMESPACE}],
          'roleRef': {'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'ClusterRole', 'name': 'system:image-puller'}},
     ]
+
+
+def push_identity(selection, labels=None):
+    """The ServiceAccount the internal registry's push authenticates as (the
+    chart renders exactly this). Its token Secret is the operator's
+    (kubernetes.io/service-account-token, annotated with this account,
+    filled by the cluster); nothing here creates or reads it."""
+    if selection['mode'] != 'internal':
+        return []
+    return [{'apiVersion': 'v1', 'kind': 'ServiceAccount',
+             'metadata': {'name': PUSHER, 'namespace': CI_NAMESPACE, **({'labels': labels} if labels else {})},
+             'automountServiceAccountToken': False}]
 
 
 # The committed push Task's mode-specific lines (runtime/k8s/deploy/tekton-ci/
@@ -209,10 +258,12 @@ def push_task(items, selection):
     return a copy whose oci-image-append Task:
     - accepts base images and pushes only under the selected registry, by
       name (registry-address must equal the registry host);
-    - internal: drops the ai-sdlc-registry-push volume; crane reads the
-      dockercfg that Tekton's credential initialization writes from the CI
-      runner ServiceAccount's OpenShift-injected secret
-      ($(credentials.path)/.docker), and verifies TLS against the
+    - internal: the push step alone mounts the token of the dedicated
+      ai-sdlc-delivery-pusher ServiceAccount (key token of the operator's
+      ai-sdlc-delivery-pusher-token Secret, by name; Tekton's credential
+      initialization stays disabled and the runner holds no registry
+      grant), logs crane in with it on standard input into a docker config
+      in the step's writable home, and verifies TLS against the
       namespace's openshift-service-ca.crt ConfigMap;
     - external: mounts the operator's push Secret by name (never read here)
       and verifies TLS unless the selection is explicitly insecure.
@@ -230,7 +281,8 @@ def push_task(items, selection):
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     registry, host = selection['registry'], selection['host']
     layer = steps['layer']['script']
-    layer = _replace_once(layer, _LAYER_REGISTRY, "registry='" + re.escape(registry) + "'")
+    # An ERE: the registry grammar's only metacharacter is '.'.
+    layer = _replace_once(layer, _LAYER_REGISTRY, "registry='" + registry.replace('.', '\\.') + "'")
     layer = _replace_once(layer, _LAYER_ADDRESS,
                           '[ "$REGISTRY_ADDRESS" = \'' + host + '\' ] \\\n'
                           '  || { echo \'registry-address must be the delivery registry host\' >&2; exit 2; }')
@@ -251,13 +303,24 @@ def push_task(items, selection):
     if len(env) != 1:
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     if selection['mode'] == 'internal':
-        spec['volumes'] = [v for v in spec['volumes'] if v.get('name') != 'registry-auth']
+        volumes[0]['secret']['secretName'] = PUSHER_TOKEN_SECRET
+        volumes[0]['secret']['items'] = [{'key': 'token', 'path': 'token'}]
         spec['volumes'].append({'name': 'registry-ca', 'configMap': {
             'name': OPENSHIFT_SERVICE_CA_CONFIGMAP, 'defaultMode': 0o444,
             'items': [{'key': OPENSHIFT_SERVICE_CA_KEY, 'path': 'ca.crt'}]}})
-        push['volumeMounts'] = [{'name': 'registry-ca', 'mountPath': REGISTRY_CA_DIR, 'readOnly': True}]
-        env[0]['value'] = '$(credentials.path)/.docker'
+        mounts = [m for m in push.get('volumeMounts', []) if m.get('name') == 'registry-auth']
+        if len(mounts) != 1:
+            raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+        mounts[0]['mountPath'] = REGISTRY_TOKEN_DIR
+        push['volumeMounts'].append({'name': 'registry-ca', 'mountPath': REGISTRY_CA_DIR, 'readOnly': True})
+        # The docker config crane writes lives in the step's emptyDir home.
+        env[0]['value'] = '/home/ci/.docker'
         push['env'].append({'name': 'SSL_CERT_FILE', 'value': REGISTRY_CA_DIR + '/ca.crt'})
+        push['script'] = _replace_once(push['script'], 'host=' + registry + '\n', 'host=' + registry + '\n'
+                                       '# The pusher token goes to crane on standard input, never as an argument.\n'
+                                       'mkdir -p "$DOCKER_CONFIG"\n'
+                                       "crane auth login '" + host + "' --username " + PUSHER + ' --password-stdin \\\n'
+                                       '  < ' + REGISTRY_TOKEN_DIR + '/token > /dev/null\n')
     else:
         volumes[0]['secret']['secretName'] = selection['push']['secret']
     return items
