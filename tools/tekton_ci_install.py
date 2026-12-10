@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import sys
@@ -527,7 +528,7 @@ def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_oper
             'runtimeClass': options['runtime_class'], 'nodeSelector': options['node_selector'],
             'dnsEgress': openshift_manifests.OPENSHIFT_DNS_NAMESPACE + ':' + str(openshift_manifests.OPENSHIFT_DNS_PORT),
             'administratorGroups': list(OPENSHIFT_ADMIN_GROUPS), 'pipelinesOperatorUser': options['pipelines_operator_user'],
-            'tektonConfigPatch': openshift_tekton_config_patch(config),
+            'tektonConfigPatch': openshift_tekton_config_patch(config), 'tektonConfigWarning': TEKTON_CONFIG_WARNING,
             'installer': './install.sh local --platform openshift --tekton-ci applies this rendering after '
                          'openshift_pipelines_preflight passes; it never installs or reconfigures the operator unless '
                          '--configure-openshift-pipelines is given'}
@@ -703,6 +704,19 @@ SERVED_TEKTON_API = {'pipelineruns.tekton.dev': 'v1', 'pipelines.tekton.dev': 'v
                      'tasks.tekton.dev': 'v1'}
 
 
+# The Tekton Pipelines release the operator installs, as it publishes it.
+PIPELINES_INFO = 'pipelines-info'
+# Conservative minimum: set-security-context-read-only-root-filesystem was
+# added in August 2024 (tektoncd/pipeline#8186); v0.65 is the first LTS
+# release after it. Confirm against the beta cluster's operator.
+MINIMUM_TEKTON = (0, 65)
+
+
+def tekton_version(text):
+    match = re.fullmatch(r'v?([0-9]+)\.([0-9]+)\.[0-9]+(?:[-+.][0-9A-Za-z.-]*)?', text or '')
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
 def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
     """Read-only: what the OpenShift Pipelines installation lacks, each gap
     named ('CRD ...', 'deployment ...' or 'configuration ...'); empty when it
@@ -732,6 +746,13 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
         desired = (item or {}).get('spec', {}).get('replicas', 0)
         if not item or desired < 1 or item.get('status', {}).get('readyReplicas') != desired:
             gaps.append('deployment ' + name)
+    # The operator writes any configuration key; only a Tekton that knows
+    # set-security-context-read-only-root-filesystem honours it.
+    result = run(kubectl + ['get', 'configmap', PIPELINES_INFO, '-n', OPENSHIFT_PIPELINES_NAMESPACE, '--ignore-not-found',
+                            '-o', 'json'], capture_output=True, check=False)
+    version = ((json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else {}).get('data') or {}).get('version', '')
+    if tekton_version(version) is None or tekton_version(version) < MINIMUM_TEKTON:
+        gaps.append('Tekton Pipelines version ' + (version or 'unknown') + ' (needs v%d.%d or later)' % MINIMUM_TEKTON)
     for name, expected in openshift_configuration(config).items():
         namespace, configmap = name.split('/')
         result = run(kubectl + ['get', 'configmap', configmap, '-n', namespace, '--ignore-not-found', '-o', 'json'],
@@ -743,7 +764,7 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
     return gaps
 
 
-def openshift_pipelines_preflight(run, kubectl, lock=None, config=None):
+def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconfig=None, context=None):
     """Read-only: openshift_pipelines_gaps must be empty. Never installs or
     changes Tekton; raises with every gap named and, for configuration gaps,
     the exact TektonConfig patch that closes them."""
@@ -753,8 +774,8 @@ def openshift_pipelines_preflight(run, kubectl, lock=None, config=None):
     if gaps:
         fix = ''
         if any(g.startswith('configuration ') for g in gaps):
-            fix = ('. Set the reviewed configuration with: ' + tekton_config_command(config)
-                   + ' (or rerun with --configure-openshift-pipelines)')
+            fix = ('. Set the reviewed configuration with: ' + tekton_config_command(config, kubeconfig, context)
+                   + ' (or rerun with --configure-openshift-pipelines). ' + TEKTON_CONFIG_WARNING)
         raise ValueError('OpenShift Pipelines is missing or not hardened; install the operator and set its '
                          'TektonConfig (docs/operations/openshift.md#tekton-ci-on-openshift): ' + '; '.join(gaps) + fix)
     return {'provider': 'openshift-pipelines-operator', 'controllerNamespace': OPENSHIFT_PIPELINES_NAMESPACE,
@@ -779,10 +800,21 @@ def openshift_tekton_config_patch(config=None):
         name.split('/', 1)[1]: {'data': dict(data)} for name, data in openshift_configuration(config).items()}}}}}
 
 
-def tekton_config_command(config=None):
-    """The exact command the administrator runs to apply the patch."""
+# The patch is cluster-wide: every Tekton user of the cluster gets it.
+TEKTON_CONFIG_WARNING = (
+    'The TektonConfig patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code and other inline '
+    'PipelineRuns), disables the cluster, bundles, git, http and hub resolvers, disables credential initialization '
+    '(git and registry credentials from ServiceAccount-annotated Secrets) and makes the root filesystem of every '
+    'TaskRun container read-only. Apply it only on a cluster dedicated to ai-sdlc, such as a disposable beta cluster.')
+
+
+def tekton_config_command(config=None, kubeconfig=None, context=None):
+    """The exact command the administrator runs to apply the patch, against
+    the installation's kubeconfig and context (placeholders when unknown)."""
     patch = json.dumps(openshift_tekton_config_patch(config), sort_keys=True, separators=(',', ':'))
-    return "oc patch " + TEKTON_CONFIG + " " + TEKTON_CONFIG_NAME + " --type merge -p '" + patch + "'"
+    return ' '.join(['oc', '--kubeconfig', shlex.quote(str(kubeconfig)) if kubeconfig else 'KUBECONFIG',
+                     '--context', shlex.quote(context) if context else 'CONTEXT',
+                     'patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p', shlex.quote(patch)])
 
 
 def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts=CONFIGURE_ATTEMPTS, sleep=time.sleep):
@@ -791,7 +823,8 @@ def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts
     operator to reconcile them. Idempotent: nothing is patched when the
     configuration already holds them. The operator itself (CRDs and
     deployments) is never installed here: a missing or unready operator is
-    refused before any change."""
+    refused before any change. The patch is not rolled back when a later
+    step, or the reconcile wait, fails (TEKTON_CONFIG_WARNING)."""
     lock = lock or lockfile()[0]
     config = config or configuration()[0]
     gaps = openshift_pipelines_gaps(run, kubectl, lock, config)
@@ -814,6 +847,23 @@ def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts
         if not gaps:
             return {'patched': True, 'reconcileChecks': attempt + 1}
     raise ValueError('The OpenShift Pipelines operator did not reconcile the reviewed configuration: ' + '; '.join(gaps))
+
+
+def openshift_ci_preflight(run, kubectl, runtime_class, node_selector):
+    """Read-only: the RuntimeClass the rendered policy requires for build-test
+    pods exists (in any profile), and at least one node carries every label
+    of the CI node selector."""
+    result = run(kubectl + ['get', 'runtimeclass', runtime_class, '--ignore-not-found', '-o', 'name'],
+                 capture_output=True, check=False)
+    if result.returncode != 0 or not result.stdout.strip():
+        raise ValueError('Tekton CI build-test pods require RuntimeClass ' + runtime_class + '; provide it '
+                         '(docs/operations/openshift.md#olm-prerequisites) or select the installed class with --runtime-class')
+    if node_selector:
+        selector = ','.join(k + '=' + v for k, v in sorted(node_selector.items()))
+        nodes = run(kubectl + ['get', 'nodes', '-l', selector, '-o', 'name'], capture_output=True, check=False)
+        if nodes.returncode != 0 or not nodes.stdout.strip():
+            raise ValueError('No node matches --tekton-ci-node-selector ' + selector + '; CI pods would never schedule')
+    return {'runtimeClass': runtime_class, 'nodeSelector': dict(node_selector or {})}
 
 
 def _catalog_presence(run, kubectl):
@@ -849,7 +899,7 @@ def delivery_catalog(items, selection, openshift):
 
 def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runtime_class=None, node_selector=None,
                       pipelines_operator_user=None, repository_manager=None, delivery_registry_selection=None,
-                      configure=False):
+                      configure=False, kubeconfig=None, context=None):
     """The catalog on OpenShift, where the OpenShift Pipelines operator
     provides Tekton: nothing upstream is downloaded or applied, and nothing
     is written to the operator's namespace. With configure, the reviewed
@@ -864,7 +914,7 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
     ci_raw, ci_digest = ci_manifests('openshift', **options)
     claims = cache_claims(repositories)
     configured = configure_openshift_pipelines(run, kubectl, lock, config) if configure else None
-    tekton = openshift_pipelines_preflight(run, kubectl, lock, config)
+    tekton = openshift_pipelines_preflight(run, kubectl, lock, config, kubeconfig, context)
     ci = apply_pod_quotas(desired_ci(objects(run, kubectl, b'\n---\n'.join(ci_raw[name] for name in CI_FILES)) + claims,
                                      cluster_uid), quotas)
     ci = repository_manager_task(ci, repository_manager)
@@ -899,7 +949,7 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
 SANDBOXED_CONTAINERS_NAMESPACE = 'openshift-sandboxed-containers-operator'
 
 
-def openshift_prerequisites(runtime_class=None, config=None):
+def openshift_prerequisites(runtime_class=None, config=None, kubeconfig=None, context=None):
     """What the cluster administrator provides through OLM before the outer
     loop installs on OpenShift, as objects and one command to review and
     apply (offline; the installer never installs operators or changes
@@ -913,8 +963,9 @@ def openshift_prerequisites(runtime_class=None, config=None):
         'appliedBy': 'the cluster administrator; the installer only checks the result (openshift_pipelines_preflight, '
                      'the RuntimeClass preflight) and never installs operators',
         'pipelinesOperator': {'subscription': subscription('openshift-pipelines-operator-rh', 'openshift-operators', 'latest'),
-                              'tektonConfigCommand': tekton_config_command(config),
-                              'tektonConfigPatch': openshift_tekton_config_patch(config)},
+                              'tektonConfigCommand': tekton_config_command(config, kubeconfig, context),
+                              'tektonConfigPatch': openshift_tekton_config_patch(config),
+                              'tektonConfigWarning': TEKTON_CONFIG_WARNING},
         'sandbox': {
             'runtimeClass': runtime_class,
             'kata': {'note': 'OpenShift sandboxed containers; the KataConfig creates RuntimeClass kata (select it with '
@@ -927,7 +978,13 @@ def openshift_prerequisites(runtime_class=None, config=None):
                          subscription('sandboxed-containers-operator', SANDBOXED_CONTAINERS_NAMESPACE, 'stable'),
                          {'apiVersion': 'kataconfiguration.openshift.io/v1', 'kind': 'KataConfig',
                           'metadata': {'name': 'cluster-kataconfig'}, 'spec': {}}]},
-            'crunFallback': {'note': 'evaluation only: crun gives no kernel sandbox, candidate code then shares the node kernel',
+            'crunFallback': {'note': 'evaluation only: crun gives no kernel sandbox, candidate code then shares the node kernel. '
+                                     + ('Named after --runtime-class, which the rendered admission policy admits.'
+                                        if runtime_class != 'kata' else
+                                        'Named ' + DEFAULT_RUNTIME_CLASS + ' because kata is the KataConfig\'s class: '
+                                        'the policy rendered for kata does not admit it, so plan and install again '
+                                        'with --runtime-class ' + DEFAULT_RUNTIME_CLASS + ' to use it.'),
+                             'runtimeClassOption': runtime_class if runtime_class != 'kata' else DEFAULT_RUNTIME_CLASS,
                              'object': {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
                                         'metadata': {'name': runtime_class if runtime_class != 'kata' else DEFAULT_RUNTIME_CLASS},
                                         'handler': 'crun'}}}}

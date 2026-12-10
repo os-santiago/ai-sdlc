@@ -809,7 +809,7 @@ def _main(argv, stack):
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install the reviewed Maven CI catalog (docs/operations/tekton-ci.md): on kind with pinned upstream Tekton Pipelines; on --platform openshift into the OpenShift Pipelines operator\'s Tekton, which a read-only preflight checks first (docs/operations/openshift.md#tekton-ci-on-openshift)')
     parser.add_argument('--tekton-ci-node-selector', action='append', metavar='KEY=VALUE', help='--platform openshift with --tekton-ci: node label the CI run template may select (repeatable; default none)')
     parser.add_argument('--tekton-ci-pipelines-operator-user', help='--platform openshift with --tekton-ci: the OpenShift Pipelines operator service account user, as system:serviceaccount:NAMESPACE:NAME (default system:serviceaccount:openshift-operators:openshift-pipelines-operator)')
-    parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch before the preflight (off by default: the preflight then names the gaps and prints the patch for the administrator)')
+    parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
     parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
     parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
@@ -1303,7 +1303,8 @@ def _main(argv, stack):
                           # Only on OpenShift with the outer loop: what the
                           # administrator installs through OLM beforehand.
                           **({'openshiftPrerequisites': tekton_ci_install.openshift_prerequisites(
-                              tekton_ci_install.installer_openshift_options(args)['runtime_class'])}
+                              tekton_ci_install.installer_openshift_options(args)['runtime_class'],
+                              kubeconfig=args.kubeconfig, context=args.context)}
                              if tekton_plan and args.platform == 'openshift' else {}),
                           **({'vulnerabilityIntake': intake_plan} if intake_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
@@ -1563,15 +1564,26 @@ def _main(argv, stack):
     # kind's node readiness alone does not establish service networking or
     # dynamic storage. Fail here before consuming the bounded migration window.
     pipelines_configuration = None
+    intake_endpoints = None
+    if args.vulnerability_intake:
+        # Read-only and before any change: the intake namespace is absent or
+        # ours, and the scheduler's API endpoints.
+        import vulnerability_intake_install
+        intake_endpoints = vulnerability_intake_install.preflight(run, kubectl, cluster_uid)
     if openshift:
         openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class)
         if args.tekton_ci:
-            # Before any change: the OpenShift Pipelines operator's Tekton must
-            # be installed and hardened (its configuration is set here only
-            # with --configure-openshift-pipelines); the gaps are named.
+            # Before any change of the installation: the catalog's RuntimeClass
+            # and placement, then the OpenShift Pipelines operator's Tekton
+            # (installed and hardened; the gaps are named). The TektonConfig
+            # is patched only with --configure-openshift-pipelines, as the last
+            # check, and is not rolled back if a later step fails.
+            catalog_options = tekton_ci_install.installer_openshift_options(args)
+            tekton_ci_install.openshift_ci_preflight(run, kubectl, catalog_options['runtime_class'],
+                                                     catalog_options['node_selector'])
             if args.configure_openshift_pipelines:
                 pipelines_configuration = tekton_ci_install.configure_openshift_pipelines(run, kubectl)
-            tekton_ci_install.openshift_pipelines_preflight(run, kubectl)
+            tekton_ci_install.openshift_pipelines_preflight(run, kubectl, kubeconfig=args.kubeconfig, context=args.context)
         if execution_values is not None:
             # Quota headroom for the class's pod overhead (Kata declares one).
             overhead = openshift_install.pod_overhead(run, kubectl, runtime_class)
@@ -1700,7 +1712,7 @@ def _main(argv, stack):
                 run, kubectl, cluster_uid, args.tekton_ci_repository or [args.repository.lower()], tekton_quotas,
                 **tekton_ci_install.installer_openshift_options(args),
                 repository_manager=repository_manager_install.task_selection(repository_manager),
-                delivery_registry_selection=registry_selection)
+                delivery_registry_selection=registry_selection, kubeconfig=args.kubeconfig, context=args.context)
         return tekton_ci_install.install(run, kubectl, cluster_uid, tekton_ci_install.cache_dir(), args.timeout,
                                          args.tekton_ci_repository or [args.repository.lower()],
                                          tekton_quotas,
@@ -1778,7 +1790,8 @@ def _main(argv, stack):
         # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
         import vulnerability_intake_install
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
-                                                                    args.vulnerability_intake_login, args.platform)
+                                                                    args.vulnerability_intake_login, args.platform,
+                                                                    intake_endpoints)
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).

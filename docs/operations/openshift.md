@@ -302,10 +302,14 @@ reads nothing from the cluster:
   `KataConfig`). The KataConfig creates RuntimeClass `kata`; select it with
   `--runtime-class kata`. Kata needs nodes that can run it (bare metal or
   nested virtualization).
-- `sandbox.crunFallback`: a RuntimeClass with handler `crun`, named after
-  `--runtime-class` (`ai-sdlc-offline` by default). This is for evaluation
-  only: crun gives no kernel sandbox, so candidate code shares the node
-  kernel.
+- `sandbox.crunFallback`: a RuntimeClass with handler `crun`. It is named
+  after `--runtime-class` (`ai-sdlc-offline` by default), the class that the
+  rendered admission policy admits. With `--runtime-class kata` it is named
+  `ai-sdlc-offline` instead, because `kata` belongs to the KataConfig. The
+  policy rendered for `kata` does not admit that class, so to use it, plan
+  and install again with `--runtime-class ai-sdlc-offline`
+  (`runtimeClassOption`). This is for evaluation only: crun gives no kernel
+  sandbox, so candidate code shares the node kernel.
 
 The channel and catalog names are the Red Hat defaults and have not been
 checked on a cluster yet. Confirm them with `oc get packagemanifest` before
@@ -337,8 +341,16 @@ On OpenShift:
 
 - The installer never downloads or applies the upstream Tekton release, and
   writes nothing to `openshift-pipelines`.
-- A read-only preflight runs first and stops before any change if it finds
-  gaps (see below).
+- Read-only preflights run before any change and stop on the first gap, in
+  this order:
+  1. the intake namespace (with `--vulnerability-intake`);
+  2. the OpenShift checks above;
+  3. the catalog's RuntimeClass (`--runtime-class`, checked in every
+     profile) and at least one node matching `--tekton-ci-node-selector`;
+  4. the OpenShift Pipelines preflight (see below).
+
+  `--configure-openshift-pipelines` patches the TektonConfig after the
+  first three checks and before the fourth.
 - The installer applies only the catalog rendered for OpenShift (described
   below), with the selected `--runtime-class`, `--tekton-ci-node-selector`
   and `--tekton-ci-pipelines-operator-user`, the repository manager rewrite
@@ -357,6 +369,13 @@ things in `openshift-pipelines`:
   PipelineRun and TaskRun CRDs serve `tekton.dev/v1`;
 - `tekton-pipelines-controller`, `tekton-pipelines-webhook` and
   `tekton-pipelines-remote-resolvers` are ready;
+- the `pipelines-info` ConfigMap reports Tekton Pipelines v0.65 or later.
+  The operator writes any key into `feature-flags`, but only a Tekton release
+  that knows `set-security-context-read-only-root-filesystem` honours it.
+  That flag was added in August 2024 (tektoncd/pipeline#8186), and v0.65 is
+  the first LTS release after it. This is a conservative floor. Which
+  OpenShift Pipelines release ships v0.65 (believed to be 1.17) has not been
+  checked on a cluster;
 - the `feature-flags` ConfigMap holds the reviewed values of
   `runtime/k8s/deploy/tekton-ci/configuration.json`:
 
@@ -383,15 +402,37 @@ patch of `spec.pipeline.options.configMaps`, available in OpenShift Pipelines
 1.11 and later, that sets exactly the keys above:
 
 ```bash
-oc patch tektonconfig.operator.tekton.dev config --type merge -p '{"spec":{"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
+oc --kubeconfig KUBECONFIG --context CONTEXT patch tektonconfig.operator.tekton.dev config --type merge \
+  -p '{"spec":{"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
 ```
+
+The printed command carries the installation's `--kubeconfig` and
+`--context` values (placeholders where they are unknown).
+
+**The patch is cluster-wide.** Every Tekton user of the cluster gets it:
+
+- inline specifications are refused, which breaks Pipelines-as-Code and any
+  other inline PipelineRun or TaskRun;
+- the cluster, bundles, git, http and hub resolvers are disabled;
+- credential initialization is disabled, so git and registry credentials
+  from ServiceAccount-annotated Secrets are no longer mounted;
+- the root filesystem of every TaskRun container is read-only, which breaks
+  tasks that write outside their volumes.
+
+Apply it only on a cluster dedicated to ai-sdlc, such as the disposable beta
+cluster. The printed patch, the `plan` output (`tektonConfigWarning`) and the
+option's help text all say so.
 
 With `--configure-openshift-pipelines` (`local` only, off by default), the
 installer applies that patch itself, then waits for the operator to
-reconcile it before the preflight runs. The step is idempotent: when the
-configuration already holds the keys, it patches nothing. It never installs
-the operator or creates the TektonConfig: a missing or unready operator, or a
-missing `config` TektonConfig, is refused before any change.
+reconcile it before the preflight runs. This happens after every other
+preflight and before any change to the installation's own resources. The
+step is idempotent: when the configuration already holds the keys, it patches
+nothing. It never installs the operator or creates the TektonConfig: a
+missing or unready operator, or a missing `config` TektonConfig, is refused
+before any change. The patch is not rolled back if the reconcile wait times
+out or a later installation step fails. To revert it, remove the keys from
+the TektonConfig by hand.
 
 To review the rendering offline:
 
@@ -404,10 +445,16 @@ python3 tools/vulnerability_intake_install.py render --platform openshift \
 
 `--vulnerability-intake` (with `--tekton-ci` and `--vulnerability-intake-login`,
 on kind or OpenShift) renders the intake for `--repository` and the platform.
-`plan` reports the digest of the rendering. `local` applies it into
-`ai-sdlc-vuln-intake` after Tekton CI, under its own field manager, never
-adopting a namespace it did not create. The scheduler's API egress is the
-cluster's `kubernetes` Service and endpoint addresses, read once. Triage stays
+`plan` reports the digest of the rendering. Before any change, `local` checks
+that `ai-sdlc-vuln-intake` is absent or was created by this installation, and
+reads the scheduler's API egress: the cluster's `kubernetes` Service and
+endpoint addresses. After Tekton CI it applies the intake under its own field
+manager. The installer creates the namespace, so create the Secrets in it
+afterwards: a namespace created by hand is refused. The CronJob starts
+suspended. Unsuspend it with `kubectl patch` once the Secrets exist; a later
+`local` keeps whatever suspend value it finds. The API addresses are read only
+at install time: if the control plane's addresses change, run `local` again
+to refresh the egress policy. Triage stays
 rule-based: model triage and policy documents remain options of the render
 command. The operator still creates the `vulnerability-intake-github-read`
 and `vulnerability-intake-issues` Secrets
