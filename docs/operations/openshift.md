@@ -398,8 +398,9 @@ preflight names every gap it finds and changes nothing. When the gaps are in
 the configuration, the error message includes the exact command that closes
 them. `plan` prints the same command under
 `openshiftPrerequisites.pipelinesOperator.tektonConfigCommand`. It is a merge
-patch of `spec.pipeline.options.configMaps`, available in OpenShift Pipelines
-1.11 and later, that sets exactly the keys above:
+patch of `spec.pipeline.options.configMaps` (the field exists from OpenShift
+Pipelines 1.11; the version check above requires Tekton v0.65, about 1.17,
+as the supported minimum) that sets exactly the keys above:
 
 ```bash
 oc --kubeconfig KUBECONFIG --context CONTEXT patch tektonconfig.operator.tekton.dev config --type merge \

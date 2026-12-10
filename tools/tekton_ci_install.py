@@ -785,8 +785,9 @@ def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconf
 
 # The OpenShift Pipelines operator's cluster-scoped configuration resource.
 # Its spec.pipeline.options.configMaps sets data keys of the ConfigMaps the
-# operator owns in its controller namespace (OpenShift Pipelines 1.11 and
-# later); the reviewed keys are set there and nothing else.
+# operator owns in its controller namespace (field available from OpenShift
+# Pipelines 1.11; supported minimum is Tekton v0.65, see the version check);
+# the reviewed keys are set there and nothing else.
 TEKTON_CONFIG = 'tektonconfig.operator.tekton.dev'
 TEKTON_CONFIG_NAME = 'config'
 CONFIGURE_ATTEMPTS = 30
