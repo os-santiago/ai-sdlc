@@ -238,7 +238,8 @@ is not the case today.
   - `external` requires a host, a push Secret name and at least one egress
     network (prefix 1 to 32; the installer also requires canonical form). The
     port must be 1 to 65535. The host must not name the zot or the integrated
-    registry in any DNS form. A numeric host must be a routable IPv4 address.
+    registry in any DNS form, nor `localhost`. A numeric host must be a
+    routable IPv4 address.
 - **Credentials.**
   - The installer and the chart reference push Secrets by name only. They
     never read, create or print them.
@@ -257,9 +258,29 @@ is not the case today.
       authorizes. The token is read on every inspection, and is sent only
       over TLS and only to the registry host. Plain HTTP, a token realm on
       another host and redirects elsewhere are refused.
+      **Prerequisite:** the integrated registry must serve blobs itself.
+      With object storage (S3, GCS, Azure), its default
+      `spec.disableRedirect: false` makes it answer blob reads with a
+      redirect to a presigned storage URL. The controller never follows
+      that redirect, and its egress reaches only the registry pods, so every
+      delivery would stop as `registry-unavailable`. The controller then
+      logs `delivery-registry-redirect-refused` with this hint (never the
+      URL). Turn the redirect off once per cluster:
+
+      ```bash
+      oc patch configs.imageregistry.operator.openshift.io/cluster --type merge \
+        -p '{"spec":{"disableRedirect":true}}'
+      ```
+
+      Clusters whose registry uses PVC or other non-object storage need no
+      change.
     - `external`: TLS verified against the system roots, anonymous (no
       pull credential). Plain HTTP is never a fallback. Only an explicit
       `registryInsecure` admits plain HTTP or an unverified certificate.
+      A registry that serves blobs from a CDN or object storage on other
+      hosts redirects the controller's and the push step's blob requests
+      there: include those networks in `registryEgressCIDRs`, or the
+      reads stop as `registry-unavailable`.
 - **What the chart renders.**
   - The image prefix that the deployment admission policy enforces.
   - The admitted `registry-address` parameter, which is the registry host
@@ -278,6 +299,9 @@ is not the case today.
   (`tools/test_delivery_registry_install.py`).
 - **Not supported yet.**
   - External registries signed by a private CA.
+  - An `internal` registry that redirects blob reads to object storage
+    (the default with S3, GCS or Azure storage): set `disableRedirect`
+    as described above.
   - External registries that require a credential to read: the controller
     reads them anonymously, so such a delivery stops as
     `registry-unavailable`.

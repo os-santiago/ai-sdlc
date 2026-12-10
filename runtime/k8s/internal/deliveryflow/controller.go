@@ -664,9 +664,16 @@ func (c *Controller) release(ctx context.Context, inst Installed, module project
 		call, cancel := bounded(ctx)
 		facts, err = c.Registry.Inspect(call, image, run.SourceSHA)
 		cancel()
-		if err == nil {
+		if err == nil || errors.Is(err, ErrRegistryRedirect) {
+			// A refused redirect is configuration: retrying cannot help.
 			break
 		}
+	}
+	if errors.Is(err, ErrRegistryRedirect) {
+		// The journal keeps its reason (registry-unavailable); the log line
+		// names the cause and its fix, never the redirect URL.
+		c.log("delivery-registry-redirect-refused module=" + module.Name + " revision=" + run.SourceSHA[:12] +
+			" hint=set spec.disableRedirect=true on configs.imageregistry.operator.openshift.io/cluster")
 	}
 	if err != nil {
 		return stop("registry-unavailable")

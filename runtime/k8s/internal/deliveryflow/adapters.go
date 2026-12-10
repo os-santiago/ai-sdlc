@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -42,6 +43,14 @@ var ErrPrecondition = errors.New("deployment changed since it was observed")
 
 // ErrRegistry reports a registry read that failed or was outside scope.
 var ErrRegistry = errors.New("delivery registry unavailable or outside its pinned scope")
+
+// ErrRegistryRedirect is an ErrRegistry: the internal registry redirected a
+// read to another host (object storage serving blobs through presigned
+// URLs), which the controller never follows. The OpenShift registry stops
+// redirecting with spec.disableRedirect: true
+// (docs/operations/openshift.md#delivery-registry). It names no URL.
+var ErrRegistryRedirect = fmt.Errorf("%w: the registry redirected a read to another host (registry-redirect-refused; set the "+
+	"OpenShift image registry's spec.disableRedirect to true)", ErrRegistry)
 
 // HTTPRegistry reads image facts from the one pinned delivery registry. It
 // refuses a reference to any other registry or repository prefix.
@@ -124,23 +133,33 @@ func (r HTTPRegistry) Inspect(ctx context.Context, image, tag string) (ImageFact
 		if err != nil {
 			return ImageFacts{}, ErrRegistry
 		}
+		// Each inspection has its own connections; none outlives it.
+		defer transport.closeIdle()
 		options = append(options, remote.WithTransport(transport), remote.WithAuth(auth))
+	}
+	// refused keeps a refused redirect distinguishable; every other failure
+	// is ErrRegistry, and no library error (which may quote a URL) leaves.
+	refused := func(err error) error {
+		if errors.Is(err, ErrRegistryRedirect) {
+			return ErrRegistryRedirect
+		}
+		return ErrRegistry
 	}
 	head, err := remote.Head(tagged, options...)
 	if err != nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	described, err := remote.Get(digest, options...)
 	if err != nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	img, err := described.Image()
 	if err != nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	config, err := img.ConfigFile()
 	if err != nil || config == nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	return ImageFacts{TagDigest: head.Digest.String(), Revision: config.Config.Labels[revisionLabelName]}, nil
 }
@@ -166,21 +185,21 @@ func readRegistryFile(path string) ([]byte, error) {
 
 // secureTransport is the internal or external registry's transport and
 // credential: TLS 1.2 or later, no proxy, bounded, behind registryGuard.
-func (r HTTPRegistry) secureTransport(host string) (http.RoundTripper, authn.Authenticator, error) {
+func (r HTTPRegistry) secureTransport(host string) (registryGuard, authn.Authenticator, error) {
 	auth := authn.Anonymous
 	config := &tls.Config{MinVersion: tls.VersionTLS12}
 	if r.Mode == project.RegistryInternal {
 		pem, err := readRegistryFile(r.CAFile)
 		if err != nil {
-			return nil, nil, err
+			return registryGuard{}, nil, err
 		}
 		roots := x509.NewCertPool()
 		if !roots.AppendCertsFromPEM(pem) {
-			return nil, nil, ErrRegistry
+			return registryGuard{}, nil, ErrRegistry
 		}
 		config.RootCAs = roots
 		if r.TokenFile == "" {
-			return nil, nil, ErrRegistry
+			return registryGuard{}, nil, ErrRegistry
 		}
 		auth = serviceAccountToken{path: r.TokenFile}
 	} else if r.Insecure {
@@ -196,7 +215,7 @@ func (r HTTPRegistry) secureTransport(host string) (http.RoundTripper, authn.Aut
 		}
 		base = &http.Transport{Proxy: nil, DialContext: dial,
 			TLSClientConfig: config, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 10 * time.Second,
-			MaxResponseHeaderBytes: 64 << 10}
+			IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 64 << 10}
 	}
 	return registryGuard{inner: base, host: host, plainHTTP: r.Insecure, pinHost: r.Mode == project.RegistryInternal}, auth, nil
 }
@@ -214,10 +233,21 @@ type registryGuard struct {
 }
 
 func (g registryGuard) RoundTrip(request *http.Request) (*http.Response, error) {
+	if g.pinHost && request.URL.Host != g.host && request.Response != nil {
+		// A redirect (net/http sets Response on the follow-up request).
+		return nil, ErrRegistryRedirect
+	}
 	if (request.URL.Scheme != "https" && !(g.plainHTTP && request.URL.Scheme == "http")) || (g.pinHost && request.URL.Host != g.host) {
 		return nil, ErrRegistry
 	}
 	return g.inner.RoundTrip(request)
+}
+
+// closeIdle closes the base transport's idle connections.
+func (g registryGuard) closeIdle() {
+	if closer, ok := g.inner.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // serviceAccountToken authenticates to the internal registry as the

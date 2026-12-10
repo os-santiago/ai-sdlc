@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,7 +264,11 @@ func TestHTTPRegistryReadsTheExternalRegistry(t *testing.T) {
 	tlsServer.TLS = &tls.Config{Certificates: []tls.Certificate{ca.server}, MinVersion: tls.VersionTLS12}
 	tlsServer.StartTLS()
 	defer tlsServer.Close()
-	plainServer := httptest.NewServer(recordAuth)
+	var plainRequests atomic.Int64
+	plainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		plainRequests.Add(1)
+		recordAuth.ServeHTTP(w, request)
+	}))
 	defer plainServer.Close()
 	digest := pushRevision(t, inner, "delivery/rest-villains")
 	image := externalTestRegistry + "/rest-villains@" + digest.String()
@@ -277,11 +282,28 @@ func TestHTTPRegistryReadsTheExternalRegistry(t *testing.T) {
 	if _, err := verified.Inspect(context.Background(), image, testSHA); !errors.Is(err, ErrRegistry) {
 		t.Fatal("an untrusted certificate was accepted", err)
 	}
-	// ...and plain HTTP is never a fallback.
-	verified.dial = plainDial.dial
-	if _, err := verified.Inspect(context.Background(), image, testSHA); !errors.Is(err, ErrRegistry) {
+	// ...and plain HTTP is never a fallback, even for a private address,
+	// for which the library tries HTTPS and then plain HTTP: the guard
+	// refuses the plain request, so the plain server is never asked.
+	private := HTTPRegistry{Registry: "10.0.0.5:8443/delivery", Mode: project.RegistryExternal, dial: plainDial.dial}
+	if name.MustParseReference("10.0.0.5:8443/delivery/x:y").Context().Scheme() != "http" {
+		t.Fatal("the library no longer falls back to plain HTTP for private addresses; pick another host")
+	}
+	if _, err := private.Inspect(context.Background(), "10.0.0.5:8443/delivery/rest-villains@"+digest.String(), testSHA); !errors.Is(err, ErrRegistry) {
 		t.Fatal("plain HTTP was accepted without insecure", err)
 	}
+	if plainRequests.Load() != 0 {
+		t.Fatal("a plain HTTP request reached the registry without insecure:", plainRequests.Load())
+	}
+	// With insecure, the same private registry is read over plain HTTP.
+	private.Insecure = true
+	if facts, err := private.Inspect(context.Background(), "10.0.0.5:8443/delivery/rest-villains@"+digest.String(), testSHA); err != nil || facts.Revision != testSHA {
+		t.Fatal("insecure private registry", facts, err)
+	}
+	if plainRequests.Load() == 0 {
+		t.Fatal("the insecure read did not use plain HTTP")
+	}
+	plainRequests.Store(0)
 	// A trusted certificate (a transport trusting the CA stands in for the
 	// system roots) is read, anonymously, behind the scheme guard.
 	roots := x509.NewCertPool()
@@ -475,5 +497,67 @@ func TestControllerRefusesAnotherNamespacesInternalRegistry(t *testing.T) {
 	_, run := h.deliverVillains(t)
 	if run == nil || run.State != store.DeliveryStopped || run.Reason != "registry-mismatch" || len(h.pipelines.created) != 0 || len(h.registry.calls) != 0 {
 		t.Fatal(run, h.pipelines.created)
+	}
+}
+
+// Object storage behind the integrated registry answers blob reads with a
+// redirect to a presigned URL on another host. The controller never
+// follows it (the token stays on the registry host and the egress allows
+// only the registry), and names the refusal and its fix, never the URL.
+func TestHTTPRegistryRefusesAnInternalRegistryRedirectByName(t *testing.T) {
+	host := project.OpenShiftRegistry
+	ca := newTestCA(t, "image-registry.openshift-image-registry.svc")
+	inner := registry.New()
+	const presigned = "https://bucket.storage.example.com/docker/registry/v2/blobs/data?X-Amz-Signature=presigned-placeholder"
+	redirecting := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/blobs/") {
+			http.Redirect(w, request, presigned, http.StatusTemporaryRedirect)
+			return
+		}
+		inner.ServeHTTP(w, request)
+	})
+	auth := &tokenRegistry{inner: redirecting, realm: "https://" + host + "/openshift/token"}
+	server := httptest.NewUnstartedServer(auth)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{ca.server}, MinVersion: tls.VersionTLS12}
+	server.StartTLS()
+	defer server.Close()
+	digest := pushRevision(t, inner, "ai-sdlc-production/rest-villains")
+	dialer := &dialRecorder{target: server.Listener.Addr().String()}
+	r := HTTPRegistry{Registry: internalTestRegistry, Mode: project.RegistryInternal, CAFile: writeFile(t, "ca.crt", ca.pem),
+		TokenFile: writeFile(t, "token", []byte(testToken)), dial: dialer.dial}
+	_, err := r.Inspect(context.Background(), internalTestRegistry+"/rest-villains@"+digest.String(), testSHA)
+	if !errors.Is(err, ErrRegistryRedirect) || !errors.Is(err, ErrRegistry) {
+		t.Fatal("a redirect was not named", err)
+	}
+	if strings.Contains(err.Error(), "storage.example.com") || strings.Contains(err.Error(), "presigned") || !strings.Contains(err.Error(), "disableRedirect") {
+		t.Fatal("the refusal quotes the redirect or lacks the hint:", err)
+	}
+	for _, address := range dialer.dialed {
+		if address != host {
+			t.Fatal("followed a redirect to", address)
+		}
+	}
+	if auth.authorized == 0 {
+		t.Fatal("the registry itself was not read")
+	}
+}
+
+func TestControllerNamesARefusedRegistryRedirectWithoutRetrying(t *testing.T) {
+	h := internalHarness(t, internalTestRegistry)
+	h.registry.err = ErrRegistryRedirect
+	var lines []string
+	h.c.Log = func(line string) { lines = append(lines, line) }
+	_, run := h.deliverVillains(t)
+	if run.State != store.DeliveryFailed || run.Reason != "registry-unavailable" || len(h.registry.calls) != 1 {
+		t.Fatal(run, h.registry.calls)
+	}
+	found := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, "delivery-registry-redirect-refused module=rest-villains ") && strings.Contains(line, "disableRedirect=true") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no redirect line", lines)
 	}
 }

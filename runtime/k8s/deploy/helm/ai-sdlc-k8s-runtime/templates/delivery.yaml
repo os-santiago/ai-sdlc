@@ -66,6 +66,9 @@ external add only their references, RoleBindings and egress. */}}
 {{- fail "delivery.registryMode external must not name the zot or the OpenShift integrated registry" }}
 {{- end }}
 {{- end }}
+{{- if or (eq $registryName "localhost") (hasSuffix ".localhost" $registryName) }}
+{{- fail "delivery.registryMode external must not name localhost" }}
+{{- end }}
 {{- /* A numeric last label is an address (project.ValidRegistry): a
 dotted-decimal IPv4 address, not loopback, unspecified, link-local or
 multicast. */}}
