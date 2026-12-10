@@ -4,6 +4,111 @@ This page records what the runtime needs on OpenShift and what has been
 validated so far, on a local OpenShift 5.0 cluster (Red Hat OpenShift Local,
 CRI-O, OVN-Kubernetes). It is not yet a supported installation path.
 
+## Quick start: one command
+
+For the disposable beta cluster (epic #1141), one reviewed file describes the
+whole stack and one command stands it up or tears it down, so the cluster can
+be recreated whenever needed:
+
+```bash
+cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, credential paths
+./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
+./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
+./install.sh openshift status --config ocp.json          # read-only, per layer
+./install.sh openshift down   --config ocp.json [--remove-operators] [--yes]
+```
+
+**State: unit-tested only.** `tools/test_openshift_up_install.py` covers it against a
+mocked cluster: a fresh up, an idempotent rerun, an operator timeout, down with
+and without `--remove-operators`, status, configuration validation and the
+offline plan. The derived installer flags were also checked against the real
+`./install.sh plan --platform openshift`. Nothing here has been run against a
+live OpenShift cluster yet. In particular, the OLM channels, Kata on the
+beta's nodes and the teardown of the operators are unverified.
+
+The file (`spec/openshift-beta.schema.json`) holds no secret. It names the
+kubeconfig, the model upstream document, the model credential file, the Codex
+authentication file and the project manifest by path only. Relative paths
+resolve against the file's directory. Every structural and cross-field error is
+refused before anything runs, and up then validates the derived flags with the
+installer's own offline `plan` before the first change. Unknown fields are
+refused.
+
+`up` runs these steps in order. Each step is idempotent: an object that already
+exists is never replaced or adopted, so a rerun creates only what is missing.
+
+1. **OpenShift Pipelines** (with `install.tektonCI`). If the operator already
+   provides Tekton, up subscribes to nothing. Otherwise it creates the
+   `openshift-pipelines-operator-rh` Subscription in `openshift-operators`
+   (`operators.pipelines.channel`, `latest` by default). It then waits, within
+   `timeouts.operatorSeconds` (900 by default), for the CSV to reach
+   `Succeeded`, for TektonConfig `config` to be `Ready`, and for the Tekton
+   CRDs and deployments (`openshift_pipelines_gaps`). A Tekton older than the
+   supported minimum is refused, with a hint to change the channel. With
+   `operators.pipelines.install: false`, a missing operator is refused instead.
+2. **Sandbox runtime** (`operators.sandbox.mode`):
+   - `kata`: the sandboxed containers Namespace, OperatorGroup, Subscription
+     and a KataConfig, then a wait for RuntimeClass `kata` within
+     `timeouts.kataSeconds` (3600 by default; the MachineConfig rollout reboots
+     the nodes). This mode requires `install.runtimeClass: kata`.
+   - `crun`: the evaluation-only RuntimeClass with the `crun` handler, named
+     after `install.runtimeClass`. It gives no kernel sandbox, so it requires
+     `acknowledgeNoKernelSandbox: true`.
+   - `existing` (the default): RuntimeClass `install.runtimeClass` must
+     already exist.
+3. **Image registry** (with `install.deliveryRegistry.mode: internal`): the
+   read-only `internal_preflight`. With `configureImageRegistry: true` (off by
+   default), up first sets `spec.disableRedirect: true` when the registry's
+   storage redirects blob reads. That patch is cluster-wide, and down does not
+   revert it.
+4. **The installer**: `./install.sh local --platform openshift` with the flags
+   the file derives (profile, runtime class, review, publication, merge,
+   `--github-auth`, model and manifest paths, `--tekton-ci`,
+   `--configure-openshift-pipelines`, delivery and delivery registry,
+   vulnerability intake, flow console, timeout). Its preflights and guardrails
+   all apply unchanged.
+5. **Summary**: the console Route URL if one exists, otherwise
+   `./install.sh console --cluster NAME`, plus the next steps. The chart's
+   console Route is not on `main` yet, so up has a hook for it but does not
+   configure it.
+
+Every object that up creates carries the label `ai-sdlc.io/openshift-up=owned`
+and the annotations `ai-sdlc.io/cluster-uid` (the cluster's kube-system UID)
+and `ai-sdlc.io/created-by=openshift-up`.
+
+`down` first checks that the live cluster is the one in the installer's
+ownership record (cluster UID and context). It then lists what it will delete
+and asks you to type the cluster name, unless you pass `--yes`. `--plan` lists
+and stops. It deletes:
+
+- the Helm release `ai-sdlc`;
+- the namespaces and cluster-scoped objects (admission policies, priority
+  classes, RBAC, RuntimeClasses) annotated with this cluster's UID, the
+  namespaces Helm kept (`helm.sh/resource-policy: keep`), and
+  `ai-sdlc-runtime`;
+- with `--remove-operators` only, what up created, in this order: the
+  KataConfig, whose deletion it waits for while the nodes revert; TektonConfig
+  `config`, but only when up installed the Pipelines operator; the
+  Subscriptions and their CSVs; the OperatorGroup; the crun RuntimeClass; and
+  the operator Namespace;
+- finally, the local installer state of that cluster name.
+
+It never deletes:
+
+- the production namespace;
+- operators or objects that up did not create;
+- the TektonConfig feature-flag patch;
+- the registry patch;
+- GitHub state.
+
+For a cluster that is already destroyed, `down --forget-state` removes only the
+local state, so that `up` can record the new cluster.
+
+kubectl and helm always run with the file's kubeconfig and context.
+`tools/openshift_up.py` itself never reads a Secret: it lists the Helm release
+with `helm list` only. The installer that up runs handles its own Secrets as
+before.
+
 ## What OpenShift changes
 
 Every ai-sdlc workload runs as the fixed non-root UID and GID 1000, with

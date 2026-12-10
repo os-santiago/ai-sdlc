@@ -13,6 +13,12 @@ everything in the [installation guide](installation.md) and the
 [adoption guide](adoption.md) still applies. The older step-by-step path is
 kept as [manual installation (advanced)](#manual-installation-advanced).
 
+On an existing OpenShift cluster (the disposable beta), use
+`./install.sh openshift up --config FILE` instead. It installs the operators,
+then the stack, and `down` tears it down; see
+[OpenShift: quick start, one command](operations/openshift.md#quick-start-one-command).
+It is unit-tested only so far.
+
 ## Prerequisites
 
 | What | Needed for | Notes |

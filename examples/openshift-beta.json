@@ -1,0 +1,45 @@
+{
+  "apiVersion": "ai-sdlc.io/openshift-beta/v1",
+  "kind": "OpenShiftBeta",
+  "cluster": "ai-sdlc-beta",
+  "kubeconfig": "~/.kube/ai-sdlc-beta.kubeconfig",
+  "context": "admin",
+  "operators": {
+    "pipelines": {
+      "install": true,
+      "channel": "latest"
+    },
+    "sandbox": {
+      "mode": "kata",
+      "channel": "stable"
+    }
+  },
+  "configureImageRegistry": false,
+  "timeouts": {
+    "operatorSeconds": 900,
+    "kataSeconds": 3600,
+    "deleteSeconds": 900
+  },
+  "install": {
+    "repository": "OWNER/REPO",
+    "environment": "ai-sdlc-production",
+    "profile": "verification",
+    "runtimeClass": "kata",
+    "independentReview": true,
+    "publication": true,
+    "merge": true,
+    "reviewRepair": true,
+    "githubAuth": "gh-cli",
+    "modelUpstream": "upstream.json",
+    "modelCredentialFile": "model-token.txt",
+    "projectManifest": "manifest.json",
+    "tektonCI": true,
+    "configureOpenShiftPipelines": true,
+    "delivery": true,
+    "deliveryRegistry": {
+      "mode": "internal"
+    },
+    "flowConsole": true,
+    "timeout": "20m"
+  }
+}
