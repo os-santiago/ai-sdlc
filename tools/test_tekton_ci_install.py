@@ -1148,5 +1148,31 @@ class PrerequisiteTests(unittest.TestCase):
         self.assert_unchanged(commands)
 
 
+    def test_an_internal_delivery_registry_that_redirects_stops_before_any_change(self):
+        import delivery_registry
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = json.loads((install.ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json').read_text())
+            prefix = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+            manifest['delivery'] = dict(manifest['delivery'], registry=prefix, baseImage=prefix + '/base@sha256:' + 'f' * 64)
+            path = Path(directory) / 'manifest.json'
+            path.write_text(json.dumps(manifest))
+            pin = Path(directory) / 'delivery-images.json'
+            pin.write_text(json.dumps({'version': 'ai-sdlc.delivery-images/v1',
+                                       'revision': install.image_lock(install.LOCAL / 'images.lock.json')['image']['tag'],
+                                       'digest': 'sha256:' + 'd' * 64}))
+            with patch.object(install.project_install, 'compile_installation'), \
+                 patch.object(install, 'identity_material', return_value={'policy': {}}), \
+                 patch.object(delivery_registry, 'internal_preflight',
+                              side_effect=ValueError('The integrated registry uses s3 storage with redirects on')) as checked:
+                error, commands, order = self.local(
+                    ['--profile', 'verification', '--independent-review', '--publication', '--merge', '--github-auth', 'gh-cli',
+                     '--project-manifest', str(path), '--delivery', '--delivery-registry', 'internal',
+                     '--delivery-images', str(pin)])
+        self.assertIn('redirects on', str(error))
+        checked.assert_called_once()
+        self.assertEqual(order, ['openshift', 'ci'], 'checked after the catalog preflight, before the TektonConfig and any change')
+        self.assert_unchanged(commands)
+
+
 if __name__ == '__main__':
     unittest.main()

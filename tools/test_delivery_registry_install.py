@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -113,6 +114,8 @@ class SelectionTests(unittest.TestCase):
                              ({'host': 'image-registry.openshift-image-registry:5000'}, 'must not name'),
                              ({'host': 'registry.ai-sdlc-delivery.svc:5000'}, 'must not name'),
                              ({'host': 'registry.ai-sdlc-delivery:5000'}, 'must not name'),
+                             ({'host': 'localhost:5000'}, 'must not be localhost'),
+                             ({'host': 'registry.localhost/x'}, 'must not be localhost'),
                              ({'host': '10.0.0.256:5000'}, 'numeric last label'),
                              ({'host': '010.0.0.1:5000'}, 'numeric last label'),
                              ({'host': '127.0.0.1:5000'}, 'numeric last label'),
@@ -322,10 +325,10 @@ class InstallerTests(unittest.TestCase):
         if stdout is not None:
             self.assertIn(EXTERNAL + "/' + {", stdout.replace('"', "'"))
 
-    # Since #1141 O9 the installer plans the outer loop on OpenShift
-    # (--tekton-ci with the OpenShift Pipelines operator), so the internal and
-    # external registries plan there, unpatched. local still refuses both
-    # until the delivery controller reads them (#1147).
+    # Since #1141 O9 the installer plans and installs the outer loop on
+    # OpenShift (--tekton-ci with the OpenShift Pipelines operator), and since
+    # #1147 the delivery controller reads the internal and external
+    # registries, so plan and local accept both there, unpatched.
     OPENSHIFT = ['--platform', 'openshift', '--kubeconfig', '/nonexistent/kubeconfig', '--context', 'admin']
 
     def test_internal_plan_renders_its_values_on_openshift(self):
@@ -360,23 +363,57 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(plan['deliveryStation']['registry']['registry'], EXTERNAL)
         self.assertEqual(plan['tektonCI']['platform'], 'openshift')
 
-    def test_local_refuses_internal_and_external_on_openshift_until_1147(self):
-        # Unpatched: lift this together with the controller support of #1147
-        # (and openshift.md#delivery-registry then gains a local example).
-        with tempfile.TemporaryDirectory() as directory, patch.object(install, 'tools') as tools, \
-                patch.object(install, 'run') as run:
-            for mode in ('internal', 'external'):
-                os.mkdir(os.path.join(directory, mode))
-            cases = {'internal': (self.manifest(os.path.join(directory, 'internal'), INTERNAL), ['--delivery-registry', 'internal']),
-                     'external': (self.manifest(os.path.join(directory, 'external'), EXTERNAL), [
-                         '--delivery-registry', 'external', '--delivery-registry-host', EXTERNAL,
-                         '--delivery-registry-push-secret', 'delivery-push', '--delivery-registry-egress-cidr', '203.0.113.0/24'])}
-            for mode, (manifest, options) in cases.items():
-                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, mode + r' is rendered by plan only.*#1147'):
+    def registry_cases(self, directory):
+        for mode in ('internal', 'external'):
+            os.mkdir(os.path.join(directory, mode))
+        return {'internal': (self.manifest(os.path.join(directory, 'internal'), INTERNAL), ['--delivery-registry', 'internal']),
+                'external': (self.manifest(os.path.join(directory, 'external'), EXTERNAL), [
+                    '--delivery-registry', 'external', '--delivery-registry-host', EXTERNAL,
+                    '--delivery-registry-push-secret', 'delivery-push', '--delivery-registry-egress-cidr', '203.0.113.0/24'])}
+
+    def test_local_accepts_internal_and_external_now_that_the_controller_reads_them(self):
+        # Since #1147 (merged with #1148) the controller reads both modes: local
+        # passes every option check and goes on to bootstrap its tools.
+        class Reached(Exception):
+            pass
+        with tempfile.TemporaryDirectory() as directory, patch.object(install, 'tools', side_effect=Reached), \
+                patch.object(install, 'run', side_effect=AssertionError('no command before the tools')), \
+                patch.object(install.project_install, 'compile_installation'):
+            for mode, (manifest, options) in self.registry_cases(directory).items():
+                with self.subTest(mode=mode), self.assertRaises(Reached):
                     install.main(['local', *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
                                   '--project-manifest', str(manifest), '--delivery', *options])
-            tools.assert_not_called()
-            run.assert_not_called()
+            # external on kind too; internal still requires OpenShift.
+            kind = os.path.join(directory, 'kind')
+            os.mkdir(kind)
+            cases = self.registry_cases(kind)
+            manifest, options = cases['external']
+            with self.assertRaises(Reached):
+                install.main(['local', *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci', '--project-manifest', str(manifest),
+                              '--delivery', *options])
+            with self.assertRaisesRegex(ValueError, 'requires --platform openshift'):
+                install.main(['local', *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci', '--project-manifest',
+                              str(cases['internal'][0]), '--delivery', '--delivery-registry', 'internal'])
+
+    def test_internal_preflight_refuses_a_redirecting_registry_read_only(self):
+        def config(spec, returncode=0):
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append([str(c) for c in command])
+                return SimpleNamespace(stdout=json.dumps({'spec': spec}) if returncode == 0 else '', returncode=returncode)
+            return run, calls
+        for spec in ({'storage': {'pvc': {'claim': 'r'}}}, {'storage': {'emptyDir': {}}},
+                     {'storage': {'s3': {'bucket': 'b'}}, 'disableRedirect': True}):
+            run, calls = config(spec)
+            registry.internal_preflight(run, ['kubectl'])
+            self.assertEqual(calls, [['kubectl', 'get', 'configs.imageregistry.operator.openshift.io', 'cluster', '-o', 'json']])
+        for spec in ({'storage': {'s3': {'bucket': 'b'}}}, {'storage': {'gcs': {}}, 'disableRedirect': False},
+                     {'storage': {'azure': {}}}):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, 'disableRedirect'):
+                registry.internal_preflight(config(spec)[0], ['kubectl'])
+        with self.assertRaisesRegex(ValueError, 'not readable'):
+            registry.internal_preflight(config({}, returncode=1)[0], ['kubectl'])
 
     def test_options_are_refused_before_any_tool(self):
         full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE)]
@@ -399,8 +436,6 @@ class InstallerTests(unittest.TestCase):
                 (full + ['--delivery', '--delivery-registry', 'external', '--delivery-registry-host', 'quay.io/acme',
                          '--delivery-registry-push-secret', 'p', '--delivery-registry-egress-cidr', '203.0.113.0/24',
                          '--delivery-registry-insecure'], 'requires an explicit port'),
-                # Until the controller reads it, a non-zot registry is plan only.
-                (['local', *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci', '--project-manifest', str(manifest), '--delivery'] + ext, 'plan only'),
             ]
             with patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
                 for argv, message in cases:
@@ -508,6 +543,14 @@ class ChartTests(unittest.TestCase):
             'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'openshift-image-registry'}},
                     'podSelector': {'matchLabels': {'docker-registry': 'default'}}}],
             'ports': [{'protocol': 'TCP', 'port': 5000}]})
+        # The controller verifies the registry against the namespace's service CA
+        # bundle (#1147) and holds no Secret: it reads with its projected token.
+        pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')['spec']['template']['spec']
+        self.assertIn({'name': 'registry-ca', 'configMap': {'name': registry.OPENSHIFT_SERVICE_CA_CONFIGMAP,
+                       'items': [{'key': registry.OPENSHIFT_SERVICE_CA_KEY, 'path': 'ca.crt', 'mode': 0o444}]}}, pod['volumes'])
+        self.assertIn({'name': 'registry-ca', 'mountPath': registry.REGISTRY_CA_DIR, 'readOnly': True},
+                      pod['containers'][0]['volumeMounts'])
+        self.assertFalse([v for v in pod['volumes'] if 'secret' in v])
         bindings = [d for d in docs if d['kind'] == 'RoleBinding' and 'image' in d['metadata']['name']]
         pusher = [d for d in docs if d['kind'] == 'ServiceAccount' and d['metadata']['name'] == 'ai-sdlc-delivery-pusher']
         for doc in bindings + pusher:
@@ -571,6 +614,8 @@ class ChartTests(unittest.TestCase):
                          prefix='image-registry.openshift-image-registry.svc.cluster.local:5000/x'), 'must not name'),
             (self.values(dict(ext, registry='registry.ai-sdlc-delivery.svc:5000'), prefix='registry.ai-sdlc-delivery.svc:5000'),
              'must not name'),
+            (self.values(dict(ext, registry='localhost:5000'), prefix='localhost:5000'), 'must not name localhost'),
+            (self.values(dict(ext, registry='registry.localhost/x'), prefix='registry.localhost/x'), 'must not name localhost'),
             (self.values(dict(ext, registry='10.0.0.256:5000'), prefix='10.0.0.256:5000'), 'IPv4 address in dotted decimal'),
             (self.values(dict(ext, registry='registry.123:5000'), prefix='registry.123:5000'), 'IPv4 address in dotted decimal'),
             (self.values(dict(ext, registry='127.0.0.1:5000'), prefix='127.0.0.1:5000'), 'must be routable'),

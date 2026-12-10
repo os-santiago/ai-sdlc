@@ -785,7 +785,7 @@ def _main(argv, stack):
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--delivery-approval', action='store_true', default=None, help='Hold every delivery after its image is built and released, before the production patch, until an operator approves the run (delivery-controller approve-delivery, run in the controller pod; docs/operations/delivery-controller.md#approval-gate); a hold no approval answers is stopped safely after --delivery-approval-timeout-hours; requires --delivery; off by default, and omitting it on a later install disables it')
     parser.add_argument('--delivery-approval-timeout-hours', type=int, help='Hours a delivery waits for its approval before it is stopped safely without a patch (1 to 168, default 24); requires --delivery-approval')
-    parser.add_argument('--delivery-registry', choices=delivery_registry.MODES, help='Registry the delivery station pushes release images to and production pulls them from (docs/operations/openshift.md#delivery-registry): zot, the in-cluster registry of the production role (default, unchanged); internal, the OpenShift integrated registry of the delivery namespace (requires --platform openshift); external, --delivery-registry-host with the operator\'s --delivery-registry-push-secret. internal and external are rendered by plan only until the delivery controller reads them; requires --delivery')
+    parser.add_argument('--delivery-registry', choices=delivery_registry.MODES, help='Registry the delivery station pushes release images to and production pulls them from (docs/operations/openshift.md#delivery-registry): zot, the in-cluster registry of the production role (default, unchanged); internal, the OpenShift integrated registry of the delivery namespace (requires --platform openshift); external, --delivery-registry-host with the operator\'s --delivery-registry-push-secret. the Tekton CI install applies the mode\'s push Task and egress, and local refuses internal before any change when the integrated registry redirects blob reads (spec.disableRedirect); requires --delivery')
     parser.add_argument('--delivery-registry-host', help='--delivery-registry external: the registry as host[:port][/path] (no scheme); images are <host>/<module>@sha256:<digest>')
     parser.add_argument('--delivery-registry-push-secret', help='--delivery-registry external: name of the kubernetes.io/dockerconfigjson Secret the operator created in ai-sdlc-ci for the push; the installer references the name only and never reads or creates the Secret')
     parser.add_argument('--delivery-registry-insecure', action='store_true', default=None, help='--delivery-registry external: reach the registry over plain HTTP or unverified TLS (TLS is verified otherwise)')
@@ -986,13 +986,6 @@ def _main(argv, stack):
             registry_options[''], args.platform, args.environment, host=registry_options['_host'],
             push_secret=registry_options['_push_secret'], insecure=bool(registry_options['_insecure']),
             egress_cidrs=registry_options['_egress_cidr'])
-        if registry_selection['mode'] != 'zot' and args.command == 'local':
-            # The chart, RBAC and push Task are rendered (and the Tekton CI
-            # install applies delivery_registry.catalog for the mode); the
-            # controller still resolves and reads only the zot registry
-            # (#1147). Lift this refusal together with that support.
-            raise ValueError('--delivery-registry ' + registry_selection['mode'] + ' is rendered by plan only: the delivery '
-                             'controller does not read that registry yet (#1147); install with the default zot registry')
         delivery = project_install.delivery_scope(project_manifest, args.environment, registry_selection['registry'])
         if registry_selection['mode'] != 'zot':
             # Only with the option: the zot plan output is unchanged.
@@ -1581,6 +1574,10 @@ def _main(argv, stack):
             catalog_options = tekton_ci_install.installer_openshift_options(args)
             tekton_ci_install.openshift_ci_preflight(run, kubectl, catalog_options['runtime_class'],
                                                      catalog_options['node_selector'])
+        if registry_selection and registry_selection['mode'] == 'internal':
+            # The delivery controller never follows a blob redirect.
+            delivery_registry.internal_preflight(run, kubectl)
+        if args.tekton_ci:
             if args.configure_openshift_pipelines:
                 pipelines_configuration = tekton_ci_install.configure_openshift_pipelines(run, kubectl)
             tekton_ci_install.openshift_pipelines_preflight(run, kubectl, kubeconfig=args.kubeconfig, context=args.context)

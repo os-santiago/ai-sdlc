@@ -168,9 +168,13 @@ production pulls them from it. One option selects that registry: the chart's
 `delivery.registryMode` value, or the installer's `--delivery-registry` flag.
 `tools/delivery_registry.py` holds the model.
 
-On OpenShift, `plan` renders `internal` and `external` through the installer.
-`local` refuses both, on every platform, until the delivery controller reads
-them (#1147). On kind, `plan` renders `external`.
+The installer supports `internal` and `external` through both `plan` and
+`local`. On OpenShift both modes are available; on kind only `external`. The
+delivery controller reads both (#1147). Before any change, `local` with
+`internal` reads the integrated registry's operator configuration, and
+refuses object storage whose blob redirects are still on (see the
+`disableRedirect` prerequisite below). This has not been run on a cluster
+yet: it is covered by unit tests only.
 
 | Mode | Images | Push | Pull | TLS |
 |---|---|---|---|---|
@@ -200,8 +204,9 @@ delivery:
 The installer equivalent of the external values is `--delivery-registry
 external --delivery-registry-host registry.example.net/delivery
 --delivery-registry-push-secret delivery-push --delivery-registry-egress-cidr
-203.0.113.0/24`. `plan` accepts it on kind and OpenShift. On OpenShift, `plan`
-also accepts `--delivery-registry internal`:
+203.0.113.0/24`. `plan` and `local` accept it on kind and OpenShift. On
+OpenShift they also accept `--delivery-registry internal` (use `local` in
+place of `plan` to install):
 
 ```bash
 ./install.sh plan --platform openshift --kubeconfig ~/.kube/config --context admin \
@@ -245,7 +250,8 @@ is not the case today.
   - `external` requires a host, a push Secret name and at least one egress
     network (prefix 1 to 32; the installer also requires canonical form). The
     port must be 1 to 65535. The host must not name the zot or the integrated
-    registry in any DNS form. A numeric host must be a routable IPv4 address.
+    registry in any DNS form, nor `localhost`. A numeric host must be a
+    routable IPv4 address.
 - **Credentials.**
   - The installer and the chart reference push Secrets by name only. They
     never read, create or print them.
@@ -253,7 +259,40 @@ is not the case today.
     builds and tests, and with such a grant any CI step could overwrite
     production images. For the same reason, Tekton's credential
     initialization stays disabled (`disable-creds-init`).
-  - The delivery controller holds no push credential in any mode.
+  - The delivery controller holds no push credential in any mode. It reads
+    image facts (tag digest, revision label) from the selected registry
+    only, and refuses any other host or repository prefix:
+    - `zot`: plain HTTP, anonymous, as before.
+    - `internal`: TLS verified only against the runtime namespace's
+      `openshift-service-ca.crt` bundle (the chart mounts it as the
+      `registry-ca` volume), authenticated with the controller's own
+      projected ServiceAccount token, which `ai-sdlc-delivery-image-puller`
+      authorizes. The token is read on every inspection, and is sent only
+      over TLS and only to the registry host. Plain HTTP, a token realm on
+      another host and redirects elsewhere are refused.
+      **Prerequisite:** the integrated registry must serve blobs itself.
+      With object storage (S3, GCS, Azure), its default
+      `spec.disableRedirect: false` makes it answer blob reads with a
+      redirect to a presigned storage URL. The controller never follows
+      that redirect, and its egress reaches only the registry pods, so every
+      delivery would stop as `registry-unavailable`. The controller then
+      logs `delivery-registry-redirect-refused` with this hint (never the
+      URL). Turn the redirect off once per cluster:
+
+      ```bash
+      oc patch configs.imageregistry.operator.openshift.io/cluster --type merge \
+        -p '{"spec":{"disableRedirect":true}}'
+      ```
+
+      Clusters whose registry uses PVC or other non-object storage need no
+      change.
+    - `external`: TLS verified against the system roots, anonymous (no
+      pull credential). Plain HTTP is never a fallback. Only an explicit
+      `registryInsecure` admits plain HTTP or an unverified certificate.
+      A registry that serves blobs from a CDN or object storage on other
+      hosts redirects the controller's and the push step's blob requests
+      there: include those networks in `registryEgressCIDRs`, or the
+      reads stop as `registry-unavailable`.
 - **What the chart renders.**
   - The image prefix that the deployment admission policy enforces.
   - The admitted `registry-address` parameter, which is the registry host
@@ -267,22 +306,25 @@ is not the case today.
   also builds the `ai-sdlc-ci-registry` egress: DNS plus the integrated
   registry pods, or the external networks. The Tekton CI install applies this
   rewrite when it receives an `internal` or `external` selection
-  (`tekton_ci_install.delivery_catalog`, unit-tested on both platforms). It
-  receives one only from `local`, which still refuses both modes (#1147), so
-  no installation applies it yet.
+  (`tekton_ci_install.delivery_catalog`, unit-tested on both platforms):
+  `local` passes the selection to it.
 - **Default unchanged.** With `zot`, which is the default or can be given
   explicitly, the installer adds no values, and the chart render and the CI
   catalog are byte-identical to an installation without the option
   (`tools/test_delivery_registry_install.py`).
 - **Not supported yet.**
   - External registries signed by a private CA.
-  - Activation. `plan` renders `internal` and `external` (OpenShift) and
-    `external` (kind). `local` refuses both, because the delivery controller
-    still resolves and reads only the zot registry. Activation needs the
-    controller support of #1147: a registry path prefix in the project
-    validation, a host-name `registry-address`, and authenticated TLS reads
-    of image facts. The installer side (outer-loop planning on OpenShift,
-    the Tekton install applying `catalog()`) is in place.
+  - An `internal` registry that redirects blob reads to object storage
+    (the default with S3, GCS or Azure storage): set `disableRedirect`
+    as described above.
+  - External registries that require a credential to read: the controller
+    reads them anonymously, so such a delivery stops as
+    `registry-unavailable`.
+  - Live runs. The installer supports `internal` and `external`, through
+    `plan` and `local`, on OpenShift (`internal` and `external`) and kind
+    (`external`). The delivery controller supports both modes (#1147), and
+    the Tekton CI install applies `catalog()`. None of this has been run on
+    a cluster yet: it is covered by unit tests only.
   - `tools/tekton_ci_run.py maven-image` still accepts only the zot base
     image and an IPv4 `registry-address`.
 

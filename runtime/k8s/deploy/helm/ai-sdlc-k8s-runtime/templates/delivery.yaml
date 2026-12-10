@@ -66,6 +66,9 @@ external add only their references, RoleBindings and egress. */}}
 {{- fail "delivery.registryMode external must not name the zot or the OpenShift integrated registry" }}
 {{- end }}
 {{- end }}
+{{- if or (eq $registryName "localhost") (hasSuffix ".localhost" $registryName) }}
+{{- fail "delivery.registryMode external must not name localhost" }}
+{{- end }}
 {{- /* A numeric last label is an address (project.ValidRegistry): a
 dotted-decimal IPv4 address, not loopback, unspecified, link-local or
 multicast. */}}
@@ -464,11 +467,23 @@ spec:
             - {name: authority, mountPath: /etc/ai-sdlc/authority, readOnly: true}
             - {name: project, mountPath: /etc/ai-sdlc/project, readOnly: true}
             - {name: kubernetes, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+            {{- if eq $registryMode "internal" }}
+            # The integrated registry's TLS trust: the service CA bundle
+            # OpenShift publishes in every namespace. The controller reads
+            # image facts with its own projected token (image-puller).
+            - {name: registry-ca, mountPath: /etc/ai-sdlc/registry-ca, readOnly: true}
+            {{- end }}
       volumes:
         - name: authority
           configMap: {name: {{ .Values.authority.policyConfigMap }}}
         - name: project
           configMap: {name: {{ include "ai-sdlc-k8s-runtime.projectConfigName" . }}}
+        {{- if eq $registryMode "internal" }}
+        - name: registry-ca
+          configMap:
+            name: openshift-service-ca.crt
+            items: [{key: service-ca.crt, path: ca.crt, mode: 0444}]
+        {{- end }}
         - name: kubernetes
           projected:
             defaultMode: 0440

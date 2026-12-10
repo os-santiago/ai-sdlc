@@ -9,6 +9,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
@@ -53,10 +54,16 @@ type ImageRequest struct {
 	Module     string
 	// BaseImage is the manifest's runtime base, pinned by digest in Registry.
 	BaseImage string
-	// Registry is the pinned delivery registry (host:port, cluster DNS).
+	// Registry is the pinned delivery registry (host:port, cluster DNS, for
+	// zot; host[:port][/path] for internal and external).
 	Registry string
-	// RegistryAddress is the registry Service's cluster IP and port: CI
-	// pods have no DNS, so the push task dials it directly.
+	// RegistryMode is the registry's mode (zero value: zot).
+	RegistryMode project.RegistryMode
+	// RegistryAddress is, for zot, the registry Service's cluster IP and
+	// port: CI pods have no DNS for it, so the push task dials it directly.
+	// For internal and external it is the registry's host[:port] itself,
+	// which the rewritten push task requires exactly
+	// (tools/delivery_registry.py tekton_params).
 	RegistryAddress string
 	// RuntimeClass is the sandbox class of the offline build-test task.
 	RuntimeClass string
@@ -68,13 +75,25 @@ func PipelineRunName(runID string) string {
 }
 
 func (r ImageRequest) validate() error {
-	address, err := netip.ParseAddrPort(r.RegistryAddress)
 	if !dnsLabel.MatchString(r.Name) || len(r.Name) > 40 || !strings.HasPrefix(r.RunID, "delivery-") || !repoPattern.MatchString(r.Repository) ||
 		!sha40.MatchString(r.Revision) || !dnsLabel.MatchString(r.Module) || r.Registry == "" || !strings.HasPrefix(r.BaseImage, r.Registry+"/") ||
-		!strings.Contains(r.BaseImage, "@sha256:") || err != nil || !address.Addr().Is4() || address.Port() == 0 || !dnsLabel.MatchString(r.RuntimeClass) {
+		!strings.Contains(r.BaseImage, "@sha256:") || !r.validAddress() || !dnsLabel.MatchString(r.RuntimeClass) {
 		return ErrPipeline
 	}
 	return nil
+}
+
+// validAddress: zot dials an IPv4 address and port; internal and external
+// name the registry host of their valid pinned registry.
+func (r ImageRequest) validAddress() bool {
+	switch r.RegistryMode {
+	case "", project.RegistryZot:
+		address, err := netip.ParseAddrPort(r.RegistryAddress)
+		return err == nil && address.Addr().Is4() && address.Port() != 0
+	case project.RegistryInternal, project.RegistryExternal:
+		return project.ValidRegistryFor(r.RegistryMode, r.Registry) && r.RegistryAddress == project.RegistryHost(r.Registry)
+	}
+	return false
 }
 
 // PipelineRun renders the request: the reviewed pipeline by reference,

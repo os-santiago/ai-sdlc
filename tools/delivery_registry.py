@@ -135,6 +135,8 @@ def select(mode=None, platform='kind', namespace='ai-sdlc-production', host=None
     if _reserved(name):
         raise ValueError('--delivery-registry-host must not name the zot or the OpenShift integrated registry; '
                          'select --delivery-registry zot or internal')
+    if name == 'localhost' or name.endswith('.localhost'):
+        raise ValueError('--delivery-registry-host must not be localhost (the delivery controller refuses it)')
     if not _address_ok(name):
         raise ValueError('--delivery-registry-host with a numeric last label must be a routable IPv4 address in dotted decimal')
     if insecure and ':' not in host.split('/', 1)[0]:
@@ -385,3 +387,29 @@ def summary(selection, catalog_items=None, openshift=True):
                        if (i.get('kind'), i['metadata']['name']) in (('Task', PUSH_TASK), ('NetworkPolicy', CI_REGISTRY_POLICY))]
             result['appliedCatalogSHA256'] = hashlib.sha256(json.dumps(applied, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return result
+
+
+# The integrated registry's operator configuration (cluster-scoped).
+IMAGE_REGISTRY_CONFIG = 'configs.imageregistry.operator.openshift.io'
+# Storage backends that serve blobs through a redirect to a presigned URL
+# unless spec.disableRedirect is true.
+REDIRECTING_STORAGE = ('s3', 'gcs', 'azure', 'swift', 'ibmcos', 'oss')
+
+
+def internal_preflight(run, kubectl):
+    """Read-only, before any change: the integrated registry serves blobs
+    itself. With object storage and spec.disableRedirect not true it answers
+    blob reads with a redirect the delivery controller never follows, so
+    every delivery would stop as registry-unavailable. Reads only the
+    operator configuration's storage type and disableRedirect."""
+    found = run(kubectl + ['get', IMAGE_REGISTRY_CONFIG, 'cluster', '-o', 'json'], capture_output=True, check=False)
+    if found.returncode != 0 or not found.stdout.strip():
+        raise ValueError('--delivery-registry internal requires the OpenShift integrated registry '
+                         '(' + IMAGE_REGISTRY_CONFIG + '/cluster not readable)')
+    spec = json.loads(found.stdout).get('spec') or {}
+    storage = sorted(k for k in (spec.get('storage') or {}) if k in REDIRECTING_STORAGE)
+    if storage and spec.get('disableRedirect') is not True:
+        raise ValueError('The integrated registry uses ' + storage[0] + ' storage with redirects on; the delivery controller '
+                         'never follows them. Turn them off once per cluster: oc patch ' + IMAGE_REGISTRY_CONFIG + '/cluster '
+                         "--type merge -p '{\"spec\":{\"disableRedirect\":true}}' (docs/operations/openshift.md#delivery-registry)")
+    return {'storage': storage[0] if storage else 'non-redirecting', 'disableRedirect': spec.get('disableRedirect') is True}

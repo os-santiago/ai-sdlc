@@ -226,9 +226,11 @@ The `build` PipelineRun has this shape:
 - named after the run, in `ai-sdlc-ci`;
 - parameters: `repository` (the policy repository), `revision` (the merge
   commit), `module`, `base-image` (the manifest's) and `registry-address`;
-- the registry address is the pinned registry's Service IPv4 and port,
-  resolved by the controller (CI pods have no DNS), or the chart's
-  `delivery.registryAddress`;
+- the registry address is, for the zot registry, its Service IPv4 and
+  port, resolved by the controller (CI pods have no DNS), or the chart's
+  `delivery.registryAddress`; for an `internal` or `external` registry
+  ([openshift.md](openshift.md#delivery-registry)), the registry host
+  itself, never resolved;
 - the token-free runner account, restricted pods, build-test under the
   offline sandbox and the candidate quota class, and the repository's Maven
   cache mounted read-only.
