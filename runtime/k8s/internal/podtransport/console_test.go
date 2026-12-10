@@ -671,7 +671,9 @@ func TestConsoleRolloutOpenShiftProfileKeepsEverythingElse(t *testing.T) {
 		"memory NoExecute": func(f *consoleFixture) {
 			f.p.Spec.Tolerations[len(f.p.Spec.Tolerations)-1].Effect = core.TaintEffectNoExecute
 		},
-		"foreign runtime pin": func(f *consoleFixture) {
+		// The status image is not the pinned reference, so another imageID
+		// digest is no CRI-O identity (the pin check, not an imageID allowlist).
+		"other imageID digest without the pinned status image": func(f *consoleFixture) {
 			f.p.Status.ContainerStatuses[0].ImageID = "attacker@sha256:" + strings.Repeat("f", 64)
 		},
 	} {
@@ -724,6 +726,37 @@ func TestConsoleRolloutAcceptsCRIOImageIdentityOnlyUnderProfile(t *testing.T) {
 			f.mu.Unlock()
 			if _, ready, e := f.adapter.ObserveRollout(ctx, snapshot); ready || e == nil {
 				t.Fatal("unpinned status image accepted")
+			}
+		})
+	}
+}
+
+// The baseline follows the same rule as a candidate: under the profile its
+// CRI-O identity (the installed reference in Image, another digest in
+// ImageID) replaces BaselineRuntimeDigest; off the profile only that digest.
+func TestConsoleRolloutBaselineCRIOImageIdentityOnlyUnderProfile(t *testing.T) {
+	for _, openShift := range []bool{false, true} {
+		t.Run(fmt.Sprint("openshift=", openShift), func(t *testing.T) {
+			withPlatform(t, openShift)
+			f := newConsoleFixture(t)
+			snapshot, e := f.adapter.Observe(context.Background())
+			if e != nil {
+				t.Fatal(e)
+			}
+			if snapshot.Image != f.adapter.target.BaselineImage {
+				t.Fatal("fixture does not start at the baseline")
+			}
+			f.mu.Lock()
+			f.openShiftConsoleAdmitted()
+			f.p.Status.ContainerStatuses[0].Image = snapshot.Image
+			f.p.Status.ContainerStatuses[0].ImageID = "localhost/saferus-console@sha256:" + strings.Repeat("d", 64)
+			f.mu.Unlock()
+			rollout, ready, e := f.adapter.ObserveRollout(context.Background(), snapshot)
+			if openShift != (e == nil && ready) {
+				t.Fatal("baseline CRI-O identity", openShift, ready, e)
+			}
+			if openShift && !strings.HasSuffix(rollout.ImageID, "@sha256:"+strings.Repeat("d", 64)) {
+				t.Fatal("rollout does not carry the observed CRI-O digest", rollout.ImageID)
 			}
 		})
 	}

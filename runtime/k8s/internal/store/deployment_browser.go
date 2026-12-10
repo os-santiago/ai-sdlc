@@ -54,6 +54,14 @@ func BrowserRequest(c DeploymentClaim, profile browsercheck.Profile, phase strin
 	return r, nil
 }
 
+// browserRuntime reports that a browser request's digest and its rollout's
+// container imageID both name the expected runtime digest: exactly off
+// OpenShift, and under the OpenShift profile the CRI-O digest of the rollout
+// (releasing.ObservedRuntimeDigest). Every browser check of the store uses it.
+func browserRuntime(requestDigest, imageID, runtime string) bool {
+	return releasing.ObservedRuntimeDigest(imageID, runtime) != "" && releasing.RuntimeDigestNamed(requestDigest, imageID, runtime)
+}
+
 // BrowserGate owns no transport and cannot execute a user-supplied command.
 // The adapter compiles the fixed Pod and supplies its complete content digest.
 type BrowserGate struct {
@@ -84,7 +92,7 @@ func (g BrowserGate) check(ctx context.Context, tx *sql.Tx) (releasing.Configura
 		runtime = strings.TrimPrefix(expected, building.Registry+"@")
 		expectation = cfg.Browser.CandidateExpectation
 	}
-	if r.Validate(now) != nil || r.RequestID != browserRequestID(g.Claim, g.Phase) || r.TargetSHA256 != cfg.Target.Digest() || r.SnapshotSHA256 != snapshotDigest(s) || r.ImageDigest != runtime || r.Expectation != expectation || r.ExpiresAt > g.Claim.Until.UnixMilli() || r.IssuedAt < input.Command.IssuedAt || s.TargetSHA256 != cfg.Target.Digest() || s.DeploymentUID != cfg.Target.DeploymentUID || s.Image != expected || (g.Phase == "baseline" && !freshSnapshot(s, now)) || p.DeploymentUID != s.DeploymentUID || p.Generation != s.Generation || p.TargetSHA256 != s.TargetSHA256 || p.Image != s.Image || p.ServiceUID != cfg.Target.ServiceUID || p.ObservedAt < s.ObservedAt || p.ObservedAt > r.IssuedAt || !strings.HasSuffix(p.ImageID, "@"+runtime) {
+	if r.Validate(now) != nil || r.RequestID != browserRequestID(g.Claim, g.Phase) || r.TargetSHA256 != cfg.Target.Digest() || r.SnapshotSHA256 != snapshotDigest(s) || !browserRuntime(r.ImageDigest, p.ImageID, runtime) || r.Expectation != expectation || r.ExpiresAt > g.Claim.Until.UnixMilli() || r.IssuedAt < input.Command.IssuedAt || s.TargetSHA256 != cfg.Target.Digest() || s.DeploymentUID != cfg.Target.DeploymentUID || s.Image != expected || (g.Phase == "baseline" && !freshSnapshot(s, now)) || p.DeploymentUID != s.DeploymentUID || p.Generation != s.Generation || p.TargetSHA256 != s.TargetSHA256 || p.Image != s.Image || p.ServiceUID != cfg.Target.ServiceUID || p.ObservedAt < s.ObservedAt || p.ObservedAt > r.IssuedAt {
 		return cfg, ErrExecution
 	}
 	if g.Phase == "baseline" {

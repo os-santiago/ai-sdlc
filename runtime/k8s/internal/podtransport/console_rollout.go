@@ -158,7 +158,8 @@ func (c *ConsoleDeployment) ObserveRollout(ctx context.Context, expected Console
 	}
 	imageID := cs.ImageID
 	separator := strings.LastIndex(imageID, "@")
-	if separator < 0 || imageID[separator+1:] != runtimeDigest && !consoleCRIOImage(cs.Image, imageID, expected.Image) {
+	observed := releasing.ObservedRuntimeDigestFor(platformOpenShift, imageID, runtimeDigest)
+	if separator < 0 || observed == "" || observed != runtimeDigest && !consoleCRIOImage(cs.Image, imageID, expected.Image) {
 		return empty, false, ErrTransport
 	}
 	if !ready || cs.Name != "console" || cs.State.Running == nil || !cs.Ready || cs.ContainerID == "" || cs.RestartCount != 0 {
@@ -202,8 +203,11 @@ func (c *ConsoleDeployment) ObserveRollout(ctx context.Context, expected Console
 }
 
 // consoleCRIOImage is the CRI-O image identity accepted under the OpenShift
-// profile (see imageMatchesPin): CRI-O reports the exact pinned reference in
-// Image and the platform manifest it resolved in ImageID.
+// profile (see imageMatchesPin and releasing.ObservedRuntimeDigest): CRI-O
+// reports the exact pinned reference in Image and the platform manifest it
+// resolved in ImageID. It applies to the baseline as to a candidate: the
+// baseline's pin is its installed reference, and BaselineRuntimeDigest (the
+// containerd identity) is then not required, here or in any later check.
 func consoleCRIOImage(image, imageID, pin string) bool {
 	return platformOpenShift && strings.Contains(pin, "@sha256:") && image == pin && imageIDPattern.MatchString(imageID)
 }
