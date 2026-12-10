@@ -150,6 +150,75 @@ private address. On OpenShift Local with user-mode networking, pods reach the
 host's addresses through the VM's network proxy, and the host sees the
 connection as coming from its own address.
 
+## Tekton CI and the vulnerability intake (offline rendering)
+
+The outer loop's Tekton CI catalog ([tekton-ci.md](tekton-ci.md)) and the
+vulnerability intake render for OpenShift, but the installer does not apply
+them yet: `./install.sh local --platform openshift --tekton-ci` is refused
+until the installer wiring lands (epic #1141, items O9 and O10). The kind
+rendering is unchanged, byte for byte.
+
+On OpenShift, the OpenShift Pipelines operator provides Tekton. The installer
+never downloads or applies the upstream release there. Before the installer
+applies the catalog, a read-only preflight
+(`tekton_ci_install.openshift_pipelines_preflight`) checks four things in
+`openshift-pipelines`:
+
+- the locked Tekton CRDs are established;
+- `tekton-pipelines-controller`, `tekton-pipelines-webhook` and
+  `tekton-pipelines-remote-resolvers` are ready;
+- the `feature-flags` ConfigMap holds the reviewed hardening: inline
+  specifications refused, a security context on injected containers, and a
+  read-only root filesystem;
+- the `resolvers-feature-flags` ConfigMap has every remote resolver disabled.
+
+The administrator sets these through the operator's `TektonConfig`. The
+preflight names every gap it finds and changes nothing.
+
+```bash
+python3 tools/tekton_ci_install.py plan   --platform openshift --runtime-class kata
+python3 tools/tekton_ci_install.py render --platform openshift --runtime-class kata   # review only
+python3 tools/vulnerability_intake_install.py render --platform openshift \
+  --repository OWNER/REPO --intake-login BOT > intake.yaml
+```
+
+Compared with kind, the OpenShift rendering changes only the following:
+
+- **Pod identity:** fixed `runAsUser` and `runAsGroup` values are removed, so
+  `restricted-v2` assigns the namespace's UID and fsGroup. The intake's
+  scheduled runs also set no UID or fsGroup. `runAsNonRoot`, dropped
+  capabilities, the `RuntimeDefault` seccomp profile and
+  `allowPrivilegeEscalation: false` stay as committed.
+- **DNS egress:** the fetch rule and the intake's GitHub rule target the
+  `dns-default` pods in `openshift-dns` on port 5353.
+- **CI admission policy:**
+  - It admits and requires the selected sandbox class (`--runtime-class`,
+    for example `kata`) where kind uses `ai-sdlc-offline`.
+  - The run template may carry only the configured node selector
+    (`--node-selector KEY=VALUE`, none by default, because a sandbox class
+    places its pods through its own scheduling) and no tolerations.
+  - `system:cluster-admins` counts as an administrator group.
+  - The ConfigMap policies let these publishers write and delete exactly
+    their bundles (`config-service-cabundle`, `config-trusted-cabundle`,
+    `openshift-service-ca.crt`):
+    - OpenShift's CA bundle publishers;
+    - the OpenShift Pipelines operator
+      (`--pipelines-operator-user`, by default
+      `system:serviceaccount:openshift-operators:openshift-pipelines-operator`).
+
+  These identities are the platform defaults and have not yet been observed
+  on a cluster. Confirm them on the beta cluster before the installer
+  applies the catalog.
+
+Every rewrite expects an exact number of matches in the committed manifests
+and refuses anything else. A manifest change that the rewrite does not
+understand therefore fails the rendering instead of passing through to
+OpenShift.
+
+The CI run clients (`tools/tekton_ci_run.py` and the controllers' Tekton
+runs) still set the kind pod identity. They need the same change before CI
+runs on OpenShift.
+
 ## Status
 
 | Item | State |
@@ -159,4 +228,5 @@ connection as coming from its own address.
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
+| Tekton CI catalog and vulnerability intake | Rendered for OpenShift offline (`--platform openshift`). The OpenShift Pipelines preflight is implemented. Not applied by the installer yet (#1141 O9/O10) |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |
