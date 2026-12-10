@@ -1256,9 +1256,9 @@
           "pattern": "^(sha256:[0-9a-f]{64})?$"
         },
         "registry": {
-          "description": "The pinned delivery registry, host:port.",
+          "description": "The pinned delivery registry: host:port for zot; the image prefix host[:port][/path] for internal and external (see registryMode).",
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?:[1-9][0-9]{0,4}$"
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?(:[1-9][0-9]{0,4})?(/[a-z0-9]+([._-][a-z0-9]+)*)*$"
         },
         "registryAddress": {
           "description": "IPv4:port of the registry Service for CI pods; empty resolves registry.",
@@ -1268,6 +1268,27 @@
         "registryNamespace": {
           "type": "string",
           "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "registryMode": {
+          "description": "Delivery registry: zot (in-cluster, the default), internal (OpenShift integrated registry) or external (operator registry). See docs/operations/openshift.md#delivery-registry.",
+          "enum": ["zot", "internal", "external"]
+        },
+        "registryPushSecret": {
+          "description": "external only: name of the operator's kubernetes.io/dockerconfigjson push Secret in ai-sdlc-ci (referenced by name, never read).",
+          "type": "string",
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "registryInsecure": {
+          "description": "external only: reach the registry over plain HTTP or unverified TLS.",
+          "type": "boolean"
+        },
+        "registryEgressCIDRs": {
+          "description": "external only: IPv4 networks the registry host resolves to (push and controller egress).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+          }
         },
         "runtimeClass": {
           "type": "string",

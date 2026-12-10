@@ -150,6 +150,60 @@ private address. On OpenShift Local with user-mode networking, pods reach the
 host's addresses through the VM's network proxy, and the host sees the
 connection as coming from its own address.
 
+## Delivery registry
+
+The delivery station pushes release images to a delivery registry, and
+production pulls them from it. One option selects that registry: the
+installer's `--delivery-registry` flag, or the chart's
+`delivery.registryMode` value. `tools/delivery_registry.py` holds the model.
+
+| Mode | Images | Push | Pull | TLS |
+|---|---|---|---|---|
+| `zot` (default) | `registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>` | the generated `ai-sdlc-registry-push` Secret ([production-delivery.md](production-delivery.md)) | anonymous | plain HTTP, as before |
+| `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the CI runner ServiceAccount's dockercfg, which OpenShift injects. RoleBinding `ai-sdlc-delivery-image-builder` grants `system:image-builder` in the delivery namespace | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
+| `external` | `<host[:port][/path]>/<module>` | a `kubernetes.io/dockerconfigjson` Secret that the operator creates in `ai-sdlc-ci`, named with `--delivery-registry-push-secret` | the operator's pull configuration in production | verified, unless `--delivery-registry-insecure` is given |
+
+```bash
+# internal: the manifest's delivery.registry is
+# image-registry.openshift-image-registry.svc:5000/ai-sdlc-production
+./install.sh plan ... --platform openshift --delivery --delivery-registry internal
+# external
+./install.sh plan ... --delivery --delivery-registry external \
+  --delivery-registry-host registry.example.net/delivery \
+  --delivery-registry-push-secret delivery-push \
+  --delivery-registry-egress-cidr 203.0.113.0/24
+```
+
+- **Validation.** The project manifest's `delivery.registry` (and its
+  `baseImage` prefix) must equal the selected registry. The installer and the
+  chart refuse options that belong to another mode. `internal` requires
+  `--platform openshift` (chart: `openshift.enabled`). `external` requires a
+  host, a push Secret name and at least one egress network, and must not
+  name the zot or the integrated registry.
+- **Credentials.** The installer and the chart reference the external push
+  Secret by name only. They never read, create or print it. The delivery
+  controller holds no push credential in any mode.
+- **What it renders.** The image prefix that the deployment admission policy
+  enforces. The `registry-address` parameter of the image pipeline, which is
+  the registry host for `internal` and `external`. The controller's registry
+  egress. The RoleBindings above for `internal`. For the CI catalog,
+  `delivery_registry.catalog()` rewrites the `oci-image-append` Task (registry
+  prefix, credential source, TLS) and the `ai-sdlc-ci-registry` egress (DNS
+  plus the integrated registry pods, or the external networks).
+- **Default unchanged.** With `zot`, which is the default or can be given
+  explicitly, the installer adds no values, and the chart render and the CI
+  catalog are byte-identical to an installation without the option
+  (`tools/test_delivery_registry_install.py`).
+- **Not yet active.** `internal` and `external` are rendered by `plan` only.
+  `local` refuses them because the delivery controller still resolves and
+  reads only the zot registry. Activation needs controller support:
+  - a registry path prefix in the project validation;
+  - a host-name `registry-address`;
+  - authenticated TLS reads of image facts.
+
+  It also needs the catalog rewrite to be applied by the Tekton install on
+  OpenShift.
+
 ## Status
 
 | Item | State |

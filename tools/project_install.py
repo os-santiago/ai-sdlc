@@ -96,7 +96,7 @@ def bind(policy, compiled):
     return values
 
 
-def delivery_scope(manifest, environment):
+def delivery_scope(manifest, environment, registry=None):
     """The delivery section an installation enables with --delivery.
 
     The pinned migrator validates the section strictly when it compiles the
@@ -111,10 +111,13 @@ def delivery_scope(manifest, environment):
         raise ValueError('The project manifest delivery.namespace must equal the authority environment ('
                          + environment + ')')
     # The delivery controller builds for, and reads from, only the pinned
-    # registry (the chart's delivery.registry); a manifest naming another is
-    # refused here, by the chart and by the controller.
-    if delivery.get('registry') != DELIVERY_REGISTRY:
-        raise ValueError('The project manifest delivery.registry must be the pinned delivery registry (' + DELIVERY_REGISTRY + ')')
+    # registry (the chart's delivery.registry: the zot registry, or the
+    # --delivery-registry selection of tools/delivery_registry.py); a
+    # manifest naming another is refused here, by the chart and by the
+    # controller.
+    registry = DELIVERY_REGISTRY if registry is None else registry
+    if delivery.get('registry') != registry:
+        raise ValueError('The project manifest delivery.registry must be the pinned delivery registry (' + registry + ')')
     return {'namespace': delivery['namespace']}
 
 

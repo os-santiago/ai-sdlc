@@ -37,6 +37,7 @@ import host_resources
 import install_model_bridge
 import install_model_probe
 import tekton_ci_install
+import delivery_registry
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
@@ -784,6 +785,11 @@ def _main(argv, stack):
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--delivery-approval', action='store_true', default=None, help='Hold every delivery after its image is built and released, before the production patch, until an operator approves the run (delivery-controller approve-delivery, run in the controller pod; docs/operations/delivery-controller.md#approval-gate); a hold no approval answers is stopped safely after --delivery-approval-timeout-hours; requires --delivery; off by default, and omitting it on a later install disables it')
     parser.add_argument('--delivery-approval-timeout-hours', type=int, help='Hours a delivery waits for its approval before it is stopped safely without a patch (1 to 168, default 24); requires --delivery-approval')
+    parser.add_argument('--delivery-registry', choices=delivery_registry.MODES, help='Registry the delivery station pushes release images to and production pulls them from (docs/operations/openshift.md#delivery-registry): zot, the in-cluster registry of the production role (default, unchanged); internal, the OpenShift integrated registry of the delivery namespace (requires --platform openshift); external, --delivery-registry-host with the operator\'s --delivery-registry-push-secret. internal and external are rendered by plan only until the delivery controller reads them; requires --delivery')
+    parser.add_argument('--delivery-registry-host', help='--delivery-registry external: the registry as host[:port][/path] (no scheme); images are <host>/<module>@sha256:<digest>')
+    parser.add_argument('--delivery-registry-push-secret', help='--delivery-registry external: name of the kubernetes.io/dockerconfigjson Secret the operator created in ai-sdlc-ci for the push; the installer references the name only and never reads or creates the Secret')
+    parser.add_argument('--delivery-registry-insecure', action='store_true', default=None, help='--delivery-registry external: reach the registry over plain HTTP or unverified TLS (TLS is verified otherwise)')
+    parser.add_argument('--delivery-registry-egress-cidr', action='append', help='--delivery-registry external: IPv4 network the registry host resolves to (repeatable, at least one); the push Task and the controller reach the registry only there')
     parser.add_argument('--delivery-images', type=Path, help='Reviewed delivery-images.json from tools/install_images.py --include-delivery; default: beside the image lock')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
     parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console. With --delivery on kind and unset, derived as http://<control-plane address>:<nodePort>/ from the first project manifest delivery module that declares a nodePort')
@@ -961,8 +967,25 @@ def _main(argv, stack):
         raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
     if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
         raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
+    registry_options = {name: getattr(args, 'delivery_registry' + name, None)
+                        for name in ('', '_host', '_push_secret', '_insecure', '_egress_cidr')}
+    if any(option is not None for option in registry_options.values()) and not args.delivery:
+        raise ValueError('--delivery-registry and its options require --delivery')
+    registry_selection = None
     if args.delivery:
-        delivery = project_install.delivery_scope(project_manifest, args.environment)
+        registry_selection = delivery_registry.select(
+            registry_options[''], args.platform, args.environment, host=registry_options['_host'],
+            push_secret=registry_options['_push_secret'], insecure=bool(registry_options['_insecure']),
+            egress_cidrs=registry_options['_egress_cidr'])
+        if registry_selection['mode'] != 'zot' and args.command == 'local':
+            # The chart, RBAC and push Task are rendered; the controller still
+            # resolves and reads only the zot registry (follow-up of #1141).
+            raise ValueError('--delivery-registry ' + registry_selection['mode'] + ' is rendered by plan only: the delivery '
+                             'controller does not read that registry yet; install with the default zot registry')
+        delivery = project_install.delivery_scope(project_manifest, args.environment, registry_selection['registry'])
+        if registry_selection['mode'] != 'zot':
+            # Only with the option: the zot plan output is unchanged.
+            delivery['registry'] = delivery_registry.summary(registry_selection)
         if not args.merge:
             raise ValueError('Delivery acts on merged changes: --delivery requires --merge')
         if not args.tekton_ci:
@@ -1153,7 +1176,8 @@ def _main(argv, stack):
                 preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {}),
                                               **({'dependencyRefresh': True}
                                                  if repository_manager_install.refresh_allowed(repository_manager) else {}),
-                                              **({'approval': delivery['approval']} if 'approval' in delivery else {})}
+                                              **({'approval': delivery['approval']} if 'approval' in delivery else {}),
+                                              **delivery_registry.chart_values(registry_selection)}
                 # Local reads the API server addresses from the cluster
                 # (candidate.apiServerCIDRs); the preview needs a placeholder
                 # (TEST-NET-1) for the controller's egress rule only.
@@ -1592,7 +1616,7 @@ def _main(argv, stack):
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
-        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest}
+        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest, **delivery_registry.chart_values(registry_selection)}
         if repository_manager_install.refresh_allowed(repository_manager):
             # With a repository manager the controller refreshes the shared
             # Maven cache (maven-dependencies through the manager) before it
