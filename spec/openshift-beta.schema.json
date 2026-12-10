@@ -1,0 +1,313 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI-SDLC OpenShift beta v1 (./install.sh openshift up|down|status --config FILE)",
+  "description": "Credential-free: credential files are named by path only. tools/openshift_up.py validates the same rules plus cross-field rules (docs/operations/openshift.md#quick-start-one-command).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "cluster",
+    "kubeconfig",
+    "context",
+    "install"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai-sdlc.io/openshift-beta/v1"
+    },
+    "kind": {
+      "const": "OpenShiftBeta"
+    },
+    "cluster": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,35}$",
+      "description": "Installer state name (./install.sh --cluster)"
+    },
+    "kubeconfig": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Kubeconfig path, relative to this file or ~-prefixed; never read by up beyond passing it to kubectl, helm and the installer"
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "operators": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pipelines": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "install": {
+              "type": "boolean",
+              "description": "Subscribe to OpenShift Pipelines when no installation exists. Defaults to true only when install.tektonCI is set; without Tekton CI the Pipelines step runs only when this is explicitly true"
+            },
+            "channel": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "Default latest"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "Default redhat-operators"
+            }
+          }
+        },
+        "sandbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "kata",
+                "crun",
+                "existing"
+              ],
+              "description": "kata: OpenShift sandboxed containers + KataConfig; crun: evaluation-only RuntimeClass without a kernel sandbox; existing: the RuntimeClass is provided (default)"
+            },
+            "channel": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "kata only; default stable"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "kata only; default redhat-operators"
+            },
+            "acknowledgeNoKernelSandbox": {
+              "type": "boolean",
+              "description": "crun only; must be true"
+            }
+          }
+        }
+      }
+    },
+    "configureImageRegistry": {
+      "type": "boolean",
+      "description": "Opt-in, cluster-wide: set the integrated registry's spec.disableRedirect when its storage redirects (internal delivery registry only)"
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operatorSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        },
+        "kataSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        },
+        "deleteSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        }
+      }
+    },
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "profile"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}/)(?![^/]+/\\.{1,2}$)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "maxLength": 201
+        },
+        "environment": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+        },
+        "profile": {
+          "enum": [
+            "maintenance",
+            "shadow",
+            "candidate",
+            "verification"
+          ]
+        },
+        "images": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Image lock path, or auto: the verified signed lock of this checkout's commit, with the console and delivery pins that install.flowConsole and install.delivery need (docs/installation.md#automatic-image-lock)"
+        },
+        "runtimeClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+          "maxLength": 253
+        },
+        "independentReview": {
+          "type": "boolean"
+        },
+        "publication": {
+          "type": "boolean"
+        },
+        "merge": {
+          "type": "boolean"
+        },
+        "reviewRepair": {
+          "type": "boolean"
+        },
+        "reviewVerdictReask": {
+          "type": "boolean"
+        },
+        "verificationRepair": {
+          "type": "boolean"
+        },
+        "admissionFeedback": {
+          "type": "boolean"
+        },
+        "skipModelProbe": {
+          "type": "boolean"
+        },
+        "githubAuth": {
+          "enum": [
+            "none",
+            "gh-cli"
+          ]
+        },
+        "codexAuthFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "modelUpstream": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "modelCredentialFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "projectManifest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "generationSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "generationSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "generationAnswerTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "tektonCI": {
+          "type": "boolean"
+        },
+        "configureOpenShiftPipelines": {
+          "type": "boolean"
+        },
+        "tektonCINodeSelector": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1,
+            "pattern": "^[^=]+$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "delivery": {
+          "type": "boolean"
+        },
+        "deliveryApproval": {
+          "type": "boolean"
+        },
+        "deliveryRegistry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "zot",
+                "internal",
+                "external"
+              ]
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "pushSecret": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 253
+            },
+            "egressCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              }
+            },
+            "insecure": {
+              "type": "boolean"
+            }
+          }
+        },
+        "vulnerabilityIntake": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "login"
+          ],
+          "properties": {
+            "login": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?$"
+            }
+          }
+        },
+        "flowConsole": {
+          "type": "boolean"
+        },
+        "productionUrl": {
+          "type": "string",
+          "pattern": "^https?://\\S+$",
+          "maxLength": 2048
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,4}[sm]$",
+          "description": "The installer's --timeout: seconds or minutes, such as 20m"
+        }
+      }
+    }
+  }
+}
