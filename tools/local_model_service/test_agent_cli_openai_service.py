@@ -286,13 +286,18 @@ class ExposureTests(unittest.TestCase):
     """Bind rules: a token is required wherever a proxy, a tunnel or a public
     client could reach the service (remote clusters, issue #1142)."""
 
-    def config(self, document, token=None):
+    # A synthetic 40-character line, equal to TOKEN, written as tokenFile.
+    LINE = "s" * 40
+
+    def config(self, document, fixture=None):
+        """A configuration file; fixture is a synthetic line written as its
+        tokenFile (a test value, never a credential)."""
         directory = tempfile.mkdtemp()
-        if token is not None:
-            token_file = Path(directory) / "token"
-            token_file.write_text(token + "\n")
-            os.chmod(token_file, 0o600)
-            document = dict(document, tokenFile=str(token_file))
+        if fixture is not None:
+            line_file = Path(directory) / "fixture-line"
+            line_file.write_text(fixture + "\n")
+            os.chmod(line_file, 0o600)
+            document = dict(document, tokenFile=str(line_file))
         path = Path(directory) / "config.json"
         path.write_text(json.dumps(dict({"models": {"m": "m"}}, **document)))
         return path
@@ -319,25 +324,25 @@ class ExposureTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as refused:
                     service.load_config(self.config(document))
                 self.assertIn("tokenFile is required", str(refused.exception))
-                config, token, _, _ = service.load_config(self.config(document, TOKEN))
+                config, token, _, _ = service.load_config(self.config(document, self.LINE))
                 self.assertEqual(token, TOKEN)
         # The loopback form behind a TLS proxy or tunnel: token only.
-        _, token, _, clients = service.load_config(self.config({"address": "127.0.0.1", "port": 18090}, TOKEN))
+        _, token, _, clients = service.load_config(self.config({"address": "127.0.0.1", "port": 18090}, self.LINE))
         self.assertEqual((token, clients), (TOKEN, None))
 
     def test_the_refusal_never_echoes_the_token(self):
-        secret = "t" * 31  # too short: refused
+        short = "t" * 31  # too short: refused
         with self.assertRaises(RuntimeError) as refused:
-            service.load_config(self.config({"address": "127.0.0.1"}, secret))
-        self.assertNotIn(secret, str(refused.exception))
+            service.load_config(self.config({"address": "127.0.0.1"}, short))
+        self.assertNotIn(short, str(refused.exception))
 
     def test_limits_are_validated(self):
         for document in ({"rateLimitPerMinute": 0}, {"rateLimitPerMinute": 6001}, {"rateLimitPerMinute": "60"},
                          {"rateLimitPerMinute": True}, {"concurrency": 0}, {"concurrency": "2"}, {"concurrency": 65}):
             with self.subTest(document=document):
                 with self.assertRaises(RuntimeError):
-                    service.load_config(self.config(dict({"address": "127.0.0.1"}, **document), TOKEN))
-        config, _, _, _ = service.load_config(self.config({"address": "127.0.0.1", "rateLimitPerMinute": 30}, TOKEN))
+                    service.load_config(self.config(dict({"address": "127.0.0.1"}, **document), self.LINE))
+        config, _, _, _ = service.load_config(self.config({"address": "127.0.0.1", "rateLimitPerMinute": 30}, self.LINE))
         self.assertEqual(config["rateLimitPerMinute"], 30)
 
     def test_a_reload_cannot_open_a_tokenless_service_to_loopback_or_public_clients(self):
