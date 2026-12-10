@@ -42,7 +42,12 @@ type policySpec struct {
 
 func loadPolicies(t *testing.T) map[string]policySpec {
 	t.Helper()
-	raw, err := os.ReadFile("../../deploy/tekton-ci/ci/admission-policy.yaml")
+	return loadPolicyFile(t, "../../deploy/tekton-ci/ci/admission-policy.yaml")
+}
+
+func loadPolicyFile(t *testing.T, path string) map[string]policySpec {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
