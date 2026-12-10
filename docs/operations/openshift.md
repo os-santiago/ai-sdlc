@@ -244,9 +244,9 @@ Set `openshift.enabled: true` in the chart values. Then:
   template and keep only `runAsNonRoot: true` and the `RuntimeDefault`
   seccomp profile. The `restricted-v2` SCC then assigns the UID and the
   fsGroup from the namespace range, so the run's volumes stay writable.
-  Catalog runs are still rejected on OpenShift until the catalog's OpenShift
-  rendering (#1145) drops the step-level UIDs (65532, and 999 for service
-  sidecars). Do not work around this by granting `nonroot-v2` or `anyuid` to
+  The catalog's OpenShift rendering (#1145) drops the step-level UIDs as
+  well (65532, and 999 for service sidecars); CI checks that none remains
+  ([What CI checks](#what-ci-checks)). Do not work around a fixed UID by granting `nonroot-v2` or `anyuid` to
   the `ai-sdlc-ci` service accounts: those SCCs assign no fsGroup, so the run's
   workspaces would not be writable.
 - The chart's DNS egress rules target the `dns-default` pods in
@@ -743,6 +743,264 @@ Its runs then set no fixed UID, GID or fsGroup, the build-test pod takes
 node checks are skipped. The controllers' Tekton runs omit the fixed
 identity under `AI_SDLC_PLATFORM=openshift` (#1143).
 
+## Production routes
+
+On kind, each production module is reached on a NodePort of the production
+node (`http://<node address>:<nodePort>/`). On OpenShift, the production
+role of the delivery demo (`deploy/ansible/local-evaluation/roles/production`,
+[production-delivery.md](production-delivery.md)) exposes each module through
+an OpenShift Route instead:
+
+```bash
+ansible-playbook production.yml -e ai_sdlc_production_exposure=route \
+  -e ai_sdlc_production_apps_domain=apps.beta.example.net   # optional
+```
+
+With `ai_sdlc_production_exposure: route`:
+
+- The module's Service is `ClusterIP`; no NodePort is rendered, and a
+  module's `node_port` is not required.
+- A Route named after the module terminates TLS at the router (`edge`, with
+  the ingress controller's default certificate) and redirects plain HTTP.
+  Its host is `<module>-<production namespace>.<apps domain>` when
+  `ai_sdlc_production_apps_domain` is set. Otherwise the router assigns the
+  host. Either way, the role takes the host from the Route's
+  `status.ingress[]` entry with `Admitted=True` for the current `spec.host`.
+  A status left over from an earlier host does not count. The role fails
+  when no router admits the Route within a minute, for example when the host
+  is already claimed. Before any change, the role refuses a host longer than
+  253 characters, or a `<module>-<namespace>` label longer than 63.
+- The application's NetworkPolicy admits its port only from the router's
+  namespace and from the delivery controller's pods
+  (`ai_sdlc_production_controller_namespace`, default `ai-sdlc-runtime`),
+  whose smoke checks and soak use the in-cluster Service address. The
+  router's namespace matches two labels: `network.openshift.io/policy-group:
+  ingress` (OpenShift SDN, and router pods on the pod network) and
+  `policy-group.network.openshift.io/ingress: ""` (OVN-Kubernetes, which
+  also covers host-network routers). DNS egress goes to the `dns-default`
+  pods in `openshift-dns` on port 5353.
+- The role's smoke checks from the host use `https://<route host>`, and the
+  certificate is always verified. On a cluster whose router certificate is
+  not publicly trusted, set `ai_sdlc_production_route_ca_file` to a PEM
+  bundle on the host, for example the ingress operator's CA. The role ends
+  by reporting each module's `https://<route host>/`.
+- The flow console's production link is that URL. Pass it with
+  `--production-url https://<route host>/` (or `console.productionUrl`). The
+  installer derives the link only on kind, from the NodePort, and warns
+  `production-url-not-kind` otherwise.
+
+The default, `nodeport`, renders the module manifests byte for byte as
+before.
+
+What this does not change yet: the rest of the role is still kind-only. It
+maps the zot registry on the production node's containerd, builds the base
+image with podman, and pins the database (UID 70) and application (UID 185)
+identities, which `restricted-v2` refuses. Running it on OpenShift also
+needs the registry selection ([delivery registry](#delivery-registry)) and
+the outer-loop planning of epic #1141 (O9). Route exposure is rendered and
+tested against stub tools (`tests/test_playbook_guards.py`), not yet applied
+to a cluster.
+
+## Flow console route
+
+On kind, the flow console is reached with a port-forward (`./install.sh
+console`). On an OpenShift cluster on the internet, the chart can expose it
+through a Route. The console has no login of its own, so it is exposed only
+behind the OpenShift `oauth-proxy` sidecar. There is no unauthenticated
+variant.
+
+The administrator prepares, once:
+
+- an OpenShift group for the console's users, for example `oc adm groups
+  new ai-sdlc-console alice bob`;
+- the proxy's cookie Secret, whose value nobody needs to see:
+
+  ```bash
+  oc -n ai-sdlc-runtime create secret generic ai-sdlc-flow-console-proxy \
+    --from-literal=session_secret="$(openssl rand -hex 16)"
+  ```
+
+- the oauth-proxy image pinned by digest, for example the cluster's own:
+  `oc get istag -n openshift oauth-proxy:v4.4 -o jsonpath='{.image.dockerImageReference}'`.
+
+Chart values:
+
+```yaml
+openshift:
+  enabled: true
+console:
+  enabled: true
+  route:
+    enabled: true
+    group: ai-sdlc-console
+    proxyImage: registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>
+    # host: console.apps.beta.example.net   # empty: router-assigned
+    # apiServerCIDRs: [10.0.0.10/32]         # API endpoint IPs; empty: candidate.apiServerCIDRs
+    oauthCIDRs: [203.0.113.10/32]            # router addresses the OAuth route host reaches
+    # cookieExpireHours: 8                   # 1 to 24
+```
+
+What the chart renders:
+
+- **The Route** `ai-sdlc-flow-console` targets only the proxy port
+  (`https`, 8443). It uses `reencrypt` TLS: the router verifies the proxy's
+  serving certificate, which the service CA issues for the Service
+  (`service.beta.openshift.io/serving-cert-secret-name:
+  ai-sdlc-flow-console-tls`). Plain HTTP is redirected, and HSTS is set.
+- **The proxy** runs as a second container, with `--provider=openshift`.
+  It serves HTTPS only: its plain HTTP listener is disabled
+  (`--http-address=` empty).
+  It authenticates as the ServiceAccount `ai-sdlc-flow-console`, the OAuth
+  client whose redirect reference is the Route. A user who logs in is
+  admitted only when an access review (`--openshift-sar`) allows `get` on
+  the virtual resource `flowconsoles.ai-sdlc.os-santiago.dev`, name
+  `<release fullname>`, in the release namespace. No built-in or aggregated
+  role (view, edit, admin) grants that resource. The Role
+  `ai-sdlc-flow-console-viewer` grants it to `console.route.group`, so only
+  that group and cluster administrators (through their wildcard) pass. The
+  review uses the `resourceAPIGroup` field of OpenShift's
+  SubjectAccessReview, which has not been checked against a cluster yet.
+  The proxy forwards no token upstream and accepts no bearer tokens (it has
+  no delegate URLs).
+- **Sessions:** cookies are `Secure`, `HttpOnly` and `SameSite=Lax`, and
+  expire after `console.route.cookieExpireHours` (default 8, from 1 to 24).
+  The access review runs only at login. A user removed from the group keeps
+  access until the cookie expires. To revoke everyone at once, replace the
+  cookie Secret and restart the console pod.
+- **Tokens:** the pod keeps `automountServiceAccountToken: false`. Only the
+  proxy container mounts a projected ServiceAccount token. oauth-proxy reads
+  that token once, at startup, as its OAuth client secret. The token is
+  therefore requested with `expirationSeconds: 3607`, the lifetime that the
+  API server extends for bound tokens (the same value as the kubelet's
+  `kube-api-access` volume). A one-hour token would break logins after an
+  hour, until the pod restarted. This extension has not been verified on a
+  cluster yet. The console container still holds no Kubernetes credential.
+- **NetworkPolicy:** ingress to the proxy port only from the router's
+  namespace (the two policy-group labels above). The console port keeps
+  `console.accessFrom` (empty by default, so it admits no peer, and the
+  port-forward still works). Egress adds the Kubernetes API
+  (`apiServerCIDRs`, ports 443 and 6443) and the OAuth server
+  (`oauthCIDRs`, port 443). NetworkPolicy applies to the whole pod, so the
+  console container gets the same egress too. It holds no token or
+  credential for either endpoint.
+- **Egress addresses:** list endpoint addresses, not Service IPs.
+  OVN-Kubernetes applies the policy after DNAT, so the `kubernetes` Service
+  IP (for example `172.30.0.1`) never matches. Read the addresses with
+  read-only commands:
+  - **API server:** the `kubernetes` endpoints in `default`:
+    `oc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`.
+  - **OAuth route host:** the router's addresses as the proxy reaches them.
+    On a cloud cluster, these are the ingress load balancer's IPs: resolve
+    the host from `oc get route oauth-openshift -n openshift-authentication
+    -o jsonpath='{.spec.host}'`. With host-network routers, they are the
+    router nodes' addresses.
+
+  Cloud load balancer IPs can change. Recheck them after cluster changes:
+  when they are wrong, logins fail, closed, at the token exchange.
+- **Refusals:** the chart refuses `console.route.enabled` without
+  `openshift.enabled`, without a group, without a digest-pinned proxy image,
+  without a cookie Secret name, without OAuth or API networks, with a `/0`
+  network, or with a proxy port that collides with the console or a
+  component.
+
+`./install.sh console --cluster NAME` on an OpenShift installation reads the
+Route (read-only, with the installation's kubeconfig and context). It
+prints `https://<host>/` for the `status.ingress[]` host that a router
+admitted (`Admitted=True`) for the current `spec.host`, instead of starting a port-forward. It fails
+when the Route exists but no router has admitted it. Without a console
+Route it keeps the port-forward.
+
+The installer does not set `console.route` values yet. Apply them with Helm
+([flow-console.md](flow-console.md#manually-helm-only)) until the installer
+wiring lands with the OpenShift outer loop (#1141). With `route.enabled`
+false (the default), and on kind, the chart renders byte for byte as before.
+
+Validation so far: chart renders and their unit tests
+(`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,
+no NodePort, refusals, byte-identical default), and the console command's
+unit tests (`tools/test_install_console.py`). It has not run on a live
+cluster. Confirm the following on the beta cluster:
+
+- the proxy's OAuth flow through the OAuth route (`oauthCIDRs`);
+- the access review with `resourceAPIGroup`, and the `--cookie-samesite`
+  flag in the cluster's oauth-proxy release;
+- the extended lifetime of the 3607-second token, which keeps logins
+  working past an hour;
+- the projected CA bundles for the OAuth server's certificate;
+- the router's reencrypt trust of the service CA;
+- the router namespace labels on the cluster's network plugin.
+
+## What CI checks
+
+kind has no SCCs, so the installer workflow's `helm-kind` job emulates
+OpenShift admission for the OpenShift renderings (#1141 O11), with
+`tools/openshift_admission.py` and `tools/test_openshift_restricted_render.py`:
+
+- **Static check.** The chart is rendered with `openshift.enabled=true` in
+  five feature combinations:
+  - a broad one with build, provenance, release, dependency proxy,
+    repository manager, backup, console, metrics and the bundled PostgreSQL;
+  - the same with the flow console Route, which adds the `oauth-proxy`
+    sidecar;
+  - delivery with `zot`, `internal` and `external`.
+  The Tekton CI catalog (also with the `internal` and `external` push
+  rewrites), the vulnerability intake and the OpenShift PipelineRun templates
+  are rendered for `--platform openshift`. Every pod template must be
+  `restricted-v2` compatible. Tekton steps are merged with their
+  `stepTemplate`, and each Task is judged once for every distinct pod
+  template of the pipeline runs that reference it. A PipelineRun pod
+  template is judged at pod level on a probe container:
+  - no host namespaces, host ports, `hostPath` or other non-restricted volume
+    types, and no privileged container;
+  - `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` with no
+    added capability, `runAsNonRoot: true` and the `RuntimeDefault` seccomp
+    profile;
+  - no `seLinuxOptions` at all, because restricted-v2 assigns the namespace's
+    MCS level and denies a hard-coded one. An AppArmor profile, if set, must
+    be `RuntimeDefault`;
+  - no fixed `runAsUser`, `runAsGroup` or `fsGroup`, except the release
+    namespace workloads listed in `NONROOT_V2`, each with its exact values
+    and its reason. SCCs have no `runAsGroup` strategy, so a fixed group is
+    treated as forbidden too, unless allowlisted. An allowlisted workload's
+    ServiceAccount must be bound to the `nonroot-v2` ClusterRole in the same
+    rendering. They are the components (UID and GID 1000, `fsGroup`
+    1000) and the bundled PostgreSQL (UID 70, the image's `postgres` user).
+    An entry that no rendering uses fails the test.
+
+  NetworkPolicy DNS egress must target `openshift-dns` on 5353, never
+  kube-dns or port 53. The check refuses what it cannot see:
+  - a pod template, steps or an image in a kind of object it does not know;
+  - inline `taskSpec` or `pipelineSpec`;
+  - StepActions and step `ref`;
+  - remote (`resolver` or `bundle`) Task references.
+- **Server-side dry run.** After the kind installation, the job creates a
+  namespace of its own with Pod Security `restricted` enforced, and a
+  ValidatingAdmissionPolicy that denies a fixed UID, GID or fsGroup unless
+  the pod is one of the allowlisted nonroot-v2 pods. The policy sees only
+  the pod's nonroot-v2 label; the exact allowlisted values are enforced by
+  the static check. It then submits every
+  pod template above as `kubectl create --dry-run=server`. The cluster
+  references that exist only on the target (ServiceAccount, RuntimeClass,
+  PriorityClass) are removed first. Two control pods, a fixed UID and an
+  escalating container, must be denied before any rendered pod is judged.
+  Nothing is persisted, and the namespace, policy and binding are deleted
+  afterwards, also when the step times out (it is interrupted with SIGINT).
+  The step takes about 10 seconds.
+
+Not covered:
+- the executor, verification, review and browser pods, which the
+  controllers compile at runtime (the Go transport tests cover their
+  OpenShift form);
+- the run pod templates of the controllers' catalog runs, which are built
+  in Go (#1143); the check uses the run client's;
+- the `zot` delivery registry workload, which the installer deploys outside
+  the chart;
+- whether the RuntimeClass and PriorityClass exist, because the dry run
+  strips those references;
+- Tekton's own injected containers;
+- AppArmor annotations on pod template metadata;
+- the SCC's runtime defaults (assigned UID range, MCS labels).
+
 ## Status
 
 | Item | State |
@@ -750,8 +1008,10 @@ identity under `AI_SDLC_PLATFORM=openshift` (#1143).
 | Fixed UID 1000 under `nonroot-v2` | Validated on OpenShift Local |
 | Exact pod comparison with OpenShift admission (`openshift.enabled`) | Validated on OpenShift Local for executor, verification and review pods (the additions above, plus the memory-pressure toleration and CRI-O image identity) |
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
-| Catalog PipelineRun pod templates without fixed identity | Unit tests and the catalog and chart admission policies (CEL); not yet run on a cluster |
+| Catalog PipelineRun pod templates without fixed identity | Unit tests, the catalog and chart admission policies (CEL), and the restricted-v2 emulation in kind CI ([What CI checks](#what-ci-checks)); not yet run on an OpenShift cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
+| Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |
+| Flow console Route behind oauth-proxy (`console.route`) | Chart rendering and unit tests; `./install.sh console` prints the Route URL. Not run on a cluster; the installer does not set the values yet |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |

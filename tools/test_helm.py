@@ -715,6 +715,125 @@ class ChartTests(unittest.TestCase):
         for rule in egress(kept_docs).values():
             self.assertIn({'to': [{'ipBlock': {'cidr': '10.89.0.1/32'}}], 'ports': [{'protocol': 'TCP', 'port': 18090}]}, rule)
 
+    CONSOLE_ROUTE = {'enabled': True, 'group': 'ai-sdlc-console',
+                     'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy@sha256:' + 'd' * 64,
+                     # Endpoint addresses (policy is matched after DNAT), never the
+                     # kubernetes Service IP.
+                     'apiServerCIDRs': ['10.0.0.10/32'], 'oauthCIDRs': ['203.0.113.10/32']}
+
+    def console_route(self, route=None, **console):
+        values = dict(self.build_values(), openshift={'enabled': True},
+                      console=dict({'enabled': True, 'route': dict(self.CONSOLE_ROUTE, **(route or {}))}, **console))
+        return self.render_build(values)
+
+    def test_console_route_is_openshift_only_authenticated_tls_and_ingress_restricted(self):
+        result = self.console_route()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docs = [d for d in yaml.safe_load_all(result.stdout) if d]
+        console = {d['kind']: d for d in docs if d['metadata']['name'].startswith('ai-sdlc-flow-console')}
+        self.assertEqual(sorted(console), ['Deployment', 'NetworkPolicy', 'Role', 'RoleBinding', 'Route', 'Service', 'ServiceAccount'])
+        self.assertNotIn('NodePort', result.stdout)
+        self.assertNotIn('nodePort', result.stdout)
+        # The Route: TLS reencrypt to the proxy port only, HTTP redirected, router-assigned host by default.
+        route = console['Route']
+        self.assertEqual(route['apiVersion'], 'route.openshift.io/v1')
+        self.assertEqual(route['spec'], {'to': {'kind': 'Service', 'name': 'ai-sdlc-flow-console', 'weight': 100},
+                                         'port': {'targetPort': 'https'},
+                                         'tls': {'termination': 'reencrypt', 'insecureEdgeTerminationPolicy': 'Redirect'},
+                                         'wildcardPolicy': 'None'})
+        service = console['Service']
+        self.assertEqual(service['spec']['type'], 'ClusterIP')
+        self.assertEqual(service['metadata']['annotations'], {'service.beta.openshift.io/serving-cert-secret-name': 'ai-sdlc-flow-console-tls'})
+        self.assertEqual([p['name'] for p in service['spec']['ports']], ['http', 'https'])
+        # The pod: the console unchanged and tokenless; the proxy alone mounts a token.
+        pod = console['Deployment']['spec']['template']['spec']
+        self.assertFalse(pod['automountServiceAccountToken'])
+        self.assertEqual(pod['serviceAccountName'], 'ai-sdlc-flow-console')
+        consoleContainer, proxy = pod['containers']
+        self.assertEqual(consoleContainer['name'], 'flow-console')
+        self.assertNotIn('volumeMounts', consoleContainer)
+        self.assertEqual(proxy['image'], self.CONSOLE_ROUTE['proxyImage'])
+        args = proxy['args']
+        for expected in ('--provider=openshift', '--https-address=:8443', '--upstream=http://127.0.0.1:8091',
+                         '--openshift-service-account=ai-sdlc-flow-console', '--cookie-secure=true',
+                         '--cookie-secret-file=/etc/proxy/cookie/session_secret', '--pass-access-token=false',
+                         '--cookie-samesite=lax', '--cookie-expire=8h0m0s',
+                         '--tls-cert=/etc/tls/private/tls.crt'):
+            self.assertIn(expected, args)
+        sar = json.loads(next(a for a in args if a.startswith('--openshift-sar='))[len('--openshift-sar='):])
+        self.assertEqual(sar, {'namespace': 'ai-sdlc-runtime', 'resourceAPIGroup': 'ai-sdlc.os-santiago.dev', 'resource': 'flowconsoles',
+                               'resourceName': 'ai-sdlc', 'verb': 'get'})
+        self.assertFalse([a for a in args if 'skip-auth' in a or 'delegate' in a or 'htpasswd' in a])
+        # HTTPS only: no plain HTTP listener that could collide with proxyPort 4180.
+        self.assertIn('--http-address=', args)
+        self.assertFalse([a for a in args if a.startswith('--http-address=') and a != '--http-address='])
+        self.assertEqual(self.console_route({'proxyPort': 4180}).returncode, 0)
+        self.assertEqual(proxy['securityContext'], {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}, 'readOnlyRootFilesystem': True})
+        self.assertEqual(proxy['readinessProbe']['httpGet'], {'path': '/oauth/healthz', 'port': 'https', 'scheme': 'HTTPS'})
+        volumes = {v['name']: v for v in pod['volumes']}
+        self.assertEqual(volumes['proxy-tls']['secret'], {'secretName': 'ai-sdlc-flow-console-tls'})
+        self.assertEqual(volumes['proxy-cookie']['secret']['secretName'], 'ai-sdlc-flow-console-proxy')
+        self.assertEqual(volumes['proxy-api-access']['projected']['sources'][0], {'serviceAccountToken': {'path': 'token', 'expirationSeconds': 3607}})
+        # The access review: get on the console Service, granted to the configured group only.
+        # A virtual resource no built-in or aggregated role grants: only the group (and cluster-admin) passes.
+        self.assertEqual(console['Role']['rules'], [{'apiGroups': ['ai-sdlc.os-santiago.dev'], 'resources': ['flowconsoles'], 'resourceNames': ['ai-sdlc'], 'verbs': ['get']}])
+        self.assertEqual(console['RoleBinding']['subjects'], [{'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Group', 'name': 'ai-sdlc-console'}])
+        self.assertEqual(json.loads(console['ServiceAccount']['metadata']['annotations']['serviceaccounts.openshift.io/oauth-redirectreference.primary'])['reference'],
+                         {'kind': 'Route', 'name': 'ai-sdlc-flow-console'})
+        self.assertFalse(console['ServiceAccount']['automountServiceAccountToken'])
+        # Ingress: only the router's namespace, only the proxy port; the console port admits nothing.
+        policy = console['NetworkPolicy']['spec']
+        self.assertEqual(policy['ingress'], [{'from': [{'namespaceSelector': {'matchLabels': {'network.openshift.io/policy-group': 'ingress'}}},
+                                                       {'namespaceSelector': {'matchLabels': {'policy-group.network.openshift.io/ingress': ''}}}],
+                                              'ports': [{'protocol': 'TCP', 'port': 'https'}]}])
+        egress = [(r['to'], sorted(p['port'] for p in r['ports'])) for r in policy['egress']]
+        self.assertIn(([{'ipBlock': {'cidr': '10.0.0.10/32'}}], [443, 6443]), egress)
+        self.assertIn(([{'ipBlock': {'cidr': '203.0.113.10/32'}}], [443]), egress)
+        # A configured host and accessFrom peers keep their own rules.
+        peer = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'operators'}}}
+        hosted = self.console_route({'host': 'console.apps.beta.example', 'cookieExpireHours': 2}, accessFrom=[peer])
+        self.assertEqual(hosted.returncode, 0, hosted.stderr)
+        hosted_docs = {d['kind']: d for d in yaml.safe_load_all(hosted.stdout) if d and d['metadata']['name'].startswith('ai-sdlc-flow-console')}
+        self.assertEqual(hosted_docs['Route']['spec']['host'], 'console.apps.beta.example')
+        self.assertIn('--cookie-expire=2h0m0s', hosted_docs['Deployment']['spec']['template']['spec']['containers'][1]['args'])
+        self.assertEqual(hosted_docs['NetworkPolicy']['spec']['ingress'][0], {'from': [peer], 'ports': [{'protocol': 'TCP', 'port': 'http'}]})
+        self.assertEqual(len(hosted_docs['NetworkPolicy']['spec']['ingress']), 2)
+
+    def test_console_route_refuses_any_unauthenticated_or_unpinned_exposure(self):
+        for route, message in (({'group': ''}, 'console.route.group'), ({'proxyImage': ''}, 'console.route.proxyImage'),
+                               ({'oauthCIDRs': []}, 'console.route.oauthCIDRs'), ({'cookieSecret': ''}, 'cookieSecret'),
+                               ({'proxyPort': 8091}, 'proxyPort must differ'), ({'proxyPort': 8083}, 'proxyPort must differ')):
+            with self.subTest(route=route):
+                result = self.console_route(route)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        for route in ({'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy:latest'}, {'apiServerCIDRs': ['0.0.0.0/0']},
+                      {'oauthCIDRs': ['10.0.0.0/0']}, {'host': 'Console.Example'}, {'host': 'console.example/x'},
+                      {'group': 'a b'}, {'enabled': 'yes'}, {'other': 1}, {'cookieExpireHours': 0}, {'cookieExpireHours': 25},
+                      {'cookieExpireHours': '8h'}):
+            with self.subTest(route=route):
+                self.assertNotEqual(self.console_route(route).returncode, 0)
+        # Without an API egress (neither the route's nor candidate.apiServerCIDRs) the proxy could not log anyone in.
+        without = self.console_route({'apiServerCIDRs': []})
+        self.assertNotEqual(without.returncode, 0)
+        self.assertIn('candidate.apiServerCIDRs', without.stderr)
+        # kind (no OpenShift profile) never renders a Route.
+        values = dict(self.build_values(), console={'enabled': True, 'route': self.CONSOLE_ROUTE})
+        kind = self.render_build(values)
+        self.assertNotEqual(kind.returncode, 0)
+        self.assertIn('console.route.enabled requires openshift.enabled', kind.stderr)
+
+    def test_console_route_disabled_renders_byte_identically(self):
+        base = self.build_values()
+        for openshift in (False, True):
+            with self.subTest(openshift=openshift):
+                plain = self.render_build(dict(base, openshift={'enabled': openshift}, console={'enabled': True}))
+                self.assertEqual(plain.returncode, 0, plain.stderr)
+                off = self.render_build(dict(base, openshift={'enabled': openshift},
+                                             console={'enabled': True, 'route': dict(self.CONSOLE_ROUTE, enabled=False, host='c.apps.example')}))
+                self.assertEqual(off.stdout, plain.stdout)
+                self.assertNotIn('route.openshift.io', plain.stdout)
+
     def test_openshift_profile_binds_only_nonroot_scc_and_sets_platform(self):
         base = ['--set', 'runtime.mode=verification', '--set', 'verifier.digest=sha256:' + 'a' * 64]
         plain = [d for d in yaml.safe_load_all(self.render(*base).stdout) if d]

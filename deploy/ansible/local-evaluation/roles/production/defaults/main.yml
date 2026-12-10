@@ -72,3 +72,24 @@ ai_sdlc_production_modules:
 ai_sdlc_production_rollout_seconds: 300
 # How long the host waits for each NodePort to answer.
 ai_sdlc_production_smoke_seconds: 180
+
+# How each module's Service is reached from outside the cluster
+# (docs/operations/openshift.md#production-routes):
+# - nodeport (default, kind): a NodePort on the production node's address;
+# - route (OpenShift): a ClusterIP Service behind an OpenShift Route with edge
+#   TLS (the ingress controller's default certificate, plain HTTP
+#   redirected); node_port is then not used. The application admits only the
+#   router's namespace and the delivery controller.
+ai_sdlc_production_exposure: nodeport
+# route only: the cluster's apps domain. Each Route then gets the host
+# <module>-<production namespace>.<apps domain>; empty lets the router
+# assign the host, which the role reads back from the Route.
+ai_sdlc_production_apps_domain: ""
+# route only: a PEM bundle on this host that verifies the router's
+# certificate for the smoke checks (for example the ingress operator's CA on
+# a cluster without a publicly trusted certificate); empty uses the host's
+# trust store. Certificates are always verified.
+ai_sdlc_production_route_ca_file: ""
+# route only: the namespace of the delivery controller, whose in-cluster
+# smoke checks and soak reach the application on its port.
+ai_sdlc_production_controller_namespace: ai-sdlc-runtime

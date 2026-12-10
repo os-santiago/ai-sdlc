@@ -282,6 +282,40 @@ console:
   resources:
     requests: {cpu: 25m, memory: 48Mi}
     limits: {cpu: 250m, memory: 256Mi}
+  # OpenShift only (requires openshift.enabled): expose the console through a
+  # Route, behind the OpenShift oauth-proxy sidecar
+  # (docs/operations/openshift.md#flow-console-route). Off: nothing below
+  # renders. On: a reencrypt Route (router to proxy TLS with the service CA
+  # serving certificate) to the proxy port only; the proxy admits a user
+  # after OpenShift login only when a SubjectAccessReview allows "get" on
+  # flowconsoles.ai-sdlc.os-santiago.dev, which a Role grants to group; ingress to the proxy port
+  # is admitted only from the router's namespace. The console port itself
+  # keeps accessFrom (port-forward), so nothing is reachable unauthenticated.
+  route:
+    enabled: false
+    # Empty: the router assigns <release>-flow-console-<namespace>.<apps domain>.
+    host: ""
+    # OpenShift group allowed to use the console (required).
+    group: ""
+    # oauth-proxy image pinned by digest (required), for example the
+    # cluster's own: oc get istag -n openshift oauth-proxy:v4.4
+    proxyImage: ""
+    # Operator-created Secret with key session_secret (16, 24 or 32 bytes);
+    # only its name is referenced.
+    cookieSecret: ai-sdlc-flow-console-proxy
+    # Session lifetime, 1 to 24 hours. The group check runs only at login, so
+    # a user removed from the group keeps access until the cookie expires.
+    cookieExpireHours: 8
+    proxyPort: 8443
+    # Proxy egress (the whole pod's): the Kubernetes API endpoint addresses
+    # (empty uses candidate.apiServerCIDRs) and the addresses the OAuth
+    # server's route host reaches (required). Policy matches after DNAT, so
+    # list endpoint or router addresses, never a Service IP like 172.30.0.1.
+    apiServerCIDRs: []
+    oauthCIDRs: []
+    proxyResources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {cpu: 200m, memory: 128Mi}
 # Maintenance never invokes this engine or loads a model credential.
 engine: scc
 modelProvider:

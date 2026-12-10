@@ -113,6 +113,13 @@ def production_kubectl(s, rest):
             print(rest[2] + '   Opaque   1   1m   ' + s.get('secretLabels', {}).get(key, ''))
     elif rest[:2] == ['get', 'deployment']:
         print(s.get('deployments', {}).get(rest[2], ''), end='')
+    elif rest[:2] == ['get', 'route.route.openshift.io']:
+        # The Route as a router admitted it (status.ingress[], Admitted),
+        # with the host the scenario names; unadmitted without one.
+        host = s.get('routeHosts', {}).get(rest[2], '')
+        ingress = [{'host': host, 'routerName': 'default',
+                    'conditions': [{'type': 'Admitted', 'status': 'True' if host else 'False'}]}]
+        print(json.dumps({'kind': 'Route', 'spec': {'host': host}, 'status': {'ingress': ingress}}), end='')
     elif rest[:1] == ['diff']:
         log(sys.stdin.read())
         sys.exit(s.get('diffRc', 1))

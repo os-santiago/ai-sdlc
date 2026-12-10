@@ -43,6 +43,8 @@ TEMPLATED_NAMES = {
     '{{ .Values.provenance.registryCredentialSecret }}': 'ai-sdlc-provenance-registry',
     '{{ .Values.console.databaseSecret }}': 'ai-sdlc-flow-console-database',
     '{{ .Values.delivery.databaseSecret }}': 'ai-sdlc-delivery-database',
+    '{{ $fullname }}-flow-console-tls': 'ai-sdlc-flow-console-tls',
+    '{{ $route.cookieSecret }}': 'ai-sdlc-flow-console-proxy',
 }
 
 
@@ -171,9 +173,12 @@ class SecretContractTests(unittest.TestCase):
         cls.renderings = {}
         backup = dict(copy.deepcopy(maximal), backup={'enabled': True})
         console = dict(copy.deepcopy(maximal), console={'enabled': True})
+        # The OpenShift console Route behind its oauth-proxy sidecar.
+        console_route = dict(copy.deepcopy(maximal), openshift={'enabled': True},
+                             console={'enabled': True, 'route': test_helm.ChartTests.CONSOLE_ROUTE})
         for name, values in [('maintenance', {}), ('shadow', {'runtime': {'mode': 'shadow'}}),
                              ('maximal', maximal), ('upstream', upstream), ('source-credential', source),
-                             ('backup', backup), ('console', console),
+                             ('backup', backup), ('console', console), ('console-route', console_route),
                              ('repository-manager', dict(copy.deepcopy(maximal), repositoryManager={'enabled': True})),
                              # The delivery controller with a bound manifest delivery section.
                              ('delivery', test_helm.ProjectManifestChartTests().delivery_values({'enabled': True}))]:

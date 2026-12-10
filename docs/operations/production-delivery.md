@@ -68,6 +68,10 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
 - **Network.** Default deny; each application accepts its port from anywhere
   (NodePort, smoke checks) and reaches only cluster DNS and its database; each
   database accepts only its application and reaches nothing.
+- **Exposure.** NodePort by default. On OpenShift,
+  `ai_sdlc_production_exposure: route` renders a ClusterIP Service behind an
+  edge-TLS Route per module instead, admitted only from the router and the
+  delivery controller ([openshift.md](openshift.md#production-routes)).
 
 ### Bootstrap
 

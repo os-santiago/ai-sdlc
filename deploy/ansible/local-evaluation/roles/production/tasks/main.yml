@@ -21,10 +21,20 @@
       - ai_sdlc_production_revision == '' or ai_sdlc_production_revision is match('^[0-9a-f]{40}$')
       - ai_sdlc_production_modules | length > 0
       - ai_sdlc_production_modules | map(attribute='name') | unique | length == ai_sdlc_production_modules | length
-      - ai_sdlc_production_modules | map(attribute='node_port') | unique | length == ai_sdlc_production_modules | length
+      - ai_sdlc_production_exposure in ['nodeport', 'route']
+      - >-
+        ai_sdlc_production_exposure == 'route'
+        or ai_sdlc_production_modules | map(attribute='node_port') | unique | length == ai_sdlc_production_modules | length
+      - >-
+        ai_sdlc_production_apps_domain == ''
+        or ai_sdlc_production_apps_domain is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+$')
+      - ai_sdlc_production_apps_domain | length <= 200
+      - ai_sdlc_production_route_ca_file == '' or ai_sdlc_production_route_ca_file is match('^/')
+      - ai_sdlc_production_controller_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
     fail_msg: >-
       Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
-      an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty) and distinct modules.
+      an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty), distinct modules,
+      the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty).
     quiet: true
 
 - name: Validate the modules
@@ -36,11 +46,16 @@
       - item.database_user is match('^[a-z_][a-z0-9_]{0,62}$')
       - item.datasource in ['jdbc', 'reactive']
       - item.port | int > 0 and item.port | int < 65536
-      - item.node_port | int >= 30000 and item.node_port | int <= 32767
+      - ai_sdlc_production_exposure == 'route' or (item.node_port | default(0) | int >= 30000 and item.node_port | default(0) | int <= 32767)
+      - ai_sdlc_production_exposure != 'route' or (item.name ~ '-' ~ ai_sdlc_production_namespace) | length <= 63
+      - >-
+        ai_sdlc_production_exposure != 'route' or ai_sdlc_production_apps_domain == ''
+        or (item.name ~ '-' ~ ai_sdlc_production_namespace ~ '.' ~ ai_sdlc_production_apps_domain) | length <= 253
       - item.smoke is match('^/[A-Za-z0-9/_.-]*$')
     fail_msg: >-
       Invalid production module {{ item.name | default('?') }}: name, database names, datasource (jdbc or reactive),
-      port, NodePort (30000-32767) or smoke path.
+      port, NodePort (30000-32767, nodeport exposure), smoke path, or (route exposure)
+      name and namespace longer than one DNS label or a Route host over 253 characters.
     quiet: true
   loop: "{{ ai_sdlc_production_modules }}"
   loop_control:
@@ -112,12 +127,21 @@
     ai_sdlc_production_manifest: "{{ lookup('ansible.builtin.template', 'production.yaml.j2') }}"
     ai_sdlc_production_manifest_name: production default-deny policy
 
+- name: Start the production URL list
+  ansible.builtin.set_fact:
+    ai_sdlc_production_urls: []
+
 - name: Deploy each module
   ansible.builtin.include_tasks: module.yml
   loop: "{{ ai_sdlc_production_modules }}"
   loop_control:
     loop_var: ai_sdlc_production_module
     label: "{{ ai_sdlc_production_module.name }}"
+
+- name: Report the production Route URLs
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_production_urls | map('join', ' -> ') | list }}"
+  when: ai_sdlc_production_exposure == 'route'
 
 - name: Report the production URLs
   ansible.builtin.debug:
@@ -126,3 +150,4 @@
          | zip(ai_sdlc_production_modules | map(attribute='node_port')
                | map('regex_replace', '^', 'http://' + ai_sdlc_production_node_ip + ':') | map('regex_replace', '$', '/'))
          | map('join', ' -> ') | list }}
+  when: ai_sdlc_production_exposure == 'nodeport'
