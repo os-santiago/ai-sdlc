@@ -717,6 +717,11 @@ def _main(argv, stack):
         # a dry run unless --yes (docs/quickstart.md#uninstall).
         import install_uninstall
         return install_uninstall.main(selected[1:])
+    if selected and selected[0] == 'openshift':
+        # The OpenShift beta in one command: up, down, status --config FILE
+        # (docs/operations/openshift.md#quick-start-one-command).
+        import openshift_up
+        return openshift_up.main(selected[1:])
     if selected and selected[0] == 'doctor':
         # Read-only diagnosis of an existing installation (docs/operations/doctor.md).
         import install_doctor
