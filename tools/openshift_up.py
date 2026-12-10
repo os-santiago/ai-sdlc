@@ -359,9 +359,11 @@ def runtime_class(config):
 
 
 def console_route_args(config):
-    """TODO(#1150): once the chart's console Route (console.route) and its
-    installer flag are on main, derive them from the configuration here. Until
-    then up adds nothing and reports the port-forward access path."""
+    """TODO: the chart renders the console Route (console.route, #1150,
+    docs/operations/openshift.md#flow-console-route), but ./install.sh local
+    has no flag for it yet. Derive that flag here once it exists; until then
+    up adds nothing, and reports a Route targeting the console Service when
+    one exists (./install.sh console prints its URL), else the port-forward."""
     return []
 
 
@@ -500,7 +502,8 @@ def plan_up(config):
                   'run': ['./install.sh'] + installer_args(config, 'local')})
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,
-            'consoleRoute': 'not configurable yet (#1150); reach the console with ./install.sh console --cluster '
+            'consoleRoute': 'not set by up yet (the installer has no console Route flag); reach the console with '
+                            './install.sh console --cluster '
                             + config['cluster'],
             'teardown': './install.sh openshift down --config FILE [--remove-operators]'}
 

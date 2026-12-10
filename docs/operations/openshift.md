@@ -92,9 +92,10 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    vulnerability intake, flow console, timeout). Its preflights and guardrails
    all apply unchanged.
 5. **Summary**: the console Route URL if one exists, otherwise
-   `./install.sh console --cluster NAME`, plus the next steps. The chart's
-   console Route is not on `main` yet, so up has a hook for it but does not
-   configure it.
+   `./install.sh console --cluster NAME`, plus the next steps. The chart
+   renders the console Route ([flow console route](#flow-console-route)), but
+   `./install.sh local` has no flag for it yet, so up has a hook for it and
+   does not configure it.
 
 Every object that up creates carries the label `ai-sdlc.io/openshift-up=owned`
 and the annotations `ai-sdlc.io/cluster-uid` (the cluster's kube-system UID),
