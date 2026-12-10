@@ -337,7 +337,7 @@ class InstallerTests(unittest.TestCase):
             manifest = self.manifest(directory, INTERNAL)
             for command in ('plan', 'local'):
                 with self.subTest(command=command), self.assertRaisesRegex(
-                        ValueError, '--tekton-ci supports the kind platform only'):
+                        ValueError, '--tekton-ci is not available on OpenShift yet'):
                     install.main([command, *self.OPENSHIFT, *SCOPE, '--github-auth', 'gh-cli', '--tekton-ci',
                                   '--project-manifest', str(manifest), '--delivery', '--delivery-registry', 'internal'])
             tools.assert_not_called()

@@ -264,6 +264,104 @@ is not the case today.
       facts;
     - the Tekton install on OpenShift applying `catalog()`.
 
+## Tekton CI and the vulnerability intake (offline rendering)
+
+The outer loop's Tekton CI catalog ([tekton-ci.md](tekton-ci.md)) and the
+vulnerability intake render for OpenShift, but the installer does not apply
+them yet: `./install.sh local --platform openshift --tekton-ci` is refused
+until the installer wiring lands (epic #1141, items O9 and O10). The kind
+rendering is unchanged, byte for byte.
+
+On OpenShift, the OpenShift Pipelines operator provides Tekton. The installer
+never downloads or applies the upstream release there. Before the installer
+applies the catalog, a read-only preflight
+(`tekton_ci_install.openshift_pipelines_preflight`) checks four things in
+`openshift-pipelines`:
+
+- the locked Tekton CRDs are established, and the Task, Pipeline,
+  PipelineRun and TaskRun CRDs serve `tekton.dev/v1`;
+- `tekton-pipelines-controller`, `tekton-pipelines-webhook` and
+  `tekton-pipelines-remote-resolvers` are ready;
+- the `feature-flags` ConfigMap holds the reviewed values of
+  `runtime/k8s/deploy/tekton-ci/configuration.json`:
+
+  | Key | Value |
+  |---|---|
+  | `coschedule` | `disabled` |
+  | `disable-creds-init` | `true` |
+  | `disable-inline-spec` | `pipeline,pipelinerun,taskrun` |
+  | `enable-api-fields` | `stable` |
+  | `send-cloudevents-for-runs` | `false` |
+  | `set-security-context` | `true` |
+  | `set-security-context-read-only-root-filesystem` | `true` |
+
+- the `resolvers-feature-flags` ConfigMap sets `enable-bundles-resolver`,
+  `enable-cluster-resolver`, `enable-git-resolver`, `enable-http-resolver` and
+  `enable-hub-resolver` to `false`.
+
+The administrator sets these through the operator's `TektonConfig`. The
+preflight names every gap it finds and changes nothing.
+
+```bash
+python3 tools/tekton_ci_install.py plan   --platform openshift --runtime-class kata
+python3 tools/tekton_ci_install.py render --platform openshift --runtime-class kata   # review only
+python3 tools/vulnerability_intake_install.py render --platform openshift \
+  --repository OWNER/REPO --intake-login BOT > intake.yaml
+```
+
+Compared with kind, the OpenShift rendering changes only the following:
+
+- **Pod identity:** fixed `runAsUser` and `runAsGroup` values are removed, so
+  `restricted-v2` assigns the namespace's UID and fsGroup. The intake's
+  scheduled runs also set no UID or fsGroup. `runAsNonRoot`, dropped
+  capabilities, the `RuntimeDefault` seccomp profile and
+  `allowPrivilegeEscalation: false` stay as committed.
+- **DNS egress:** the fetch rule and the intake's GitHub rule target the
+  `dns-default` pods in `openshift-dns` on port 5353.
+- **CI admission policy:**
+  - It admits and requires the selected sandbox class (`--runtime-class`,
+    for example `kata`) where kind uses `ai-sdlc-offline`.
+  - The run template may carry only the configured node selector
+    (`--node-selector KEY=VALUE`, none by default, because a sandbox class
+    places its pods through its own scheduling) and no tolerations.
+  - `system:cluster-admins` counts as an administrator group. The CEL
+    rules see only group membership: a user who is cluster-admin through a
+    ClusterRoleBinding, but not a member of that group, is not treated as
+    an administrator. Such a user can't run the administrator-only
+    pipelines or write other ConfigMaps in `ai-sdlc-ci`.
+  - The ConfigMap policies let each publisher write and delete only its own
+    bundle:
+
+    | ConfigMap | Publishers |
+    |---|---|
+    | `openshift-service-ca.crt` | the kube-controller-manager's service CA publisher, and the service CA operator (`openshift-service-ca:service-ca`) |
+    | `config-service-cabundle` | the OpenShift Pipelines operator, and the service CA operator |
+    | `config-trusted-cabundle` | the OpenShift Pipelines operator, and the Cluster Network Operator (`openshift-network-operator:cluster-network-operator`) |
+
+    The operator is `--pipelines-operator-user`, by default
+    `system:serviceaccount:openshift-operators:openshift-pipelines-operator`.
+
+  These identities are the platform defaults and have not yet been observed
+  on a cluster; confirm them on the beta cluster before the installer
+  applies the catalog. A Go test compiles the rendered policy with the API
+  server's CEL environment and checks its verdicts
+  (`runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go`).
+
+Every rewrite expects an exact number of matches in the committed manifests
+and refuses anything else. A manifest change that the rewrite does not
+understand therefore fails the rendering instead of passing through to
+OpenShift.
+
+The CI run clients (`tools/tekton_ci_run.py` and the controllers' Tekton
+runs) still use two kind defaults:
+
+- the kind pod identity (fixed UID, GID and fsGroup);
+- the `ai-sdlc-offline` runtime class for build-test.
+
+The OpenShift policy denies their build-test runs until they are wired to
+the platform's class. Both need the same change before CI runs on
+OpenShift.
+
 ## Status
 
 | Item | State |
@@ -273,4 +371,5 @@ is not the case today.
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
+| Tekton CI catalog and vulnerability intake | Rendered for OpenShift offline (`--platform openshift`); the rendered admission policy is checked with CEL. The OpenShift Pipelines preflight is implemented but not yet run against a cluster. Not applied by the installer yet (#1141 O9/O10) |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |
