@@ -1063,6 +1063,11 @@ To expose it further, add explicit `console.accessFrom` peers (for example an
 authenticating proxy's namespace) and put authentication in front of it. The
 console itself has no login: anyone who reaches it can read the timeline.
 
+On OpenShift, `console.route` exposes it through a Route behind the
+OpenShift oauth-proxy sidecar, restricted to one group, and `./install.sh
+console` then prints the Route URL
+([openshift.md](openshift.md#flow-console-route)).
+
 ## Development and demo mode
 
 The same binary replays a recorded fixture of `ai-sdlc.flow-event/v1` JSON

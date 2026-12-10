@@ -19,6 +19,50 @@ cluster could reach it and console.accessFrom could not be honoured. */}}
 {{- fail "console.port must differ from every component port" }}
 {{- end }}
 {{- end }}
+{{- /* OpenShift Route behind the oauth-proxy sidecar (console.route,
+docs/operations/openshift.md#flow-console-route). The cluster may be on the
+internet, so every input that keeps the console authenticated is required. */}}
+{{- $route := .Values.console.route | default dict }}
+{{- $routed := $route.enabled | default false }}
+{{- $proxyPort := 0 }}
+{{- $fullname := include "ai-sdlc-k8s-runtime.fullname" . }}
+{{- $namespace := include "ai-sdlc-k8s-runtime.namespace" . }}
+{{- $apiServerCIDRs := list }}
+{{- if $routed }}
+{{- if not .Values.openshift.enabled }}
+{{- fail "console.route.enabled requires openshift.enabled (kind reaches the console with ./install.sh console)" }}
+{{- end }}
+{{- if not $route.group }}
+{{- fail "console.route.group must name the OpenShift group allowed to use the console" }}
+{{- end }}
+{{- if not $route.proxyImage }}
+{{- fail "console.route.proxyImage must name the oauth-proxy image pinned by digest" }}
+{{- end }}
+{{- if not $route.cookieSecret }}
+{{- fail "console.route.cookieSecret must name the Secret holding the proxy's session_secret" }}
+{{- end }}
+{{- $proxyPort = int ($route.proxyPort | default 8443) }}
+{{- if eq $proxyPort $port }}
+{{- fail "console.route.proxyPort must differ from console.port" }}
+{{- end }}
+{{- range .Values.components }}
+{{- if eq (int .port) $proxyPort }}
+{{- fail "console.route.proxyPort must differ from every component port" }}
+{{- end }}
+{{- end }}
+{{- $apiServerCIDRs = $route.apiServerCIDRs | default .Values.candidate.apiServerCIDRs }}
+{{- if lt (len $apiServerCIDRs) 1 }}
+{{- fail "console.route requires console.route.apiServerCIDRs (or candidate.apiServerCIDRs) for the proxy's Kubernetes API egress" }}
+{{- end }}
+{{- if lt (len ($route.oauthCIDRs | default list)) 1 }}
+{{- fail "console.route.oauthCIDRs must list the networks the OAuth server's route host resolves to" }}
+{{- end }}
+{{- range (concat $apiServerCIDRs $route.oauthCIDRs) }}
+{{- if or (hasSuffix "/0" .) (not (regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$" .)) }}
+{{- fail "console.route egress networks must be IPv4 CIDRs with a prefix of 1 to 32" }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,7 +84,13 @@ spec:
         {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: flow-console
     spec:
+      {{- if $routed }}
+      # The proxy authenticates as this ServiceAccount, the OAuth client
+      # whose redirect is the Route. Only the proxy container mounts its token.
+      serviceAccountName: {{ $fullname }}-flow-console
+      {{- else }}
       serviceAccountName: {{ include "ai-sdlc-k8s-runtime.serviceAccountName" . }}
+      {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- with .Values.imagePullSecrets }}
@@ -88,6 +138,85 @@ spec:
             readOnlyRootFilesystem: true
           resources:
             {{- toYaml .Values.console.resources | nindent 12 }}
+        {{- if $routed }}
+        - name: oauth-proxy
+          image: {{ $route.proxyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --provider=openshift
+            - --https-address=:{{ $proxyPort }}
+            # No plain HTTP listener (its default, 127.0.0.1:4180, would
+            # collide with proxyPort 4180): HTTPS only.
+            - --http-address=
+            - --upstream=http://127.0.0.1:{{ $port }}
+            - --openshift-service-account={{ $fullname }}-flow-console
+            # Only users for whom this review allows "get" on a virtual
+            # resource no built-in or aggregated role grants: the Role below
+            # grants it to console.route.group (cluster-admin's wildcard also
+            # passes). Checked at login only (see cookie-expire).
+            - '--openshift-sar={"namespace":"{{ $namespace }}","resourceAPIGroup":"ai-sdlc.os-santiago.dev","resource":"flowconsoles","resourceName":"{{ $fullname }}","verb":"get"}'
+            - --openshift-ca=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - --openshift-ca=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
+            - --tls-cert=/etc/tls/private/tls.crt
+            - --tls-key=/etc/tls/private/tls.key
+            - --cookie-secret-file=/etc/proxy/cookie/session_secret
+            - --cookie-secure=true
+            - --cookie-httponly=true
+            - --cookie-samesite=lax
+            # A session outlives the user's removal from the group until it
+            # expires: the access review runs only at login.
+            - --cookie-expire={{ int ($route.cookieExpireHours | default 8) }}h0m0s
+            - --pass-access-token=false
+            - --pass-user-bearer-token=false
+            - --pass-basic-auth=false
+          ports:
+            - {name: https, containerPort: {{ $proxyPort }}}
+          livenessProbe:
+            httpGet: {path: /oauth/healthz, port: https, scheme: HTTPS}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /oauth/healthz, port: https, scheme: HTTPS}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          resources:
+            {{- toYaml ($route.proxyResources | default (dict "requests" (dict "cpu" "10m" "memory" "32Mi") "limits" (dict "cpu" "200m" "memory" "128Mi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: proxy-tls, mountPath: /etc/tls/private, readOnly: true}
+            - {name: proxy-cookie, mountPath: /etc/proxy/cookie, readOnly: true}
+            - {name: proxy-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+        # Issued by the service CA operator for the Service below.
+        - name: proxy-tls
+          secret: {secretName: {{ $fullname }}-flow-console-tls}
+        - name: proxy-cookie
+          secret:
+            secretName: {{ $route.cookieSecret }}
+            items: [{key: session_secret, path: session_secret}]
+        - name: proxy-api-access
+          projected:
+            sources:
+              # oauth-proxy reads this token once, at startup, as its OAuth
+              # client secret. 3607 seconds is the bound-token lifetime the
+              # API server extends (to a year by default), as in the
+              # kubelet's own kube-api-access volume; any other value would
+              # expire the client secret and break logins after an hour.
+              # (Not yet verified on a cluster.)
+              - serviceAccountToken: {path: token, expirationSeconds: 3607}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - configMap:
+                  name: openshift-service-ca.crt
+                  items: [{key: service-ca.crt, path: service-ca.crt}]
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: {fieldPath: metadata.namespace}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -97,6 +226,10 @@ metadata:
   labels:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
     app.kubernetes.io/component: flow-console
+  {{- if $routed }}
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: {{ $fullname }}-flow-console-tls
+  {{- end }}
 spec:
   type: ClusterIP
   selector:
@@ -104,6 +237,9 @@ spec:
     app.kubernetes.io/component: flow-console
   ports:
     - {name: http, port: {{ $port }}, targetPort: http, protocol: TCP}
+    {{- if $routed }}
+    - {name: https, port: {{ $proxyPort }}, targetPort: https, protocol: TCP}
+    {{- end }}
 ---
 # Ingress: only console.accessFrom on the console port; empty admits no peer,
 # leaving kubectl port-forward (which the kubelet delivers inside the pod) as
@@ -123,10 +259,23 @@ spec:
       {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: flow-console
   policyTypes: [Ingress, Egress]
-  {{- if .Values.console.accessFrom }}
+  {{- if or .Values.console.accessFrom $routed }}
   ingress:
+    {{- if .Values.console.accessFrom }}
     - from:{{ toYaml .Values.console.accessFrom | nindent 8 }}
       ports: [{protocol: TCP, port: http}]
+    {{- end }}
+    {{- if $routed }}
+    # The router only, and only to the authenticating proxy: the policy-group
+    # label (OpenShift SDN, router pods on the pod network) and the
+    # OVN-Kubernetes ingress policy group (also host-network routers).
+    - from:
+        - namespaceSelector:
+            matchLabels: {network.openshift.io/policy-group: ingress}
+        - namespaceSelector:
+            matchLabels: {policy-group.network.openshift.io/ingress: ""}
+      ports: [{protocol: TCP, port: https}]
+    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}
@@ -151,4 +300,96 @@ spec:
     - to: [{ipBlock: {cidr: {{ . | quote }}}}]
       ports: [{protocol: TCP, port: 5432}]
     {{- end }}
+    {{- if $routed }}
+    # For the proxy (NetworkPolicy applies to the whole pod, so the tokenless
+    # console container gains the same egress): token and access reviews on
+    # the Kubernetes API, and the OAuth server (token exchange) on its route.
+    # Endpoint addresses, not Service IPs: the policy is matched after DNAT.
+    {{- range $apiServerCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
+    {{- end }}
+    {{- range $route.oauthCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 443}]
+    {{- end }}
+    {{- end }}
+{{- if $routed }}
+---
+# The proxy's identity and OAuth client: OpenShift accepts a ServiceAccount
+# as an OAuth client whose redirect URI is the referenced Route's host.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fullname }}-flow-console
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+    app.kubernetes.io/component: flow-console
+  annotations:
+    serviceaccounts.openshift.io/oauth-redirectreference.primary: '{"kind":"OAuthRedirectReference","apiVersion":"v1","reference":{"kind":"Route","name":"{{ $fullname }}-flow-console"}}'
+automountServiceAccountToken: false
+---
+# The proxy's access review: "get" on the virtual resource
+# flowconsoles.ai-sdlc.os-santiago.dev, which no built-in or aggregated role
+# grants, so only console.route.group (and cluster-admin) passes it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fullname }}-flow-console-viewer
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+    app.kubernetes.io/component: flow-console
+rules:
+  - apiGroups: [ai-sdlc.os-santiago.dev]
+    resources: [flowconsoles]
+    resourceNames: [{{ $fullname }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fullname }}-flow-console-viewer
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+    app.kubernetes.io/component: flow-console
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $fullname }}-flow-console-viewer
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: {{ $route.group | quote }}
+---
+# Router to proxy TLS: reencrypt, verified against the service CA that
+# issued the proxy's serving certificate; plain HTTP is redirected. The
+# route targets only the proxy port, never the console port.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ $fullname }}-flow-console
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+    app.kubernetes.io/component: flow-console
+  annotations:
+    haproxy.router.openshift.io/hsts_header: max-age=31536000
+spec:
+  {{- with $route.host }}
+  host: {{ . }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ $fullname }}-flow-console
+    weight: 100
+  port:
+    targetPort: https
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
+{{- end }}
 {{- end }}

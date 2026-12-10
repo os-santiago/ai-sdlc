@@ -38,8 +38,8 @@ def documents(text):
     return [d for d in yaml.safe_load_all(text) if d]
 
 
-def render_chart(values):
-    result = test_helm.ChartTests().render_build(values)
+def render_chart(values, *args):
+    result = test_helm.ChartTests().render_build(values, *args)
     if result.returncode != 0:
         raise AssertionError(result.stderr)
     return documents(result.stdout)
@@ -56,6 +56,13 @@ def chart_scenarios():
                       {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'monitoring'}}}]},
                   'postgres': {'local': {'enabled': True}, 'cloudNativePG': {'enabled': False}}})
     scenarios = {'chart (broad)': render_chart(broad)}
+    # The flow console Route adds the oauth-proxy sidecar to the console pod.
+    routed = copy.deepcopy(broad)
+    routed['console']['route'] = {
+        'enabled': True, 'group': 'ai-sdlc-console', 'cookieSecret': 'ai-sdlc-flow-console-proxy',
+        'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy@sha256:' + 'd' * 64,
+        'apiServerCIDRs': ['10.0.0.10/32'], 'oauthCIDRs': ['203.0.113.10/32']}
+    scenarios['chart (console route)'] = render_chart(routed, '--api-versions', 'route.openshift.io/v1')
     deliveries = delivery_tests.ChartTests()
     for mode, selection in (('zot', delivery_registry.select()), ('internal', delivery_tests.internal()),
                             ('external', delivery_tests.external())):
@@ -118,6 +125,14 @@ def deployment(pod, name='app', namespace='ai-sdlc-runtime'):
 
 
 class RestrictedRenderTests(unittest.TestCase):
+    def test_the_console_route_scenario_covers_the_oauth_proxy_sidecar(self):
+        docs = chart_scenarios()['chart (console route)']
+        console = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console')
+        names = [c['name'] for c in console['spec']['template']['spec']['containers']]
+        self.assertEqual(len(names), 2, names)
+        self.assertTrue(any(d['kind'] == 'Route' for d in docs))
+        self.assertEqual(admission.violations(docs), [])
+
     def test_openshift_renderings_are_restricted_v2_compatible(self):
         used = set()
         counted = {}

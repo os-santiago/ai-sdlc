@@ -1201,6 +1201,76 @@ class PlaybookGuards(unittest.TestCase):
             for name in lagging:
                 self.assertEqual(self.scenario['secretLabels'][name], revision)
 
+    def route_attempt(self, values):
+        """A route-exposure run: no router answers in the test, so it stops at
+        the first module's smoke check, after that module was applied."""
+        self.assertNotEqual(self.run_production(values), 0)
+        objects = self.applied_objects()
+        return {k: v for k, v in objects.items() if k[1] == 'ai-sdlc-production'}
+
+    def test_production_route_exposure_renders_a_tls_route_and_no_node_port(self):
+        values = self.production(ai_sdlc_production_exposure='route', ai_sdlc_production_apps_domain='apps.example.test')
+        for module in values['ai_sdlc_production_modules']:
+            del module['node_port']
+        # The router admits the configured host as spec.host.
+        self.scenario['routeHosts'] = {'rest-villains': 'rest-villains-ai-sdlc-production.apps.example.test'}
+        objects = self.route_attempt(values)
+        service = objects[('Service', 'ai-sdlc-production', 'rest-villains')]['spec']
+        self.assertEqual(service['type'], 'ClusterIP')
+        self.assertEqual(service['ports'], [{'name': 'http', 'port': 8084, 'targetPort': 'http'}])
+        self.assertNotIn('nodePort', '\n'.join(self.kubectl_stdin('apply')))
+        self.assertNotIn('NodePort', '\n'.join(self.kubectl_stdin('apply')))
+        route = objects[('Route', 'ai-sdlc-production', 'rest-villains')]
+        self.assertEqual(route['apiVersion'], 'route.openshift.io/v1')
+        self.assertEqual(route['spec'], {'host': 'rest-villains-ai-sdlc-production.apps.example.test',
+                                         'to': {'kind': 'Service', 'name': 'rest-villains', 'weight': 100},
+                                         'port': {'targetPort': 'http'},
+                                         'tls': {'termination': 'edge', 'insecureEdgeTerminationPolicy': 'Redirect'},
+                                         'wildcardPolicy': 'None'})
+        policy = objects[('NetworkPolicy', 'ai-sdlc-production', 'rest-villains')]['spec']
+        self.assertEqual(policy['ingress'], [{'from': [
+            {'namespaceSelector': {'matchLabels': {'network.openshift.io/policy-group': 'ingress'}}},
+            {'namespaceSelector': {'matchLabels': {'policy-group.network.openshift.io/ingress': ''}}},
+            {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'ai-sdlc-runtime'}},
+             'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'delivery-controller'}}}],
+            'ports': [{'protocol': 'TCP', 'port': 8084}]}])
+        self.assertEqual(policy['egress'][1], {
+            'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'openshift-dns'}},
+                    'podSelector': {'matchLabels': {'dns.operator.openshift.io/daemonset-dns': 'default'}}}],
+            'ports': [{'protocol': 'UDP', 'port': 5353}, {'protocol': 'TCP', 'port': 5353}]})
+        # The smoke check goes to the Route host over HTTPS, never the node address.
+        self.assertIn('https://rest-villains-ai-sdlc-production.apps.example.test/q/health/ready', self.output)
+        self.assertNotIn('http://127.0.0.1:', self.output)
+
+    def test_production_route_exposure_reads_back_an_assigned_host(self):
+        values = self.production(ai_sdlc_production_exposure='route')
+        self.scenario['routeHosts'] = {'rest-villains': 'rest-villains-ai-sdlc-production.apps.assigned.test'}
+        objects = self.route_attempt(values)
+        self.assertNotIn('host', objects[('Route', 'ai-sdlc-production', 'rest-villains')]['spec'])
+        self.assertIn('https://rest-villains-ai-sdlc-production.apps.assigned.test/q/health/ready', self.output)
+
+    def test_production_refuses_bad_route_inputs_before_any_change(self):
+        for change in (dict(ai_sdlc_production_exposure='ingress'),
+                       dict(ai_sdlc_production_exposure='route', ai_sdlc_production_apps_domain='Apps.Example'),
+                       dict(ai_sdlc_production_exposure='route', ai_sdlc_production_route_ca_file='ca.pem')):
+            with self.subTest(change=change):
+                self.assertNotEqual(self.run_production(self.production(**change)), 0)
+                self.assertIn('Invalid production inputs', self.output)
+                self.assert_no_production_write()
+        # A Route host over 253 characters (name-namespace label of 63 plus a
+        # 200-character apps domain) is refused before any change.
+        domain = '.'.join(['a' * 63, 'b' * 63, 'c' * 63, 'd' * 8])
+        values = self.production(ai_sdlc_production_exposure='route', ai_sdlc_production_apps_domain=domain)
+        values['ai_sdlc_production_modules'][0]['name'] = 'v' * 44
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('over 253 characters', self.output)
+        self.assert_no_production_write()
+        # nodeport (the default) still requires every module's NodePort.
+        values = self.production()
+        del values['ai_sdlc_production_modules'][0]['node_port']
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assert_no_production_write()
+
     def test_production_refuses_check_mode(self):
         self.assertNotEqual(self.run_production(self.production(), check=True), 0)
         self.assertIn('no preview mode', self.output)
