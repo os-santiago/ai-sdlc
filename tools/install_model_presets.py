@@ -360,6 +360,8 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
             raise ValueError('The local-bridge preset takes no provider key: the agent CLI keeps its own credentials')
         key = secrets.token_urlsafe(32) if bridge_token else None
     if preset == 'remote-bridge':
+        if type(service_port) is not int or not 1 <= service_port <= 65535:
+            raise ValueError('The remote-bridge service port must be an integer from 1 to 65535')
         key = secrets.token_urlsafe(32) if key is None else _checked(key)
         if len(key) < MIN_SERVICE_TOKEN:
             raise ValueError('The remote-bridge token must be at least %d characters (for example: python3 -c '
@@ -470,7 +472,10 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, **se
     """The quickstart seam for remote-bridge. The token comes from
     token_file (the operator's, re-read on every run, so a rotated token is
     picked up), else from an earlier run's credential, else a new random one.
-    Files written for another URL or model are refused unless force."""
+    Files written for another URL or model are refused unless force. A
+    complete earlier set is reused as is: the service configuration (and any
+    edit to it, such as provider variables) is kept, and only a token_file
+    whose value changed is copied into the set."""
     if not url:
         raise ValueError('The remote-bridge preset needs the public endpoint: pass --model-url '
                          'https://NAME/v1/chat/completions (see ' + REMOTE_GUIDE + ')')
@@ -489,6 +494,16 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, **se
         if existing != build_upstream('remote-bridge', url=url, credential=True, **settings):
             raise ValueError('The files in ' + str(output) + ' were generated for another model selection; '
                              'remove them or choose another directory')
+    config_path = output / REMOTE_CONFIG_FILE
+    if not force and upstream.is_file() and credential_path.is_file() and config_path.is_file():
+        if config_path.is_symlink():
+            raise ValueError('Refusing to read a service configuration through a symbolic link: ' + str(config_path))
+        if key is not None and key != candidate_install.read_upstream_credential(credential_path):
+            write_credential(credential_path, key, force=True)
+        _check_bridge_config(config_path)
+        document = _validator()(json.loads(upstream.read_text()))
+        return {'modelUpstream': upstream, 'modelCredentialFile': credential_path, 'bridgeConfig': None,
+                'serviceConfig': config_path, 'notes': preset_notes('remote-bridge', document, config_path)}
     if key is None and not force and credential_path.is_file():
         key = candidate_install.read_upstream_credential(credential_path)
     resume = not force and any(p.exists() for p in (upstream, credential_path, output / REMOTE_CONFIG_FILE))

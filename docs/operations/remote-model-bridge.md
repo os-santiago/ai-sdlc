@@ -221,13 +221,23 @@ default; that is one more reason the service must stay on loopback.
 
 ## 7. Restrict to the cluster's egress addresses
 
-Find the addresses the cluster's pods leave from. From a pod of the cluster
-(any namespace that may reach the internet):
+Find the addresses the model gateways leave from. They run in the runtime
+namespace (`ai-sdlc-runtime`), and an OpenShift `EgressIP` may give that
+namespace (or selected pods) other addresses than the rest of the cluster, so
+measure there, not in `default`:
 
 ```bash
-oc run egress-probe -n default --rm -i --restart=Never \
+oc get egressip -o wide                       # any rule selecting ai-sdlc-runtime fixes its addresses
+oc run egress-probe -n ai-sdlc-runtime --rm -i --restart=Never \
   --image=registry.access.redhat.com/ubi9/ubi-minimal -- curl -s https://api.ipify.org
 ```
+
+The runtime's NetworkPolicies may block an unlabeled probe pod; then use the
+`EgressIP` addresses, or the cluster's NAT gateway addresses when no rule
+selects the namespace. Before the first installation the namespace does not
+exist yet: measure from any namespace not selected by an `EgressIP` rule, and
+check the gateways after installing (403 in Caddy's access log means a missing
+address).
 
 Run it a few times: a cloud cluster may leave through several NAT gateway
 addresses (one per zone), which the cloud console also lists. OpenShift
@@ -298,9 +308,13 @@ curl -s -H @<(auth) -H 'Content-Type: application/json' "$URL/v1/chat/completion
 From an address outside `CLUSTER_EGRESS`, every request gets 403. Check the
 certificate with `curl -sv "$URL/v1/models" 2>&1 | grep -E 'issuer|expire'`.
 Then probe from the installer host:
-`./install.sh doctor --probe-model-upstream --model-credential-file "$TOKEN_FILE"`
+`./install.sh doctor --cluster my-openshift --probe-model-upstream --model-credential-file "$TOKEN_FILE"`
 on an existing installation, or let `./install.sh local` probe it before it
-changes anything.
+changes anything. Both probes come from the installer host, not the cluster:
+while you install, add the host's public address to `CLUSTER_EGRESS` (and
+restart Caddy), or pass `--skip-model-probe` to `local` when the host cannot
+be admitted; otherwise Caddy answers the probe 403 and the installation stops
+although the cluster would be admitted.
 
 ## 10. Install on the cluster
 
@@ -326,9 +340,18 @@ Quickstart can generate the same files into its working directory:
   --model-credential-file ~/.config/ai-sdlc/remote-model.token   # optional: your token
 ```
 
-Without `--model-credential-file` it generates a token once and reuses it on
-reruns; start the service with the `remote-model-service.json` it writes beside
-it. With the file, every run re-reads it, so a rotated token is picked up.
+Run it with `--plan-only` first: that writes the files (and, without
+`--model-credential-file`, a new token) and stops before anything is
+installed. Start the service with the `remote-model-service.json` it writes
+beside the upstream, check it from outside (step 9), then rerun without
+`--plan-only`. A first run that installs at once would probe the endpoint
+before the service uses the new token, and stop.
+
+A rerun reuses the complete set it wrote: the service configuration is kept,
+including your edits. With `--model-credential-file`, every run copies the
+current token into the set, but quickstart never replaces the token already
+installed in the cluster: to rotate, follow [Token rotation](#token-rotation)
+before you rerun quickstart.
 
 ## Token rotation
 
@@ -341,7 +364,13 @@ reusing the endpoint for another cluster:
    token only at start. The old token stops working at once.
 3. Update the cluster: `./install.sh local ... --model-credential-file NEW
    --refresh-model-credential`, which replaces the Secret and rolls the
-   gateways. Calls fail with 401 between steps 2 and 3.
+   gateways. Calls fail with 401 between steps 2 and 3. A quickstart rerun
+   does not do this step: it never passes `--refresh-model-credential`.
+4. Replace every other copy, so a later run does not bring the old token
+   back: the generated `remote-model-service.token`, and with quickstart the
+   file you pass as `--model-credential-file` (or, without one, the
+   `remote-model-service.token` in its working directory's `model/`
+   directory). Copy with `install -m 0600 NEW DESTINATION`.
 
 ## CGNAT or no router access: use a tunnel
 
@@ -390,10 +419,18 @@ names vary between versions: check `tailscale funnel --help`.
 6. Rotate or delete the token: remove `remote-model-service.token` and
    `/etc/ai-sdlc-remote-maas/token`; uninstall the cluster or rerun it with
    another upstream.
-7. Remove the units and state if you are done:
-   `/etc/systemd/system/ai-sdlc-remote-{maas,caddy}.service`,
-   `/etc/ai-sdlc-remote-maas`, `/etc/ai-sdlc-remote-caddy`,
-   `/var/lib/ai-sdlc-remote-caddy`, then `sudo systemctl daemon-reload`.
+7. Remove the state and the units if you are done. With `DynamicUser`,
+   systemd keeps Caddy's state (certificates and the ACME account key) in
+   `/var/lib/private/ai-sdlc-remote-caddy` behind a link: clear it through
+   systemd while the unit still exists, then remove the files:
+
+   ```bash
+   sudo systemctl clean --what=state ai-sdlc-remote-caddy.service
+   sudo rm /etc/systemd/system/ai-sdlc-remote-{maas,caddy}.service
+   sudo rm -r /etc/ai-sdlc-remote-maas /etc/ai-sdlc-remote-caddy
+   sudo systemctl daemon-reload
+   ls /var/lib/private/ai-sdlc-remote-caddy /var/lib/ai-sdlc-remote-caddy   # both gone
+   ```
 8. Check: `ss -ltn` shows nothing on 443 or 18091, and the outside test of
    step 9 no longer connects.
 

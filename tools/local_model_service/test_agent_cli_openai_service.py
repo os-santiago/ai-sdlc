@@ -338,7 +338,8 @@ class ExposureTests(unittest.TestCase):
 
     def test_limits_are_validated(self):
         for document in ({"rateLimitPerMinute": 0}, {"rateLimitPerMinute": 6001}, {"rateLimitPerMinute": "60"},
-                         {"rateLimitPerMinute": True}, {"concurrency": 0}, {"concurrency": "2"}, {"concurrency": 65}):
+                         {"rateLimitPerMinute": True}, {"concurrency": 0}, {"concurrency": "2"}, {"concurrency": 65},
+                         {"port": 0}, {"port": 65536}, {"port": "18091"}):
             with self.subTest(document=document):
                 with self.assertRaises(RuntimeError):
                     service.load_config(self.config(dict({"address": "127.0.0.1"}, **document), self.LINE))

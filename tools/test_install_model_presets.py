@@ -375,6 +375,29 @@ class RemoteBridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(local['bridgeConfig']).read_text())['port'], 18090)
         self.assertEqual(json.loads(Path(remote['bridgeConfig']).read_text())['port'], 18091)
 
+    def test_the_service_port_is_checked_before_any_file(self):
+        for port in (0, 65536, -1, '18091', True):
+            other = self.root / ('port-%s' % port)
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, 'from 1 to 65535'):
+                presets.generate('remote-bridge', other, key=SERVICE_TOKEN, url=REMOTE_URL, service_port=port)
+            self.assertFalse(other.exists())
+
+    def test_a_quickstart_rerun_keeps_the_edited_service_configuration(self):
+        first = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL, token_file=self.token_file())
+        config = json.loads(first['serviceConfig'].read_text())
+        config['environment'] = ['CLAUDE_CODE_USE_VERTEX']
+        first['serviceConfig'].write_text(json.dumps(config))
+        rotated = 'fixture-rotated-line-not-real-0123456789abcdef'
+        again = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL,
+                                     token_file=self.token_file(rotated, 'rotated'))
+        self.assertEqual(json.loads(again['serviceConfig'].read_text())['environment'], ['CLAUDE_CODE_USE_VERTEX'])
+        self.assertEqual(again['modelCredentialFile'].read_text(), rotated + '\n')
+        self.assertEqual(stat.S_IMODE(again['modelCredentialFile'].stat().st_mode), 0o600)
+        # Without a token file the set is reused unchanged.
+        before = sorted((p.name, p.read_bytes()) for p in self.output.iterdir())
+        presets.write_preset('remote-bridge', self.output, url=REMOTE_URL)
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.output.iterdir()), before)
+
     def test_generate_a_random_token_and_refuse_a_short_one(self):
         summary = presets.generate('remote-bridge', self.output, url=REMOTE_URL, service_port=18191)
         token = candidate_install.read_upstream_credential(summary['credential'])

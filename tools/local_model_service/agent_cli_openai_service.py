@@ -571,8 +571,10 @@ class RateLimiter:
         self.lock = threading.Lock()
 
     def admit(self, client):
-        now = self.clock()
         with self.lock:
+            # Read under the lock, so admissions are appended in time order
+            # (the pruning and Retry-After rely on it).
+            now = self.clock()
             for key in [k for k, times in self.admitted.items() if not times or times[-1] <= now - self.window]:
                 del self.admitted[key]
             times = [t for t in self.admitted.get(client, ()) if t > now - self.window]
@@ -604,8 +606,8 @@ class RefusalLog:
         self.lock = threading.Lock()
 
     def record(self, reason, client):
-        now = self.clock()
         with self.lock:
+            now = self.clock()
             start, logged, suppressed = self.state.get(reason, (now, 0, 0))
             events = []
             if now - start >= self.window:
@@ -850,9 +852,11 @@ def load_config(path):
     wait = config.get("bindWaitSeconds", BIND_WAIT_SECONDS)
     rate = config.get("rateLimitPerMinute", RATE_LIMIT_PER_MINUTE)  # only checked: unset means no limit
     concurrency = config.get("concurrency", 2)
+    port = config.get("port", 18090)
     if ((token is not None and len(token) < 32) or (token is None and not clients)
             or type(rate) is not int or not RATE_LIMIT_BOUNDS[0] <= rate <= RATE_LIMIT_BOUNDS[1]
             or type(concurrency) is not int or not 1 <= concurrency <= 64
+            or type(port) is not int or not 1 <= port <= 65535
             or type(config.get("structuredOutput", True)) is not bool
             or type(config.get("rebindOnAddressLoss", True)) is not bool
             or type(wait) is not int or not 0 <= wait <= 3600
