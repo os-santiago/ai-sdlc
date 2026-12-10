@@ -1,0 +1,96 @@
+# TLS front end for the local model service (development only; issue #1142).
+# Guide: docs/operations/remote-model-bridge.md
+#
+# Caddy terminates TLS on :443 with a publicly trusted certificate obtained
+# automatically through ACME for MODEL_HOST, and forwards only the two
+# OpenAI-compatible paths to the service on loopback. The service still
+# requires its bearer token; this file adds the network restrictions.
+#
+# Environment (for example /etc/ai-sdlc-remote-caddy/caddy.env, read by
+# ai-sdlc-remote-caddy.service):
+#   MODEL_HOST          the public DNS name, e.g. model.example.net
+#   ACME_EMAIL          the ACME account contact (expiry notices)
+#   CLUSTER_EGRESS      space-separated egress addresses/CIDRs of the cluster,
+#                       e.g. "203.0.113.10/32 203.0.113.11/32". Required: set it
+#                       to "0.0.0.0/0 ::/0" only to rely on the token alone.
+#   MODEL_SERVICE_PORT  the service's loopback port (default 18091)
+#
+# ACME: TLS-ALPN-01 needs only TCP 443; HTTP-01 also needs TCP 80. The
+# address restriction below is applied after TLS, so it never blocks the
+# certificate authority's validation. A DNS-01 setup needs a Caddy build with
+# your DNS provider's module; replace the tls line accordingly.
+
+{
+	email {$ACME_EMAIL}
+	# No admin API: nothing on the host can reconfigure Caddy at run time
+	# (restart the unit after editing this file).
+	admin off
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			# A completion may take up to the gateway's per-call window.
+			write 620s
+			idle 2m
+		}
+		max_header_size 16KB
+	}
+}
+
+{$MODEL_HOST} {
+	# Only the cluster's egress addresses (the direct peer, never
+	# X-Forwarded-For) reach the service.
+	@outside not remote_ip {$CLUSTER_EGRESS}
+	handle @outside {
+		respond 403 {
+			close
+		}
+	}
+
+	@api path /v1/chat/completions /v1/models
+	handle @api {
+		# The service's own bound (MAX_REQUEST_BYTES, 128 KiB).
+		request_body {
+			max_size 128KiB
+		}
+		reverse_proxy 127.0.0.1:{$MODEL_SERVICE_PORT:18091} {
+			# The service ignores forwarding headers; drop them anyway.
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 610s
+			}
+		}
+	}
+
+	# Every other path: refused without reaching the service.
+	handle {
+		respond 404 {
+			close
+		}
+	}
+
+	# Applied as the response is written (defer), so the proxied service's
+	# Server header is removed too.
+	header {
+		defer
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	# Access log to the journal: client address, method, path, status and
+	# duration. Request and response headers (Authorization, cookies) are
+	# removed; bodies are never logged.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				resp_headers delete
+			}
+		}
+	}
+}

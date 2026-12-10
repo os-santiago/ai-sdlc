@@ -135,6 +135,8 @@ def select(mode=None, platform='kind', namespace='ai-sdlc-production', host=None
     if _reserved(name):
         raise ValueError('--delivery-registry-host must not name the zot or the OpenShift integrated registry; '
                          'select --delivery-registry zot or internal')
+    if name == 'localhost' or name.endswith('.localhost'):
+        raise ValueError('--delivery-registry-host must not be localhost (the delivery controller refuses it)')
     if not _address_ok(name):
         raise ValueError('--delivery-registry-host with a numeric last label must be a routable IPv4 address in dotted decimal')
     if insecure and ':' not in host.split('/', 1)[0]:

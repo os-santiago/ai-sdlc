@@ -113,6 +113,8 @@ class SelectionTests(unittest.TestCase):
                              ({'host': 'image-registry.openshift-image-registry:5000'}, 'must not name'),
                              ({'host': 'registry.ai-sdlc-delivery.svc:5000'}, 'must not name'),
                              ({'host': 'registry.ai-sdlc-delivery:5000'}, 'must not name'),
+                             ({'host': 'localhost:5000'}, 'must not be localhost'),
+                             ({'host': 'registry.localhost/x'}, 'must not be localhost'),
                              ({'host': '10.0.0.256:5000'}, 'numeric last label'),
                              ({'host': '010.0.0.1:5000'}, 'numeric last label'),
                              ({'host': '127.0.0.1:5000'}, 'numeric last label'),
@@ -502,6 +504,14 @@ class ChartTests(unittest.TestCase):
             'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'openshift-image-registry'}},
                     'podSelector': {'matchLabels': {'docker-registry': 'default'}}}],
             'ports': [{'protocol': 'TCP', 'port': 5000}]})
+        # The controller verifies the registry against the namespace's service CA
+        # bundle (#1147) and holds no Secret: it reads with its projected token.
+        pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')['spec']['template']['spec']
+        self.assertIn({'name': 'registry-ca', 'configMap': {'name': registry.OPENSHIFT_SERVICE_CA_CONFIGMAP,
+                       'items': [{'key': registry.OPENSHIFT_SERVICE_CA_KEY, 'path': 'ca.crt', 'mode': 0o444}]}}, pod['volumes'])
+        self.assertIn({'name': 'registry-ca', 'mountPath': registry.REGISTRY_CA_DIR, 'readOnly': True},
+                      pod['containers'][0]['volumeMounts'])
+        self.assertFalse([v for v in pod['volumes'] if 'secret' in v])
         bindings = [d for d in docs if d['kind'] == 'RoleBinding' and 'image' in d['metadata']['name']]
         pusher = [d for d in docs if d['kind'] == 'ServiceAccount' and d['metadata']['name'] == 'ai-sdlc-delivery-pusher']
         for doc in bindings + pusher:
@@ -565,6 +575,8 @@ class ChartTests(unittest.TestCase):
                          prefix='image-registry.openshift-image-registry.svc.cluster.local:5000/x'), 'must not name'),
             (self.values(dict(ext, registry='registry.ai-sdlc-delivery.svc:5000'), prefix='registry.ai-sdlc-delivery.svc:5000'),
              'must not name'),
+            (self.values(dict(ext, registry='localhost:5000'), prefix='localhost:5000'), 'must not name localhost'),
+            (self.values(dict(ext, registry='registry.localhost/x'), prefix='registry.localhost/x'), 'must not name localhost'),
             (self.values(dict(ext, registry='10.0.0.256:5000'), prefix='10.0.0.256:5000'), 'IPv4 address in dotted decimal'),
             (self.values(dict(ext, registry='registry.123:5000'), prefix='registry.123:5000'), 'IPv4 address in dotted decimal'),
             (self.values(dict(ext, registry='127.0.0.1:5000'), prefix='127.0.0.1:5000'), 'must be routable'),

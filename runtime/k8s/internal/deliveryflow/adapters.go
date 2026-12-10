@@ -2,15 +2,20 @@ package deliveryflow
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	appsv1 "k8s.io/api/apps/v1"
@@ -23,6 +28,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
 var (
@@ -37,55 +44,227 @@ var ErrPrecondition = errors.New("deployment changed since it was observed")
 // ErrRegistry reports a registry read that failed or was outside scope.
 var ErrRegistry = errors.New("delivery registry unavailable or outside its pinned scope")
 
-// HTTPRegistry reads image facts from the one pinned delivery registry over
-// plain HTTP (an in-cluster, demo-grade registry). It refuses a reference
-// to any other host, and holds no credential: pulls are anonymous.
+// ErrRegistryRedirect is an ErrRegistry: the internal registry redirected a
+// read to another host (object storage serving blobs through presigned
+// URLs), which the controller never follows. The OpenShift registry stops
+// redirecting with spec.disableRedirect: true
+// (docs/operations/openshift.md#delivery-registry). It names no URL.
+var ErrRegistryRedirect = fmt.Errorf("%w: the registry redirected a read to another host (registry-redirect-refused; set the "+
+	"OpenShift image registry's spec.disableRedirect to true)", ErrRegistry)
+
+// HTTPRegistry reads image facts from the one pinned delivery registry. It
+// refuses a reference to any other registry or repository prefix.
+//
+// zot (the zero Mode): plain HTTP to an in-cluster, demo-grade registry,
+// anonymous, exactly as before the mode existed.
+//
+// internal (the OpenShift integrated registry): TLS verified against the
+// service CA bundle in CAFile only, authenticated as the controller's own
+// ServiceAccount (system:image-puller in the delivery namespace) with the
+// projected token in TokenFile, read on every inspection (it rotates) and
+// sent only to the registry host over TLS. Every request to another host
+// or over plain HTTP is refused.
+//
+// external: TLS verified against the system roots, anonymous; Insecure
+// (explicit, operator-chosen) admits plain HTTP or an unverified
+// certificate, as the push task's crane --insecure does.
+//
+// No credential is logged or returned: every failure is ErrRegistry.
 type HTTPRegistry struct {
-	// Registry is the pinned host:port (installer or chart value).
-	Registry  string
+	// Registry is the pinned registry (installer or chart value): host:port
+	// for zot, host[:port][/path] for internal and external.
+	Registry string
+	// Transport replaces the base transport (tests); internal and external
+	// still pass every request through the scheme and host guard.
 	Transport http.RoundTripper
+	// Mode is the registry mode (zero value: zot).
+	Mode project.RegistryMode
+	// Insecure admits plain HTTP or unverified TLS (external only).
+	Insecure bool
+	// CAFile is the PEM bundle that verifies the internal registry.
+	CAFile string
+	// TokenFile is the projected ServiceAccount token the internal registry
+	// authenticates.
+	TokenFile string
+	// dial replaces the base transport's dialer (tests: a registry name
+	// served by a local TLS server, with the TLS configuration unchanged).
+	dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // Inspect resolves module:tag to its manifest digest and reads the revision
 // label of the image fetched by digest (the library verifies the fetched
 // manifest against that digest).
 func (r HTTPRegistry) Inspect(ctx context.Context, image, tag string) (ImageFacts, error) {
+	zot := r.Mode == "" || r.Mode == project.RegistryZot
+	host := r.Registry
+	nameOptions := []name.Option{name.Insecure, name.StrictValidation}
+	if !zot {
+		if !project.ValidRegistryFor(r.Mode, r.Registry) || (r.Insecure && r.Mode != project.RegistryExternal) {
+			return ImageFacts{}, ErrRegistry
+		}
+		host = project.RegistryHost(r.Registry)
+		if !r.Insecure {
+			nameOptions = []name.Option{name.StrictValidation}
+		}
+	}
 	if r.Registry == "" || !strings.HasPrefix(image, r.Registry+"/") || !sha40.MatchString(tag) {
 		return ImageFacts{}, ErrRegistry
 	}
-	digest, err := name.NewDigest(image, name.Insecure, name.StrictValidation)
-	if err != nil || digest.RegistryStr() != r.Registry {
+	digest, err := name.NewDigest(image, nameOptions...)
+	if err != nil || digest.RegistryStr() != host || !strings.HasPrefix(digest.Context().Name(), r.Registry+"/") {
 		return ImageFacts{}, ErrRegistry
 	}
-	tagged, err := name.NewTag(digest.Context().Name()+":"+tag, name.Insecure, name.StrictValidation)
-	if err != nil || tagged.RegistryStr() != r.Registry {
+	tagged, err := name.NewTag(digest.Context().Name()+":"+tag, nameOptions...)
+	if err != nil || tagged.RegistryStr() != host {
 		return ImageFacts{}, ErrRegistry
-	}
-	transport := r.Transport
-	if transport == nil {
-		transport = &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-			ResponseHeaderTimeout: 10 * time.Second, MaxResponseHeaderBytes: 64 << 10}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	options := []remote.Option{remote.WithContext(ctx), remote.WithTransport(transport)}
+	options := []remote.Option{remote.WithContext(ctx)}
+	if zot {
+		transport := r.Transport
+		if transport == nil {
+			transport = &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+				ResponseHeaderTimeout: 10 * time.Second, MaxResponseHeaderBytes: 64 << 10}
+		}
+		options = append(options, remote.WithTransport(transport))
+	} else {
+		transport, auth, err := r.secureTransport(host)
+		if err != nil {
+			return ImageFacts{}, ErrRegistry
+		}
+		// Each inspection has its own connections; none outlives it.
+		defer transport.closeIdle()
+		options = append(options, remote.WithTransport(transport), remote.WithAuth(auth))
+	}
+	// refused keeps a refused redirect distinguishable; every other failure
+	// is ErrRegistry, and no library error (which may quote a URL) leaves.
+	refused := func(err error) error {
+		if errors.Is(err, ErrRegistryRedirect) {
+			return ErrRegistryRedirect
+		}
+		return ErrRegistry
+	}
 	head, err := remote.Head(tagged, options...)
 	if err != nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	described, err := remote.Get(digest, options...)
 	if err != nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	img, err := described.Image()
 	if err != nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	config, err := img.ConfigFile()
 	if err != nil || config == nil {
-		return ImageFacts{}, ErrRegistry
+		return ImageFacts{}, refused(err)
 	}
 	return ImageFacts{TagDigest: head.Digest.String(), Revision: config.Config.Labels[revisionLabelName]}, nil
+}
+
+// maxRegistryFileBytes bounds the CA bundle and the token read.
+const maxRegistryFileBytes = 1 << 20
+
+func readRegistryFile(path string) ([]byte, error) {
+	if path == "" {
+		return nil, ErrRegistry
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, ErrRegistry
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxRegistryFileBytes+1))
+	if err != nil || len(raw) > maxRegistryFileBytes {
+		return nil, ErrRegistry
+	}
+	return raw, nil
+}
+
+// secureTransport is the internal or external registry's transport and
+// credential: TLS 1.2 or later, no proxy, bounded, behind registryGuard.
+func (r HTTPRegistry) secureTransport(host string) (registryGuard, authn.Authenticator, error) {
+	auth := authn.Anonymous
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if r.Mode == project.RegistryInternal {
+		pem, err := readRegistryFile(r.CAFile)
+		if err != nil {
+			return registryGuard{}, nil, err
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			return registryGuard{}, nil, ErrRegistry
+		}
+		config.RootCAs = roots
+		if r.TokenFile == "" {
+			return registryGuard{}, nil, ErrRegistry
+		}
+		auth = serviceAccountToken{path: r.TokenFile}
+	} else if r.Insecure {
+		// The operator's explicit choice, as crane --insecure in the push
+		// task: no credential is sent to an external registry.
+		config.InsecureSkipVerify = true //nolint:gosec // delivery.registryInsecure, external only
+	}
+	base := r.Transport
+	if base == nil {
+		dial := r.dial
+		if dial == nil {
+			dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		}
+		base = &http.Transport{Proxy: nil, DialContext: dial,
+			TLSClientConfig: config, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 10 * time.Second,
+			IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 64 << 10}
+	}
+	return registryGuard{inner: base, host: host, plainHTTP: r.Insecure, pinHost: r.Mode == project.RegistryInternal}, auth, nil
+}
+
+// registryGuard refuses a request over plain HTTP (unless the registry is
+// explicitly insecure) and, with pinHost, a request to any other host than
+// the registry: the library's fallback from HTTPS to HTTP for private
+// addresses, a token realm or a redirect elsewhere never carries a
+// credential out of the registry or downgrades its TLS.
+type registryGuard struct {
+	inner     http.RoundTripper
+	host      string
+	plainHTTP bool
+	pinHost   bool
+}
+
+func (g registryGuard) RoundTrip(request *http.Request) (*http.Response, error) {
+	if g.pinHost && request.URL.Host != g.host && request.Response != nil {
+		// A redirect (net/http sets Response on the follow-up request).
+		return nil, ErrRegistryRedirect
+	}
+	if (request.URL.Scheme != "https" && !(g.plainHTTP && request.URL.Scheme == "http")) || (g.pinHost && request.URL.Host != g.host) {
+		return nil, ErrRegistry
+	}
+	return g.inner.RoundTrip(request)
+}
+
+// closeIdle closes the base transport's idle connections.
+func (g registryGuard) closeIdle() {
+	if closer, ok := g.inner.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// serviceAccountToken authenticates to the internal registry as the
+// controller's ServiceAccount, as docker login does (any user name, the
+// token as the password), reading the projected token on every use.
+type serviceAccountToken struct{ path string }
+
+func (s serviceAccountToken) Authorization() (*authn.AuthConfig, error) {
+	raw, err := readRegistryFile(s.path)
+	if err != nil {
+		return nil, ErrRegistry
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return nil, ErrRegistry
+	}
+	return &authn.AuthConfig{Username: "ai-sdlc-delivery-controller", Password: token}, nil
 }
 
 // ResolveRegistryAddress returns the IPv4 address and port of the pinned

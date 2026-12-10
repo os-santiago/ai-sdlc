@@ -29,6 +29,9 @@ Start here:
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
 - [Quickstart timed run](operations/quickstart-timed-run.md): the A14
   checklist for timing the quickstart on a clean machine (not yet run).
+- [Expose the local model service to a remote cluster](operations/remote-model-bridge.md):
+  publish the agent-CLI model service on a public HTTPS name for a remote
+  (OpenShift) cluster, with router, firewall, CGNAT, rotation and teardown steps.
 - [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
   read-only JSON health report of a local installation with stable reason codes.
 - [Local evaluation troubleshooting](operations/local-evaluation-troubleshooting.md):
