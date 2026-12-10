@@ -24,6 +24,7 @@ func cacheRequestFixture() DependencyCacheRequest {
 // the token-free runner for every task but the two sealer tasks, a fresh
 // source claim and the key's work claim.
 func TestDependencyCacheRunShape(t *testing.T) {
+	withCatalogOpenShift(t, false)
 	r := cacheRequestFixture()
 	name := "deps-cache-" + r.Key[:32] + "-0a1b2c"
 	got, _ := json.Marshal(DependencyCacheRun(r, name))

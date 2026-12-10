@@ -59,9 +59,12 @@ Set `openshift.enabled: true` in the chart values. Then:
   runs) drop the fixed catalog UID, GID and fsGroup (65532) from their pod
   template and keep only `runAsNonRoot: true` and the `RuntimeDefault`
   seccomp profile. The `restricted-v2` SCC then assigns the UID and the
-  fsGroup from the namespace range, so the run's volumes stay writable. The
-  catalog tasks' own step identities belong to the catalog's OpenShift
-  variant.
+  fsGroup from the namespace range, so the run's volumes stay writable.
+  Catalog runs are still rejected on OpenShift until the catalog's OpenShift
+  rendering (#1145) drops the step-level UIDs (65532, and 999 for service
+  sidecars). Do not work around this by granting `nonroot-v2` or `anyuid` to
+  the `ai-sdlc-ci` service accounts: those SCCs assign no fsGroup, so the run's
+  workspaces would not be writable.
 - The chart's DNS egress rules target the `dns-default` pods in
   `openshift-dns` on port 5353. Network policy matches the pod port behind the
   Service's port 53, so the Kubernetes rule (`kube-system`, port 53) would block
