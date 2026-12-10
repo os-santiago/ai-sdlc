@@ -46,6 +46,13 @@
   ansible.builtin.include_tasks: build.yml
   when: ai_sdlc_production_module_image == ''
 
+# route: <module>-<namespace>.<apps domain>, or empty for a router-assigned host.
+- name: Choose the Route host of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_route_host: >-
+      {{ ai_sdlc_production_module.name + '-' + ai_sdlc_production_namespace + '.' + ai_sdlc_production_apps_domain
+         if ai_sdlc_production_exposure == 'route' and ai_sdlc_production_apps_domain != '' else '' }}
+
 - name: Reconcile the application and database of {{ ai_sdlc_production_module.name }}
   ansible.builtin.include_tasks: apply.yml
   vars:
@@ -62,10 +69,37 @@
     - "{{ ai_sdlc_production_module.database_service }}"
     - "{{ ai_sdlc_production_module.name }}"
 
-# From this host, through the NodePort: readiness, the Qute page and the API.
+# The host the router admitted (the configured one, or the one it assigned).
+- name: Read the Route host of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'route.route.openshift.io', ai_sdlc_production_module.name, '-n', ai_sdlc_production_namespace,
+                            '-o', 'jsonpath={.spec.host}'] }}
+  register: ai_sdlc_production_route
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: ai_sdlc_production_route.rc == 0 and ai_sdlc_production_route.stdout is match('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+  when: ai_sdlc_production_exposure == 'route'
+
+- name: Record the production URL of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_url: >-
+      {{ 'https://' + ai_sdlc_production_route.stdout
+         if ai_sdlc_production_exposure == 'route'
+         else 'http://' + ai_sdlc_production_node_ip + ':' + ai_sdlc_production_module.node_port | string }}
+
+- name: Add the production URL of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_urls: "{{ ai_sdlc_production_urls + [[ai_sdlc_production_module.name, ai_sdlc_production_url + '/']] }}"
+
+# From this host, through the NodePort (or the Route, with the router's
+# certificate verified): readiness, the Qute page and the API.
 - name: Check from this host {{ ai_sdlc_production_module.name }}
   ansible.builtin.uri:
-    url: http://{{ ai_sdlc_production_node_ip }}:{{ ai_sdlc_production_module.node_port }}{{ item.path }}
+    url: "{{ ai_sdlc_production_url }}{{ item.path }}"
+    ca_path: "{{ ai_sdlc_production_route_ca_file if ai_sdlc_production_exposure == 'route' and ai_sdlc_production_route_ca_file != '' else omit }}"
+    validate_certs: true
     status_code: 200
     return_content: true
     timeout: 10

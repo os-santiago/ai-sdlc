@@ -373,6 +373,150 @@ The OpenShift policy denies their build-test runs until they are wired to
 the platform's class. Both need the same change before CI runs on
 OpenShift.
 
+## Production routes
+
+On kind, each production module is reached on a NodePort of the production
+node (`http://<node address>:<nodePort>/`). On OpenShift, the production
+role of the delivery demo (`deploy/ansible/local-evaluation/roles/production`,
+[production-delivery.md](production-delivery.md)) exposes each module through
+an OpenShift Route instead:
+
+```bash
+ansible-playbook production.yml -e ai_sdlc_production_exposure=route \
+  -e ai_sdlc_production_apps_domain=apps.beta.example.net   # optional
+```
+
+With `ai_sdlc_production_exposure: route`:
+
+- The module's Service is `ClusterIP`; no NodePort is rendered, and a
+  module's `node_port` is not required.
+- A Route named after the module terminates TLS at the router (`edge`, with
+  the ingress controller's default certificate) and redirects plain HTTP.
+  Its host is `<module>-<production namespace>.<apps domain>` when
+  `ai_sdlc_production_apps_domain` is set. Otherwise the router assigns the
+  host, and the role reads it back from the Route.
+- The application's NetworkPolicy admits its port only from the router's
+  namespace and from the delivery controller's pods
+  (`ai_sdlc_production_controller_namespace`, default `ai-sdlc-runtime`),
+  whose smoke checks and soak use the in-cluster Service address. The
+  router's namespace matches two labels: `network.openshift.io/policy-group:
+  ingress` (OpenShift SDN, and router pods on the pod network) and
+  `policy-group.network.openshift.io/ingress: ""` (OVN-Kubernetes, which
+  also covers host-network routers). DNS egress goes to the `dns-default`
+  pods in `openshift-dns` on port 5353.
+- The role's smoke checks from the host use `https://<route host>`, and the
+  certificate is always verified. On a cluster whose router certificate is
+  not publicly trusted, set `ai_sdlc_production_route_ca_file` to a PEM
+  bundle on the host, for example the ingress operator's CA. The role ends
+  by reporting each module's `https://<route host>/`.
+- The flow console's production link is that URL. Pass it with
+  `--production-url https://<route host>/` (or `console.productionUrl`). The
+  installer derives the link only on kind, from the NodePort, and warns
+  `production-url-not-kind` otherwise.
+
+The default, `nodeport`, renders the module manifests byte for byte as
+before.
+
+What this does not change yet: the rest of the role is still kind-only. It
+maps the zot registry on the production node's containerd, builds the base
+image with podman, and pins the database (UID 70) and application (UID 185)
+identities, which `restricted-v2` refuses. Running it on OpenShift also
+needs the registry selection ([delivery registry](#delivery-registry)) and
+the outer-loop planning of epic #1141 (O9). Route exposure is rendered and
+tested against stub tools (`tests/test_playbook_guards.py`), not yet applied
+to a cluster.
+
+## Flow console route
+
+On kind, the flow console is reached with a port-forward (`./install.sh
+console`). On an OpenShift cluster on the internet, the chart can expose it
+through a Route. The console has no login of its own, so it is exposed only
+behind the OpenShift `oauth-proxy` sidecar. There is no unauthenticated
+variant.
+
+The administrator prepares, once:
+
+- an OpenShift group for the console's users, for example `oc adm groups
+  new ai-sdlc-console alice bob`;
+- the proxy's cookie Secret, whose value nobody needs to see:
+
+  ```bash
+  oc -n ai-sdlc-runtime create secret generic ai-sdlc-flow-console-proxy \
+    --from-literal=session_secret="$(openssl rand -hex 16)"
+  ```
+
+- the oauth-proxy image pinned by digest, for example the cluster's own:
+  `oc get istag -n openshift oauth-proxy:v4.4 -o jsonpath='{.image.dockerImageReference}'`.
+
+Chart values:
+
+```yaml
+openshift:
+  enabled: true
+console:
+  enabled: true
+  route:
+    enabled: true
+    group: ai-sdlc-console
+    proxyImage: registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>
+    # host: console.apps.beta.example.net   # empty: router-assigned
+    # apiServerCIDRs: []                     # empty: candidate.apiServerCIDRs
+    oauthCIDRs: [203.0.113.10/32]            # where the OAuth route host resolves
+```
+
+What the chart renders:
+
+- **The Route** `ai-sdlc-flow-console` targets only the proxy port
+  (`https`, 8443). It uses `reencrypt` TLS: the router verifies the proxy's
+  serving certificate, which the service CA issues for the Service
+  (`service.beta.openshift.io/serving-cert-secret-name:
+  ai-sdlc-flow-console-tls`). Plain HTTP is redirected, and HSTS is set.
+- **The proxy** runs as a second container, with `--provider=openshift`.
+  It authenticates as the ServiceAccount `ai-sdlc-flow-console`, the OAuth
+  client whose redirect reference is the Route. A user who logs in is
+  admitted only when an access review (`--openshift-sar`) allows `get` on
+  the Service `ai-sdlc-flow-console` in the release namespace. The Role
+  `ai-sdlc-flow-console-viewer` grants exactly that to `console.route.group`.
+  Cluster administrators, and any identity whose namespace role reads
+  Services there, also pass. Cookies are `Secure` and `HttpOnly`. The
+  proxy forwards no token upstream and accepts no bearer tokens (no
+  delegate URLs).
+- **Tokens:** the pod keeps `automountServiceAccountToken: false`. Only the
+  proxy container mounts a projected, one-hour ServiceAccount token. The
+  console container still holds no Kubernetes credential.
+- **NetworkPolicy:** ingress to the proxy port only from the router's
+  namespace (the two policy-group labels above). The console port keeps
+  `console.accessFrom` (empty by default, so it admits no peer, and the
+  port-forward still works). Egress adds the Kubernetes API
+  (`apiServerCIDRs`, ports 443 and 6443) and the OAuth server
+  (`oauthCIDRs`, port 443) for the proxy only.
+- **Refusals:** the chart refuses `console.route.enabled` without
+  `openshift.enabled`, without a group, without a digest-pinned proxy image,
+  without a cookie Secret name, without OAuth or API networks, with a `/0`
+  network, or with a proxy port that collides with the console or a
+  component.
+
+`./install.sh console --cluster NAME` on an OpenShift installation reads the
+Route's host (read-only, with the installation's kubeconfig and context) and
+prints `https://<host>/` instead of starting a port-forward. Without a
+console Route it keeps the port-forward.
+
+The installer does not set `console.route` values yet. Apply them with Helm
+([flow-console.md](flow-console.md#manually-helm-only)) until the installer
+wiring lands with the OpenShift outer loop (#1141). With `route.enabled`
+false (the default), and on kind, the chart renders byte for byte as before.
+
+Validation so far: chart renders and their unit tests
+(`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,
+no NodePort, refusals, byte-identical default), and the console command's
+unit tests (`tools/test_install_console.py`). It has not run on a live
+cluster. Confirm the following on the beta cluster:
+
+- the proxy's OAuth flow through the OAuth route (`oauthCIDRs`);
+- the projected CA bundles for the OAuth server's certificate;
+- the router's reencrypt trust of the service CA;
+- the router namespace labels on the cluster's network plugin.
+
 ## Status
 
 | Item | State |
@@ -384,4 +528,6 @@ OpenShift.
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | Tekton CI catalog and vulnerability intake | Rendered for OpenShift offline (`--platform openshift`); the rendered admission policy is checked with CEL. The OpenShift Pipelines preflight is implemented but not yet run against a cluster. Not applied by the installer yet (#1141 O9/O10) |
+| Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |
+| Flow console Route behind oauth-proxy (`console.route`) | Chart rendering and unit tests; `./install.sh console` prints the Route URL. Not run on a cluster; the installer does not set the values yet |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |
