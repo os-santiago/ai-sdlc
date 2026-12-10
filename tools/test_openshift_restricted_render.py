@@ -64,11 +64,12 @@ def chart_scenarios():
     return scenarios
 
 
-def catalog_pod_security():
-    """The pod security of the catalog's OpenShift runs, from the run client."""
-    run = tekton_ci_run.for_platform(tekton_ci_run.pipeline_run(
-        tekton_ci_install.PIPELINES[0], REPOSITORY, REVISION, [], [], 'probe'), 'openshift')
-    return run['spec']['taskRunTemplate']['podTemplate']['securityContext']
+def catalog_runs(platform='openshift'):
+    """One run of every catalog pipeline, from the run client."""
+    return [tekton_ci_run.for_platform(tekton_ci_run.pipeline_run(
+        pipeline, REPOSITORY, REVISION, [], [], 'probe',
+        runtime_class='kata' if pipeline in tekton_ci_run.SANDBOXED_TASKS else None), platform)
+        for pipeline in tekton_ci_install.PIPELINES]
 
 
 def intake_run():
@@ -87,17 +88,14 @@ def tekton_scenarios():
     intake = documents(cli('tools/vulnerability_intake_install.py', 'render', '--platform', 'openshift',
                            '--repository', REPOSITORY, '--intake-login', 'intake-bot',
                            '--api-endpoint', '10.96.0.1:443', '--api-endpoint', '172.18.0.2:6443'))
-    runs = [tekton_ci_run.for_platform(tekton_ci_run.pipeline_run(
-        pipeline, REPOSITORY, REVISION, [], [], 'probe',
-        runtime_class='kata' if pipeline in tekton_ci_run.SANDBOXED_TASKS else None), 'openshift')
-        for pipeline in tekton_ci_install.PIPELINES] + [intake_run()]
-    security = catalog_pod_security()
-    scenarios = {'tekton-ci catalog': (catalog, security),
-                 'vulnerability intake': (intake, intake_run()['spec']['taskRunTemplate']['podTemplate']['securityContext']),
-                 'openshift PipelineRun templates': (runs, None)}
+    runs = catalog_runs()
+    # Each pipeline task's Task is judged with that pipeline's run pod template.
+    scenarios = {'tekton-ci catalog': (catalog, admission.run_pod_security(catalog, runs)),
+                 'vulnerability intake': (intake, admission.run_pod_security(intake, [intake_run()])),
+                 'openshift PipelineRun templates': (runs + [intake_run()], None)}
     for mode, selection in (('internal', delivery_tests.internal()), ('external', delivery_tests.external())):
         items, _ = tekton_ci_install.delivery_catalog(copy.deepcopy(catalog), selection, True)
-        scenarios['tekton-ci catalog (delivery %s)' % mode] = (items, security)
+        scenarios['tekton-ci catalog (delivery %s)' % mode] = (items, admission.run_pod_security(items, runs))
     return scenarios
 
 
@@ -153,9 +151,7 @@ class RestrictedRenderTests(unittest.TestCase):
     def test_kind_renderings_fail_the_check(self):
         # The check is not vacuous: the kind catalog and chart keep fixed identities.
         catalog = documents(cli('tools/tekton_ci_install.py', 'render', '--platform', 'kind'))
-        kind_security = tekton_ci_run.pipeline_run(tekton_ci_install.PIPELINES[0], REPOSITORY, REVISION, [], [],
-                                                   'probe')['spec']['taskRunTemplate']['podTemplate']['securityContext']
-        problems = admission.violations(catalog, kind_security)
+        problems = admission.violations(catalog, admission.run_pod_security(catalog, catalog_runs('kind')))
         self.assertTrue(any('fixed runAsUser 65532' in p for p in problems), problems[:5])
         self.assertTrue(any('DNS egress targets kube-dns' in p for p in problems), problems[:5])
         values = test_release_helm.ReleaseChartTests().values()
@@ -188,6 +184,11 @@ class RestrictedRenderTests(unittest.TestCase):
             'runAsUser 0 is root': lambda p, c: p['securityContext'].update(runAsUser=0),
             'hostPort 80': lambda p, c: p['containers'][0].update(ports=[{'containerPort': 80, 'hostPort': 80}]),
             'seLinuxOptions sets type': lambda p, c: c.update(seLinuxOptions={'type': 'spc_t'}),
+            'seLinuxOptions sets level': lambda p, c: p['securityContext'].update(seLinuxOptions={'level': 's0:c1,c2'}),
+            'appArmorProfile is Unconfined': lambda p, c: c.update(appArmorProfile={'type': 'Unconfined'}),
+            'appArmorProfile is Localhost': lambda p, c: p['securityContext'].update(
+                appArmorProfile={'type': 'Localhost', 'localhostProfile': 'x'}),
+            'no SCC strategy admits it': lambda p, c: c.update(runAsGroup=1000),
             'procMount Unmasked': lambda p, c: c.update(procMount='Unmasked'),
             'sysctls': lambda p, c: p['securityContext'].update(sysctls=[{'name': 'net.core.somaxconn', 'value': '1'}]),
         }
@@ -195,8 +196,8 @@ class RestrictedRenderTests(unittest.TestCase):
             with self.subTest(rule=expected):
                 problems = mutate(change)
                 self.assertTrue(any(expected in p for p in problems), problems)
-        # The container's seccomp may come from the pod, and the MCS level is allowed.
-        self.assertEqual(mutate(lambda p, c: c.update(seLinuxOptions={'level': 's0:c1,c2'})), [])
+        # RuntimeDefault AppArmor and a null windowsOptions are fine.
+        self.assertEqual(mutate(lambda p, c: c.update(appArmorProfile={'type': 'RuntimeDefault'}, windowsOptions=None)), [])
 
     def test_the_allowlist_admits_only_its_exact_values_and_bound_accounts(self):
         pod = compliant_pod()
@@ -204,7 +205,7 @@ class RestrictedRenderTests(unittest.TestCase):
         pod['serviceAccountName'] = 'app'
         allow = {('ai-sdlc-runtime', 'Deployment', 'app'): ({'runAsUser': 1000, 'fsGroup': 1000}, 'reason')}
         binding = {'kind': 'RoleBinding', 'metadata': {'name': 'scc', 'namespace': 'ai-sdlc-runtime'},
-                   'roleRef': {'name': admission.NONROOT_V2_ROLE},
+                   'roleRef': {'kind': 'ClusterRole', 'name': admission.NONROOT_V2_ROLE},
                    'subjects': [{'kind': 'Group', 'name': 'system:serviceaccounts:ai-sdlc-runtime'}]}
         self.assertEqual(admission.violations([deployment(pod), binding], allowlist=allow), [])
         unbound = admission.violations([deployment(pod)], allowlist=allow)
@@ -217,6 +218,10 @@ class RestrictedRenderTests(unittest.TestCase):
         group['securityContext']['runAsGroup'] = 1000
         self.assertTrue(any('fixed runAsGroup 1000' in p
                             for p in admission.violations([deployment(group), binding], allowlist=allow)))
+        # A namespaced Role of the same name grants no SCC.
+        role = copy.deepcopy(binding)
+        role['roleRef']['kind'] = 'Role'
+        self.assertTrue(any('is not bound' in p for p in admission.violations([deployment(pod), role], allowlist=allow)))
 
     def test_dns_egress_must_target_openshift_dns_on_5353(self):
         def policy(to, port):
@@ -236,10 +241,60 @@ class RestrictedRenderTests(unittest.TestCase):
                'spec': {'template': {'spec': compliant_pod()}}}
         with self.assertRaisesRegex(ValueError, 'Unrecognised pod template'):
             admission.violations([odd])
-        inline = {'kind': 'Pipeline', 'metadata': {'name': 'p', 'namespace': 'n'},
-                  'spec': {'tasks': [{'name': 't', 'taskSpec': {'steps': []}}]}}
-        with self.assertRaisesRegex(ValueError, 'Inline taskSpec'):
-            admission.violations([inline])
+        meta = {'name': 'p', 'namespace': 'n'}
+        opaque = {
+            'taskSpec is not checked': [
+                {'kind': 'Pipeline', 'metadata': meta, 'spec': {'tasks': [{'name': 't', 'taskSpec': {'steps': []}}]}},
+                {'kind': 'TaskRun', 'metadata': meta, 'spec': {'taskSpec': {'steps': []}}}],
+            'pipelineSpec is not checked': [
+                {'kind': 'PipelineRun', 'metadata': meta, 'spec': {'pipelineSpec': {}}},
+                {'kind': 'PipelineRun', 'metadata': meta, 'spec': {'pipelineSpec': {'tasks': [
+                    {'name': 't', 'taskSpec': {'steps': []}}]}}}],
+            'resolver is not checked': [{'kind': 'Pipeline', 'metadata': meta, 'spec': {'tasks': [
+                {'name': 't', 'taskRef': {'resolver': 'git'}}]}}],
+            'bundle is not checked': [{'kind': 'Pipeline', 'metadata': meta, 'spec': {'tasks': [
+                {'name': 't', 'taskRef': {'bundle': 'registry.invalid/b', 'name': 'x'}}]}}],
+            'StepAction references': [{'kind': 'Task', 'metadata': meta, 'spec': {'steps': [
+                {'name': 's', 'ref': {'name': 'action'}}]}}],
+            'Unrecognised pod template': [
+                {'kind': 'StepAction', 'metadata': meta, 'spec': {'image': 'x', 'script': 'true'}},
+                {'kind': 'CustomRun', 'metadata': meta, 'spec': {'steps': [{'name': 's', 'image': 'x'}]}}],
+        }
+        security = {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}}
+        for message, cases in opaque.items():
+            for case in cases:
+                with self.subTest(kind=case['kind'], message=message):
+                    with self.assertRaisesRegex(ValueError, message):
+                        admission.violations([case], security)
+
+    def test_run_pod_templates_are_judged_at_pod_level_and_tasks_per_pipeline(self):
+        def run(pipeline, security, specific=None):
+            spec = {'pipelineRef': {'name': pipeline}, 'taskRunTemplate': {'podTemplate': {'securityContext': security}}}
+            if specific:
+                spec['taskRunSpecs'] = [{'pipelineTaskName': 'build', 'podTemplate': {'securityContext': specific}}]
+            return {'kind': 'PipelineRun', 'metadata': {'generateName': pipeline + '-', 'namespace': 'ai-sdlc-ci'},
+                    'spec': spec}
+        good = {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}}
+        self.assertEqual(admission.violations([run('p', good)]), [])
+        problems = admission.violations([run('p', {'seccompProfile': {'type': 'RuntimeDefault'}})])
+        self.assertTrue(any('runAsNonRoot is not true' in p for p in problems), problems)
+        problems = admission.violations([run('p', {'runAsNonRoot': True})])
+        self.assertTrue(any('seccomp' in p for p in problems), problems)
+        task = {'kind': 'Task', 'metadata': {'name': 't', 'namespace': 'ai-sdlc-ci'}, 'spec': {'steps': [
+            {'name': 'a', 'image': 'x', 'securityContext': {'allowPrivilegeEscalation': False,
+                                                           'capabilities': {'drop': ['ALL']}}}]}}
+        pipelines = [{'kind': 'Pipeline', 'metadata': {'name': name, 'namespace': 'ai-sdlc-ci'},
+                      'spec': {'tasks': [{'name': 'build', 'taskRef': {'name': 't'}}]}} for name in ('p', 'q')]
+        # Only q's run lacks runAsNonRoot, for its build task: the Task is judged per pipeline.
+        per_task = admission.run_pod_security(pipelines, [run('p', good), run('q', good, {'runAsUser': 65532})])
+        problems = admission.violations([task] + pipelines, per_task)
+        self.assertTrue(problems)
+        self.assertTrue(all('@q/build' in p for p in problems), problems)
+        self.assertTrue(any('fixed runAsUser 65532' in p for p in problems), problems)
+        with self.assertRaisesRegex(ValueError, 'No pipeline'):
+            admission.violations([task], admission.PerTask())
+        with self.assertRaisesRegex(ValueError, 'unknown pipeline'):
+            admission.run_pod_security([], [run('p', good)])
 
     def test_tekton_steps_inherit_the_step_template_and_the_run_pod_security(self):
         task = {'kind': 'Task', 'metadata': {'name': 't', 'namespace': 'ai-sdlc-ci'}, 'spec': {

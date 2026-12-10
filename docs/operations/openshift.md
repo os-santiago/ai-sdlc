@@ -571,39 +571,61 @@ OpenShift admission for the OpenShift renderings (#1141 O11), with
   bundled PostgreSQL, and delivery with `zot`, `internal` and `external`).
   The Tekton CI catalog (also with the `internal` and `external` push
   rewrites), the vulnerability intake and the OpenShift PipelineRun templates
-  are rendered for `--platform openshift`. Every pod template (Tekton steps
-  merged with their `stepTemplate` and the pod security of their OpenShift
-  runs) must be `restricted-v2` compatible:
+  are rendered for `--platform openshift`. Every pod template must be
+  `restricted-v2` compatible. Tekton steps are merged with their
+  `stepTemplate`, and each Task is judged once for every distinct pod
+  template of the pipeline runs that reference it. A PipelineRun pod
+  template is judged at pod level on a probe container:
   - no host namespaces, host ports, `hostPath` or other non-restricted volume
     types, and no privileged container;
   - `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` with no
     added capability, `runAsNonRoot: true` and the `RuntimeDefault` seccomp
     profile;
+  - no `seLinuxOptions` at all, because restricted-v2 assigns the namespace's
+    MCS level and denies a hard-coded one. An AppArmor profile, if set, must
+    be `RuntimeDefault`;
   - no fixed `runAsUser`, `runAsGroup` or `fsGroup`, except the release
     namespace workloads listed in `NONROOT_V2`, each with its exact values
-    and its reason. Their ServiceAccount must be bound to `nonroot-v2` in the
-    same rendering. They are the components (UID and GID 1000, `fsGroup`
+    and its reason. SCCs have no `runAsGroup` strategy, so a fixed group is
+    treated as forbidden too, unless allowlisted. An allowlisted workload's
+    ServiceAccount must be bound to the `nonroot-v2` ClusterRole in the same
+    rendering. They are the components (UID and GID 1000, `fsGroup`
     1000) and the bundled PostgreSQL (UID 70, the image's `postgres` user).
     An entry that no rendering uses fails the test.
 
   NetworkPolicy DNS egress must target `openshift-dns` on 5353, never
-  kube-dns or port 53. A pod template in a kind of object the check does not
-  know is refused, and so is an inline `taskSpec`.
+  kube-dns or port 53. The check refuses what it cannot see:
+  - a pod template, steps or an image in a kind of object it does not know;
+  - inline `taskSpec` or `pipelineSpec`;
+  - StepActions and step `ref`;
+  - remote (`resolver` or `bundle`) Task references.
 - **Server-side dry run.** After the kind installation, the job creates a
   namespace of its own with Pod Security `restricted` enforced, and a
   ValidatingAdmissionPolicy that denies a fixed UID, GID or fsGroup unless
-  the pod is one of the allowlisted nonroot-v2 pods. It then submits every
+  the pod is one of the allowlisted nonroot-v2 pods. The policy sees only
+  the pod's nonroot-v2 label; the exact allowlisted values are enforced by
+  the static check. It then submits every
   pod template above as `kubectl create --dry-run=server`. The cluster
   references that exist only on the target (ServiceAccount, RuntimeClass,
   PriorityClass) are removed first. Two control pods, a fixed UID and an
   escalating container, must be denied before any rendered pod is judged.
   Nothing is persisted, and the namespace, policy and binding are deleted
-  afterwards. The step takes about 10 seconds.
+  afterwards, also when the step times out (it is interrupted with SIGINT).
+  The step takes about 10 seconds.
 
-Not covered: the executor, verification, review and browser pods, which the
-controllers compile at runtime (the Go transport tests cover their OpenShift
-form), Tekton's own injected containers, and the SCC's runtime defaults
-(assigned UID range, MCS labels).
+Not covered:
+- the executor, verification, review and browser pods, which the
+  controllers compile at runtime (the Go transport tests cover their
+  OpenShift form);
+- the run pod templates of the controllers' catalog runs, which are built
+  in Go (#1143); the check uses the run client's;
+- the `zot` delivery registry workload, which the installer deploys outside
+  the chart;
+- whether the RuntimeClass and PriorityClass exist, because the dry run
+  strips those references;
+- Tekton's own injected containers;
+- AppArmor annotations on pod template metadata;
+- the SCC's runtime defaults (assigned UID range, MCS labels).
 
 ## Status
 

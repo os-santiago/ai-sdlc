@@ -44,6 +44,13 @@ ALLOWED_VOLUMES = {'configMap', 'csi', 'downwardAPI', 'emptyDir', 'ephemeral', '
 # Capabilities a container may add, with the reason. restricted-v2 would
 # admit NET_BIND_SERVICE; no ai-sdlc container needs it, so none is allowed.
 ALLOWED_CAPABILITY_ADDS = {}
+# Pod-level fields of a PipelineRun pod template are judged on a pod with this
+# one container, which sets nothing the pod level could provide.
+PROBE_CONTAINER = {'name': 'step-probe', 'image': 'registry.invalid/placeholder:latest',
+                   'securityContext': {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}}
+# Tekton fields whose content this check cannot see: inline specifications,
+# StepActions and remote (resolver or bundle) Task references.
+OPAQUE_TEKTON = ('taskSpec', 'pipelineSpec', 'resolver', 'bundle')
 WORKLOAD_TEMPLATES = {'Deployment': ('spec', 'template'), 'StatefulSet': ('spec', 'template'),
                       'DaemonSet': ('spec', 'template'), 'ReplicaSet': ('spec', 'template'), 'Job': ('spec', 'template'),
                       'CronJob': ('spec', 'jobTemplate', 'spec', 'template')}
@@ -154,11 +161,61 @@ def task_pod(task, pod_security):
     return pod
 
 
+class PerTask(dict):
+    """Task name -> [(label, pod securityContext)]: the pod security each
+    pipeline task that references the Task runs with."""
+
+
+def run_pod_security(pipelines, runs):
+    """PerTask from Pipelines and their PipelineRuns: every pipeline task is
+    judged with its own run's pod template (a taskRunSpecs entry for that
+    pipeline task wins over the taskRunTemplate, as in Tekton)."""
+    by_pipeline = {p['metadata']['name']: p for p in pipelines if p.get('kind') == 'Pipeline'}
+    result = PerTask()
+    for run in runs:
+        spec = run['spec']
+        pipeline = by_pipeline.get(_get(spec, ('pipelineRef', 'name')))
+        if pipeline is None:
+            raise ValueError('PipelineRun of an unknown pipeline: ' + _ref(run))
+        default = _get(spec, ('taskRunTemplate', 'podTemplate')) or {}
+        specific = {t['pipelineTaskName']: t.get('podTemplate') or {} for t in spec.get('taskRunSpecs') or []}
+        for task in (pipeline['spec'].get('tasks') or []) + (pipeline['spec'].get('finally') or []):
+            template = specific.get(task['name'], default)
+            security = template.get('securityContext', default.get('securityContext')) or {}
+            label = '%s/%s' % (pipeline['metadata']['name'], task['name'])
+            result.setdefault(_get(task, ('taskRef', 'name')), []).append((label, security))
+    # One pod per distinct pod security; the label names the first pipeline task.
+    for name, entries in result.items():
+        distinct = {}
+        for label, security in entries:
+            distinct.setdefault(json.dumps(security, sort_keys=True), []).append(label)
+        result[name] = [(labels[0] + (' (+%d)' % (len(labels) - 1) if len(labels) > 1 else ''), json.loads(key))
+                        for key, labels in distinct.items()]
+    return result
+
+
+def _refuse_opaque_tekton(document):
+    def walk(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in OPAQUE_TEKTON:
+                    raise ValueError('%s is not checked: %s' % (key, _ref(document)))
+                if key == 'ref' and isinstance(item, dict):
+                    raise ValueError('StepAction references are not checked: ' + _ref(document))
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+    walk(document.get('spec', {}))
+
+
 def pod_templates(documents, task_pod_security=None):
     """(reference, kind, namespace, name, pod spec) for every pod template in
-    documents. Tasks are expanded with task_pod; PipelineRun pod templates
-    yield their pod-level fields only. Any other object that carries
-    containers is refused, so a new workload kind cannot escape the check."""
+    documents. Tasks are expanded with task_pod, with one securityContext
+    for every Task or a PerTask; PipelineRun pod templates are judged on a
+    pod with PROBE_CONTAINER. Inline specifications, StepActions, remote
+    Task references and any other object that carries containers, steps or
+    an image are refused, so they cannot escape the check."""
     found = []
     for document in documents:
         kind, metadata = document.get('kind'), document.get('metadata', {})
@@ -168,21 +225,32 @@ def pod_templates(documents, task_pod_security=None):
         elif kind == 'Pod':
             found.append((_ref(document), kind, namespace, name, document['spec']))
         elif kind == 'Task':
-            if task_pod_security is None:
+            _refuse_opaque_tekton(document)
+            if isinstance(task_pod_security, PerTask):
+                runs = task_pod_security.get(name)
+                if not runs:
+                    raise ValueError('No pipeline of the given runs uses Task ' + _ref(document))
+            elif task_pod_security is None:
                 raise ValueError('Tasks need the pod security of their OpenShift runs: ' + _ref(document))
-            found.append((_ref(document), kind, namespace, name, task_pod(document, task_pod_security)))
+            else:
+                runs = [(None, task_pod_security)]
+            for label, security in runs:
+                found.append((_ref(document) + ('@' + label if label else ''), kind, namespace, name,
+                              task_pod(document, security)))
         elif kind in ('PipelineRun', 'TaskRun'):
+            _refuse_opaque_tekton(document)
             spec = document['spec']
             templates = [_get(spec, ('taskRunTemplate', 'podTemplate')), spec.get('podTemplate')]
             templates += [t.get('podTemplate') for t in spec.get('taskRunSpecs') or []]
             for index, template in enumerate(t for t in templates if t):
                 found.append((_ref(document) + '#podTemplate%d' % index, kind, namespace, name,
-                              dict(template, containers=[])))
+                              dict(template, containers=[copy.deepcopy(PROBE_CONTAINER)])))
         elif kind == 'Pipeline':
-            if '"taskSpec"' in json.dumps(document):
-                raise ValueError('Inline taskSpec is not checked: ' + _ref(document))
-        elif '"containers"' in json.dumps(document.get('spec', {})):
-            raise ValueError('Unrecognised pod template location: ' + _ref(document))
+            _refuse_opaque_tekton(document)
+        else:
+            text = json.dumps(document.get('spec', {}))
+            if kind == 'StepAction' or any('"%s"' % key in text for key in ('containers', 'steps', 'image')):
+                raise ValueError('Unrecognised pod template location: ' + _ref(document))
     return found
 
 
@@ -190,7 +258,8 @@ def _service_account_bound(documents, namespace, account):
     for document in documents:
         if document.get('kind') != 'RoleBinding' or document['metadata'].get('namespace') != namespace:
             continue
-        if document.get('roleRef', {}).get('name') != NONROOT_V2_ROLE:
+        if document.get('roleRef', {}).get('name') != NONROOT_V2_ROLE or \
+                document.get('roleRef', {}).get('kind') != 'ClusterRole':
             continue
         for subject in document.get('subjects') or []:
             if subject.get('kind') == 'Group' and subject.get('name') == 'system:serviceaccounts:' + namespace:
@@ -226,7 +295,10 @@ def pod_violations(ref, pod, allowed=None):
             if value == 0:
                 problems.append('%s: %s %s is root' % (where, field, value))
             elif allowed is None or allowed.get(field) != value:
-                problems.append('%s: fixed %s %s (restricted-v2 assigns it; not in NONROOT_V2)' % (where, field, value))
+                # SCCs have no runAsGroup strategy: a fixed group is treated as
+                # forbidden too, unless allowlisted.
+                why = 'no SCC strategy admits it' if field == 'runAsGroup' else 'restricted-v2 assigns it'
+                problems.append('%s: fixed %s %s (%s; not in NONROOT_V2)' % (where, field, value, why))
 
     identity(ref + ' pod', {k: v for k, v in pod_security.items() if k in FIXED_IDENTITY})
     containers = [('container', c) for c in pod.get('containers') or []]
@@ -248,7 +320,7 @@ def pod_violations(ref, pod, allowed=None):
                 problems.append(where + ': adds capability ' + capability)
         if security.get('procMount') not in (None, 'Default'):
             problems.append(where + ': procMount ' + security['procMount'])
-        if security.get('windowsOptions', {}).get('hostProcess'):
+        if (security.get('windowsOptions') or {}).get('hostProcess'):
             problems.append(where + ': hostProcess')
         non_root = security.get('runAsNonRoot', pod_security.get('runAsNonRoot'))
         if non_root is not True:
@@ -256,9 +328,15 @@ def pod_violations(ref, pod, allowed=None):
         seccomp = security.get('seccompProfile', pod_security.get('seccompProfile')) or {}
         if seccomp.get('type') != 'RuntimeDefault':
             problems.append(where + ': seccomp profile is not RuntimeDefault')
-        selinux = security.get('seLinuxOptions', pod_security.get('seLinuxOptions')) or {}
-        if set(selinux) - {'level'}:
-            problems.append(where + ': seLinuxOptions sets ' + ', '.join(sorted(set(selinux) - {'level'})))
+        # restricted-v2 assigns the namespace's MCS level (MustRunAs); any
+        # set option, a hard-coded level included, is denied.
+        for context in (pod_security, security):
+            if context.get('seLinuxOptions'):
+                problems.append(where + ': seLinuxOptions sets ' + ', '.join(sorted(context['seLinuxOptions'])))
+                break
+        apparmor = security.get('appArmorProfile', pod_security.get('appArmorProfile')) or {}
+        if apparmor and apparmor.get('type') != 'RuntimeDefault':
+            problems.append(where + ': appArmorProfile is ' + str(apparmor.get('type')))
         for port in container.get('ports') or []:
             if port.get('hostPort'):
                 problems.append('%s: hostPort %s' % (where, port['hostPort']))
@@ -372,10 +450,6 @@ def dry_run_pods(documents, task_pod_security, namespace, allowlist=None):
         if document.get('kind') == 'StatefulSet':
             claims[_ref(document)] = [c['metadata']['name'] for c in document['spec'].get('volumeClaimTemplates') or []]
     for index, (ref, kind, ns, name, pod) in enumerate(pod_templates(documents, task_pod_security)):
-        if kind in ('PipelineRun', 'TaskRun'):
-            pod = dict(pod, containers=[{'name': 'step-probe', 'image': 'registry.invalid/placeholder:latest',
-                                         'securityContext': {'allowPrivilegeEscalation': False,
-                                                             'capabilities': {'drop': ['ALL']}}}])
         pod = copy.deepcopy(pod)
         for claim in claims.get(ref.split('#')[0], []):
             if claim not in {v['name'] for v in pod.get('volumes') or []}:

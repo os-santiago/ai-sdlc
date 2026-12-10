@@ -84,12 +84,13 @@ jobs:
         # denies fixed UIDs outside the nonroot-v2 allowlist, in a namespace of its
         # own; every OpenShift pod template is dry-run, nothing is persisted, and the
         # namespace and policy are deleted afterwards (docs/operations/openshift.md).
+        # SIGINT on timeout raises KeyboardInterrupt, so that cleanup still runs.
         env:
           AI_SDLC_OPENSHIFT_EMULATION_REQUIRED: '1'
           AI_SDLC_OPENSHIFT_EMULATION_CONTEXT: kind-ai-sdlc
         run: |
           AI_SDLC_OPENSHIFT_EMULATION_KUBECONFIG="$HOME/.local/state/ai-sdlc/ai-sdlc/kubeconfig" \
-            timeout 300 python3 -m unittest discover -s tools -p test_openshift_restricted_render.py -k ServerDryRunTests -v
+            timeout -s INT 300 python3 -m unittest discover -s tools -p test_openshift_restricted_render.py -k ServerDryRunTests -v
       - name: Verify original foundation resources through the Kubernetes API
         run: |
           python3 tools/verify_build_foundation_resources.py --cluster ai-sdlc \
