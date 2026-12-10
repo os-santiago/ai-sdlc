@@ -87,7 +87,10 @@ def route_url(kubectl, kubeconfig, context, run):
     try:
         route = json.loads(text)
         ingresses = (route.get('status') or {}).get('ingress') or []
-        admitted = [i for i in ingresses if isinstance(i, dict) and any(
+        spec_host = (route.get('spec') or {}).get('host')
+        # Admitted for the current spec.host: a status left from an earlier
+        # host (spec.host just changed) is not the console's address.
+        admitted = [i for i in ingresses if isinstance(i, dict) and (not spec_host or i.get('host') == spec_host) and any(
             isinstance(c, dict) and c.get('type') == 'Admitted' and c.get('status') == 'True' for c in i.get('conditions') or [])]
     except (ValueError, AttributeError, TypeError):
         raise ValueError('The flow console Route is unreadable') from None

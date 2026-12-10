@@ -48,10 +48,14 @@
       - item.port | int > 0 and item.port | int < 65536
       - ai_sdlc_production_exposure == 'route' or (item.node_port | default(0) | int >= 30000 and item.node_port | default(0) | int <= 32767)
       - ai_sdlc_production_exposure != 'route' or (item.name ~ '-' ~ ai_sdlc_production_namespace) | length <= 63
+      - >-
+        ai_sdlc_production_exposure != 'route' or ai_sdlc_production_apps_domain == ''
+        or (item.name ~ '-' ~ ai_sdlc_production_namespace ~ '.' ~ ai_sdlc_production_apps_domain) | length <= 253
       - item.smoke is match('^/[A-Za-z0-9/_.-]*$')
     fail_msg: >-
       Invalid production module {{ item.name | default('?') }}: name, database names, datasource (jdbc or reactive),
-      port, NodePort (30000-32767, nodeport exposure), smoke path, or (route exposure) name and namespace longer than one DNS label.
+      port, NodePort (30000-32767, nodeport exposure), smoke path, or (route exposure)
+      name and namespace longer than one DNS label or a Route host over 253 characters.
     quiet: true
   loop: "{{ ai_sdlc_production_modules }}"
   loop_control:

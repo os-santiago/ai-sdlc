@@ -145,7 +145,9 @@ spec:
           args:
             - --provider=openshift
             - --https-address=:{{ $proxyPort }}
-            - --http-address=127.0.0.1:4180
+            # No plain HTTP listener (its default, 127.0.0.1:4180, would
+            # collide with proxyPort 4180): HTTPS only.
+            - --http-address=
             - --upstream=http://127.0.0.1:{{ $port }}
             - --openshift-service-account={{ $fullname }}-flow-console
             # Only users for whom this review allows "get" on a virtual

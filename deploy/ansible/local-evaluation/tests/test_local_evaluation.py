@@ -154,8 +154,8 @@ class CachedTools(unittest.TestCase):
 
 
 class AdmittedRouteHost(unittest.TestCase):
-    def route(self, *ingress):
-        return json.dumps({'kind': 'Route', 'spec': {'host': 'spec.apps.example'}, 'status': {'ingress': list(ingress)}})
+    def route(self, *ingress, spec='m-ns.apps.example'):
+        return json.dumps({'kind': 'Route', 'spec': {'host': spec}, 'status': {'ingress': list(ingress)}})
 
     def test_only_a_host_a_router_admitted(self):
         admitted = {'host': 'm-ns.apps.example', 'conditions': [{'type': 'Admitted', 'status': 'True', 'lastTransitionTime': 'x'}]}
@@ -166,7 +166,18 @@ class AdmittedRouteHost(unittest.TestCase):
         self.assertEqual(filters.admitted_route_host(self.route()), '')
         self.assertEqual(filters.admitted_route_host(json.dumps({'spec': {'host': 'spec.apps.example'}})), '')
         self.assertEqual(filters.admitted_route_host(''), '')
-        self.assertEqual(filters.admitted_route_host(self.route(dict(admitted, host='Evil/x'))), '')
+        self.assertEqual(filters.admitted_route_host(self.route(dict(admitted, host='Evil/x'), spec='Evil/x')), '')
+        # A status left from an earlier host (spec.host changed, the router has
+        # not admitted the new one yet) never counts.
+        old = dict(admitted, host='m-ns.apps.old.example')
+        changed = json.dumps({'spec': {'host': 'm-ns.apps.example'}, 'status': {'ingress': [old]}})
+        self.assertEqual(filters.admitted_route_host(changed), '')
+        self.assertEqual(filters.admitted_route_host(changed, 'm-ns.apps.example'), '')
+        self.assertEqual(filters.admitted_route_host(self.route(admitted, spec='spec.apps.example')), '')
+        current = json.dumps({'spec': {'host': 'm-ns.apps.example'}, 'status': {'ingress': [old, admitted]}})
+        self.assertEqual(filters.admitted_route_host(current, 'm-ns.apps.example'), 'm-ns.apps.example')
+        # A spec.host other than the desired one is not yet the desired Route.
+        self.assertEqual(filters.admitted_route_host(current, 'other.apps.example'), '')
 
 
 class MountsUnder(unittest.TestCase):

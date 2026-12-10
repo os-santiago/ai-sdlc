@@ -99,17 +99,24 @@ def battery_state(text):
 ROUTE_HOST = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 
 
-def admitted_route_host(document):
+def admitted_route_host(document, desired=''):
     """The host an OpenShift router admitted for a Route (kubectl get -o json
     text): the first status.ingress[] entry with an Admitted=True condition
-    and a DNS host; '' while no router has admitted it (or it is absent)."""
+    and a DNS host equal to the Route's spec.host (and to desired, when
+    given), so a status left from an earlier host never counts; '' while no
+    router has admitted the current host (or the Route is absent)."""
     if not document or not str(document).strip():
         return ''
     route = json.loads(document) if isinstance(document, str) else document
+    wanted = desired or ((route or {}).get('spec') or {}).get('host') or ''
+    if desired and ((route or {}).get('spec') or {}).get('host') not in (None, '', desired):
+        return ''
     for ingress in ((route or {}).get('status') or {}).get('ingress') or []:
         conditions = ingress.get('conditions') or []
         if any(c.get('type') == 'Admitted' and c.get('status') == 'True' for c in conditions):
             host = ingress.get('host') or ''
+            if wanted and host != wanted:
+                continue
             if len(host) <= 253 and ROUTE_HOST.fullmatch(host):
                 return host
     return ''

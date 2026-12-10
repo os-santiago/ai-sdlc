@@ -95,6 +95,10 @@ class OpenShiftConsoleTests(unittest.TestCase):
             self.main([route('console.apps.beta.example', admitted='False')])
         with self.assertRaisesRegex(ValueError, 'No router has admitted'):
             self.main([completed(stdout=json.dumps({'kind': 'Route', 'spec': {'host': 'console.apps.beta.example'}}))])
+        stale = json.loads(route('console.apps.old.example').stdout)
+        stale['spec']['host'] = 'console.apps.beta.example'
+        with self.assertRaisesRegex(ValueError, 'No router has admitted'):
+            self.main([completed(stdout=json.dumps(stale))])
         with self.assertRaisesRegex(ValueError, 'unreadable'):
             self.main([completed(stdout='not json')])
 

@@ -69,8 +69,9 @@
     - "{{ ai_sdlc_production_module.database_service }}"
     - "{{ ai_sdlc_production_module.name }}"
 
-# The host a router admitted (status.ingress[] with Admitted=True: the
-# configured one, or the one it assigned); a Route no router admits fails.
+# The host a router admitted (status.ingress[] with Admitted=True) for the
+# current spec.host (the configured one, or the one it assigned): a status
+# left from an earlier host never counts; a Route no router admits fails.
 - name: Read the admitted Route host of {{ ai_sdlc_production_module.name }}
   ansible.builtin.command:
     argv: >-
@@ -80,13 +81,13 @@
   changed_when: false
   retries: 12
   delay: 5
-  until: ai_sdlc_production_route.rc == 0 and (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host) != ''
+  until: ai_sdlc_production_route.rc == 0 and (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host(ai_sdlc_production_route_host)) != ''
   when: ai_sdlc_production_exposure == 'route'
 
 - name: Record the production URL of {{ ai_sdlc_production_module.name }}
   ansible.builtin.set_fact:
     ai_sdlc_production_url: >-
-      {{ 'https://' + (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host)
+      {{ 'https://' + (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host(ai_sdlc_production_route_host))
          if ai_sdlc_production_exposure == 'route'
          else 'http://' + ai_sdlc_production_node_ip + ':' + ai_sdlc_production_module.node_port | string }}
 

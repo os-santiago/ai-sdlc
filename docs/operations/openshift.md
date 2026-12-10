@@ -395,9 +395,11 @@ With `ai_sdlc_production_exposure: route`:
   Its host is `<module>-<production namespace>.<apps domain>` when
   `ai_sdlc_production_apps_domain` is set. Otherwise the router assigns the
   host. Either way, the role takes the host from the Route's
-  `status.ingress[]` entry with `Admitted=True`. It fails when no router
-  admits the Route within a minute, for example when the host is already
-  claimed.
+  `status.ingress[]` entry with `Admitted=True` for the current `spec.host`.
+  A status left over from an earlier host does not count. The role fails
+  when no router admits the Route within a minute, for example when the host
+  is already claimed. Before any change, the role refuses a host longer than
+  253 characters, or a `<module>-<namespace>` label longer than 63.
 - The application's NetworkPolicy admits its port only from the router's
   namespace and from the delivery controller's pods
   (`ai_sdlc_production_controller_namespace`, default `ai-sdlc-runtime`),
@@ -476,6 +478,8 @@ What the chart renders:
   (`service.beta.openshift.io/serving-cert-secret-name:
   ai-sdlc-flow-console-tls`). Plain HTTP is redirected, and HSTS is set.
 - **The proxy** runs as a second container, with `--provider=openshift`.
+  It serves HTTPS only: its plain HTTP listener is disabled
+  (`--http-address=` empty).
   It authenticates as the ServiceAccount `ai-sdlc-flow-console`, the OAuth
   client whose redirect reference is the Route. A user who logs in is
   admitted only when an access review (`--openshift-sar`) allows `get` on
@@ -532,7 +536,7 @@ What the chart renders:
 `./install.sh console --cluster NAME` on an OpenShift installation reads the
 Route (read-only, with the installation's kubeconfig and context). It
 prints `https://<host>/` for the `status.ingress[]` host that a router
-admitted (`Admitted=True`), instead of starting a port-forward. It fails
+admitted (`Admitted=True`) for the current `spec.host`, instead of starting a port-forward. It fails
 when the Route exists but no router has admitted it. Without a console
 Route it keeps the port-forward.
 

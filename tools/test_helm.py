@@ -764,6 +764,10 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(sar, {'namespace': 'ai-sdlc-runtime', 'resourceAPIGroup': 'ai-sdlc.os-santiago.dev', 'resource': 'flowconsoles',
                                'resourceName': 'ai-sdlc', 'verb': 'get'})
         self.assertFalse([a for a in args if 'skip-auth' in a or 'delegate' in a or 'htpasswd' in a])
+        # HTTPS only: no plain HTTP listener that could collide with proxyPort 4180.
+        self.assertIn('--http-address=', args)
+        self.assertFalse([a for a in args if a.startswith('--http-address=') and a != '--http-address='])
+        self.assertEqual(self.console_route({'proxyPort': 4180}).returncode, 0)
         self.assertEqual(proxy['securityContext'], {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}, 'readOnlyRootFilesystem': True})
         self.assertEqual(proxy['readinessProbe']['httpGet'], {'path': '/oauth/healthz', 'port': 'https', 'scheme': 'HTTPS'})
         volumes = {v['name']: v for v in pod['volumes']}

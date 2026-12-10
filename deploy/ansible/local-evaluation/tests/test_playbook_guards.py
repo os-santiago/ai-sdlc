@@ -1257,6 +1257,14 @@ class PlaybookGuards(unittest.TestCase):
                 self.assertNotEqual(self.run_production(self.production(**change)), 0)
                 self.assertIn('Invalid production inputs', self.output)
                 self.assert_no_production_write()
+        # A Route host over 253 characters (name-namespace label of 63 plus a
+        # 200-character apps domain) is refused before any change.
+        domain = '.'.join(['a' * 63, 'b' * 63, 'c' * 63, 'd' * 8])
+        values = self.production(ai_sdlc_production_exposure='route', ai_sdlc_production_apps_domain=domain)
+        values['ai_sdlc_production_modules'][0]['name'] = 'v' * 44
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('over 253 characters', self.output)
+        self.assert_no_production_write()
         # nodeport (the default) still requires every module's NodePort.
         values = self.production()
         del values['ai_sdlc_production_modules'][0]['node_port']
